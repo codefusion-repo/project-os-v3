@@ -12,6 +12,9 @@ import uuid
 from .github_context import PROJECT
 from .github_operational import _private_bytes, _unique_object, registry_entries
 from .core import Policy
+from .infisical import (
+    BINDINGS as INFISICAL_BINDINGS, OPS as INFISICAL_OPS, USE as INFISICAL_USE, InfisicalBindings,
+)
 from .methodology import SHA
 from .workspace_preflight import (_binding, binding_digest, materialize_workspace,
                                   prepare_workspace, normalize_changes, describe_changes, read_workspace_context, project_checkout)
@@ -26,7 +29,7 @@ SUPERVISED_GRANTS = "workspace-grants.json"
 SUPERVISED_EXECUTION = "workspace-execution.json"
 PREPARATION_OPS = frozenset({"workspace_prepare", "workspace_materialize",
                              "workspace_change", "workspace_context", "workspace_dirty_context", "workspace_git_read", "workspace_git_fetch", *PROFILES, CODEX_PROFILE})
-WORKSPACE_OPS = PREPARATION_OPS | {"workspace_execute", "workspace_delivery"}
+WORKSPACE_OPS = PREPARATION_OPS | {"workspace_execute", "workspace_delivery"} | INFISICAL_OPS
 
 
 class SupervisedWorkspacePolicy(Policy):
@@ -38,6 +41,8 @@ class SupervisedWorkspacePolicy(Policy):
         self.runtime = self.root.parent / "service" / "runtime.json"
         self.initial_entries = registry_entries(self.runtime)
         self.initial = self.current(startup=True)
+        self.infisical = (InfisicalBindings(self.root, self.initial)
+                          if os.path.lexists(self.root / INFISICAL_BINDINGS) else None)
         self.execution_binding = None
         self.backend = None
 
@@ -145,7 +150,7 @@ def load_supervised_workspace_backend(policy):
             if profile in QA_PROFILES:
                 plans[route] = entry["qa"]
                 signers[route] = QASignerBinding(entry["qa_signing"])
-    backend = WorkspaceWSL(toolchains, qa_plans=plans, qa_signers=signers)
+    backend = WorkspaceWSL(toolchains, qa_plans=plans, qa_signers=signers, infisical=policy.infisical)
     if _private_bytes(path, 65536) != raw:
         raise PermissionError("WORKSPACE_BINDING_CHANGED")
     policy.execution_binding, policy.backend = raw, backend
@@ -191,7 +196,14 @@ def direct_operation(policy, principal, request, request_key):
             or request.get("qa_plan_sha256") != (plan.digest() if plan else None)
             or request.get("qa_signer_sha256") != (signer.digest if signer else None)):
         raise PermissionError("EXECUTION_BINDING_CHANGED")
-    steps = command_steps(profile, plan)
+    enrolled = route in backend.infisical_routes
+    private_test = enrolled and profile == "expo-test"
+    if enrolled:
+        policy.require(principal, INFISICAL_USE, project)
+        backend.infisical.check_binding(project)
+        if private_test and "changes" in request:
+            raise PermissionError("INFISICAL_PRIVATE_REQUIRES_COMMITTED_INPUT")
+    steps = command_steps(profile, plan, private_test=private_test)
     frozen = {k: v for k, v in request.items() if k != "operation_sha256"}
     digest = hashlib.sha256(json.dumps(
         ["supervised-direct-v1", principal, request_key, frozen, steps],
@@ -201,7 +213,9 @@ def direct_operation(policy, principal, request, request_key):
                  "cwd": relative} for argv, relative in steps]
     return {"operation_sha256": digest, "project": project, "expected_sha": request["expected_sha"],
             "profile": profile, "request_key": request_key, "commands": commands,
-            "configuration_bound": plan is not None, "saved_changes": "changes" in request,
+            "configuration_bound": plan is not None or enrolled,
+            **({"infisical_at_execution": True} if enrolled else {}),
+            "saved_changes": "changes" in request,
             "changes_sha256": hashlib.sha256(json.dumps(request["changes"], sort_keys=True,
                 separators=(",", ":")).encode()).hexdigest() if "changes" in request else None,
             "delivery_pr": request.get("delivery_target", {}).get("pr"),
@@ -674,6 +688,8 @@ def workspace_context(jobs, principal, project, expected_sha, profile, paths, *,
 
 
 _WORKSPACE_ERROR_CODE = frozenset(["DENIED","EXECUTION_BINDING_CHANGED","EXECUTION_EVIDENCE_INVALID","INVALID_WORKSPACE_CHANGE","INVALID_WORKSPACE_CHANGES","INVALID_WORKSPACE_CONTEXT","INVALID_WORKSPACE_PROFILE","INVALID_WORKSPACE_REQUEST","LOCKFILE_UNAVAILABLE","PRIVATE_WORKSPACE_PATH","PROFILE_UNAVAILABLE","UNSUPPORTED_PROJECT_LAYOUT","UNSUPPORTED_WORKSPACE_PATH","WORKSPACE_BINDING_CHANGED","WORKSPACE_CHANGES_UNAVAILABLE","WORKSPACE_CHANGE_CONFLICT","WORKSPACE_CHANGE_LIMIT","WORKSPACE_CHANGE_NOOP","WORKSPACE_CHANGE_NOT_TEXT","WORKSPACE_CONTEXT_CHANGED","WORKSPACE_CONTEXT_HEAD_CHANGED","WORKSPACE_CONTEXT_LIMIT","WORKSPACE_CONTEXT_NOT_REGULAR","WORKSPACE_CONTEXT_NOT_TEXT","WORKSPACE_CONTEXT_UNAVAILABLE","WORKSPACE_DIFF_LIMIT","WORKSPACE_DIFF_LIMIT_OR_IDENTITY","WORKSPACE_GRANTS_UNAVAILABLE","WORKSPACE_INTEGRITY","WORKSPACE_LIMIT","WORKSPACE_MUST_BE_SEPARATE","WORKSPACE_PATH_COLLISION","WORKSPACE_TREE_UNAVAILABLE"])
+_WORKSPACE_ERROR_CODE |= {"INFISICAL_BINDING_CHANGED", "INFISICAL_BINDING_UNAVAILABLE",
+                          "INFISICAL_PRIVATE_REQUIRES_COMMITTED_INPUT"}
 
 
 def workspace_error_code(exc, fallback):
@@ -749,6 +765,9 @@ def run_workspace(jobs, row, *, executor=None):
                                "reason": "CLEANUP_OR_EXECUTION_UNVERIFIED", "execution": execution}
         if type(execution.get("exit_code")) is not int:
             raise ValueError("EXECUTION_EVIDENCE_INVALID")
+        if execution.get("started") is False:
+            return "BLOCKED", {**result, **snapshot, "operation": "execute",
+                               "reason": execution.get("reason"), "execution": execution}
         return ("SUCCEEDED" if execution["exit_code"] == 0 else "FAILED",
                 {**result, **snapshot, "operation": "execute", "execution_available": True,
                  "reason": None, "execution": execution})

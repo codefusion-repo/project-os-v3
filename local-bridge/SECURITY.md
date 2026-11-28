@@ -122,6 +122,9 @@ AgentsUbuntu is the sole local execution environment. Use the installed toolchai
 
 Apply [resource reuse](../PROJECT_OS.md#simplicidad-y-proporcionalidad--evitar-sobreingeniería): existing checkout and branches, installed SDKs and caches; no extra copies, worktrees or unnecessary downloads. An unresolved effect fences later jobs. Stop the existing service, verify the exact job's processes/effects are quiescent locally, then use the existing reconciliation command. No automatic replay or removal of unrelated resources.
 
+### Infisical credential boundary
+
+The supervised Bridge connects only to the approved Infisical Cloud region over TLS, with redirects and environment-derived proxy configuration disabled. Binding, project membership and local grants are independently required. The Bootstrap file stays owner-private. MCP returns approved metadata and fixed result categories. Jobs capture exit codes and existing evidence. Infisical values stay in memory and go only to the declared child step. Keep the public build folder reserved for public data. Only trusted test code at the approved commit may receive private test variables. AgentsUbuntu processes sharing the service UID can inspect each other, and authorized project code can write its own output. Review that code before enrolling a private profile. [Enrollment, revocation and API limits](README.md#infisical-cloud-free-for-devqa)
 
 ### Android Build v1 — QA default and explicit Production
 

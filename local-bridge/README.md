@@ -288,6 +288,54 @@ AgentsUbuntu is the sole local execution environment. Use the installed toolchai
 
 Apply [resource reuse](../PROJECT_OS.md#simplicidad-y-proporcionalidad--evitar-sobreingeniería): work in branches of the existing checkout, without extra copies, clones, worktrees or unnecessary downloads. Reuse installed SDKs and caches. Preserve the existing job-owned snapshot, artifact and rollback mechanisms without duplicating them. The worker checks authorization and stop signals; reconcile before cleaning job-owned temporary outputs.
 
+### Infisical Cloud Free for dev/QA
+
+Enroll an existing supervised Project OS alias once. In the Infisical dashboard, use a dedicated dev/QA Secrets Management project and a Universal Auth machine identity with the smallest working built-in role. One machine identity can serve several authorized dev/QA projects through explicit memberships. Budget five identities total, including humans, unlimited projects and three environments per project on Free. Confirm the permissions of the selected roles in the account. Keep production in separate projects outside these identities' memberships. The Bridge supports the Free `dev` and `staging` environments. [Pricing](https://infisical.com/pricing) · [Universal Auth](https://infisical.com/docs/documentation/platform/identities/universal-auth) · [Built-in roles](https://infisical.com/docs/documentation/platform/access-controls/role-based-access-controls)
+
+Keep the bootstrap credential in the existing private instance state, under `infisical-identities/<label>.json`. Use a directory owned by the service user with mode `0700` and files with mode `0600`. Set `clientId` and `clientSecret` through a private editor or masked input. Choose a positive access-token TTL and store application secrets through the Infisical dashboard. The Bridge logs in for each new operation and keeps the bearer token and fetched values in memory. Rotate by replacing the private credential file atomically. Leave other service credentials and toolchain configuration in place.
+
+The optional owner-private `workspace-infisical.json` in instance state maps pre-enrolled workspace aliases to Infisical. Example with synthetic identifiers:
+
+```json
+{
+  "demo": {
+    "region": "us",
+    "organization_id": "00000000-0000-4000-8000-000000000001",
+    "organization_slug": "example",
+    "project_id": "00000000-0000-4000-8000-000000000002",
+    "reader": "dev-reader",
+    "writer": "dev-writer",
+    "environment": "dev",
+    "public_path": "/build-public",
+    "private_path": "/integration-tests",
+    "public_keys": ["API_ORIGIN", "EXPO_PUBLIC_API_ORIGIN"],
+    "profiles": {
+      "flutter-apk-qa": ["API_ORIGIN"],
+      "expo-apk-qa": ["EXPO_PUBLIC_API_ORIGIN"],
+      "expo-test": ["APP_TEST_TOKEN"]
+    }
+  }
+}
+```
+
+Create the configured folders once. Reserve the public folder and its authorized names for public build configuration. In Infisical, add unencrypted metadata `project-os-public=true` to dashboard-managed public entries. Each profile lists required names. Empty public values are allowed. Public values are trimmed printable strings, and both scopes use literal values with reference expansion and imports disabled. Other allowed profiles are `flutter-test`, `flutter-apk-debug` and `expo-apk-debug`. Declare only profiles already enrolled in `workspace-execution.json`. An empty `profiles` object supports administration alone.
+
+Add only the applicable per-alias entries to the existing `workspace-grants.json`. Activate new local mappings and grants through the existing supervised startup. Once active, add or update the values of enrolled names in the dashboard or with the permitted public tool. Each new Job reads current values without a restart.
+
+| Grant | Tool or effect |
+|---|---|
+| `infisical_read` | `infisical_context(project)` verifies the approved dev/QA project and environment and returns variable names from its approved folders. |
+| `infisical_enroll` | `infisical_project(project, "enroll")` verifies the preapproved mapping and folder access with the reader, including repeated requests. Memberships and grants require separate authorization. |
+| `infisical_create` | `infisical_project(project, "create")` requests the one project reserved for the alias, using the configured creator. |
+| `infisical_public_write` | `infisical_set_public(project, name, value)` creates or updates an allowed public variable using `writer`. Its result reports status and omits values. |
+| `infisical_use` | Existing `preview_workspace_execute` and `submit_workspace_execute` use the bound configuration alongside all existing execution and profile grants. |
+
+For remote creation, replace `project_id` in the initial binding with `new_project` containing a reserved `slug`, a `name` and a unique UUID `registration`. Enroll a `creator` credential with project creation permission and grant the operation explicitly. Project creation checks the creator's organization, uses the provider's unique slug and verifies the returned project against the reserved registration marker. A repeated request verifies that same project and a conflicting marker blocks it. The provider may grant its creator access as part of creating a project. If Free or the chosen role denies creation, create the project in the dashboard and enroll its exact ID. If the new project's reader or writer needs membership, authorize it in the dashboard and create the configured folders before verifying enrollment. Use the dashboard for public writes if the chosen Free role cannot verify or update them. [Project API](https://infisical.com/docs/api-reference/endpoints/projects/create-project)
+
+At execution, current Infisical values take precedence for enrolled names over static public QA configuration. Flutter passes public Dart defines to the registered test or build command after dependency setup. Expo receives explicitly named `EXPO_PUBLIC_` values during managed generation and build, where the app can bundle them. An enrolled `expo-test` Job at committed input fetches private `APP_` values after dependency setup and passes them to the registered test script with npm pre/post hooks disabled. Browser can run that verification Job for Codex work and pass back its status.
+
+For revocation remove the applicable grant, remove the provider membership or revoke the Universal Auth client secret. New Jobs fail with a fixed category when configuration is missing, authorization fails or the provider is unavailable. Follow the reported retry interval on provider rate limiting. For ambiguous creates and public writes, the Bridge reads back the target at most once before returning, and an operator can confirm the outcome with the same approved target and desired value. Use one writer at a time for a public name. Infisical addresses PATCH by name and the classification check runs before the request. Keep the approved public names reserved in the public folder during dashboard or Bridge changes. [Secrets API](https://infisical.com/docs/api-reference/endpoints/secrets/list) · [Rate limits](https://infisical.com/docs/api-reference/overview/rate-limits)
+
 ### LB-07 bounded single-operator functional acceptance
 
 Reuse applicable evidence. Verify one bounded authenticated MCP → Jobs → execution → evidence path, relevant denial and interruption behavior, and real signed QA/Drive delivery where authorized.

@@ -4,6 +4,7 @@ import asyncio
 import fcntl
 import stat
 from contextlib import contextmanager
+from typing import Literal
 import os
 import ssl
 import subprocess
@@ -280,6 +281,54 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                 return await submit_workspace_request(project, expected_sha, profile, request_key,
                                                       execute=True, changes=changes, pr=pr,
                                                       operation_sha256=operation_sha256)
+
+        if supervised_workspace and jobs.policy.infisical is not None:
+            from .infisical import CREATE, ENROLL, READ, WRITE, InfisicalError
+
+            cloud_read = ToolAnnotations(read_only_hint=True, open_world_hint=True)
+            cloud_write = ToolAnnotations(read_only_hint=False, destructive_hint=False,
+                                          idempotent_hint=True, open_world_hint=True)
+
+            async def infisical_request(project, operation, perform):
+                denied = {"status": "blocked", "reason": "INFISICAL_DENIED"}
+                try:
+                    actor = principal()
+                except PermissionError:
+                    return denied
+                token = get_access_token()
+
+                def check():
+                    if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
+                        raise PermissionError("DENIED")
+                    jobs.policy.require(actor, operation, project)
+
+                def invoke():
+                    try:
+                        check()
+                        return perform(jobs.policy.infisical, check)
+                    except PermissionError:
+                        return denied
+                    except InfisicalError as exc:
+                        return {"status": "blocked", **exc.evidence()}
+
+                return await asyncio.to_thread(invoke)
+
+            @mcp.tool(annotations=cloud_read)
+            async def infisical_context(project: StrictStr) -> dict:
+                """Verify the bound dev/QA project and environment and list variable names only."""
+                return await infisical_request(project, READ, lambda bindings, check: bindings.inspect(project, check))
+
+            @mcp.tool(annotations=cloud_write)
+            async def infisical_project(project: StrictStr, action: Literal["enroll", "create"]) -> dict:
+                """Verify an approved enrollment or create the privately reserved dev/QA project."""
+                if action == "create":
+                    return await infisical_request(project, CREATE, lambda bindings, check: bindings.create(project, check))
+                return await infisical_request(project, ENROLL, lambda bindings, check: bindings.inspect(project, check, names=False))
+
+            @mcp.tool(annotations=cloud_write)
+            async def infisical_set_public(project: StrictStr, name: StrictStr, value: StrictStr) -> dict:
+                """Set a permitted public build variable and confirm status without returning its value."""
+                return await infisical_request(project, WRITE, lambda bindings, check: bindings.write_public(project, name, value, check))
 
         if supervised_workspace and workspace_backend is not None:
             @mcp.tool(annotations=read)

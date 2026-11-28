@@ -26,6 +26,7 @@ import signal
 import subprocess
 from types import MappingProxyType
 
+from .infisical import InfisicalError
 from .workspace_profiles import (PROFILES, QA_PROFILES, profile_for, execution_route,
                                  qa_plan, apk_path, read_apk, MAX_APK, CODEX_PROFILE)
 from .workos_auth import private_directory
@@ -138,7 +139,7 @@ def _adopt_apk(workspace, source, job_id, name):
     return read_apk(output, (info.st_dev, info.st_ino), name=name)
 
 
-def command_steps(profile, plan=None):
+def command_steps(profile, plan=None, *, private_test=False):
     """One command plan used for both preview and dispatch; relative workdirs only."""
     if profile == CODEX_PROFILE:
         raise ValueError("CODEX_NOT_DIRECT_COMMAND")
@@ -156,6 +157,9 @@ def command_steps(profile, plan=None):
         steps.append((("./node_modules/.bin/expo", "prebuild", "--platform",
                        "android", "--no-install"), "."))
     argv = plan.argv if plan is not None else descriptor.argv
+    if private_test:
+        # Run only the registered test script with private configuration.
+        argv = (argv[0], "--ignore-scripts", *argv[1:])
     if profile == "expo-apk-debug":
         argv += ("--no-daemon",)
     steps.append((argv, "android" if profile.startswith("expo-apk-") else "."))
@@ -165,7 +169,7 @@ def command_steps(profile, plan=None):
 class WorkspaceWSL:
     """Registered direct profiles, using the existing Jobs effect fence."""
 
-    def __init__(self, toolchains, *, qa_plans=None, qa_signers=None):
+    def __init__(self, toolchains, *, qa_plans=None, qa_signers=None, infisical=None):
         if not isinstance(toolchains, dict) or not toolchains:
             raise ValueError("EXPLICIT_LOCAL_BINDINGS_REQUIRED")
         self.toolchains = {}
@@ -184,8 +188,16 @@ class WorkspaceWSL:
         self.qa_signers = MappingProxyType(dict(qa_signers))
         self.toolchains = MappingProxyType(self.toolchains)
         self.routes = frozenset(self.toolchains)
+        self.infisical = infisical
+        remote = {} if infisical is None else {
+            execution_route(profile, project): infisical.profile_digest(project, profile)
+            for project, data in infisical.bindings.items() for profile in data["profiles"]}
+        if not set(remote) <= self.routes:
+            raise ValueError("INFISICAL_PROFILE_UNAVAILABLE")
+        self.infisical_routes = frozenset(remote)
         self._identities = MappingProxyType({
-            route: hashlib.sha256(json.dumps(["wsl-direct-v1", route, dict(env)],
+            route: hashlib.sha256(json.dumps(["wsl-direct-v1", route, dict(env)]
+                              + ([remote[route]] if route in remote else []),
                               sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             for route, env in self.toolchains.items()})
 
@@ -229,24 +241,46 @@ class WorkspaceWSL:
             raise PermissionError("EXECUTION_BINDING_CHANGED")
         private_directory(workspace)
         env = dict(self.toolchains[key])
-        if plan is not None:
+        enrolled = key in self.infisical_routes
+        private_test = enrolled and profile == "expo-test"
+        if plan is not None and not enrolled:
             env.update(plan.env)
         flutter = profile.startswith("flutter-")
         lock = workspace / ("pubspec.lock" if flutter else "package-lock.json")
         before = _lock_digest(lock)
         descriptor = profile_for(profile)
-        steps = [(argv, workspace / relative) for argv, relative in command_steps(profile, plan)]
+        steps = [(argv, workspace / relative)
+                 for argv, relative in command_steps(profile, plan, private_test=private_test)]
         result = {"execution_id": identity, "execution_environment": "wsl-direct",
                   "workspace_sha256": snapshot["workspace_sha256"],
                   "lock_sha256": before, "cleanup_verified": True}
+        if private_test and "changes" in request:
+            return {**result, "exit_code": 125, "started": False,
+                    "reason": "INFISICAL_PRIVATE_REQUIRES_COMMITTED_INPUT"}
+        config_step = 1 if private_test else 0
+        values = {}
         for index, (command, cwd) in enumerate(steps):
+            if enrolled and index == config_step:
+                try:
+                    values = self.infisical.job_values(request["project"], profile, enabled)
+                except InfisicalError as exc:
+                    return {**result, "exit_code": 125, "started": index > 0, **exc.evidence()}
             result["step"] = "dependencies" if index == 0 else "native_generation" if index < len(steps) - 1 else "profile"
             if index == 1 and plan is not None and plan.native.startswith("managed-") and (workspace / "android").exists():
                 return {**result, "exit_code": 125, "reason": "MANAGED_LAYOUT_CHANGED"}
             if not cwd.is_dir():
                 return {**result, "exit_code": 125, "reason": "PROFILE_LAYOUT_UNAVAILABLE"}
+            step_env = env
+            if enrolled and index > 0:
+                if flutter:
+                    command = tuple(arg for arg in command
+                                    if not (arg.startswith("--dart-define=")
+                                            and arg.split("=", 2)[1] in values))
+                    command += tuple("--dart-define=" + name + "=" + value for name, value in values.items())
+                else:
+                    step_env = {**env, **(dict(plan.env) if plan else {}), **values}
             try:
-                code, clean = _command(command, cwd, env, enabled=enabled)
+                code, clean = _command(command, cwd, step_env, enabled=enabled)
             except OSError:
                 return {**result, "cleanup_verified": False, "reason": "EXECUTION_UNCERTAIN"}
             if not clean:
