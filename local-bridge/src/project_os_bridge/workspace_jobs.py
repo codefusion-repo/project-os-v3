@@ -544,6 +544,90 @@ def require_workspace_job(jobs, principal, job_id, *, allow_execute=False):
     return request
 
 
+def recover_codex_job(jobs, principal, job_id, *, expected_head, expected_status_sha256,
+                      external_effects_reviewed, authorize):
+    """Release only a stopped, verified Codex effect after Browser reviews external actions.
+
+    No caller assertion of process quiescence: require the original durable child-owner
+    receipt and a fresh checkout matching the recorded terminal state. Browser must
+    reconcile any authorized remote actions before requesting release.
+    """
+    from .worker import exclusive_worker
+    from .codex_provider import checkout_state
+    from .methodology import git
+    from .core import now
+    if (type(jobs.policy) is not SupervisedWorkspacePolicy
+            or external_effects_reviewed is not True
+            or not isinstance(expected_head, str) or not SHA.fullmatch(expected_head)
+            or not isinstance(expected_status_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_status_sha256)):
+        raise PermissionError("CODEX_RECOVERY_REVIEW_REQUIRED")
+    with exclusive_worker(jobs):
+        authorize()
+        request = require_workspace_job(jobs, principal, job_id, allow_execute=True)
+        evidence = jobs.evidence(principal, job_id)
+        result = evidence.get("result") or {}
+        execution = result.get("execution") or {}
+        after = execution.get("after") or {}
+        task = request.get("codex_task") or {}
+        if (request["profile"] != CODEX_PROFILE or evidence["workflow"] != "workspace_execute"
+                or evidence["state"] not in {"BLOCKED", "FAILED"}
+                or result.get("operation") != "codex" or execution.get("executor") != "codex"
+                or execution.get("execution_id") != request["execution_id"]
+                or execution.get("started") is not True
+                or execution.get("cleanup_verified") is not True
+                or execution.get("process_group_stopped") is not True
+                or execution.get("descendants_stopped") is not True
+                or execution.get("checkout_verified") is not True
+                or execution.get("effects_reconciled") is not False
+                or after.get("head") != expected_head
+                or after.get("status_sha256") != expected_status_sha256
+                or after.get("branch") != task.get("target_branch", task.get("branch"))):
+            raise ValueError("CODEX_RECOVERY_EVIDENCE_UNAVAILABLE")
+        runtime = local_runtime(jobs.probe.root, jobs.policy)
+        entry, root = project_checkout(runtime, jobs.policy, principal, request["project"], expected_head)
+        if binding_digest(entry, root) != request["binding"]:
+            raise PermissionError("DENIED")
+        recovery = result.get("codex_recovery")
+        with jobs.transaction() as conn:
+            effect = conn.execute("SELECT token,context_id,resolved_at FROM fixture_effects WHERE job_id=?",
+                                  (job_id,)).fetchone()
+            if not effect or not effect["token"] or effect["context_id"] != request["context_id"]:
+                raise ValueError("CODEX_RECOVERY_EFFECT_UNAVAILABLE")
+            if effect["resolved_at"] is not None:
+                if not isinstance(recovery, dict):
+                    raise ValueError("CODEX_RECOVERY_EFFECT_ALREADY_RESOLVED")
+                authorize()
+                return recovery
+            if recovery is not None or conn.execute("SELECT 1 FROM jobs WHERE state='RUNNING' LIMIT 1").fetchone():
+                raise ValueError("CODEX_RECOVERY_BUSY")
+            if checkout_state(root) != after:
+                raise ValueError("CODEX_RECOVERY_CHECKOUT_CHANGED")
+            git(root, "merge-base", "--is-ancestor",
+                task.get("target_base_sha", request["expected_sha"]), expected_head)
+            current_entry, current_root = project_checkout(runtime, jobs.policy, principal,
+                                                          request["project"], expected_head)
+            if binding_digest(current_entry, current_root) != request["binding"]:
+                raise PermissionError("DENIED")
+            authorize_request(jobs.policy, principal, request, execute=True)
+            if checkout_state(root) != after:
+                raise ValueError("CODEX_RECOVERY_CHECKOUT_CHANGED")
+            authorize()
+            recovery = {"state": "RECONCILED", "head": expected_head,
+                        "branch": after["branch"], "status_sha256": expected_status_sha256,
+                        "external_effects_reviewed_by_caller": True, "at": now(),
+                        "job_replayed": False}
+            result["codex_recovery"] = recovery
+            changed = conn.execute("UPDATE fixture_effects SET resolved_at=? WHERE job_id=? "
+                                   "AND token=? AND context_id=? AND resolved_at IS NULL",
+                                   (recovery["at"], job_id, effect["token"], effect["context_id"]))
+            if changed.rowcount != 1:
+                raise RuntimeError("CODEX_RECOVERY_CONFLICT")
+            conn.execute("UPDATE jobs SET result=? WHERE id=?",
+                         (json.dumps(result, sort_keys=True), job_id))
+        return recovery
+
+
 def workspace_changes(jobs, principal, job_id, *, allow_execute=False):
     request = require_workspace_job(jobs, principal, job_id, allow_execute=allow_execute)
     evidence = jobs.evidence(principal, job_id)
@@ -637,8 +721,18 @@ def run_workspace(jobs, row, *, executor=None):
                         and execution.get("effects_reconciled", True) is True
                         and execution.get("checkout_verified", True) is True
                         and execution.get("execution_id") == request["execution_id"])
+            # A stopped failed turn is a functional failure, not an active
+            # local effect. Keep the separate remote-review requirement.
+            local_released = (execution.get("local_execution_released") is True
+                              and execution.get("cleanup_verified") is True
+                              and execution.get("process_group_stopped") is True
+                              and execution.get("descendants_stopped") is True
+                              and execution.get("checkout_verified") is True
+                              and execution.get("execution_id") == request["execution_id"])
             state = ("SUCCEEDED" if verified and execution.get("exit_code") == 0
-                     and execution.get("executor") == "codex" else "BLOCKED")
+                     and execution.get("executor") == "codex" else
+                     "FAILED" if local_released and execution.get("executor") == "codex"
+                     else "BLOCKED")
             return state, {**result, **snapshot, "operation": "codex",
                            "execution_available": execution.get("started") is True,
                            "issue": request["codex_task"]["issue"], "pr": request["codex_task"]["pr"],

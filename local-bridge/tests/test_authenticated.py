@@ -803,7 +803,7 @@ class AuthTests(unittest.TestCase):
                                                 "body": None, "state": "open", "comments": 0,
                                                 "repository_url": base, "url": base + "/issues/1"}}
 
-        def methodology(path, repository, workflow, skills, templates, expected_revision, *, integrated_head=None):
+        def methodology(path, repository, workflow, skills, templates, expected_revision, *, integrated_head=None, canonical_checkout=None):
             self.assertEqual(str(path), grants[repository.split("/")[1]]["config"])
             return {"complete": True, "documents": [{"content": repository + "-fixture-methodology"}]}
 
@@ -1468,6 +1468,15 @@ elif sys.argv[1:] in (["--ask-for-approval", "never", "exec", "--json", "-"],
                      ["--ask-for-approval", "never", "exec", "--json", "--model", "fixture-model", "--config", 'model_reasoning_effort="high"', "-"]):
     prompt = sys.stdin.read()
     assert "Fixture implementation" in prompt
+    if "Fixture recoverable failure" in prompt:
+        Path("partial.txt").write_text("partial\n")
+        emit({"type": "turn.failed"})
+        sys.exit(2)
+    if "Fixture continue after failure" in prompt:
+        assert Path("partial.txt").read_text() == "partial\n"
+        Path("continued.txt").write_text("continued\n")
+        emit({"type": "turn.completed", "usage": {}})
+        sys.exit(0)
     if "work/authorized" in prompt:
         subprocess.run(["git", "switch", "-c", "work/authorized"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         Path("next.txt").write_text("next\n")
@@ -1581,6 +1590,72 @@ else:
             self.assertEqual((repo / "untracked.txt").read_text(), "keep\n")
             self.assertEqual((repo / "AGENTS.md").read_text(), "Fixture implementation complete\n")
             self.assertEqual(jobs.pending_effects(), [])
+            failed_args = {**args, "branch": "work/authorized", "request_key": "recoverable",
+                           "prompt": "Fixture implementation; Fixture recoverable failure"}
+            failed = payload("submit_codex_job", **failed_args)
+            run_pending(jobs, workspace_backend=backend, enabled=verifier.enabled)
+            failed_evidence = payload("get_job_evidence", job_id=failed["job_id"])
+            self.assertEqual(failed_evidence["state"], "FAILED")
+            execution = failed_evidence["result"]["execution"]
+            self.assertTrue(execution["local_execution_released"])
+            self.assertTrue(execution["external_review_required"])
+            self.assertFalse(execution["effects_reconciled"])
+            self.assertEqual(jobs.pending_effects(), [])
+            self.assertEqual((repo / "partial.txt").read_text(), "partial\n")
+            self.assertEqual(payload("submit_codex_job", **failed_args), failed)
+            self.assertEqual(payload("get_job_evidence", job_id=failed["job_id"]), failed_evidence)
+            # A new authorized continuation uses the same dirty checkout,
+            # after Browser reviews remote outcomes. No recovery call or restart.
+            follow = payload("submit_codex_job", **{**failed_args, "request_key": "after-failure",
+                "prompt": "Fixture implementation; Fixture continue after failure"})
+            run_pending(jobs, workspace_backend=backend, enabled=verifier.enabled)
+            self.assertEqual(payload("get_job_status", job_id=follow["job_id"])["state"], "SUCCEEDED")
+            self.assertEqual((repo / "continued.txt").read_text(), "continued\n")
+            self.assertEqual((repo / "partial.txt").read_text(), "partial\n")
+            self.assertEqual(jobs.pending_effects(), [])
+            # Exercise compatibility with a historical #74-style failure
+            # receipt that retained the fence. Use the actual fixture child
+            # and omit only the new local-release evidence.
+            from project_os_bridge.codex_provider import run_codex as actual_run
+            def legacy_run(*args, **kwargs):
+                result = actual_run(*args, **kwargs)
+                result.pop("local_execution_released", None)
+                result.pop("external_review_required", None)
+                return result
+            historical = payload("submit_codex_job", **{**failed_args, "request_key": "legacy-failure"})
+            from unittest.mock import patch
+            with patch("project_os_bridge.codex_provider.run_codex", side_effect=legacy_run):
+                run_pending(jobs, workspace_backend=backend, enabled=verifier.enabled)
+            failed = historical
+            failed_evidence = payload("get_job_evidence", job_id=failed["job_id"])
+            self.assertEqual(failed_evidence["state"], "BLOCKED")
+            observed = failed_evidence["result"]["execution"]["after"]
+            self.assertEqual(len(jobs.pending_effects()), 1)
+            recover_args = {"job_id": failed["job_id"], "expected_head": observed["head"],
+                            "expected_status_sha256": observed["status_sha256"],
+                            "external_effects_reviewed": True}
+            def recovery_denied(**kwargs):
+                result = call("tools/call", {"name": "recover_codex_job", "arguments": kwargs})
+                self.assertTrue(result.get("isError", False), result)
+            recovery_denied(**{**recover_args, "external_effects_reviewed": False})
+            recovery_denied(**{**recover_args, "expected_head": "0" * 40})
+            recovery_denied(**{**recover_args, "job_id": "0" * 32})
+            recovery_denied(**{**recover_args, "job_id": second["job_id"]})
+            (repo / "additional.txt").write_text("changed\n")
+            recovery_denied(**recover_args)
+            (repo / "additional.txt").unlink()
+            grants.write_text(json.dumps({"demo": [op for op in ops if op != "codex-implement"]}))
+            recovery_denied(**recover_args)
+            grants.write_text(json.dumps({"demo": ops}))
+            recovered = payload("recover_codex_job", **recover_args)
+            self.assertEqual(recovered["state"], "RECONCILED")
+            self.assertEqual(recovered, payload("recover_codex_job", **recover_args))
+            self.assertEqual(jobs.pending_effects(), [])
+            self.assertEqual((repo / "partial.txt").read_text(), "partial\n")
+            after_recovery = payload("get_job_evidence", job_id=failed["job_id"])
+            self.assertEqual(after_recovery["state"], "BLOCKED")
+            self.assertEqual(after_recovery["events"], failed_evidence["events"])
+            self.assertEqual(after_recovery["result"]["codex_recovery"], recovered)
             grants.write_text(json.dumps({"demo": [op for op in ops if op != "codex-implement"]}))
             self.assertEqual(payload("submit_codex_job", **args)["executor"], "blocked")
 

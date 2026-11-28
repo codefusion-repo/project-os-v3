@@ -78,6 +78,7 @@ class CodexProviderTests(unittest.TestCase):
             result = run_codex(Path("/fixture"), {"PATH": "/fixture"}, self.request, enabled=lambda: True)
             self.assertEqual(result["executor"], "codex")
             self.assertFalse(result["cleanup_verified"])
+            self.assertFalse(result["local_execution_released"])
 
     def test_fallback_revalidates_checkout_and_revocation(self):
         for changed, live, reason in ((True, True, "CODEX_CHECKOUT_CHANGED"),
@@ -275,3 +276,31 @@ class CodexProviderTests(unittest.TestCase):
             self.assertTrue(result["checkout_verified"])
             self.assertEqual(result["after"]["head"], base)
             self.assertEqual(git("rev-parse", "work/entry"), entry)
+
+    def test_turn_has_no_execution_deadline(self):
+        from project_os_bridge.codex_provider import execute_turn
+        with patch("project_os_bridge.codex_provider._Child") as cls:
+            child = cls.return_value
+            child.event.side_effect = [{"type": "turn.completed"}, None]
+            child.process.wait.return_value = 0
+            child.stop.return_value = True
+            with patch("project_os_bridge.codex_provider.time.monotonic", return_value=1800):
+                result = execute_turn("/fixture/codex", Path("/fixture"), {}, self.task,
+                                      self.request["expected_sha"], lambda: True)
+            self.assertEqual(result["exit_code"], 0)
+            self.assertTrue(result["effects_reconciled"])
+            self.assertTrue(all(call.args[0] is None for call in child.event.call_args_list))
+
+    def test_clean_failed_turn_reports_unreviewed_external_outcome(self):
+        from project_os_bridge.codex_provider import execute_turn
+        with patch("project_os_bridge.codex_provider._Child") as cls:
+            child = cls.return_value
+            child.event.side_effect = [{"type": "turn.failed"}, None]
+            child.process.wait.return_value = 2
+            child.stop.return_value = True
+            result = execute_turn("/fixture/codex", Path("/fixture"), {}, self.task,
+                                  self.request["expected_sha"], lambda: True)
+        self.assertEqual(result["exit_code"], 2)
+        self.assertTrue(result["descendants_stopped"])
+        self.assertFalse(result["effects_reconciled"])
+        self.assertEqual(result["reason"], "CODEX_TURN_FAILED")

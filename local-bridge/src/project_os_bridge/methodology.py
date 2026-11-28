@@ -82,13 +82,25 @@ def selection(workflow, skills, templates):
             "adapters/browser-chat.md"]
 
 
-def build_context(kit, installed, project_root, repository, workflow, skills, templates, *, expected_revision=None, integrated_head=None):
+def build_context(kit, installed, project_root, repository, workflow, skills, templates, *,
+                  expected_revision=None, integrated_head=None, canonical_checkout=None):
     paths = selection(workflow, skills, templates)
     checkout(kit, CANONICAL)
     installed = commit(kit, installed)
-    if repository.casefold() == CANONICAL:
-        version = commit(kit, expected_revision) if expected_revision is not None else installed
-        agents = document(kit, CANONICAL, version, "AGENTS.md")
+    canonical = repository.casefold() == CANONICAL
+    source = kit
+
+    def registered_source(revision):
+        if canonical_checkout is None:
+            raise ValueError("METHODOLOGY_UNAVAILABLE")
+        root = canonical_checkout()
+        checkout(root, CANONICAL)
+        commit(root, installed)
+        commit(root, revision)
+        return root
+
+    if canonical:
+        version = expected_revision if expected_revision is not None else installed
         paths.extend(["docs/PRODUCT.md", "local-bridge/MVP.md"])
     else:
         checkout(project_root, repository)
@@ -101,26 +113,47 @@ def build_context(kit, installed, project_root, repository, workflow, skills, te
         if (not refs or any(not SHA.fullmatch(ref) for ref in refs)
                 or len(set(refs)) != 1 or CANONICAL not in agents["content"].lower()):
             raise ValueError("METHODOLOGY_VERSION_UNAVAILABLE")
-        version = commit(kit, refs[0])
+        version = refs[0]
+    if not isinstance(version, str) or not SHA.fullmatch(version):
+        raise ValueError("METHODOLOGY_UNAVAILABLE")
+    try:
+        commit(source, version)
+    except ValueError:
+        # The authorized development checkout and the installation checkout
+        # may be different. Reuse the fetched Git objects, never dirty files.
+        source = registered_source(version)
     provenance = "local_reviewed_installation_git_objects"
     if version != installed:
         try:
-            git(kit, "merge-base", "--is-ancestor", version, installed)
-            # Preserve the canonical kit's legacy default and reject older overrides.
-            if repository.casefold() == CANONICAL:
+            git(source, "merge-base", "--is-ancestor", version, installed)
+            # Older adopted pins must come from the reviewed installed lineage.
+            # The alternate checkout is used only for later integrated pins.
+            if canonical or source != kit:
                 raise ValueError("METHODOLOGY_VERSION_MISMATCH")
         except ValueError:
             # A newer pin must be a descendant of the installed baseline and
             # reachable from the independently observed canonical main tip.
-            git(kit, "merge-base", "--is-ancestor", installed, version)
+            git(source, "merge-base", "--is-ancestor", installed, version)
             if integrated_head is None:
                 raise ValueError("METHODOLOGY_INTEGRATION_UNVERIFIED")
-            main = commit(kit, integrated_head())
-            git(kit, "merge-base", "--is-ancestor", version, main)
+            main = integrated_head()
+            try:
+                commit(source, main)
+            except ValueError:
+                if source != kit:
+                    raise
+                source = registered_source(version)
+                commit(source, main)
+                git(source, "merge-base", "--is-ancestor", installed, version)
+            git(source, "merge-base", "--is-ancestor", version, main)
             provenance = "canonical_main_verified_git_objects"
     if expected_revision is not None and expected_revision != version:
         raise ValueError("METHODOLOGY_VERSION_MISMATCH")
-    documents = [agents] + [document(kit, CANONICAL, version, path) for path in paths]
+    if canonical:
+        agents = document(source, CANONICAL, version, "AGENTS.md")
+    documents = [agents] + [document(source, CANONICAL, version, path) for path in paths]
+    if source != kit and canonical_checkout() != source:
+        raise PermissionError("DENIED")
     result = {"complete": True, "methodology_revision": version,
               "installed_revision": installed, "documents": documents,
               "provenance": provenance}
@@ -144,8 +177,9 @@ def installed_receipt():
     return receipt
 
 
-def installed_context(project_config, repository, workflow, skills, templates, expected_revision=None, *, integrated_head=None):
+def installed_context(project_config, repository, workflow, skills, templates, expected_revision=None, *,
+                      integrated_head=None, canonical_checkout=None):
     receipt = installed_receipt()
     return build_context(Path(sys.prefix).parents[1], receipt["sha"], project_config.parent.parent,
                          repository, workflow, skills, templates, expected_revision=expected_revision,
-                         integrated_head=integrated_head)
+                         integrated_head=integrated_head, canonical_checkout=canonical_checkout)

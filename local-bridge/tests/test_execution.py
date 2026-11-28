@@ -25,7 +25,6 @@ class ValidationTests(unittest.TestCase):
 
     def test_direct_command_stops_on_revocation(self):
         import sys
-        import time
         from project_os_bridge.execution import _command
         with tempfile.TemporaryDirectory() as folder:
             calls = []
@@ -34,7 +33,17 @@ class ValidationTests(unittest.TestCase):
                 return len(calls) <= 2
             code, clean = _command((sys.executable, "-c", "import time; time.sleep(60)"),
                                    Path(folder), {"PATH": "/usr/bin:/bin"},
-                                   time.monotonic() + 10, enabled=enabled)
+                                   enabled=enabled)
             self.assertEqual(code, 130)
             self.assertTrue(clean)
             self.assertGreaterEqual(len(calls), 3)
+
+    def test_direct_command_has_no_wall_clock_deadline(self):
+        import sys
+        from inspect import signature
+        from project_os_bridge.execution import _command
+        self.assertNotIn("deadline", signature(_command).parameters)
+        with tempfile.TemporaryDirectory() as folder:
+            code, clean = _command((sys.executable, "-c", "import time; time.sleep(0.05)"),
+                                   Path(folder), {"PATH": "/usr/bin:/bin"})
+            self.assertEqual((code, clean), (0, True))
