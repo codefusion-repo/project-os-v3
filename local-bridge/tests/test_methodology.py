@@ -151,3 +151,33 @@ class MethodologyTests(unittest.TestCase):
             build_context(self.kit, self.installed, self.project, CANONICAL,
                           "implement", [], [], expected_revision=integrated,
                           integrated_head=denied)
+
+    def test_newer_pin_from_separate_authorized_canonical_checkout(self):
+        # Two existing fixture roots model installation and development.
+        # Only development has fetched the newly integrated objects.
+        development = self.root / "development"
+        self.init(development, CANONICAL)
+        self.git(development, "fetch", str(self.kit), self.installed)
+        self.git(development, "checkout", "--detach", self.installed)
+        (development / "PROJECT_OS.md").write_text("integrated from development\n")
+        integrated = self.commit(development)
+        (development / "PROJECT_OS.md").write_text("dirty not authoritative\n")
+        (self.project / "AGENTS.md").write_text(
+            "Canonical codefusion-repo/project-os-v3\nProject-OS-Version: " + integrated + "\n")
+        self.commit(self.project)
+        for repository, root in ((CANONICAL, development), ("example/demo", self.project)):
+            result = build_context(self.kit, self.installed, root, repository, "implement", [], [],
+                                   expected_revision=integrated, integrated_head=lambda: integrated,
+                                   canonical_checkout=lambda: development)
+            self.assertEqual(result["installed_revision"], self.installed)
+            self.assertEqual(result["methodology_revision"], integrated)
+            self.assertEqual(result["provenance"], "canonical_main_verified_git_objects")
+            self.assertEqual(next(d["content"] for d in result["documents"]
+                                  if d["path"] == "PROJECT_OS.md"), "integrated from development\n")
+        self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.installed)
+        self.assertEqual((development / "PROJECT_OS.md").read_text(), "dirty not authoritative\n")
+        for alternate, main in ((lambda: self.project, integrated), (lambda: development, self.installed)):
+            with self.assertRaises(ValueError):
+                build_context(self.kit, self.installed, development, CANONICAL, "implement", [], [],
+                              expected_revision=integrated, integrated_head=lambda: main,
+                              canonical_checkout=alternate)

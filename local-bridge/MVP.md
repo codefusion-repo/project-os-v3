@@ -96,7 +96,7 @@ The adopted project declares its toolchain, dependency lock, native/managed layo
 
 La ampliación de [#60](https://github.com/codefusion-repo/project-os-v3/issues/60#issuecomment-7237937388) expone `codex_capabilities` con grants existentes: catálogo visible, capacidad y ventanas observables sanitizadas. Browser puede seleccionar `model` y `reasoning_effort` por Job; se validan nuevamente antes del despacho. Sin parámetros se conservan defaults; el modelo efectivo es desconocido si la ejecución no lo confirma. No se infiere cuota por modelo ni se cambia configuración global.
 
-A later integrated methodology pin does not require runtime installation: verify canonical repository identity, live main ancestry and exact local objects, keeping the installed receipt separate. Selected dirty context exposes worktree and staged diffs under the existing grant. Capability probes and Git fetch use the existing effect reconciliation, with no replay after interruption.
+A later integrated methodology pin does not require runtime installation: verify canonical repository identity, live main ancestry and exact local objects, keeping the installed receipt separate. For missing newer objects, reuse the already authorized canonical development checkout rather than fetching or installing another copy; verify the installed baseline and live main ancestry. Selected dirty context exposes worktree and staged diffs under the existing grant. Capability probes and Git fetch use the existing effect reconciliation, with no replay after interruption.
 
 
 ### Job lifecycle recovery (PR #68, issue #67)
