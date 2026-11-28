@@ -601,6 +601,8 @@ def recover_codex_job(jobs, principal, job_id, *, expected_head, expected_status
             if binding_digest(current_entry, current_root) != request["binding"]:
                 raise PermissionError("DENIED")
             authorize_request(jobs.policy, principal, request, execute=True)
+            if checkout_state(root) != after:
+                raise ValueError("CODEX_RECOVERY_CHECKOUT_CHANGED")
             authorize()
             recovery = {"state": "RECONCILED", "head": expected_head,
                         "branch": after["branch"], "status_sha256": expected_status_sha256,

@@ -25,7 +25,6 @@ class ValidationTests(unittest.TestCase):
 
     def test_direct_command_stops_on_revocation(self):
         import sys
-        import time
         from project_os_bridge.execution import _command
         with tempfile.TemporaryDirectory() as folder:
             calls = []
@@ -41,11 +40,10 @@ class ValidationTests(unittest.TestCase):
 
     def test_direct_command_has_no_wall_clock_deadline(self):
         import sys
-        from unittest.mock import patch
+        from inspect import signature
         from project_os_bridge.execution import _command
+        self.assertNotIn("deadline", signature(_command).parameters)
         with tempfile.TemporaryDirectory() as folder:
-            # Simulated elapsed time exceeds the old budget; real short child completes.
-            with patch("project_os_bridge.execution.time.monotonic", side_effect=[0, 901, 1800]):
-                code, clean = _command((sys.executable, "-c", "import time; time.sleep(0.05)"),
-                                       Path(folder), {"PATH": "/usr/bin:/bin"})
+            code, clean = _command((sys.executable, "-c", "import time; time.sleep(0.05)"),
+                                   Path(folder), {"PATH": "/usr/bin:/bin"})
             self.assertEqual((code, clean), (0, True))

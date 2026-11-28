@@ -24,7 +24,6 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
-import time
 from types import MappingProxyType
 
 from .workspace_profiles import (PROFILES, QA_PROFILES, profile_for, execution_route,

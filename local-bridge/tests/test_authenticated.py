@@ -1536,6 +1536,8 @@ else:
                 self.assertTrue(result.get("isError", False), result)
             recovery_denied(**{**recover_args, "external_effects_reviewed": False})
             recovery_denied(**{**recover_args, "expected_head": "0" * 40})
+            recovery_denied(**{**recover_args, "job_id": "0" * 32})
+            recovery_denied(**{**recover_args, "job_id": second["job_id"]})
             (repo / "additional.txt").write_text("changed\n")
             recovery_denied(**recover_args)
             (repo / "additional.txt").unlink()
