@@ -396,9 +396,9 @@ def execute_turn(executable, root, env, task, expected_sha, enabled):
     finally:
         if child is not None:
             clean = child.stop()
-    # A failed turn is not an active process. Keep the effect fence until the
-    # orchestrator reconciles authorized external actions; checkout evidence is
-    # collected independently by run_codex. Never replay an ambiguous turn.
+    # A failed turn does not prove its authorized remote actions succeeded.
+    # Local process ownership and checkout identity are verified separately.
+    # Browser reviews remote outcomes before continuing; never replay blindly.
     verified = started and clean and complete and not failed and code == 0
     reason = None if verified else ("CODEX_EFFECT_UNCERTAIN" if not clean else
                                     failure or "CODEX_TURN_FAILED")
@@ -477,9 +477,18 @@ def run_codex(root, env, request, *, enabled):
         dispatch_task["branch"] = target
         dispatch_sha = base
     if not enabled():
-        # A branch switch is already a local effect; keep its evidence and
-        # require reconciliation if authorization was revoked after preparation.
-        return {**result, "executor": "blocked", "effects_reconciled": "prepared" not in result,
+        # No implementation was dispatched. A verified branch preparation
+        # is not an uncertain external effect and must not strand the worker.
+        if "prepared" in result:
+            try:
+                if checkout_state(root) != result["prepared"]:
+                    raise ValueError("CODEX_CHECKOUT_CHANGED")
+            except (OSError, ValueError):
+                return {**result, "executor": "blocked", "effects_reconciled": False,
+                        "reason": "CODEX_CHECKOUT_CHANGED"}
+            result["after"] = result["prepared"]
+            result["checkout_verified"] = True
+        return {**result, "executor": "blocked", "effects_reconciled": True,
                 "reason": "CODEX_AUTHORIZATION_REVOKED"}
     result["requested_model"] = task.get("model")
     result["effective_model"] = None
@@ -501,4 +510,14 @@ def run_codex(root, env, request, *, enabled):
     except (OSError, ValueError):
         result.update(effects_reconciled=False, exit_code=125, reason="CODEX_CHECKOUT_UNCERTAIN",
                       agent_message=None)
+    # The durable worker fence represents local ownership, not success of an
+    # arbitrary agent turn. Release it only when the child owner proved all
+    # descendants gone and the expected checkout/ancestry was verified.
+    result["local_execution_released"] = (
+        result.get("started") is True and result.get("cleanup_verified") is True
+        and result.get("process_group_stopped") is True
+        and result.get("descendants_stopped") is True
+        and result["checkout_verified"] is True)
+    result["external_review_required"] = (
+        result.get("started") is True and result.get("effects_reconciled") is not True)
     return result
