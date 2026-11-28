@@ -99,7 +99,8 @@ def validate_binding(data):
     if not isinstance(profiles, dict):
         raise ValueError("INFISICAL_BINDING_INVALID")
     for profile, keys in profiles.items():
-        if profile == "expo-test" and "private_path" in data and keys and valid_names(keys, PRIVATE_NAME):
+        if (profile == "expo-test" and "private_path" in data and keys
+                and valid_names(keys, PRIVATE_NAME) and not set(keys).intersection(data.get("public_keys", []))):
             continue
         pattern = EXPO_NAME if profile.startswith("expo-") else NAME
         if (profile not in PUBLIC_PROFILES or not keys or not valid_names(keys, pattern)
@@ -195,11 +196,11 @@ class InfisicalClient:
         new = config.get("new_project")
         if new is None:
             body = self.request("GET", PROJECTS + "/" + config["project_id"], missing=missing)
-            entry = body.get("project") if body is not None else None
         else:
-            entry = self.request("GET", PROJECTS + "/slug/" + new["slug"], missing=missing)
-        if entry is None and missing:
+            body = self.request("GET", PROJECTS + "/slug/" + new["slug"], missing=missing)
+        if body is None:
             return None
+        entry = body.get("project") if new is None else body
         if (not isinstance(entry, dict) or entry.get("type") != "secret-manager"
                 or entry.get("orgId") != config["organization_id"]
                 or not matches(UUID, entry.get("id"))):
@@ -288,7 +289,8 @@ class InfisicalClient:
         previous = entry["id"] if entry is not None else None
         if previous is not None:
             found = self.public_entry(project_id, path, name, values=True)
-            if found is None or found["id"] != previous or found.get("secretValueHidden") is not False:
+            if (found is None or found["id"] != previous or found.get("version") != entry.get("version")
+                    or found.get("secretValueHidden") is not False):
                 raise InfisicalError("INFISICAL_PUBLIC_CHANGED")
             if found.get("secretValue") == value:
                 return "present"
@@ -317,7 +319,8 @@ class InfisicalClient:
 
 
 RECONCILABLE = frozenset({"INFISICAL_REJECTED", "INFISICAL_CONFLICT", "INFISICAL_NETWORK",
-                          "INFISICAL_UNAVAILABLE", "INFISICAL_INVALID_RESPONSE"})
+                          "INFISICAL_UNAVAILABLE", "INFISICAL_INVALID_RESPONSE", "INFISICAL_RESPONSE_LIMIT",
+                          "INFISICAL_WRITE_UNCONFIRMED"})
 
 
 def creation_description(new):
@@ -358,6 +361,10 @@ class InfisicalBindings:
             return None
         return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
+    def check_binding(self, project):
+        if self.read().get(project) != self.bindings.get(project):
+            raise InfisicalError("INFISICAL_BINDING_CHANGED")
+
     def access(self, project, check):
         data = self.bindings.get(project)
         if data is None:
@@ -365,8 +372,7 @@ class InfisicalBindings:
 
         def current():
             check()
-            if self.read().get(project) != data:
-                raise InfisicalError("INFISICAL_BINDING_CHANGED")
+            self.check_binding(project)
 
         current()
         return data, current
@@ -396,7 +402,8 @@ class InfisicalBindings:
                 if not explicitly_public(item) or not public_value(value):
                     raise InfisicalError("INFISICAL_PUBLIC_CLASSIFICATION_REQUIRED")
             elif (not isinstance(value, str) or not value or len(value) > 16384
-                  or "\0" in value or "${" in value or re.search(r"[\ud800-\udfff]", value)):
+                  or "\0" in value or "${" in value or re.search(r"[\ud800-\udfff]", value)
+                  or len(value.encode("utf-8")) > 16384):
                 raise InfisicalError("INFISICAL_REQUIRED_CONFIG_INVALID")
             values[name] = value
         current()

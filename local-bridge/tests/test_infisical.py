@@ -70,6 +70,7 @@ class Cloud:
         self.abort_after_write = False
         self.org = ORG
         self.on_list = None
+        self.on_read_value = None
         self.transport = httpx.MockTransport(self.handle)
 
     def set_entry(self, path, name, value, *, public=False):
@@ -124,6 +125,8 @@ class Cloud:
                 entries = [response(entry) for key, entry in self.entries.items() if key[0] == folder]
                 return httpx.Response(200, json={"secrets": entries, "upstream": PRIVATE})
             entry = self.entries.get((folder, path.rsplit("/", 1)[1]))
+            if entry and values and self.on_read_value is not None:
+                self.on_read_value(entry)
             return httpx.Response(200, json={"secret": response(entry)}) if entry else httpx.Response(404)
         name = path.rsplit("/", 1)[1]
         if method == "POST":
@@ -182,7 +185,8 @@ class InfisicalTests(unittest.TestCase):
             with self.subTest(profile=profile), self.assertRaisesRegex(ValueError, "INFISICAL_BINDING_INVALID"):
                 validate_binding({**config(), "profiles": {profile: [key]}})
         for change in ({"region": "https://other.invalid"}, {"environment": "prod"},
-                       {"public_path": "/test"}, {"private_path": "/../other"}, {"reader": "../other"}):
+                       {"public_path": "/test"}, {"private_path": "/../other"},
+                       {"reader": "../other"}, {"public_keys": [PUBLIC_KEY, PRIVATE_KEY]}):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "INFISICAL_BINDING_INVALID"):
                 validate_binding({**config(), **change})
         enroll(self.root, config())
@@ -265,6 +269,11 @@ class InfisicalTests(unittest.TestCase):
         del self.cloud.entries["/public", PUBLIC_KEY]
         self.assertEqual(set_public("one"), {"project": "demo", "status": "created"})
         self.assertEqual(set_public("one"), {"project": "demo", "status": "present"})
+        self.cloud.on_read_value = lambda entry: entry.update(version=2)
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_PUBLIC_CHANGED"):
+            set_public("two")
+        self.cloud.on_read_value = None
+        self.assertEqual(self.cloud.methods("PATCH", endpoint), 0)
         self.assertEqual(set_public("two"), {"project": "demo", "status": "updated"})
         self.cloud.abort_after_write = True
         answer = set_public("three")
@@ -312,7 +321,8 @@ class InfisicalTests(unittest.TestCase):
         self.assertNotEqual(backend.identities(), WorkspaceWSL(routes, qa_plans=plans).identities())
         calls = []
 
-        def command(argv, cwd, env, deadline, **kwargs):
+        def command(argv, cwd, env, *, enabled):
+            self.assertTrue(enabled())
             calls.append((argv, env))
             if "prebuild" in argv:
                 (workspace / "android").mkdir()
@@ -395,8 +405,8 @@ class InfisicalTests(unittest.TestCase):
         npm = tools / "npm"
         npm.write_text("#!/bin/sh\ncase \"$1\" in\n"
                        "ci) test -z \"${APP_TEST_TOKEN+x}${APP_TEST_EXTRA+x}\";;\n"
-                       "run) printf '%s' \"$APP_TEST_TOKEN\"; printf '%s' \"$APP_TEST_TOKEN\" >&2;"
-                       " test \"$#\" -eq 2 && test \"$2\" = test && test -n \"$APP_TEST_TOKEN\""
+                       "--ignore-scripts) printf '%s' \"$APP_TEST_TOKEN\"; printf '%s' \"$APP_TEST_TOKEN\" >&2;"
+                       " test \"$#\" -eq 3 && test \"$2\" = run && test \"$3\" = test && test -n \"$APP_TEST_TOKEN\""
                        " && test -z \"${APP_TEST_EXTRA+x}\""
                        " && case \"$APP_TEST_TOKEN\" in *fresh*) exit 0;; *) exit 19;; esac;;\n"
                        "*) exit 99;;\nesac\n")
@@ -408,7 +418,8 @@ class InfisicalTests(unittest.TestCase):
         write_private(grants, {"demo": ops})
         write_private(state / SUPERVISED_EXECUTION, {"demo": {"expo-test": {"toolchain": {
             "PATH": str(tools) + ":/usr/bin:/bin"}}}})
-        enroll(state, {**config(), "profiles": {"expo-test": [PRIVATE_KEY]}})
+        binding = {**config(), "profiles": {"expo-test": [PRIVATE_KEY]}}
+        enroll(state, binding)
         verifier = SimpleNamespace(state_dir=state, enabled=lambda: True, subject="operator")
         policy = SupervisedWorkspacePolicy(verifier, [])
         policy.infisical.transport = self.cloud.transport
@@ -420,6 +431,7 @@ class InfisicalTests(unittest.TestCase):
             args = (jobs, "operator", "demo", sha, "expo-test", key)
             preview = submit_workspace(*args, backend=backend, preview=True, **kwargs)
             self.assertTrue(preview["infisical_at_execution"])
+            self.assertEqual(preview["commands"][-1]["argv"], ["npm", "--ignore-scripts", "run", "test"])
             self.assert_safe(preview)
             return submit_workspace(*args, backend=backend, operation_sha256=preview["operation_sha256"], **kwargs)
 
@@ -439,6 +451,19 @@ class InfisicalTests(unittest.TestCase):
             self.assertFalse(list(snapshot.glob(".env*")))
             self.assertTrue(all(PRIVATE.encode() not in path.read_bytes() for path in snapshot.rglob("*") if path.is_file()))
         self.assertNotIn(PRIVATE.encode(), jobs.db.read_bytes())
+
+        retargeted = submit("retargeted")
+        before = list(self.cloud.calls)
+        write_private(state / BINDINGS, {"demo": {**binding, "private_path": "/different"}})
+        run_pending(jobs, workspace_backend=backend)
+        result = jobs.evidence("operator", retargeted)
+        self.assertEqual(result["state"], "BLOCKED")
+        self.assert_safe(result)
+        self.assertEqual(self.cloud.calls, before)
+        self.assertEqual(jobs.pending_effects(), [])
+        with self.assertRaisesRegex(InfisicalError, "^INFISICAL_BINDING_CHANGED$"):
+            submit("after-retarget")
+        write_private(state / BINDINGS, {"demo": binding})
 
         revoked = submit("revoked")
         write_private(grants, {"demo": ops[:-1]})
