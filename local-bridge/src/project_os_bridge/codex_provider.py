@@ -134,11 +134,14 @@ class _Child:
         self.process.stdin.flush()
 
     def event(self, deadline, enabled):
+        # A deadline bounds RPC probes, not a durable implementation turn.
         with selectors.DefaultSelector() as selector:
             selector.register(self.process.stdout, selectors.EVENT_READ)
             while True:
-                if not enabled() or time.monotonic() >= deadline:
-                    raise TimeoutError("CODEX_STOPPED_OR_TIMEOUT")
+                if not enabled():
+                    raise TimeoutError("CODEX_STOPPED")
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("CODEX_RPC_TIMEOUT")
                 if b"\n" in self.pending:
                     raw, self.pending = self.pending.split(b"\n", 1)
                     if len(raw) > MAX_LINE:
@@ -151,7 +154,8 @@ class _Child:
                     if self.pending:
                         raise ValueError("CODEX_PROTOCOL_INVALID")
                     return None
-                if not selector.select(timeout=min(0.25, max(0, deadline-time.monotonic()))):
+                interval = 0.25 if deadline is None else min(0.25, max(0, deadline-time.monotonic()))
+                if not selector.select(timeout=interval):
                     continue
                 chunk = os.read(self.process.stdout.fileno(), 65536)
                 if not chunk:
@@ -159,7 +163,8 @@ class _Child:
                     continue
                 self.total += len(chunk)
                 self.pending += chunk
-                if self.total > MAX_STREAM or (len(self.pending) > MAX_LINE and b"\n" not in self.pending):
+                if ((deadline is not None and self.total > MAX_STREAM)
+                        or (len(self.pending) > MAX_LINE and b"\n" not in self.pending)):
                     raise ValueError("CODEX_STREAM_LIMIT")
 
     def response(self, request_id, deadline, enabled):
@@ -329,6 +334,7 @@ def execute_turn(executable, root, env, task, expected_sha, enabled):
     message = None
     command_results = []
     code = 125
+    failure = None
     task_text = (
         "Project OS implementation task. Follow the repository AGENTS.md and its pinned "
         "methodology. Work only in this existing checkout, entering on branch " + task["branch"] +
@@ -362,9 +368,9 @@ def execute_turn(executable, root, env, task, expected_sha, enabled):
                 argv += ["--config", "model_reasoning_effort=" + json.dumps(task["reasoning_effort"])]
             child = _Child(argv + ["-"], root, env, stdin=prompt)
             started = True
-            deadline = time.monotonic() + 900
+            # The worker owns the turn; MCP wait expiration never controls it.
             while True:
-                event = child.event(deadline, enabled)
+                event = child.event(None, enabled)
                 if event is None:
                     break
                 kind = event.get("type")
@@ -381,18 +387,25 @@ def execute_turn(executable, root, env, task, expected_sha, enabled):
                         if type(value) is int and len(command_results) < 128:
                             command_results.append(value)
             code = child.process.wait(timeout=5)
+    except TimeoutError:
+        failed = True
+        failure = "CODEX_STOPPED"
     except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
         failed = True
+        failure = "CODEX_PROTOCOL_OR_PROCESS_FAILED"
     finally:
         if child is not None:
             clean = child.stop()
-    # A failed/ambiguous agent turn can already have changed files or external state.
-    # Even if the group stopped, hold the existing reconciliation fence.
+    # A failed turn is not an active process. Keep the effect fence until the
+    # orchestrator reconciles authorized external actions; checkout evidence is
+    # collected independently by run_codex. Never replay an ambiguous turn.
     verified = started and clean and complete and not failed and code == 0
-    return {"started": started, "exit_code": code if verified else 125,
+    reason = None if verified else ("CODEX_EFFECT_UNCERTAIN" if not clean else
+                                    failure or "CODEX_TURN_FAILED")
+    return {"started": started, "exit_code": code if verified or code != 0 else 125,
             "cleanup_verified": clean, "effects_reconciled": verified,
             "process_group_stopped": clean, "descendants_stopped": clean,
-            "turn_completed": complete, "reason": None if verified else "CODEX_EFFECT_UNCERTAIN",
+            "turn_completed": complete, "reason": reason,
             "agent_message": message if verified else None,
             "command_exit_codes": command_results if verified else []}
 

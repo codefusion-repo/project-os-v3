@@ -24,7 +24,6 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
-import time
 from types import MappingProxyType
 
 from .workspace_profiles import (PROFILES, QA_PROFILES, profile_for, execution_route,
@@ -62,12 +61,9 @@ def _group_exists(pid):
         return False
 
 
-def _command(argv, cwd, env, deadline, *, enabled=lambda: True):
+def _command(argv, cwd, env, *, enabled=lambda: True):
     if not enabled():
         return 130, True
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return 124, True
     executable = (cwd / argv[0] if argv[0].startswith("./")
                   else shutil.which(argv[0], path=env["PATH"]))
     if executable is None:
@@ -78,13 +74,12 @@ def _command(argv, cwd, env, deadline, *, enabled=lambda: True):
                                umask=0o077)
     stopped = False
     while True:
-        remaining = deadline - time.monotonic()
-        if not enabled() or remaining <= 0:
+        if not enabled():
             stopped = True
-            code = 124 if remaining <= 0 else 130
+            code = 130
             break
         try:
-            code = process.wait(timeout=min(remaining, 0.5))
+            code = process.wait(timeout=0.5)
             break
         except subprocess.TimeoutExpired:
             continue
@@ -244,7 +239,6 @@ class WorkspaceWSL:
         result = {"execution_id": identity, "execution_environment": "wsl-direct",
                   "workspace_sha256": snapshot["workspace_sha256"],
                   "lock_sha256": before, "cleanup_verified": True}
-        deadline = time.monotonic() + 900
         for index, (command, cwd) in enumerate(steps):
             result["step"] = "dependencies" if index == 0 else "native_generation" if index < len(steps) - 1 else "profile"
             if index == 1 and plan is not None and plan.native.startswith("managed-") and (workspace / "android").exists():
@@ -252,7 +246,7 @@ class WorkspaceWSL:
             if not cwd.is_dir():
                 return {**result, "exit_code": 125, "reason": "PROFILE_LAYOUT_UNAVAILABLE"}
             try:
-                code, clean = _command(command, cwd, env, deadline, enabled=enabled)
+                code, clean = _command(command, cwd, env, enabled=enabled)
             except OSError:
                 return {**result, "cleanup_verified": False, "reason": "EXECUTION_UNCERTAIN"}
             if not clean:
@@ -265,7 +259,7 @@ class WorkspaceWSL:
                 return {**result, "exit_code": 125, "reason": "LOCKFILE_CHANGED"}
             if code != 0:
                 return {**result, "exit_code": code, "reason": {130: "EXECUTION_STOPPED",
-                        124: "EXECUTION_TIMEOUT_OR_EXIT_124", 127: "EXECUTABLE_UNAVAILABLE_OR_EXIT_127",
+                        124: "COMMAND_EXIT_124", 127: "EXECUTABLE_UNAVAILABLE_OR_EXIT_127",
                         125: "PROCESS_GROUP_REMAINED_OR_EXIT_125"}.get(code, "COMMAND_FAILED")}
         if not enabled():
             return {**result, "exit_code": 130, "reason": "EXECUTION_STOPPED"}

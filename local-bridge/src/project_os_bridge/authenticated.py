@@ -410,6 +410,31 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                         raise ValueError("CODEX_SUBMISSION_FAILED") from None
                 return await asyncio.to_thread(submit)
 
+        if supervised_workspace and workspace_backend is not None:
+            @mcp.tool(annotations=write)
+            async def recover_codex_job(job_id: StrictStr, expected_head: StrictStr,
+                                        expected_status_sha256: StrictStr,
+                                        external_effects_reviewed: StrictBool) -> dict:
+                """Reconcile a terminal Codex Job after reviewing authorized remote effects.
+                Verify durable child cleanup and unchanged checkout; never replay or edit files."""
+                from .workspace_jobs import recover_codex_job as recover
+                actor = principal()
+                token = get_access_token()
+                def check():
+                    if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
+                        raise PermissionError("DENIED")
+                def run():
+                    try:
+                        return recover(jobs, actor, job_id, expected_head=expected_head,
+                                       expected_status_sha256=expected_status_sha256,
+                                       external_effects_reviewed=external_effects_reviewed,
+                                       authorize=check)
+                    except PermissionError:
+                        raise PermissionError("DENIED") from None
+                    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                        raise ValueError("CODEX_RECOVERY_UNAVAILABLE") from None
+                return await asyncio.to_thread(run)
+
         @mcp.tool(annotations=read)
         async def workspace_git_status(project: StrictStr, expected_sha: StrictStr) -> dict:
             """Inspect checkout identity, dirty evidence, SHA presence and recent commit IDs."""
