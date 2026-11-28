@@ -1403,6 +1403,10 @@ elif sys.argv[1:] in (["--ask-for-approval", "never", "exec", "--json", "-"],
                      ["--ask-for-approval", "never", "exec", "--json", "--model", "fixture-model", "--config", 'model_reasoning_effort="high"', "-"]):
     prompt = sys.stdin.read()
     assert "Fixture implementation" in prompt
+    if "Fixture recoverable failure" in prompt:
+        Path("partial.txt").write_text("partial\n")
+        emit({"type": "turn.failed"})
+        sys.exit(2)
     if "work/authorized" in prompt:
         subprocess.run(["git", "switch", "-c", "work/authorized"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         Path("next.txt").write_text("next\n")
@@ -1516,6 +1520,37 @@ else:
             self.assertEqual((repo / "untracked.txt").read_text(), "keep\n")
             self.assertEqual((repo / "AGENTS.md").read_text(), "Fixture implementation complete\n")
             self.assertEqual(jobs.pending_effects(), [])
+            failed_args = {**args, "branch": "work/authorized", "request_key": "recoverable",
+                           "prompt": "Fixture implementation; Fixture recoverable failure"}
+            failed = payload("submit_codex_job", **failed_args)
+            run_pending(jobs, workspace_backend=backend, enabled=verifier.enabled)
+            failed_evidence = payload("get_job_evidence", job_id=failed["job_id"])
+            self.assertEqual(failed_evidence["state"], "BLOCKED")
+            observed = failed_evidence["result"]["execution"]["after"]
+            self.assertEqual(len(jobs.pending_effects()), 1)
+            recover_args = {"job_id": failed["job_id"], "expected_head": observed["head"],
+                            "expected_status_sha256": observed["status_sha256"],
+                            "external_effects_reviewed": True}
+            def recovery_denied(**kwargs):
+                result = call("tools/call", {"name": "recover_codex_job", "arguments": kwargs})
+                self.assertTrue(result.get("isError", False), result)
+            recovery_denied(**{**recover_args, "external_effects_reviewed": False})
+            recovery_denied(**{**recover_args, "expected_head": "0" * 40})
+            (repo / "additional.txt").write_text("changed\n")
+            recovery_denied(**recover_args)
+            (repo / "additional.txt").unlink()
+            grants.write_text(json.dumps({"demo": [op for op in ops if op != "codex-implement"]}))
+            recovery_denied(**recover_args)
+            grants.write_text(json.dumps({"demo": ops}))
+            recovered = payload("recover_codex_job", **recover_args)
+            self.assertEqual(recovered["state"], "RECONCILED")
+            self.assertEqual(recovered, payload("recover_codex_job", **recover_args))
+            self.assertEqual(jobs.pending_effects(), [])
+            self.assertEqual((repo / "partial.txt").read_text(), "partial\n")
+            after_recovery = payload("get_job_evidence", job_id=failed["job_id"])
+            self.assertEqual(after_recovery["state"], "BLOCKED")
+            self.assertEqual(after_recovery["events"], failed_evidence["events"])
+            self.assertEqual(after_recovery["result"]["codex_recovery"], recovered)
             grants.write_text(json.dumps({"demo": [op for op in ops if op != "codex-implement"]}))
             self.assertEqual(payload("submit_codex_job", **args)["executor"], "blocked")
 
