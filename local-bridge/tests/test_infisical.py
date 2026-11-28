@@ -1,0 +1,452 @@
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import httpx
+
+from project_os_bridge.core import Jobs
+from project_os_bridge.execution import WorkspaceWSL
+from project_os_bridge.infisical import (
+    BINDINGS, CREATE, ENROLL, PUBLIC_MARKER, READ, USE, WRITE, InfisicalBindings,
+    InfisicalError, creation_description, validate_binding,
+)
+from project_os_bridge.worker import run_pending
+from project_os_bridge.workspace_jobs import (
+    SUPERVISED_EXECUTION, SUPERVISED_GRANTS, SupervisedWorkspacePolicy,
+    load_supervised_workspace_backend, require_workspace_job, submit_workspace,
+)
+
+ORG = "10000000-0000-4000-8000-000000000000"
+PROJECT = "20000000-0000-4000-8000-000000000000"
+ENTRY = "30000000-0000-4000-8000-000000000000"
+REGISTRATION = "40000000-0000-4000-8000-000000000000"
+NEW = {"slug": "sandbox-qa", "name": "Sandbox QA", "registration": REGISTRATION}
+PRIVATE = "synthetic-private-fixture"
+BOOTSTRAP = "synthetic-auth-fixture"
+BEARER = "synthetic-bearer-fixture"
+PUBLIC_KEY = "EXPO_PUBLIC_API_ORIGIN"
+PRIVATE_KEY = "APP_TEST_TOKEN"
+OPS = [USE, READ, ENROLL, CREATE, WRITE]
+
+
+def config():
+    return {"region": "eu", "organization_id": ORG, "organization_slug": "synthetic",
+            "project_id": PROJECT, "environment": "dev", "reader": "reader", "writer": "writer",
+            "public_keys": [PUBLIC_KEY], "public_path": "/public", "private_path": "/test",
+            "profiles": {"flutter-test": [PUBLIC_KEY], "expo-apk-qa": [PUBLIC_KEY],
+                         "expo-test": [PRIVATE_KEY]}}
+
+
+def write_private(path, content):
+    path.touch(mode=0o600, exist_ok=True)
+    path.write_text(json.dumps(content))
+
+
+def enroll(root, binding):
+    identities = root / "infisical-identities"
+    identities.mkdir(mode=0o700, exist_ok=True)
+    for role in ("reader", "writer", "creator"):
+        write_private(identities / (role + ".json"), {"clientId": role, "clientSecret": BOOTSTRAP})
+    write_private(root / BINDINGS, {"demo": binding})
+
+
+class Cloud:
+    def __init__(self):
+        self.calls = []
+        self.project = {"id": PROJECT, "orgId": ORG, "type": "secret-manager",
+                        "slug": NEW["slug"], "name": NEW["name"],
+                        "description": creation_description(NEW),
+                        "environments": [{"slug": "dev"}, {"slug": "staging"}, {"slug": "prod"}]}
+        self.entries = {}
+        self.set_entry("/public", PUBLIC_KEY, "https://example.invalid", public=True)
+        self.set_entry("/test", PRIVATE_KEY, PRIVATE)
+        self.login_code = 200
+        self.project_code = 200
+        self.ttl = 300
+        self.abort_after_write = False
+        self.org = ORG
+        self.on_list = None
+        self.transport = httpx.MockTransport(self.handle)
+
+    def set_entry(self, path, name, value, *, public=False):
+        self.entries[path, name] = {
+            "id": ENTRY, "secretKey": name, "secretValue": value, "version": 1,
+            "secretMetadata": [PUBLIC_MARKER] if public else [], "secretValueHidden": False,
+            "workspace": PROJECT, "environment": "dev", "type": "shared", "secretPath": path,
+        }
+
+    def handle(self, req):
+        method, path, params = req.method, req.url.path, req.url.params
+        payload = json.loads(req.content) if req.content else {}
+        assert req.url.scheme == "https" and req.url.host == "eu.infisical.com"
+        self.calls.append((method, path, dict(params), payload.get("clientId")))
+        if path == "/api/v1/auth/universal-auth/login":
+            assert "authorization" not in req.headers
+            assert payload["clientSecret"] == BOOTSTRAP and payload["organizationSlug"] == "synthetic"
+            return httpx.Response(self.login_code, headers={"Retry-After": "17"}, json={
+                "accessToken": BEARER, "tokenType": "Bearer", "expiresIn": self.ttl, "upstream": PRIVATE})
+        assert req.headers["Authorization"] == "Bearer " + BEARER
+        if path == "/api/v1/identities/details":
+            return httpx.Response(200, json={"identityDetails": {
+                "organization": {"id": self.org, "slug": "synthetic"}}})
+        if path == "/api/v1/projects" and method == "POST":
+            assert payload == {"projectName": NEW["name"], "slug": NEW["slug"],
+                               "projectDescription": creation_description(NEW), "type": "secret-manager"}
+            self.project = Cloud().project
+            if self.abort_after_write:
+                raise httpx.ReadTimeout(PRIVATE)
+            return httpx.Response(200, json={"project": self.project})
+        if path in ("/api/v1/projects/" + PROJECT, "/api/v1/projects/slug/" + NEW["slug"]):
+            if self.project is None:
+                return httpx.Response(404)
+            return httpx.Response(self.project_code,
+                                  json=self.project if "/slug/" in path else {"project": self.project})
+        assert path.startswith("/api/v4/secrets")
+        target = params if method == "GET" else payload
+        assert target["projectId"] == PROJECT and target["environment"] == "dev"
+        folder = target["secretPath"]
+        if method == "GET":
+            assert params["includeImports"] == "false" and params["expandSecretReferences"] == "false"
+            values = params["viewSecretValue"] == "true"
+
+            def response(entry):
+                return {**entry, "secretValue": entry["secretValue"] if values else "",
+                        "secretValueHidden": not values or entry["secretValueHidden"]}
+
+            if path == "/api/v4/secrets":
+                assert params["recursive"] == params["includePersonalOverrides"] == "false"
+                if self.on_list is not None:
+                    self.on_list()
+                entries = [response(entry) for key, entry in self.entries.items() if key[0] == folder]
+                return httpx.Response(200, json={"secrets": entries, "upstream": PRIVATE})
+            entry = self.entries.get((folder, path.rsplit("/", 1)[1]))
+            return httpx.Response(200, json={"secret": response(entry)}) if entry else httpx.Response(404)
+        name = path.rsplit("/", 1)[1]
+        if method == "POST":
+            assert payload["secretMetadata"] == [PUBLIC_MARKER] and (folder, name) not in self.entries
+            self.set_entry(folder, name, payload["secretValue"], public=True)
+        elif method == "PATCH":
+            assert "secretMetadata" not in payload and self.entries[folder, name]["secretMetadata"] == [PUBLIC_MARKER]
+            self.entries[folder, name]["secretValue"] = payload["secretValue"]
+        else:
+            raise AssertionError("Unexpected REST method")
+        if self.abort_after_write:
+            raise httpx.ReadTimeout(PRIVATE)
+        return httpx.Response(200, json={"secret": self.entries[folder, name]})
+
+    def methods(self, method, path):
+        return sum(call[:2] == (method, path) for call in self.calls)
+
+
+class InfisicalTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.cloud = Cloud()
+
+    def bindings(self, binding=None, *, root=None):
+        root = root or self.root
+        enroll(root, binding if binding is not None else config())
+        return InfisicalBindings(root, {"demo": OPS}, transport=self.cloud.transport)
+
+    def assert_safe(self, payload):
+        raw = json.dumps(payload)
+        for value in (PRIVATE, BOOTSTRAP, BEARER, str(self.root)):
+            self.assertNotIn(value, raw)
+
+    def test_metadata_and_enrollment_are_scoped_and_read_only(self):
+        bindings = self.bindings()
+        with self.assertRaisesRegex(InfisicalError, "^INFISICAL_NOT_ENROLLED$"):
+            bindings.inspect("elsewhere", lambda: None)
+        self.assertEqual(self.cloud.calls, [])
+        first = bindings.inspect("demo", lambda: None)
+        self.assertEqual(first, {"project": "demo", "environment": "dev", "status": "verified",
+                                 "public_names": [PUBLIC_KEY], "private_names": [PRIVATE_KEY]})
+        self.assert_safe(first)
+        for _ in range(2):
+            self.assertEqual(bindings.inspect("demo", lambda: None, names=False),
+                             {"project": "demo", "environment": "dev", "status": "verified"})
+        secret_calls = [params for _, path, params, _ in self.cloud.calls if path == "/api/v4/secrets"]
+        self.assertEqual(len(secret_calls), 6)
+        self.assertTrue(all(p["viewSecretValue"] == "false" for p in secret_calls))
+        self.assertEqual({call[0] for call in self.cloud.calls}, {"GET", "POST"})
+
+    def test_binding_denies_control_and_agent_session_and_requires_grant(self):
+        for profile, key in (("expo-test", "PATH"), ("expo-apk-qa", PRIVATE_KEY),
+                             ("codex-implement", PUBLIC_KEY), ("expo-typecheck", PUBLIC_KEY)):
+            with self.subTest(profile=profile), self.assertRaisesRegex(ValueError, "INFISICAL_BINDING_INVALID"):
+                validate_binding({**config(), "profiles": {profile: [key]}})
+        for change in ({"region": "https://other.invalid"}, {"environment": "prod"},
+                       {"public_path": "/test"}, {"private_path": "/../other"}, {"reader": "../other"}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "INFISICAL_BINDING_INVALID"):
+                validate_binding({**config(), **change})
+        enroll(self.root, config())
+        with self.assertRaisesRegex(ValueError, "INFISICAL_BINDING_INVALID"):
+            InfisicalBindings(self.root, {"demo": [READ]})
+        with self.assertRaisesRegex(ValueError, "INFISICAL_PROFILE_UNAVAILABLE"):
+            WorkspaceWSL({"demo:expo-test": {"PATH": "/usr/bin:/bin"}}, infisical=self.bindings())
+
+    def test_provider_faults_and_revocation_fail_without_old_values(self):
+        bindings = self.bindings()
+        values = lambda: bindings.job_values("demo", "expo-test", lambda: True)
+        self.assertEqual(values(), {PRIVATE_KEY: PRIVATE})
+        for code, reason in ((401, "AUTH_REQUIRED"), (403, "DENIED"), (429, "RATE_LIMIT"), (502, "UNAVAILABLE"),
+                             (307, "INVALID_RESPONSE")):
+            self.cloud.login_code = code
+            with self.subTest(code=code), self.assertRaisesRegex(InfisicalError, "^INFISICAL_" + reason + "$") as error:
+                values()
+            self.assert_safe(error.exception.evidence())
+            if code == 429:
+                self.assertEqual(error.exception.evidence()["retry_after_seconds"], 17)
+        self.cloud.login_code = 200
+        self.cloud.project_code = 403
+        with self.assertRaisesRegex(InfisicalError, "^INFISICAL_DENIED$"):
+            values()
+        self.cloud.project_code = 200
+        self.cloud.ttl = 0.00001
+        with self.assertRaisesRegex(InfisicalError, "^INFISICAL_TOKEN_EXPIRED$"):
+            values()
+        self.cloud.ttl = 300
+        def network_failure():
+            raise httpx.ReadTimeout(PRIVATE)
+        self.cloud.on_list = network_failure
+        with self.assertRaisesRegex(InfisicalError, "^INFISICAL_NETWORK$") as error:
+            values()
+        self.assert_safe(error.exception.evidence())
+        self.cloud.on_list = None
+        self.cloud.entries["/test", PRIVATE_KEY]["secretValueHidden"] = True
+        with self.assertRaisesRegex(InfisicalError, "^INFISICAL_REQUIRED_CONFIG_UNAVAILABLE$"):
+            values()
+        self.cloud.entries["/test", PRIVATE_KEY]["secretValueHidden"] = False
+        self.cloud.entries["/test", PRIVATE_KEY]["workspace"] = ORG
+        with self.assertRaisesRegex(InfisicalError, "^INFISICAL_INVALID_RESPONSE$"):
+            values()
+        credential = self.root / "infisical-identities/reader.json"
+        credential.chmod(0o644)
+        with self.assertRaisesRegex(InfisicalError, "^INFISICAL_CREDENTIAL_UNAVAILABLE$"):
+            values()
+        credential.chmod(0o600)
+        write_private(self.root / BINDINGS, {"demo": {**config(), "environment": "staging"}})
+        with self.assertRaisesRegex(InfisicalError, "^INFISICAL_BINDING_CHANGED$"):
+            values()
+
+    def test_revocation_during_fetch_drops_values(self):
+        bindings = self.bindings()
+        active = True
+
+        def revoke():
+            nonlocal active
+            active = False
+
+        self.cloud.on_list = revoke
+        with self.assertRaisesRegex(InfisicalError, "^INFISICAL_AUTHORIZATION_REVOKED$"):
+            bindings.job_values("demo", "expo-test", lambda: active)
+
+    def test_public_write_requires_allowed_key_and_classification(self):
+        bindings = self.bindings()
+        endpoint = "/api/v4/secrets/" + PUBLIC_KEY
+        set_public = lambda value: bindings.write_public("demo", PUBLIC_KEY, value, lambda: None)
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_PUBLIC_INPUT_DENIED"):
+            bindings.write_public("demo", PRIVATE_KEY, "some-public-value", lambda: None)
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_PUBLIC_INPUT_DENIED"):
+            set_public("${dev.test.APP_TEST_TOKEN}")
+        self.assertEqual(self.cloud.calls, [])
+        self.cloud.set_entry("/public", PUBLIC_KEY, PRIVATE)
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_PUBLIC_CLASSIFICATION_REQUIRED"):
+            set_public("one")
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_PUBLIC_CLASSIFICATION_REQUIRED"):
+            bindings.job_values("demo", "flutter-test", lambda: True)
+        self.assertEqual(self.cloud.methods("PATCH", endpoint), 0)
+        del self.cloud.entries["/public", PUBLIC_KEY]
+        self.assertEqual(set_public("one"), {"project": "demo", "status": "created"})
+        self.assertEqual(set_public("one"), {"project": "demo", "status": "present"})
+        self.assertEqual(set_public("two"), {"project": "demo", "status": "updated"})
+        self.cloud.abort_after_write = True
+        answer = set_public("three")
+        self.assertEqual(answer, {"project": "demo", "status": "reconciled"})
+        self.assert_safe(answer)
+        self.assertNotIn("three", json.dumps(answer))
+        self.assertEqual(set_public("three")["status"], "present")
+        self.assertEqual(self.cloud.methods("POST", endpoint), 1)
+        self.assertEqual(self.cloud.methods("PATCH", endpoint), 2)
+        self.assertTrue(any(call[3] == "writer" for call in self.cloud.calls))
+
+    def test_creation_verifies_org_marker_and_reconciles_without_duplicate(self):
+        binding = config()
+        del binding["project_id"]
+        bindings = self.bindings({**binding, "new_project": NEW, "creator": "creator"})
+        self.cloud.org = PROJECT
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_ORGANIZATION_MISMATCH"):
+            bindings.create("demo", lambda: None)
+        self.cloud.org = ORG
+        self.cloud.project["description"] = "different project"
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_PROJECT_MISMATCH"):
+            bindings.create("demo", lambda: None)
+        self.assertEqual(self.cloud.methods("POST", "/api/v1/projects"), 0)
+        self.cloud.project = None
+        self.cloud.abort_after_write = True
+        self.assertEqual(bindings.create("demo", lambda: None)["status"], "reconciled")
+        self.assertEqual(bindings.create("demo", lambda: None)["status"], "present")
+        self.assertEqual(bindings.inspect("demo", lambda: None, names=False)["status"], "verified")
+        self.assertEqual(self.cloud.methods("POST", "/api/v1/projects"), 1)
+
+    def test_flutter_and_expo_snapshot_and_precedence_without_dependency_injection(self):
+        binding = config()
+        binding["profiles"] = {"flutter-apk-qa": [PUBLIC_KEY], "expo-apk-qa": [PUBLIC_KEY]}
+        bindings = self.bindings(binding)
+        workspace = self.root / "snapshot"
+        workspace.mkdir(mode=0o700)
+        (workspace / "package-lock.json").write_text("{}")
+        (workspace / "pubspec.lock").write_text("{}")
+        routes = {f"demo:{profile}": {"PATH": "/usr/bin:/bin"} for profile in binding["profiles"]}
+        stable = ("demo:flutter-apk-qa", {"dart_defines": {PUBLIC_KEY: "static", "OTHER": "kept"}})
+        expo = ("demo:expo-apk-qa", {"native": "managed-expo",
+                                     "public_env": {PUBLIC_KEY: "static", "EXPO_PUBLIC_OTHER": "kept"}})
+        plans = dict((stable, expo))
+        backend = WorkspaceWSL(routes, qa_plans=plans, infisical=bindings)
+        self.assertNotEqual(backend.identities(), WorkspaceWSL(routes, qa_plans=plans).identities())
+        calls = []
+
+        def command(argv, cwd, env, deadline, **kwargs):
+            calls.append((argv, env))
+            if "prebuild" in argv:
+                (workspace / "android").mkdir()
+                self.cloud.set_entry("/public", PUBLIC_KEY, "https://updated.invalid", public=True)
+            return 0, True
+
+        for profile in binding["profiles"]:
+            route = f"demo:{profile}"
+            execution, context = backend.binding(profile, "demo")
+            sha = "a" * 40
+            snapshot = {"head": sha, "workspace_materialized": True, "workspace_sha256": "b" * 64}
+            row = {"id": "fixture", "effect_context": context,
+                   "workspace": {"project": "demo", "profile": profile, "expected_sha": sha,
+                                 "execution_id": execution, "context_id": context,
+                                 "qa_plan_sha256": backend.qa_plans[route].digest()}}
+            with patch("project_os_bridge.execution._command", side_effect=command), \
+                 patch("project_os_bridge.execution._adopt_apk", return_value={"sha256": "c" * 64}):
+                report = backend.execute(workspace, row, snapshot)
+            self.assert_safe(report)
+            self.assertEqual(report["exit_code"], 0)
+            self.assertEqual(report["artifact_stage"], "unfinalized")
+            self.assertNotIn(PUBLIC_KEY, calls[0][1])
+            self.assertNotIn(PRIVATE_KEY, calls[-1][1])
+            if profile.startswith("flutter-"):
+                self.assertIn("--dart-define=" + PUBLIC_KEY + "=https://example.invalid", calls[-1][0])
+                self.assertNotIn("--dart-define=" + PUBLIC_KEY + "=static", calls[-1][0])
+                self.assertIn("--dart-define=OTHER=kept", calls[-1][0])
+            else:
+                self.assertEqual([env[PUBLIC_KEY] for _, env in calls[1:]], ["https://example.invalid"] * 2)
+                self.assertEqual(calls[-1][1]["EXPO_PUBLIC_OTHER"], "kept")
+            calls.clear()
+        self.assertEqual(bindings.job_values("demo", "expo-apk-qa", lambda: True),
+                         {PUBLIC_KEY: "https://updated.invalid"})
+        del self.cloud.entries["/public", PUBLIC_KEY]
+        with patch("project_os_bridge.execution._command") as build:
+            missing = backend.execute(workspace, row, snapshot)
+        build.assert_not_called()
+        self.assertEqual(missing["reason"], "INFISICAL_REQUIRED_CONFIG_UNAVAILABLE")
+
+    def test_unbound_codex_gets_existing_environment_only(self):
+        binding = config()
+        binding["profiles"] = {"flutter-test": [PUBLIC_KEY]}
+        backend = WorkspaceWSL({"demo:codex-implement": {"PATH": "/usr/bin:/bin"},
+                                "demo:flutter-test": {"PATH": "/usr/bin:/bin"}}, infisical=self.bindings(binding))
+        execution, context = backend.binding("codex-implement", "demo")
+        sha = "a" * 40
+        row = {"effect_context": context,
+               "workspace": {"project": "demo", "profile": "codex-implement", "expected_sha": sha,
+                             "execution_id": execution, "context_id": context}}
+        snapshot = {"head": sha, "workspace_materialized": False}
+        with patch("project_os_bridge.codex_provider.run_codex") as codex:
+            backend.execute(self.root, row, snapshot)
+        self.assertNotIn(PUBLIC_KEY, codex.call_args.args[1])
+        self.assertNotIn(PRIVATE_KEY, codex.call_args.args[1])
+        self.assertEqual(self.cloud.calls, [])
+
+    def test_existing_jobs_and_real_child_scope_and_grant_revocation(self):
+        source = self.root / "source"
+        source.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(("git", "-C", str(source), *args)).decode().strip()
+
+        git("init", "-q")
+        git("remote", "add", "origin", "https://github.com/example/demo.git")
+        git("config", "user.name", "Fixture")
+        git("config", "user.email", "fixture@example.invalid")
+        for name, data in ((".gitignore", ".project-os/\n"), ("package.json", "{}"), ("package-lock.json", "{}")):
+            (source / name).write_text(data)
+        git("add", ".")
+        git("commit", "-qm", "fixture")
+        sha = git("rev-parse", "HEAD")
+        pointer = source / ".project-os/config.json"
+        pointer.parent.mkdir(mode=0o700)
+        write_private(pointer, {"version": 2, "repositories": ["example/demo"],
+            "github_context": {"project": "demo", "repository": "example/demo", "repository_id": 42}})
+        state, service, tools = (self.root / name for name in ("state", "service", "tools"))
+        for folder in (state, service, tools):
+            folder.mkdir(mode=0o700)
+        npm = tools / "npm"
+        npm.write_text("#!/bin/sh\ncase \"$1\" in\n"
+                       "ci) test -z \"${APP_TEST_TOKEN+x}${APP_TEST_EXTRA+x}\";;\n"
+                       "run) printf '%s' \"$APP_TEST_TOKEN\"; printf '%s' \"$APP_TEST_TOKEN\" >&2;"
+                       " test \"$#\" -eq 2 && test \"$2\" = test && test -n \"$APP_TEST_TOKEN\""
+                       " && test -z \"${APP_TEST_EXTRA+x}\""
+                       " && case \"$APP_TEST_TOKEN\" in *fresh*) exit 0;; *) exit 19;; esac;;\n"
+                       "*) exit 99;;\nesac\n")
+        npm.chmod(0o700)
+        write_private(service / "runtime.json", {"tunnel": "fixture", "tunnel_id": "fixture", "image": None,
+            "github_projects": {"demo": {"config": str(pointer), "repository": "example/demo", "repository_id": 42}}})
+        grants = state / SUPERVISED_GRANTS
+        ops = ["workspace_prepare", "workspace_materialize", "workspace_execute", "workspace_change", "expo-test", USE]
+        write_private(grants, {"demo": ops})
+        write_private(state / SUPERVISED_EXECUTION, {"demo": {"expo-test": {"toolchain": {
+            "PATH": str(tools) + ":/usr/bin:/bin"}}}})
+        enroll(state, {**config(), "profiles": {"expo-test": [PRIVATE_KEY]}})
+        verifier = SimpleNamespace(state_dir=state, enabled=lambda: True, subject="operator")
+        policy = SupervisedWorkspacePolicy(verifier, [])
+        policy.infisical.transport = self.cloud.transport
+        backend = load_supervised_workspace_backend(policy)
+        jobs = Jobs(state, policy, workflows=("workspace_prepare", "workspace_execute"))
+        self.cloud.set_entry("/test", "APP_TEST_EXTRA", "synthetic-unselected")
+
+        def submit(key, **kwargs):
+            args = (jobs, "operator", "demo", sha, "expo-test", key)
+            preview = submit_workspace(*args, backend=backend, preview=True, **kwargs)
+            self.assertTrue(preview["infisical_at_execution"])
+            self.assert_safe(preview)
+            return submit_workspace(*args, backend=backend, operation_sha256=preview["operation_sha256"], **kwargs)
+
+        with self.assertRaisesRegex(PermissionError, "INFISICAL_PRIVATE_REQUIRES_COMMITTED_INPUT"):
+            submit("overlay", changes=[{"path": "extra.txt", "before": None, "text": "synthetic"}])
+        self.assertEqual(self.cloud.calls, [])
+        for key, code, value in (("first", 19, PRIVATE), ("second", 0, PRIVATE + "-fresh")):
+            self.cloud.set_entry("/test", PRIVATE_KEY, value)
+            job = submit(key)
+            self.assertEqual(submit(key), job)
+            run_pending(jobs, workspace_backend=backend)
+            result = jobs.evidence("operator", job)
+            self.assertEqual(result["result"]["execution"]["exit_code"], code)
+            self.assert_safe(result)
+            self.assertEqual(jobs.pending_effects(), [])
+            snapshot = state / ("workspace-" + job)
+            self.assertFalse(list(snapshot.glob(".env*")))
+            self.assertTrue(all(PRIVATE.encode() not in path.read_bytes() for path in snapshot.rglob("*") if path.is_file()))
+        self.assertNotIn(PRIVATE.encode(), jobs.db.read_bytes())
+
+        revoked = submit("revoked")
+        write_private(grants, {"demo": ops[:-1]})
+        before = list(self.cloud.calls)
+        run_pending(jobs, workspace_backend=backend)
+        self.assertEqual(jobs.evidence("operator", revoked)["state"], "BLOCKED")
+        self.assertEqual(require_workspace_job(jobs, "operator", revoked, allow_execute=True)["profile"], "expo-test")
+        self.assertEqual(self.cloud.calls, before)
+        self.assertEqual(jobs.pending_effects(), [])
+        with self.assertRaises(PermissionError):
+            submit("after-revoke")

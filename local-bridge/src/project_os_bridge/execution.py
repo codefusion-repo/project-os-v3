@@ -170,7 +170,7 @@ def command_steps(profile, plan=None):
 class WorkspaceWSL:
     """Registered direct profiles, using the existing Jobs effect fence."""
 
-    def __init__(self, toolchains, *, qa_plans=None, qa_signers=None):
+    def __init__(self, toolchains, *, qa_plans=None, qa_signers=None, infisical=None):
         if not isinstance(toolchains, dict) or not toolchains:
             raise ValueError("EXPLICIT_LOCAL_BINDINGS_REQUIRED")
         self.toolchains = {}
@@ -189,8 +189,16 @@ class WorkspaceWSL:
         self.qa_signers = MappingProxyType(dict(qa_signers))
         self.toolchains = MappingProxyType(self.toolchains)
         self.routes = frozenset(self.toolchains)
+        self.infisical = infisical
+        remote = {} if infisical is None else {
+            execution_route(profile, project): infisical.profile_digest(project, profile)
+            for project, data in infisical.bindings.items() for profile in data["profiles"]}
+        if not set(remote) <= self.routes:
+            raise ValueError("INFISICAL_PROFILE_UNAVAILABLE")
+        self.infisical_routes = frozenset(remote)
         self._identities = MappingProxyType({
-            route: hashlib.sha256(json.dumps(["wsl-direct-v1", route, dict(env)],
+            route: hashlib.sha256(json.dumps(["wsl-direct-v1", route, dict(env)]
+                              + ([remote[route]] if route in remote else []),
                               sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             for route, env in self.toolchains.items()})
 
@@ -234,7 +242,8 @@ class WorkspaceWSL:
             raise PermissionError("EXECUTION_BINDING_CHANGED")
         private_directory(workspace)
         env = dict(self.toolchains[key])
-        if plan is not None:
+        enrolled = key in self.infisical_routes
+        if plan is not None and not enrolled:
             env.update(plan.env)
         flutter = profile.startswith("flutter-")
         lock = workspace / ("pubspec.lock" if flutter else "package-lock.json")
@@ -244,6 +253,16 @@ class WorkspaceWSL:
         result = {"execution_id": identity, "execution_environment": "wsl-direct",
                   "workspace_sha256": snapshot["workspace_sha256"],
                   "lock_sha256": before, "cleanup_verified": True}
+        values = {}
+        if enrolled:
+            from .infisical import InfisicalError
+            if profile == "expo-test" and "changes" in request:
+                return {**result, "exit_code": 125, "started": False,
+                        "reason": "INFISICAL_PRIVATE_REQUIRES_COMMITTED_INPUT"}
+            try:
+                values = self.infisical.job_values(request["project"], profile, enabled)
+            except InfisicalError as exc:
+                return {**result, "exit_code": 125, "started": False, **exc.evidence()}
         deadline = time.monotonic() + 900
         for index, (command, cwd) in enumerate(steps):
             result["step"] = "dependencies" if index == 0 else "native_generation" if index < len(steps) - 1 else "profile"
@@ -251,8 +270,17 @@ class WorkspaceWSL:
                 return {**result, "exit_code": 125, "reason": "MANAGED_LAYOUT_CHANGED"}
             if not cwd.is_dir():
                 return {**result, "exit_code": 125, "reason": "PROFILE_LAYOUT_UNAVAILABLE"}
+            step_env = env
+            if enrolled and index > 0:
+                if flutter:
+                    command = tuple(arg for arg in command
+                                    if not (arg.startswith("--dart-define=")
+                                            and arg.split("=", 2)[1] in values))
+                    command += tuple("--dart-define=" + name + "=" + value for name, value in values.items())
+                else:
+                    step_env = {**env, **(dict(plan.env) if plan else {}), **values}
             try:
-                code, clean = _command(command, cwd, env, deadline, enabled=enabled)
+                code, clean = _command(command, cwd, step_env, deadline, enabled=enabled)
             except OSError:
                 return {**result, "cleanup_verified": False, "reason": "EXECUTION_UNCERTAIN"}
             if not clean:

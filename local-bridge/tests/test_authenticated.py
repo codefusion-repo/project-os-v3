@@ -1270,6 +1270,71 @@ class AuthTests(unittest.TestCase):
             self.assertEqual(payload(tool("get_job_evidence", job_id=revoked))["state"], "BLOCKED")
             self.assertEqual((source / "note.txt").read_text(), "dirty\n")
 
+    def test_infisical_mcp_uses_independent_live_grants_and_never_returns_values(self):
+        from project_os_bridge.infisical import CREATE, ENROLL, READ, WRITE
+        from project_os_bridge.workspace_jobs import SUPERVISED_GRANTS, load_supervised_workspace_policy
+        from test_infisical import Cloud, NEW, PRIVATE, PUBLIC_KEY, config, enroll, write_private
+
+        state, service = (self.root / name for name in ("state", "service"))
+        for directory in (state, service):
+            directory.mkdir(mode=0o700)
+        (state / "allow-authenticated-probe").touch(mode=0o600)
+        write_private(service / "runtime.json", {
+            "tunnel": "fixture", "tunnel_id": "fixture", "image": None,
+            "github_projects": {"demo": {"config": "/tmp/fixture/.project-os/config.json",
+                                         "repository": "example/demo", "repository_id": 1}}})
+        binding = config()
+        del binding["project_id"]
+        enroll(state, {**binding, "profiles": {}, "new_project": NEW, "creator": "creator"})
+        flag = state / SUPERVISED_GRANTS
+        write_private(flag, {"demo": [READ, ENROLL, WRITE]})
+        verifier = Verifier(ISSUER, RESOURCE, SUBJECT, state, jwks=self.jwks)
+        policy = load_supervised_workspace_policy(verifier, [], supervised=True, multi=True)
+        cloud = Cloud()
+        policy.infisical.transport = cloud.transport
+        jobs = Jobs(state, policy, workflows=("probe_check", "workspace_prepare"))
+        app = build_http_app(verifier, jobs, workspace_candidate=True)
+        headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + self.token()}
+
+        with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+            def call(method, params):
+                response = client.post("/mcp", headers=headers,
+                    json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn(PRIVATE, response.text)
+                return response.json()["result"]
+
+            protocol = call("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                           "clientInfo": {"name": "test", "version": "1"}})
+            headers["MCP-Protocol-Version"] = protocol["protocolVersion"]
+
+            def tool(tool_name, **kwargs):
+                return call("tools/call", {"name": tool_name, "arguments": {"project": "demo", **kwargs}})
+
+            def payload(tool_name, **kwargs):
+                result = tool(tool_name, **kwargs)
+                self.assertFalse(result.get("isError", False))
+                return json.loads(result["content"][0]["text"])
+
+            names = {tool["name"] for tool in call("tools/list", {})["tools"]}
+            self.assertEqual({name for name in names if name.startswith("infisical_")},
+                             {"infisical_context", "infisical_project", "infisical_set_public"})
+            self.assertEqual(payload("infisical_context", project="elsewhere")["reason"], "INFISICAL_DENIED")
+            self.assertTrue(tool("infisical_project", action="delete").get("isError"))
+            self.assertEqual(cloud.calls, [])
+            self.assertEqual(payload("infisical_context")["private_names"], ["APP_TEST_TOKEN"])
+            self.assertEqual(payload("infisical_project", action="enroll")["status"], "verified")
+            self.assertEqual(payload("infisical_set_public", name=PUBLIC_KEY, value="synthetic-public"),
+                             {"project": "demo", "status": "updated"})
+            seen = len(cloud.calls)
+            write_private(flag, {"demo": [ENROLL, CREATE]})
+            self.assertEqual(payload("infisical_context")["reason"], "INFISICAL_DENIED")
+            self.assertEqual(payload("infisical_project", action="create")["reason"], "INFISICAL_DENIED")
+            self.assertEqual(payload("infisical_set_public", name=PUBLIC_KEY,
+                                     value="synthetic-public")["reason"], "INFISICAL_DENIED")
+            self.assertEqual(len(cloud.calls), seen)
+        self.assertEqual(json.loads(flag.read_text()), {"demo": [ENROLL, CREATE]})
+
     def test_supervised_execution_binding_is_local_and_revocable(self):
         from project_os_bridge.workspace_jobs import (SUPERVISED_GRANTS, SUPERVISED_EXECUTION,
             load_supervised_workspace_policy, load_supervised_workspace_backend)

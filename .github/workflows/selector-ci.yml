@@ -63,6 +63,10 @@ jobs:
         env:
           PYTHONPATH: local-bridge/tests
         run: local-bridge/.venv/bin/python -m unittest test_workspace_preflight.WorkspacePreflightTests.test_direct_wsl_profile_uses_durable_jobs_and_real_subprocess -v
+      - name: Verify scoped Infisical configuration through Jobs and MCP
+        env:
+          PYTHONPATH: local-bridge/tests
+        run: local-bridge/.venv/bin/python -m unittest test_infisical test_authenticated.AuthTests.test_infisical_mcp_uses_independent_live_grants_and_never_returns_values -v
       - name: Verify real Android QA signing and exact delivery input
         env:
           PYTHONPATH: local-bridge/tests
