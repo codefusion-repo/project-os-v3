@@ -803,7 +803,7 @@ class AuthTests(unittest.TestCase):
                                                 "body": None, "state": "open", "comments": 0,
                                                 "repository_url": base, "url": base + "/issues/1"}}
 
-        def methodology(path, repository, workflow, skills, templates, expected_revision, *, integrated_head=None):
+        def methodology(path, repository, workflow, skills, templates, expected_revision, *, integrated_head=None, canonical_checkout=None):
             self.assertEqual(str(path), grants[repository.split("/")[1]]["config"])
             return {"complete": True, "documents": [{"content": repository + "-fixture-methodology"}]}
 
@@ -1407,6 +1407,11 @@ elif sys.argv[1:] in (["--ask-for-approval", "never", "exec", "--json", "-"],
         Path("partial.txt").write_text("partial\n")
         emit({"type": "turn.failed"})
         sys.exit(2)
+    if "Fixture continue after failure" in prompt:
+        assert Path("partial.txt").read_text() == "partial\n"
+        Path("continued.txt").write_text("continued\n")
+        emit({"type": "turn.completed", "usage": {}})
+        sys.exit(0)
     if "work/authorized" in prompt:
         subprocess.run(["git", "switch", "-c", "work/authorized"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         Path("next.txt").write_text("next\n")
@@ -1524,6 +1529,39 @@ else:
                            "prompt": "Fixture implementation; Fixture recoverable failure"}
             failed = payload("submit_codex_job", **failed_args)
             run_pending(jobs, workspace_backend=backend, enabled=verifier.enabled)
+            failed_evidence = payload("get_job_evidence", job_id=failed["job_id"])
+            self.assertEqual(failed_evidence["state"], "FAILED")
+            execution = failed_evidence["result"]["execution"]
+            self.assertTrue(execution["local_execution_released"])
+            self.assertTrue(execution["external_review_required"])
+            self.assertFalse(execution["effects_reconciled"])
+            self.assertEqual(jobs.pending_effects(), [])
+            self.assertEqual((repo / "partial.txt").read_text(), "partial\n")
+            self.assertEqual(payload("submit_codex_job", **failed_args), failed)
+            self.assertEqual(payload("get_job_evidence", job_id=failed["job_id"]), failed_evidence)
+            # A new authorized continuation uses the same dirty checkout,
+            # after Browser reviews remote outcomes. No recovery call or restart.
+            follow = payload("submit_codex_job", **{**failed_args, "request_key": "after-failure",
+                "prompt": "Fixture implementation; Fixture continue after failure"})
+            run_pending(jobs, workspace_backend=backend, enabled=verifier.enabled)
+            self.assertEqual(payload("get_job_status", job_id=follow["job_id"])["state"], "SUCCEEDED")
+            self.assertEqual((repo / "continued.txt").read_text(), "continued\n")
+            self.assertEqual((repo / "partial.txt").read_text(), "partial\n")
+            self.assertEqual(jobs.pending_effects(), [])
+            # Exercise compatibility with a historical #74-style failure
+            # receipt that retained the fence. Use the actual fixture child
+            # and omit only the new local-release evidence.
+            from project_os_bridge.codex_provider import run_codex as actual_run
+            def legacy_run(*args, **kwargs):
+                result = actual_run(*args, **kwargs)
+                result.pop("local_execution_released", None)
+                result.pop("external_review_required", None)
+                return result
+            historical = payload("submit_codex_job", **{**failed_args, "request_key": "legacy-failure"})
+            from unittest.mock import patch
+            with patch("project_os_bridge.codex_provider.run_codex", side_effect=legacy_run):
+                run_pending(jobs, workspace_backend=backend, enabled=verifier.enabled)
+            failed = historical
             failed_evidence = payload("get_job_evidence", job_id=failed["job_id"])
             self.assertEqual(failed_evidence["state"], "BLOCKED")
             observed = failed_evidence["result"]["execution"]["after"]

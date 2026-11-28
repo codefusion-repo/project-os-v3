@@ -712,8 +712,18 @@ def run_workspace(jobs, row, *, executor=None):
                         and execution.get("effects_reconciled", True) is True
                         and execution.get("checkout_verified", True) is True
                         and execution.get("execution_id") == request["execution_id"])
+            # A stopped failed turn is a functional failure, not an active
+            # local effect. Keep the separate remote-review requirement.
+            local_released = (execution.get("local_execution_released") is True
+                              and execution.get("cleanup_verified") is True
+                              and execution.get("process_group_stopped") is True
+                              and execution.get("descendants_stopped") is True
+                              and execution.get("checkout_verified") is True
+                              and execution.get("execution_id") == request["execution_id"])
             state = ("SUCCEEDED" if verified and execution.get("exit_code") == 0
-                     and execution.get("executor") == "codex" else "BLOCKED")
+                     and execution.get("executor") == "codex" else
+                     "FAILED" if local_released and execution.get("executor") == "codex"
+                     else "BLOCKED")
             return state, {**result, **snapshot, "operation": "codex",
                            "execution_available": execution.get("started") is True,
                            "issue": request["codex_task"]["issue"], "pr": request["codex_task"]["pr"],

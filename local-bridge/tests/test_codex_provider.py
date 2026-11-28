@@ -78,6 +78,7 @@ class CodexProviderTests(unittest.TestCase):
             result = run_codex(Path("/fixture"), {"PATH": "/fixture"}, self.request, enabled=lambda: True)
             self.assertEqual(result["executor"], "codex")
             self.assertFalse(result["cleanup_verified"])
+            self.assertFalse(result["local_execution_released"])
 
     def test_fallback_revalidates_checkout_and_revocation(self):
         for changed, live, reason in ((True, True, "CODEX_CHECKOUT_CHANGED"),
@@ -290,7 +291,7 @@ class CodexProviderTests(unittest.TestCase):
             self.assertTrue(result["effects_reconciled"])
             self.assertTrue(all(call.args[0] is None for call in child.event.call_args_list))
 
-    def test_clean_failed_turn_keeps_external_review_fence(self):
+    def test_clean_failed_turn_reports_unreviewed_external_outcome(self):
         from project_os_bridge.codex_provider import execute_turn
         with patch("project_os_bridge.codex_provider._Child") as cls:
             child = cls.return_value

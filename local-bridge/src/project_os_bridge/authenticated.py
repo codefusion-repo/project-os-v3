@@ -769,22 +769,33 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                             raise PermissionError("DENIED")
 
                     check()
-                    def integrated_head():
+                    def canonical_project():
                         from .github_operational import registry_entries
                         from .methodology import CANONICAL
                         aliases = [alias for alias, entry in registry_entries(github_provider.runtime).items()
                                    if entry["repository"].casefold() == CANONICAL]
                         if len(aliases) != 1:
                             raise PermissionError("DENIED")
-                        canonical, _ = github_provider.open_project(actor, aliases[0])
+                        canonical, config = github_provider.open_project(actor, aliases[0])
                         def canonical_check():
                             check()
                             if canonical.require(actor, aliases[0]).casefold() != CANONICAL:
                                 raise PermissionError("DENIED")
                         canonical_check()
-                        return canonical.reader.integrated_head(actor, aliases[0], check_access=canonical_check)
+                        return canonical, aliases[0], config, canonical_check
+
+                    def integrated_head():
+                        canonical, alias, _, canonical_check = canonical_project()
+                        return canonical.reader.integrated_head(actor, alias, check_access=canonical_check)
+
+                    def canonical_checkout():
+                        _, _, config, canonical_check = canonical_project()
+                        canonical_check()
+                        return config.parent.parent
+
                     result = installed_context(path, repository, workflow, skills, templates, expected_revision,
-                                               integrated_head=integrated_head)
+                                               integrated_head=integrated_head,
+                                               canonical_checkout=canonical_checkout)
                     check()
                     observe("complete")
                     check()
