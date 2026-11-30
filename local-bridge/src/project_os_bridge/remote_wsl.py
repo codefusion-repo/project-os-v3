@@ -7,9 +7,11 @@ import time
 
 from .github_context import PROJECT
 from .github_operational import validate_entries
-from .infisical import validate_enrollment
+from .infisical import (FOLDER, UUID, READ, InfisicalClient, InfisicalError, matches,
+                        reader_available, reader_credential, reader_scopes, resource_reader,
+                        validate_enrollment)
 from .maintenance import private_bytes, unique
-from .notifications import EMAIL, canonical
+from .notifications import EMAIL, canonical, config as resend_config
 
 MANIFEST = "remote-wsl-operations.json"
 WORKFLOW = "remote_wsl_enrollment"
@@ -59,13 +61,20 @@ def read_manifest(path):
     from .workspace_jobs import WORKSPACE_OPS
 
     data = json.loads(private_bytes(path, MAX_CONFIG), object_pairs_hook=unique)
-    if not isinstance(data, dict) or set(data) != {"script_sha256", "projects"}:
+    required = {"script_sha256", "projects"}
+    if not isinstance(data, dict) or not required <= set(data) <= required | {"infisical_read"}:
         raise ValueError("INVALID_REMOTE_WSL_POLICY")
     projects = data["projects"]
     if (not isinstance(data["script_sha256"], str) or not DIGEST.fullmatch(data["script_sha256"])
-            or not isinstance(projects, dict) or not 1 <= len(projects) <= 32
+            or not isinstance(projects, dict) or len(projects) > 32
             or len({name.casefold() for name in projects}) != len(projects)):
         raise ValueError("INVALID_REMOTE_WSL_POLICY")
+    if "infisical_read" in data:
+        target = data["infisical_read"]
+        if (not isinstance(target, dict) or set(target) != {"project_id", "environment", "path"}
+                or not matches(UUID, target["project_id"]) or target["environment"] not in ("dev", "staging")
+                or not matches(FOLDER, target["path"]) or target["path"] == "/" or len(target["path"]) > 256):
+            raise ValueError("INVALID_REMOTE_WSL_INFISICAL_RESOURCE")
     entries = {}
     for project, plan in projects.items():
         required = {"approval", "entry", "register", "grants_before", "grants_after"}
@@ -121,11 +130,111 @@ class RemoteWSL:
         self.path = policy.root / MANIFEST
         self.script_path = Path(wsl_enrollment_v1.__file__)
         self.script_sha256 = wsl_enrollment_v1.SOURCE_SHA256
+        target = manifest.get("infisical_read")
+        self.infisical_reader = self.read_infisical_reader(target) if target is not None else None
         self.registered = set(policy.registered_at_startup)
         self.observed_grants = dict(policy.initial)
         self.observed_mail = {project for project, plan in manifest["projects"].items()
                              if "resend_recipient" in plan and wsl_enrollment_v1.resend_scope(
                                  policy.root, plan["resend_recipient"], project)[1]["scope"] == "configured"}
+
+    def read_infisical_reader(self, target):
+        try:
+            return resource_reader(self.policy.root, target)
+        except (OSError, ValueError, RecursionError):
+            return None
+
+    def instance_status(self, actor):
+        from .wsl_enrollment_v1 import git_status
+
+        manifest = self.require(actor)
+        try:
+            scopes = reader_scopes(self.policy.root)
+        except (OSError, ValueError, RecursionError):
+            scopes = []
+        try:
+            resend_config(self.policy.root)
+            resend_available = True
+        except (OSError, ValueError, RecursionError):
+            resend_available = False
+        try:
+            self.require(actor, script=True)
+            script_verified = True
+        except PermissionError:
+            script_verified = False
+        result = {"scope": "installation", "authorized": True, "script_verified": script_verified,
+                  "git": git_status(),
+                  "infisical": {"configured": bool(scopes),
+                                "available": any(reader_available(self.policy.root, scope) for scope in scopes)},
+                  "resend": {"configured": resend_available, "available": resend_available}}
+        for provider in ("infisical", "resend"):
+            result[provider].update(authenticated="not_checked", authorized="resource_required")
+        if self.require(actor) != manifest:
+            raise PermissionError("DENIED")
+        return result
+
+    def infisical_status(self, actor, target, check):
+        root = self.policy.root
+        if (not matches(UUID, target["project_id"]) or target["environment"] not in ("dev", "staging")
+                or not matches(FOLDER, target["path"]) or target["path"] == "/" or len(target["path"]) > 256):
+            raise PermissionError("DENIED")
+
+        def approved_reader():
+            check()
+            manifest = self.require(actor)
+            if self.manifest.get("infisical_read") == target and manifest.get("infisical_read") == target:
+                observed = self.read_infisical_reader(target)
+                if observed != self.infisical_reader:
+                    raise PermissionError("DENIED")
+                return observed
+            # Reuse exact existing reader grants, never the organization-wide
+            # enrollment identity or a build-only grant as new read authority.
+            scopes = []
+            bindings = self.policy.infisical
+            if bindings is not None:
+                for alias, scope in bindings.bindings.items():
+                    if scope.get("project_id") != target["project_id"]:
+                        continue
+                    try:
+                        self.policy.require(actor, READ, alias)
+                        bindings.check_binding(alias)
+                    except (PermissionError, InfisicalError):
+                        continue
+                    scopes.append(scope)
+            observed = resource_reader(root, target, approved_scopes=scopes)
+            if observed is None:
+                raise PermissionError("DENIED")
+            return observed
+
+        reader = approved_reader()
+
+        def current():
+            if approved_reader() != reader:
+                raise PermissionError("DENIED")
+
+        current()
+        result = {"configured": reader is not None, "available": False,
+                  "authenticated": "not_checked", "authorized": "not_checked"}
+        if reader is None or not reader_available(root, reader):
+            return result
+        result["available"] = True
+        with InfisicalClient(reader, reader_credential(root, reader), current) as client:
+            try:
+                client.login()
+                result["authenticated"] = "verified"
+                result["authorized"] = "unverified"
+                details = client.project_details()
+                client.verify_folders(details)
+                client.secrets(details[0], target["path"])
+                result["authorized"] = "verified"
+            except InfisicalError as exc:
+                result["reason"] = exc.code
+                if result["authenticated"] == "not_checked":
+                    result["authenticated"] = "unverified"
+                elif exc.code in {"INFISICAL_DENIED", "INFISICAL_AUTH_REQUIRED"}:
+                    result["authorized"] = "denied"
+        current()
+        return result
 
     def require(self, actor, project=None, *, script=False, check_registry=True):
         if actor != self.policy.verifier.subject or not self.policy.verifier.enabled():
@@ -310,6 +419,10 @@ class RemoteWSL:
     def status(self, jobs, actor, project, check, job_id=None):
         from .wsl_enrollment_v1 import observe
 
+        if project is None:
+            if job_id is not None:
+                raise PermissionError("DENIED")
+            return self.instance_status(actor)
         project = self.resolve(actor, project)
         plan = self.require(actor, project)
 

@@ -102,6 +102,53 @@ def event(identity, project, operation, state, at, ident, created=None):
             "state": state, "at": at, "id": ident, "duration_seconds": duration}
 
 
+def maintenance_event(record):
+    req = record["request"]
+    return event("maintenance/" + req["id"] + "/" + record["state"], "installation",
+                 "maintenance-" + req["action"], record["state"], record["updated_at"], req["id"])
+
+
+def installation_receipts(jobs, actor, maintenance, request_id, check):
+    """Read receipt states for a single authorized terminal installation event."""
+    def authorized():
+        check()
+        jobs.policy.require(actor, "maintenance", "installation")
+        if not maintenance.enabled():
+            raise PermissionError("DENIED")
+
+    authorized()
+    cfg = config(jobs.probe.root)
+    record = maintenance.lookup(request_id)
+    if record is None or record["state"] not in TERMINAL_MAINTENANCE:
+        raise PermissionError("DENIED")
+    item = maintenance_event(record)
+    starts = {recipient: start for recipient in cfg["recipients"]
+              if (start := scope_start(cfg, recipient, "installation")) is not None}
+    if not starts:
+        raise PermissionError("DENIED")
+    states = set()
+    with jobs.transaction() as conn:
+        table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                             "AND name='notification_receipts'").fetchone()
+        for recipient, start in starts.items():
+            if item["at"] < start:
+                states.add("absent")
+                continue
+            row = (conn.execute("SELECT state,ambiguous FROM notification_receipts WHERE key=?",
+                                (receipt_key(item["identity"], recipient),)).fetchone() if table else None)
+            state = "pending"
+            if row:
+                state = {"ACCEPTED": "accepted", "FAILED": "failed", "UNCERTAIN": "uncertain"}.get(row["state"])
+                if state is None:
+                    state = "uncertain" if row["ambiguous"] or row["state"] == "SENDING" else "pending"
+            states.add(state)
+    if config(jobs.probe.root) != cfg or maintenance.lookup(request_id) != record:
+        raise PermissionError("DENIED")
+    authorized()
+    return {"configured": True, "available": True, "authenticated": "not_checked", "authorized": "verified",
+            "event_state": item["state"], "receipt_states": sorted(states), "inbox_receipt": "not_observed"}
+
+
 def email_body(item, sender, recipient, *, drive_link=None):
     state, project, operation = (item[k] for k in ("state", "project", "operation"))
     details = [("Project", project), ("Operation", operation), ("Job / request", item["id"]),
@@ -300,9 +347,7 @@ class NotificationSender:
                 continue
             if record["state"] not in TERMINAL_MAINTENANCE or record["updated_at"] < since:
                 continue
-            req = record["request"]
-            yield event("maintenance/" + req["id"] + "/" + record["state"], "installation",
-                        "maintenance-" + req["action"], record["state"], record["updated_at"], req["id"])
+            yield maintenance_event(record)
 
     def deliver(self, cfg, item, recipient):
         if not self.authorized(item) or config(self.jobs.probe.root) != cfg:

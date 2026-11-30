@@ -47,12 +47,12 @@ launch=home/'bin/project-os-v3'
 run('launcher desde /', [str(launch),'--help'],cwd='/',env=env)
 run('configurar', [str(launch),'--project',str(project),'--configure','--repo','example/e2e'],cwd='/',env=env)
 git(project,'check-ignore','.project-os/config.json')
-run('generar adopción',[str(launch),'--project',str(project),'--adopt','--target-version',canonical_sha],cwd='/',env=env)
+run('generar adopción',[str(launch),'--project',str(project),'--adopt'],cwd='/',env=env)
 adopt=next((project/'.project-os/prompts').glob('*.md'))
-assert canonical_sha in adopt.read_text() and 'No copies el kit' in adopt.read_text()
-assert 'SHA confirmado en el repositorio canónico' in adopt.read_text()
+assert sha in adopt.read_text() and 'No copies el kit' in adopt.read_text()
+assert 'sin pin por proyecto' in adopt.read_text()
 # Simulate the agent's versioned edits locally; this is not an independent agent run.
-(project/'AGENTS.md').write_text('codefusion-repo/project-os-v3\nProject-OS-Version: '+canonical_sha+'\nLeer PROJECT_OS.md del commit fijado.\nRegla técnica: ejecutar pruebas locales.\n')
+(project/'AGENTS.md').write_text('codefusion-repo/project-os-v3\nLeer PROJECT_OS.md de la instalación central.\nRegla técnica: ejecutar pruebas locales.\n')
 (project/'.gitignore').write_text('.project-os/\n.env\n')
 git(project,'add','AGENTS.md','.gitignore')
 git(project,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','Adopt fixture')
@@ -60,7 +60,7 @@ project_sha=git(project,'rev-parse','HEAD')
 run('generar trabajo',[str(launch),'--project',str(project),'--workflow','implement','--skill','testing','--objective','Ejecutar una tarea controlada'],cwd='/',env=env)
 prompt=next((project/'.project-os/prompts').glob('*.md'))
 text=prompt.read_text()
-assert canonical_sha in text and 'PRIVATE_TEST_VALUE_DO_NOT_PUBLISH' not in text
+assert sha in text and 'PRIVATE_TEST_VALUE_DO_NOT_PUBLISH' not in text
 assert not (project/'workflows').exists()
 assert git(project,'status','--porcelain','--untracked-files=all') == ''
 print('fixture=',base)

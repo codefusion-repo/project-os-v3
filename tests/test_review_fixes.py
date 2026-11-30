@@ -81,7 +81,7 @@ class CanonicalSource(unittest.TestCase):
             self.assertEqual(previous.read_text(), selector.MARKER + '\n' + 'anterior\n')
             content = next(path for path in generated if path != previous).read_text()
             self.assertNotIn('Project-OS-Version: ' + new, content)
-            self.assertIn('Project-OS-Version: <SHA_CANONICO_VERIFICADO>', content)
+            self.assertIn('sin pin por proyecto', content)
             opener.open.assert_called_once()
 
     def test_mismatched_response_timeout_and_redirect_are_rejected(self):
@@ -115,34 +115,33 @@ class WizardReviewFixes(unittest.TestCase):
             kit, project, old, new = fixture(Path(temp))
             out, err = io.StringIO(), io.StringIO()
             before = (project / 'AGENTS.md').read_bytes()
-            with patch.object(selector, 'ROOT', kit), patch('sys.stdin', io.StringIO('/adoptar\n' + new + '\ng\ns\n')):
+            with patch.object(selector, 'ROOT', kit), patch('sys.stdin', io.StringIO('/adoptar\ng\ns\n')):
                 with patch.object(selector.project_local, 'verify_canonical', return_value=new) as verify:
                     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                         status = selector.main(['--project', str(project)])
             self.assertEqual(status, 0, err.getvalue())
-            self.assertIn('Versión actual del proyecto: ' + old, out.getvalue())
-            self.assertIn('Versión objetivo seleccionada: ' + new, out.getvalue())
+            self.assertNotIn('SHA objetivo', out.getvalue())
             content = outputs(project / '.project-os/prompts')[0].read_text()
-            self.assertIn('**Versión objetivo:** ' + new, content)
-            self.assertIn('**Versión declarada actualmente:** ' + old, content)
+            self.assertIn('**Versión central:** ' + new, content)
+            self.assertNotIn('Project-OS-Version:', content)
             self.assertIn('haz inventario de los componentes obsoletos', content)
             self.assertEqual((project / 'AGENTS.md').read_bytes(), before)
             verify.assert_called_once_with(kit, new)
 
-    def test_unavailable_old_version_allows_explicit_adoption_only(self):
+    def test_unavailable_legacy_pin_does_not_block_adoption(self):
         with tempfile.TemporaryDirectory() as temp:
             kit, project, _, new = fixture(Path(temp))
             (project / 'AGENTS.md').write_text('codefusion-repo/project-os-v3\nProject-OS-Version: ' + 'a' * 40 + '\n')
             out, err = io.StringIO(), io.StringIO()
-            entries = '/adoptar\n' + new + '\ng\ns\n'
+            entries = '/adoptar\ng\ns\n'
             with patch.object(selector, 'ROOT', kit), patch('sys.stdin', io.StringIO(entries)):
                 with patch.object(selector.project_local, 'verify_canonical', return_value=new):
                     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                         status = selector.main(['--project', str(project)])
             self.assertEqual(status, 0, err.getvalue())
-            self.assertIn('La versión fijada no está disponible', out.getvalue())
+            self.assertNotIn('La versión fijada no está disponible', out.getvalue())
             self.assertEqual(len(outputs(project / '.project-os/prompts')), 1)
-            self.assertIn('**Versión objetivo:** ' + new, outputs(project / '.project-os/prompts')[0].read_text())
+            self.assertIn('**Versión central:** ' + new, outputs(project / '.project-os/prompts')[0].read_text())
 
     def test_offline_adoption_is_labeled_draft_and_cancel_preserves_previous(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -152,7 +151,7 @@ class WizardReviewFixes(unittest.TestCase):
             previous = folder / ('project-os-prompt-' + 'b' * 32 + '.md')
             previous.write_text(selector.MARKER + '\nanterior\n')
             out, err = io.StringIO(), io.StringIO()
-            with patch.object(selector, 'ROOT', kit), patch('sys.stdin', io.StringIO('/adoptar\n' + new + '\nc\n')):
+            with patch.object(selector, 'ROOT', kit), patch('sys.stdin', io.StringIO('/adoptar\nc\n')):
                 with patch.object(selector.project_local, 'verify_canonical', side_effect=selector.project_local.ProjectError('sin red')):
                     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                         status = selector.main(['--project', str(project)])

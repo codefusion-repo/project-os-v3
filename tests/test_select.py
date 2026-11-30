@@ -126,7 +126,8 @@ class CommandLine(unittest.TestCase):
             self.assertNotIn(token, result.stdout + result.stderr)
 
     def test_sensitive_source_is_not_copied_into_prompt(self):
-        operations, skills, templates = selector.discover()
+        with patch.object(selector, 'SOURCE_VERSION', None), patch.object(selector, 'SOURCE_LOCAL_AVAILABLE', False):
+            operations, skills, templates = selector.discover()
         token = 'ghp_' + 'C' * 36
         with patch.object(selector, 'SOURCE_VERSION', 'a' * 40), patch.object(selector, 'SOURCE_LOCAL_AVAILABLE', True), patch.object(selector, 'source', side_effect=lambda path: token if path == operations['review_for_close'] else '# Documento'):
             text = selector.render('review_for_close', [], '', '', operations, skills, templates)
@@ -204,7 +205,8 @@ class Persistence(unittest.TestCase):
             file = Path(outside) / 'x.md'
             file.write_text('# External')
             (root / 'workflows' / 'escape.md').symlink_to(file)
-            with patch.object(selector, 'ROOT', root):
+            with patch.object(selector, 'ROOT', root), patch.object(selector, 'SOURCE_VERSION', None), \
+                    patch.object(selector, 'SOURCE_LOCAL_AVAILABLE', False):
                 operations, _, _ = selector.discover()
                 self.assertNotIn('escape', operations)
 

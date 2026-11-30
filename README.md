@@ -32,7 +32,7 @@ PATH solo para esta sesión; no modifica .bashrc ni requiere sudo. Para actualiz
     ./install.sh
     git rev-parse HEAD
 
-Si falla, revisa origen, estado y PATH; no descartes cambios. Actualizar central no cambia SHA de proyectos adoptados. Para proveedores, usa project-os-v3 --providers terminal, chatgpt o both según necesidad y consentimiento; [setup revisado por SHA, PowerShell y rollback](docs/PRODUCT.md#instalación-proveedores-y-actualización). No habilita recursos reales automáticamente.
+Si falla, revisa origen, estado y PATH; no descartes cambios. Actualizar central actualiza la metodología de todos los proyectos sin modificar sus repositorios. Para proveedores, usa project-os-v3 --providers terminal, chatgpt o both según necesidad y consentimiento; [setup revisado por SHA, PowerShell y rollback](docs/PRODUCT.md#instalación-proveedores-y-actualización). No habilita recursos reales automáticamente.
 
 ## Adaptar un proyecto
 
@@ -49,11 +49,11 @@ $PWD es la ruta actual. El wizard prepara preferencias privadas y un encargo; en
 
     git status --short
     git diff -- AGENTS.md .gitignore
-    grep '^Project-OS-Version:' AGENTS.md
+    grep 'PROJECT_OS.md' AGENTS.md
     git check-ignore -v .project-os/config.json .project-os/prompts/example.md
     git ls-files -- .project-os/
 
-Revisa archivos nuevos también; SHA completo canónico verificable, exclusión efectiva y ningún archivo privado rastreado. Si hay contenido rastreado, detén publicación; ignore no lo retira. [Adopción y migración avanzadas](docs/PRODUCT.md#adopción-privacidad-y-actualización-de-proyecto).
+Revisa archivos nuevos también; Referencia central verificable, exclusión efectiva y ningún archivo privado rastreado. Si hay contenido rastreado, detén publicación; ignore no lo retira. [Adopción y migración avanzadas](docs/PRODUCT.md#adopción-privacidad-y-actualización-de-proyecto).
 
 ## Usar diariamente
 

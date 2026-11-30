@@ -319,7 +319,7 @@ class Diagnostics:
                 else:
                     unknown += count
             unresolved = conn.execute(
-                "SELECT count(*) FROM fixture_effects e JOIN jobs j ON e.job_id=j.id WHERE e.resolved_at IS NULL AND j.principal=? AND j.resource IN ('disposable','workspace')",
+                "SELECT count(*) FROM fixture_effects e JOIN jobs j ON e.job_id=j.id WHERE e.resolved_at IS NULL AND j.principal=? AND j.resource IN ('disposable','workspace','remote-wsl')",
                 (actor,)).fetchone()[0]
             admin_pending = conn.execute(
                 "SELECT count(*) FROM jobs j WHERE j.principal=? AND j.resource='remote-wsl' AND "

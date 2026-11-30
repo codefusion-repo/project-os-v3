@@ -160,6 +160,11 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                 result["maintenance_authorized"] = maintenance.enabled()
             if admin is not None:
                 result["remote_wsl_registered"] = True
+                try:
+                    admin.require(actor)
+                    result["remote_wsl_authorized"] = True
+                except PermissionError:
+                    result["remote_wsl_authorized"] = False
             if github_provider is not None:
                 if type(github_provider) is MultiProjectContext:
                     available = github_provider.available(actor)
@@ -386,46 +391,56 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                     project, WRITE, lambda bindings, canonical, check, _: bindings.write_public(canonical, name, value, check, profile=profile),
                     profile=profile)
 
-        if supervised_workspace and workspace_backend is not None:
+        if supervised_workspace and (workspace_backend is not None or admin is not None):
             @mcp.tool(annotations=read)
-            async def preview_workspace_execute(project: StrictStr, expected_sha: StrictStr,
-                                                profile: StrictStr, request_key: StrictStr,
-                                                changes: list[dict[str, StrictStr | None]] | None = None,
-                                                pr: StrictInt | None = None) -> dict:
-                """Present exact registered command plan, impact and evidence; no Job or execution."""
-                return await submit_workspace_request(project, expected_sha, profile, request_key,
-                                                      execute=True, changes=changes, pr=pr, preview=True)
-
-            @mcp.tool(annotations=read)
-            async def codex_capabilities(project: StrictStr, expected_sha: StrictStr) -> dict:
-                """Read the authorized local Codex catalog and observable quota windows."""
+            async def codex_capabilities(project: StrictStr | None = None, expected_sha: StrictStr | None = None) -> dict:
+                """Read the authorized installation Codex catalog; a repository is optional."""
                 from .workspace_jobs import local_runtime, project_checkout, binding_digest
                 from .worker import exclusive_worker
                 from .codex_provider import provider_catalog
                 import shutil
                 import uuid
+                import hashlib
+                import json
                 from .core import now
                 from .workspace_jobs import workspace_resource
                 actor = principal()
                 token = get_access_token()
-                project, check_alias = workspace_alias(project)
+                if project is None:
+                    if admin is None or expected_sha is not None:
+                        raise PermissionError("DENIED")
+                    check_alias = lambda: None
+                else:
+                    if workspace_backend is None or expected_sha is None:
+                        raise PermissionError("DENIED")
+                    project, check_alias = workspace_alias(project)
                 def check():
                     if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
                         raise PermissionError("DENIED")
-                    check_alias()
-                    jobs.policy.require(actor, "workspace_execute", project)
-                    jobs.policy.require(actor, CODEX_PROFILE, project)
+                    if project is None:
+                        admin.require(actor)
+                    else:
+                        check_alias()
+                        jobs.policy.require(actor, "workspace_execute", project)
+                        jobs.policy.require(actor, CODEX_PROFILE, project)
                 def collect():
                     with exclusive_worker(jobs):
                         check()
-                        runtime = local_runtime(jobs.probe.root, jobs.policy)
-                        entry, root = project_checkout(runtime, jobs.policy, actor, project, expected_sha)
-                        binding = binding_digest(entry, root)
+                        if project is None:
+                            root = Path("/")
+                            env = jobs.policy.installation_toolchain(CODEX_PROFILE)
+                            if env is None:
+                                return {"capacity": "unavailable", "models": None, "windows": None, "model_windows": None}
+                            binding = hashlib.sha256(json.dumps(env, sort_keys=True).encode()).hexdigest()
+                        else:
+                            runtime = local_runtime(jobs.probe.root, jobs.policy)
+                            entry, root = project_checkout(runtime, jobs.policy, actor, project, expected_sha)
+                            binding = binding_digest(entry, root)
+                            key = workspace_backend.route(CODEX_PROFILE, project)
+                            env = dict(workspace_backend.toolchains[key])
                         with jobs.transaction() as conn:
                             if conn.execute("SELECT 1 FROM jobs WHERE state IN ('QUEUED','RUNNING') LIMIT 1").fetchone() or conn.execute("SELECT 1 FROM fixture_effects WHERE resolved_at IS NULL LIMIT 1").fetchone():
                                 raise ValueError("WORKSPACE_BUSY")
-                        key = workspace_backend.route(CODEX_PROFILE, project)
-                        env = dict(workspace_backend.toolchains[key])
                         executable = shutil.which("codex", path=env["PATH"])
                         if executable is None:
                             return {"capacity": "unavailable", "models": None, "windows": None, "model_windows": None}
@@ -441,16 +456,27 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                                 raise ValueError("JOB_STORAGE_LIMIT")
                             stamp = now()
                             conn.execute("INSERT INTO jobs(id,principal,resource,workflow,request_key,state,created,updated) VALUES(?,?,?,?,?,?,?,?)",
-                                         (effect_id, actor, workspace_resource(jobs.policy), "codex_capabilities", effect_id, "RUNNING", stamp, stamp))
+                                         (effect_id, actor, "remote-wsl" if project is None else workspace_resource(jobs.policy), "codex_capabilities", effect_id, "RUNNING", stamp, stamp))
                             jobs.event(conn, effect_id, "RUNNING")
                             conn.execute("INSERT INTO fixture_effects(job_id,token,context_id) VALUES(?,?,?)", (effect_id, effect_token, binding))
                         result, clean = provider_catalog(executable, root, env, enabled)
                         if not clean:
                             raise ValueError("CODEX_PROBE_UNCERTAIN")
-                        current, current_root = project_checkout(runtime, jobs.policy, actor, project, expected_sha)
-                        if binding_digest(current, current_root) != binding:
-                            raise PermissionError("DENIED")
-                        check()
+                        # The child has stopped. A revoked grant or changed binding
+                        # prevents disclosure, not release of a verified clean effect.
+                        try:
+                            if project is None:
+                                if jobs.policy.installation_toolchain(CODEX_PROFILE) != env:
+                                    raise PermissionError("DENIED")
+                            else:
+                                current, current_root = project_checkout(runtime, jobs.policy, actor, project, expected_sha)
+                                if binding_digest(current, current_root) != binding:
+                                    raise PermissionError("DENIED")
+                            check()
+                        except (OSError, ValueError, TypeError):
+                            jobs.finish(effect_id, "BLOCKED", {"reason": "AUTHORIZATION_OR_BINDING_CHANGED"},
+                                        fixture_absent=True, fixture_context=binding)
+                            raise PermissionError("DENIED") from None
                         with jobs.transaction() as conn:
                             conn.execute("UPDATE fixture_effects SET resolved_at=? WHERE job_id=? AND token=? AND resolved_at IS NULL", (now(), effect_id, effect_token))
                             jobs.transition(conn, effect_id, "RUNNING", "SUCCEEDED")
@@ -461,6 +487,16 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                     raise PermissionError("DENIED") from None
                 except (OSError, ValueError, TypeError):
                     raise ValueError("CODEX_CAPABILITIES_UNAVAILABLE") from None
+
+        if supervised_workspace and workspace_backend is not None:
+            @mcp.tool(annotations=read)
+            async def preview_workspace_execute(project: StrictStr, expected_sha: StrictStr,
+                                                profile: StrictStr, request_key: StrictStr,
+                                                changes: list[dict[str, StrictStr | None]] | None = None,
+                                                pr: StrictInt | None = None) -> dict:
+                """Present exact registered command plan, impact and evidence; no Job or execution."""
+                return await submit_workspace_request(project, expected_sha, profile, request_key,
+                                                      execute=True, changes=changes, pr=pr, preview=True)
 
             @mcp.tool(annotations=write)
             async def submit_codex_job(project: StrictStr, expected_sha: StrictStr,
@@ -709,6 +745,9 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                 from .remote_wsl import RESOURCE, WORKFLOW
                 if (row["resource"], row["workflow"]) == (RESOURCE, WORKFLOW):
                     return admin.access_job(jobs, actor, job_id)
+                if (row["resource"], row["workflow"]) == (RESOURCE, "codex_capabilities"):
+                    admin.require(actor)
+                    return
         if workspace_candidate:
             try:
                 request = require_workspace_job(jobs, actor, job_id, allow_execute=workspace_backend is not None)
@@ -740,7 +779,7 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
         return check
 
     if admin is not None:
-        from .remote_wsl import RESOURCE, SCRIPT, WORKFLOW
+        from .remote_wsl import DIGEST, RESOURCE, SCRIPT, WORKFLOW
         from .core import QueueLimitError
 
         async def admin_call(perform):
@@ -767,9 +806,34 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             return await asyncio.to_thread(invoke)
 
         @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
-        async def remote_wsl_status(project: StrictStr, job_id: StrictStr | None = None) -> dict:
-            """Observe the approved enrollment and optional per-event notification receipts."""
+        async def remote_wsl_status(project: StrictStr | None = None, job_id: StrictStr | None = None) -> dict:
+            """Observe installation readiness, or an approved enrollment and its Job receipts."""
             return await admin_call(lambda actor, check, _: admin.status(jobs, actor, project, check, job_id))
+
+        @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
+        async def infisical_resource_status(project_id: StrictStr, environment: Literal["dev", "staging"],
+                                             path: StrictStr) -> dict:
+            """Verify reader access to the explicitly approved Infisical project, environment and folder."""
+            target = {"project_id": project_id, "environment": environment, "path": path}
+            return await admin_call(lambda actor, check, _: admin.infisical_status(actor, target, check))
+
+        if maintenance is not None:
+            from .notifications import installation_receipts
+
+            @mcp.tool(annotations=read)
+            async def resend_installation_status(request_id: StrictStr) -> dict:
+                """Read receipt states for an authorized terminal maintenance event in the existing installation scope."""
+                def observe(actor, check, _):
+                    if not DIGEST.fullmatch(request_id):
+                        raise PermissionError("DENIED")
+
+                    def current():
+                        check()
+                        admin.require(actor)
+
+                    return installation_receipts(jobs, actor, maintenance, request_id, current)
+
+                return await admin_call(observe)
 
         @mcp.tool(annotations=read)
         async def preview_remote_wsl(project: StrictStr, request_key: StrictStr,
@@ -948,10 +1012,10 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
 
     if type(github_provider) is MultiProjectContext:
         @mcp.tool(annotations=read)
-        async def methodology_context(project: StrictStr, workflow: StrictStr,
-                                      skills: list[StrictStr], templates: list[StrictStr],
+        async def methodology_context(workflow: StrictStr, skills: list[StrictStr], templates: list[StrictStr],
+                                      project: StrictStr | None = None,
                                       expected_revision: StrictStr | None = None) -> dict:
-            """Read selected versioned methodology documents; no arbitrary file paths."""
+            """Read central methodology, optionally with authorized project technical instructions."""
             def execute():
                 def observe(outcome):
                     try:
@@ -963,6 +1027,22 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                 try:
                     actor = principal()
                     token = get_access_token()
+                    if project is None:
+                        from .methodology import CANONICAL, installed_receipt
+                        def check_installation():
+                            if (principal() != actor or token.expires_at is None
+                                    or token.expires_at <= time.time() or not verifier.enabled()):
+                                raise PermissionError("DENIED")
+                        check_installation()
+                        installed = installed_receipt()["sha"]
+                        if expected_revision is not None and expected_revision != installed:
+                            raise ValueError("METHODOLOGY_VERSION_MISMATCH")
+                        result = installed_context(None, CANONICAL, workflow, skills, templates, installed)
+                        check_installation()
+                        observe("complete")
+                        check_installation()
+                        return result
+
                     provider, path = github_provider.open_project(actor, project)
                     repository = provider.require(actor, project)
 

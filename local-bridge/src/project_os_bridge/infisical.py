@@ -15,7 +15,7 @@ import httpx
 
 from .github_operational import _private_bytes, _unique_object
 from .github_context import PROJECT
-from .workos_auth import private_file
+from .workos_auth import private_directory, private_file
 from .workspace_profiles import PROFILES
 
 BINDINGS = "workspace-infisical.json"
@@ -156,6 +156,59 @@ def validate_enrollment(data):
         if public.startswith(private) or private.startswith(public):
             raise ValueError("INFISICAL_ENROLLMENT_POLICY_INVALID")
     return data
+
+
+def read_bindings(path, raw=None):
+    data = json.loads(_private_bytes(path, MAX_BINDINGS) if raw is None else raw,
+                      object_pairs_hook=_unique_object)
+    if not isinstance(data, dict):
+        raise ValueError("INFISICAL_BINDING_INVALID")
+    return data
+
+
+def reader_scopes(root):
+    """Reuse configured reader identities, without treating a binding as a grant."""
+    data = read_bindings(root / BINDINGS)
+    scopes = []
+    for name, binding in data.items():
+        try:
+            if name == ENROLLMENT:
+                validate_enrollment(binding)
+            elif matches(PROJECT, name):
+                validate_binding(binding)
+                if "project_id" not in binding:
+                    continue
+            else:
+                continue
+        except (ValueError, TypeError, KeyError):
+            continue
+        scopes.append(binding)
+    return scopes
+
+
+def resource_reader(root, resource, *, approved_scopes=None):
+    scopes = [scope for scope in (reader_scopes(root) if approved_scopes is None else approved_scopes)
+              if scope["environment"] == resource["environment"]
+              and resource["path"] in (scope.get(key) for key in PATH_FIELDS)
+              and scope.get("project_id", resource["project_id"]) == resource["project_id"]]
+    exact = [scope for scope in scopes if "project_id" in scope]
+    configs = [{key: scope[key] for key in SCOPE_FIELDS} for scope in (exact or scopes)]
+    if not configs or any(cfg != configs[0] for cfg in configs):
+        return None
+    return {**configs[0], "project_id": resource["project_id"], "private_path": resource["path"]}
+
+
+def reader_credential(root, scope):
+    return root / "infisical-identities" / (scope["reader"] + ".json")
+
+
+def reader_available(root, scope):
+    path = reader_credential(root, scope)
+    try:
+        private_directory(path.parent)
+        return 0 < private_file(path).st_size <= 8192
+    except (OSError, ValueError):
+        return False
 
 
 class InfisicalClient:
@@ -524,6 +577,7 @@ class InfisicalBindings:
         self.write_lock = threading.Lock()
         self.entries = entries or {}
         self.allow_missing = allow_missing
+        self.use_projects = frozenset(project for project, ops in initial_grants.items() if USE in ops)
         self.bindings = self.read()
         self.enrollment = (validate_enrollment(self.bindings.pop(ENROLLMENT))
                            if ENROLLMENT in self.bindings else None)
@@ -535,24 +589,19 @@ class InfisicalBindings:
             validate_enrollment(policy)
         for project, data in self.bindings.items():
             validate_binding(data)
-            if ("repository_id" not in data
-                    and (project not in initial_grants or (data["profiles"] and USE not in initial_grants[project]))):
-                raise ValueError("INFISICAL_BINDING_INVALID")
+        # A valid but dormant binding is configuration, not authority.
+        # Live grants are checked by the operation; build use also retains its
+        # initial authorization ceiling. Do not block unrelated providers.
 
     def read(self, raw=None):
         try:
-            if raw is None:
-                raw = _private_bytes(self.path, MAX_BINDINGS)
-            data = json.loads(raw, object_pairs_hook=_unique_object)
+            return read_bindings(self.path, raw)
         except FileNotFoundError:
             if self.allow_missing and not os.path.lexists(self.path):
                 return {}
             raise InfisicalError("INFISICAL_BINDING_UNAVAILABLE") from None
         except (OSError, ValueError, RecursionError):
             raise InfisicalError("INFISICAL_BINDING_UNAVAILABLE") from None
-        if not isinstance(data, dict):
-            raise InfisicalError("INFISICAL_BINDING_UNAVAILABLE")
-        return data
 
     def profile_digest(self, project, profile):
         data = self.bindings.get(project)
@@ -666,6 +715,9 @@ class InfisicalBindings:
                 temporary.unlink(missing_ok=True)
 
     def job_values(self, project, profile, enabled, *, static_names=()):
+        if project not in self.use_projects:
+            raise InfisicalError("INFISICAL_DENIED")
+
         def check():
             if not enabled():
                 raise InfisicalError("INFISICAL_AUTHORIZATION_REVOKED")

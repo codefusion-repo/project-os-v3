@@ -84,16 +84,16 @@ class MethodologyTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 installed_receipt()
 
-    def test_pinned_selection_exact_git_documents_and_dedup(self):
+    def test_central_selection_ignores_legacy_pin_and_deduplicates(self):
         (self.kit / "PROJECT_OS.md").write_text("uncommitted content\n")
         result = build_context(self.kit, self.installed, self.project, "example/demo",
                                "implement", ["testing", "repo-context", "testing"], ["comment", "comment"])
-        self.assertEqual(result["methodology_revision"], self.base)
+        self.assertEqual(result["methodology_revision"], self.installed)
         docs = {doc["path"]: doc for doc in result["documents"]}
         self.assertEqual(len(docs), len(result["documents"]))
-        self.assertEqual(docs["PROJECT_OS.md"]["content"], "base methodology\n")
+        self.assertEqual(docs["PROJECT_OS.md"]["content"], "new methodology\n")
         self.assertEqual(docs["PROJECT_OS.md"]["blob_sha"],
-                         self.git(self.kit, "rev-parse", self.base + ":PROJECT_OS.md"))
+                         self.git(self.kit, "rev-parse", self.installed + ":PROJECT_OS.md"))
         self.assertIn("skills/github-traceability/SKILL.md", docs)
         self.assertIn("skills/testing/SKILL.md", docs)
         self.assertIn("templates/comment.md", docs)
@@ -111,14 +111,17 @@ class MethodologyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_context(self.kit, self.installed, self.project, CANONICAL, workflow, skills, [])
 
-    def test_uninstalled_pin_fails_without_fallback(self):
-        (self.kit / "PROJECT_OS.md").write_text("candidate\n")
-        candidate = self.commit(self.kit)
-        (self.project / "AGENTS.md").write_text(
-            "Canonical codefusion-repo/project-os-v3\nProject-OS-Version: " + candidate + "\n")
-        self.commit(self.project)
+    def test_project_without_pin_uses_central_and_rejects_explicit_mismatch(self):
+        for marker in ("", "Project-OS-Version: " + "f" * 40, "Project-OS-Version: main"):
+            (self.project / "AGENTS.md").write_text("Canonical codefusion-repo/project-os-v3\n" + marker + "\n")
+            self.commit(self.project)
+            result = build_context(self.kit, self.installed, self.project, "example/demo", "implement", [], [])
+            self.assertEqual(result["methodology_revision"], self.installed)
         with self.assertRaises(ValueError):
-            build_context(self.kit, self.installed, self.project, "example/demo", "implement", [], [])
+            build_context(self.kit, self.installed, self.project, "example/demo", "implement", [], [],
+                          expected_revision=self.base)
+        result = build_context(self.kit, self.installed, None, CANONICAL, "implement", [], [])
+        self.assertEqual(result["methodology_revision"], self.installed)
 
     def test_newer_integrated_pin_without_runtime_update(self):
         (self.kit / "PROJECT_OS.md").write_text("integrated methodology\n")
@@ -126,7 +129,7 @@ class MethodologyTests(unittest.TestCase):
         (self.project / "AGENTS.md").write_text(
             "Canonical codefusion-repo/project-os-v3\nProject-OS-Version: " + integrated + "\n")
         self.commit(self.project)
-        for repo in ("example/demo", CANONICAL):
+        for repo in (CANONICAL,):
             result = build_context(self.kit, self.installed, self.project, repo,
                                    "implement", [], [], expected_revision=integrated,
                                    integrated_head=lambda: integrated)
@@ -165,7 +168,7 @@ class MethodologyTests(unittest.TestCase):
         (self.project / "AGENTS.md").write_text(
             "Canonical codefusion-repo/project-os-v3\nProject-OS-Version: " + integrated + "\n")
         self.commit(self.project)
-        for repository, root in ((CANONICAL, development), ("example/demo", self.project)):
+        for repository, root in ((CANONICAL, development),):
             result = build_context(self.kit, self.installed, root, repository, "implement", [], [],
                                    expected_revision=integrated, integrated_head=lambda: integrated,
                                    canonical_checkout=lambda: development)

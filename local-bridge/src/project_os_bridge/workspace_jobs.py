@@ -46,7 +46,7 @@ class SupervisedWorkspacePolicy(Policy):
         if admin_manifest is not None:
             from .remote_wsl import augment_entries
             self.initial_entries = augment_entries(self.initial_entries, admin_manifest)
-        self.initial = self.current(startup=True)
+        self.initial = self.current()
         self.admin = None
         allow_missing_infisical = False
         if admin_manifest is not None:
@@ -60,9 +60,20 @@ class SupervisedWorkspacePolicy(Policy):
                     allow_missing_infisical |= "infisical" in plan and plan["infisical"] is not None
         self.infisical = (InfisicalBindings(self.root, self.initial, entries=self.initial_entries,
                                            allow_missing=allow_missing_infisical)
-                          if allow_missing_infisical or os.path.lexists(self.root / INFISICAL_BINDINGS) else None)
+                          if allow_missing_infisical or os.path.lexists(self.root / INFISICAL_BINDINGS)
+                          else None)
         self.execution_binding = None
+        self.installation_toolchains = {}
         self.backend = None
+
+    def installation_toolchain(self, profile):
+        """A configured provider environment, not authority to execute a project."""
+        from .execution import _environment
+        if (self.execution_binding is None
+                or _private_bytes(self.root / SUPERVISED_EXECUTION, 65536) != self.execution_binding):
+            return None
+        config = self.installation_toolchains.get(profile)
+        return _environment(config) if config is not None else None
 
     def execution_available(self, project=None):
         if self.execution_binding is None or self.backend is None or not self.verifier.enabled():
@@ -83,13 +94,18 @@ class SupervisedWorkspacePolicy(Policy):
         except (OSError, ValueError, TypeError):
             return False
 
-    def current(self, *, startup=False):
+    def current(self):
+        path = self.root / SUPERVISED_GRANTS
         try:
-            data = json.loads(_private_bytes(self.root / SUPERVISED_GRANTS, 65536),
-                              object_pairs_hook=_unique_object)
+            try:
+                raw = _private_bytes(path, 65536)
+            except FileNotFoundError:
+                if self.allow_empty_grants and not os.path.lexists(path):
+                    return {}
+                raise
+            data = json.loads(raw, object_pairs_hook=_unique_object)
             entries = registry_entries(self.runtime)
             if (not isinstance(data, dict) or (not data and not self.allow_empty_grants)
-                    or (startup and not set(data) <= set(entries))
                     or any(not PROJECT.fullmatch(key) for key in data)):
                 raise ValueError("Invalid workspace grants")
             for ops in data.values():
@@ -173,15 +189,16 @@ class SupervisedWorkspacePolicy(Policy):
 def load_supervised_workspace_policy(verifier, base_grants, *, supervised, multi):
     from .remote_wsl import MANIFEST, read_manifest
 
-    if not os.path.lexists(verifier.state_dir / SUPERVISED_GRANTS):
+    manifest = verifier.state_dir / MANIFEST
+    admin_opt_in = os.path.lexists(manifest)
+    if not admin_opt_in and not os.path.lexists(verifier.state_dir / SUPERVISED_GRANTS):
         return None
     if (not supervised or not multi or verifier.state_dir.name != "state"
             or any(os.path.lexists(verifier.state_dir / name) for name in
                    (MARKER, "local-fixture-mode", "local-package-mode", "fixture-image", "fixture-context"))):
         raise PermissionError("Supervised preparation profile required")
-    manifest = verifier.state_dir / MANIFEST
     admin_manifest = None
-    if os.path.lexists(manifest):
+    if admin_opt_in:
         from .diagnostics import bounded_text
         kernel = bounded_text(Path("/proc/sys/kernel/osrelease"), 4096).casefold()
         if os.getuid() == 0 or "microsoft" not in kernel or "wsl2" not in kernel:
@@ -191,8 +208,8 @@ def load_supervised_workspace_policy(verifier, base_grants, *, supervised, multi
 
 
 def load_supervised_workspace_backend(policy):
-    """Load only the private direct WSL profile bindings; no legacy fallback."""
-    from .execution import WorkspaceWSL
+    """Reuse installation toolchains; grants and QA targets remain resource-specific."""
+    from .execution import WorkspaceWSL, _environment
     from .android_qa import QASignerBinding
     if type(policy) is not SupervisedWorkspacePolicy:
         return None
@@ -201,27 +218,56 @@ def load_supervised_workspace_backend(policy):
         return None
     raw = _private_bytes(path, 65536)
     data = json.loads(raw, object_pairs_hook=_unique_object)
-    if not isinstance(data, dict) or not data or not set(data) <= set(policy.initial):
+    if not isinstance(data, dict) or not data:
         raise ValueError("Invalid workspace execution bindings")
-    toolchains, plans, signers = {}, {}, {}
+    profiles_allowed = {*PROFILES, CODEX_PROFILE}
+    shared = data.pop("$toolchains", {})
+    if not isinstance(shared, dict) or not set(shared) <= profiles_allowed:
+        raise ValueError("Invalid installation toolchains")
+    for config in shared.values():
+        _environment(config)
+    candidates, toolchains, plans, signers = {}, {}, {}, {}
+    required = {"workspace_prepare", "workspace_materialize", "workspace_execute"}
+    # Existing owner-private toolchains describe installed tools, not grants.
+    # Reuse an unambiguous configuration even if its old route is now dormant.
+    # Only the live resource grants below authorize execution.
     for project, profiles in data.items():
-        if not isinstance(profiles, dict) or not profiles or not set(profiles) <= {*PROFILES, CODEX_PROFILE}:
+        if not PROJECT.fullmatch(project) or not isinstance(profiles, dict) or not profiles or not set(profiles) <= profiles_allowed:
             raise ValueError("Invalid workspace execution profiles")
         for profile, entry in profiles.items():
-            fields = {"toolchain"} | ({"qa", "qa_signing"} if profile in QA_PROFILES else set())
-            if (not isinstance(entry, dict) or set(entry) != fields
-                    or not {"workspace_prepare", "workspace_materialize", "workspace_execute", profile}
-                           <= policy.initial[project]):
+            extra = {"qa", "qa_signing"} if profile in QA_PROFILES else set()
+            if not isinstance(entry, dict) or not extra <= set(entry) <= extra | {"toolchain"}:
                 raise ValueError("Invalid workspace execution binding")
+            if "toolchain" in entry:
+                config = entry["toolchain"]
+                _environment(config)
+                choices = candidates.setdefault(profile, [])
+                if config not in choices:
+                    choices.append(config)
+    defaults = {profile: configs[0] for profile, configs in candidates.items() if len(configs) == 1}
+    defaults.update(shared)
+    for project, ops in policy.initial.items():
+        for profile in profiles_allowed & ops:
+            if not required <= ops:
+                continue
+            entry = data.get(project, {}).get(profile, {})
+            # QA signing and build targets identify a real resource, not a provider.
+            if profile in QA_PROFILES and not {"qa", "qa_signing"} <= set(entry):
+                continue
+            config = entry.get("toolchain", defaults.get(profile))
+            if config is None:
+                continue
             route = execution_route(profile, project)
-            toolchains[route] = entry["toolchain"]
+            toolchains[route] = config
             if profile in QA_PROFILES:
                 plans[route] = entry["qa"]
                 signers[route] = QASignerBinding(entry["qa_signing"])
-    backend = WorkspaceWSL(toolchains, qa_plans=plans, qa_signers=signers, infisical=policy.infisical)
+    backend = (WorkspaceWSL(toolchains, qa_plans=plans, qa_signers=signers, infisical=policy.infisical)
+               if toolchains else None)
     if _private_bytes(path, 65536) != raw:
         raise PermissionError("WORKSPACE_BINDING_CHANGED")
     policy.execution_binding, policy.backend = raw, backend
+    policy.installation_toolchains = defaults
     return backend
 
 

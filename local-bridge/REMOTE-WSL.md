@@ -1,11 +1,30 @@
 # Remote WSL enrollment and verification
 
-[#82](https://github.com/codefusion-repo/project-os-v3/issues/82) adds a candidate to the existing supervised, multi-project Local Bridge on dedicated WSL2. The operator must opt in locally against the reviewed installation. Browser uses the existing OAuth subject and Jobs. [#64](https://github.com/codefusion-repo/project-os-v3/issues/64) will incorporate this setup and its diagnostics in the unified enrollment UI.
+The existing supervised Local Bridge on dedicated WSL2 supports installation-level administration with local operator consent. Browser uses the existing OAuth subject and Jobs. The [revised #82 decision](https://github.com/codefusion-repo/project-os-v3/issues/82#issuecomment-7270850270) allows the supervised multi-project profile to have an empty registry. [#64](https://github.com/codefusion-repo/project-os-v3/issues/64#issuecomment-7270852487) will detect existing settings and ask for consent and resource selection when the requested operation requires them.
 
-## Operator preparation
+## Installation opt-in
 
-- Use the existing unprivileged Bridge, private state, HTTPS, tunnel, GitHub reader and multi-project registry. Prepare the selected existing checkout and its ignored project configuration through the [project enrollment contract](README.md#enroll-another-registered-repository). The repository ID must match the dedicated GitHub reader. The Bridge reuses the Git and GitHub CLI available on the supervised Linux path and checks Git's version and actual repository access.
-- Prepare any selected toolchain or execution profile in the existing private workspace execution binding. An owner must resolve missing binaries, credentials, provider membership, profile definitions or a legacy registry migration. The handler reports the affected prerequisite. Browser parameters contain no commands, paths, provider destinations or credential values.
+1. On the reviewed installed version, run the existing setup module locally with the current instance root. It verifies the installed handler against the central receipt, reuses the existing private state, and asks only for operator consent. No repository, email, secret, or provider identifier is required.
+
+   ```bash
+   "$HOME/project-os-v3-central/local-bridge/.venv/bin/python" -I -m project_os_bridge.setup_instance \
+     --root "$HOME/.project-os-bridge" --remote-wsl-enable
+   ```
+
+2. The opt-in uses the existing owner-private `state/remote-wsl-operations.json` (mode `0600`) with an empty project map. Existing valid approvals are preserved. The supervised multi-project profile may have an empty registry and no workspace grants. No provider is re-enrolled and no service is restarted by setup.
+3. When the instance is idle and clear of unresolved effects, use the existing [local lifecycle](README.md#supervised-https-preparation-explicit-local-only) `stop`, `start` and `status` actions against the same `ROOT`. Verify authenticated health and refresh the Browser tool list. `remote_wsl_status()` reads installation-level status. Removing the manifest revokes administrative access immediately. Startup controls tool registration, and health reports live admission separately.
+
+## Provider status without a repository
+
+- `remote_wsl_status()` reports validated local provider configuration and availability, with upstream authentication `not_checked` and authorization `resource_required`. Infisical availability checks the private reader credential file without opening it. Resend availability checks the existing sending configuration locally. The status contains no provider or recipient identities.
+- `infisical_resource_status(project_id, environment, path)` reuses an existing exact resource binding and live Infisical read grant without any further setup. Only a genuinely new dev/QA resource requires explicit approval: an optional `infisical_read` object in the same private manifest specifies its native ID, environment and non-root path. A shared enrollment reader never implies authorization by itself. The probe verifies login and scoped metadata access separately, returns status only, and opens no secret values. Revoked grants or consent deny the affected resource. Project-specific creation, public writes and build injection still require their existing resource authorizations.
+- `codex_capabilities()` reads the authorized installation catalog without a checkout. It reuses the existing shared toolchain and worker; an actual implementation Job still requires the target repository and its execution grant.
+- For Resend, `resend_installation_status(request_id)` reads the existing receipts for one terminal maintenance request. Use the request ID already returned by `maintenance_status`. The separate maintenance opt-in and an existing recipient scope for `installation` must be current. The response shows aggregate receipt states and leaves current provider authentication untested. An `accepted` receipt records historical provider acceptance. Inbox receipt remains `not_observed`. The read respects existing cutoff timestamps and takes no email address or sender input. Project Job receipts remain available through the scoped project flow below.
+
+## Optional project enrollment
+
+- When a repository operation is needed, prepare the selected existing checkout and its ignored project configuration through the [project enrollment contract](README.md#enroll-another-registered-repository). The repository ID must match the dedicated GitHub reader. The Bridge reuses the Git and GitHub CLI available on the supervised Linux path and checks Git's version and actual repository access.
+- Reuse any already configured compatible installation toolchain; specify a project execution target only when the operation requires it. An owner must resolve missing binaries, credentials, provider membership, profile definitions or a legacy registry migration. The handler reports the affected prerequisite. Browser parameters contain no commands, paths, provider destinations or credential values.
 - Review the installed Bridge SHA and the SHA-256 of the reviewed [enrollment handler](src/project_os_bridge/wsl_enrollment_v1.py). Stage an owner-private regular `state/remote-wsl-operations.json` with the following shape. The example uses synthetic values. Generate a fresh random 32-hex approval ID for initial provisioning or a newly authorized scope. Keep the file and each approval ID private.
 
 ```json
@@ -50,4 +69,4 @@ If the recorded target differs, the Bridge retains the reconciliation and disabl
 
 ## Verification scope
 
-Automated coverage uses real local Git and the durable database with synthetic configuration and provider responses. Review and CI precede dogfood. The remaining live check uses a disposable operator-authorized project inside the existing WSL instance. Verify registration, effective grants, an existing Infisical binding, notification scope and already-recorded Job receipts from Browser. Verify lifecycle readiness through the existing maintenance evidence and test revocation without repeating a build, signing step, upload or delivery.
+Automated coverage uses synthetic configuration and provider responses, real local Git for the project path and the existing durable database. Review and CI precede dogfood. First verify installation opt-in and sanitized diagnostics from Browser without selecting a repository. Then verify authorized existing provider resources and receipts, and use an operator-authorized project only for project enrollment acceptance. Reuse the existing maintenance readiness and Job evidence, including for revocation checks. Preserve existing builds, signing, uploads and deliveries.

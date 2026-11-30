@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from project_os_bridge.setup_instance import initialize
+from project_os_bridge.setup_instance import initialize, enable_remote_wsl
 
 ISSUER = "https://fixture.authkit.app"
 RESOURCE = "https://api.openai.com/v1/mcp/tunnel_fixture"
@@ -109,6 +109,36 @@ class SetupTests(unittest.TestCase):
             finally:
                 os.umask(original_umask)
 
+    def test_remote_wsl_opt_in_without_project_or_provider_config(self):
+        import contextlib
+        from project_os_bridge.remote_wsl import MANIFEST, read_manifest
+        from project_os_bridge.wsl_enrollment_v1 import SOURCE_SHA256
+        from project_os_bridge import wsl_enrollment_v1
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            source = Path(wsl_enrollment_v1.__file__).read_text(encoding="utf-8")
+            with patch("project_os_bridge.setup_instance.os.getuid", return_value=os.getuid()), \
+                    patch("project_os_bridge.diagnostics.bounded_text", return_value="microsoft-wsl2"), \
+                    patch("project_os_bridge.lifecycle.prepared_unit", return_value=root / "unit"), \
+                    patch("project_os_bridge.lifecycle.exclusive_lifecycle", side_effect=contextlib.nullcontext), \
+                    patch("project_os_bridge.lifecycle.snapshot", return_value={"linked": True, "active": "active", "pending_job": False}), \
+                    patch("project_os_bridge.maintenance_guard.require_no_installation"), \
+                    patch("project_os_bridge.github_operational.registry_entries", return_value={}), \
+                    patch("project_os_bridge.methodology.checkout"), \
+                    patch("project_os_bridge.methodology.installed_receipt", return_value={"sha": "a" * 40}), \
+                    patch("project_os_bridge.methodology.document", return_value={"content": source}):
+                if os.getuid() == 0:
+                    with self.assertRaises(PermissionError):
+                        enable_remote_wsl(root)
+                    return
+                self.assertTrue(enable_remote_wsl(root))
+                self.assertEqual(read_manifest(state / MANIFEST), {"script_sha256": SOURCE_SHA256, "projects": {}})
+                self.assertEqual((state / MANIFEST).stat().st_mode & 0o777, 0o600)
+                self.assertFalse(enable_remote_wsl(root))
+                self.assertEqual(list(state.iterdir()), [state / MANIFEST])
+
     def test_cli_help_exposes_service_option(self):
         import subprocess
         import sys
@@ -116,6 +146,7 @@ class SetupTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0)
         self.assertIn("--prepare-service", result.stdout)
+        self.assertIn("--remote-wsl-enable", result.stdout)
         self.assertNotIn("--no-fixture", result.stdout)
 
     @unittest.skipIf(os.getuid() == 0, "Requires unprivileged user")
