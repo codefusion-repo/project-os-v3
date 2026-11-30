@@ -192,7 +192,7 @@ class MaintenanceTests(unittest.TestCase):
                 {"state": "INTERRUPTED"}}),))
         self.service.idle_jobs()
 
-    def run_fixture(self, *, rollback=False, fail=None, revoke=False):
+    def run_fixture(self, *, rollback=False, fail=None, revoke=False, recovery=None, revoke_during=None):
         if rollback:
             m.save(self.service.venv / m.RECEIPT, TARGET)
             result = self.submit(action="rollback", expected=NEW, target=OLD,
@@ -209,7 +209,15 @@ class MaintenanceTests(unittest.TestCase):
             m.save(path, {"demo": {"fixture": True}})
             bindings[path] = (path.read_bytes(), path.stat().st_ino, path.stat().st_mode)
         flags = [m.FLAGS[0], m.FLAGS[2]]
+        stamps = {name: (service.state / name).stat().st_ino for name in flags}
         head_now = [head]
+        token = ("maintenance:" + result["id"] + "\n").encode("ascii")
+
+        def assert_suspended():
+            global_flag = service.state / m.FLAGS[0]
+            if global_flag.exists():
+                self.assertEqual(global_flag.read_bytes(), token)
+            self.assertFalse(service.enabled())
 
         def preflight(record):
             record["flags"] = flags
@@ -219,8 +227,8 @@ class MaintenanceTests(unittest.TestCase):
 
         def lifecycle(action):
             events.append(action)
-            self.assertFalse((service.state / m.FLAGS[0]).exists())
-            if action == fail:
+            assert_suspended()
+            if action in (fail, recovery):
                 raise RuntimeError("fixture failure")
 
         def git(kit, *args):
@@ -232,17 +240,32 @@ class MaintenanceTests(unittest.TestCase):
 
         def coordinator(revision, action, *args):
             self.assertEqual(revision, NEW)
-            self.assertFalse((service.state / m.FLAGS[0]).exists())
+            assert_suspended()
             events.append(action)
+            self.assertEqual(args[:2], ("--maintenance-request", result["id"]))
+            if revoke_during and action == revoke_during[0]:
+                (service.state / revoke_during[1]).unlink()
+            if action == "recover-release":
+                self.assertEqual(service.current()["state"], "LOCAL_RECOVERY_REQUIRED")
+                if recovery == "partial":
+                    raise RuntimeError("Incomplete restore")
+                if recovery == "receipt":
+                    m.save(service.venv / m.RECEIPT, TARGET)
             if action == fail:
+                if recovery:
+                    raise m.DiagnosticFailure({"step": "installer_regressions", "code": "COMMAND_FAILED",
+                                               "exit_code": 49},
+                                              "restore_unconfirmed" if recovery == "unconfirmed" else "restored")
                 raise RuntimeError("fixture failure")
             if action in ("upgrade", "restore"):
                 m.save(service.venv / m.RECEIPT, PREVIOUS if rollback else TARGET)
 
         def ready():
             events.append("readiness")
-            self.assertFalse((service.state / m.FLAGS[0]).exists())
-            if fail == "readiness":
+            assert_suspended()
+            if revoke_during and revoke_during[0] == "readiness":
+                (service.state / revoke_during[1]).unlink()
+            if "readiness" in (fail, recovery):
                 raise RuntimeError("fixture failure")
 
         primary = service.state / "security-audit.jsonl"
@@ -273,8 +296,43 @@ class MaintenanceTests(unittest.TestCase):
         elif fail:
             self.assertFalse(ok)
             self.assertEqual(status["state"], "LOCAL_RECOVERY_REQUIRED")
-            self.assertFalse((service.state / m.FLAGS[0]).exists())
-            self.assertEqual(events[-1], fail)
+            if recovery:
+                self.assertEqual(status["diagnostic"], {"step": "installer_regressions",
+                                                        "code": "COMMAND_FAILED", "exit_code": 49})
+                expected = ["stop", "fast-forward", "fence", "upgrade"]
+                if recovery != "unconfirmed" and not (revoke_during and revoke_during[0] == "upgrade"):
+                    expected += ["recover-release"]
+                if recovery not in ("partial", "receipt", "unconfirmed") and (not revoke_during or
+                        revoke_during[0] == "readiness"):
+                    expected += ["start"]
+                    if recovery != "start":
+                        expected += ["readiness"]
+                    if recovery in ("start", "readiness") or revoke_during:
+                        expected += ["stop"]
+                self.assertEqual(events, expected)
+                if recovery == "ready" and not revoke_during:
+                    self.assertEqual(m.receipt(service.venv), PREVIOUS)
+                    self.assertTrue(service.enabled())
+                    for name in flags:
+                        self.assertEqual(m.private_bytes(service.state / name, 0), b"")
+                        self.assertEqual((service.state / name).stat().st_ino, stamps[name])
+                else:
+                    self.assertFalse(service.enabled())
+                    self.assertEqual(fresh.current()["state"], "LOCAL_RECOVERY_REQUIRED")
+                    with self.assertRaises(PermissionError):
+                        self.submit("next")
+                    self.launch.assert_called_once()
+                    self.assertEqual(status["recovery"]["state"], "UNCONFIRMED")
+                    self.assertEqual(status["recovery"]["diagnostic"]["step"],
+                                     "recovery_opt_ins" if revoke_during else {
+                                         "start": "recovery_start", "readiness": "recovery_readiness",
+                                         "partial": "recovery_release", "receipt": "recovery_release",
+                                         "unconfirmed": "coordinator_restore"}[recovery])
+                    if revoke_during:
+                        self.assertFalse((service.state / revoke_during[1]).exists())
+            else:
+                self.assertFalse(service.enabled())
+                self.assertEqual(events[-1], fail)
             with self.assertRaises(ValueError):
                 service.run(result["id"])
         else:
@@ -303,6 +361,102 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_failure_after_fence_requires_local_recovery(self):
         self.run_fixture(fail="upgrade")
+
+    def test_verified_recovery_archives_failure_and_admits_next_request(self):
+        self.run_fixture(fail="upgrade", recovery="ready")
+        self.assertIsNone(self.service.current())
+        original = self.service.status("request-1")
+        self.assertEqual(original["recovery"], {"state": "LOCAL_READY", "diagnostic": None})
+        history = self.service.store / (original["id"] + ".json")
+        archived = m.validate_record(m.read_json(history))
+        self.assertEqual(archived["state"], "LOCAL_RECOVERY_REQUIRED")
+        self.assertEqual(self.submit(), original)
+        with self.assertRaises(ValueError):
+            self.submit(target="5" * 40, run_id=124)
+        self.launch.assert_called_once()
+
+        next_request = self.submit("next", target="5" * 40, run_id=124)
+        self.assertEqual(next_request["state"], "ACCEPTED")
+        self.launch.assert_called_with(next_request["id"])
+        self.assertEqual(self.launch.call_count, 2)
+        self.assertEqual(self.submit(), original)
+        self.assertEqual(self.launch.call_count, 2)
+        self.assertEqual(m.read_json(history), archived)
+
+    def test_recovery_history_conflict_preserves_active_and_history(self):
+        ident = m.request_id("request-1")
+        history = self.service.store / (ident + ".json")
+        save = m.save
+
+        def conflict(path, data):
+            if path.name == ident + ".recovery.json":
+                save(history, {"fixture": "occupied"})
+            save(path, data)
+
+        with patch.object(m, "save", side_effect=conflict):
+            self.run_fixture(fail="upgrade", recovery="ready")
+        self.assertEqual(m.read_json(history), {"fixture": "occupied"})
+        self.assertEqual(self.service.current()["state"], "LOCAL_RECOVERY_REQUIRED")
+        with self.assertRaises(ValueError):
+            self.submit("next")
+        self.launch.assert_called_once()
+
+    def test_recovery_evidence_failure_leaves_active_request(self):
+        save = m.save
+
+        def fail_recovery_write(path, data):
+            if path.name.endswith(".recovery.json"):
+                raise OSError("fixture write failure")
+            save(path, data)
+
+        with patch.object(m, "save", side_effect=fail_recovery_write):
+            self.run_fixture(fail="upgrade", recovery="ready")
+        self.assertNotIn("recovery", self.service.status("request-1"))
+        self.assertEqual(self.service.current()["state"], "LOCAL_RECOVERY_REQUIRED")
+        with self.assertRaises(ValueError):
+            self.submit("next")
+        self.launch.assert_called_once()
+
+    def test_recovery_history_sync_failure_leaves_active_request(self):
+        history = self.service.store / (m.request_id("request-1") + ".json")
+        sync_dir = m.sync_dir
+
+        def fail_archive_sync(path):
+            if path == self.service.store and history.exists():
+                raise OSError("fixture sync failure")
+            sync_dir(path)
+
+        with patch.object(m, "sync_dir", side_effect=fail_archive_sync):
+            self.run_fixture(fail="upgrade", recovery="ready")
+        self.assertFalse(history.exists())
+        self.assertEqual(self.service.current()["state"], "LOCAL_RECOVERY_REQUIRED")
+        with self.assertRaises(ValueError):
+            self.submit("next")
+        self.launch.assert_called_once()
+
+    def test_unconfirmed_restore_does_not_request_release(self):
+        self.run_fixture(fail="upgrade", recovery="unconfirmed")
+
+    def test_failed_update_with_partial_restore_does_not_start(self):
+        self.run_fixture(fail="upgrade", recovery="partial")
+
+    def test_receipt_changes_after_recovery_release(self):
+        self.run_fixture(fail="upgrade", recovery="receipt")
+
+    def test_recovery_start_failure_keeps_admission_suspended(self):
+        self.run_fixture(fail="upgrade", recovery="start")
+
+    def test_recovery_readiness_failure_stops_without_restart(self):
+        self.run_fixture(fail="upgrade", recovery="readiness")
+
+    def test_recovery_respects_revoked_maintenance_marker(self):
+        self.run_fixture(fail="upgrade", recovery="ready", revoke_during=("upgrade", m.FLAG))
+
+    def test_recovery_rechecks_revoked_opt_in_after_release(self):
+        self.run_fixture(fail="upgrade", recovery="ready", revoke_during=("recover-release", m.FLAGS[2]))
+
+    def test_recovery_never_recreates_opt_in_revoked_during_readiness(self):
+        self.run_fixture(fail="upgrade", recovery="ready", revoke_during=("readiness", m.FLAGS[0]))
 
     def test_readiness_failure_does_not_restore_opt_ins(self):
         self.run_fixture(fail="readiness")
@@ -413,6 +567,34 @@ class TransportTests(unittest.TestCase):
                                 stderr=subprocess.PIPE, timeout=15, check=False)
         self.assertEqual(result.returncode, 0)
         self.assertIn(b"--run", result.stdout)
+
+    def test_standalone_runner_checks_remote_wsl_effects_without_runtime_imports(self):
+        from runpy import run_path
+
+        runner = run_path(str(Path(m.__file__).resolve()))["Maintenance"]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "state").mkdir(mode=0o700)
+            db = root / "state/jobs.sqlite3"
+            db.touch(mode=0o600)
+            with sqlite3.connect(db) as conn:
+                conn.executescript("CREATE TABLE jobs(workflow TEXT, state TEXT, result TEXT);"
+                                   "CREATE TABLE remote_wsl_inputs(job_id TEXT);"
+                                   "CREATE TABLE fixture_effects(resolved_at TEXT);"
+                                   "INSERT INTO jobs VALUES('remote_wsl_enrollment','FAILED','{}');")
+            with self.assertRaisesRegex(RuntimeError, "Unresolved remote administration effects"):
+                runner(root, root / "kit").idle_jobs()
+
+    def test_coordinator_diagnostic_is_allowlisted_and_bounded(self):
+        valid = b"BRIDGE_DIAGNOSTIC installer_wheel_verify COMMAND_FAILED 47 restored\n"
+        status = m.coordinator_failure(valid, 1)
+        self.assertEqual(status.rollback, "restored")
+        self.assertEqual(status.diagnostic, {"step": "installer_wheel_verify", "code": "COMMAND_FAILED",
+                                             "exit_code": 47})
+        for invalid in (valid + valid, valid + b"x" * 1024,
+                        valid.replace(b"COMMAND_FAILED", b"PRIVATE_FIXTURE_OUTPUT"),
+                        valid.replace(b"47", b"1234")):
+            self.assertIsNone(m.coordinator_failure(invalid, 1))
 
     def test_canonical_authenticated_get_and_no_anonymous_fallback(self):
         config = Path("/fixture/gh")

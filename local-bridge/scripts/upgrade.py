@@ -34,7 +34,43 @@ PROPERTIES = ("Id", "LoadState", "FragmentPath", "DropInPaths",
 SAFE_PATH = re.compile(r"/[A-Za-z0-9_./-]+")
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
+BOOT = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 INTERPRETER_FIELDS = ("dev", "ino", "uid", "mode", "size", "sha256")
+OPT_INS = ("allow-authenticated-probe", "allow-operational-diagnostics", "allow-github-context")
+INSTALL_STAGES = ("installer_preflight", "installer_venv", "installer_source", "installer_bootstrap",
+                  "installer_download", "installer_dependencies", "installer_wheel_build",
+                  "installer_wheel_verify", "installer_project_install", "installer_regressions",
+                  "installer_receipt")
+
+
+class InstallFailure(RuntimeError):
+    def __init__(self, stage, cause, rollback="none"):
+        self.stage, self.cause, self.rollback = stage, cause, rollback
+        super().__init__(stage)
+
+
+def report_failure(stage, exc):
+    rollback = "none"
+    if isinstance(exc, InstallFailure):
+        stage, exc, rollback = exc.stage, exc.cause, exc.rollback
+    exit_code = "-"
+    if isinstance(exc, subprocess.CalledProcessError):
+        code = "COMMAND_FAILED"
+        if type(exc.returncode) is int and -255 <= exc.returncode <= 255:
+            exit_code = str(exc.returncode)
+            if stage == "installer_launch" and 40 <= exc.returncode < 40 + len(INSTALL_STAGES):
+                stage = INSTALL_STAGES[exc.returncode - 40]
+    elif isinstance(exc, subprocess.TimeoutExpired):
+        code = "COMMAND_TIMEOUT"
+    elif isinstance(exc, PermissionError):
+        code = "PERMISSION_DENIED"
+    elif isinstance(exc, (OSError, sqlite3.Error)):
+        code = "IO_ERROR"
+    elif isinstance(exc, (ValueError, KeyError, TypeError)):
+        code = "INVALID_DATA"
+    else:
+        code = "CHECK_FAILED"
+    print(f"BRIDGE_DIAGNOSTIC {stage} {code} {exit_code} {rollback}", file=sys.stderr)
 
 
 def directory(path, *, private=True):
@@ -73,7 +109,7 @@ def lock(path):
 
 def git(kit, *args):
     return subprocess.check_output(["git", "-C", str(kit), *args],
-                                   text=True, timeout=30).strip()
+                                   stderr=subprocess.DEVNULL, text=True, timeout=30).strip()
 
 
 def verify_checkout(kit, sha):
@@ -246,8 +282,35 @@ def check_jobs(state):
             raise RuntimeError("Unresolved remote administration effects")
 
 
+def suspended_request(root, request_id, *, recovering=False):
+    """Authorize only the active runner's exact, still-suspended opt-ins."""
+    state = root / "state"
+    record = profile_json(root / "service/maintenance/active.json", 16384)
+    expected_state = "LOCAL_RECOVERY_REQUIRED" if recovering else "RUNNING"
+    if (record["request"]["id"] != request_id or record["state"] != expected_state
+            or type(record["flags"]) is not list or OPT_INS[0] not in record["flags"]
+            or not set(record["flags"]) <= set(OPT_INS)
+            or len(set(record["flags"])) != len(record["flags"])):
+        raise PermissionError("Unexpected maintenance record")
+    marker = state / "allow-remote-maintenance"
+    if file_info(marker, limit=0).st_size != 0:
+        raise PermissionError("Maintenance admission changed")
+    token = ("maintenance:" + request_id + "\n").encode("ascii")
+    for name in OPT_INS:
+        path = state / name
+        if name in record["flags"]:
+            file_info(path, limit=len(token))
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                if stream.read(len(token) + 1) != token:
+                    raise PermissionError("Suspended opt-in changed")
+        elif os.path.lexists(path):
+            raise PermissionError("Unexpected opt-in")
+    return record
+
+
 @contextmanager
-def maintenance(root, bound_python, *, action):
+def maintenance(root, bound_python, *, action, request_id=None):
     directory(root)
     if any(os.path.lexists(p / ".git") for p in (root, *root.parents)):
         raise PermissionError("Instance must be outside Git")
@@ -267,10 +330,11 @@ def maintenance(root, bound_python, *, action):
                        fenced_unit_text(root, bound_python), pending_reload=True)
         else:
             check_unit(root, bound_python, fenced=True)
-        for name in ("allow-authenticated-probe", "allow-operational-diagnostics",
-                     "fixture-image", "local-fixture-mode", "allow-github-context"):
+        for name in ("fixture-image", "local-fixture-mode", *(OPT_INS if request_id is None else ())):
             if os.path.lexists(state / name):
                 raise PermissionError("Opt-ins or fixture binding present")
+        if request_id is not None:
+            suspended_request(root, request_id, recovering=action == "recover-release")
         check_jobs(state)
         yield tuple(fds)
 
@@ -410,8 +474,7 @@ def identity(path):
     receipt = path / RECEIPT
     value = None
     if os.path.lexists(receipt):
-        file_info(receipt, limit=1024)
-        value = json.loads(receipt.read_text(encoding="utf-8"))
+        value = profile_json(receipt, 1024)
         if (not isinstance(value, dict) or set(value) != {"sha", "wheel_sha256"}
                 or not isinstance(value["sha"], str) or not SHA.fullmatch(value["sha"])
                 or not isinstance(value["wheel_sha256"], str) or not DIGEST.fullmatch(value["wheel_sha256"])):
@@ -446,8 +509,7 @@ def prior_identity(venv, bound_python, previous_sha, previous_wheel, legacy):
 
 def validate_receipt(venv, sha, wheel):
     path = venv / RECEIPT
-    file_info(path, limit=1024)
-    if json.loads(path.read_text(encoding="utf-8")) != {"sha": sha, "wheel_sha256": wheel}:
+    if profile_json(path, 1024) != {"sha": sha, "wheel_sha256": wheel}:
         raise ValueError("Installation receipt mismatch")
 
 
@@ -536,9 +598,10 @@ def new_transaction(venv, sha, wheel, prior=None, root=None):
 
 def verify_transaction(tx, venv, sha, root=None):
     if (set(tx) != {"format", "path", "sha", "wheel", "prior", "candidate_identity", "root", "phase", "group", "boot"}
-            or tx["format"] != 1 or tx["path"] != str(venv) or tx["sha"] != sha
+            or type(tx["format"]) is not int or tx["format"] != 1
+            or tx["path"] != str(venv) or tx["sha"] != sha or not SHA.fullmatch(sha)
             or tx["root"] != (str(root) if root is not None else None)
-            or not isinstance(tx["boot"], str)
+            or not isinstance(tx["boot"], str) or not BOOT.fullmatch(tx["boot"])
             or tx["phase"] not in ("prepared", "writing", "installed", "restoring", "restored")
             or (tx["wheel"] is not None and (not isinstance(tx["wheel"], str)
                                              or not DIGEST.fullmatch(tx["wheel"])))):
@@ -564,7 +627,8 @@ def launch_build(kit, sha, wheel, active, tx, fds, *, host):
                str(fds[0]), str(host_python), expected_host, sha]
         if wheel is not None:
             cmd.append(wheel)
-        child = subprocess.Popen(cmd, start_new_session=True,
+        child = subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  pass_fds=(*fds, reader))
         os.close(reader)
         reader = None
@@ -592,7 +656,8 @@ def validate_prior(prior, venv, path, bound_python):
         raise ValueError("Rollback review identity mismatch")
     if prior["eligible"]:
         if (prior["bound_path"] != str(venv) or bound_python != venv / "bin/python"
-                or prior["identity"]["receipt"] != reviewed):
+                or prior["identity"]["receipt"] != reviewed
+                or prior["bound_identity"] != prior["identity"]):
             raise ValueError("Rollback receipt mismatch")
     else:
         bound = Path(prior["bound_path"])
@@ -750,6 +815,8 @@ def restore_profile(root, backup, tx, *, check_only=False):
         if not check_only:
             save_json(archive, saved)
     if check_only:
+        if tx["phase"] == "restored" and current != target:
+            raise RuntimeError("Runtime profile restore unconfirmed")
         return
     if current != target:
         if profile_json(runtime, 64 * 1024) != source:
@@ -812,18 +879,27 @@ def replace(kit, sha, wheel, guard, fds, bound_python,
     sync_directory(backup.parent)
     save_json(active, tx)
     move(venv, backup / "previous")
+    stage = "installer_launch"
     try:
         run(kit, sha, wheel, active, tx, fds)
+        stage = "candidate_validation"
         no_writers(tx)
         validate_venv(venv)
         validate_receipt(venv, sha, wheel)
         tx["candidate_identity"] = identity(venv)
-    except BaseException:
+    except BaseException as original:
         # Do not claim rollback while any installation descendant can write.
-        eligible = restore(venv, backup, active, sha, bound_python, root)
+        try:
+            eligible = restore(venv, backup, active, sha, bound_python, root)
+        except Exception:
+            if isinstance(original, Exception):
+                raise InstallFailure(stage, original, "restore_unconfirmed") from None
+            raise
         print("BRIDGE VENV PHYSICALLY RESTORED; prior runtime requires start review"
               if eligible else "LEGACY VENV QUARANTINE RESTORED; use certified bound fallback only",
               flush=True)
+        if isinstance(original, Exception):
+            raise InstallFailure(stage, original, "restored" if eligible else "none") from None
         raise
     tx["phase"] = "installed"
     finish(active, tx, backup)
@@ -842,7 +918,10 @@ def initial_install(kit, sha, wheel, guard, fd, run=None):
         raise ValueError("Existing bridge environment preserved.")
     tx = new_transaction(venv, sha, wheel)
     save_json(active, tx)
-    run(kit, sha, wheel, active, tx, (fd,))
+    try:
+        run(kit, sha, wheel, active, tx, (fd,))
+    except Exception as exc:
+        raise InstallFailure("installer_launch", exc) from None
     observed = identity(venv)["receipt"]
     if observed is None or observed["sha"] != sha or (wheel is not None and observed["wheel_sha256"] != wheel):
         raise ValueError("Installation receipt mismatch")
@@ -867,7 +946,7 @@ def check_release(kit, sha, guard, bound_python, root=None):
 
 def validate_completed(venv, backup, sha, bound_python, root):
     directory(backup)
-    tx = read_json(backup / TRANSACTION)
+    tx = profile_json(backup / TRANSACTION, 16384)
     verify_transaction(tx, venv, sha, root)
     if tx["phase"] == "installed":
         validate_receipt(venv, sha, tx["wheel"])
@@ -883,6 +962,16 @@ def validate_completed(venv, backup, sha, bound_python, root):
     else:
         raise RuntimeError("Incomplete maintenance")
     return tx
+
+
+def no_rollback_mounts(*paths):
+    # ismount alone misses same-filesystem bind mounts and mounted descendants.
+    with open("/proc/self/mountinfo", "rb") as mounts:
+        for line in mounts:
+            name = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), line.split()[4])
+            mount = Path(os.fsdecode(name))
+            if any(mount == path or path in mount.parents for path in paths):
+                raise RuntimeError("Rollback mount present")
 
 
 def archive_transaction(venv, location, sha, bound_python, root):
@@ -901,20 +990,29 @@ def archive_transaction(venv, location, sha, bound_python, root):
             or not DIGEST.fullmatch(prior["reviewed"]["wheel_sha256"])):
         raise ValueError("Archived rollback provenance mismatch")
     candidate = tx["candidate_identity"]
-    if (not isinstance(candidate, dict)
-            or not DIGEST.fullmatch(tx["wheel"] or "")
-            or candidate.get("receipt") != {"sha": sha, "wheel_sha256": tx["wheel"]}):
+    failed = tx["phase"] == "restored" and candidate is None
+    if (not DIGEST.fullmatch(tx["wheel"] or "")
+            or (not failed and (not isinstance(candidate, dict)
+                                or candidate.get("receipt") != {"sha": sha, "wheel_sha256": tx["wheel"]}))):
         raise ValueError("Archived candidate lacks completed identity")
+    if failed and prior["reviewed"]["sha"] == sha:
+        raise ValueError("Failed candidate and prior runtime must differ")
     previous, saved = location / "previous", location / "candidate"
-    if any(os.path.ismount(path) for path in (location, previous, saved)):
-        raise RuntimeError("Rollback mount present")
+    no_rollback_mounts(location)
     if tx["phase"] == "installed":
         if os.path.lexists(saved) or os.path.lexists(location / PROFILE_RESTORE):
             raise RuntimeError("Ambiguous installed rollback")
         validate_prior(prior, venv, previous, bound_python)
     elif tx["phase"] == "restored":
-        if os.path.lexists(previous) or identity(saved) != candidate:
+        if os.path.lexists(previous):
             raise RuntimeError("Ambiguous restored rollback")
+        if failed:
+            # The failed build might have left nothing or an incomplete tree.
+            # Preserve it opaquely without treating it as an interpreter/receipt.
+            if os.path.lexists(saved):
+                directory(saved)
+        elif identity(saved) != candidate:
+            raise RuntimeError("Ambiguous restored candidate")
     else:
         raise RuntimeError("Incomplete archived maintenance")
     for name in (PROFILE_MIGRATION, PROFILE_RESTORE):
@@ -933,11 +1031,13 @@ def archive_transaction(venv, location, sha, bound_python, root):
     return tx
 
 
-def validate_archives(venv, bound_python, root, current, *, next_sha=None):
+def validate_archives(venv, bound_python, root, current, *, next_sha=None, selected=None):
     # Installed archives form a linear recovery chain; restored archives are
     # retained history, not active fallback edges. No separate registry.
     pending = []
     for path in venv.parent.glob(ARCHIVE_PREFIX + "*"):
+        if path == selected:
+            continue
         sha = path.name[len(ARCHIVE_PREFIX):]
         if not SHA.fullmatch(sha) or sha == next_sha:
             raise ValueError("Unknown or conflicting archived transaction")
@@ -951,8 +1051,10 @@ def validate_archives(venv, bound_python, root, current, *, next_sha=None):
         tx = matches[0]
         pending.remove(tx)
         current = tx["prior"]["identity"]
-    # Also persists a preceding same-parent archive rename after interruption.
-    sync_directory(venv.parent)
+    # A relocation syncs after rename. Other callers also persist a preceding
+    # same-parent archive rename if its coordinator was interrupted.
+    if selected is None:
+        sync_directory(venv.parent)
 
 
 def relocate_backup(kit, guard, rollback_sha, bound_python, root, *, unarchive=False):
@@ -969,9 +1071,11 @@ def relocate_backup(kit, guard, rollback_sha, bound_python, root, *, unarchive=F
     if len(present) != 1:
         raise RuntimeError("Missing or conflicting rollback locations")
     location = present[0]
+    no_rollback_mounts(venv, location)
     tx = validate_completed(venv, location, rollback_sha, bound_python, root)
     archive_transaction(venv, location, rollback_sha, bound_python, root)
     restore_profile(root, location, tx, check_only=True)
+    validate_archives(venv, bound_python, root, tx["prior"]["identity"], selected=archived)
     if location == source:
         move(source, target)
     # A retry after a completed rename (including a failed fsync) verifies the
@@ -982,9 +1086,27 @@ def relocate_backup(kit, guard, rollback_sha, bound_python, root, *, unarchive=F
     sync_directory(target.parent)
 
 
+def verify_failed_restore(kit, sha, guard, bound_python, root, request_id):
+    # Called under the checkout and service locks, with a stopped/fenced unit.
+    record = suspended_request(root, request_id, recovering=True)
+    req = record["request"]
+    if (record["stage"] != "installing" or req["action"] != "update"
+            or req["target_sha"] != sha or req["expected_sha"] != record["previous"]["sha"]):
+        raise PermissionError("Unexpected failed update")
+    venv = kit / "local-bridge/.venv"
+    backup = venv.parent / BACKUP
+    no_rollback_mounts(venv, backup)
+    check_release(kit, sha, guard, bound_python, root)
+    tx = archive_transaction(venv, backup, sha, bound_python, root)
+    if (tx["phase"] != "restored" or tx["candidate_identity"] is not None
+            or tx["wheel"] != req["wheel_sha256"] or tx["prior"]["reviewed"] != record["previous"]):
+        raise RuntimeError("Exact prior runtime restore is unconfirmed")
+    restore_profile(root, backup, tx, check_only=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("install", "fence", "upgrade", "restore", "release",
+    parser.add_argument("action", choices=("install", "fence", "upgrade", "restore", "release", "recover-release",
                                            "archive", "unarchive"))
     parser.add_argument("reviewed_sha")
     parser.add_argument("--root", type=Path)
@@ -994,8 +1116,10 @@ def main():
     parser.add_argument("--previous-wheel")
     parser.add_argument("--legacy-consolidation", action="store_true")
     parser.add_argument("--rollback-sha")
+    parser.add_argument("--maintenance-request")
     args = parser.parse_args()
     os.umask(0o077)
+    stage = "coordinator_preflight"
     try:
         if (os.getuid() == 0 or sys.prefix != sys.base_prefix
                 or sys.version_info[:2] != (3, 12) or sys.platform != "linux"):
@@ -1004,25 +1128,34 @@ def main():
         verify_checkout(kit, args.reviewed_sha)
         if args.expected_wheel is not None and not DIGEST.fullmatch(args.expected_wheel):
             raise ValueError("Invalid expected wheel digest")
+        if (args.maintenance_request is not None and
+                (not DIGEST.fullmatch(args.maintenance_request) or args.action == "install")
+                or args.action == "recover-release" and args.maintenance_request is None):
+            raise ValueError("Invalid maintenance request selection")
         if (args.action in ("archive", "unarchive") and args.rollback_sha is None
                 or args.rollback_sha is not None and
                 (args.action not in ("archive", "unarchive", "restore", "release")
                  or not SHA.fullmatch(args.rollback_sha))):
             raise ValueError("Invalid rollback transaction selection")
         transaction_sha = args.rollback_sha or args.reviewed_sha
+        stage = "coordinator_host"
         run = build_runner() if args.action in ("install", "upgrade") else None
+        stage = "coordinator_guard"
         with checkout_guard(kit) as (guard, fd):
             verify_checkout(kit, args.reviewed_sha)
             if args.action == "install":
                 if any((args.root, args.bound_python, args.previous_sha, args.previous_wheel, args.legacy_consolidation)):
                     raise ValueError("Initial install has no maintenance parameters")
+                stage = "coordinator_install"
                 initial_install(kit, args.reviewed_sha, args.expected_wheel, guard, fd, run=run)
                 return
             if args.root is None or args.bound_python is None:
                 raise ValueError("Exact instance and bound Python required")
-            with maintenance(args.root, args.bound_python, action=args.action) as service_fds:
+            with maintenance(args.root, args.bound_python, action=args.action,
+                             request_id=args.maintenance_request) as service_fds:
                 verify_checkout(kit, args.reviewed_sha)
-                if args.action in ("fence", "release"):
+                stage = "coordinator_" + args.action.replace("-", "_")
+                if args.action in ("fence", "release", "recover-release"):
                     if any((args.expected_wheel, args.previous_sha, args.previous_wheel, args.legacy_consolidation)):
                         raise ValueError("Unexpected fence parameters")
                     if args.action == "fence":
@@ -1032,7 +1165,14 @@ def main():
                         if (args.rollback_sha is not None and
                                 not os.path.lexists(kit / "local-bridge" / BACKUP)):
                             raise RuntimeError("Explicit rollback transaction missing")
-                        check_release(kit, transaction_sha, guard, args.bound_python, args.root)
+                        if args.action == "recover-release":
+                            verify_failed_restore(kit, transaction_sha, guard, args.bound_python,
+                                                  args.root, args.maintenance_request)
+                        else:
+                            check_release(kit, transaction_sha, guard, args.bound_python, args.root)
+                        if args.maintenance_request is not None:
+                            suspended_request(args.root, args.maintenance_request,
+                                              recovering=args.action == "recover-release")
                         release_unit(args.root, args.bound_python)
                         print("BRIDGE UNIT RELEASED; no service started")
                 elif args.action in ("archive", "unarchive"):
@@ -1071,6 +1211,7 @@ def main():
             print("BRIDGE INTERPRETER REJECTED: " + str(exc), file=sys.stderr)
         print("BRIDGE MAINTENANCE BLOCKED OR INTERRUPTED; preserve files and inspect locally",
               file=sys.stderr)
+        report_failure(stage, exc)
         raise SystemExit(1) from None
 
 
