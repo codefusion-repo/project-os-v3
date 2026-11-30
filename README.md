@@ -8,7 +8,9 @@ Kit Markdown-first para desarrollar y prototipar con agentes de IA, evidencia ve
 
 ## Instalar y actualizar
 
-Linux o WSL, Git y Python 3.9+. El guardado protegido requiere soporte POSIX de apertura de directorios sin seguir symlinks, operaciones relativas a descriptores y enlaces duros en el filesystem de destino. Si no está disponible, conserva la vista previa y usa un destino protegido compatible; no desactives los controles. En Bash, clona main integrado e inspecciona el código antes de instalar:
+Usa Ubuntu en WSL2 con un usuario no root, Git, Python 3.9+ y el paquete de entornos virtuales de Python. En Windows comprueba `wsl --status` y crea una distribución Ubuntu dedicada con nombre elegido por el operador; no modifica otras distribuciones. Configura en `/etc/wsl.conf` `systemd=true`, `automount.enabled=false`, `interop.enabled=false` y `appendWindowsPath=false` en las secciones `[boot]`, `[automount]` e `[interop]` correspondientes. Reinicia esa distribución de forma controlada desde Windows y verifica `uname -r` e `id -u` en Ubuntu. Esta separación reduce exposición accidental; no es un sandbox frente a código hostil. Instala prerrequisitos desde los repositorios oficiales de Ubuntu con sudo puntual cuando sea necesario.
+
+El instalador requiere prompt_toolkit 3.0.53 y sus dependencias en un venv privado; reutiliza un entorno válido y detiene la instalación si falta o es incompatible. La CLI no interactiva no requiere la biblioteca. El guardado protegido requiere soporte POSIX de apertura de directorios sin seguir symlinks, operaciones relativas a descriptores y enlaces duros en el filesystem de destino. Si no está disponible, conserva la vista previa y usa un destino protegido compatible; no desactives los controles. En Bash, clona main integrado e inspecciona el código antes de instalar:
 
     git --version
     python3 --version
@@ -32,7 +34,18 @@ PATH solo para esta sesión; no modifica .bashrc ni requiere sudo. Para actualiz
     ./install.sh
     git rev-parse HEAD
 
-Si falla, revisa origen, estado y PATH; no descartes cambios. Actualizar central actualiza la metodología de todos los proyectos sin modificar sus repositorios. Para proveedores, usa project-os-v3 --providers terminal, chatgpt o both según necesidad y consentimiento; [setup revisado por SHA, PowerShell y rollback](docs/PRODUCT.md#instalación-proveedores-y-actualización). No habilita recursos reales automáticamente.
+Al migrar desde una revisión anterior que aún permite el selector sin prompt_toolkit, ejecuta el instalador de la nueva revisión integrada antes de avanzar el checkout. Desde el mismo checkout limpio, verifica primero el SHA completo revisado de main y su instalador (sin modificar main local):
+
+    git fetch --no-tags origin main
+    REVIEWED_SHA=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+    git show "$REVIEWED_SHA:install.sh"
+
+Confirma que el SHA y el código son los revisados; luego, desde la raíz del checkout:
+
+    INSTALLER=$(git show "$REVIEWED_SHA:install.sh") && \
+        sh -c "$INSTALLER" project-os-install --project-os-internal "$PWD" "$REVIEWED_SHA"
+
+Esto evita ejecutar la lógica antigua de actualización. Si falla, revisa origen, estado y PATH; no descartes cambios. Actualizar central actualiza la metodología de todos los proyectos sin modificar sus repositorios. Para proveedores, usa project-os-v3 --providers terminal, chatgpt o both según necesidad y consentimiento; [setup revisado por SHA y rollback](docs/PRODUCT.md#instalación-proveedores-y-actualización). No habilita recursos reales automáticamente.
 
 ## Adaptar un proyecto
 

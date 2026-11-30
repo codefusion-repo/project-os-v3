@@ -75,22 +75,16 @@ $remoteUri = 'file:///home/projectos-ci/my%20kit%20fixture/remote.git'
 Invoke-Wsl -Arguments @('--distribution', $distribution, '--exec', 'git', 'config', '--global', "url.$remoteUri.insteadOf", 'https://github.com/codefusion-repo/project-os-v3.git')
 $sha = (& $wsl --distribution $distribution --exec git -C "$fixture/kit" rev-parse HEAD | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or $sha -notmatch '^[a-f0-9]{40}$') { throw 'Fixture SHA unavailable.' }
-$wrapper = Join-Path $PSScriptRoot '../scripts/install.ps1'
-# Invoke the actual PowerShell wrapper (not a function replacing wsl.exe).
-& $wrapper -ReviewedSha $sha -Distribution $distribution -Checkout "$fixture/kit" -Mode both
+# Run the reviewed installer directly inside WSL as the unprivileged user.
+Invoke-Wsl -Arguments @('--distribution', $distribution, '--exec', "$fixture/kit/install.sh", $sha, 'both')
 $launcher = "/home/$user/.local/bin/project-os-v3"
 $help = (& $wsl --distribution $distribution --exec $launcher --help | Out-String)
 if ($LASTEXITCODE -ne 0 -or $help -notmatch '--project') { throw 'Installed launcher failed.' }
 $before = (& $wsl --distribution $distribution --exec sha256sum $launcher | Out-String).Trim()
 if ($LASTEXITCODE -ne 0) { throw 'Cannot verify launcher.' }
 # Wrong reviewed SHA must fail on actual WSL without replacing the launcher.
-$failed = $false
-try { & $wrapper -ReviewedSha ('0' * 40) -Distribution $distribution -Checkout "$fixture/kit" -Mode both }
-catch {
-    if ($_.Exception.Message -notmatch 'WSL installation blocked or failed \(exit ') { throw }
-    $failed = $true
-}
-if (!$failed) { throw 'Wrong reviewed SHA accepted.' }
+& $wsl --distribution $distribution --exec "$fixture/kit/install.sh" ('0' * 40) 'both'
+if ($LASTEXITCODE -eq 0) { throw 'Wrong reviewed SHA accepted.' }
 $after = (& $wsl --distribution $distribution --exec sha256sum $launcher | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or $after -ne $before) { throw 'Launcher changed after rejection.' }
 $actual = (& $wsl --distribution $distribution --exec git -C "$fixture/kit" rev-parse HEAD | Out-String).Trim()

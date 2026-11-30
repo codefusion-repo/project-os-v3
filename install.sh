@@ -106,28 +106,22 @@ git -C "$KIT_DIR" fetch --no-tags origin main || { printf '%s\n' 'No se pudo con
 TARGET=$(git -C "$KIT_DIR" rev-parse --verify 'FETCH_HEAD^{commit}')
 [ -z "$REVIEWED" ] || [ "$TARGET" = "$REVIEWED" ] || { echo 'main cambió respecto al SHA revisado; instalación anterior conservada.' >&2; exit 1; }
 git -C "$KIT_DIR" merge-base --is-ancestor HEAD "$TARGET" || { printf '%s\n' 'main no avanza limpiamente; se conserva la instalación anterior.' >&2; exit 1; }
-git -C "$KIT_DIR" merge --ff-only "$TARGET" || { printf '%s\n' 'No se pudo actualizar; revisa el checkout central.' >&2; exit 1; }
-[ "$(git -C "$KIT_DIR" rev-parse HEAD)" = "$TARGET" ] || { printf '%s\n' 'No se pudo verificar la versión instalada.' >&2; exit 1; }
-PYTHON=python3
-if [ -n "$REVIEWED" ]; then
-    printf '%s\n' 'Modo revisado: Python estándar; entorno opcional existente preservado.'
-elif [ -L "$KIT_DIR/.venv" ]; then
-    printf '%s\n' 'El entorno .venv es un enlace; se conserva y se usa Python estándar.' >&2
-elif [ -f "$KIT_DIR/.venv/.project-os-v3" ] && [ ! -L "$KIT_DIR/.venv/.project-os-v3" ] && [ "$(cat "$KIT_DIR/.venv/.project-os-v3")" = 'project-os-v3 isolated environment' ] && [ -x "$KIT_DIR/.venv/bin/python" ] && "$KIT_DIR/.venv/bin/python" -c 'import prompt_toolkit' >/dev/null 2>&1; then
-    PYTHON=$KIT_DIR/.venv/bin/python
+# Prepare the required UI runtime before advancing the checkout. A dependency
+# failure must leave a previously working launcher and revision intact.
+PYTHON=$KIT_DIR/.venv/bin/python
+if [ -L "$KIT_DIR/.venv" ]; then
+    printf '%s\n' 'El entorno .venv es un enlace; se conserva. Repara la instalación.' >&2; exit 1
 elif [ -e "$KIT_DIR/.venv" ]; then
-    printf '%s\n' 'El entorno .venv existente no es utilizable; se conserva y se usa Python estándar.' >&2
+    if [ ! -f "$KIT_DIR/.venv/.project-os-v3" ] || [ -L "$KIT_DIR/.venv/.project-os-v3" ] || [ "$(cat "$KIT_DIR/.venv/.project-os-v3")" != 'project-os-v3 isolated environment' ] || [ ! -x "$PYTHON" ] || ! "$PYTHON" -I -c 'import importlib.metadata as m; import prompt_toolkit; assert m.version("prompt_toolkit") == "3.0.53"' >/dev/null 2>&1; then
+        printf '%s\n' 'Entorno existente incompleto o incompatible; se conserva. Repara la instalación.' >&2; exit 1
+    fi
 else
     TEMP_VENV=$(mktemp -d "$KIT_DIR/.venv-install.XXXXXXXX")
-    if python3 -m venv "$TEMP_VENV" && "$TEMP_VENV/bin/python" -m pip install 'prompt_toolkit==3.0.53'; then
-        # The temporary path is newly created by this invocation. venv executables are
-        # invoked via Python, avoiding assumptions about pip entrypoint shebangs.
+    if python3 -m venv "$TEMP_VENV" && "$TEMP_VENV/bin/python" -I -m pip install 'prompt_toolkit==3.0.53' && "$TEMP_VENV/bin/python" -I -c 'import importlib.metadata as m; import prompt_toolkit; assert m.version("prompt_toolkit") == "3.0.53"'; then
         printf '%s\n' 'project-os-v3 isolated environment' > "$TEMP_VENV/.project-os-v3"
         mv -- "$TEMP_VENV" "$KIT_DIR/.venv"
-        PYTHON=$KIT_DIR/.venv/bin/python
-        printf '%s\n' 'Entorno enriquecido instalado.'
     else
-        printf '%s\n' "Falló la dependencia opcional; se conserva $TEMP_VENV y se usa Python estándar." >&2
+        printf '%s\n' "Falló la dependencia requerida; entorno parcial conservado en $TEMP_VENV." >&2; exit 1
     fi
 fi
 TEMP_LAUNCHER=$(mktemp "$BIN_DIR/.project-os-v3.XXXXXXXX")
@@ -137,6 +131,13 @@ with open(sys.argv[1], 'w', encoding='utf-8') as f:
     f.write('#!/bin/sh\n# project-os-v3 launcher\n# kit-id: ' + sys.argv[4] + '\nexec ' + shlex.quote(sys.argv[2]) + ' ' + shlex.quote(sys.argv[3]) + ' "$@"\n')
 PY
 chmod 700 "$TEMP_LAUNCHER"
+# Prepare both prerequisites before exposing the new selector to the old launcher.
+if ! git -C "$KIT_DIR" merge --ff-only --no-overwrite-ignore "$TARGET"; then
+    rm -- "$TEMP_LAUNCHER"
+    printf '%s\n' 'No se pudo actualizar; revisa el checkout central.' >&2
+    exit 1
+fi
+[ "$(git -C "$KIT_DIR" rev-parse HEAD)" = "$TARGET" ] || { rm -- "$TEMP_LAUNCHER"; printf '%s\n' 'No se pudo verificar la versión instalada.' >&2; exit 1; }
 if [ -f "$LAUNCHER" ] && cmp -s "$TEMP_LAUNCHER" "$LAUNCHER" && [ "$(stat -c %a "$LAUNCHER")" = 700 ]; then
     rm -- "$TEMP_LAUNCHER"
 else
