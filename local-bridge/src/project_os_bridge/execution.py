@@ -189,11 +189,9 @@ class WorkspaceWSL:
         self.toolchains = MappingProxyType(self.toolchains)
         self.routes = frozenset(self.toolchains)
         self.infisical = infisical
-        legacy_routes = set() if infisical is None else {
-            execution_route(profile, project) for project, data in infisical.bindings.items()
-            if "repository_id" not in data for profile in data["profiles"]}
-        if not legacy_routes <= self.routes:
-            raise ValueError("INFISICAL_PROFILE_UNAVAILABLE")
+        # A dormant secret-profile binding does not disable other toolchains.
+        # Only registered routes can execute; their live resource grants and
+        # Infisical binding digests are verified at admission and execution.
         self._identities = MappingProxyType({
             route: self._identity(route, env)
             for route, env in self.toolchains.items()})

@@ -465,8 +465,10 @@ class InfisicalTests(unittest.TestCase):
         enroll(self.root, config())
         with self.assertRaisesRegex(ValueError, "INFISICAL_BINDING_INVALID"):
             InfisicalBindings(self.root, {"demo": [READ]})
-        with self.assertRaisesRegex(ValueError, "INFISICAL_PROFILE_UNAVAILABLE"):
-            WorkspaceWSL({"demo:expo-test": {"PATH": "/usr/bin:/bin"}}, infisical=self.bindings())
+        backend = WorkspaceWSL({"demo:expo-test": {"PATH": "/usr/bin:/bin"}}, infisical=self.bindings())
+        self.assertTrue(backend.configuration("demo:expo-test")[1])
+        with self.assertRaises(PermissionError):
+            backend.route("expo-apk-qa", "demo")
 
     def test_dynamic_only_profiles_need_no_legacy_names(self):
         binding = {**config(), "public_keys": [],
