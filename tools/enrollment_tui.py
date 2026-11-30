@@ -26,11 +26,15 @@ def clean(value):
 
 
 class Terminal:
-    def menu(self, title, options, *, descriptions=(), multiple=False, selected=()):
+    def menu(self, title, options, *, descriptions=(), multiple=False, selected=(), review_scope=False):
         options = list(options)
+        descriptions = [clean(line) for line in descriptions]
         if not options:
             return [] if multiple else None
-        index = 0
+        # Negative indices focus informational rows, never an action. Review
+        # screens start at the first scope row rather than scrolling it away.
+        first_detail = -len(descriptions)
+        index = first_detail if review_scope else 0
         checked = set(selected)
         keys = KeyBindings()
 
@@ -38,21 +42,39 @@ class Terminal:
         @keys.add("c-n")
         def down(_):
             nonlocal index
-            index = (index + 1) % len(options)
+            index = index + 1 if index < len(options) - 1 else (first_detail if review_scope else 0)
 
         @keys.add("up")
         @keys.add("c-p")
         def up(_):
             nonlocal index
-            index = (index - 1) % len(options)
+            if index == 0 and not review_scope:
+                index = len(options) - 1
+            else:
+                index = index - 1 if index > first_detail else len(options) - 1
+
+        @keys.add("pageup")
+        def scope_start(_):
+            nonlocal index
+            if descriptions:
+                index = first_detail
+
+        @keys.add("pagedown")
+        def options_start(_):
+            nonlocal index
+            index = 0
 
         @keys.add(" ")
         def toggle(_):
-            if multiple:
+            if multiple and index >= 0:
                 checked.symmetric_difference_update({options[index][0]})
 
         @keys.add("enter")
         def accept(event):
+            nonlocal index
+            if index < 0:
+                index += 1
+                return
             result = ([key for key, _ in options if key in checked] if multiple else options[index][0])
             event.app.exit(result=result)
 
@@ -63,10 +85,11 @@ class Terminal:
             event.app.exit(result=None)
 
         def rows():
-            for line in descriptions:
-                line = clean(line)
+            for row, line in enumerate(descriptions, first_detail):
                 style = {"✓": "success", "●": "pending", "×": "error"}.get(line[:1], "hint")
-                yield "class:" + style, line + "\n"
+                if row == index:
+                    yield "[SetCursorPosition]", ""
+                yield ("class:active" if row == index else "class:" + style), line + "\n"
             for row, (key, label) in enumerate(options):
                 prefix = "❯ " if index == row else "  "
                 if multiple:
@@ -87,6 +110,8 @@ class Terminal:
         header = Window(FormattedTextControl(head), height=lambda: min(5, max(2, self.terminal_rows() // 3)),
                         wrap_lines=True)
         instructions = "↑ ↓ mover   Espacio marcar   Enter aplicar   Esc volver" if multiple else "↑ ↓ mover   Enter elegir   Esc volver"
+        if descriptions:
+            instructions += "   PgUp detalles · PgDn opciones"
         body = Window(FormattedTextControl(lambda: list(rows()), focusable=True), wrap_lines=True, always_hide_cursor=True)
         panels = [header, body, Window(FormattedTextControl([("class:hint", instructions)]),
                                        height=lambda: min(3, max(1, (len(instructions) + max(1, self.terminal_columns()) - 1)
@@ -103,7 +128,7 @@ class Terminal:
         return get_terminal_size().lines
 
     def confirm(self, title, descriptions=()):
-        return self.menu(title, [(False, "Omitir — No aplicar cambios"), (True, "Continuar — Aceptar el alcance mostrado")], descriptions=descriptions) is True
+        return self.menu(title, [(False, "Omitir — No aplicar cambios"), (True, "Continuar — Aceptar el alcance mostrado")], descriptions=descriptions, review_scope=True) is True
 
     def show(self, title, lines):
         lines = list(lines)
@@ -165,7 +190,7 @@ class Enrollment:
             self.ui.show(title, ["Bridge revisado ausente. Abre Integraciones → Local Bridge."])
             return False
         choice = self.ui.menu(title, [(False, "Atrás — Conservar el estado actual"), (True, "Revisar y confirmar en terminal — Aplicar el alcance descrito")],
-                              descriptions=description)
+                              descriptions=description, review_scope=True)
         if choice is not True:
             return False
         self.ui.progress(title)

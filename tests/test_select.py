@@ -456,6 +456,44 @@ class AdministrationTerminal(unittest.TestCase):
                     proc.wait(timeout=8)
                 os.close(master)
 
+    def test_tui_narrow_confirmation_keeps_scope_readable_and_non_actionable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            kit = install(Path(temp) / "kit")
+            script = ("import runpy; T=runpy.run_path(" + repr(str(kit / "tools/enrollment_tui.py")) +
+                      ")['Terminal']; print('RESULT:', T().menu('Confirm', "
+                      "[(False, 'Cancel'), (True, 'Apply')], descriptions="
+                      "['Scope '+str(i) for i in range(10)], review_scope=True))")
+            master, slave = pty.openpty()
+            termios.tcsetwinsize(slave, (12, 40))
+            proc = subprocess.Popen([sys.executable, "-c", script], stdin=slave, stdout=slave,
+                                    stderr=slave, env=dict(os.environ, TERM="xterm"))
+            os.close(slave)
+            data = bytearray()
+            def wait_for(marker):
+                deadline = time.monotonic() + 8
+                while marker not in data:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+                        self.fail(f"Missing {marker!r}: {data[-1024:]!r}")
+                    data.extend(os.read(master, 65536))
+                del data[:data.index(marker) + len(marker)]
+            try:
+                wait_for(b"Scope 0")
+                # Enter on scope is navigation, not approval.
+                os.write(master, b"\r")
+                os.write(master, b"\x1b[6~")
+                wait_for(b"Cancel")
+                os.write(master, b"\x1b[5~")
+                wait_for(b"Scope 0")
+                os.write(master, b"\x1b[6~\r")
+                wait_for(b"RESULT: False")
+                self.assertEqual(proc.wait(timeout=8), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=8)
+                os.close(master)
+
     def test_noninteractive_cli_preserves_multiline_report(self):
         with tempfile.TemporaryDirectory() as temp:
             report = '# Reporte de ejecución\n\nPrimera línea\ng\ne\nc\nÚltima línea'
