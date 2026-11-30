@@ -1,9 +1,9 @@
 # Independent WSL production validation (operator runbook)
 
-> **Current decision (2026-11-28):** [AgentsUbuntu only](https://github.com/codefusion-repo/project-os-v3/issues/8#issuecomment-7233893145). No additional execution environment or infrastructure certification. Historical evidence remains in Git. Candidate code does not establish live acceptance.
+> **Current decision (2026-11-28):** [Trusted local execution decision](https://github.com/codefusion-repo/project-os-v3/issues/8#issuecomment-7233893145). No additional execution environment or infrastructure certification. Historical evidence remains in Git. Candidate code does not establish live acceptance.
 
 
-Status: functional validation of the existing AgentsUbuntu installation.
+Status: functional validation of the configured local installation. A clean validation environment may be used by the operator, but a second distribution is not a product requirement.
 
 ## 1. Dedicated environment (explicit operator decision)
 
@@ -12,7 +12,7 @@ Status: functional validation of the existing AgentsUbuntu installation.
 
 The operator may retain the existing dedicated agent distribution, Linux identity, central kit, development checkout and intentional exchange share. Do not require another account or distribution just to repeat setup. This profile treats Windows, the operator and trusted same-UID local agent processes as trusted; it does not claim isolation from them, a compromised host, or hostile code running on the host as that UID. Untrusted input and repository-controlled execution must remain within registered, bounded handlers and separately validated execution profiles. See [SECURITY.md](SECURITY.md#single-operator-trust-boundaries).
 
-AgentsUbuntu is the sole local execution environment. Use the installed toolchains and registered Jobs; GitHub Connector handles remote writes, and MCP provides grouped context and typed local execution. Trusted project processes run with the local account's authority, not a sandbox. Keep private grants, scoped credentials, exact revision and lockfile, bounded process lifecycle and durable evidence.
+Use the operator's configured dedicated WSL environment for normal local execution. Its distribution name is not a product requirement. Use the installed toolchains and registered Jobs; GitHub Connector handles remote writes, and MCP provides grouped context and typed local execution. Trusted project processes run with the local account's authority, not a sandbox. Keep private grants, scoped credentials, exact revision and lockfile, bounded process lifecycle and durable evidence.
 
 - Identify WSL distribution/host provenance, effective Windows account/ACLs and Linux UID, groups, HOME (0700), private instance directory and file permissions. No shared personal credential stores or privileged sockets. The existing dedicated UID is acceptable only when its effective boundary passes; additional identity or VM is a mitigation if the required boundary cannot otherwise be achieved.
 - Inspect effective sudo policy locally (including all included rules, NOPASSWD, authentication/timestamp scope, setuid helpers and alternative elevation routes). Group membership alone neither proves nor disproves unattended escalation. No unrestricted unattended elevation or agent access to administrator authentication; a noninteractive probe is only supporting evidence. Do not remove sudo membership or change policy automatically. Require non-root bridge and no permitted/effective/ambient capabilities. NoNewPrivs is an observation, not a new host certification requirement.
@@ -56,7 +56,7 @@ Record only sanitized status, scope, source, observed time and material changes.
 
 ## 2. Independent installation and boundary checks
 
-Reuse the existing installation and [single-installation maintenance](README.md#single-installation-maintenance).
+For ordinary first installation, follow the [product bootstrap](../README.md#instalar-y-actualizar) and configure the Bridge through the TUI in the same central checkout. Reuse the existing installation and [single-installation maintenance](README.md#single-installation-maintenance). The manual commands below are an alternative technical validation/recovery path, not additional first-installation steps; do not create a second checkout to run them.
 
 Run as the new service account. Replace REVIEWED_SHA with the full explicitly reviewed Git commit (not a tag, merge preview or abbreviated SHA). Stop at any failure. Before this step, verify the reviewed SHA and passing artifact-specific bootstrap applicability gate described in SECURITY.md; the PM-approved disposition is limited to the exact wheel and three advisories, not an override of scanner failures or other security gates. Verify host Python 3.12, distribution package provenance, OS/curl CA trust and security updates locally. The installer skips ensurepip, verifies the pinned pip wheel before execution and uses the reviewed Git tree and offline wheel installs. It requires direct HTTPS access to PyPI and files.pythonhosted.org; do not disable TLS or substitute a mirror/wheel on failure. Two independent source-tree builds must match SHA-256 before installation. Preserve the old installation and its state for rollback; a failed fresh installation is not activated or migrated. Record host Python/OS, OpenSSL, Git/curl and CA provenance locally, as well as the reviewed SHA, wheel digest and tests. No requirement to run CI-only scripts locally.
 
@@ -66,10 +66,9 @@ umask 077
 test "$(id -u)" -ne 0
 read -rp 'Reviewed full commit SHA: ' REVIEWED_SHA
 [[ "$REVIEWED_SHA" =~ ^[0-9a-f]{40}$ ]]
-test ! -e "$HOME/bridge-kit" && test ! -L "$HOME/bridge-kit"
-git clone --no-checkout https://github.com/codefusion-repo/project-os-v3.git "$HOME/bridge-kit"
-cd "$HOME/bridge-kit"
-git checkout --detach "$REVIEWED_SHA"
+test ! -e "$HOME/project-os-v3-central" && test ! -L "$HOME/project-os-v3-central"
+git clone --branch main https://github.com/codefusion-repo/project-os-v3.git "$HOME/project-os-v3-central"
+cd "$HOME/project-os-v3-central"
 test "$(git rev-parse HEAD)" = "$REVIEWED_SHA"
 bash local-bridge/scripts/install.sh "$REVIEWED_SHA"
 # Inventory deliberately returns nonzero on WSL, requiring independent review.
@@ -82,7 +81,7 @@ After independent review, in a NEW shell as the service user:
 
 ```bash
 set -euo pipefail
-cd "$HOME/bridge-kit"
+cd "$HOME/project-os-v3-central"
 test "$(id -u)" -ne 0
 test "$(ps -p 1 -o comm=)" = systemd
 systemctl --user show-environment >/dev/null
@@ -109,7 +108,7 @@ Verify current TLS, OAuth and authorized health after a material cutover. Preser
 ```bash
 set -euo pipefail
 umask 077
-cd "$HOME/bridge-kit"
+cd "$HOME/project-os-v3-central"
 ROOT="$HOME/bridge-production-probe"
 test ! -e "$ROOT" && test ! -L "$ROOT"
 local-bridge/.venv/bin/project-os-bridge-init --root "$ROOT"
@@ -202,7 +201,7 @@ Historical execution evidence remains in Git.
 
 ### LB-07 trusted local execution — current decision
 
-AgentsUbuntu is the sole local execution environment. Use the installed toolchains and registered Jobs; GitHub Connector handles remote writes, and MCP provides grouped context and typed local execution. Trusted project processes run with the local account's authority, not a sandbox. Keep private grants, scoped credentials, exact revision and lockfile, bounded process lifecycle and durable evidence.
+Use the operator's configured dedicated WSL environment for normal local execution. Its distribution name is not a product requirement. Use the installed toolchains and registered Jobs; GitHub Connector handles remote writes, and MCP provides grouped context and typed local execution. Trusted project processes run with the local account's authority, not a sandbox. Keep private grants, scoped credentials, exact revision and lockfile, bounded process lifecycle and durable evidence.
 
 ### LB-07 bounded single-operator functional acceptance
 
@@ -210,7 +209,7 @@ Apply [resource reuse](../PROJECT_OS.md#simplicidad-y-proporcionalidad--evitar-s
 
 ## Aceptación operativa del enrolamiento unificado
 
-Usa un AgentsUbuntu-QA limpio y una instalación existente autorizada. Registra el SHA completo y el entorno en evidencia sanitizada. Las comprobaciones automatizadas cubren fixtures y terminal PTY.
+Usa una instalación limpia autorizada para validar el recorrido de usuario nuevo. Reutiliza evidencia vigente de una instalación existente para mantenimiento y reutilización; no exijas una segunda distribución al usuario ni copies estado privado. Registra el SHA completo y el entorno en evidencia sanitizada. Las comprobaciones automatizadas cubren fixtures y terminal PTY.
 
 1. Sigue [instalación WSL](../README.md#instalar-y-actualizar). Repite instalación revisada por SHA únicamente según el recorrido aprobado. Abre el launcher desde fuera de un repo y comprueba bienvenida, estados, iniciar/reiniciar/detener Bridge con protección de Jobs, flechas, selección múltiple, cancelación y menú administrativo en WSL y VS Code, sin generación interactiva de prompts. Elige las CLI pertinentes en Integraciones y verifica instalación opcional, reuso, cancelación y Git SSH mediante el flujo nativo. Comprueba también terminal estrecha (40 columnas, 12 filas), descripciones desplazables y footer. Captura una pantalla sin rutas, cuentas, IDs ni datos privados.
 2. En una instancia supervisada revisada con registro vacío, autoriza Browser y administración WSL en la TUI. Verifica TLS, rechazo anónimo y `health` autenticado. Ejecuta `remote_wsl_status()` como lectura. Selecciona un recurso QA autorizado y realiza únicamente la operación tipada aprobada. Verifica que otro recurso y un grant revocado devuelven denegación. Usa autorización habitual de la superficie y reutiliza un Job natural cuando exista.
