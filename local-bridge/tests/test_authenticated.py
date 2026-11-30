@@ -1724,10 +1724,9 @@ else:
             with jobs.transaction() as conn:
                 before_count = conn.execute("SELECT count(*) FROM jobs").fetchone()[0]
             for mode in ("auto", "codex"):
-                rejected = call("tools/call", {"name": "submit_codex_job", "arguments": {
-                    **args, "mode": mode, "reasoning_effort": "high"}})
-                self.assertTrue(rejected["isError"])
-                self.assertIn("CODEX_MODEL_REQUIRED_FOR_EFFORT", rejected["content"][0]["text"])
+                self.assertEqual(payload("submit_codex_job", **args, mode=mode, reasoning_effort="high"),
+                    {"executor": "blocked", "reason": "CODEX_MODEL_REQUIRED_FOR_EFFORT",
+                     "handoff_verified": False})
             with jobs.transaction() as conn:
                 self.assertEqual(conn.execute("SELECT count(*) FROM jobs").fetchone()[0], before_count)
             first = payload("submit_codex_job", **args)

@@ -487,7 +487,8 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                     raise ValueError("INVALID_CODEX_ROUTE")
                 check()
                 if mode != "browser" and reasoning_effort is not None and model is None:
-                    raise ValueError("CODEX_MODEL_REQUIRED_FOR_EFFORT")
+                    return {"executor": "blocked", "reason": "CODEX_MODEL_REQUIRED_FOR_EFFORT",
+                            "handoff_verified": False}
                 task = validate_task({"mode": "codex" if mode == "browser" else mode,
                                       "issue": issue, "pr": pr, "branch": branch, "prompt": prompt,
                                       **({"target_branch": target_branch} if target_branch is not None else {}),
