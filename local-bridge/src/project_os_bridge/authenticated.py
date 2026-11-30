@@ -98,6 +98,18 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             raise PermissionError("DENIED")
         return token.subject
 
+    def workspace_alias(project):
+        """Resolve the user-facing spelling without changing the authorized resource."""
+        if not supervised_workspace:
+            return project, lambda: None
+        canonical = jobs.policy.canonical_project(project)
+
+        def check_alias():
+            if jobs.policy.canonical_project(project) != canonical:
+                raise PermissionError("DENIED")
+
+        return canonical, check_alias
+
     @mcp.tool(annotations=read)
     async def health() -> dict:
         """Report authenticated service status and local capability admission."""
@@ -377,9 +389,11 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                 from .workspace_jobs import workspace_resource
                 actor = principal()
                 token = get_access_token()
+                project, check_alias = workspace_alias(project)
                 def check():
                     if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
                         raise PermissionError("DENIED")
+                    check_alias()
                     jobs.policy.require(actor, "workspace_execute", project)
                     jobs.policy.require(actor, CODEX_PROFILE, project)
                 def collect():
@@ -443,10 +457,12 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                 from .codex_provider import validate_task, MODES
                 actor = principal()
                 token = get_access_token()
+                project, check_alias = workspace_alias(project)
                 def check():
                     if (principal() != actor or token.expires_at is None
                             or token.expires_at <= time.time()):
                         raise PermissionError("DENIED")
+                    check_alias()
                 if mode not in MODES:
                     raise ValueError("INVALID_CODEX_ROUTE")
                 check()
@@ -515,9 +531,11 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             from .workspace_jobs import workspace_git_status as inspect_git
             actor = principal()
             token = get_access_token()
+            project, check_alias = workspace_alias(project)
             def check():
                 if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
                     raise PermissionError("DENIED")
+                check_alias()
             def collect():
                 try:
                     return inspect_git(jobs, actor, project, expected_sha, authorize=check)
@@ -534,9 +552,11 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             from .workspace_jobs import workspace_git_fetch as fetch_git
             actor = principal()
             token = get_access_token()
+            project, check_alias = workspace_alias(project)
             def check():
                 if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
                     raise PermissionError("DENIED")
+                check_alias()
             def fetch():
                 try:
                     return fetch_git(jobs, actor, project, expected_sha, authorize=check)
@@ -570,12 +590,14 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             """Read selected committed text, or with a separate grant, its tracked local diff."""
             actor = principal()
             token = get_access_token()
+            project, check_alias = workspace_alias(project)
             def collect():
                 try:
                     result = read_workspace_context(jobs, actor, project, expected_sha, profile, paths,
                                                     include_dirty=include_dirty)
                     if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
                         raise PermissionError("DENIED")
+                    check_alias()
                     return result
                 except PermissionError:
                     raise PermissionError("DENIED") from None
@@ -591,10 +613,12 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             Explicit reconciliation uses the same job and reserved remote ID."""
             actor = principal()
             token = get_access_token()
+            project, check_alias = workspace_alias(project)
 
             def check():
                 if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
                     raise PermissionError("DENIED")
+                check_alias()
 
             def execute():
                 try:
@@ -616,9 +640,11 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             """Return delivery status and verified link only for the authorized current PR."""
             actor = principal()
             token = get_access_token()
+            project, check_alias = workspace_alias(project)
             def check():
                 if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
                     raise PermissionError("DENIED")
+                check_alias()
             def collect():
                 try:
                     return delivery.status(actor, job_id, project, expected_sha, pr, check_session=check)
@@ -633,9 +659,11 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             """Check actual private PR read permission without touching Drive."""
             actor = principal()
             token = get_access_token()
+            project, check_alias = workspace_alias(project)
             def check():
                 if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
                     raise PermissionError("DENIED")
+                check_alias()
             def collect():
                 try:
                     return delivery.preflight(actor, project, expected_sha, pr, check_session=check)
@@ -690,7 +718,13 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                         cursor: StrictStr | None = None, limit: StrictInt = 20) -> dict:
         """List authorized Jobs with bounded metadata, filters and keyset pagination."""
         actor = principal()
-        check = live_reader(actor)
+        check_session = live_reader(actor)
+        project, check_alias = workspace_alias(project) if project is not None else (None, lambda: None)
+
+        def check():
+            check_session()
+            check_alias()
+
         def access(job_id):
             check()
             return workspace_access(actor, job_id)
