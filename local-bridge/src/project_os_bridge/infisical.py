@@ -93,19 +93,21 @@ def validate_binding(data):
     if (any(not matches(FOLDER, path) or len(path) > 256 for path in paths)
             or len(set(paths)) != len(paths) or data.get("public_path") == "/"
             or not valid_names(data.get("public_keys", []), NAME)
-            or (data.get("public_keys") and "public_path" not in data)
-            or ("writer" in data and not data.get("public_keys"))):
+            or (data.get("public_keys") and "public_path" not in data)):
         raise ValueError("INFISICAL_BINDING_INVALID")
 
     profiles = data["profiles"]
-    if not isinstance(profiles, dict):
+    if (not isinstance(profiles, dict)
+            or ("writer" in data and not data.get("public_keys")
+                and not PUBLIC_PROFILES.intersection(profiles))):
         raise ValueError("INFISICAL_BINDING_INVALID")
     for profile, keys in profiles.items():
-        if (profile == "expo-test" and "private_path" in data and keys
+        if (profile == "expo-test" and "private_path" in data
                 and valid_names(keys, PRIVATE_NAME) and not set(keys).intersection(data.get("public_keys", []))):
             continue
         pattern = EXPO_NAME if profile.startswith("expo-") else NAME
-        if (profile not in PUBLIC_PROFILES or not keys or not valid_names(keys, pattern)
+        if (profile not in PUBLIC_PROFILES or "public_path" not in data
+                or not valid_names(keys, pattern)
                 or not set(keys) <= set(data.get("public_keys", []))):
             raise ValueError("INFISICAL_BINDING_INVALID")
     return data

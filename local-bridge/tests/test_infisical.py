@@ -204,6 +204,51 @@ class InfisicalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "INFISICAL_PROFILE_UNAVAILABLE"):
             WorkspaceWSL({"demo:expo-test": {"PATH": "/usr/bin:/bin"}}, infisical=self.bindings())
 
+    def test_dynamic_only_profiles_need_no_legacy_names(self):
+        binding = {**config(), "public_keys": [],
+                   "profiles": {"flutter-test": [], "expo-apk-qa": [], "expo-test": []}}
+        bindings = self.bindings(binding)
+        load = lambda profile: bindings.job_values("demo", profile, lambda: True)
+        for profile in binding["profiles"]:
+            self.assertEqual(load(profile), {})
+        for profile, name in (("flutter-test", "FLUTTER_PUBLIC_EXTRA"),
+                              ("expo-apk-qa", "EXPO_PUBLIC_EXTRA")):
+            self.assertEqual(bindings.write_public("demo", name, "synthetic-public",
+                                                   lambda: None, profile=profile)["status"], "created")
+            self.assertEqual(bindings.write_public("demo", name, "synthetic-public",
+                                                   lambda: None, profile=profile)["status"], "present")
+            self.assertEqual(load(profile), {name: "synthetic-public"})
+        self.cloud.set_entry("/test", "APP_EXTRA", PRIVATE, profile="expo-test")
+        self.assertEqual(load("expo-test"), {"APP_EXTRA": PRIVATE})
+        self.cloud.entries["/test", "APP_EXTRA"]["secretMetadata"].clear()
+        self.assertEqual(load("expo-test"), {})
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_PUBLIC_INPUT_DENIED"):
+            bindings.write_public("demo", PUBLIC_KEY, "synthetic-public", lambda: None)
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_PUBLIC_INPUT_DENIED"):
+            bindings.write_public("demo", "EXPO_PUBLIC_EXTRA", "synthetic-public",
+                                  lambda: None, profile="expo-apk-debug")
+
+    def test_empty_profile_does_not_bypass_binding_authority(self):
+        binding = {**config(), "public_keys": [],
+                   "profiles": {"expo-apk-qa": [], "expo-test": []}}
+        for missing in ("public_path", "private_path"):
+            invalid = dict(binding)
+            del invalid[missing]
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "INFISICAL_BINDING_INVALID"):
+                validate_binding(invalid)
+        for profiles in ({}, {"expo-test": []}, {"codex-implement": []},
+                         {"expo-typecheck": []}, {"expo-apk-qa": None},
+                         {"expo-apk-qa": ["EXPO_PUBLIC_UNBOUND"]}):
+            with self.subTest(profiles=profiles), self.assertRaisesRegex(ValueError, "INFISICAL_BINDING_INVALID"):
+                validate_binding({**binding, "profiles": profiles})
+        reader_only = dict(binding)
+        del reader_only["writer"]
+        self.assertEqual(validate_binding({**reader_only, "profiles": {"expo-test": []}})["profiles"],
+                         {"expo-test": []})
+        enroll(self.root, binding)
+        with self.assertRaisesRegex(ValueError, "INFISICAL_BINDING_INVALID"):
+            InfisicalBindings(self.root, {"demo": [READ, WRITE]})
+
     def test_provider_faults_and_revocation_fail_without_old_values(self):
         bindings = self.bindings()
         values = lambda: bindings.job_values("demo", "expo-test", lambda: True)

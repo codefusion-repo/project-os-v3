@@ -1284,6 +1284,7 @@ class AuthTests(unittest.TestCase):
             "github_projects": {"demo": {"config": "/tmp/fixture/.project-os/config.json",
                                          "repository": "example/demo", "repository_id": 1}}})
         binding = config()
+        binding["profiles"]["expo-apk-qa"] = []
         del binding["project_id"]
         enroll(state, {**binding, "new_project": NEW, "creator": "creator"})
         flag = state / SUPERVISED_GRANTS
