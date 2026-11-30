@@ -26,6 +26,24 @@ class EnrollmentTests(unittest.TestCase):
         self.assertNotIn("codex-implement", after)
         self.assertEqual(enrollment.change_grants(after, ["prepare"], False), current)
 
+    def test_optional_provider_failure_keeps_independent_profile_and_bindings(self):
+        root = Path("/fixture")
+        calls = []
+        def apply(path, alias, names, enabled):
+            self.assertEqual((path, alias, enabled), (root, "a", True))
+            calls.extend(names)
+            if names == ["drive-delivery"]:
+                raise ValueError("DRIVE_ENROLLMENT_PENDING")
+            return True
+        with patch.object(enrollment, "project_change", side_effect=apply), patch.object(
+                enrollment, "apply_infisical", side_effect=ValueError("INFISICAL_NOT_FOUND")) as infisical:
+            results = enrollment.enable_selected(root, "a", ["drive-delivery", "infisical-enroll", "expo-test"])
+        self.assertEqual(calls, ["expo-test", "drive-delivery", "infisical-enroll"])
+        self.assertEqual(results["expo-test"], "guardado")
+        self.assertIn("DRIVE_ENROLLMENT_PENDING", results["drive-delivery"])
+        self.assertIn("grant guardado", results["infisical-enroll"])
+        infisical.assert_called_once_with(root, "a", create=False)
+
     def test_read_only_handle_uses_real_rows_and_never_initializes_a_database(self):
         with tempfile.TemporaryDirectory() as path:
             root = Path(path)

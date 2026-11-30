@@ -227,8 +227,11 @@ def project_change(root, alias, selected, enabled):
         if entry is None:
             raise PermissionError("REGISTER_PROJECT_FIRST")
         file = Path(entry["config"])
-        if enabled and read_project_binding(file) != (alias, entry["repository"], entry["repository_id"]):
-            raise PermissionError("PROJECT_BINDING_MISMATCH")
+        if enabled:
+            from .methodology import checkout
+            if read_project_binding(file) != (alias, entry["repository"], entry["repository_id"]):
+                raise PermissionError("PROJECT_BINDING_MISMATCH")
+            checkout(file.parent.parent, entry["repository"])
         path = state / SUPERVISED_GRANTS
         raw, data = raw_config(path, 65536, missing=True)
         validate_grants(data)
@@ -259,6 +262,35 @@ def project_change(root, alias, selected, enabled):
         else:
             data.pop(alias, None)
         return write_private(path, raw, data) or changed
+
+
+OPERATION_ERRORS = (OSError, ValueError, RuntimeError, KeyError, TypeError,
+                    subprocess.SubprocessError, sqlite3.Error)
+
+
+def category(error):
+    message = str(error)
+    return message if re.fullmatch(r"[A-Z][A-Z0-9_]{2,79}", message) else "CONFIGURACION_O_AUTORIZACION_NO_VERIFICADA"
+
+
+def enable_selected(root, alias, selected):
+    """Keep independent successes when an optional prerequisite is missing."""
+    ordered = sorted(set(selected), key=lambda name: (
+        name.startswith("infisical-") or name == "drive-delivery", name))
+    outcomes = {}
+    for group in ordered:
+        try:
+            changed = project_change(root, alias, [group], True)
+            outcomes[group] = "guardado" if changed else "ya configurado"
+        except OPERATION_ERRORS as exc:
+            outcomes[group] = "pendiente · " + category(exc)
+    if "infisical-enroll" in outcomes and not outcomes["infisical-enroll"].startswith("pendiente"):
+        try:
+            apply_infisical(root, alias, create=False)
+            outcomes["infisical-enroll"] = "binding verificado"
+        except OPERATION_ERRORS as exc:
+            outcomes["infisical-enroll"] = "grant guardado · binding pendiente · " + category(exc)
+    return outcomes
 
 
 def validate_grants(data):
@@ -753,7 +785,14 @@ def main():
         elif action == "unregister":
             changed, _ = update_runtime(root, revoke=args.alias)
         elif action == "project":
-            changed = project_change(root, args.alias, args.groups, enabled)
+            if enabled:
+                outcomes = enable_selected(root, args.alias, args.groups)
+                for name, outcome in outcomes.items():
+                    print(f"{name}  {outcome}")
+                if any("pendiente" in outcome for outcome in outcomes.values()):
+                    raise SystemExit(1)
+                return
+            changed = project_change(root, args.alias, args.groups, False)
         elif action == "resend":
             changed = configure_resend(root, args.project, enabled, configure_only=args.mode == "configure")
         elif action == "github-reader":
@@ -764,12 +803,9 @@ def main():
         else:
             changed = configure_infisical(root)
         print("Configuración guardada." if changed else "La configuración permanece como estaba.")
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError, sqlite3.Error, EOFError, KeyboardInterrupt) as exc:
+    except (*OPERATION_ERRORS, EOFError, KeyboardInterrupt) as exc:
         # Fixed categories only. Never expose paths, upstream bodies or values.
-        message = str(exc)
-        if not re.fullmatch(r"[A-Z][A-Z0-9_]{2,79}", message):
-            message = "CONFIGURACION_O_AUTORIZACION_NO_VERIFICADA"
-        print(message, file=sys.stderr)
+        print(category(exc), file=sys.stderr)
         raise SystemExit(1) from None
 
 

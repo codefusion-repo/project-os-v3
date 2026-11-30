@@ -160,7 +160,7 @@ class Enrollment:
             return False
         if rc:
             self.ui.show(title, ["La operación no se confirmó. Consulta el código de error mostrado.",
-                                 "Los pasos guardados pueden verificarse y retomarse desde el menú."])
+                                 "Los pasos independientes guardados se conservan y se pueden verificar desde el menú."])
             return False
         return True
 
@@ -683,7 +683,7 @@ class Enrollment:
                         "git-fetch": "Fetch Git tipado", "dirty": "Leer cambios locales",
                         "changes": "Aplicar cambios locales tipados",
                         "infisical-enroll": "Vincular reserva Infisical y usarla en el perfil",
-                        "infisical-create": "Preparar reserva Infisical dev/QA",
+                        "infisical-create": "Autorizar la operación de preparar una reserva Infisical",
                         "infisical-read": "Verificar carpetas y metadata Infisical",
                         "infisical-write": "Escribir valores públicos Infisical permitidos",
                         "drive-delivery": "Entregar APK al propietario en Drive"}
@@ -692,7 +692,9 @@ class Enrollment:
                                 descriptions=["Los perfiles ejecutan comandos registrados. Codex puede modificar el checkout autorizado.",
                                               "Revocar preparación también revoca operaciones y perfiles que dependen de ella."])
         if selected and self.action("Permisos de " + alias, ["project", alias, mode, *selected],
-                                   [alias + " · " + mode, ", ".join(selected)]):
+                                   [alias + " · " + mode, ", ".join(selected),
+                                    "Vincular Infisical verifica y activa una reserva existente."
+                                    if "infisical-enroll" in selected and mode == "enable" else ""]):
             if mode == "enable":
                 self.ui.show("Permisos preparados", ["Verifica el alcance local y luego health en Browser.",
                             "Rutas nuevas del worker pueden requerir activación inicial del perfil revisado."])
