@@ -297,7 +297,8 @@ class InfisicalClient:
         details = self.project_details(missing=missing)
         return details[0] if details is not None else None
 
-    def project_details(self, *, missing=False, project_id=None):
+    def project_metadata(self, *, missing=False, project_id=None):
+        """Validate project identity without requiring an environment or secret scope."""
         config = self.config
         new = config.get("new_project")
         project_id = config.get("project_id", project_id)
@@ -321,6 +322,13 @@ class InfisicalClient:
                                 or entry.get("description") != creation_description(new)
                                 or ("repository_id" not in config and entry.get("name") != new["name"])):
             raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
+        return entry
+
+    def project_details(self, *, missing=False, project_id=None):
+        entry = self.project_metadata(missing=missing, project_id=project_id)
+        if entry is None:
+            return None
+        config = self.config
         environments = entry.get("environments")
         if not isinstance(environments, list):
             raise InfisicalError("INFISICAL_ENVIRONMENT_UNAVAILABLE")
