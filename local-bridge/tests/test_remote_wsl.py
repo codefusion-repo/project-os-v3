@@ -263,6 +263,23 @@ class RemoteWSLTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.admin.preview(ACTOR, PROJECT, "new-target")
 
+    def test_revoked_grant_reconciles_only_original_journal(self):
+        first = self.submit()
+        self.run_worker(verified_id=10)
+        grants = self.state / SUPERVISED_GRANTS
+        write_private(grants, {"other": ["workspace_prepare"]})
+        with self.assertRaises(PermissionError):
+            self.admin.access_job(self.jobs, ACTOR, first)
+        with self.assertRaises(PermissionError):
+            self.admin.reconcile(self.jobs, "other-subject", first, lambda: None)
+        observed = self.reconcile(first)
+        self.assertEqual(observed["targets"]["recorded_targets_match"], {"registry": True, "grants": False})
+        self.assertFalse(observed["continuation_available"])
+        self.assertNotIn(str(self.state.parent), json.dumps(observed))
+        with self.assertRaises(PermissionError):
+            self.submit("revoked", continue_from=first)
+        self.assertNotIn(PROJECT, json.loads(grants.read_text()))
+
     def test_scope_never_backfills_prior_events_or_replays_receipts(self):
         job_id = self.submit()
         self.run_worker()

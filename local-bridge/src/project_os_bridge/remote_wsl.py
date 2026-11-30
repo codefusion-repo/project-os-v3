@@ -236,7 +236,7 @@ class RemoteWSL:
         current()
         return result
 
-    def require(self, actor, project=None, *, script=False, enroll_infisical=False, reconcile=False):
+    def require(self, actor, project=None, *, script=False, enroll_infisical=False):
         if actor != self.policy.verifier.subject or not self.policy.verifier.enabled():
             raise PermissionError("DENIED")
         try:
@@ -251,7 +251,10 @@ class RemoteWSL:
                 raise PermissionError("DENIED")
             if project != self.policy.canonical_project(project):
                 raise PermissionError("DENIED")
-            entry = registry_entries(self.policy.runtime)[project]
+            entries = registry_entries(self.policy.runtime)
+            entry = entries[project]
+            if sum(other["repository_id"] == entry["repository_id"] for other in entries.values()) != 1:
+                raise PermissionError("DENIED")
             ops = self.policy.initial.get(project, frozenset()) & self.policy.current().get(project, frozenset())
             if not ops:
                 raise PermissionError("DENIED")
@@ -263,11 +266,7 @@ class RemoteWSL:
                     raise PermissionError("DENIED")
                 live = bindings.read()
                 binding = bindings.bindings.get(project)
-                # Reconciliation is read-only with respect to provider bindings.
-                # Observe a changed binding without restoring it; normal execution
-                # and disclosure still require the current exact binding.
-                if not reconcile:
-                    bindings.check_binding(project)
+                bindings.check_binding(project)
                 scope = bindings.project_enrollment.get(project, bindings.enrollment)
                 if live.get(PROJECT_ENROLLMENT, {}).get(project, live.get(ENROLLMENT)) != scope:
                     raise PermissionError("DENIED")
@@ -361,7 +360,8 @@ class RemoteWSL:
         return slot, protected_targets(live, target) | {
             name: {**item, "state": "protected"} for name, item in journal.items()}
 
-    def access_job(self, jobs, actor, job_id, *, reconcile=False):
+    def _job_request(self, jobs, actor, job_id):
+        self.require(actor)
         if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
             raise PermissionError("DENIED")
         with jobs.transaction() as conn:
@@ -373,11 +373,17 @@ class RemoteWSL:
         if row is None:
             raise PermissionError("DENIED")
         request = json.loads(row["request"])
-        if type(request.get("enroll_infisical")) is not bool:
+        if (type(request.get("enroll_infisical")) is not bool
+                or not PROJECT.fullmatch(request.get("project", ""))
+                or not DIGEST.fullmatch(request.get("target_sha256", ""))
+                or row["authority"] != request["target_sha256"]):
             raise PermissionError("DENIED")
-        plan = self.require(actor, request["project"], enroll_infisical=request["enroll_infisical"],
-                            reconcile=reconcile)
-        if request["target_sha256"] != fingerprint(plan) or row["authority"] != request["target_sha256"]:
+        return request
+
+    def access_job(self, jobs, actor, job_id):
+        request = self._job_request(jobs, actor, job_id)
+        plan = self.require(actor, request["project"], enroll_infisical=request["enroll_infisical"])
+        if request["target_sha256"] != fingerprint(plan):
             raise PermissionError("DENIED")
         return request
 
@@ -450,11 +456,26 @@ class RemoteWSL:
         from .worker import exclusive_worker
         from .wsl_enrollment_v1 import local_targets
 
-        request = self.access_job(jobs, actor, job_id, reconcile=True)
+        # The installation grant and original Job owner authorize only local,
+        # sanitized reconciliation of already-recorded effects, even if a
+        # project grant was revoked. They do not authorize continuation.
+        request = self._job_request(jobs, actor, job_id)
         project = request["project"]
+        target = request["target_sha256"]
+        plan = {"infisical": None} if request["enroll_infisical"] else {}
+
+        def current_authority():
+            check()
+            self.require(actor)
+            try:
+                current = self.require(actor, project, enroll_infisical=request["enroll_infisical"])
+                return fingerprint(current) == target
+            except PermissionError:
+                return False
+
         with exclusive_worker(jobs), exclusive_lifecycle():
             check()
-            plan = self.require(actor, project, enroll_infisical=request["enroll_infisical"], reconcile=True)
+            self.require(actor)
             with jobs.transaction() as conn:
                 row = conn.execute(
                     "SELECT j.state,j.result,i.approval,e.authority "
@@ -465,8 +486,7 @@ class RemoteWSL:
                 result = json.loads(row["result"] or "{}")
                 journal = read_journal(conn, job_id)
             authority = row["authority"] or row["approval"]
-            target = request["target_sha256"]
-            if target != fingerprint(plan) or authority != target:
+            if authority != target:
                 raise PermissionError("DENIED")
             if "reconciliation" not in result:
                 # Older jobs did not commit the expected binding, so a live
@@ -478,8 +498,8 @@ class RemoteWSL:
                 live = local_targets(self, project, plan, required=required)
                 matches = {name: name in live and item["digest"] == fingerprint([target, live[name]])
                            for name, item in (journal or {}).items()}
-                snapshot = {"registry": live["registry"] == plan["entry"] if "registry" in live else "unavailable",
-                            "grants": live["grants"] == plan["grants"] if "grants" in live else "unavailable",
+                snapshot = {"registry": matches.get("registry", "unavailable"),
+                            "grants": matches.get("grants", "unavailable"),
                             "recorded_targets_match": matches}
                 if "infisical" in plan:
                     for name in ("infisical_binding", "infisical_policy"):
@@ -487,15 +507,13 @@ class RemoteWSL:
                             "matches" if matches.get(name) else "absent" if live[name] is None else
                             "changed" if name in matches else "unconfirmed")
                 result["reconciliation"] = snapshot
-                result["continuation_available"] = journal is not None and all(matches.values())
+                result["continuation_available"] = journal is not None and all(matches.values()) and current_authority()
                 check()
-                if self.require(actor, project, enroll_infisical=request["enroll_infisical"], reconcile=True) != plan:
-                    raise PermissionError("DENIED")
+                self.require(actor)
                 with jobs.transaction() as conn:
                     conn.execute("UPDATE jobs SET result=? WHERE id=?", (json.dumps(result), job_id))
             check()
-            current = self.require(actor, project, enroll_infisical=request["enroll_infisical"], reconcile=True)
             return {"job_id": job_id, "state": row["state"], "targets": result["reconciliation"],
                     "continuation_available": (result.get("continuation_available", False)
-                                               and fingerprint(current) == authority
+                                               and current_authority()
                                                and request["script_sha256"] == self.script_sha256)}
