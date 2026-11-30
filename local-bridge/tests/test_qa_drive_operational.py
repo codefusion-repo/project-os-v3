@@ -155,10 +155,12 @@ class DirectDeliveryAuthorizationTests(unittest.TestCase):
         def require(actor, operation, project):
             if operation == "workspace_delivery":
                 raise PermissionError("DENIED")
-        with patch.object(policy, "require", side_effect=require) as grant:
+        with (patch.object(policy, "execution_available", return_value=True) as route,
+              patch.object(policy, "require", side_effect=require) as grant):
             with self.assertRaises(PermissionError):
                 authorize_request(policy, "operator", request, execute=True,
                                   request_key="approved", require_operation=True)
             grant.assert_called_with("operator", "workspace_delivery", "demo")
             # Historical evidence may still be read under its existing grants.
             authorize_request(policy, "operator", request, execute=True)
+            route.assert_called_once_with("demo", "expo-apk-qa")
