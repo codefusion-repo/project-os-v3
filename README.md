@@ -1,82 +1,48 @@
 # Project OS v3
 
-Kit Markdown-first para desarrollar y prototipar con agentes de IA, evidencia verificable y continuidad entre sesiones. Una instalación central, adopción ligera por proyecto, selector de prompts; Local Bridge opcional para trabajos locales acotados. El selector no ejecuta workflows ni concede permisos.
+Project OS v3 es un entorno de desarrollo con agentes de IA, pensado para operar proyectos reales desde ChatGPT Browser Chat sin depender de una conversación específica. La metodología central verificable, GitHub (issues, PRs, commits y checks) y la evidencia durable de Jobs permiten retomar trabajo desde una conversación independiente sin reconstruir manualmente su historial.
 
-- [Producto, arquitectura y operación avanzada](docs/PRODUCT.md)
-- [Metodología obligatoria](PROJECT_OS.md) · [Bootstrap](AGENTS.md)
-- [Local Bridge y seguridad](local-bridge/README.md)
+- **Entorno guiado:** prepara WSL2, adopta proyectos y configura herramientas y proveedores reales con una TUI administrativa.
+- **Ejecución híbrida:** Browser implementa directamente mediante conectores y Local Bridge, o delega a Codex local cuando está autorizado y disponible. Usar Browser para tareas adecuadas puede reducir el consumo de cuota Codex; no implica cuota ilimitada de ChatGPT ni un ahorro medido.
+- **Operación remota:** consulta contexto, aplica cambios autorizados, ejecuta testing y compilaciones mediante perfiles registrados y recupera evidencia verificable. Incluye builds Android QA y entrega privada; la disponibilidad depende de los permisos, herramientas y recursos efectivos.
 
 ## Instalar y actualizar
 
-Usa Ubuntu en WSL2 con un usuario no root, Git, Python 3.9+ y el paquete de entornos virtuales de Python. En Windows comprueba `wsl --status` y crea una distribución Ubuntu dedicada con nombre elegido por el operador; no modifica otras distribuciones. Configura en `/etc/wsl.conf` `systemd=true`, `automount.enabled=false`, `interop.enabled=false` y `appendWindowsPath=false` en las secciones `[boot]`, `[automount]` e `[interop]` correspondientes. Reinicia esa distribución de forma controlada desde Windows y verifica `uname -r` e `id -u` en Ubuntu. Esta separación reduce exposición accidental; no es un sandbox frente a código hostil. Instala prerrequisitos desde los repositorios oficiales de Ubuntu con sudo puntual cuando sea necesario.
+Requisitos: Ubuntu dedicado en WSL2, usuario no root, systemd, Git, Python 3.9+ y soporte venv. Usa una distribución dedicada con `automount.enabled=false`, `interop.enabled=false` y `appendWindowsPath=false` en `/etc/wsl.conf`; aplica los cambios reiniciando solo esa distribución. Esta separación no es un sandbox frente a código hostil. Consulta los [requisitos y recuperación avanzada](docs/PRODUCT.md#instalación-proveedores-y-actualización).
 
-El instalador requiere prompt_toolkit 3.0.53 y sus dependencias en un venv privado; reutiliza un entorno válido y detiene la instalación si falta o es incompatible. La CLI no interactiva no requiere la biblioteca. El guardado protegido requiere soporte POSIX de apertura de directorios sin seguir symlinks, operaciones relativas a descriptores y enlaces duros en el filesystem de destino. Si no está disponible, conserva la vista previa y usa un destino protegido compatible; no desactives los controles. En Bash, clona main integrado e inspecciona el código antes de instalar:
+Desde Ubuntu, instala los prerrequisitos faltantes con los paquetes oficiales. Para una primera instalación:
 
-    git --version
-    python3 --version
-    git clone --branch main https://github.com/codefusion-repo/project-os-v3.git "$HOME/project-os-v3-central"
-    cd "$HOME/project-os-v3-central"
-    git rev-parse HEAD
-    sed -n '1,220p' install.sh
+```bash
+git clone --branch main https://github.com/codefusion-repo/project-os-v3.git "$HOME/project-os-v3-central"
+cd "$HOME/project-os-v3-central"
+git rev-parse HEAD
+cat install.sh
+```
 
-Si es el código esperado:
+Tras verificar el código y la revisión integrada:
 
-    ./install.sh
-    export PATH="$HOME/.local/bin:$PATH"
-    command -v project-os-v3
-    project-os-v3 --help
-    project-os-v3 --list
+```bash
+./install.sh
+export PATH="$HOME/.local/bin:$PATH"
+project-os-v3
+```
 
-PATH solo para esta sesión; no modifica .bashrc ni requiere sudo. Para actualizar, desde el mismo checkout central:
+La TUI guía la configuración inicial y la administración posterior. Elige únicamente las integraciones que necesites; reutiliza tu instalación existente. Para actualizar, usa **Actualización** en la TUI o el [mantenimiento autorizado del Bridge](local-bridge/README.md#single-installation-maintenance) según corresponda. No reinstales un entorno funcional.
 
-    cd "$HOME/project-os-v3-central"
-    git status --short
-    ./install.sh
-    git rev-parse HEAD
+## Integraciones
 
-Al migrar desde una revisión anterior que aún permite el selector sin prompt_toolkit, ejecuta el instalador de la nueva revisión integrada antes de avanzar el checkout. Desde el mismo checkout limpio, verifica primero el SHA completo revisado de main y su instalador (sin modificar main local):
+Git y GitHub (CLI y SSH), Codex, Local Bridge, Infisical, Resend, Google Drive, Supabase, Vercel y ADB. La TUI guía la configuración y el enrolamiento de las integraciones elegidas. En ChatGPT utiliza el conector **GitHub** para operar el repositorio, **Project OS Local Bridge OAuth** para contexto y operaciones locales tipadas, e **Infisical Skills** cuando trabajes con Infisical. Los conectores no transfieren permisos entre sí. La disponibilidad depende de configuración, autenticación y permisos efectivos; algunas capacidades tienen aceptación operativa pendiente.
 
-    git fetch --no-tags origin main
-    REVIEWED_SHA=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
-    git show "$REVIEWED_SHA:install.sh"
+## Roadmap
 
-Confirma que el SHA y el código son los revisados; luego, desde la raíz del checkout:
-
-    INSTALLER=$(git show "$REVIEWED_SHA:install.sh") && \
-        sh -c "$INSTALLER" project-os-install --project-os-internal "$PWD" "$REVIEWED_SHA"
-
-Esto evita ejecutar la lógica antigua de actualización. Si falla, revisa origen, estado y PATH; no descartes cambios. Actualizar central actualiza la metodología de todos los proyectos sin modificar sus repositorios. Para proveedores, usa project-os-v3 --providers terminal, chatgpt o both según necesidad y consentimiento; [setup revisado por SHA y rollback](docs/PRODUCT.md#instalación-proveedores-y-actualización). No habilita recursos reales automáticamente.
-
-## Adaptar un proyecto
-
-Desde raíz del checkout Git del proyecto (no del kit central), sustituye los ejemplos:
-
-    cd /ruta/al/proyecto
-    git rev-parse --show-toplevel
-    git status --short
-    project-os-v3 --project "$PWD" --configure --name "Mi proyecto" --repo OWNER/REPO
-    project-os-v3 --project "$PWD" --adopt
-    find .project-os/prompts -maxdepth 1 -type f -name 'project-os-prompt-*.md' -print
-
-$PWD es la ruta actual. El wizard prepara preferencias privadas y un encargo; entrega el prompt a un agente terminal autorizado para adaptar AGENTS.md y .gitignore, validar y publicar el cambio autorizado. No copia kit ni ejecuta la adopción. AGENTS.md conserva un bootstrap mínimo que referencia PROJECT_OS.md y adapters/terminal-agent.md centrales, más las reglas técnicas propias; no una copia del adapter ni un SHA fijado por proyecto. Después comprueba:
-
-    git status --short
-    git diff -- AGENTS.md .gitignore
-    grep 'PROJECT_OS.md' AGENTS.md
-    git check-ignore -v .project-os/config.json .project-os/prompts/example.md
-    git ls-files -- .project-os/
-
-Revisa archivos nuevos también; Referencia central verificable, exclusión efectiva y ningún archivo privado rastreado. Si hay contenido rastreado, detén publicación; ignore no lo retira. [Adopción y migración avanzadas](docs/PRODUCT.md#adopción-privacidad-y-actualización-de-proyecto).
+Los despliegues web multiproveedor ([#80](https://github.com/codefusion-repo/project-os-v3/issues/80)) y la publicación en Google Play ([#81](https://github.com/codefusion-repo/project-os-v3/issues/81)) son funcionalidades futuras. La configuración actual de CLI y conectores, los builds QA y su entrega no equivalen a despliegue o publicación productiva automatizada.
 
 ## Usar diariamente
 
-Desde el proyecto ejecuta project-os-v3, selecciona workflow (Enter: continue), skills y contexto; previsualiza y guarda. O usa CLI:
+Configura tu proyecto de ChatGPT con el [adapter Browser Chat](adapters/browser-chat.md) de la revisión central instalada y conecta las herramientas autorizadas. Pide directamente una operación indicando el repositorio y, cuando corresponda, el issue o PR. Por ejemplo: «Implementa el issue 64 de owner/repo y prepara el PR para revisión».
 
-    project-os-v3 --project "$PWD" --workflow continue
-    project-os-v3 --project "$PWD" --prototype --objective "Validar una hipótesis con datos simulados"
-    project-os-v3 --project "$PWD" --workflow implement --objective "Implementar una tarea concreta"
-    project-os-v3 --project "$PWD" --workflow review_for_close --locator 123 --objective "Revisar este PR"
+Browser recupera el contexto y la [metodología central](PROJECT_OS.md), selecciona el ejecutor autorizado y verifica los resultados. Usa `project-os-v3` cuando necesites administrar proyectos, proveedores, permisos, Jobs, diagnóstico o mantenimiento; no es necesario generar prompts en la terminal.
 
-Sustituye 123 por el PR real. Review requiere evidencia; review_for_close solicitado incluye closeout con PASS y gates satisfechos, sin otro GO. Para uso directo lee [PROJECT_OS.md](PROJECT_OS.md) y documentos pertinentes de la versión aplicable. Para desarrollar el kit usa [checkout separado](docs/PRODUCT.md#desarrollar-project-os-con-su-wizard). La certificación independiente y dogfood real son distintas de los tests del kit.
+## Referencias
 
-    python3 -m unittest discover -s tests -v
+[Producto y arquitectura](docs/PRODUCT.md) · [Local Bridge](local-bridge/README.md) · [Seguridad](local-bridge/SECURITY.md) · [CLI no interactiva](docs/PRODUCT.md#uso-no-interactivo)

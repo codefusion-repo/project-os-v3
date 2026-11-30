@@ -47,7 +47,7 @@ class SupervisedDriveDelivery:
     def __init__(self, jobs, github_provider):
         if (type(jobs.policy) is not SupervisedWorkspacePolicy
                 or type(github_provider) is not MultiProjectContext
-                or jobs.policy.backend is None or jobs.policy.verifier is not github_provider.verifier
+                or jobs.policy.verifier is not github_provider.verifier
                 or jobs.probe.root != github_provider.state):
             raise ValueError("QA_SUPERVISED_DELIVERY_REQUIRED")
         self.jobs = jobs
@@ -68,7 +68,7 @@ class SupervisedDriveDelivery:
             # Check presence and privacy only, never disclose content or contact Google here.
             from .workos_auth import private_file
             private_file(self.root / "credentials.json")
-            for project in self.jobs.policy.initial:
+            for project in self.jobs.policy.current():
                 try:
                     self.jobs.policy.require(actor, "workspace_delivery", project)
                     self.github.open_project(actor, project)
@@ -82,9 +82,7 @@ class SupervisedDriveDelivery:
     def preflight(self, actor, project, head, pr, *, check_session):
         check_session()
         self.jobs.policy.require(actor, "workspace_delivery", project)
-        entry = self.jobs.policy.initial_entries.get(project)
-        if entry is None:
-            raise PermissionError("QA_REPOSITORY_UNAVAILABLE")
+        entry = self.jobs.policy.project_entry(project)
         context, _ = self.github.open_project(actor, project)
         require_live_pr(context, actor, project, entry["repository_id"], pr, head,
                         check_access=check_session)
@@ -108,9 +106,7 @@ class SupervisedDriveDelivery:
                 or "changes" in request or "qa_signer_sha256" not in request
                 or type(pr) is not int or not 0 < pr <= 2147483647):
             raise PermissionError("QA_JOB_TARGET_CHANGED")
-        entry = self.jobs.policy.initial_entries.get(project)
-        if entry is None:
-            raise PermissionError("QA_REPOSITORY_UNAVAILABLE")
+        entry = self.jobs.policy.project_entry(project)
         raw, _, _ = self._binding()
         target = {"project": project, "head": head, "pr": pr,
                   "repository_id": entry["repository_id"],
@@ -232,9 +228,7 @@ class SupervisedDriveDelivery:
         request = require_workspace_job(self.jobs, actor, job_id, allow_execute=True)
         if request["project"] != project or request["expected_sha"] != head:
             raise PermissionError("QA_JOB_TARGET_CHANGED")
-        entry = self.jobs.policy.initial_entries.get(project)
-        if entry is None:
-            raise PermissionError("QA_REPOSITORY_UNAVAILABLE")
+        entry = self.jobs.policy.project_entry(project)
         repository_id = entry["repository_id"]
         raw, folder, owner = self._binding()
         context, _ = self.github.open_project(actor, project)

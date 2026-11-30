@@ -74,6 +74,15 @@ class DriveQueueTests(unittest.TestCase):
         process_one(self.jobs, delivery, enabled=lambda: True)
         delivery.run_queued.assert_not_called()
 
+    def test_revoked_last_signing_route_records_blocked_without_delivery(self):
+        _, signer = self.pending_finalization()
+        finalize_pending_locked(self.jobs, None, enabled=lambda: True)
+        with self.jobs.transaction() as c:
+            result = json.loads(c.execute("SELECT result FROM jobs WHERE id='job'").fetchone()[0])
+        self.assertEqual(result["qa_finalization"]["state"], "BLOCKED")
+        self.assertNotIn("qa_delivery_request", result)
+        signer.finalize_locked.assert_not_called()
+
     def test_historical_job_does_not_auto_deliver(self):
         backend, signer = self.pending_finalization(auto=False)
         finalize_pending_locked(self.jobs, backend, enabled=lambda: True)

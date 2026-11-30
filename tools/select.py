@@ -254,7 +254,7 @@ def save_project_preferences(project, config, repositories, folder):
     except ValueError:
         preferences['prompt_dir'] = str(folder)
     check_sensitive(preferences)
-    print(project_local.save_config(project, preferences, expected=previous))
+    print(project_local.save_config(project, preferences, expected=previous if previous is not None else config))
     return preferences
 
 
@@ -959,7 +959,7 @@ def configure_project(project, config, args):
     else:
         data.setdefault('prompt_dir', '.project-os/prompts')
     check_sensitive(data)
-    print(project_local.save_config(project, data, expected=previous))
+    print(project_local.save_config(project, data, expected=previous if previous is not None else config))
     print('Configuración local guardada en el proyecto; las instrucciones versionadas no se han modificado.')
 
 
@@ -1024,6 +1024,18 @@ def main(argv=None):
         if args.configure and (args.adopt or args.workflow or args.skill or args.locator or args.objective or args.feedback or args.question or args.prototype):
             parser.error('--configure no se combina con generación de prompts')
         cli = bool(args.repo or args.workflow or args.skill or args.locator or args.objective or args.feedback or args.question or args.prototype or args.adopt or args.configure)
+        if not cli and sys.stdin.isatty() and sys.stdout.isatty():
+            if terminal_prompt is None:
+                print('Falta prompt_toolkit; repara la instalación antes de usar la interfaz interactiva.', file=sys.stderr)
+                return 1
+            def load(name):
+                spec = importlib.util.spec_from_file_location(name, ROOT / 'tools' / (name + '.py'))
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                return module
+            return load('enrollment_tui').Enrollment(
+                sys.modules[__name__], load('provider_setup'), project=args.project,
+                output_dir=args.output_dir).run()
         project, config, remote = select_project(args.project, not cli)
         if args.configure:
             configure_project(project, config, args)

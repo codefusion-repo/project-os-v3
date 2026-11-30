@@ -2,6 +2,7 @@
 import fcntl
 import os
 from contextlib import contextmanager
+from pathlib import Path
 
 from .core import Jobs
 
@@ -36,13 +37,23 @@ def run_pending(jobs: Jobs, *, enabled=lambda: True, workspace_backend=None):
         jobs.recover_interrupted()
         if jobs.pending_effects():
             return
+        from .workspace_jobs import (SupervisedWorkspacePolicy, load_supervised_workspace_backend,
+                                     run_workspace, authorize_request, require_execution_binding)
+        from .workspace_preflight import binding_digest
+        supervised = type(jobs.policy) is SupervisedWorkspacePolicy
         while enabled():
-            if workspace_backend is not None and workspace_backend.qa_signers:
+            backend = workspace_backend
+            if supervised:
+                try:
+                    backend = load_supervised_workspace_backend(jobs.policy)
+                except (OSError, ValueError, TypeError, KeyError):
+                    backend = None
+            if (supervised and "workspace_execute" in jobs.workflows) or (backend is not None and backend.qa_signers):
                 from .android_qa import finalize_pending_locked
-                finalize_pending_locked(jobs, workspace_backend, enabled=enabled)
+                finalize_pending_locked(jobs, backend, enabled=enabled)
                 if not enabled() or jobs.pending_effects():
                     return
-            workspace_contexts = workspace_backend.identities() if workspace_backend is not None else None
+            workspace_contexts = backend.identities() if backend is not None else None
             row = jobs.claim(workspace_contexts=workspace_contexts)
             if row is None:
                 return
@@ -67,23 +78,32 @@ def run_pending(jobs: Jobs, *, enabled=lambda: True, workspace_backend=None):
                     result = jobs.probe.read()
                     state = "SUCCEEDED"
                 elif row["workflow"] in {"workspace_prepare", "workspace_execute"}:
-                    from .workspace_jobs import run_workspace, authorize_request
-
                     def execution_enabled():
                         try:
                             if not enabled():
                                 return False
                             authorize_request(jobs.policy, row["principal"], row["workspace"], execute=True,
                                               request_key=row["request_key"], require_operation=True)
+                            if supervised:
+                                request = row["workspace"]
+                                entry = jobs.policy.project_entry(request["project"], verify=True)
+                                return binding_digest(entry, Path(entry["config"]).parent.parent) == request["binding"]
                             return True
                         except (OSError, ValueError, TypeError):
                             return False
 
                     executor = None
-                    if workspace_backend is not None:
+                    if backend is not None:
                         def executor(workspace, claimed, snapshot):
-                            return workspace_backend.execute(workspace, claimed, snapshot,
-                                                             enabled=execution_enabled)
+                            request = claimed["workspace"]
+                            if supervised:
+                                try:
+                                    require_execution_binding(backend, request)
+                                except PermissionError:
+                                    return {"exit_code": 130, "started": False, "cleanup_verified": True,
+                                            "execution_id": request["execution_id"],
+                                            "reason": "EXECUTION_BINDING_CHANGED"}
+                            return backend.execute(workspace, claimed, snapshot, enabled=execution_enabled)
                     state, result = run_workspace(jobs, row, executor=executor)
                     if row.get("effect_context") is not None:
                         evidence = result.get("execution", {})

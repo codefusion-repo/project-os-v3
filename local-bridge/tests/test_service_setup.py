@@ -53,18 +53,22 @@ class ServiceSetupTests(unittest.TestCase):
             self.assertTrue(context.check_hostname)
             self.assertEqual((service/"runtime-key").stat().st_mode&0o777,0o600)
             self.assertNotIn("--project-config", bridge)
+            self.assertIn("--github-projects", bridge)
             project = root / "project" / ".project-os"
             project.mkdir(parents=True, mode=0o700)
             locator = project / "config.json"
             write_new(locator, b"{}")
             runtime_path = service / "runtime.json"
             runtime = json.loads(runtime_path.read_text())
-            runtime_path.write_text(json.dumps({**runtime, "project_config": str(locator)}))
+            self.assertEqual(runtime["github_projects"], {})
+            legacy = {name: value for name, value in runtime.items() if name != "github_projects"}
+            runtime_path.write_text(json.dumps({**legacy, "project_config": str(locator)}))
             bridge, cmd, env, tenv, context, _ = commands(root)
             self.assertEqual(bridge[bridge.index("--project-config") + 1], str(locator))
+            self.assertNotIn("--github-projects", bridge)
             self.assertNotIn(str(locator), cmd)
             self.assertNotIn(key, " ".join(bridge + cmd))
-            runtime_path.write_text(json.dumps({**runtime, "project_config": "relative/config.json"}))
+            runtime_path.write_text(json.dumps({**legacy, "project_config": "relative/config.json"}))
             with self.assertRaises(ValueError):
                 commands(root)
             runtime_path.write_text(json.dumps(runtime))

@@ -1,0 +1,297 @@
+import importlib.util
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from test_select import selector
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "tools" / (name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+setup = load("provider_setup")
+tui = load("enrollment_tui")
+local = selector.project_local
+
+
+class RecordingUI:
+    def __init__(self, consent=True):
+        self.consented = consent
+        self.shown = []
+
+    def show(self, title, lines):
+        self.shown.append((title, lines))
+
+    def confirm(self, *_):
+        return self.consented
+
+
+class Providers(unittest.TestCase):
+    def test_existing_sessions_are_reused_in_common_flow(self):
+        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel"):
+            provider = setup.NATIVE[name]
+            ui = RecordingUI()
+            with self.subTest(name=name):
+                setup.native_setup(name, provider, ui, root=ROOT, which=lambda _: "/usr/bin/tool",
+                    run=lambda _: (0, "sensitive vendor output"),
+                    launch=lambda _: self.fail("A working session must not be replaced."))
+                self.assertIn("Autenticación verificada", str(ui.shown))
+                self.assertNotIn("sensitive vendor output", str(ui.shown))
+
+    def test_native_auth_failure_is_reported_and_does_not_fabricate_verification(self):
+        ui = RecordingUI()
+        calls = []
+        def run(args):
+            return (0, "") if args[-1] == "--version" else (1, "private output")
+        def launch(args):
+            calls.append(args)
+            return 1
+        setup.native_setup("Codex", setup.NATIVE["Codex"], ui, root=ROOT, run=run,
+                           which=lambda _: "/usr/bin/codex", launch=launch)
+        self.assertEqual(calls, [["codex", "login"]])
+        self.assertNotIn("verificada", str(ui.shown))
+
+    def test_native_install_can_be_skipped_and_incompatible_is_distinct(self):
+        ui = RecordingUI(consent=False)
+        with patch.object(setup, "ubuntu", return_value=True):
+            setup.native_setup("GitHub CLI", setup.NATIVE["GitHub CLI"], ui, root=ROOT,
+                               which=lambda _: None, launch=lambda _: self.fail("Cancelled install."))
+        self.assertEqual(setup.native_detect(setup.NATIVE["Git"], which=lambda _: "/bin/git",
+                                             run=lambda _: (1, "")), "Incompatible")
+
+
+    def test_clean_selected_npm_provider_uses_private_prefix_and_verified_node(self):
+        with tempfile.TemporaryDirectory() as path, patch.object(Path, "home", return_value=Path(path)):
+            ui = RecordingUI()
+            installed = {"node": False, "codex": False}
+            commands = []
+
+            def which(tool):
+                return "/fixture/bin/" + tool if installed.get(tool if tool != "npm" else "node") else None
+
+            def run(args):
+                if args == ["node", "--version"]:
+                    return 0, "v24.22.3"
+                if args == ["npm", "prefix", "-g"]:
+                    return 0, "/usr"
+                return 0, ""
+
+            def release(tool, _, launch):
+                self.assertEqual(tool, "node")
+                installed["node"] = True
+                return True
+
+            def launch(command):
+                commands.append(command)
+                self.assertTrue((setup.provider_directory() / "npm/bin").is_dir())
+                installed["codex"] = True
+                return 0
+
+            with (patch.object(setup, "install_release", side_effect=release) as install,
+                  patch.dict(os.environ, {"PATH": "/usr/bin:/bin"})):
+                provider = setup.NATIVE["Codex"]
+                self.assertTrue(setup.native_setup("Codex", provider, ui, root=ROOT,
+                                                 run=run, launch=launch, which=which))
+                self.assertTrue(setup.native_setup("Codex", provider, ui, root=ROOT,
+                                                 run=run, launch=launch, which=which))
+                install.assert_called_once()
+            self.assertEqual(commands, [["npm", "install", "--global", "--prefix",
+                str(setup.provider_directory() / "npm"), "--engine-strict",
+                "--registry", "https://registry.npmjs.org", setup.NATIVE["Codex"]["package"]]])
+            self.assertEqual(setup.provider_directory().stat().st_mode & 0o777, 0o700)
+
+    def test_incompatible_node_cancel_stops_only_selected_provider_and_supabase_uses_release(self):
+        ui = RecordingUI(consent=False)
+        installed = set()
+        def which(tool):
+            return "/fixture/bin/" + tool if tool in installed or tool in {"node", "npm"} else None
+        def run(args):
+            return (0, "v18.20.0") if args == ["node", "--version"] else (0, "")
+        def release(tool, ui, launch):
+            if tool == "node":
+                return ui.confirm("Instalar Node")
+            installed.add(tool)
+            return True
+        launch = Mock(side_effect=AssertionError("No installation or login should be launched"))
+        with patch.object(setup, "install_release", side_effect=release) as installer:
+            self.assertIsNone(setup.native_setup("Vercel", setup.NATIVE["Vercel"], ui, root=ROOT,
+                                                run=run, launch=launch, which=which))
+            self.assertTrue(setup.native_setup("Supabase", setup.NATIVE["Supabase"], ui, root=ROOT,
+                                              run=run, launch=launch, which=which))
+        self.assertEqual([call.args[0] for call in installer.call_args_list], ["node", "supabase"])
+        launch.assert_not_called()
+
+    def test_release_digest_failure_keeps_managed_paths_unpublished_and_retry_works(self):
+        import hashlib
+        import io
+
+        with tempfile.TemporaryDirectory() as path, patch.object(Path, "home", return_value=Path(path)):
+            ui = RecordingUI()
+            data = b"synthetic archive bytes"
+            digest = hashlib.sha256(data).hexdigest()
+            launch = Mock()
+
+            def extract(args):
+                self.assertEqual(args[0:2], ["tar", "-xf"])
+                binary = Path(args[args.index("-C") + 1]) / "supabase"
+                binary.write_text("#!/bin/sh\nexit 0\n")
+                binary.chmod(0o700)
+                return 0
+
+            with (patch.object(setup.platform, "machine", return_value="x86_64"),
+                  patch.object(setup, "ubuntu", return_value=True),
+                  patch.object(setup.os, "getuid", return_value=Path(path).stat().st_uid or 1),
+                  patch.dict(setup.RELEASES, {"supabase": {"x86_64": ("amd64", digest)}}),
+                  patch.object(setup.urllib.request, "urlopen", side_effect=[io.BytesIO(b"corrupt"), io.BytesIO(data)]) as url,
+                  patch.dict(os.environ, {"PATH": "/usr/bin:/bin"})):
+                if os.geteuid() == 0:
+                    # The real installer explicitly rejects root, including in test environments.
+                    self.skipTest("Provider install fixture requires an unprivileged user")
+                self.assertFalse(setup.install_release("supabase", ui, launch))
+                launch.assert_not_called()
+                self.assertFalse((setup.provider_directory() / "supabase").exists())
+                self.assertTrue(setup.install_release("supabase", ui, extract))
+                self.assertIn(str(setup.provider_directory() / "supabase"), os.environ["PATH"])
+                self.assertFalse(setup.install_release("supabase", ui, launch))
+                self.assertEqual(url.call_count, 2)
+
+    def test_git_ssh_reuses_verified_key_or_guides_native_enrollment(self):
+        ui = RecordingUI()
+        launched = []
+        with tempfile.TemporaryDirectory() as path, patch.object(Path, "home", return_value=Path(path)):
+            public = Path(path) / ".ssh/id_ed25519.pub"
+            ui.entry = Mock(return_value=str(public))
+            verified = False
+
+            def run(args):
+                if args[0] == "ssh":
+                    return (1, "Hi fixture! You've successfully authenticated, but GitHub does not provide shell access."
+                            ) if verified else (255, "Host key verification failed.")
+                return (0, "ssh" if len(launched) > 3 else "https") if args[:3] == ["gh", "config", "get"] else (0, "")
+
+            def launch(args):
+                nonlocal verified
+                launched.append(args)
+                if args[0] == "ssh-keygen":
+                    public.write_text("ssh-ed25519 Zml4dHVyZQ== fixture\n")
+                if args[:2] == ["ssh", "-T"]:
+                    verified = True
+                    return 1
+                return 0
+
+            setup.setup_git_ssh(ui, run, launch, lambda _: "/usr/bin/gh")
+            self.assertEqual([args[0] for args in launched], ["ssh-keygen", "env", "ssh", "gh"])
+            self.assertEqual(launched[1], ["env", "GH_HOST=github.com", "gh", "ssh-key", "add", str(public)])
+            self.assertEqual(launched[3], ["gh", "config", "set", "git_protocol", "ssh", "--host", "github.com"])
+            self.assertIn("verificada", str(ui.shown))
+            setup.setup_git_ssh(ui, run, launch, lambda _: "/usr/bin/gh")
+            self.assertEqual(len(launched), 4)
+            public.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic\n")
+            self.assertFalse(setup.public_ssh_key(public))
+
+    def test_integrations_resume_codex_after_bridge_and_keep_independent_selections(self):
+        ui = RecordingUI()
+        ui.menu = Mock(return_value=["Infisical", "Local Bridge", "Codex", "Vercel", "GitHub CLI", "Git SSH"])
+        enrollment = tui.Enrollment(selector, setup, ui=ui)
+        events = []
+        ready = False
+
+        def native(name, config, *_args, **_kwargs):
+            events.append(name)
+            if name == "GitHub CLI":
+                self.assertEqual(config["login"][-2:], ("--scopes", "write:public_key"))
+            if name == "Vercel":
+                raise OSError("synthetic installation failure")
+            return True
+
+        def bridge(name, status):
+            nonlocal ready
+            events.append(name)
+            if name == "Local Bridge":
+                ready = True
+            else:
+                self.assertTrue(status["prepared"])
+
+        enrollment.status = lambda: {"prepared": ready}
+        enrollment.bridge_provider = bridge
+        enrollment.action = Mock(side_effect=lambda *_: events.append("toolchain"))
+        with patch.object(setup, "native_detect", return_value="Ausente"), patch.object(setup, "native_setup", side_effect=native):
+            enrollment.integrations({})
+        self.assertEqual(events, ["GitHub CLI", "Git SSH", "Codex", "Vercel", "Local Bridge", "Infisical", "toolchain"])
+        enrollment.action.assert_called_once()
+        self.assertEqual(enrollment.action.call_args.args[1], ["codex-toolchain"])
+        self.assertIn("Operación interrumpida", str(ui.shown))
+
+
+class LegacyMenu(unittest.TestCase):
+    def test_repair_option_only_visible_for_pending_bindings(self):
+        ui = RecordingUI()
+        ui.menu = Mock(return_value="back")
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        entry = {"grants": [], "infisical": False, "resend_scopes": 0, "legacy_pending": []}
+        flow.status = lambda: {"projects": {"demo": entry}}
+        flow.project_capabilities("demo")
+        self.assertNotIn("legacy", [key for key, _ in ui.menu.call_args.args[1]])
+        entry["legacy_pending"] = ["infisical"]
+        flow.project_capabilities("demo")
+        self.assertIn("legacy", [key for key, _ in ui.menu.call_args.args[1]])
+
+
+class LocalProjects(unittest.TestCase):
+    def git_repo(self, root, name, remote=None):
+        folder = root / name
+        folder.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(folder)], check=True)
+        subprocess.run(["git", "-C", str(folder), "remote", "add", "origin",
+                        "https://github.com/" + (remote or "test/" + folder.name) + ".git"], check=True)
+        return folder
+
+    def test_bounded_discovery_ignores_dependencies_links_and_deduplicates_subfolders(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = self.git_repo(root, "first")
+            second = self.git_repo(root, "work/second")
+            self.git_repo(root, "node_modules/unrelated")
+            (root / "linked").symlink_to(first, target_is_directory=True)
+            nested = first / "src"
+            nested.mkdir()
+            self.assertEqual(local.discover_checkouts(root), ([first, second], False))
+            self.assertEqual(local.discover_checkouts(nested), ([first], False))
+            self.assertTrue(local.discover_checkouts(root, max_directories=1)[1])
+            with self.assertRaises(local.ProjectError):
+                local.discover_checkouts(root / "missing")
+
+    def test_multirepo_preserves_associations_and_rejects_substitution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = self.git_repo(root, "first")
+            second = self.git_repo(root, "second")
+            local.save_workspace(root, [(first, "test/first"), (second, "test/second")], "fixture")
+            before = local.read_config(root)
+            self.assertEqual(before["repositories"], ["test/first", "test/second"])
+            replacement = self.git_repo(root, "other", remote="test/first")
+            with self.assertRaises(local.ProjectError):
+                local.save_workspace(root, [(replacement, "test/first")])
+            self.assertEqual(before, local.read_config(root))
+
+    def test_adoption_preserves_technical_rules_and_reuses_same_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = self.git_repo(root, "first")
+            instructions = repo / "AGENTS.md"
+            instructions.write_text("# Technical rules\nUse the existing test command.\n")
+            with patch.object(local, "verify_canonical"), patch.object(local, "git_document"):
+                self.assertEqual(local.adopt_checkout(repo, ROOT, "f" * 40), ["AGENTS.md", ".gitignore"])
+                self.assertEqual(local.adopt_checkout(repo, ROOT, "f" * 40), [])
+            self.assertIn("Use the existing test command.", instructions.read_text())
+            self.assertIn("adapters/terminal-agent.md", instructions.read_text())
+            self.assertEqual(local.git(repo, "check-ignore", ".project-os/config.json").returncode, 0)

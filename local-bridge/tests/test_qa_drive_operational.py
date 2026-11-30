@@ -54,7 +54,7 @@ class AutomaticDeliveryTargetTests(unittest.TestCase):
     def setUp(self):
         self.service = object.__new__(SupervisedDriveDelivery)
         self.service.jobs = Mock()
-        self.service.jobs.policy.initial_entries = {"demo": {"repository_id": 123}}
+        self.service.jobs.policy.project_entry.return_value = {"repository_id": 123}
         self.service._binding = Mock(return_value=(b"binding", "folder", "owner"))
         self.service.preflight = Mock(return_value={"repository_id": 123})
         self.check = Mock()
@@ -145,7 +145,7 @@ class DirectDeliveryAuthorizationTests(unittest.TestCase):
     def test_recheck_delivery_grant_in_exact_operation(self):
         from project_os_bridge.workspace_jobs import SupervisedWorkspacePolicy, authorize_request
         policy = object.__new__(SupervisedWorkspacePolicy)
-        policy.initial_entries = {"demo": {"repository_id": 123}}
+        policy.project_entry = Mock(return_value={"repository_id": 123})
         request = {"project": "demo", "profile": "expo-apk-qa", "expected_sha": "a" * 40,
                    "binding": "b" * 64, "execution_id": "c" * 64, "context_id": "c" * 64,
                    "qa_plan_sha256": "d" * 64, "qa_signer_sha256": "e" * 64,
@@ -155,10 +155,13 @@ class DirectDeliveryAuthorizationTests(unittest.TestCase):
         def require(actor, operation, project):
             if operation == "workspace_delivery":
                 raise PermissionError("DENIED")
-        with patch.object(policy, "require", side_effect=require) as grant:
+        with (patch("project_os_bridge.workspace_jobs.execution_snapshot") as route,
+              patch("project_os_bridge.workspace_jobs.require_execution_binding", return_value=(None, False)),
+              patch.object(policy, "require", side_effect=require) as grant):
             with self.assertRaises(PermissionError):
                 authorize_request(policy, "operator", request, execute=True,
                                   request_key="approved", require_operation=True)
             grant.assert_called_with("operator", "workspace_delivery", "demo")
             # Historical evidence may still be read under its existing grants.
             authorize_request(policy, "operator", request, execute=True)
+            route.assert_called_once_with(policy, "demo", "expo-apk-qa")

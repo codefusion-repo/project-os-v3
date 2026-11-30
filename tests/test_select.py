@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 from pathlib import Path
@@ -23,7 +24,8 @@ def install(root):
     root = Path(root)
     (root / 'tools').mkdir(parents=True)
     shutil.copy2(SCRIPT, root / 'tools/select.py')
-    shutil.copy2(ROOT / 'tools/project_local.py', root / 'tools/project_local.py')
+    for name in ('project_local.py', 'provider_setup.py', 'enrollment_tui.py'):
+        shutil.copy2(ROOT / 'tools' / name, root / 'tools' / name)
     (root / 'project').mkdir()
     shutil.copy2(ROOT / 'PROJECT_OS.md', root / 'PROJECT_OS.md')
     for name in ('workflows', 'skills', 'templates'):
@@ -359,86 +361,79 @@ class Wizard(unittest.TestCase):
             self.assertFalse(marker.exists())
 
 
-class PasteInTerminal(unittest.TestCase):
-    @unittest.skipIf(selector.readline is None, 'readline no está disponible')
-    def test_bracketed_paste_keeps_full_report_and_does_not_skip_fields(self):
+@unittest.skipIf(selector.terminal_prompt is None, 'prompt_toolkit no está instalado')
+class AdministrationTerminal(unittest.TestCase):
+    def test_tui_projects_navigation_has_no_interactive_prompt_generation(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             kit = install(root / 'kit')
             dest = root / 'out'
             master, slave = pty.openpty()
-            process = subprocess.Popen([sys.executable, str(kit / 'tools/select.py'), '--project', str(kit / 'project'), '--output-dir', str(dest)],
+            termios.tcsetwinsize(slave, (28, 90))
+            process = subprocess.Popen([sys.executable, str(kit / 'tools/select.py'), '--project',
+                                       str(kit / 'project'), '--output-dir', str(dest)],
                                        stdin=slave, stdout=slave, stderr=slave, cwd=kit,
                                        env=dict(os.environ, TERM='xterm'))
             os.close(slave)
             pending = bytearray()
+            observed = bytearray()
             def until(marker):
                 deadline = time.monotonic() + 8
                 while marker not in pending:
                     timeout = deadline - time.monotonic()
                     if timeout <= 0 or not select.select([master], [], [], timeout)[0]:
-                        self.fail(f'No apareció {marker!r}')
-                    pending.extend(os.read(master, 65536))
+                        self.fail(f'No apareció {marker!r}: {pending[-2048:]!r}')
+                    data = os.read(master, 65536)
+                    pending.extend(data)
+                    observed.extend(data)
                 index = pending.index(marker) + len(marker)
-                data = bytes(pending[:index])
                 del pending[:index]
-                return data
-            def send(value):
-                os.write(master, value)
-            report = '# Reporte de ejecución\n\nPrimera línea\ng\ne\nc\nÚltima línea'
-            feedback = 'Comentario uno\n\nComentario dos'
             try:
-                until(b'Operaci')
-                send(b'review_for_close\n')
-                until(b'Repositorios owner/repo')
-                send(b'org/repo\n')
-                until(b'Skills [Enter')
-                send(b'code-review\n')
-                until('PR a revisar y outcome; recupera autorización y política vigente [Enter'.encode())
-                send(b'\x1b[200~' + report.encode() + b'\x1b[201~')
-                time.sleep(0.2)
-                while select.select([master], [], [], 0)[0]:
-                    pending.extend(os.read(master, 65536))
-                self.assertNotIn(b'Issue/PR opcional', pending)
-                self.assertNotIn(b'Vista previa', pending)
-                send(b'\n')
-                until(b'Issue/PR opcional')
-                send(b'#1\n')
-                until(b'Comentario del PM [Enter')
-                send(b'\x1b[200~' + feedback.encode() + b'\x1b[201~\n')
-                until(b'Pregunta del PM [Enter')
-                send(b'PreguntaX\x1b[D?\n')
-                until(b'[G]uardar')
-                send(b'g\n')
-                until(b'[N]ueva')
-                send(b'e\n')
-                until(b'Operaci')
-                send(b'\n')
-                until(b'Skills [Enter')
-                send(b'\n')
-                until('PR a revisar y outcome; recupera autorización y política vigente [Enter'.encode())
-                send(b'\n')
-                until(b'Issue/PR opcional')
-                send(b'\n')
-                until(b'Comentario del PM [Enter')
-                send(b'\n')
-                until(b'Pregunta del PM [Enter')
-                send(b'\n')
-                until(b'[G]uardar')
-                send(b'g\n')
-                until(b'[N]ueva')
-                send(b's\n')
-                self.assertEqual(process.wait(timeout=8), 0)
-                text = outputs(dest)[0].read_text()
-                self.assertIn(report, text)
-                self.assertIn('## Comentario del PM — PM_FEEDBACK_HUMANO\n\n' + feedback + '\n\n##', text)
-                self.assertIn('## Pregunta del PM — PM_QUESTION_HUMANO\n\nPregunta?X\n\n##', text)
-                self.assertIn('**Referencia:** #1', text)
+                # Consume the main menu through its last option before entering.
+                # "Proyecto" is also present in "Proyectos" on the old screen.
+                until(b'Salir')
+                os.write(master, b'\r')
+                until(b'A\xc3\xb1adir carpeta o repositorio')
+                os.write(master, b'\x03')
+                # The unique final option must be rendered again on return.
+                until(b'Salir')
+                # The menu starts at Proyectos; Up wraps to Salir.
+                os.write(master, b'\x10\r')
+                deadline = time.monotonic() + 8
+                while process.poll() is None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self.fail(f'La TUI no salió: {observed[-2048:]!r}')
+                    if select.select([master], [], [], min(remaining, 0.1))[0]:
+                        try:
+                            observed.extend(os.read(master, 65536))
+                        except OSError as exc:
+                            import errno
+                            if exc.errno != errno.EIO:
+                                raise
+                self.assertEqual(process.returncode, 0)
+                for label in (b'Workflows sin checkout', b'Elegir workflow', b'generar prompt'):
+                    self.assertNotIn(label, observed)
+                self.assertFalse(dest.exists())
             finally:
                 if process.poll() is None:
                     process.terminate()
                     process.wait(timeout=8)
                 os.close(master)
+
+    def test_noninteractive_cli_preserves_multiline_report(self):
+        with tempfile.TemporaryDirectory() as temp:
+            report = '# Reporte de ejecución\n\nPrimera línea\ng\ne\nc\nÚltima línea'
+            feedback = 'Comentario uno\n\nComentario dos'
+            result = run(temp, '--repo', 'org/repo', '--workflow', 'review_for_close',
+                         '--skill', 'code-review', '--objective', report,
+                         '--feedback', feedback, '--question', 'Pregunta?X', '--locator', '#1')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            content = outputs(temp)[0].read_text()
+            self.assertIn(report, content)
+            self.assertIn(feedback, content)
+            self.assertIn('Pregunta?X', content)
+            self.assertIn('**Referencia:** #1', content)
 
 
 @unittest.skipIf(selector.terminal_prompt is None, 'prompt_toolkit opcional no está instalado')

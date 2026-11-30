@@ -106,3 +106,40 @@ async def wait_for_job(read_job, check, seconds, *, max_seconds):
                     "wait_expired": result["state"] not in TERMINAL,
                     "elapsed_seconds": round(elapsed, 3)}
         await asyncio.sleep(min(0.5, max(0, seconds-elapsed)))
+
+
+def job_access(jobs, actor, job_id, *, workspace, allow_execute):
+    """The same live resource boundary for authenticated MCP and owner-local reads."""
+    from .workspace_jobs import SupervisedWorkspacePolicy, require_workspace_job
+    if type(jobs.policy) is SupervisedWorkspacePolicy:
+        with jobs.transaction() as conn:
+            row = conn.execute("SELECT resource, workflow FROM jobs WHERE id=? AND principal=?",
+                               (job_id, actor)).fetchone()
+        if row is None:
+            raise PermissionError("DENIED")
+        resource, workflow = row["resource"], row["workflow"]
+        if (resource, workflow) == ("disposable", "probe_check"):
+            return None
+        admin = jobs.policy.admin
+        if admin is not None:
+            from .remote_wsl import RESOURCE, WORKFLOW
+            if (resource, workflow) == (RESOURCE, WORKFLOW):
+                return admin.access_job(jobs, actor, job_id)
+            if (resource, workflow) == (RESOURCE, "codex_capabilities"):
+                admin.require(actor)
+                return None
+    if workspace:
+        try:
+            return require_workspace_job(jobs, actor, job_id, allow_execute=allow_execute)
+        except (PermissionError, OSError, ValueError, TypeError):
+            raise PermissionError("DENIED") from None
+    return None
+
+
+def redact_delivery(result):
+    payload = result.get("result")
+    if isinstance(payload, dict):
+        for key in ("qa_delivery_request", "qa_delivery"):
+            if key in payload:
+                payload[key] = {"state": payload[key].get("state")}
+    return result

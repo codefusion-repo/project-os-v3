@@ -266,7 +266,10 @@ def read_config(project):
         os.close(directory)
 
 
-def save_config(project, data, expected=None):
+EXPECTED_UNSPECIFIED = object()
+
+
+def save_config(project, data, expected=EXPECTED_UNSPECIFIED):
     project = path(project)
     validate_config(data)
     if data['version'] != 2:
@@ -277,7 +280,7 @@ def save_config(project, data, expected=None):
     try:
         # Never replace a symlink, unknown or incompatible configuration.
         existing = _read_config_dir(directory)
-        if expected is not None and existing != expected:
+        if expected is not EXPECTED_UNSPECIFIED and existing != expected:
             raise ProjectError('La configuración cambió durante la migración; se conserva sin sobrescribir.')
         fd = os.open(temporary_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
         try:
@@ -364,3 +367,161 @@ def git_document(root, revision, relative):
         return result.stdout.decode('utf-8')
     except UnicodeError as exc:
         raise ProjectError('Documento operativo no válido.') from exc
+
+
+# Discovery only reads Git identity and manifest names from directories selected by the operator.
+DISCOVERY_EXCLUDED = frozenset({
+    "node_modules", "vendor", "build", "dist", "target", "out", "sdk", "sdks",
+    "flutter", "android-sdk", "Android", "venv", "cache", "__pycache__",
+})
+
+
+def github_origin(root):
+    raw = git(root, "config", "--local", "--get-all", "remote.origin.url", check=False)
+    urls = os.fsdecode(raw.stdout).splitlines()
+    if len(urls) != 1:
+        return None
+    match = re.fullmatch(
+        r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+        r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?", urls[0], re.I,
+    )
+    return validate_repository(match[1]) if match else None
+
+
+def discover_checkouts(location, *, exclude=None, max_depth=4, max_directories=512):
+    """Find local checkout roots within one selected tree, without following links."""
+    root = path(location)
+    if not root.is_dir():
+        raise ProjectError("La carpeta seleccionada no está disponible.")
+    if root in {Path(root.anchor), Path.home()}:
+        raise ProjectError("Selecciona una carpeta de trabajo dentro del home o un checkout.")
+    containing = git_root(root)
+    if containing is not None:
+        return ([containing] if containing != exclude else []), False
+    seen, found = 0, []
+    pending = [(root, 0)]
+    while pending and seen < max_directories:
+        current, depth = pending.pop()
+        seen += 1
+        if current == exclude:
+            continue
+        if os.path.lexists(current / ".git"):
+            try:
+                if git_root(current) == current:
+                    found.append(current)
+            except ProjectError:
+                continue
+            continue
+        if depth < max_depth:
+            try:
+                with os.scandir(current) as children:
+                    for child in children:
+                        if (not child.name.startswith(".") and child.name not in DISCOVERY_EXCLUDED
+                                and child.is_dir(follow_symlinks=False)):
+                            pending.append((Path(child.path), depth + 1))
+                            if len(pending) >= max_directories:
+                                break
+            except PermissionError:
+                continue
+    return sorted(found), bool(pending) or seen == max_directories
+
+
+def checkout_details(root):
+    repository = github_origin(root)
+    adopted = git(root, "cat-file", "-t", "HEAD:AGENTS.md", check=False).stdout == b"blob\n"
+    if adopted:
+        size = git(root, "cat-file", "-s", "HEAD:AGENTS.md").stdout
+        adopted = (size.strip().isdigit() and int(size) <= 65536
+                   and b"codefusion-repo/project-os-v3" in git(root, "show", "HEAD:AGENTS.md").stdout)
+    recommendations = []
+    for manifest, capability in (
+        ("pubspec.yaml", "Flutter"), ("package.json", "Node.js"), ("android", "Android"),
+        ("supabase/config.toml", "Supabase"), ("supabase/config.jsonc", "Supabase"), ("vercel.json", "Vercel"),
+    ):
+        entry = root / manifest
+        if not entry.is_symlink() and not entry.parent.is_symlink() and entry.exists():
+            recommendations.append(capability)
+    return repository, adopted, list(dict.fromkeys(recommendations))
+
+
+def save_workspace(directory, checkouts, name=None):
+    """Extend the existing v2 preferences with explicitly selected checkout relationships."""
+    if private_tracked(directory / ".project-os"):
+        raise ProjectError("Hay datos privados versionados. Se conserva su contenido.")
+    existing = read_config(directory)
+    data = dict(existing or {"version": 2, "name": name or directory.name, "repositories": []})
+    if data["version"] == 1:
+        data = migrate_v1(data)
+    repositories = {repo.casefold(): repo for repo in data["repositories"]}
+    locations = dict(data.get("checkouts", {}))
+    for root, repo in checkouts:
+        if git_root(root) != root or github_origin(root) != repo:
+            raise ProjectError("La identidad del checkout cambió durante la selección.")
+        canonical = repositories.setdefault(repo.casefold(), repo)
+        if canonical in locations and locations[canonical] != str(root):
+            raise ProjectError("Ya existe otra ruta para ese repositorio; corrígela de forma explícita.")
+        locations[canonical] = str(root)
+    data.update(repositories=list(repositories.values()), checkouts=locations)
+    if data == existing:
+        return "Preferencias existentes verificadas."
+    return save_config(directory, data, expected=existing)
+
+
+BOOTSTRAP = """# Project OS
+
+Referencia canónica: codefusion-repo/project-os-v3.
+Lee PROJECT_OS.md y adapters/terminal-agent.md de la instalación central vigente y verificable.
+Aplica la metodología y el workflow pertinentes junto con las reglas técnicas de este repositorio.
+"""
+
+
+def adopt_checkout(root, central, revision):
+    """Prepare a minimal reviewable local diff, preserving the repo's own rules."""
+    import tempfile
+
+    if root == central or git_root(root) != root:
+        raise ProjectError("Selecciona la raíz de un checkout separado.")
+    if private_tracked(root / ".project-os"):
+        raise ProjectError("Hay configuración privada versionada. Requiere una corrección separada.")
+    verify_canonical(central, revision)
+    for document in ("PROJECT_OS.md", "adapters/terminal-agent.md"):
+        git_document(central, revision, document)
+    changes = []
+    for name in ("AGENTS.md", ".gitignore"):
+        target = root / name
+        try:
+            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            original, mode = None, 0o644
+        else:
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 65536:
+                    raise ProjectError("Archivo de adopción no compatible. Se conserva.")
+                original, mode = stream.read(), stat.S_IMODE(info.st_mode)
+        content = (original or b"").decode("utf-8")
+        if name == "AGENTS.md":
+            if "codefusion-repo/project-os-v3" in content and "PROJECT_OS.md" in content:
+                continue
+            if "Project-OS-Version" in content or "Project OS v2" in content:
+                raise ProjectError("Usa el encargo de adopción para reconciliar instrucciones anteriores.")
+            updated = BOOTSTRAP + ("\n" + content if content else "")
+        else:
+            if "/.project-os/" in content.splitlines()[-1:]:
+                continue
+            updated = content.rstrip("\n") + ("\n" if content else "") + "/.project-os/\n"
+        changes.append((target, original, mode, updated))
+    for target, original, mode, updated in changes:
+        with tempfile.NamedTemporaryFile(dir=root, prefix=".project-os-adopt-", delete=False) as stream:
+            pending = Path(stream.name)
+            try:
+                stream.write(updated.encode("utf-8"))
+                os.fchmod(stream.fileno(), mode)
+                stream.flush()
+                os.fsync(stream.fileno())
+                if target.is_symlink() or (target.read_bytes() if target.exists() else None) != original:
+                    raise ProjectError("El archivo cambió durante la adopción. Revisa el diff antes de repetir.")
+                os.replace(pending, target)
+            finally:
+                pending.unlink(missing_ok=True)
+    return [target.name for target, _, _, _ in changes]

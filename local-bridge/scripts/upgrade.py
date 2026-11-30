@@ -826,6 +826,41 @@ def restore_profile(root, backup, tx, *, check_only=False):
         raise RuntimeError("Legacy profile restore unconfirmed")
 
 
+def require_compatible_resource_rollback(kit, root, target):
+    """Fail closed before restoring a runtime that cannot interpret current bindings."""
+    if root is None:
+        return
+    state = root / "state"
+    # Do not mutate, remove or archive bindings merely to make an older parser
+    # accept them. An incompatible downgrade could also weaken identity checks.
+    for name in ("workspace-execution.json", "workspace-infisical.json"):
+        path = state / name
+        if not os.path.lexists(path):
+            continue
+        data = profile_json(path, 65536)
+        if name == "workspace-execution.json":
+            for alias, profiles in data.items():
+                if alias == "$toolchains":
+                    continue
+                if not isinstance(profiles, dict) or not all(isinstance(item, dict) for item in profiles.values()):
+                    raise ValueError("Invalid resource binding")
+        # Any configured resource, including a dormant legacy binding, needs
+        # the reviewed identity gates on rollback. A toolchain is not a resource.
+        has_resources = (any("qa_signing" in item or "repository_id" in item
+                             for alias, profiles in data.items() if alias != "$toolchains"
+                             for item in profiles.values())
+                         if name == "workspace-execution.json"
+                         else any(not key.startswith("$") or key == "$project_enrollment" and value
+                                  for key, value in data.items()))
+        if has_resources:
+            if not SHA.fullmatch(target):
+                raise ValueError("Invalid rollback target")
+            source = git(kit, "show", target + ":local-bridge/src/project_os_bridge/workspace_jobs.py")
+            if "RESOURCE_IDENTITY_SCHEMA = 1" not in source.splitlines():
+                raise PermissionError("Rollback target lacks resource identity schema")
+            return
+
+
 def restore(venv, backup, active, sha, bound_python, root=None):
     directory(backup)
     tx = read_json(active if os.path.lexists(active) else backup / TRANSACTION)
@@ -839,6 +874,10 @@ def restore(venv, backup, active, sha, bound_python, root=None):
     # rename before the journal was finalized. Never move an unknown backup.
     if os.path.lexists(previous):
         validate_prior(prior, venv, previous, bound_python)
+        # Failed candidate installation has not activated enrollment. Preserve
+        # the existing physical recovery path; explicit downgrade is checked.
+        if tx["candidate_identity"] is not None and prior["eligible"]:
+            require_compatible_resource_rollback(venv.parents[1], root, prior["reviewed"]["sha"])
         if os.path.lexists(candidate) and os.path.lexists(venv):
             raise ValueError("Ambiguous candidate paths")
         if os.path.lexists(candidate):
@@ -853,6 +892,8 @@ def restore(venv, backup, active, sha, bound_python, root=None):
         move(previous, venv)
     else:
         validate_prior(prior, venv, venv, bound_python)
+        if tx["candidate_identity"] is not None and prior["eligible"]:
+            require_compatible_resource_rollback(venv.parents[1], root, prior["reviewed"]["sha"])
         tx["phase"] = "restoring"
         save_json(active, tx)
         restore_profile(root, backup, tx)

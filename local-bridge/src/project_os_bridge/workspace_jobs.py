@@ -7,6 +7,7 @@ import hashlib
 import re
 import json
 import subprocess
+import threading
 import uuid
 from pathlib import Path
 
@@ -19,7 +20,7 @@ from .infisical import (
 from .methodology import SHA
 from .workspace_preflight import (_binding, binding_digest, materialize_workspace,
                                   prepare_workspace, normalize_changes, describe_changes, read_workspace_context, project_checkout)
-from .workspace_profiles import PROFILES, profile_for, execution_route, QA_PROFILES, artifact_identity, CODEX_PROFILE
+from .workspace_profiles import PROFILES, profile_for, execution_route, QA_PROFILES, artifact_identity, CODEX_PROFILE, qa_plan
 from .workos_auth import private_directory, private_file
 
 MARKER = "local-workspace-mode"
@@ -28,71 +29,93 @@ RUNTIME = "workspace-runtime.json"
 
 SUPERVISED_GRANTS = "workspace-grants.json"
 SUPERVISED_EXECUTION = "workspace-execution.json"
+# Reviewed rollback capability marker: both QA and Infisical identity schemas
+# and their resource-scoped admission checks are supported by this runtime.
+RESOURCE_IDENTITY_SCHEMA = 1
+PROJECT_PROFILES = frozenset({*PROFILES, CODEX_PROFILE})
 PREPARATION_OPS = frozenset({"workspace_prepare", "workspace_materialize",
                              "workspace_change", "workspace_context", "workspace_dirty_context", "workspace_git_read", "workspace_git_fetch", *PROFILES, CODEX_PROFILE})
 WORKSPACE_OPS = PREPARATION_OPS | {"workspace_execute", "workspace_delivery"} | INFISICAL_OPS
 
 
 class SupervisedWorkspacePolicy(Policy):
-    """Explicit private grants; execution additionally requires the frozen local binding."""
+    """Admit explicit owner-private grants and freeze bindings per operation."""
     def __init__(self, verifier, base_grants, *, admin_manifest=None):
         super().__init__(base_grants)
         self.verifier = verifier
         self.root = verifier.state_dir
         self.runtime = self.root.parent / "service" / "runtime.json"
-        self.allow_empty_grants = admin_manifest is not None
-        self.initial_entries = registry_entries(self.runtime)
-        self.initial = self.current()
+        registry_entries(self.runtime)
+        self.codex_enrolled = set()
+        self.infisical_write_lock = threading.Lock()
+        self.current()
         self.admin = None
         if admin_manifest is not None:
             from .remote_wsl import RemoteWSL
             self.admin = RemoteWSL(self, admin_manifest)
-        self.infisical = (InfisicalBindings(self.root, self.initial, entries=self.initial_entries)
-                          if os.path.lexists(self.root / INFISICAL_BINDINGS) else None)
-        self.execution_binding = None
-        self.installation_toolchains = {}
-        self.backend = None
+
+    @property
+    def infisical(self):
+        if os.path.lexists(self.root / INFISICAL_BINDINGS):
+            return InfisicalBindings(self.root, self.current(), entries=registry_entries(self.runtime),
+                                     live_entry=self.project_entry, write_lock=self.infisical_write_lock)
+        return None
+
+    def live_execution(self):
+        path = self.root / SUPERVISED_EXECUTION
+        try:
+            raw = _private_bytes(path, 65536)
+        except FileNotFoundError:
+            if not os.path.lexists(path):
+                return {}
+            raise
+        return json.loads(raw, object_pairs_hook=_unique_object)
 
     def installation_toolchain(self, profile):
-        """A configured provider environment, not authority to execute a project."""
+        """A configured provider environment, separate from project authority."""
         from .execution import _environment
-        if (self.execution_binding is None
-                or _private_bytes(self.root / SUPERVISED_EXECUTION, 65536) != self.execution_binding):
+        try:
+            config = default_toolchain(self.live_execution(), profile)
+            return _environment(config) if config is not None else None
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
             return None
-        config = self.installation_toolchains.get(profile)
-        return _environment(config) if config is not None else None
 
-    def execution_available(self, project=None):
-        if self.execution_binding is None or self.backend is None or not self.verifier.enabled():
+    def execution_available(self, project=None, profile=None):
+        if not self.verifier.enabled():
             return False
         try:
-            if _private_bytes(self.root / SUPERVISED_EXECUTION, 65536) != self.execution_binding:
-                return False
-            current = self.current()
-            for alias, initial in self.initial.items():
-                if project is not None and alias != project:
-                    continue
-                ops = initial & current.get(alias, frozenset())
-                if {"workspace_prepare", "workspace_materialize", "workspace_execute"} <= ops:
-                    if any(execution_route(profile, alias) in self.backend.routes
-                           for profile in (*PROFILES, CODEX_PROFILE) if profile in ops):
-                        return True
+            return load_supervised_workspace_backend(self, project=project, profile=profile) is not None
+        except (OSError, ValueError, TypeError, KeyError):
             return False
-        except (OSError, ValueError, TypeError):
-            return False
+
+    def project_entry(self, project, *, entries=None, verify=False):
+        try:
+            entries = registry_entries(self.runtime) if entries is None else entries
+            entry = entries[project]
+            if (sum(alias.casefold() == project.casefold() for alias in entries) != 1
+                    or sum(other["repository_id"] == entry["repository_id"] for other in entries.values()) != 1):
+                raise PermissionError("DENIED")
+            if verify and read_project_binding(Path(entry["config"])) != (
+                    project, entry["repository"], entry["repository_id"]):
+                raise PermissionError("DENIED")
+            return entry
+        except (OSError, ValueError, KeyError, TypeError):
+            raise PermissionError("DENIED") from None
 
     def current(self):
         path = self.root / SUPERVISED_GRANTS
         try:
+            entries = registry_entries(self.runtime)
             try:
                 raw = _private_bytes(path, 65536)
             except FileNotFoundError:
-                if self.allow_empty_grants and not os.path.lexists(path):
+                if not os.path.lexists(path):
                     return {}
                 raise
             data = json.loads(raw, object_pairs_hook=_unique_object)
-            entries = registry_entries(self.runtime)
-            if (not isinstance(data, dict) or (not data and not self.allow_empty_grants)
+            if registry_entries(self.runtime) != entries:
+                raise PermissionError("WORKSPACE_BINDING_CHANGED")
+            if (not isinstance(data, dict)
                     or any(not PROJECT.fullmatch(key) for key in data)):
                 raise ValueError("Invalid workspace grants")
             for ops in data.values():
@@ -100,56 +123,53 @@ class SupervisedWorkspacePolicy(Policy):
                         or not all(isinstance(op, str) for op in ops)
                         or len(set(ops)) != len(ops) or not set(ops) <= WORKSPACE_OPS):
                     raise ValueError("Invalid workspace grants")
-            # A removed or retargeted alias denies only that project.
-            return {key: frozenset(ops) for key, ops in data.items()
-                    if key in entries and entries[key] == self.initial_entries.get(key)}
+            current = {key: frozenset(ops) for key, ops in data.items() if key in entries}
+            self.codex_enrolled.update((project, entries[project]["repository_id"])
+                                       for project, ops in current.items() if CODEX_PROFILE in ops)
+            return current
         except (OSError, ValueError, TypeError):
             raise PermissionError("WORKSPACE_GRANTS_UNAVAILABLE") from None
 
-    def available(self):
-        if not self.verifier.enabled():
-            return False
+    def available(self, operation=None):
         try:
-            current = self.current()
-            return any(ops & current.get(project, frozenset())
-                       for project, ops in self.initial.items())
+            if not self.verifier.enabled():
+                return False
+            for project, ops in self.current().items():
+                if operation is not None and operation not in ops:
+                    continue
+                try:
+                    self.project_entry(project, verify=True)
+                    return True
+                except PermissionError:
+                    continue
+            return False
         except PermissionError:
             return False
 
     def canonical_project(self, project):
-        """Resolve only a unique, unchanged entry in the live trusted registry."""
+        """Resolve only a unique entry in the owner-private registry."""
         if not isinstance(project, str) or not PROJECT.fullmatch(project):
             raise PermissionError("DENIED")
         try:
             entries = registry_entries(self.runtime)
-            matches = [name for name in entries if name.casefold() == project.casefold()]
-            if len(matches) != 1 or entries[matches[0]] != self.initial_entries.get(matches[0]):
-                raise PermissionError("DENIED")
-            return matches[0]
-        except (OSError, ValueError, TypeError):
+            alias = next(name for name in entries if name.casefold() == project.casefold())
+            self.project_entry(alias, entries=entries)
+            return alias
+        except (OSError, ValueError, TypeError, StopIteration):
             raise PermissionError("DENIED") from None
 
     def enrollment_scope(self, principal, project, eligible, *, verify):
         """Use the operator-verified repository identity and existing execution routes."""
         required = {"workspace_prepare", "workspace_materialize", "workspace_execute", INFISICAL_USE}
-        try:
-            entries = registry_entries(self.runtime)
-            entry = entries[project]
-            repo_id = entry["repository_id"]
-            if (entry != self.initial_entries.get(project)
-                    or sum(other["repository_id"] == repo_id for other in entries.values()) != 1):
-                raise PermissionError("DENIED")
-            self.require(principal, "workspace_execute", project)
-            if verify and read_project_binding(Path(entry["config"])) != (project, entry["repository"], repo_id):
-                raise PermissionError("DENIED")
-            ops = self.initial[project] & self.current().get(project, frozenset())
-            if not required <= ops:
-                raise PermissionError("DENIED")
-            profiles = {profile for profile in eligible & ops
-                        if execution_route(profile, project) in self.backend.routes}
-            return repo_id, profiles
-        except (OSError, ValueError, KeyError, TypeError):
-            raise PermissionError("DENIED") from None
+        entry = self.project_entry(project, verify=verify)
+        self.require(principal, "workspace_execute", project)
+        ops = self.current().get(project, frozenset())
+        if not required <= ops:
+            raise PermissionError("DENIED")
+        profiles = {profile for profile in eligible & ops if self.execution_available(project, profile)}
+        if self.project_entry(project) != entry:
+            raise PermissionError("DENIED")
+        return entry["repository_id"], profiles
 
     def require(self, principal, operation, resource):
         if resource == "remote-wsl":
@@ -160,15 +180,15 @@ class SupervisedWorkspacePolicy(Policy):
         if resource == "workspace" or operation in WORKSPACE_OPS:
             if principal != self.verifier.subject or not self.verifier.enabled():
                 raise PermissionError("DENIED")
+            entry = self.project_entry(resource) if resource != "workspace" else None
             current = self.current()
             if resource == "workspace" and operation in {"submit", "read", "cancel"}:
-                if any(ops & current.get(project, frozenset())
-                       for project, ops in self.initial.items()):
+                if current:
                     return
-            elif (operation in WORKSPACE_OPS and operation in self.initial.get(resource, ())
-                  and operation in current.get(resource, ())
+            elif (operation in WORKSPACE_OPS and operation in current.get(resource, ())
                   and (operation not in {"workspace_execute", "workspace_delivery"} or self.execution_available(resource))):
-                return
+                if self.project_entry(resource) == entry:
+                    return
             raise PermissionError("DENIED")
         super().require(principal, operation, resource)
 
@@ -178,7 +198,7 @@ def load_supervised_workspace_policy(verifier, base_grants, *, supervised, multi
 
     manifest = verifier.state_dir / MANIFEST
     admin_opt_in = os.path.lexists(manifest)
-    if not admin_opt_in and not os.path.lexists(verifier.state_dir / SUPERVISED_GRANTS):
+    if not (supervised and multi) and not admin_opt_in and not os.path.lexists(verifier.state_dir / SUPERVISED_GRANTS):
         return None
     if (not supervised or not multi or verifier.state_dir.name != "state"
             or any(os.path.lexists(verifier.state_dir / name) for name in
@@ -194,68 +214,108 @@ def load_supervised_workspace_policy(verifier, base_grants, *, supervised, multi
     return SupervisedWorkspacePolicy(verifier, base_grants, admin_manifest=admin_manifest)
 
 
-def load_supervised_workspace_backend(policy):
-    """Reuse installation toolchains; grants and QA targets remain resource-specific."""
+def default_toolchain(data, profile):
+    shared = data.get("$toolchains", {})
+    if profile in shared:
+        return shared[profile]
+    candidates = [entry[profile]["toolchain"] for name, entry in data.items()
+                  if name != "$toolchains" and "toolchain" in entry.get(profile, {})]
+    if candidates and all(choice == candidates[0] for choice in candidates):
+        return candidates[0]
+    return None
+
+
+def load_supervised_workspace_backend(policy, *, project=None, profile=None):
+    """Build a validated, immutable route snapshot for admission or dispatch."""
     from .execution import WorkspaceWSL, _environment
     from .android_qa import QASignerBinding
+
     if type(policy) is not SupervisedWorkspacePolicy:
         return None
-    path = policy.root / SUPERVISED_EXECUTION
-    if not os.path.lexists(path):
-        return None
-    raw = _private_bytes(path, 65536)
-    data = json.loads(raw, object_pairs_hook=_unique_object)
-    if not isinstance(data, dict) or not data:
+    data = policy.live_execution()
+    if not isinstance(data, dict):
         raise ValueError("Invalid workspace execution bindings")
-    profiles_allowed = {*PROFILES, CODEX_PROFILE}
-    shared = data.pop("$toolchains", {})
+    profiles_allowed = PROJECT_PROFILES
+    shared = data.get("$toolchains", {})
     if not isinstance(shared, dict) or not set(shared) <= profiles_allowed:
         raise ValueError("Invalid installation toolchains")
     for config in shared.values():
         _environment(config)
-    candidates, toolchains, plans, signers = {}, {}, {}, {}
-    required = {"workspace_prepare", "workspace_materialize", "workspace_execute"}
-    # Existing owner-private toolchains describe installed tools, not grants.
-    # Reuse an unambiguous configuration even if its old route is now dormant.
-    # Only the live resource grants below authorize execution.
-    for project, profiles in data.items():
-        if not PROJECT.fullmatch(project) or not isinstance(profiles, dict) or not profiles or not set(profiles) <= profiles_allowed:
+    for alias, profiles in data.items():
+        if alias == "$toolchains":
+            continue
+        if not PROJECT.fullmatch(alias) or not isinstance(profiles, dict) or not profiles or not set(profiles) <= profiles_allowed:
             raise ValueError("Invalid workspace execution profiles")
-        for profile, entry in profiles.items():
-            extra = {"qa", "qa_signing"} if profile in QA_PROFILES else set()
-            if not isinstance(entry, dict) or not extra <= set(entry) <= extra | {"toolchain"}:
+        for name, entry in profiles.items():
+            qa = {"qa", "qa_signing"} if name in QA_PROFILES else set()
+            if not isinstance(entry, dict) or not qa <= set(entry) <= qa | {"toolchain", "repository_id"}:
                 raise ValueError("Invalid workspace execution binding")
+            if "repository_id" in entry and (not qa or type(entry["repository_id"]) is not int
+                                             or not 0 < entry["repository_id"] <= 2**63 - 1):
+                raise ValueError("Invalid workspace execution identity")
             if "toolchain" in entry:
-                config = entry["toolchain"]
-                _environment(config)
-                choices = candidates.setdefault(profile, [])
-                if config not in choices:
-                    choices.append(config)
-    defaults = {profile: configs[0] for profile, configs in candidates.items() if len(configs) == 1}
-    defaults.update(shared)
-    for project, ops in policy.initial.items():
-        for profile in profiles_allowed & ops:
-            if not required <= ops:
+                _environment(entry["toolchain"])
+    entries = registry_entries(policy.runtime)
+    grants = policy.current()
+    bindings = policy.infisical
+    toolchains, plans, signers = {}, {}, {}
+    required = {"workspace_prepare", "workspace_materialize", "workspace_execute"}
+    selected_profiles = {profile} & profiles_allowed if profile else profiles_allowed
+    for alias, ops in grants.items():
+        if (project is not None and project != alias) or not required <= ops:
+            continue
+        try:
+            resource = policy.project_entry(alias, entries=entries)
+        except PermissionError:
+            continue
+        for name in selected_profiles & ops:
+            entry = data.get(alias, {}).get(name, {})
+            if name in QA_PROFILES and entry.get("repository_id") != resource["repository_id"]:
                 continue
-            entry = data.get(project, {}).get(profile, {})
-            # QA signing and build targets identify a real resource, not a provider.
-            if profile in QA_PROFILES and not {"qa", "qa_signing"} <= set(entry):
-                continue
-            config = entry.get("toolchain", defaults.get(profile))
+            if bindings is not None and bindings.profile_digest(alias, name) is not None:
+                try:
+                    bindings.check_binding(alias)
+                except (ValueError, PermissionError):
+                    continue
+            config = entry.get("toolchain", default_toolchain(data, name))
             if config is None:
                 continue
-            route = execution_route(profile, project)
-            toolchains[route] = config
-            if profile in QA_PROFILES:
+            route = execution_route(name, alias)
+            if name in QA_PROFILES:
+                try:
+                    signer = QASignerBinding(entry["qa_signing"])
+                    qa_plan(name, entry["qa"])
+                except (OSError, ValueError, TypeError, KeyError):
+                    continue
                 plans[route] = entry["qa"]
-                signers[route] = QASignerBinding(entry["qa_signing"])
-    backend = (WorkspaceWSL(toolchains, qa_plans=plans, qa_signers=signers, infisical=policy.infisical)
-               if toolchains else None)
-    if _private_bytes(path, 65536) != raw:
+                signers[route] = signer
+            toolchains[route] = config
+    if policy.live_execution() != data or registry_entries(policy.runtime) != entries or policy.current() != grants:
         raise PermissionError("WORKSPACE_BINDING_CHANGED")
-    policy.execution_binding, policy.backend = raw, backend
-    policy.installation_toolchains = defaults
-    return backend
+    return (WorkspaceWSL(toolchains, qa_plans=plans, qa_signers=signers, infisical=bindings)
+            if toolchains else None)
+
+
+def execution_snapshot(policy, project, profile):
+    try:
+        backend = load_supervised_workspace_backend(policy, project=project, profile=profile)
+        if backend is not None:
+            return backend
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    raise PermissionError("WORKSPACE_EXECUTION_ROUTE_CHANGED") from None
+
+
+def require_execution_binding(backend, request):
+    route = backend.route(request["profile"], request["project"])
+    identity, enrolled = backend.configuration(route)
+    plan = backend.qa_plans.get(route)
+    signer = backend.qa_signers.get(route)
+    if (request.get("execution_id") != identity or request.get("context_id") != identity
+            or request.get("qa_plan_sha256") != (plan.digest() if plan else None)
+            or request.get("qa_signer_sha256") != (signer.digest if signer else None)):
+        raise PermissionError("EXECUTION_BINDING_CHANGED")
+    return plan, enrolled
 
 
 def workspace_resource(policy):
@@ -286,18 +346,8 @@ def direct_operation(policy, principal, request, request_key):
     if not isinstance(request_key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", request_key):
         raise ValueError("INVALID_REQUEST_KEY")
     profile, project = request["profile"], request["project"]
-    backend = policy.backend
-    if backend is None:
-        raise PermissionError("DENIED")
-    route = backend.route(profile, project)
-    plan = backend.qa_plans.get(route)
-    signer = backend.qa_signers.get(route)
-    identity, enrolled = backend.configuration(route)
-    context = identity
-    if (request.get("execution_id") != identity or request.get("context_id") != context
-            or request.get("qa_plan_sha256") != (plan.digest() if plan else None)
-            or request.get("qa_signer_sha256") != (signer.digest if signer else None)):
-        raise PermissionError("EXECUTION_BINDING_CHANGED")
+    backend = execution_snapshot(policy, project, profile)
+    plan, enrolled = require_execution_binding(backend, request)
     private_test = enrolled and profile == "expo-test"
     if enrolled:
         policy.require(principal, INFISICAL_USE, project)
@@ -368,7 +418,7 @@ def authorize_request(policy, principal, request, *, execute=False, request_key=
                 or target["project"] != project or target["head"] != request["expected_sha"]
                 or type(target["pr"]) is not int or not 0 < target["pr"] <= 2147483647
                 or type(target["repository_id"]) is not int
-                or target["repository_id"] != policy.initial_entries.get(project, {}).get("repository_id")
+                or target["repository_id"] != policy.project_entry(project)["repository_id"]
                 or not isinstance(target["binding_sha256"], str)
                 or not re.fullmatch(r"[0-9a-f]{64}", target["binding_sha256"])):
             raise ValueError("QA_DELIVERY_TARGET_INVALID")
@@ -390,6 +440,10 @@ def authorize_request(policy, principal, request, *, execute=False, request_key=
         if "qa_signer_sha256" in request and not re.fullmatch(r"[0-9a-f]{64}", request["qa_signer_sha256"]):
             raise ValueError("INVALID_QA_SIGNER")
         policy.require(principal, "workspace_execute", project)
+        if type(policy) is SupervisedWorkspacePolicy:
+            _, enrolled = require_execution_binding(execution_snapshot(policy, project, request["profile"]), request)
+            if enrolled and require_operation:
+                policy.require(principal, INFISICAL_USE, project)
     for op in ("workspace_prepare", "workspace_materialize", request["profile"]):
         policy.require(principal, op, project)
     direct = execute and type(policy) is SupervisedWorkspacePolicy and request["profile"] != CODEX_PROFILE
@@ -572,8 +626,6 @@ def submit_workspace(jobs, principal, project, expected_sha, profile, request_ke
     if backend is not None:
         jobs.policy.require(principal, "workspace_execute", project)
         jobs.policy.require(principal, profile, project)
-        if type(jobs.policy) is SupervisedWorkspacePolicy and jobs.policy.backend is not backend:
-            raise PermissionError("DENIED")
         from .execution import WorkspaceWSL
         if type(backend) is not WorkspaceWSL:
             raise ValueError("DIRECT_WSL_BACKEND_REQUIRED")
