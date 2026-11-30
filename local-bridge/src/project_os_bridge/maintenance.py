@@ -699,6 +699,11 @@ class Maintenance:
                 # A rollback that removes the remote maintenance API needs local
                 # recovery instead; don't strand the operator without status.
                 git(self.kit, "cat-file", "-e", target + ":local-bridge/src/project_os_bridge/maintenance.py")
+                # Exact clean reviewed checkout, same coordinator as the
+                # stopped-unit restore. Reject incompatibility before quiescing.
+                from runpy import run_path
+                guard = run_path(str(self.kit / "local-bridge/scripts/upgrade.py"))
+                guard["require_compatible_resource_rollback"](self.kit, self.root, target)
         with diagnostic_step("opt_ins"):
             flags = [name for name in FLAGS if os.path.lexists(self.state / name)]
             for name in flags:

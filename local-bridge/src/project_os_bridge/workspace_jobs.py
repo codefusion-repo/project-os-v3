@@ -29,6 +29,9 @@ RUNTIME = "workspace-runtime.json"
 
 SUPERVISED_GRANTS = "workspace-grants.json"
 SUPERVISED_EXECUTION = "workspace-execution.json"
+# Reviewed rollback capability marker: both QA and Infisical identity schemas
+# and their resource-scoped admission checks are supported by this runtime.
+RESOURCE_IDENTITY_SCHEMA = 1
 PROJECT_PROFILES = frozenset({*PROFILES, CODEX_PROFILE})
 PREPARATION_OPS = frozenset({"workspace_prepare", "workspace_materialize",
                              "workspace_change", "workspace_context", "workspace_dirty_context", "workspace_git_read", "workspace_git_fetch", *PROFILES, CODEX_PROFILE})

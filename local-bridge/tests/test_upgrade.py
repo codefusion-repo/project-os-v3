@@ -67,6 +67,38 @@ class UpgradeTests(unittest.TestCase):
         with upgrade.checkout_guard(self.kit):
             return upgrade.restore(self.venv, self.backup, self.active, self.sha, self.bound)
 
+    def test_resource_rollback_guard_preserves_legacy_and_migrated_bindings(self):
+        root = self.kit / "instance"
+        root.mkdir(mode=0o700)
+        state = root / "state"
+        state.mkdir(mode=0o700)
+        path = state / "workspace-execution.json"
+        path.touch(mode=0o600)
+        target = self.old_sha
+        path.write_text(json.dumps({"$toolchains": {"expo-test": {"PATH": "/usr/bin:/bin"}}}))
+        with patch.object(upgrade, "git") as read:
+            upgrade.require_compatible_resource_rollback(self.kit, root, target)
+            read.assert_not_called()
+        for profile in ({"qa": {}, "qa_signing": {"package": "org.app"}},
+                        {"qa": {}, "qa_signing": {"package": "org.app"}, "repository_id": 42}):
+            path.write_text(json.dumps({"demo": {"expo-apk-qa": profile}}))
+            original = path.read_bytes()
+            with patch.object(upgrade, "git", return_value='if not extra <= set(entry) <= extra | {"toolchain"}:'):
+                with self.assertRaisesRegex(PermissionError, "Rollback target lacks resource identity schema"):
+                    upgrade.require_compatible_resource_rollback(self.kit, root, target)
+            with patch.object(upgrade, "git", return_value="RESOURCE_IDENTITY_SCHEMA = 1"):
+                upgrade.require_compatible_resource_rollback(self.kit, root, target)
+            self.assertEqual(path.read_bytes(), original)
+        path.unlink()
+        binding = state / "workspace-infisical.json"
+        binding.touch(mode=0o600)
+        binding.write_text(json.dumps({"demo": {"project_id": "synthetic", "repository_id": 42}}))
+        original = binding.read_bytes()
+        with patch.object(upgrade, "git", return_value=""):
+            with self.assertRaises(PermissionError):
+                upgrade.require_compatible_resource_rollback(self.kit, root, target)
+        self.assertEqual(binding.read_bytes(), original)
+
     def test_success_and_explicit_restore_at_original_path(self):
         self.replace(self.candidate)
         self.assertEqual((self.venv / "identity").read_text(), "new")
