@@ -1317,8 +1317,22 @@ class AuthTests(unittest.TestCase):
             self.assertEqual(result(tool("submit_remote_wsl", **args)), first)
             self.assertEqual(result(tool("get_job_status", job_id=first["job_id"]))["state"], "QUEUED")
             self.assertEqual(result(tool("cancel_job", job_id=first["job_id"])), {"cancelled": True})
+            continuation = result(tool("preview_remote_wsl", project="demo", request_key="continue",
+                                       continue_from=first["job_id"]))
+            args = {key: continuation[key] for key in
+                    ("project", "script", "script_sha256", "operation_sha256", "continue_from")}
+            args["request_key"] = "continue"
+            self.assertTrue(tool("submit_remote_wsl", **args).get("isError"))
+            from contextlib import nullcontext
+            with patch("project_os_bridge.lifecycle.exclusive_lifecycle", nullcontext):
+                observed = result(tool("reconcile_remote_wsl", job_id=first["job_id"]))
+            self.assertTrue(observed["continuation_available"])
+            second = result(tool("submit_remote_wsl", **args))
+            self.assertNotEqual(second["job_id"], first["job_id"])
+            self.assertEqual(result(tool("submit_remote_wsl", **args)), second)
             (state / MANIFEST).unlink()
             self.assertTrue(tool("get_job_evidence", job_id=first["job_id"]).get("isError"))
+            self.assertTrue(tool("submit_remote_wsl", **args).get("isError"))
 
     def test_infisical_mcp_uses_independent_live_grants_and_never_returns_values(self):
         from project_os_bridge.execution import WorkspaceWSL

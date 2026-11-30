@@ -332,6 +332,15 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                     jobs.policy.require(actor, operation, canonical)
                     if profile in PUBLIC_PROFILES:
                         jobs.policy.require(actor, profile, canonical)
+                    if operation in {CREATE, ENROLL, WRITE}:
+                        from .remote_wsl import PENDING_EFFECT
+                        with jobs.transaction() as conn:
+                            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                            "AND name='remote_wsl_inputs'").fetchone() and conn.execute(
+                                    "SELECT 1 FROM remote_wsl_inputs i JOIN jobs j ON j.id=i.job_id "
+                                    "WHERE i.project=? AND (j.state='RUNNING' OR (" + PENDING_EFFECT + ")) LIMIT 1",
+                                    (canonical,)).fetchone():
+                                raise PermissionError("DENIED")
 
                 def invoke():
                     try:
@@ -759,24 +768,29 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             return await admin_call(lambda actor, check, _: admin.status(jobs, actor, project, check, job_id))
 
         @mcp.tool(annotations=read)
-        async def preview_remote_wsl(project: StrictStr, request_key: StrictStr) -> dict:
+        async def preview_remote_wsl(project: StrictStr, request_key: StrictStr,
+                                     continue_from: StrictStr | None = None) -> dict:
             """Preview a fixed, operator-staged enrollment for approval. No Job is created."""
-            return await admin_call(lambda actor, _, __: admin.preview(actor, project, request_key))
+            return await admin_call(lambda actor, _, __: admin.preview(actor, project, request_key, continue_from))
 
         @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
                                             idempotent_hint=True, open_world_hint=True))
         async def submit_remote_wsl(project: StrictStr, script: Literal["wsl-enrollment-v1"],
                                     script_sha256: StrictStr, operation_sha256: StrictStr,
-                                    request_key: StrictStr, ctx: Context) -> dict:
+                                    request_key: StrictStr, ctx: Context,
+                                    continue_from: StrictStr | None = None) -> dict:
             """Queue one exact approved enrollment. Same key returns the original Job."""
             params = ctx.request_context.params or {}
             arguments = params.get("arguments", {})
-            if set(arguments) != {"project", "script", "script_sha256", "operation_sha256", "request_key"}:
+            expected = {"project", "script", "script_sha256", "operation_sha256", "request_key"}
+            if continue_from is not None:
+                expected.add("continue_from")
+            if set(arguments) != expected:
                 raise ToolError("INVALID_REMOTE_WSL_ARGUMENTS")
 
             def submit(actor, check, expires):
                 canonical = admin.resolve(actor, project)
-                request = admin.request(actor, canonical, request_key)
+                request = admin.request(actor, canonical, request_key, continue_from)
                 if (script != SCRIPT or request["script_sha256"] != script_sha256
                         or request["operation_sha256"] != operation_sha256):
                     raise PermissionError("DENIED")

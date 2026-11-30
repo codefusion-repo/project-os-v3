@@ -622,7 +622,7 @@ class InfisicalBindings:
         current()
         return data, repository_id, current
 
-    def activate(self, project, binding, current):
+    def activate(self, project, binding, current, *, mark=None):
         # The same-directory atomic replacement used for supervised enrollment.
         # One Bridge serializes its writes. Recheck the owner-private file before
         # replacing it so changes seen during the request are preserved.
@@ -643,6 +643,8 @@ class InfisicalBindings:
             current(verify=True)
             if _private_bytes(self.path, MAX_BINDINGS) != original or project in self.read(original):
                 raise InfisicalError("INFISICAL_BINDING_CHANGED")
+            if mark is not None:
+                mark(binding, "pending")
             os.replace(temporary, self.path)
             temporary = None
             self.bindings[project] = binding
@@ -651,6 +653,10 @@ class InfisicalBindings:
                 os.fsync(fd)
             finally:
                 os.close(fd)
+            if mark is not None:
+                if _private_bytes(self.path, MAX_BINDINGS) != payload:
+                    raise InfisicalError("INFISICAL_BINDING_CHANGED")
+                mark(binding, "verified")
         except (InfisicalError, PermissionError):
             raise
         except (OSError, ValueError):
@@ -712,7 +718,7 @@ class InfisicalBindings:
                         result[kind + "_names"] = sorted(name for name in entries if matches(VISIBLE_NAME, name))
         return result
 
-    def enroll(self, project, check, *, scope=None):
+    def enroll(self, project, check, *, scope=None, mark=None):
         with self.write_lock:
             if project in self.bindings:
                 return self.inspect(project, check, names=False)
@@ -727,7 +733,7 @@ class InfisicalBindings:
                     raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
             binding = {key: value for key, value in data.items() if key not in {"creator", "new_project"}}
             binding.update(project_id=details[0], repository_id=repo_id)
-            self.activate(project, binding, current)
+            self.activate(project, binding, current, mark=mark)
             return {"project": project, "environment": data["environment"], "status": "verified"}
 
     def create(self, project, check, *, scope=None):

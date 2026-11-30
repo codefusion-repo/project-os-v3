@@ -234,6 +234,16 @@ def check_jobs(state):
                 raise RuntimeError("Pending QA finalization")
         if conn.execute("SELECT count(*) FROM fixture_effects WHERE resolved_at IS NULL").fetchone()[0]:
             raise RuntimeError("Unresolved effects")
+        # Match remote_wsl.PENDING_EFFECT without importing the installed runtime.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_wsl_inputs'").fetchone() and conn.execute(
+                """SELECT 1 FROM jobs j WHERE j.workflow='remote_wsl_enrollment'
+                AND j.state IN ('BLOCKED','FAILED','INTERRUPTED')
+                AND json_extract(j.result,'$.reconciliation') IS NULL
+                AND (json_extract(j.result,'$.effects') = 'uncertain'
+                     OR (json_extract(j.result,'$.effects') IS NULL
+                         AND (j.state IN ('FAILED','INTERRUPTED')
+                              OR json_extract(j.result,'$.steps.profiles') IS NOT NULL))) LIMIT 1""").fetchone():
+            raise RuntimeError("Unresolved remote administration effects")
 
 
 @contextmanager

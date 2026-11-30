@@ -295,6 +295,8 @@ class Diagnostics:
         return result
 
     def jobs(self):
+        from .remote_wsl import PENDING_EFFECT
+
         private_directory(self.state)
         db = self.state / "jobs.sqlite3"
         if not os.path.lexists(db):
@@ -309,7 +311,9 @@ class Diagnostics:
             conn.execute("BEGIN")
             unknown = 0
             actor = self.verifier.subject
-            for state, count in conn.execute("SELECT state,count(*) FROM jobs WHERE principal=? AND resource IN ('disposable','workspace') GROUP BY state", (actor,)):
+            for state, count in conn.execute(
+                    "SELECT state,count(*) FROM jobs WHERE principal=? "
+                    "AND resource IN ('disposable','workspace','remote-wsl') GROUP BY state", (actor,)):
                 if state in counts:
                     counts[state] = count
                 else:
@@ -317,8 +321,12 @@ class Diagnostics:
             unresolved = conn.execute(
                 "SELECT count(*) FROM fixture_effects e JOIN jobs j ON e.job_id=j.id WHERE e.resolved_at IS NULL AND j.principal=? AND j.resource IN ('disposable','workspace')",
                 (actor,)).fetchone()[0]
+            admin_pending = conn.execute(
+                "SELECT count(*) FROM jobs j WHERE j.principal=? AND j.resource='remote-wsl' AND "
+                + PENDING_EFFECT, (actor,)).fetchone()[0]
         return {"database": "observed", "counts": counts, "unknown_states": unknown,
-                "unresolved_effects": unresolved, "scope": "current_instance_caller_only"}
+                "unresolved_effects": unresolved + admin_pending,
+                "unresolved_administration_effects": admin_pending, "scope": "current_instance_caller_only"}
 
     def audit(self):
         private_directory(self.state)

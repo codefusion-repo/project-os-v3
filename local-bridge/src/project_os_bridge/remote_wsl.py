@@ -1,7 +1,6 @@
 """Operator-authorized administration on the existing supervised Job queue."""
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import time
@@ -11,7 +10,6 @@ from .github_operational import validate_entries
 from .infisical import validate_enrollment
 from .maintenance import private_bytes, unique
 from .notifications import EMAIL, canonical
-from .workspace_profiles import CODEX_PROFILE, PROFILES
 
 MANIFEST = "remote-wsl-operations.json"
 WORKFLOW = "remote_wsl_enrollment"
@@ -21,6 +19,14 @@ DIGEST = re.compile(r"[0-9a-f]{64}")
 JOB_ID = re.compile(r"[0-9a-f]{32}")
 REQUEST_KEY = re.compile(r"[A-Za-z0-9_-]{1,80}")
 MAX_CONFIG = 65536
+# The same terminal predicate is used by the standalone upgrade coordinator.
+PENDING_EFFECT = """j.workflow='remote_wsl_enrollment'
+    AND j.state IN ('BLOCKED','FAILED','INTERRUPTED')
+    AND json_extract(j.result,'$.reconciliation') IS NULL
+    AND (json_extract(j.result,'$.effects') = 'uncertain'
+         OR (json_extract(j.result,'$.effects') IS NULL
+             AND (j.state IN ('FAILED','INTERRUPTED')
+                  OR json_extract(j.result,'$.steps.profiles') IS NOT NULL)))"""
 
 
 def sha256(data):
@@ -29,6 +35,24 @@ def sha256(data):
 
 def fingerprint(data):
     return sha256(canonical(data).encode())
+
+
+def read_journal(conn, job_id):
+    row = conn.execute("SELECT journal FROM remote_wsl_effects WHERE job_id=?", (job_id,)).fetchone()
+    return json.loads(row[0]) if row is not None else None
+
+
+def effect_state(conn, job_id):
+    journal = read_journal(conn, job_id)
+    if journal is None or any(item["state"] == "pending" for item in journal.values()):
+        return "uncertain"
+    return "partial" if any(item["state"] == "verified" for item in journal.values()) else "none"
+
+
+def protected_targets(live, target):
+    return {name: {"digest": fingerprint([target, value]), "state": "protected"}
+            for name, value in live.items()
+            if value and (name != "resend_scope" or value["effective_since"])}
 
 
 def read_manifest(path):
@@ -143,26 +167,30 @@ class RemoteWSL:
         self.require(actor, matches[0])
         return matches[0]
 
-    def request(self, actor, project, request_key):
+    def request(self, actor, project, request_key, continue_from=None):
         if not isinstance(request_key, str) or not REQUEST_KEY.fullmatch(request_key):
             raise ValueError("INVALID_REMOTE_WSL_REQUEST")
         plan = self.require(actor, project, script=True)
         # Bind private targets without returning a digest of unsalted private data.
         request = {"project": project, "script": SCRIPT, "script_sha256": self.script_sha256,
                    "target_sha256": fingerprint(plan)}
+        if continue_from is not None:
+            if not isinstance(continue_from, str) or not JOB_ID.fullmatch(continue_from):
+                raise ValueError("INVALID_REMOTE_WSL_REQUEST")
+            request["continue_from"] = continue_from
         request["operation_sha256"] = fingerprint([actor, request_key, request])
         return request
 
     def authorize(self, actor, request, key):
         try:
-            if request != self.request(actor, request["project"], key):
+            if request != self.request(actor, request["project"], key, request.get("continue_from")):
                 raise PermissionError("DENIED")
         except (ValueError, KeyError, TypeError):
             raise PermissionError("DENIED") from None
 
-    def preview(self, actor, project, request_key):
+    def preview(self, actor, project, request_key, continue_from=None):
         project = self.resolve(actor, project)
-        request = self.request(actor, project, request_key)
+        request = self.request(actor, project, request_key, continue_from)
         plan = self.require(actor, project)
         effects = ["verify-git", "verify-repository", "verify-profiles"]
         if plan["register"]:
@@ -175,18 +203,65 @@ class RemoteWSL:
             effects.append("configure-forward-only-internal-notification-scope")
         return {key: value for key, value in request.items() if key != "target_sha256"} | {"effects": effects}
 
+    def admit(self, conn, actor, request, plan):
+        from .core import QueueLimitError
+        from .wsl_enrollment_v1 import local_targets
+
+        project = request["project"]
+        approval = plan["approval"]
+        parent = request.get("continue_from")
+        target = request["target_sha256"]
+        if fingerprint(plan) != target:
+            raise PermissionError("DENIED")
+        history = conn.execute(
+            "SELECT j.id,j.principal,j.state,j.result,i.request,i.approval,e.authority,"
+            f"({PENDING_EFFECT}) AS pending FROM remote_wsl_inputs i JOIN jobs j ON j.id=i.job_id "
+            "LEFT JOIN remote_wsl_effects e ON e.job_id=j.id WHERE i.project=?",
+            (project,)).fetchall()
+        if any(row["pending"] for row in history):
+            raise QueueLimitError("REMOTE_WSL_RECONCILIATION_REQUIRED")
+        same_scope = [row for row in history if
+                      json.loads(row["request"])["target_sha256"] ==
+                      fingerprint({**plan, "approval": row["authority"] or row["approval"]})]
+        if parent is None and (same_scope or any(row["approval"] == approval for row in history)):
+            raise ValueError("REMOTE_WSL_APPROVAL_ALREADY_USED")
+        if any(row["state"] in {"QUEUED", "RUNNING"} for row in history):
+            raise QueueLimitError("REMOTE_WSL_RECONCILIATION_REQUIRED")
+        if parent is None:
+            return approval, protected_targets(local_targets(self, project, plan), target)
+        previous = next((row for row in same_scope if row["id"] == parent and row["principal"] == actor), None)
+        if (previous is None or (previous["authority"] or previous["approval"]) != approval
+                or json.loads(previous["request"])["script_sha256"] != request["script_sha256"]):
+            raise PermissionError("DENIED")
+        result = json.loads(previous["result"] or "{}")
+        journal = read_journal(conn, parent)
+        if (previous["state"] not in {"BLOCKED", "FAILED", "INTERRUPTED", "CANCELLED"}
+                or result.get("continuation_available") is not True or journal is None):
+            raise ValueError("REMOTE_WSL_CONTINUATION_UNAVAILABLE")
+        slot = fingerprint([approval, parent])
+        if any(row["approval"] == slot for row in history):
+            raise ValueError("REMOTE_WSL_CONTINUATION_ALREADY_USED")
+        live = local_targets(self, project, plan)
+        if any(item["digest"] != fingerprint([target, live[name]]) for name, item in journal.items()):
+            raise PermissionError("DENIED")
+        return slot, protected_targets(live, target) | {
+            name: {**item, "state": "protected"} for name, item in journal.items()}
+
     def access_job(self, jobs, actor, job_id, *, check_registry=True):
         if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
             raise PermissionError("DENIED")
         with jobs.transaction() as conn:
             row = conn.execute(
-                "SELECT j.state, i.request FROM jobs j JOIN remote_wsl_inputs i ON j.id=i.job_id "
+                "SELECT i.request,i.approval,e.authority FROM jobs j JOIN remote_wsl_inputs i ON j.id=i.job_id "
+                "LEFT JOIN remote_wsl_effects e ON e.job_id=j.id "
                 "WHERE j.id=? AND j.principal=? AND j.resource=? AND j.workflow=?",
                 (job_id, actor, RESOURCE, WORKFLOW)).fetchone()
         if row is None:
             raise PermissionError("DENIED")
         request = json.loads(row["request"])
-        self.require(actor, request["project"], check_registry=check_registry)
+        plan = self.require(actor, request["project"], check_registry=check_registry)
+        if request["target_sha256"] != fingerprint({**plan, "approval": row["authority"] or row["approval"]}):
+            raise PermissionError("DENIED")
         return request
 
     def run(self, jobs, row, enabled):
@@ -202,18 +277,35 @@ class RemoteWSL:
 
         result = {key: request[key] for key in ("project", "script", "script_sha256", "operation_sha256")}
         steps = result["steps"] = {}
+        if "continue_from" in request:
+            result["continue_from"] = request["continue_from"]
+
+        def record(name, value, state):
+            with jobs.transaction() as conn:
+                journal = read_journal(conn, row["id"])
+                if journal is None:
+                    raise PermissionError("DENIED")
+                journal[name] = {"digest": fingerprint([request["target_sha256"], value]), "state": state}
+                conn.execute("UPDATE remote_wsl_effects SET journal=? WHERE job_id=?",
+                             (json.dumps(journal), row["id"]))
+
         try:
             check()
-            apply_enrollment(self, jobs, actor, project, check, steps)
+            with jobs.transaction() as conn:
+                journal = read_journal(conn, row["id"])
+            if journal is None:
+                raise PermissionError("DENIED")
+            apply_enrollment(self, actor, project, check, steps, record, journal, request["target_sha256"])
             check()
         except PermissionError:
-            return "BLOCKED", result | {"reason": "AUTHORIZATION_OR_TARGET_CHANGED"}
+            state, reason = "BLOCKED", "AUTHORIZATION_OR_TARGET_CHANGED"
         except Exception as exc:
             from .wsl_enrollment_v1 import EnrollmentBlocked
             reason = exc.code if isinstance(exc, EnrollmentBlocked) else "ENROLLMENT_UNCONFIRMED"
-            return ("BLOCKED" if isinstance(exc, EnrollmentBlocked) else "FAILED",
-                    result | {"reason": reason})
-        return "SUCCEEDED", result
+            state = "BLOCKED" if isinstance(exc, EnrollmentBlocked) else "FAILED"
+        else:
+            return "SUCCEEDED", result
+        return state, result | {"reason": reason}
 
     def status(self, jobs, actor, project, check, job_id=None):
         from .wsl_enrollment_v1 import observe
@@ -233,25 +325,59 @@ class RemoteWSL:
         """Read exact local targets while the original Job remains terminal."""
         from .lifecycle import exclusive_lifecycle
         from .worker import exclusive_worker
-        from .wsl_enrollment_v1 import local_state
+        from .wsl_enrollment_v1 import local_targets
 
         request = self.access_job(jobs, actor, job_id, check_registry=False)
         project = request["project"]
         with exclusive_worker(jobs), exclusive_lifecycle():
             check()
             plan = self.require(actor, project, check_registry=False)
-            snapshot = local_state(self, project, plan)
-            check()
-            self.require(actor, project, check_registry=False)
             with jobs.transaction() as conn:
                 row = conn.execute(
-                    "SELECT state,result FROM jobs WHERE id=?", (job_id,)).fetchone()
-                if row is None or row["state"] not in {"INTERRUPTED", "FAILED"}:
+                    "SELECT j.state,j.result,i.approval,e.authority "
+                    "FROM jobs j JOIN remote_wsl_inputs i ON j.id=i.job_id "
+                    "LEFT JOIN remote_wsl_effects e ON j.id=e.job_id WHERE j.id=?", (job_id,)).fetchone()
+                if row is None or row["state"] not in {"BLOCKED", "FAILED", "INTERRUPTED", "CANCELLED"}:
                     raise ValueError("REMOTE_WSL_RECONCILIATION_UNAVAILABLE")
                 result = json.loads(row["result"] or "{}")
-                if "reconciliation" not in result:
-                    if request["target_sha256"] != fingerprint(plan):
-                        raise PermissionError("DENIED")
-                    result["reconciliation"] = snapshot
+                journal = read_journal(conn, job_id)
+            authority = row["authority"] or row["approval"]
+            target = request["target_sha256"]
+            if target != fingerprint({**plan, "approval": authority}):
+                raise PermissionError("DENIED")
+            if "reconciliation" not in result:
+                # Older jobs did not commit the expected binding, so a live
+                # binding of unknown identity cannot resolve their uncertainty.
+                if journal is None and "infisical" in plan:
+                    raise ValueError("REMOTE_WSL_OPERATOR_RECONCILIATION_REQUIRED")
+                required = (None if journal is None else
+                            {name for name, item in journal.items() if item["state"] == "pending"})
+                live = local_targets(self, project, plan, required=required)
+                matches = {name: name in live and item["digest"] == fingerprint([target, live[name]])
+                           for name, item in (journal or {}).items()}
+                snapshot = {"registry": live["registry"] == plan["entry"] if "registry" in live else "unavailable",
+                            "grants": live["grants"] == sorted(plan["grants_after"]) if "grants" in live else "unavailable",
+                            "recorded_targets_match": matches}
+                if "resend_recipient" in plan:
+                    scope = live.get("resend_scope")
+                    snapshot["resend_scope"] = ("unavailable" if scope is None else
+                        "configured" if scope["effective_since"] else
+                        "absent" if scope["recipient_configured"] else "recipient_not_preconfigured")
+                if "infisical" in plan:
+                    for name in ("infisical_binding", "infisical_policy"):
+                        snapshot[name] = ("unavailable" if name not in live else
+                            "matches" if matches.get(name) else "absent" if live[name] is None else
+                            "changed" if name in matches else "unconfirmed")
+                result["reconciliation"] = snapshot
+                result["continuation_available"] = journal is not None and all(matches.values())
+                check()
+                if self.require(actor, project, check_registry=False) != plan:
+                    raise PermissionError("DENIED")
+                with jobs.transaction() as conn:
                     conn.execute("UPDATE jobs SET result=? WHERE id=?", (json.dumps(result), job_id))
-                return {"job_id": job_id, "state": row["state"], "targets": result["reconciliation"]}
+            check()
+            current = self.require(actor, project, check_registry=False)
+            return {"job_id": job_id, "state": row["state"], "targets": result["reconciliation"],
+                    "continuation_available": (result.get("continuation_available", False)
+                                               and current["approval"] == authority
+                                               and request["script_sha256"] == self.script_sha256)}
