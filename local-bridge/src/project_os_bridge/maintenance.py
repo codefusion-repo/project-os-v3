@@ -469,6 +469,20 @@ class Maintenance:
             return result
         return None
 
+    def archive_active(self, record):
+        # Caller holds the maintenance lock. Publish the unchanged record in
+        # the same directory so existing runtimes can still resolve the key.
+        history = self.store / (record["request"]["id"] + ".json")
+        if os.path.lexists(history):
+            raise RuntimeError("Maintenance history conflict")
+        self.active.rename(history)
+        try:
+            sync_dir(self.store)
+        except OSError:
+            # Keep the request active if its retirement could not be synced.
+            history.rename(self.active)
+            raise
+
     def public_status(self, record):
         result = public(record)
         if record["state"] not in {"BLOCKED", "LOCAL_RECOVERY_REQUIRED", "ACCEPTED"}:
@@ -507,6 +521,8 @@ class Maintenance:
                         "updated_at": record["updated_at"], kind: value})
         except (OSError, ValueError):
             LOG.warning("maintenance_evidence outcome=UNAVAILABLE")
+            return False
+        return True
 
     def transition(self, record, state, stage, diagnostic=None):
         record.update(state=state, stage=stage, updated_at=datetime.now(timezone.utc).isoformat())
@@ -551,11 +567,7 @@ class Maintenance:
                 if previous["sha"] != expected:
                     raise ValueError("INSTALLED_SHA_MISMATCH")
                 if old:
-                    history = self.store / (old["request"]["id"] + ".json")
-                    if os.path.lexists(history):
-                        raise RuntimeError("Maintenance history conflict")
-                    self.active.rename(history)
-                    sync_dir(self.store)
+                    self.archive_active(old)
                 record = {"request": req, "previous": previous, "flags": [],
                           "updated_at": "", "state": "ACCEPTED", "stage": "accepted"}
                 self.transition(record, "ACCEPTED", "accepted")
@@ -898,7 +910,15 @@ class Maintenance:
                         "step": "coordinator_restore", "code": "CHECK_FAILED", "exit_code": None}}
                 if recovery is not None:
                     with self.locked():
-                        self.write_evidence(record, "recovery", recovery)
+                        if self.current() != record:
+                            raise RuntimeError("Maintenance record changed during recovery")
+                        persisted = self.write_evidence(record, "recovery", recovery)
+                        if (persisted and recovery["state"] == "LOCAL_READY"
+                                and self.public_status(record).get("diagnostic") == diagnostic):
+                            try:
+                                self.archive_active(record)
+                            except (OSError, RuntimeError):
+                                LOG.warning("maintenance_history outcome=UNCONFIRMED")
             return False
         return True
 

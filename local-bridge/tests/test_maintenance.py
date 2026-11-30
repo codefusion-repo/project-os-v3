@@ -311,7 +311,6 @@ class MaintenanceTests(unittest.TestCase):
                         expected += ["stop"]
                 self.assertEqual(events, expected)
                 if recovery == "ready" and not revoke_during:
-                    self.assertEqual(status["recovery"], {"state": "LOCAL_READY", "diagnostic": None})
                     self.assertEqual(m.receipt(service.venv), PREVIOUS)
                     self.assertTrue(service.enabled())
                     for name in flags:
@@ -319,6 +318,10 @@ class MaintenanceTests(unittest.TestCase):
                         self.assertEqual((service.state / name).stat().st_ino, stamps[name])
                 else:
                     self.assertFalse(service.enabled())
+                    self.assertEqual(fresh.current()["state"], "LOCAL_RECOVERY_REQUIRED")
+                    with self.assertRaises(PermissionError):
+                        self.submit("next")
+                    self.launch.assert_called_once()
                     self.assertEqual(status["recovery"]["state"], "UNCONFIRMED")
                     self.assertEqual(status["recovery"]["diagnostic"]["step"],
                                      "recovery_opt_ins" if revoke_during else {
@@ -359,8 +362,77 @@ class MaintenanceTests(unittest.TestCase):
     def test_failure_after_fence_requires_local_recovery(self):
         self.run_fixture(fail="upgrade")
 
-    def test_verified_failed_update_recovers_service_without_changing_failure(self):
+    def test_verified_recovery_archives_failure_and_admits_next_request(self):
         self.run_fixture(fail="upgrade", recovery="ready")
+        self.assertIsNone(self.service.current())
+        original = self.service.status("request-1")
+        self.assertEqual(original["recovery"], {"state": "LOCAL_READY", "diagnostic": None})
+        history = self.service.store / (original["id"] + ".json")
+        archived = m.validate_record(m.read_json(history))
+        self.assertEqual(archived["state"], "LOCAL_RECOVERY_REQUIRED")
+        self.assertEqual(self.submit(), original)
+        with self.assertRaises(ValueError):
+            self.submit(target="5" * 40, run_id=124)
+        self.launch.assert_called_once()
+
+        next_request = self.submit("next", target="5" * 40, run_id=124)
+        self.assertEqual(next_request["state"], "ACCEPTED")
+        self.launch.assert_called_with(next_request["id"])
+        self.assertEqual(self.launch.call_count, 2)
+        self.assertEqual(self.submit(), original)
+        self.assertEqual(self.launch.call_count, 2)
+        self.assertEqual(m.read_json(history), archived)
+
+    def test_recovery_history_conflict_preserves_active_and_history(self):
+        ident = m.request_id("request-1")
+        history = self.service.store / (ident + ".json")
+        save = m.save
+
+        def conflict(path, data):
+            if path.name == ident + ".recovery.json":
+                save(history, {"fixture": "occupied"})
+            save(path, data)
+
+        with patch.object(m, "save", side_effect=conflict):
+            self.run_fixture(fail="upgrade", recovery="ready")
+        self.assertEqual(m.read_json(history), {"fixture": "occupied"})
+        self.assertEqual(self.service.current()["state"], "LOCAL_RECOVERY_REQUIRED")
+        with self.assertRaises(ValueError):
+            self.submit("next")
+        self.launch.assert_called_once()
+
+    def test_recovery_evidence_failure_leaves_active_request(self):
+        save = m.save
+
+        def fail_recovery_write(path, data):
+            if path.name.endswith(".recovery.json"):
+                raise OSError("fixture write failure")
+            save(path, data)
+
+        with patch.object(m, "save", side_effect=fail_recovery_write):
+            self.run_fixture(fail="upgrade", recovery="ready")
+        self.assertNotIn("recovery", self.service.status("request-1"))
+        self.assertEqual(self.service.current()["state"], "LOCAL_RECOVERY_REQUIRED")
+        with self.assertRaises(ValueError):
+            self.submit("next")
+        self.launch.assert_called_once()
+
+    def test_recovery_history_sync_failure_leaves_active_request(self):
+        history = self.service.store / (m.request_id("request-1") + ".json")
+        sync_dir = m.sync_dir
+
+        def fail_archive_sync(path):
+            if path == self.service.store and history.exists():
+                raise OSError("fixture sync failure")
+            sync_dir(path)
+
+        with patch.object(m, "sync_dir", side_effect=fail_archive_sync):
+            self.run_fixture(fail="upgrade", recovery="ready")
+        self.assertFalse(history.exists())
+        self.assertEqual(self.service.current()["state"], "LOCAL_RECOVERY_REQUIRED")
+        with self.assertRaises(ValueError):
+            self.submit("next")
+        self.launch.assert_called_once()
 
     def test_unconfirmed_restore_does_not_request_release(self):
         self.run_fixture(fail="upgrade", recovery="unconfirmed")
