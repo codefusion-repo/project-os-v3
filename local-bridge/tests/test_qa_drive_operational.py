@@ -90,6 +90,57 @@ class AutomaticDeliveryTargetTests(unittest.TestCase):
                                      check_session=self.check)
 
 
+class NotificationLinkTests(unittest.TestCase):
+    def test_only_exact_current_signed_delivery_reaches_read_only_publisher(self):
+        from pathlib import Path
+        service = object.__new__(SupervisedDriveDelivery)
+        service.root = Path("/fixture")
+        service.jobs = Mock()
+        service._binding = Mock(return_value=(b"binding", "folder", "owner"))
+        ident, head, sha, snapshot = "a" * 32, "b" * 40, "c" * 64, "d" * 64
+        artifact = {"kind": "apk", "artifact": "app-qa.apk", "size": 123, "sha256": sha}
+        target = {"project": "demo", "head": head, "pr": 4, "repository_id": 123}
+        url = "https://drive.google.com/file/d/remote/view"
+        remote = {"file_id": "remote", "size": 123, "sha256": sha, "url": url}
+        outcome = {"state": "SUCCEEDED", "binding": "fixture-binding", "file_id": "remote", "artifact": artifact,
+                   "remote": remote, "properties": {"job_id": ident, "repo_id": "123", "head": head,
+                                                    "snapshot": snapshot, "sha256": sha, "pr": "4"}}
+        receipt = {"artifact": artifact, "signature_verified": True, "job_id": ident, "head": head,
+                   "repository_id": 123, "workspace_sha256": snapshot}
+        result = {"head": head, "repository_id": 123, "workspace_sha256": snapshot,
+                  "qa_delivery_request": {"state": "SUCCEEDED", "target": target},
+                  "qa_delivery": outcome, "qa_finalization": {"state": "SUCCEEDED", "receipt": receipt},
+                  "qa_delivery_events": [{"state": "SUCCEEDED", "sequence": 1}]}
+        service.jobs.evidence.return_value = {"state": "SUCCEEDED", "result": result}
+        service._target = Mock(return_value=target)
+        service.status = Mock(return_value={"state": "SUCCEEDED", "artifact": artifact, "remote": remote})
+        item = {"id": ident, "project": "demo", "operation": "qa-delivery", "state": "SUCCEEDED",
+                "identity": "delivery/" + ident + "/1"}
+        with patch("project_os_bridge.qa_drive_operational.require_workspace_job",
+                   return_value={"delivery_target": target}), \
+             patch("project_os_bridge.qa_drive_operational.DrivePublisher") as publisher:
+            p = publisher.return_value
+            p.binding = outcome["binding"]
+            p.notification_link.return_value = url
+            check = Mock()
+            self.assertEqual(service.notification_link("operator", item, "operator@example.test",
+                                                       check_session=check), url)
+            p.select_project_folder.assert_called_once_with("demo", 123, read_only=True)
+            p.notification_link.assert_called_once_with("remote", artifact, outcome["properties"],
+                                                        "operator@example.test")
+            p.close.assert_called_once()
+            p.upload.assert_not_called()
+            p.reserve.assert_not_called()
+            for field, value in (("identity", "delivery/" + ident + "/0"), ("project", "other")):
+                with self.assertRaises(PermissionError):
+                    service.notification_link("operator", {**item, field: value}, "operator@example.test",
+                                              check_session=check)
+            receipt["signature_verified"] = False
+            with self.assertRaises(PermissionError):
+                service.notification_link("operator", item, "operator@example.test", check_session=check)
+            p.notification_link.assert_called_once()
+
+
 class DirectDeliveryAuthorizationTests(unittest.TestCase):
     def test_recheck_delivery_grant_in_exact_operation(self):
         from project_os_bridge.workspace_jobs import SupervisedWorkspacePolicy, authorize_request

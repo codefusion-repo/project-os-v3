@@ -33,12 +33,16 @@ class DriveDeliveryTests(unittest.TestCase):
         self.reserve_ids = ["remote"]
         self.fail_folder_create = False
         self.upload_parent = "folder"
+        self.owner_email = "operator@example.test"
+        self.checksum = self.artifact["sha256"]
+        self.can_download = True
+        self.media_reads = 0
 
     def handler(self, req):
         if req.url.host == "oauth2.googleapis.com":
             return httpx.Response(200, json={"access_token": "fixture", "token_type": "Bearer", "scope": SCOPE})
         if req.url.path.endswith("/permissions"):
-            perms = [{"id": "owner", "type": "user", "role": "owner"}]
+            perms = [{"id": "owner", "type": "user", "role": "owner", "emailAddress": self.owner_email}]
             if self.shared:
                 perms.append({"id": "any", "type": "anyone", "role": "reader"})
             return httpx.Response(200, json={"permissions": perms})
@@ -67,10 +71,12 @@ class DriveDeliveryTests(unittest.TestCase):
             self.assertNotIn("authorization", req.headers)
             return httpx.Response(200, json={"id": "remote"})
         if req.url.params.get("alt") == "media":
+            self.media_reads += 1
             return httpx.Response(200, content=b"x" * len(self.raw) if self.tampered else self.raw)
         return httpx.Response(200, json={"id": "remote", "name": "qa-" + self.props["job_id"] + ".apk",
             "mimeType": MIME, "parents": [self.upload_parent], "trashed": False, "ownedByMe": True,
-            "appProperties": self.props, "size": str(len(self.raw)), "sha256Checksum": self.artifact["sha256"]})
+            "appProperties": self.props, "size": str(len(self.raw)), "sha256Checksum": self.checksum,
+            "capabilities": {"canDownload": self.can_download}})
 
     def publisher(self):
         p = DrivePublisher(self.credential, "folder", "owner", transport=httpx.MockTransport(self.handler))
@@ -120,6 +126,41 @@ class DriveDeliveryTests(unittest.TestCase):
         self.assertEqual(p.folder, "child")
         self.assertEqual(self.folder_creates, 1)
         self.assertEqual(self.reserve_ids, [])
+
+    def test_notification_link_read_only_exact_owner_and_checksum(self):
+        p = self.publisher()
+        link = lambda: p.notification_link("remote", self.artifact, self.props, "operator@example.test")
+        self.assertEqual(link(), "https://drive.google.com/file/d/remote/view")
+        self.owner_email = "other@example.test"
+        with self.assertRaises(PermissionError):
+            link()
+        self.owner_email = "operator@example.test"
+        self.shared = True
+        with self.assertRaises(PermissionError):
+            link()
+        self.shared = False
+        for checksum in (None, "f" * 64):
+            self.checksum = checksum
+            with self.assertRaises(DriveDeliveryError):
+                link()
+        self.checksum = self.artifact["sha256"]
+        self.can_download = False
+        with self.assertRaises(DriveDeliveryError):
+            link()
+        self.assertEqual((self.uploads, self.media_reads, self.folder_creates), (0, 0, 0))
+
+    def test_notification_folder_cannot_create_or_reconcile_reservation(self):
+        p = self.publisher()
+        with self.assertRaises(PermissionError):
+            p.select_project_folder("demo", 123, read_only=True)
+        self.assertEqual(self.reserve_ids, ["remote"])
+        self.assertEqual(self.folder_creates, 0)
+        self.reserve_ids = ["child"]
+        p.select_project_folder("demo", 123)
+        again = self.publisher()
+        again.select_project_folder("demo", 123, read_only=True)
+        self.assertEqual(again.binding, p.binding)
+        self.assertEqual(self.folder_creates, 1)
 
     def test_shared_folder_denied(self):
         self.shared = True

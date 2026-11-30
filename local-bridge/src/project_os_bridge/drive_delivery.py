@@ -37,7 +37,8 @@ def drive_id(value):
 
 
 class DrivePublisher:
-    def __init__(self, credential_path, folder_id, owner_permission_id, *, transport=None, check_access=lambda: None):
+    def __init__(self, credential_path, folder_id, owner_permission_id, *, transport=None, check_access=lambda: None,
+                 timeout=None):
         self.check_access = check_access
         self.folder = drive_id(folder_id)
         self.root_folder = self.folder
@@ -59,7 +60,7 @@ class DrivePublisher:
         logging.getLogger("httpx").setLevel(logging.WARNING)
         logging.getLogger("httpcore").setLevel(logging.WARNING)
         self.http = httpx.Client(transport=transport, trust_env=False, follow_redirects=False,
-                                 timeout=httpx.Timeout(90, connect=15))
+                                 timeout=timeout if timeout is not None else httpx.Timeout(90, connect=15))
         self._token = None
 
     def close(self):
@@ -118,16 +119,20 @@ class DrivePublisher:
         return self._json("GET", API + "/files/" + drive_id(file_id),
                           params={"fields": fields})
 
-    def _private(self, file_id):
+    def _private(self, file_id, *, recipient=None):
         # MVP: owner-only My Drive, not shared drives or link/domain sharing.
+        fields = "nextPageToken,permissions(id,type,role,deleted" + (",emailAddress" if recipient is not None else "") + ")"
         obj = self._json("GET", API + "/files/" + drive_id(file_id) + "/permissions",
-                         params={"fields": "nextPageToken,permissions(id,type,role,deleted)",
-                                 "pageSize": 100})
+                         params={"fields": fields, "pageSize": 100})
         entries = obj.get("permissions")
         if (obj.get("nextPageToken") or not isinstance(entries, list) or len(entries) != 1
                 or entries[0].get("id") != self.owner or entries[0].get("type") != "user"
                 or entries[0].get("role") != "owner" or entries[0].get("deleted", False)):
             raise PermissionError("DRIVE_NOT_OWNER_PRIVATE")
+        if recipient is not None:
+            email = entries[0].get("emailAddress")
+            if not isinstance(email, str) or email.casefold() != recipient.casefold():
+                raise PermissionError("DRIVE_RECIPIENT_NOT_OWNER")
 
     def _require_folder(self, file_id, project=None):
         fields = "id,mimeType,trashed,ownedByMe,driveId,capabilities(canAddChildren)"
@@ -149,11 +154,12 @@ class DrivePublisher:
         if self.project_folder is not None:
             self._require_folder(self.folder, self.project_folder)
 
-    def select_project_folder(self, project, repository_id):
+    def select_project_folder(self, project, repository_id, *, read_only=False):
         """Reuse one reserved folder ID per authorized repository under the root.
 
         Called by the exclusive delivery worker. Persist the ID before create,
         as in root enrollment; retry only that ID after uncertain creation.
+        Notification readback may only reuse a READY reservation.
         """
         from .maintenance import save
         if (self.project_folder is not None or not isinstance(project, str)
@@ -170,12 +176,16 @@ class DrivePublisher:
                     or plan["state"] not in {"RESERVED", "READY"}):
                 raise PermissionError("DRIVE_FOLDER_UNAVAILABLE")
         else:
+            if read_only:
+                raise PermissionError("DRIVE_FOLDER_UNAVAILABLE")
             plan = {**expected, "folder_id": self.reserve(), "state": "RESERVED"}
             save(path, plan)
         folder_id = drive_id(plan["folder_id"])
         if folder_id == self.root_folder:
             raise PermissionError("DRIVE_FOLDER_UNAVAILABLE")
         if plan["state"] == "RESERVED":
+            if read_only:
+                raise PermissionError("DRIVE_FOLDER_UNAVAILABLE")
             try:
                 self._require_folder(folder_id, expected)
             except DriveDeliveryError as exc:
@@ -232,10 +242,8 @@ class DrivePublisher:
                                "Content-Range": f"bytes 0-{len(raw)-1}/{len(raw)}"},
                       content=raw)
 
-    def verify(self, file_id, artifact, properties):
-        self.require_folder()
-        file_id = drive_id(file_id)
-        obj = self._file(file_id)
+    def _verified_metadata(self, file_id, artifact, properties, *, fields=FIELDS):
+        obj = self._file(file_id, fields)
         if (obj.get("id") != file_id or obj.get("parents") != [self.folder]
                 or obj.get("name") != "qa-" + properties["job_id"] + ".apk"
                 or obj.get("mimeType") != MIME or obj.get("trashed") is not False
@@ -245,6 +253,24 @@ class DrivePublisher:
                 or (obj.get("sha256Checksum") is not None
                     and obj["sha256Checksum"] != artifact["sha256"])):
             raise DriveDeliveryError("DRIVE_FILE_IDENTITY_MISMATCH")
+        return obj
+
+    def notification_link(self, file_id, artifact, properties, recipient):
+        """Read-only confirmation of the previously verified bytes and owner access."""
+        self.require_folder()
+        file_id = drive_id(file_id)
+        obj = self._verified_metadata(file_id, artifact, properties, fields=FIELDS + ",capabilities(canDownload)")
+        if (obj.get("sha256Checksum") != artifact["sha256"]
+                or obj.get("capabilities", {}).get("canDownload") is not True):
+            raise DriveDeliveryError("DRIVE_FILE_IDENTITY_MISMATCH")
+        self._private(file_id, recipient=recipient)
+        self._check()
+        return "https://drive.google.com/file/d/" + file_id + "/view"
+
+    def verify(self, file_id, artifact, properties):
+        self.require_folder()
+        file_id = drive_id(file_id)
+        obj = self._verified_metadata(file_id, artifact, properties)
         self._private(file_id)
         _, _, raw = self._request("GET", API + "/files/" + file_id,
                                   params={"alt": "media"}, limit=artifact["size"])

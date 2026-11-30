@@ -79,7 +79,7 @@ def event(identity, project, operation, state, at, ident, created=None):
             "state": state, "at": at, "id": ident, "duration_seconds": duration}
 
 
-def email_body(item, sender, recipient):
+def email_body(item, sender, recipient, *, drive_link=None):
     state, project, operation = (item[k] for k in ("state", "project", "operation"))
     details = [("Project", project), ("Operation", operation), ("Job / request", item["id"]),
                ("Completed UTC", item["at"])]
@@ -87,6 +87,14 @@ def email_body(item, sender, recipient):
         details.append(("Elapsed (includes queue)", str(item["duration_seconds"]) + " s"))
     note = ("Recorded terminal outcome of this operation. A successful build or implementation "
             "does not establish review, merge or delivery. Consult authorized Project OS evidence.")
+    # Only the canonical, token-free URL of an authorized successful delivery.
+    if (operation != "qa-delivery" or state != "SUCCEEDED"
+            or not isinstance(drive_link, str)
+            or not re.fullmatch(r"https://drive\.google\.com/file/d/[A-Za-z0-9_-]{1,200}/view", drive_link)):
+        drive_link = None
+    cta = ('<p style="margin:20px 0"><a style="display:inline-block;padding:12px 18px;'
+           'background:#047857;color:#ffffff;border-radius:8px;text-decoration:none;font-weight:bold" href="'
+           + html.escape(drive_link, quote=True) + '">Descargar APK</a></p>') if drive_link else ""
     rows = "".join('<tr><td style="padding:8px 0;color:#64748b;font-size:12px">'
                    + html.escape(k) + '</td></tr><tr><td style="padding:0 0 12px;'
                    'color:#0f172a;word-break:break-word">' + html.escape(v) + '</td></tr>'
@@ -99,12 +107,13 @@ def email_body(item, sender, recipient):
             '<p style="font-size:12px;font-weight:bold;letter-spacing:2px;color:#475569">PROJECT OS</p>'
             '<span style="font-weight:bold;color:' + COLORS[state] + '">' + html.escape(state)
             + '</span><h1 style="font-size:24px;line-height:1.3">' + html.escape(operation)
-            + '</h1><table role="presentation" width="100%">' + rows + '</table><hr style="border:0;'
+            + '</h1><table role="presentation" width="100%">' + rows + '</table>' + cta + '<hr style="border:0;'
             'border-top:1px solid #e2e8f0"><p style="font-size:13px;line-height:1.6;color:#475569">'
             + html.escape(note) + '</p></td></tr></table></td></tr></table></body></html>')
     return {"from": sender, "to": [recipient], "subject": "Project OS | " + state + " | " + operation,
             "html": body, "text": "Project OS — " + state + "\n"
-            + "\n".join(k + ": " + v for k, v in details) + "\n\n" + note}
+            + "\n".join(k + ": " + v for k, v in details)
+            + ("\n\nDescargar APK: " + drive_link if drive_link else "") + "\n\n" + note}
 
 
 def send(api_key, key, payload):
@@ -142,9 +151,10 @@ def send(api_key, key, payload):
 
 
 class NotificationSender:
-    def __init__(self, jobs, actor, enabled, *, transport=send, clock=time.time):
+    def __init__(self, jobs, actor, enabled, *, transport=send, clock=time.time, delivery_link=None):
         self.jobs, self.actor, self.enabled = jobs, actor, enabled
         self.transport, self.clock = transport, clock
+        self.delivery_link = delivery_link
         self.next_scan = 0
         self.last_error = None
 
@@ -256,6 +266,30 @@ class NotificationSender:
             return False
         key = digest("project-os/v1/" + item["identity"] + "/" + recipient.casefold())
         payload = email_body(item, cfg["from"], recipient)
+        # Never upgrade an already attempted plain payload or revisit terminal receipts.
+        # A changed or no-longer-authorized linked payload follows the existing
+        # mismatch/uncertainty rule below, rather than sending different bytes.
+        if self.delivery_link is not None and item["operation"] == "qa-delivery" and item["state"] == "SUCCEEDED":
+            with self.jobs.transaction() as c:
+                if c.execute("SELECT 1 FROM notification_receipts WHERE state='RATE_LIMITED' "
+                             "AND next_attempt>? LIMIT 1", (self.clock(),)).fetchone():
+                    return False
+                prior = c.execute("SELECT * FROM notification_receipts WHERE key=?", (key,)).fetchone()
+            if prior and (prior["state"] in {"ACCEPTED", "FAILED", "UNCERTAIN"}
+                          or prior["next_attempt"] > self.clock()):
+                return False
+            if prior is None or prior["payload_sha256"] != digest(canonical(payload)):
+                def check_link_access():
+                    if not self.authorized(item) or config(self.jobs.probe.root) != cfg:
+                        raise PermissionError("NOTIFICATION_AUTHORIZATION_CHANGED")
+                try:
+                    check_link_access()
+                    link = self.delivery_link(self.actor, item, recipient, check_session=check_link_access)
+                    check_link_access()
+                    payload = email_body(item, cfg["from"], recipient, drive_link=link)
+                except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
+                    # Notification remains useful without a link. No provider details logged.
+                    pass
         payload_hash = digest(canonical(payload))
         credential_hash = digest(cfg["api_key"])
         now = self.clock()
