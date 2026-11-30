@@ -21,7 +21,7 @@ from .maintenance_guard import require_no_installation
 from .methodology import checkout
 from .notifications import NotificationSender, config, receipt_key, scope_start, validate_config
 from .remote_wsl import fingerprint, protected_targets, sha256
-from .workspace_profiles import CODEX_PROFILE, PROFILES, execution_route
+from .workspace_profiles import CODEX_PROFILE, PROFILES
 
 SOURCE_SHA256 = sha256(Path(__file__).read_bytes())
 OFFICIAL_GIT = Path("/usr/bin/git")
@@ -101,21 +101,11 @@ def repository(admin, actor, project, plan, check):
 
 
 def profiles(admin, actor, project, plan):
-    from .workspace_jobs import SUPERVISED_EXECUTION
-
     policy = admin.policy
     live = policy.current().get(project, frozenset())
     requested = set(plan["grants"])
-    bound_profiles = set()
-    try:
-        execution_unchanged = (policy.backend is not None and
-            private_bytes(policy.root / SUPERVISED_EXECUTION, 65536) == policy.execution_binding)
-    except (OSError, ValueError):
-        execution_unchanged = False
-    if execution_unchanged:
-        for profile in (*PROFILES, CODEX_PROFILE):
-            if profile in requested and execution_route(profile, project) in policy.backend.routes:
-                bound_profiles.add(profile)
+    bound_profiles = {profile for profile in (*PROFILES, CODEX_PROFILE)
+                      if profile in requested and policy.execution_available(project, profile)}
     effective = []
     for op in sorted(live & policy.initial.get(project, frozenset())):
         try:

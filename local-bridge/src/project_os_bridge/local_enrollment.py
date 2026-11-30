@@ -37,7 +37,7 @@ DIAGNOSTICS = "allow-operational-diagnostics"
 INSTANCE_FLAGS = {"browser": BROWSER, "diagnostics": DIAGNOSTICS, "maintenance": MAINTENANCE}
 EXECUTE = {"workspace_prepare", "workspace_materialize", "workspace_execute"}
 GROUPS = {
-    "prepare": {"workspace_prepare", "workspace_context"},
+    "prepare": {"workspace_prepare", "workspace_context", "workspace_materialize"},
     "git-read": {"workspace_prepare", "workspace_git_read"},
     "git-fetch": {"workspace_prepare", "workspace_git_fetch"},
     "dirty": {"workspace_prepare", "workspace_context", "workspace_dirty_context"},
@@ -147,12 +147,11 @@ def configure_profiles(state, alias, selected, checkout):
         return False
     path = state / SUPERVISED_EXECUTION
     raw, data = raw_config(path, 65536, missing=True)
-    shared = data.setdefault("$toolchains", {})
     for profile in sorted(profiles):
         existing = data.get(alias, {}).get(profile, {})
         choices = [per_project[profile]["toolchain"] for key, per_project in data.items()
                    if key != "$toolchains" and "toolchain" in per_project.get(profile, {})]
-        known = existing.get("toolchain", shared.get(profile))
+        known = existing.get("toolchain", data.get("$toolchains", {}).get(profile))
         if known is None and choices:
             if any(choice != choices[0] for choice in choices):
                 raise ValueError("TOOLCHAIN_AMBIGUOUS")
@@ -164,7 +163,7 @@ def configure_profiles(state, alias, selected, checkout):
         if not all(shutil.which(tool, path=environment["PATH"]) for tool in required):
             raise ValueError("TOOLCHAIN_MISSING")
         if known is None:
-            shared[profile] = environment
+            data.setdefault("$toolchains", {})[profile] = environment
         if profile in QA_PROFILES and not {"qa", "qa_signing"} <= set(existing):
             java = environment.get("JAVA_HOME")
             sdk = environment.get("ANDROID_SDK_ROOT", environment.get("ANDROID_HOME"))
@@ -362,7 +361,7 @@ def configure_github_reader(root):
             raise ValueError("INVALID_GITHUB_CREDENTIAL")
         with tempfile.TemporaryDirectory(dir=root, prefix=".github-reader-") as stage:
             staged = Path(stage)
-            if command(staged, "login", "--hostname", "github.com", "--with-token", input_data=token + "\n"):
+            if command(staged, "login", "--hostname", "github.com", "--with-token", "--insecure-storage", input_data=token + "\n"):
                 raise PermissionError("GITHUB_READ_CREDENTIAL_REJECTED")
             if command(staged, "status", "--hostname", "github.com"):
                 raise PermissionError("GITHUB_READ_CREDENTIAL_UNCONFIRMED")
@@ -572,8 +571,12 @@ def local_status(root):
     result.update(prepared=True, service=snapshot(unit))
     runtime = root / "service/runtime.json"
     entries = registry_entries(runtime) if "github_projects" in read_runtime(runtime) else {}
-    raw, grants = raw_config(state / SUPERVISED_GRANTS, 65536, missing=True)
-    validate_grants(grants)
+    try:
+        _, grants = raw_config(state / SUPERVISED_GRANTS, 65536, missing=True)
+        validate_grants(grants)
+        grants_readable = True
+    except (OSError, ValueError, TypeError):
+        grants, grants_readable = {}, False
     try:
         cfg = resend_config(state)
     except (OSError, ValueError):
@@ -597,7 +600,7 @@ def local_status(root):
                "credential_present": (state / "drive-delivery/credentials.json").is_file()},
         projects={alias: {"repository": entry["repository"], "repository_id": entry["repository_id"],
                           "config": entry["config"], "grants": grants.get(alias, []),
-                          "infisical": bool(bindings and alias in bindings.bindings),
+                          "grants_readable": grants_readable, "infisical": bool(bindings and alias in bindings.bindings),
                           "resend_scopes": sum(alias in values for values in cfg["recipients"].values()) if cfg else 0}
                   for alias, entry in entries.items()},
     )

@@ -70,7 +70,7 @@ def private_setup(root, sha, run, out, ask, launch):
         if not reviewed_checkout(root, sha, run):
             out("BLOCKED: checkout cambió.")
             return 1
-        if launch(command + ["--prepare-service", "--no-fixture"]):
+        if launch(command + ["--prepare-service"]):
             out("BLOCKED: preparación fallida; conserva la instancia.")
             return 1
     out("Verifica el conector OAuth desde ChatGPT mediante health; no equivale a activar acceso.")
@@ -253,7 +253,7 @@ NATIVE = {
                    "install": ("sudo", "apt-get", "install", "gh")},
     "Codex": {"tool": "codex", "verify": ("codex", "login", "status"),
               "login": ("codex", "login"), "package": "@openai/codex"},
-    "Supabase": {"tool": "supabase", "verify": ("supabase", "projects", "list"),
+    "Supabase": {"tool": "supabase", "brew": "supabase/tap/supabase", "verify": ("supabase", "projects", "list"),
                  "login": ("supabase", "login"),
                  "help": "Instala la CLI oficial para Linux y vuelve a Verificar. https://supabase.com/docs/guides/local-development"},
     "Vercel": {"tool": "vercel", "verify": ("vercel", "whoami"),
@@ -290,11 +290,19 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
         command = provider.get("install")
         if command and (platform.system() != "Linux" or not ubuntu()):
             command = None
-        if provider.get("package") and which("npm"):
+        if provider.get("brew") and which("brew"):
+            command = ("brew", "install", provider["brew"])
+        if provider.get("package") and which("npm") and which("node"):
             rc, prefix = run(["npm", "prefix", "-g"])
             prefix = Path(prefix.strip())
             if not rc and prefix.is_absolute() and prefix.is_relative_to(Path.home()):
-                command = ("npm", "install", "--global", "--registry", "https://registry.npmjs.org", provider["package"])
+                pkg = provider["package"]
+                registry = "https://registry.npmjs.org"
+                rc, version = run(["npm", "view", pkg, "version", "--registry", registry])
+                version = version.strip()
+                if not rc and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+                    command = ("npm", "install", "--global", "--engine-strict", "--registry", registry,
+                               pkg + "@" + version)
         if not command:
             ui.show(name, [provider.get("help", "Instala la CLI oficial en el PATH del usuario. Para npm, usa un Node.js compatible y un prefijo propio.")])
             return

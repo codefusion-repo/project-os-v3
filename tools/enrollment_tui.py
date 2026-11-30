@@ -178,7 +178,11 @@ class Enrollment:
     def run(self):
         self.ui.progress("Detectando herramientas instaladas…")
         status = self.status()
-        first = not self.explicit and not status.get("prepared") and not self.local.discover_projects(Path.cwd(), exclude=self.root)
+        try:
+            configured = self.local.discover_projects(Path.cwd(), exclude=self.root)
+        except self.local.ProjectError:
+            configured = []
+        first = not self.explicit and not status.get("prepared") and not configured
         if first:
             choice = self.ui.menu("Bienvenido. Configuremos tu entorno.",
                 [("setup", "Seleccionar herramientas"), ("projects", "Buscar repositorios"),
@@ -475,6 +479,9 @@ class Enrollment:
                                "Guardar contexto local y revisar adopción, permisos y recursos."]):
                 self.local.save_workspace(path, [(path, repo)])
                 self.project_menu(path)
+            elif repo is None and self.ui.confirm("Abrir " + path.name, [
+                    "Checkout local sin origin GitHub verificable. Puedes adoptar y generar prompts."]):
+                self.project_menu(path)
         if len(known) > 1 and all(repo for _, repo in known):
             if self.ui.confirm("Agrupar en un workspace lógico", ["Elige una carpeta contenedora distinta de los checkouts."]):
                 value = self.ui.entry("Carpeta del workspace", paths=True)
@@ -553,9 +560,6 @@ class Enrollment:
         if aliases:
             self.project_capabilities(aliases[0])
             return
-        if not self.ui.confirm("Resolver identidad GitHub", ["Consulta de lectura con la credencial dedicada del Bridge.",
-                               repository]):
-            return
         ident = self.query("identity", repository)
         if type(ident) is not int or ident <= 0:
             self.ui.show("Identidad pendiente", ["Verifica acceso de lectura al repositorio con la credencial dedicada del Bridge.",
@@ -590,6 +594,35 @@ class Enrollment:
         return (re.fullmatch(r"[A-Za-z0-9_-]{1,80}", alias)
                 and alias.casefold() not in {"installation", *(name.casefold() for name in entries)})
 
+    def repair_binding(self, alias, entry):
+        folder = Path(entry["config"]).parent.parent
+        expected = entry["repository"]
+        remote = self.local.github_origin(folder)
+        if not remote or remote.casefold() != expected.casefold():
+            raise self.local.ProjectError("El checkout y su remoto no coinciden con la identidad registrada.")
+        ident = self.query("identity", expected)
+        if type(ident) is not int or ident != entry["repository_id"]:
+            self.ui.show("Reparación pendiente", ["El lector dedicado no confirmó el ID registrado."])
+            return
+        config = self.selector.project_preferences(folder)
+        if config and (config.get("_blocked") or config.get("_migration_source")):
+            raise self.local.ProjectError("Resuelve la privacidad o migración del archivo antes de reparar el binding.")
+        binding = (config or {}).get("github_context")
+        if binding and (binding["repository"].casefold() != expected.casefold() or binding["repository_id"] != ident):
+            raise self.local.ProjectError("Las identidades difieren. Se conserva el binding de otro recurso.")
+        restored = {"project": alias, "repository": expected, "repository_id": ident}
+        if binding == restored:
+            self.ui.show("Reparar binding", ["La identidad local ya coincide con el registro."])
+            return
+        if self.ui.confirm("Reparar binding de " + expected, [
+                "Vincula la misma identidad GitHub con su alias registrado. Conserva los permisos."]):
+            self.local.save_workspace(folder, [(folder, remote)])
+            current = self.local.read_config(folder)
+            if current.get("github_context") != binding:
+                raise self.local.ProjectError("El binding cambió durante la reparación. Revisa antes de repetir.")
+            self.local.save_config(folder, {**current, "github_context": restored}, expected=current)
+            self.ui.show("Reparar binding", ["Identidad restaurada. Usa Verificar identidad para confirmar acceso."])
+
     def project_capabilities(self, alias):
         while True:
             entry = self.status().get("projects", {}).get(alias)
@@ -597,6 +630,7 @@ class Enrollment:
                 return
             choice = self.ui.menu("Capacidades de " + alias, [
                 ("verify", "Verificar identidad, perfiles y permisos"),
+                ("repair", "Reparar asociación del alias"),
                 ("enable", "Autorizar o reparar capacidades seleccionadas"),
                 ("revoke", "Revocar capacidades seleccionadas"),
                 ("resend", "Notificaciones internas Resend"),
@@ -605,7 +639,8 @@ class Enrollment:
                 ("unregister", "Revocar todo acceso al repositorio registrado"),
                 ("back", "Volver"),
             ], descriptions=[
-                "Operaciones registradas: " + (", ".join(entry["grants"]) or "ninguna"),
+                ("Operaciones registradas: " + (", ".join(entry["grants"]) or "ninguna")
+                 if entry.get("grants_readable", True) else "× Archivo de grants no verificable."),
                 "Infisical: " + ("binding local" if entry["infisical"] else "sin binding"),
                 f"Scopes internos Resend: {entry['resend_scopes']}",
             ])
@@ -616,6 +651,8 @@ class Enrollment:
                 self.ui.show("Verificación", self.evidence(value) if value else [
                     "× Identidad, configuración o credencial dedicada no verificadas.",
                     "Comprueba origin, checkout y acceso del lector GitHub. Conserva el binding existente."])
+            elif choice == "repair":
+                self.repair_binding(alias, entry)
             elif choice == "resend":
                 if alias.casefold() == "installation":
                     self.ui.show("Resend", ["Este alias está reservado para mantenimiento."])

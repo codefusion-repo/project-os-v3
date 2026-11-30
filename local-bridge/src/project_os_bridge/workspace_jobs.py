@@ -53,33 +53,49 @@ class SupervisedWorkspacePolicy(Policy):
         self.installation_toolchains = {}
         self.backend = None
 
+    def live_execution(self):
+        if self.execution_binding is None:
+            return None
+        raw = _private_bytes(self.root / SUPERVISED_EXECUTION, 65536)
+        return json.loads(raw, object_pairs_hook=_unique_object)
+
     def installation_toolchain(self, profile):
         """A configured provider environment, not authority to execute a project."""
         from .execution import _environment
-        if (self.execution_binding is None
-                or _private_bytes(self.root / SUPERVISED_EXECUTION, 65536) != self.execution_binding):
-            return None
+        live = self.live_execution()
         config = self.installation_toolchains.get(profile)
-        return _environment(config) if config is not None else None
+        if config is not None and live is not None and default_toolchain(live, profile) == config:
+            return _environment(config)
+        return None
 
-    def execution_available(self, project=None):
+    def execution_available(self, project=None, profile=None):
         if self.execution_binding is None or self.backend is None or not self.verifier.enabled():
             return False
         try:
-            if _private_bytes(self.root / SUPERVISED_EXECUTION, 65536) != self.execution_binding:
-                return False
+            live = self.live_execution()
             current = self.current()
             for alias, initial in self.initial.items():
                 if project is not None and alias != project:
                     continue
                 ops = initial & current.get(alias, frozenset())
                 if {"workspace_prepare", "workspace_materialize", "workspace_execute"} <= ops:
-                    if any(execution_route(profile, alias) in self.backend.routes
-                           for profile in (*PROFILES, CODEX_PROFILE) if profile in ops):
+                    profiles = (profile,) if profile else (*PROFILES, CODEX_PROFILE)
+                    if any(name in ops and self.route_unchanged(live, alias, name) for name in profiles):
                         return True
             return False
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
             return False
+
+    def route_unchanged(self, live, project, profile):
+        if execution_route(profile, project) not in self.backend.routes:
+            return False
+        before = self.execution_binding.get(project, {}).get(profile, {})
+        after = live.get(project, {}).get(profile, {})
+        if before != after:
+            return False
+        if "toolchain" in after:
+            return True
+        return default_toolchain(live, profile) == self.installation_toolchains.get(profile)
 
     def current(self):
         path = self.root / SUPERVISED_GRANTS
@@ -146,7 +162,7 @@ class SupervisedWorkspacePolicy(Policy):
             if not required <= ops:
                 raise PermissionError("DENIED")
             profiles = {profile for profile in eligible & ops
-                        if execution_route(profile, project) in self.backend.routes}
+                        if self.execution_available(project, profile)}
             return repo_id, profiles
         except (OSError, ValueError, KeyError, TypeError):
             raise PermissionError("DENIED") from None
@@ -194,6 +210,17 @@ def load_supervised_workspace_policy(verifier, base_grants, *, supervised, multi
     return SupervisedWorkspacePolicy(verifier, base_grants, admin_manifest=admin_manifest)
 
 
+def default_toolchain(data, profile):
+    shared = data.get("$toolchains", {})
+    if profile in shared:
+        return shared[profile]
+    candidates = [entry[profile]["toolchain"] for name, entry in data.items()
+                  if name != "$toolchains" and "toolchain" in entry.get(profile, {})]
+    if candidates and all(choice == candidates[0] for choice in candidates):
+        return candidates[0]
+    return None
+
+
 def load_supervised_workspace_backend(policy):
     """Reuse installation toolchains; grants and QA targets remain resource-specific."""
     from .execution import WorkspaceWSL, _environment
@@ -208,17 +235,19 @@ def load_supervised_workspace_backend(policy):
     if not isinstance(data, dict) or not data:
         raise ValueError("Invalid workspace execution bindings")
     profiles_allowed = {*PROFILES, CODEX_PROFILE}
-    shared = data.pop("$toolchains", {})
+    shared = data.get("$toolchains", {})
     if not isinstance(shared, dict) or not set(shared) <= profiles_allowed:
         raise ValueError("Invalid installation toolchains")
     for config in shared.values():
         _environment(config)
-    candidates, toolchains, plans, signers = {}, {}, {}, {}
+    toolchains, plans, signers = {}, {}, {}
     required = {"workspace_prepare", "workspace_materialize", "workspace_execute"}
     # Existing owner-private toolchains describe installed tools, not grants.
     # Reuse an unambiguous configuration even if its old route is now dormant.
     # Only the live resource grants below authorize execution.
     for project, profiles in data.items():
+        if project == "$toolchains":
+            continue
         if not PROJECT.fullmatch(project) or not isinstance(profiles, dict) or not profiles or not set(profiles) <= profiles_allowed:
             raise ValueError("Invalid workspace execution profiles")
         for profile, entry in profiles.items():
@@ -226,13 +255,9 @@ def load_supervised_workspace_backend(policy):
             if not isinstance(entry, dict) or not extra <= set(entry) <= extra | {"toolchain"}:
                 raise ValueError("Invalid workspace execution binding")
             if "toolchain" in entry:
-                config = entry["toolchain"]
-                _environment(config)
-                choices = candidates.setdefault(profile, [])
-                if config not in choices:
-                    choices.append(config)
-    defaults = {profile: configs[0] for profile, configs in candidates.items() if len(configs) == 1}
-    defaults.update(shared)
+                _environment(entry["toolchain"])
+    defaults = {profile: config for profile in profiles_allowed
+                if (config := default_toolchain(data, profile)) is not None}
     for project, ops in policy.initial.items():
         for profile in profiles_allowed & ops:
             if not required <= ops:
@@ -253,7 +278,7 @@ def load_supervised_workspace_backend(policy):
                if toolchains else None)
     if _private_bytes(path, 65536) != raw:
         raise PermissionError("WORKSPACE_BINDING_CHANGED")
-    policy.execution_binding, policy.backend = raw, backend
+    policy.execution_binding, policy.backend = data, backend
     policy.installation_toolchains = defaults
     return backend
 
@@ -379,6 +404,9 @@ def authorize_request(policy, principal, request, *, execute=False, request_key=
         if normalize_changes(request["changes"]) != request["changes"]:
             raise ValueError("INVALID_WORKSPACE_CHANGES")
     if execute:
+        if (type(policy) is SupervisedWorkspacePolicy
+                and not policy.execution_available(project, request["profile"])):
+            raise PermissionError("WORKSPACE_EXECUTION_ROUTE_CHANGED")
         if (not re.fullmatch(r"[0-9a-f]{64}", request["execution_id"])
                 or request["context_id"] != request["execution_id"]):
             raise ValueError("INVALID_EXECUTION_BINDING")

@@ -254,7 +254,7 @@ def save_project_preferences(project, config, repositories, folder):
     except ValueError:
         preferences['prompt_dir'] = str(folder)
     check_sensitive(preferences)
-    print(project_local.save_config(project, preferences, expected=previous))
+    print(project_local.save_config(project, preferences, expected=previous if previous is not None else config))
     return preferences
 
 
@@ -959,7 +959,7 @@ def configure_project(project, config, args):
     else:
         data.setdefault('prompt_dir', '.project-os/prompts')
     check_sensitive(data)
-    print(project_local.save_config(project, data, expected=previous))
+    print(project_local.save_config(project, data, expected=previous if previous is not None else config))
     print('Configuración local guardada en el proyecto; las instrucciones versionadas no se han modificado.')
 
 

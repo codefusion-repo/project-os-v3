@@ -97,7 +97,7 @@ class GuidedActionsTests(unittest.TestCase):
                     lambda s: None, lambda q: next(answers), lambda a: calls.append(a) or 0)
             self.assertEqual(result, 0)
             self.assertEqual(len(calls), 2)
-            self.assertEqual(calls[1], calls[0] + ["--prepare-service", "--no-fixture"])
+            self.assertEqual(calls[1], calls[0] + ["--prepare-service"])
 
     def test_private_setup_preserves_existing_instance(self):
         with tempfile.TemporaryDirectory() as tmp:

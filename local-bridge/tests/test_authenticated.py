@@ -1592,7 +1592,7 @@ class AuthTests(unittest.TestCase):
         backend = WorkspaceWSL(toolchains, qa_plans={"demo:expo-apk-qa": {}}, infisical=policy.infisical)
         execution = state / SUPERVISED_EXECUTION
         write_private(execution, {})
-        policy.backend, policy.execution_binding = backend, execution.read_bytes()
+        policy.backend, policy.execution_binding = backend, {}
         jobs = Jobs(state, policy, workflows=("probe_check", "workspace_prepare", "workspace_execute"))
         app = build_http_app(verifier, jobs, workspace_candidate=True, workspace_backend=backend)
         headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + self.token()}
@@ -1858,6 +1858,15 @@ class AuthTests(unittest.TestCase):
                 result = call("tools/call", {"name": "health", "arguments": {}})
                 return json.loads(result["content"][0]["text"])
             self.assertTrue(health()["workspace_execution_available"])
+            self.assertTrue(policy.execution_available("demo", "expo-test"))
+            config.write_text(json.dumps({**data, "other": {"flutter-test": {
+                "toolchain": {"PATH": "/different/absolute/path"}}}}))
+            self.assertTrue(health()["workspace_execution_available"])
+            self.assertTrue(policy.execution_available("demo", "expo-test"))
+            self.assertFalse(policy.execution_available("other", "flutter-test"))
+            config.write_text(json.dumps({"demo": {"expo-test": {
+                "toolchain": {"PATH": "/different/absolute/path"}}}}))
+            self.assertFalse(policy.execution_available("demo", "expo-test"))
             config.unlink()
             self.assertFalse(health()["workspace_execution_available"])
             with self.assertRaises(PermissionError):

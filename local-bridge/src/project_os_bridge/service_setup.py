@@ -109,7 +109,8 @@ def prepare_service(root, tunnel, runtime_key):
     # Never replace existing credentials or certificates, even after failure.
     service.mkdir(mode=0o700)
     generate_tls(service)
-    runtime = {"tunnel":str(tunnel), "tunnel_id":verifier.resource.rsplit("/",1)[-1], "image":None}
+    runtime = {"tunnel": str(tunnel), "tunnel_id": verifier.resource.rsplit("/", 1)[-1],
+               "image": None, "github_projects": {}}
     write_new(service / "runtime.json", json.dumps(runtime).encode())
     write_new(service / "tunnel.yaml", b"{}\n")
     unit = render_unit(root, python)
