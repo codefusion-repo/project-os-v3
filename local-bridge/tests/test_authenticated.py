@@ -1397,13 +1397,13 @@ class AuthTests(unittest.TestCase):
         env_id = "50000000-0000-4000-8000-000000000000"
         cloud.project["environments"][0]["id"] = env_id
 
-        catalog = [cloud.project]
+        project_catalog = [cloud.project]
         def provider(req):
             if req.url.path == "/api/v1/projects" and req.method == "GET":
                 self.assertEqual(dict(req.url.params), {"type": "secret-manager", "includeRoles": "false"})
                 self.assertEqual(req.headers["Authorization"], "Bearer " + BEARER)
                 cloud.calls.append(("GET", req.url.path, dict(req.url.params), None))
-                return httpx.Response(200, json={"projects": catalog, "totalCount": len(catalog)})
+                return httpx.Response(200, json={"projects": project_catalog, "totalCount": len(project_catalog)})
             if req.url.path == FOLDERS:
                 return httpx.Response(200, json={"folders": [{"name": "test", "envId": env_id,
                     "id": "60000000-0000-4000-8000-000000000000", "parentId": "70000000-0000-4000-8000-000000000000"}]})
@@ -1473,7 +1473,7 @@ class AuthTests(unittest.TestCase):
             tool("infisical_resource_status", project_id=PROJECT, project_name="sandbox-qa", denied=True)
             tool("infisical_resource_status", project_name="sandbox-qa", environment="dev", path="/test", denied=True)
             self.assertEqual(cloud.calls, [])
-            catalog.append({**cloud.project, "id": "90000000-0000-4000-8000-000000000000", "slug": "unrelated", "name": "Unrelated"})
+            project_catalog.append({**cloud.project, "id": "90000000-0000-4000-8000-000000000000", "slug": "unrelated", "name": "Unrelated"})
             found = tool("infisical_resource_status", project_name=cloud.project["slug"])
             self.assertEqual(found, {"configured": True, "available": True, "authenticated": "verified",
                                      "authorized": "verified", "project_id": PROJECT})
@@ -1483,11 +1483,17 @@ class AuthTests(unittest.TestCase):
             missing = tool("infisical_resource_status", project_name="absent")
             self.assertEqual(missing["reason"], "INFISICAL_NOT_FOUND")
             self.assertNotIn("project_id", missing)
-            catalog[1]["name"] = cloud.project["name"]
+            project_catalog[1]["name"] = cloud.project["name"]
             ambiguous = tool("infisical_resource_status", project_name=cloud.project["name"])
             self.assertEqual(ambiguous["reason"], "INFISICAL_PROJECT_MISMATCH")
             self.assertNotIn("project_id", ambiguous)
-            catalog.pop()
+            project_catalog.pop()
+            # A stale list result must not authorize a renamed project.
+            project_catalog[0] = {**cloud.project, "name": "Old name", "slug": "old-slug"}
+            renamed = tool("infisical_resource_status", project_name="old-slug")
+            self.assertEqual(renamed["reason"], "INFISICAL_PROJECT_MISMATCH")
+            self.assertNotIn("project_id", renamed)
+            project_catalog[0] = cloud.project
             cloud.project_code = 403
             blocked_discovery = tool("infisical_resource_status", project_name=cloud.project["name"])
             self.assertEqual(blocked_discovery["authorized"], "denied")

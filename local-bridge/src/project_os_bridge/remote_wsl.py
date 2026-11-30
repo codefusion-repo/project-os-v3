@@ -286,7 +286,9 @@ class RemoteWSL:
                 if discovery:
                     resolved = client.discover_project(name)
                     current()
-                    client.project_metadata(project_id=resolved)
+                    entry = client.project_metadata(project_id=resolved)
+                    if name not in (entry.get("name"), entry.get("slug")):
+                        raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
                     result["project_id"] = resolved
                 elif metadata_only:
                     client.project_metadata()
