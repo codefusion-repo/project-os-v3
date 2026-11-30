@@ -462,14 +462,21 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                         result, clean = provider_catalog(executable, root, env, enabled)
                         if not clean:
                             raise ValueError("CODEX_PROBE_UNCERTAIN")
-                        if project is None:
-                            if jobs.policy.installation_toolchain(CODEX_PROFILE) != env:
-                                raise PermissionError("DENIED")
-                        else:
-                            current, current_root = project_checkout(runtime, jobs.policy, actor, project, expected_sha)
-                            if binding_digest(current, current_root) != binding:
-                                raise PermissionError("DENIED")
-                        check()
+                        # The child has stopped. A revoked grant or changed binding
+                        # prevents disclosure, not release of a verified clean effect.
+                        try:
+                            if project is None:
+                                if jobs.policy.installation_toolchain(CODEX_PROFILE) != env:
+                                    raise PermissionError("DENIED")
+                            else:
+                                current, current_root = project_checkout(runtime, jobs.policy, actor, project, expected_sha)
+                                if binding_digest(current, current_root) != binding:
+                                    raise PermissionError("DENIED")
+                            check()
+                        except (OSError, ValueError, TypeError):
+                            jobs.finish(effect_id, "BLOCKED", {"reason": "AUTHORIZATION_OR_BINDING_CHANGED"},
+                                        fixture_absent=True, fixture_context=binding)
+                            raise PermissionError("DENIED") from None
                         with jobs.transaction() as conn:
                             conn.execute("UPDATE fixture_effects SET resolved_at=? WHERE job_id=? AND token=? AND resolved_at IS NULL", (now(), effect_id, effect_token))
                             jobs.transition(conn, effect_id, "RUNNING", "SUCCEEDED")

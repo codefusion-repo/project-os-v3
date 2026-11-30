@@ -157,20 +157,23 @@ class DiagnosticsTests(unittest.TestCase):
         jobs = Jobs(self.state, Policy([("user_fixture", "submit", "disposable")]))
         own = jobs.submit("user_fixture", "disposable", "probe_check", "probe")
         with jobs.transaction() as conn:
-            for job_id, actor, resource in (("workspace-own", "user_fixture", "workspace"),
-                                            ("workspace-other", "user_other", "workspace")):
+            for job_id, actor, resource, workflow in (
+                    ("workspace-own", "user_fixture", "workspace", "workspace_execute"),
+                    ("workspace-other", "user_other", "workspace", "workspace_execute"),
+                    ("catalog-own", "user_fixture", "remote-wsl", "codex_capabilities"),
+                    ("catalog-other", "user_other", "remote-wsl", "codex_capabilities")):
                 conn.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)",
-                             (job_id, actor, resource, "workspace_execute", job_id,
+                             (job_id, actor, resource, workflow, job_id,
                               "RUNNING", None, "stamp", "stamp"))
                 conn.execute("INSERT INTO fixture_effects(job_id,token,context_id) VALUES(?,?,?)",
                              (job_id, "token", "context"))
         before = jobs.db.read_bytes()
         result = self.diagnostics.jobs()
         self.assertEqual(result["counts"]["QUEUED"], 1)
-        self.assertEqual(result["counts"]["RUNNING"], 1)
-        self.assertEqual(result["unresolved_effects"], 1)
+        self.assertEqual(result["counts"]["RUNNING"], 2)
+        self.assertEqual(result["unresolved_effects"], 2)
         self.assertEqual(jobs.db.read_bytes(), before)
-        for private in (own, "workspace-own", "workspace-other", "user_fixture", "user_other"):
+        for private in (own, "workspace-own", "workspace-other", "catalog-own", "catalog-other", "user_fixture", "user_other"):
             self.assertNotIn(private, json.dumps(result))
 
     def test_audit_aggregates_without_raw_records(self):

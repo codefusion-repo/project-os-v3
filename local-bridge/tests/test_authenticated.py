@@ -1473,7 +1473,17 @@ class AuthTests(unittest.TestCase):
             write_private(state / MANIFEST, {"script_sha256": SOURCE_SHA256, "projects": {}})
             tool("infisical_resource_status", **target, denied=True)
             self.assertTrue(tool("remote_wsl_status")["authorized"])
-            (state / MANIFEST).unlink()
+            def revoke_during_catalog(*args):
+                (state / MANIFEST).unlink()
+                return {"capacity": "available"}, True
+
+            with patch("shutil.which", return_value="/usr/bin/codex"), patch(
+                    "project_os_bridge.codex_provider.provider_catalog", side_effect=revoke_during_catalog):
+                tool("codex_capabilities", denied=True)
+            self.assertEqual(jobs.pending_effects(), [])
+            with jobs.transaction() as conn:
+                blocked = conn.execute("SELECT count(*) FROM jobs WHERE workflow='codex_capabilities' AND state='BLOCKED'").fetchone()[0]
+            self.assertEqual(blocked, 1)
             self.assertFalse(tool("health")["remote_wsl_authorized"])
             tool("remote_wsl_status", denied=True)
             tool("codex_capabilities", denied=True)
