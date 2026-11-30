@@ -1326,6 +1326,7 @@ class AuthTests(unittest.TestCase):
             self.assertTrue(tool("infisical_project", action="delete").get("isError"))
             self.assertEqual(cloud.calls, [])
             self.assertEqual(payload("infisical_context")["private_names"], ["APP_TEST_TOKEN"])
+            self.assertEqual(payload("infisical_project", project="DEMO", action="enroll")["project"], "demo")
             self.assertEqual(payload("infisical_project", action="enroll")["status"], "verified")
             self.assertEqual(payload("infisical_set_public", name=PUBLIC_KEY, value="synthetic-public"),
                              {"project": "demo", "status": "updated"})
@@ -1336,11 +1337,21 @@ class AuthTests(unittest.TestCase):
             for expected in ("created", "present"):
                 self.assertEqual(payload("infisical_set_public", **new_key, profile="expo-apk-qa")["status"], expected)
             seen = len(cloud.calls)
+            runtime_path = service / "runtime.json"
+            runtime = json.loads(runtime_path.read_text())
+            runtime["github_projects"]["DEMO"] = dict(runtime["github_projects"]["demo"])
+            write_private(runtime_path, runtime)
+            self.assertEqual(payload("infisical_project", action="enroll")["reason"], "INFISICAL_DENIED")
+            self.assertEqual(payload("infisical_project", project="DEMO", action="enroll")["reason"], "INFISICAL_DENIED")
+            self.assertEqual(len(cloud.calls), seen)
+            del runtime["github_projects"]["DEMO"]
+            write_private(runtime_path, runtime)
             write_private(flag, {"demo": grants[:-1]})
             self.assertEqual(payload("infisical_set_public", **new_key, profile="expo-apk-qa")["reason"],
                              "INFISICAL_DENIED")
             write_private(flag, {"demo": [ENROLL, CREATE]})
             self.assertEqual(payload("infisical_context")["reason"], "INFISICAL_DENIED")
+            self.assertEqual(payload("infisical_context", project="DEMO")["reason"], "INFISICAL_DENIED")
             self.assertEqual(payload("infisical_project", action="create")["reason"], "INFISICAL_DENIED")
             self.assertEqual(payload("infisical_set_public", name=PUBLIC_KEY,
                                      value="synthetic-public")["reason"], "INFISICAL_DENIED")

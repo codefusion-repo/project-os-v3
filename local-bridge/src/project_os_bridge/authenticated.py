@@ -300,39 +300,44 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                 def check():
                     if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
                         raise PermissionError("DENIED")
-                    jobs.policy.require(actor, operation, project)
+                    if jobs.policy.canonical_project(project) != canonical:
+                        raise PermissionError("DENIED")
+                    jobs.policy.require(actor, operation, canonical)
                     if profile in PUBLIC_PROFILES:
-                        jobs.policy.require(actor, profile, project)
+                        jobs.policy.require(actor, profile, canonical)
 
                 def invoke():
                     try:
+                        nonlocal canonical
+                        canonical = jobs.policy.canonical_project(project)
                         check()
-                        return perform(jobs.policy.infisical, check)
+                        return perform(jobs.policy.infisical, canonical, check)
                     except PermissionError:
                         return denied
                     except InfisicalError as exc:
                         return {"status": "blocked", **exc.evidence()}
 
+                canonical = None
                 return await asyncio.to_thread(invoke)
 
             @mcp.tool(annotations=cloud_read)
             async def infisical_context(project: StrictStr) -> dict:
                 """Verify the bound dev/QA project and environment and list variable names only."""
-                return await infisical_request(project, READ, lambda bindings, check: bindings.inspect(project, check))
+                return await infisical_request(project, READ, lambda bindings, canonical, check: bindings.inspect(canonical, check))
 
             @mcp.tool(annotations=cloud_write)
             async def infisical_project(project: StrictStr, action: Literal["enroll", "create"]) -> dict:
                 """Verify an approved enrollment or create the privately reserved dev/QA project."""
                 if action == "create":
-                    return await infisical_request(project, CREATE, lambda bindings, check: bindings.create(project, check))
-                return await infisical_request(project, ENROLL, lambda bindings, check: bindings.inspect(project, check, names=False))
+                    return await infisical_request(project, CREATE, lambda bindings, canonical, check: bindings.create(canonical, check))
+                return await infisical_request(project, ENROLL, lambda bindings, canonical, check: bindings.inspect(canonical, check, names=False))
 
             @mcp.tool(annotations=cloud_write)
             async def infisical_set_public(project: StrictStr, name: StrictStr, value: StrictStr,
                                            profile: StrictStr | None = None) -> dict:
                 """Set a legacy public variable, or create a new public name for an enrolled build profile."""
                 return await infisical_request(
-                    project, WRITE, lambda bindings, check: bindings.write_public(project, name, value, check, profile=profile),
+                    project, WRITE, lambda bindings, canonical, check: bindings.write_public(canonical, name, value, check, profile=profile),
                     profile=profile)
 
         if supervised_workspace and workspace_backend is not None:

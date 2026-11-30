@@ -95,6 +95,19 @@ class SupervisedWorkspacePolicy(Policy):
         except PermissionError:
             return False
 
+    def canonical_project(self, project):
+        """Resolve only a unique, unchanged entry in the live trusted registry."""
+        if not isinstance(project, str) or not PROJECT.fullmatch(project):
+            raise PermissionError("DENIED")
+        try:
+            entries = registry_entries(self.runtime)
+            matches = [name for name in entries if name.casefold() == project.casefold()]
+            if len(matches) != 1 or entries[matches[0]] != self.initial_entries.get(matches[0]):
+                raise PermissionError("DENIED")
+            return matches[0]
+        except (OSError, ValueError, TypeError):
+            raise PermissionError("DENIED") from None
+
     def require(self, principal, operation, resource):
         if resource == "workspace" or operation in WORKSPACE_OPS:
             if principal != self.verifier.subject or not self.verifier.enabled():
