@@ -236,8 +236,9 @@ class RemoteWSL:
         current()
         return result
 
-    def require(self, actor, project=None, *, script=False, enroll_infisical=False):
-        if actor != self.policy.verifier.subject or not self.policy.verifier.enabled():
+    def require(self, actor, project=None, *, script=False, enroll_infisical=False, diagnostic=False):
+        if (actor != self.policy.verifier.subject or not self.policy.verifier.enabled()
+                or (diagnostic and (script or enroll_infisical))):
             raise PermissionError("DENIED")
         try:
             current = read_manifest(self.path)
@@ -249,14 +250,18 @@ class RemoteWSL:
                 return current
             if private_bytes(self.policy.root / FLAG, 0) != b"":
                 raise PermissionError("DENIED")
-            if project != self.policy.canonical_project(project):
-                raise PermissionError("DENIED")
             entries = registry_entries(self.policy.runtime)
+            if diagnostic:
+                if (not PROJECT.fullmatch(project) or
+                        sum(alias.casefold() == project.casefold() for alias in entries) != 1):
+                    raise PermissionError("DENIED")
+            elif project != self.policy.canonical_project(project):
+                raise PermissionError("DENIED")
             entry = entries[project]
             if sum(other["repository_id"] == entry["repository_id"] for other in entries.values()) != 1:
                 raise PermissionError("DENIED")
             ops = self.policy.initial.get(project, frozenset()) & self.policy.current().get(project, frozenset())
-            if not ops:
+            if not diagnostic and not ops:
                 raise PermissionError("DENIED")
             plan = {"entry": entry, "grants": sorted(ops)}
             if enroll_infisical:
@@ -438,12 +443,22 @@ class RemoteWSL:
             if job_id is not None:
                 raise PermissionError("DENIED")
             return self.instance_status(actor)
-        project = self.resolve(actor, project)
-        plan = self.require(actor, project)
+        self.require(actor)
+        try:
+            if not isinstance(project, str) or not PROJECT.fullmatch(project):
+                raise PermissionError("DENIED")
+            aliases = [alias for alias in registry_entries(self.policy.runtime)
+                       if alias.casefold() == project.casefold()]
+            if len(aliases) != 1:
+                raise PermissionError("DENIED")
+            project = aliases[0]
+        except (OSError, ValueError, TypeError):
+            raise PermissionError("DENIED") from None
+        plan = self.require(actor, project, diagnostic=True)
 
         def current():
             check()
-            if self.require(actor, project) != plan:
+            if self.require(actor, project, diagnostic=True) != plan:
                 raise PermissionError("DENIED")
 
         result = observe(self, jobs, actor, project, plan, current, job_id=job_id)

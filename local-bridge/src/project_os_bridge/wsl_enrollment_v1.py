@@ -185,9 +185,11 @@ def infisical_status(admin, actor, project, check):
 
 def observe(admin, jobs, actor, project, plan, check, *, job_id=None):
     check()
-    result = {"project": project, "git": git_status(),
-              "repository": repository(admin, actor, project, plan, check),
-              "workspace": profiles(admin, actor, project, plan)}
+    observed_repository = repository(admin, actor, project, plan, check)
+    result = {"project": project, "git": git_status(), "repository": observed_repository}
+    if not observed_repository["identity_verified"]:
+        return result
+    result["workspace"] = profiles(admin, actor, project, plan)
     if READ in plan["grants"]:
         try:
             result["infisical"] = infisical_status(admin, actor, project, check)

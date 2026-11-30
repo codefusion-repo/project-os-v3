@@ -280,6 +280,32 @@ class RemoteWSLTests(unittest.TestCase):
             self.submit("revoked", continue_from=first)
         self.assertNotIn(PROJECT, json.loads(grants.read_text()))
 
+    def test_diagnostic_uses_existing_repository_read_authority_without_workspace_grant(self):
+        grants = self.state / SUPERVISED_GRANTS
+        write_private(grants, {"other": ["workspace_prepare"]})
+        before = grants.read_bytes()
+        with patch("project_os_bridge.github.GitHubReader._request", return_value={
+                   "complete": True, "data": {"id": 9, "full_name": "example/demo"}}):
+            observed = self.admin.status(self.jobs, ACTOR, "demo", lambda: None)
+        self.assertTrue(observed["repository"]["github"]["verified"])
+        self.assertEqual(observed["workspace"]["effective_grants"], [])
+        self.assertNotIn("infisical", observed)
+        with self.assertRaises(PermissionError):
+            self.admin.preview(ACTOR, PROJECT, "no-write")
+        self.assertEqual(before, grants.read_bytes())
+        (self.state / FLAG).unlink()
+        with self.assertRaises(PermissionError):
+            self.admin.status(self.jobs, ACTOR, PROJECT, lambda: None)
+
+    def test_duplicate_repository_identity_is_denied(self):
+        data = json.loads(self.runtime.read_text())
+        data["github_projects"]["duplicate"] = dict(data["github_projects"][PROJECT])
+        write_private(self.runtime, data)
+        with self.assertRaises(PermissionError):
+            self.admin.preview(ACTOR, PROJECT, "duplicate")
+        with self.assertRaises(PermissionError):
+            self.admin.status(self.jobs, ACTOR, PROJECT, lambda: None)
+
     def test_scope_never_backfills_prior_events_or_replays_receipts(self):
         job_id = self.submit()
         self.run_worker()
