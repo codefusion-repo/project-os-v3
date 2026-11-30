@@ -1135,7 +1135,8 @@ def serve_with_worker(server, jobs, verifier, *, readiness=None, workspace_backe
     if maintenance is not None or type(jobs.policy) is SupervisedWorkspacePolicy:
         from .notifications import NotificationSender
         notifications = NotificationSender(jobs, verifier.subject,
-                                           lambda: verifier.enabled() and not stopping())
+                                           lambda: verifier.enabled() and not stopping(),
+                                           delivery_link=delivery_worker.notification_link if delivery_worker is not None else None)
 
     def worker():
         try:

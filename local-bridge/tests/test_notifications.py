@@ -77,6 +77,51 @@ class NotificationTests(unittest.TestCase):
         self.assertNotIn("<script>", body["html"])
         self.assertIn("Project OS", body["text"])
 
+    def test_delivery_link_is_conditional_and_terminal_receipts_are_unchanged(self):
+        link = "https://drive.google.com/file/d/remote/view"
+        self.item.update(operation="qa-delivery", identity="delivery/" + self.item["id"] + "/1")
+        self.sender.delivery_link = Mock(return_value=link)
+        self.sender.tick()
+        payload = self.transport.call_args.args[2]
+        self.assertIn('href="' + link + '"', payload["html"])
+        self.assertIn("Descargar APK: " + link, payload["text"])
+        self.sender.delivery_link.assert_called_once()
+        self.now += 10
+        self.sender.tick()
+        self.transport.assert_called_once()
+        self.sender.delivery_link.assert_called_once()
+        for candidate in ("https://evil.invalid/file/d/remote/view", link + "?token=x"):
+            self.assertNotIn("Descargar APK", email_body(self.item, self.cfg["from"],
+                "operator@example.test", drive_link=candidate)["html"])
+        for state in ("FAILED", "BLOCKED", "INTERRUPTED"):
+            self.assertNotIn(link, email_body({**self.item, "state": state}, self.cfg["from"],
+                "operator@example.test", drive_link=link)["text"])
+
+    def test_delivery_link_failure_and_legacy_retry_keep_plain_payload(self):
+        self.item.update(operation="qa-delivery", identity="delivery/" + self.item["id"] + "/1")
+        self.transport.return_value = ("RETRY", None, 60)
+        self.sender.delivery_link = Mock(side_effect=PermissionError("not owner"))
+        self.sender.tick()
+        self.assertNotIn("Descargar APK", self.transport.call_args.args[2]["html"])
+        self.now += 61
+        self.sender.delivery_link.side_effect = None
+        self.sender.delivery_link.return_value = "https://drive.google.com/file/d/remote/view"
+        self.sender.tick()
+        self.assertEqual(self.transport.call_args_list[0], self.transport.call_args_list[1])
+        self.sender.delivery_link.assert_called_once()
+
+    def test_revoked_link_never_retries_different_payload(self):
+        self.item.update(operation="qa-delivery", identity="delivery/" + self.item["id"] + "/1")
+        self.transport.return_value = ("RETRY", None, 60)
+        self.sender.delivery_link = Mock(return_value="https://drive.google.com/file/d/remote/view")
+        self.sender.tick()
+        self.now += 61
+        self.sender.delivery_link.side_effect = PermissionError("revoked")
+        self.sender.tick()
+        self.transport.assert_called_once()
+        with self.jobs.transaction() as c:
+            self.assertEqual(c.execute("SELECT state FROM notification_receipts").fetchone()[0], "UNCERTAIN")
+
     def test_invalid_config_is_optional(self):
         self.path.chmod(0o644)
         with self.assertRaises(PermissionError):

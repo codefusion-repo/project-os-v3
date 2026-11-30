@@ -149,6 +149,73 @@ class SupervisedDriveDelivery:
         check_session()
         return reply
 
+    def notification_link(self, actor, item, recipient, *, check_session):
+        """Resolve only the current successful delivery from its durable signed receipt.
+        No upload, permission change, folder creation or APK download.
+        """
+        check_session()
+        job_id, project = item["id"], item["project"]
+        evidence = self.jobs.evidence(actor, job_id)
+        result = evidence["result"]
+        request = result["qa_delivery_request"]
+        target = request["target"]
+        outcome = result["qa_delivery"]
+        finalization = result["qa_finalization"]
+        receipt = finalization["receipt"]
+        artifact = receipt["artifact"]
+        latest = result["qa_delivery_events"][-1]
+        head, pr, repository_id = (target[k] for k in ("head", "pr", "repository_id"))
+        if (item["operation"] != "qa-delivery" or item["state"] != "SUCCEEDED"
+                or latest["state"] != "SUCCEEDED" or item["identity"] != f"delivery/{job_id}/{latest['sequence']}"
+                or evidence["state"] != "SUCCEEDED" or request["state"] != "SUCCEEDED"
+                or outcome["state"] != "SUCCEEDED" or target["project"] != project
+                or finalization["state"] != "SUCCEEDED" or receipt["signature_verified"] is not True
+                or receipt["job_id"] != job_id or receipt["head"] != head
+                or receipt["repository_id"] != repository_id
+                or receipt["workspace_sha256"] != result["workspace_sha256"]
+                or result["head"] != head or result["repository_id"] != repository_id
+                or artifact["kind"] != "apk" or artifact["artifact"] != "app-qa.apk"
+                or type(artifact["size"]) is not int or not 0 < artifact["size"] <= 256 * 1024 * 1024
+                or not re.fullmatch(r"[0-9a-f]{64}", artifact["sha256"])
+                or outcome["artifact"] != artifact):
+            raise PermissionError("QA_NOTIFICATION_EVIDENCE_UNAVAILABLE")
+        properties = {"job_id": job_id, "repo_id": str(repository_id), "head": head,
+                      "snapshot": receipt["workspace_sha256"], "sha256": artifact["sha256"], "pr": str(pr)}
+        file_id = drive_id(outcome["file_id"])
+        expected_url = "https://drive.google.com/file/d/" + file_id + "/view"
+        if (outcome["properties"] != properties or outcome["remote"] != {
+                "file_id": file_id, "sha256": artifact["sha256"], "size": artifact["size"], "url": expected_url}):
+            raise PermissionError("QA_NOTIFICATION_EVIDENCE_UNAVAILABLE")
+        raw, folder, owner = self._binding()
+
+        def check():
+            check_session()
+            if (self._binding() != (raw, folder, owner)
+                    or self._target(actor, job_id, project, head, pr, check_session=check_session) != target):
+                raise PermissionError("QA_DELIVERY_TARGET_CHANGED")
+
+        check()
+        # Existing status contract verifies the live private PR, target and delivery.
+        verified = self.status(actor, job_id, project, head, pr, check_session=check_session)
+        if (verified["state"] != "SUCCEEDED" or verified["artifact"] != artifact
+                or verified["remote"] != outcome["remote"]):
+            raise PermissionError("QA_NOTIFICATION_EVIDENCE_UNAVAILABLE")
+        job_input = require_workspace_job(self.jobs, actor, job_id, allow_execute=True)
+        publisher = DrivePublisher(self.root / "credentials.json", folder, owner,
+                                   check_access=check, timeout=3)
+        try:
+            if "delivery_target" in job_input:
+                publisher.select_project_folder(project, repository_id, read_only=True)
+            if publisher.binding != outcome["binding"]:
+                raise PermissionError("QA_DELIVERY_BINDING_CHANGED")
+            link = publisher.notification_link(file_id, artifact, properties, recipient)
+            check()
+            if link != expected_url or self.jobs.evidence(actor, job_id) != evidence:
+                raise PermissionError("QA_NOTIFICATION_EVIDENCE_UNAVAILABLE")
+            return link
+        finally:
+            publisher.close()
+
     def run_queued(self, actor, job_id, target, *, check_session, reconcile_only=False):
         project, head, pr = (target[key] for key in ("project", "head", "pr"))
         def check():
