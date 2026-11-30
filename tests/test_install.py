@@ -88,14 +88,15 @@ class Installer(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             kit = install_fixture(root)
-            (kit / '.venv').mkdir()  # Unknown environment must remain untouched.
-            (kit / '.venv' / 'keep').write_text('keep')
+            wheels = root / 'wheels'
+            wheels.mkdir()
+            wheel(wheels)
             project = root / 'project'
             project.mkdir()
             (project / 'AGENTS.md').write_text('pinned version\n')
             (project / '.project-os').mkdir()
             (project / '.project-os' / 'prompt').write_text('private fixture\n')
-            env = dict(os.environ, HOME=str(root), **transport(root))
+            env = dict(os.environ, HOME=str(root), PIP_NO_INDEX='1', PIP_FIND_LINKS=wheels.as_uri(), **transport(root))
             run = lambda: subprocess.run([str(kit / 'install.sh')], cwd=root, env=env, text=True, capture_output=True)
             first = run()
             self.assertEqual(first.returncode, 0, first.stderr)
@@ -118,7 +119,6 @@ class Installer(unittest.TestCase):
             self.assertEqual(updated.returncode, 0, updated.stderr)
             self.assertEqual(subprocess.check_output(['git', '-C', str(kit), 'rev-parse', 'HEAD'], text=True).strip(), expected)
             self.assertEqual(launcher.read_bytes(), previous)
-            self.assertEqual((kit / '.venv/keep').read_text(), 'keep')
             self.assertEqual((project / 'AGENTS.md').read_text(), 'pinned version\n')
             self.assertEqual((project / '.project-os/prompt').read_text(), 'private fixture\n')
             (kit / 'version.txt').write_text('local changes\n')
@@ -156,7 +156,7 @@ class Installer(unittest.TestCase):
             bindir = root / 'bin'
             rc = root / '.bashrc'
             rc.write_text('sentinel\n')
-            env = dict(os.environ, HOME=str(root), PROJECT_OS_BIN_DIR=str(bindir), PIP_NO_INDEX='1', PIP_FIND_LINKS=str(wheels), **transport(root))
+            env = dict(os.environ, HOME=str(root), PROJECT_OS_BIN_DIR=str(bindir), PIP_NO_INDEX='1', PIP_FIND_LINKS=wheels.as_uri(), **transport(root))
             for _ in range(2):
                 result = subprocess.run([str(kit / 'install.sh')], env=env, cwd=root, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -179,22 +179,16 @@ class Installer(unittest.TestCase):
                                     env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_missing_dependency_falls_back_and_preserves_foreign_files(self):
+    def test_missing_dependency_fails_without_launcher(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             kit = install_fixture(root)
             bindir = root / 'bin'
             env = dict(os.environ, HOME=str(root), PROJECT_OS_BIN_DIR=str(bindir), PIP_NO_INDEX='1', PIP_FIND_LINKS=str(root / 'missing'), **transport(root))
             result = subprocess.run([str(kit / 'install.sh')], env=env, cwd=root, text=True, capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn('Python estándar', result.stderr)
-            launch = bindir / 'project-os-v3'
-            result = subprocess.run([str(launch), '--help'], env=env, cwd='/', text=True, capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            launch.write_text('foreign')
-            result = subprocess.run([str(kit / 'install.sh')], env=env, cwd=root, text=True, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(launch.read_text(), 'foreign')
+            self.assertIn('dependencia requerida', result.stderr)
+            self.assertFalse((bindir / 'project-os-v3').exists())
 
     def test_launcher_symlink_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -221,7 +215,7 @@ class Installer(unittest.TestCase):
             binary.chmod(0o755)
             env = dict(os.environ, HOME=str(root), PROJECT_OS_BIN_DIR=str(root / 'bin'), **transport(root))
             result = subprocess.run([str(kit / 'install.sh')], env=env, cwd=root, text=True, capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotEqual(result.returncode, 0)
             self.assertFalse(marker.exists())
             self.assertTrue(binary.exists())
 
@@ -235,14 +229,17 @@ class ReviewedInstaller(unittest.TestCase):
             root = Path(tmp)
             kit = install_fixture(root)
             sha = subprocess.check_output(["git", "-C", str(kit), "rev-parse", "HEAD"], text=True).strip()
-            env = dict(os.environ, HOME=str(root), **transport(root))
+            wheels = root / "wheels"
+            wheels.mkdir()
+            wheel(wheels)
+            env = dict(os.environ, HOME=str(root), PIP_NO_INDEX="1", PIP_FIND_LINKS=wheels.as_uri(), **transport(root))
             run = lambda *args: subprocess.run([str(kit / "install.sh"), *args], env=env, capture_output=True, text=True)
             rejected = run("0"*40)
             self.assertNotEqual(rejected.returncode, 0)
             self.assertFalse((root / ".local/bin/project-os-v3").exists())
             accepted = run(sha)
             self.assertEqual(accepted.returncode, 0, accepted.stderr)
-            self.assertFalse((kit / ".venv").exists())
+            self.assertTrue((kit / ".venv/bin/python").exists())
             self.assertTrue((root / ".local/bin/project-os-v3").is_file())
             self.assertEqual(run(sha).returncode, 0)
 
@@ -250,7 +247,10 @@ class ReviewedInstaller(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="project os rollback ") as tmp:
             root = Path(tmp)
             kit = install_fixture(root)
-            env = dict(os.environ, HOME=str(root), PROJECT_OS_BIN_DIR=str(root / "bin"), **transport(root))
+            wheels = root / "wheels"
+            wheels.mkdir()
+            wheel(wheels)
+            env = dict(os.environ, HOME=str(root), PROJECT_OS_BIN_DIR=str(root / "bin"), PIP_NO_INDEX="1", PIP_FIND_LINKS=wheels.as_uri(), **transport(root))
             def git(*args, checkout=kit):
                 return subprocess.check_output(["git", "-C", str(checkout), *args],
                                                text=True, stderr=subprocess.PIPE).strip()
@@ -263,7 +263,7 @@ class ReviewedInstaller(unittest.TestCase):
             launcher = root / "bin/project-os-v3"
             original = launcher.read_bytes()
             private = kit / ".venv" / "keep"
-            private.parent.mkdir()
+            private.parent.mkdir(exist_ok=True)
             private.write_text("preserve environment")
             project = root / "project"
             project.mkdir()

@@ -14,7 +14,7 @@ Project OS v3 reduce fricción entre una intención del PM y un resultado verifi
 ## Arquitectura y límites ratificados
 
 - Núcleo versionado: [metodología](../PROJECT_OS.md), [5 workflows](../workflows/), [9 skills](../skills/), [14 templates](../templates/), [2 adapters](../adapters/). Selector obligatorio como artefacto del producto, opcional para el agente; no ejecuta workflows. Los cinco workflows son continue, create, implement, review_for_close y release; review/close legados fueron sustituidos por la operación única.
-- [Selector](../tools/select.py) Python stdlib, interfaz enriquecida opcional prompt_toolkit, configuración privada [project_local](../tools/project_local.py), guía [provider_setup](../tools/provider_setup.py). Descubre Markdown, no catálogo paralelo. Sin servidor, DB o estado de ejecución en el núcleo; no importa kernel, resolver, catálogo MOS, código ni historia de v2.
+- [Selector](../tools/select.py) Python, interfaz interactiva con prompt_toolkit obligatorio, configuración privada [project_local](../tools/project_local.py), guía [provider_setup](../tools/provider_setup.py). Descubre Markdown, no catálogo paralelo. Sin servidor, DB o estado de ejecución en el núcleo; no importa kernel, resolver, catálogo MOS, código ni historia de v2.
 - Una instalación central por dispositivo, proyectos separados, AGENTS.md principal por repositorio con SHA canónico; sin copiar kit, perfiles centrales ni repositorio principal en workspace.
 - GitHub es la trazabilidad viva; un issue/PR por outcome, no unidades artificiales. Los templates se aplican obligatoriamente a artefactos GitHub y el historial no se reescribe.
 - [Local Bridge](../local-bridge/MVP.md) es un proveedor opcional, autenticado, de trabajos locales tipados y acotados, no un motor de coordinación. Su SQLite privado conserva jobs, no reemplaza GitHub. El conector GitHub actúa independientemente y ninguno hereda permisos del otro.
@@ -33,9 +33,9 @@ El selector comienza por buscar/seleccionar workflow, Enter usa continue; si no 
 
 ## Instalación, proveedores y actualización
 
-Requisitos del selector: Linux/WSL, Git y Python 3.9+. [Inicio rápido](../README.md#instalar-y-actualizar). La instalación normal parte de main integrado, no refs de PR; inspeccionar código antes de ejecutar. install.sh verifica origen, ownership, checkout limpio y fast-forward; no sudo, autoupdate silencioso ni cambios de shell config. Launcher en ~/.local/bin, entorno aislado opcional y fallback stdlib. Repetir el instalador desde el mismo checkout central actualiza explícitamente; no modifica preferencias ni SHA de proyectos. Si falla red, origen, divergencia o protección, conservar datos y diagnosticar sin reset/clean destructivo.
+Requisitos del selector: Linux/WSL, Git y Python 3.9+. [Inicio rápido](../README.md#instalar-y-actualizar). La instalación normal parte de main integrado, no refs de PR; inspeccionar código antes de ejecutar. install.sh verifica origen, ownership, checkout limpio y fast-forward; no sudo, autoupdate silencioso ni cambios de shell config. Launcher en ~/.local/bin, entorno aislado con prompt_toolkit obligatorio. Repetir el instalador desde el mismo checkout central actualiza explícitamente; no modifica preferencias ni SHA de proyectos. Si falla red, origen, divergencia o protección, conservar datos y diagnosticar sin reset/clean destructivo.
 
-Para setup revisado, definir REVIEWED_SHA como SHA completo previamente autorizado y usar `./install.sh "$REVIEWED_SHA" both` desde WSL. Rechaza deriva de main; usa Python estándar y no descarga prompt_toolkit. Modos terminal, chatgpt, both; sin TTY la guía solo comprueba versiones, con TTY ofrece auth GitHub CLI y Bridge por SHA con consentimiento independiente. Los comandos no prueban conexión, permisos ni aislamiento. El wrapper PowerShell y sus pruebas exclusivas se retiraron; se conserva el CI Linux y los controles materiales de seguridad y activación.
+Para setup revisado, definir REVIEWED_SHA como SHA completo previamente autorizado y usar `./install.sh "$REVIEWED_SHA" both` desde WSL. Rechaza deriva de main; instala o reutiliza prompt_toolkit fijado en el entorno aislado. Modos terminal, chatgpt, both; sin TTY la guía solo comprueba versiones, con TTY ofrece auth GitHub CLI y Bridge por SHA con consentimiento independiente. Los comandos no prueban conexión, permisos ni aislamiento. El wrapper PowerShell y sus pruebas exclusivas se retiraron; se conserva el CI Linux y los controles materiales de seguridad y activación.
 
 Ver [instalación Bridge](../local-bridge/README.md), [WorkOS](../local-bridge/WORKOS.md) y [WSL](../local-bridge/WSL-VALIDATION.md). Tras instalación opcional exitosa se ofrece nueva instancia privada y preparación HTTPS/túnel sin activar servicio; la clave runtime se introduce solo en terminal privado. Verifica health autenticado desde el conector sin pegar tokens.
 
@@ -43,7 +43,7 @@ Ante interrupción comprobar HEAD, git status, launcher y entornos. No reutiliza
 
 ### Rollback temporal del selector central
 
-Solo para el checkout central limpio, con launcher revisado de Python estándar y sin operaciones concurrentes. Comprueba el origen canónico, ownership, estado y ambos SHA completos previamente revisados. No modifica main, no reinstala Bridge, no migra instancias ni cambia versiones fijadas de proyectos. Si alguna comprobación falla, detente.
+Solo para el checkout central limpio, con launcher revisado del entorno aislado y sin operaciones concurrentes. Comprueba el origen canónico, ownership, estado y ambos SHA completos previamente revisados. No modifica main, no reinstala Bridge, no migra instancias ni cambia versiones fijadas de proyectos. Si alguna comprobación falla, detente.
 
 ```bash
 (

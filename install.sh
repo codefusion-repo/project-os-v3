@@ -108,26 +108,21 @@ TARGET=$(git -C "$KIT_DIR" rev-parse --verify 'FETCH_HEAD^{commit}')
 git -C "$KIT_DIR" merge-base --is-ancestor HEAD "$TARGET" || { printf '%s\n' 'main no avanza limpiamente; se conserva la instalación anterior.' >&2; exit 1; }
 git -C "$KIT_DIR" merge --ff-only "$TARGET" || { printf '%s\n' 'No se pudo actualizar; revisa el checkout central.' >&2; exit 1; }
 [ "$(git -C "$KIT_DIR" rev-parse HEAD)" = "$TARGET" ] || { printf '%s\n' 'No se pudo verificar la versión instalada.' >&2; exit 1; }
-PYTHON=python3
-if [ -n "$REVIEWED" ]; then
-    printf '%s\n' 'Modo revisado: Python estándar; entorno opcional existente preservado.'
-elif [ -L "$KIT_DIR/.venv" ]; then
-    printf '%s\n' 'El entorno .venv es un enlace; se conserva y se usa Python estándar.' >&2
-elif [ -f "$KIT_DIR/.venv/.project-os-v3" ] && [ ! -L "$KIT_DIR/.venv/.project-os-v3" ] && [ "$(cat "$KIT_DIR/.venv/.project-os-v3")" = 'project-os-v3 isolated environment' ] && [ -x "$KIT_DIR/.venv/bin/python" ] && "$KIT_DIR/.venv/bin/python" -c 'import prompt_toolkit' >/dev/null 2>&1; then
-    PYTHON=$KIT_DIR/.venv/bin/python
+# Both reviewed and ordinary installations require the same pinned UI runtime.
+PYTHON=$KIT_DIR/.venv/bin/python
+if [ -L "$KIT_DIR/.venv" ]; then
+    printf '%s\n' 'El entorno .venv es un enlace; se conserva. Repara la instalación.' >&2; exit 1
 elif [ -e "$KIT_DIR/.venv" ]; then
-    printf '%s\n' 'El entorno .venv existente no es utilizable; se conserva y se usa Python estándar.' >&2
+    if [ ! -f "$KIT_DIR/.venv/.project-os-v3" ] || [ -L "$KIT_DIR/.venv/.project-os-v3" ] || [ "$(cat "$KIT_DIR/.venv/.project-os-v3")" != 'project-os-v3 isolated environment' ] || [ ! -x "$PYTHON" ] || ! "$PYTHON" -I -c 'import importlib.metadata as m; import prompt_toolkit; assert m.version("prompt_toolkit") == "3.0.53"' >/dev/null 2>&1; then
+        printf '%s\n' 'Entorno existente incompleto o incompatible; se conserva. Repara la instalación.' >&2; exit 1
+    fi
 else
     TEMP_VENV=$(mktemp -d "$KIT_DIR/.venv-install.XXXXXXXX")
-    if python3 -m venv "$TEMP_VENV" && "$TEMP_VENV/bin/python" -m pip install 'prompt_toolkit==3.0.53'; then
-        # The temporary path is newly created by this invocation. venv executables are
-        # invoked via Python, avoiding assumptions about pip entrypoint shebangs.
+    if python3 -m venv "$TEMP_VENV" && "$TEMP_VENV/bin/python" -I -m pip install 'prompt_toolkit==3.0.53' && "$TEMP_VENV/bin/python" -I -c 'import importlib.metadata as m; import prompt_toolkit; assert m.version("prompt_toolkit") == "3.0.53"'; then
         printf '%s\n' 'project-os-v3 isolated environment' > "$TEMP_VENV/.project-os-v3"
         mv -- "$TEMP_VENV" "$KIT_DIR/.venv"
-        PYTHON=$KIT_DIR/.venv/bin/python
-        printf '%s\n' 'Entorno enriquecido instalado.'
     else
-        printf '%s\n' "Falló la dependencia opcional; se conserva $TEMP_VENV y se usa Python estándar." >&2
+        printf '%s\n' "Falló la dependencia requerida; entorno parcial conservado en $TEMP_VENV." >&2; exit 1
     fi
 fi
 TEMP_LAUNCHER=$(mktemp "$BIN_DIR/.project-os-v3.XXXXXXXX")

@@ -697,8 +697,8 @@ def preview(operation, content, folder):
 
 
 def interactive(operations, skills, templates, folder, repositories, project=None, config=None):
-    if sys.stdin.isatty() and terminal_prompt is None and not prepare_terminal():
-        print('Este Python no dispone de edición segura de terminal; usa los flags del CLI para texto multilínea.', file=sys.stderr)
+    if terminal_prompt is None:
+        print('Falta prompt_toolkit; repara la instalación antes de usar la interfaz interactiva.', file=sys.stderr)
         return 1
     operation, last_path = 'continue', None
     anonymous = uuid.uuid4().bytes
