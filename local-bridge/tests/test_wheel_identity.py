@@ -1,5 +1,7 @@
 import hashlib
 import importlib.util
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +12,12 @@ spec.loader.exec_module(module)
 
 
 class WheelIdentityTests(unittest.TestCase):
+    def test_single_wheel_cli_reports_exact_identity(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "project.whl").write_bytes(b"wheel")
+            result = subprocess.check_output([sys.executable, "-I", spec.origin, d], text=True)
+            self.assertEqual(result, f"PROJECT_WHEEL_IDENTITY project.whl {hashlib.sha256(b'wheel').hexdigest()}\n")
+
     def test_identical_bytes(self):
         with tempfile.TemporaryDirectory() as d:
             a, b = Path(d)/"a", Path(d)/"b"

@@ -21,8 +21,14 @@ class MaintenanceTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve() / "instance"
-        self.kit = Path(tmp.name).resolve() / "kit"
+        fixture = Path(tmp.name).resolve()
+        self.root = fixture / "instance"
+        self.kit = fixture / "kit"
+        # Keep real Git markers inside the fixture visible and exclude host ancestry.
+        host_markers = {parent / ".git" for parent in fixture.parents}
+        lexists = os.path.lexists
+        self.enterContext(patch.object(os.path, "lexists", side_effect=lambda path:
+            path not in host_markers and lexists(path)))
         self.service = m.Maintenance(self.root, self.kit)
         for path in (self.root, self.service.state, self.root / "service", self.kit,
                      self.kit / "local-bridge", self.service.venv):
@@ -115,6 +121,18 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(self.service.status("request-1")["diagnostic"],
                          {"step": "github_run", "code": "GITHUB_RATE_LIMIT", "exit_code": 403})
         self.assertEqual(m.receipt(self.service.venv), PREVIOUS)
+
+    def test_update_preflight_reuses_identical_ancestry_check(self):
+        self.submit()
+        m.save(self.root / "service/runtime.json", {"image": None})
+        for head in (OLD, "6" * 40):
+            with self.subTest(head=head), patch.object(self.service, "lifecycle"), \
+                    patch.object(self.service, "idle_jobs"), \
+                    patch.object(self.service, "checkout", return_value=(head, "main")), \
+                    patch.object(m, "approved_main"), patch.object(m, "git", return_value=NEW) as git:
+                self.assertEqual(self.service.preflight(self.service.current()), (head, "main"))
+                ancestors = [args[3] for args, _ in git.call_args_list if args[1] == "merge-base"]
+                self.assertEqual(ancestors, [OLD] if head == OLD else [head, OLD])
 
     def test_default_deny_and_unsafe_marker(self):
         marker = self.service.state / m.FLAG
@@ -591,6 +609,10 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(status.rollback, "restored")
         self.assertEqual(status.diagnostic, {"step": "installer_wheel_verify", "code": "COMMAND_FAILED",
                                              "exit_code": 47})
+        for stage, code in (("installer_regressions", 49), ("installer_smoke", 51)):
+            line = f"BRIDGE_DIAGNOSTIC {stage} COMMAND_FAILED {code} restored\n".encode("ascii")
+            self.assertEqual(m.coordinator_failure(line, 1).diagnostic,
+                             {"step": stage, "code": "COMMAND_FAILED", "exit_code": code})
         for invalid in (valid + valid, valid + b"x" * 1024,
                         valid.replace(b"COMMAND_FAILED", b"PRIVATE_FIXTURE_OUTPUT"),
                         valid.replace(b"47", b"1234")):

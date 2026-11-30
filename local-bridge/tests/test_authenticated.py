@@ -378,7 +378,8 @@ class AuthTests(unittest.TestCase):
                 raise
             trace.append((kind, int(status), outcome, "recorded"))
 
-        with patch.object(audit, "record", side_effect=traced):
+        with patch.object(audit, "record", side_effect=traced), \
+                patch("project_os_bridge.authenticated.installed_receipt", side_effect=FileNotFoundError):
             with TestClient(app, base_url="http://127.0.0.1:8765") as client:
                 response = client.post("/mcp", headers=headers, json=init)
                 self.assertEqual(response.status_code, 200)
@@ -991,14 +992,15 @@ class AuthTests(unittest.TestCase):
                 result = client.post("/mcp", headers=headers, json=call)
                 self.assertEqual(result.status_code, 200)
                 self.assertFalse(result.json()["result"].get("isError", False))
-                self.assertIn("receipt_observed", result.text)
-                self.assertIn(receipt["sha"], result.text)
-                self.assertIn(receipt["wheel_sha256"], result.text)
+                installation = json.loads(result.json()["result"]["content"][0]["text"])["installation"]
+                self.assertEqual(installation, {"status": "receipt_observed", **receipt})
             with patch("project_os_bridge.authenticated.installed_receipt",
                        side_effect=PermissionError("/private/fixture")):
                 result = client.post("/mcp", headers=headers, json=call)
                 self.assertEqual(result.status_code, 200)
-                self.assertIn("unavailable", result.text)
+                self.assertFalse(result.json()["result"].get("isError", False))
+                installation = json.loads(result.json()["result"]["content"][0]["text"])["installation"]
+                self.assertEqual(installation, {"status": "unavailable"})
                 self.assertNotIn("/private/fixture", result.text)
                 self.assertNotIn(receipt["wheel_sha256"], result.text)
 
@@ -1719,6 +1721,14 @@ else:
             self.assertFalse(direct["lease_held"])
             with exclusive_worker(jobs):
                 self.assertEqual(payload("submit_codex_job", **args, mode="browser")["executor"], "blocked")
+            with jobs.transaction() as conn:
+                before_count = conn.execute("SELECT count(*) FROM jobs").fetchone()[0]
+            for mode in ("auto", "codex"):
+                self.assertEqual(payload("submit_codex_job", **args, mode=mode, reasoning_effort="high"),
+                    {"executor": "blocked", "reason": "CODEX_MODEL_REQUIRED_FOR_EFFORT",
+                     "handoff_verified": False})
+            with jobs.transaction() as conn:
+                self.assertEqual(conn.execute("SELECT count(*) FROM jobs").fetchone()[0], before_count)
             first = payload("submit_codex_job", **args)
             self.assertEqual(first, payload("submit_codex_job", **{**args, "project": "DEMO"}))
             self.assertEqual(payload("submit_codex_job", **args, mode="browser")["executor"], "blocked")

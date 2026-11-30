@@ -85,7 +85,7 @@ with upgrade.checkout_guard(kit) as (guard, fd):
     assert not (guard.parent / upgrade.BACKUP).is_symlink()
 print("PUBLIC_INSTALL_TRANSACTION_PASS", "interpreter_sha256=" + host["sha256"])
 PY
-for cli in project-os-bridge project-os-bridge-http project-os-bridge-fixture project-os-bridge-init; do
+for cli in project-os-bridge project-os-bridge-fixture project-os-bridge-init; do
   "$venv/bin/$cli" --help >/dev/null
 done
 "$venv/bin/python" -I - <<'PY'

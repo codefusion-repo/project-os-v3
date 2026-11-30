@@ -59,18 +59,8 @@ jobs:
         # Ubuntu 24.04 supplies system Python 3.12; no toolcache override or
         # permission changes. The public coordinator enforces the same policy.
         run: env -u LD_LIBRARY_PATH -u PYTHONHOME -u PYTHONPATH PATH=/usr/bin:/bin /bin/bash local-bridge/scripts/ci-install.sh
-      - name: Exercise direct registered execution through durable Jobs
-        env:
-          PYTHONPATH: local-bridge/tests
-        run: local-bridge/.venv/bin/python -m unittest test_workspace_preflight.WorkspacePreflightTests.test_direct_wsl_profile_uses_durable_jobs_and_real_subprocess -v
-      - name: Verify scoped Infisical configuration through Jobs and MCP
-        env:
-          PYTHONPATH: local-bridge/tests
-        run: local-bridge/.venv/bin/python -m unittest test_infisical test_authenticated.AuthTests.test_infisical_mcp_uses_independent_live_grants_and_never_returns_values -v
-      - name: Verify remote WSL administration through Jobs and OAuth
-        env:
-          PYTHONPATH: local-bridge/tests
-        run: local-bridge/.venv/bin/python -m unittest test_remote_wsl test_notifications test_authenticated.AuthTests.test_remote_wsl_uses_oauth_exact_plan_and_no_replay -v
+      - name: Run full Bridge regressions against the installed wheel
+        run: local-bridge/.venv/bin/python -I -B -m unittest discover -s local-bridge/tests -v
       - name: Verify real Android QA signing and exact delivery input
         env:
           PYTHONPATH: local-bridge/tests

@@ -177,7 +177,7 @@ class UpgradeTests(unittest.TestCase):
 
     def public_cli_recovery(self, *, failed=False, legacy_runner=None):
         # Real CLI parser, Git identity, SQLite and filesystem/locks. Mock only
-        # host service manager, host-Python selection and package building.
+        # external host state and package building.
         def git(*args):
             return upgrade.git(self.kit, *args)
         git("init", "-q")
@@ -191,7 +191,12 @@ class UpgradeTests(unittest.TestCase):
         self.sha = git("rev-parse", "HEAD")
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
+        fixture = Path(temp.name).resolve()
+        root = fixture / "instance"
+        root.mkdir(mode=0o700)
+        # Ignore only host Git markers above the owned fixture.
+        host_markers = {parent / ".git" for parent in fixture.parents}
+        lexists = os.path.lexists
         for name in ("service", "state"):
             (root / name).mkdir(mode=0o700)
         db = root / "state/jobs.sqlite3"
@@ -234,6 +239,8 @@ class UpgradeTests(unittest.TestCase):
                 upgrade.main()
         with patch.object(upgrade, "__file__", str(self.bridge / "scripts/upgrade.py")), \
              patch.object(upgrade.sys, "prefix", sys.base_prefix), \
+             patch.object(os.path, "lexists", side_effect=lambda path:
+                          path not in host_markers and lexists(path)), \
              patch.object(upgrade, "systemctl", side_effect=manager), \
              patch.object(upgrade, "lock", side_effect=local_lock), \
              patch.object(upgrade, "build_runner", return_value=build):
@@ -259,6 +266,14 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual(git("rev-parse", "HEAD"), next_sha)
             self.assertEqual((self.venv / "identity").read_text(), "old")
             self.assertFalse(loaded)
+
+    def test_coordinator_rejects_instance_under_polluted_temp_ancestor(self):
+        (self.kit / ".git").mkdir()
+        root = self.kit / "instance"
+        root.mkdir(mode=0o700)
+        with self.assertRaisesRegex(PermissionError, "Instance must be outside Git"):
+            with upgrade.maintenance(root, self.bound, action="fence"):
+                self.fail("Instance admitted under a Git marker")
 
     def failed_cli_recovery(self, cli, git, root, unit, legacy_runner):
         from contextlib import redirect_stderr
