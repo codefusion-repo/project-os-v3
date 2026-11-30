@@ -183,11 +183,13 @@ class RemoteWSL:
         try:
             live = bindings.read()
             # Do not bypass a revoked or changed exact binding via the shared reader.
-            aliases = {alias for alias, scope in bindings.bindings.items()
-                       if scope.get("project_id") == project_id}
-            aliases |= {alias for alias, scope in live.items()
-                        if isinstance(scope, dict) and scope.get("project_id") == project_id
-                        and alias != ENROLLMENT}
+            aliases = set()
+            if project_id is not None:
+                aliases = {alias for alias, scope in bindings.bindings.items()
+                           if scope.get("project_id") == project_id}
+                aliases |= {alias for alias, scope in live.items()
+                            if isinstance(scope, dict) and scope.get("project_id") == project_id
+                            and alias != ENROLLMENT}
             scopes = []
             if aliases:
                 for alias in aliases:
@@ -207,22 +209,37 @@ class RemoteWSL:
             readers = [{key: scope[key] for key in fields} for scope in scopes]
             if not readers or any(reader != readers[0] for reader in readers):
                 raise PermissionError("DENIED")
-            return {**readers[0], "project_id": project_id}
+            return ({**readers[0], "project_id": project_id} if project_id is not None
+                    else readers[0])
         except (OSError, ValueError, KeyError, TypeError):
             raise PermissionError("DENIED") from None
 
     def infisical_status(self, actor, target, check):
         root = self.policy.root
+        discovery = set(target) == {"project_name"}
         metadata_only = set(target) == {"project_id"}
-        if (not matches(UUID, target["project_id"]) or (not metadata_only and (
+        if discovery:
+            name = target["project_name"]
+            if not isinstance(name, str) or not 1 <= len(name) <= 128 or not name.isprintable() or name != name.strip():
+                raise PermissionError("DENIED")
+        elif (not matches(UUID, target.get("project_id")) or (not metadata_only and (
                 set(target) != {"project_id", "environment", "path"}
                 or target["environment"] not in ("dev", "staging")
                 or not matches(FOLDER, target["path"]) or target["path"] == "/" or len(target["path"]) > 256))):
             raise PermissionError("DENIED")
+        resolved = None
 
         def approved_reader():
             check()
             manifest = self.require(actor)
+            if discovery:
+                reader = self.infisical_project_reader(actor, None)
+                if resolved is not None:
+                    # Discovery must not bypass an existing binding or its revocation.
+                    exact = self.infisical_project_reader(actor, resolved)
+                    if exact != {**reader, "project_id": resolved}:
+                        raise PermissionError("DENIED")
+                return reader
             if metadata_only:
                 return self.infisical_project_reader(actor, target["project_id"])
             if self.manifest.get("infisical_read") == target and manifest.get("infisical_read") == target:
@@ -266,7 +283,14 @@ class RemoteWSL:
                 client.login()
                 result["authenticated"] = "verified"
                 result["authorized"] = "unverified"
-                if metadata_only:
+                if discovery:
+                    resolved = client.discover_project(name)
+                    current()
+                    entry = client.project_metadata(project_id=resolved)
+                    if name not in (entry.get("name"), entry.get("slug")):
+                        raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
+                    result["project_id"] = resolved
+                elif metadata_only:
                     client.project_metadata()
                 else:
                     details = client.project_details()
