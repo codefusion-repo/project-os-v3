@@ -815,10 +815,14 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             return await admin_call(lambda actor, check, _: admin.status(jobs, actor, project, check, job_id))
 
         @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
-        async def infisical_resource_status(project_id: StrictStr, environment: Literal["dev", "staging"],
-                                             path: StrictStr) -> dict:
-            """Verify reader access to the explicitly approved Infisical project, environment and folder."""
-            target = {"project_id": project_id, "environment": environment, "path": path}
+        async def infisical_resource_status(project_id: StrictStr, environment: Literal["dev", "staging"] | None = None,
+                                             path: StrictStr | None = None) -> dict:
+            """Verify native project metadata; optionally verify an explicitly authorized folder."""
+            if (environment is None) != (path is None):
+                raise ToolError("DENIED")
+            target = {"project_id": project_id}
+            if environment is not None:
+                target.update(environment=environment, path=path)
             return await admin_call(lambda actor, check, _: admin.infisical_status(actor, target, check))
 
         if maintenance is not None:

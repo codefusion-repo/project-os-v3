@@ -7,7 +7,7 @@ import time
 
 from .github_context import PROJECT
 from .github_operational import validate_entries
-from .infisical import (FOLDER, UUID, READ, InfisicalClient, InfisicalError, matches,
+from .infisical import (ENROLLMENT, FOLDER, UUID, READ, SCOPE_FIELDS, InfisicalClient, InfisicalError, matches,
                         reader_available, reader_credential, reader_scopes, resource_reader,
                         validate_enrollment)
 from .maintenance import private_bytes, unique
@@ -175,15 +175,56 @@ class RemoteWSL:
             raise PermissionError("DENIED")
         return result
 
+    def infisical_project_reader(self, actor, project_id):
+        """Select an existing reader for project metadata only, not secret access."""
+        bindings = self.policy.infisical
+        if bindings is None:
+            raise PermissionError("DENIED")
+        try:
+            live = bindings.read()
+            # Do not bypass a revoked or changed exact binding via the shared reader.
+            aliases = {alias for alias, scope in bindings.bindings.items()
+                       if scope.get("project_id") == project_id}
+            aliases |= {alias for alias, scope in live.items()
+                        if isinstance(scope, dict) and scope.get("project_id") == project_id
+                        and alias != ENROLLMENT}
+            scopes = []
+            if aliases:
+                for alias in aliases:
+                    self.policy.require(actor, READ, alias)
+                    bindings.check_binding(alias)
+                    scope = bindings.bindings.get(alias)
+                    if scope is None or scope.get("project_id") != project_id:
+                        raise PermissionError("DENIED")
+                    scopes.append(scope)
+            else:
+                scope = bindings.enrollment
+                if scope is None or live.get(ENROLLMENT) != scope:
+                    raise PermissionError("DENIED")
+                scopes.append(scope)
+            # Environment is not part of the metadata reader identity.
+            fields = SCOPE_FIELDS - {"environment"}
+            readers = [{key: scope[key] for key in fields} for scope in scopes]
+            if not readers or any(reader != readers[0] for reader in readers):
+                raise PermissionError("DENIED")
+            return {**readers[0], "project_id": project_id}
+        except (OSError, ValueError, KeyError, TypeError):
+            raise PermissionError("DENIED") from None
+
     def infisical_status(self, actor, target, check):
         root = self.policy.root
-        if (not matches(UUID, target["project_id"]) or target["environment"] not in ("dev", "staging")
-                or not matches(FOLDER, target["path"]) or target["path"] == "/" or len(target["path"]) > 256):
+        metadata_only = set(target) == {"project_id"}
+        if (not matches(UUID, target["project_id"]) or (not metadata_only and (
+                set(target) != {"project_id", "environment", "path"}
+                or target["environment"] not in ("dev", "staging")
+                or not matches(FOLDER, target["path"]) or target["path"] == "/" or len(target["path"]) > 256))):
             raise PermissionError("DENIED")
 
         def approved_reader():
             check()
             manifest = self.require(actor)
+            if metadata_only:
+                return self.infisical_project_reader(actor, target["project_id"])
             if self.manifest.get("infisical_read") == target and manifest.get("infisical_read") == target:
                 observed = self.read_infisical_reader(target)
                 if observed != self.infisical_reader:
@@ -225,9 +266,12 @@ class RemoteWSL:
                 client.login()
                 result["authenticated"] = "verified"
                 result["authorized"] = "unverified"
-                details = client.project_details()
-                client.verify_folders(details)
-                client.secrets(details[0], target["path"])
+                if metadata_only:
+                    client.project_metadata()
+                else:
+                    details = client.project_details()
+                    client.verify_folders(details)
+                    client.secrets(details[0], target["path"])
                 result["authorized"] = "verified"
             except InfisicalError as exc:
                 result["reason"] = exc.code

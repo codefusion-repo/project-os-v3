@@ -1451,6 +1451,23 @@ class AuthTests(unittest.TestCase):
             tool("remote_wsl_status", job_id=ident, denied=True)
             tool("infisical_resource_status", **(target | {"path": "/other"}), denied=True)
             self.assertEqual(cloud.calls, [])
+            tool("infisical_resource_status", project_id=PROJECT, environment="dev", denied=True)
+            tool("infisical_resource_status", project_id=PROJECT, path="/test", denied=True)
+            tool("infisical_resource_status", project_id="invalid", denied=True)
+            self.assertEqual(cloud.calls, [])
+            # No manifest target, GitHub registration, environment or folder is needed for metadata.
+            write_private(state / MANIFEST, {"script_sha256": SOURCE_SHA256, "projects": {}})
+            saved = cloud.project.pop("environments")
+            self.assertEqual(tool("infisical_resource_status", project_id=PROJECT)["authorized"], "verified")
+            self.assertEqual([call[1] for call in cloud.calls],
+                             ["/api/v1/auth/universal-auth/login", "/api/v1/projects/" + PROJECT])
+            cloud.project["environments"] = saved
+            cloud.calls.clear()
+            cloud.project_code = 403
+            denied_project = tool("infisical_resource_status", project_id=PROJECT)
+            self.assertEqual((denied_project["authenticated"], denied_project["authorized"]), ("verified", "denied"))
+            cloud.project_code = 200
+            write_private(state / MANIFEST, manifest)
             self.assertEqual(tool("infisical_resource_status", **target)["authorized"], "verified")
             reads = [call for call in cloud.calls if call[1] == SECRETS]
             self.assertEqual([(p[2]["secretPath"], p[2]["viewSecretValue"]) for p in reads], [("/test", "false")])
@@ -1470,6 +1487,10 @@ class AuthTests(unittest.TestCase):
             write_private(state / MANIFEST, {"script_sha256": SOURCE_SHA256, "projects": {}})
             tool("infisical_resource_status", **target, denied=True)
             self.assertTrue(tool("remote_wsl_status")["authorized"])
+            original_policy = json.loads((state / BINDINGS).read_text())
+            write_private(state / BINDINGS, {})
+            tool("infisical_resource_status", project_id=PROJECT, denied=True)
+            write_private(state / BINDINGS, original_policy)
             def revoke_during_catalog(*args):
                 (state / MANIFEST).unlink()
                 return {"capacity": "available"}, True
@@ -1684,11 +1705,14 @@ class AuthTests(unittest.TestCase):
         with patch("project_os_bridge.remote_wsl.reader_available", return_value=False):
             status = policy.admin.infisical_status(SUBJECT, target, lambda: None)
             self.assertTrue(status["configured"])
+            self.assertTrue(policy.admin.infisical_status(SUBJECT, {"project_id": binding["project_id"]}, lambda: None)["configured"])
             with self.assertRaises(PermissionError):
                 policy.admin.infisical_status(SUBJECT, {**target, "path": "/elsewhere"}, lambda: None)
             write_private(state / SUPERVISED_GRANTS, {**grants, "demo": ops + [USE]})
             with self.assertRaises(PermissionError):
                 policy.admin.infisical_status(SUBJECT, target, lambda: None)
+            with self.assertRaises(PermissionError):
+                policy.admin.infisical_status(SUBJECT, {"project_id": binding["project_id"]}, lambda: None)
         write_private(state / SUPERVISED_GRANTS, {**grants, "second": ["workspace_prepare"]})
         with self.assertRaises(PermissionError):
             policy.require(SUBJECT, "workspace_execute", "second")

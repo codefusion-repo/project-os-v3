@@ -169,6 +169,7 @@ def guide(mode, root, run=probe, out=print, ask=input, interactive=False, launch
         return enroll_project(root, project, local, interactive=interactive,
                               out=out, ask=ask, launch=launch, run=run)
     out("Los proveedores se configuran una vez por instalación. Para autorizar acceso a un repositorio concreto: --providers chatgpt --project RUTA")
+    out("Reutiliza configuración válida; descubre requisitos nativos y conserva datos reutilizables durante el enrolamiento. No solicites datos recuperables ni dupliques permisos del proveedor.")
     out("Python: " + ("AVAILABLE" if sys.version_info >= (3, 9) else "BLOCKED"))
     for name in ("git", "gh", "python3"):
         rc, _ = run([name, "--version"])
