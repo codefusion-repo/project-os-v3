@@ -238,6 +238,10 @@ Resultado esperado: software implementado, compilado, probado y entregado sin qu
 
 [Decisión PM 26-11-2026 / #48](https://github.com/codefusion-repo/project-os-v3/issues/48): reducir handoffs de mantenimiento de la instalación central. El candidato reutiliza instalador y lifecycle existentes: health informa receipt observado, maintenance_update solicita SHA integrado/CI y wheel aprobado (contrasta evidencia del digest del intento exacto del probe antes de detener el servicio, además de la validación independiente del instalador), maintenance_status consulta resultado durable y maintenance_rollback restaura el predecesor compatible retenido. Un servicio puntual systemd de usuario sobre Python host, fuera del proceso MCP, coordina la parada y arranque sin otro servidor permanente. Grant específico revocable mediante opt-in local, sin comandos/rutas/URLs libres, cambios de credenciales o pins, ni ampliación de grants. Sin segundo canal no hay progreso remoto durante la parada; recuperación local ante fallo e interrupción. Implementación y CI independientes de #15; los controles de mantenimiento de código revisado no requieren certificar OCI de código no confiable. No activar hasta review, instalación y aceptación específicos. Ver [runbook](../local-bridge/README.md#browser-maintenance-opt-in).
 
+#### Administración remota de WSL
+
+[#82](https://github.com/codefusion-repo/project-os-v3/issues/82) aporta un candidato al Bridge supervisado para verificar y reparar el enrolamiento de un proyecto autorizado en WSL2. Reutiliza OAuth, registro, perfiles, grants, Jobs, exclusividad, Infisical, Resend y mantenimiento. El [contrato operativo](../local-bridge/REMOTE-WSL.md) describe el consentimiento inicial del operador, la aprobación por operación y la evidencia sanitizada que consumirá #64. La revisión y CI preceden al dogfood.
+
 #### Prioridad funcional y certificación
 
 | Orden | Entregable | Valor práctico |

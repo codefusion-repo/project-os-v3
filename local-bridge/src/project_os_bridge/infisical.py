@@ -14,11 +14,13 @@ from pathlib import Path
 import httpx
 
 from .github_operational import _private_bytes, _unique_object
+from .github_context import PROJECT
 from .workos_auth import private_file
 from .workspace_profiles import PROFILES
 
 BINDINGS = "workspace-infisical.json"
 ENROLLMENT = "$enrollment"
+PROJECT_ENROLLMENT = "$project_enrollment"
 MAX_BINDINGS = 65536
 USE = "infisical_use"
 READ = "infisical_read"
@@ -515,15 +517,22 @@ def selected_entries(data, profile, entries, static_names):
 
 
 class InfisicalBindings:
-    def __init__(self, root, initial_grants, *, entries=None, transport=None):
+    def __init__(self, root, initial_grants, *, entries=None, transport=None, allow_missing=False):
         self.path = root / BINDINGS
         self.identities = root / "infisical-identities"
         self.transport = transport
         self.write_lock = threading.Lock()
         self.entries = entries or {}
+        self.allow_missing = allow_missing
         self.bindings = self.read()
         self.enrollment = (validate_enrollment(self.bindings.pop(ENROLLMENT))
                            if ENROLLMENT in self.bindings else None)
+        self.project_enrollment = self.bindings.pop(PROJECT_ENROLLMENT, {})
+        if (not isinstance(self.project_enrollment, dict)
+                or any(not PROJECT.fullmatch(alias) for alias in self.project_enrollment)):
+            raise ValueError("INFISICAL_ENROLLMENT_POLICY_INVALID")
+        for policy in self.project_enrollment.values():
+            validate_enrollment(policy)
         for project, data in self.bindings.items():
             validate_binding(data)
             if ("repository_id" not in data
@@ -535,6 +544,10 @@ class InfisicalBindings:
             if raw is None:
                 raw = _private_bytes(self.path, MAX_BINDINGS)
             data = json.loads(raw, object_pairs_hook=_unique_object)
+        except FileNotFoundError:
+            if self.allow_missing and not os.path.lexists(self.path):
+                return {}
+            raise InfisicalError("INFISICAL_BINDING_UNAVAILABLE") from None
         except (OSError, ValueError, RecursionError):
             raise InfisicalError("INFISICAL_BINDING_UNAVAILABLE") from None
         if not isinstance(data, dict):
@@ -572,7 +585,7 @@ class InfisicalBindings:
         return InfisicalClient(data, self.identities / (data[role] + ".json"), current, transport=self.transport)
 
     def approved_reservation(self, project, check, scope):
-        policy = self.enrollment
+        policy = self.project_enrollment.get(project, self.enrollment)
         if policy is None or scope is None:
             raise InfisicalError("INFISICAL_NOT_ENROLLED")
         eligible = {profile for profile, key in PROFILE_FOLDERS.items() if key in policy}
@@ -599,7 +612,9 @@ class InfisicalBindings:
         def current(*, verify=False):
             check()
             live = self.read()
-            if live.get(ENROLLMENT) != policy or project in live:
+            scoped = live.get(PROJECT_ENROLLMENT, {})
+            if (not isinstance(scoped, dict) or scoped.get(project, live.get(ENROLLMENT)) != policy
+                    or project in live):
                 raise InfisicalError("INFISICAL_BINDING_CHANGED")
             if scope(eligible, verify=verify) != (repository_id, profiles):
                 raise InfisicalError("INFISICAL_AUTHORIZATION_REVOKED")

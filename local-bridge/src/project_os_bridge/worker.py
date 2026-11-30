@@ -52,6 +52,12 @@ def run_pending(jobs: Jobs, *, enabled=lambda: True, workspace_backend=None):
                 return
             fixture_absent = False
             try:
+                if row["workflow"] == "remote_wsl_enrollment":
+                    if row["resource"] != "remote-wsl":
+                        raise ValueError("Unknown administration resource")
+                    state, result = jobs.policy.admin.run(jobs, row, enabled)
+                    jobs.finish(row["id"], state, result)
+                    continue
                 if row["resource"] != "disposable":
                     from .workspace_jobs import workspace_resource
                     if (row["workflow"] not in {"workspace_prepare", "workspace_execute"}

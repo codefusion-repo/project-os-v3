@@ -47,8 +47,12 @@ def canonical(value):
 
 
 def config(root):
-    data = read_json(root / "resend.json", 16384)
-    if (not isinstance(data, dict) or set(data) != {"api_key", "from", "recipients", "enabled_since"}
+    return validate_config(read_json(root / "resend.json", 16384))
+
+
+def validate_config(data):
+    required = {"api_key", "from", "recipients", "enabled_since"}
+    if (not isinstance(data, dict) or not required <= set(data) <= required | {"scope_since"}
             or not isinstance(data["api_key"], str) or not KEY.fullmatch(data["api_key"])
             or not isinstance(data["from"], str) or len(data["from"]) > 254
             or not EMAIL.fullmatch(data["from"])):
@@ -65,7 +69,26 @@ def config(root):
                 or any(not isinstance(p, str) or not ALIAS.fullmatch(p) for p in projects)
                 or len(set(projects)) != len(projects)):
             raise ValueError("INVALID_RESEND_RECIPIENTS")
+    scope_since = data.get("scope_since", {})
+    if not isinstance(scope_since, dict) or not set(scope_since) <= set(recipients):
+        raise ValueError("INVALID_RESEND_SCOPE")
+    for email, projects in scope_since.items():
+        if not isinstance(projects, dict) or not set(projects) <= set(recipients[email]):
+            raise ValueError("INVALID_RESEND_SCOPE")
+        for project, since in projects.items():
+            projects[project] = utc_stamp(since)
     return data
+
+
+def scope_start(cfg, recipient, project):
+    if project not in cfg["recipients"].get(recipient, ()):
+        return None
+    return max(cfg["enabled_since"], cfg.get("scope_since", {}).get(recipient, {})
+               .get(project, cfg["enabled_since"]))
+
+
+def receipt_key(identity, recipient):
+    return digest("project-os/v1/" + identity + "/" + recipient.casefold())
 
 
 def event(identity, project, operation, state, at, ident, created=None):
@@ -164,6 +187,9 @@ class NotificationSender:
             if item["identity"].startswith("maintenance/"):
                 self.jobs.policy.require(self.actor, "maintenance", "installation")
                 return private_bytes(self.jobs.probe.root / FLAG, 0) == b""
+            if item["operation"] == "remote-wsl-enrollment":
+                admin = getattr(self.jobs.policy, "admin", None)
+                return admin is not None and admin.access_job(self.jobs, self.actor, item["id"])["project"] == item["project"]
             request = require_workspace_job(self.jobs, self.actor, item["id"], allow_execute=True)
             if request["project"] != item["project"]:
                 return False
@@ -175,7 +201,7 @@ class NotificationSender:
         except (OSError, ValueError, TypeError, KeyError):
             return False
 
-    def events(self, since):
+    def events(self, since, *, job_id=None):
         from .workspace_jobs import require_workspace_job
         # Read-only snapshot; do not reserve a writer lock while scanning history.
         self.jobs.probe._check_directory()
@@ -184,16 +210,19 @@ class NotificationSender:
             c.row_factory = sqlite3.Row
             c.execute("PRAGMA query_only=ON")
             c.execute("BEGIN")
+            job_filter = " AND j.id=?" if job_id is not None else ""
+            job_params = (job_id,) if job_id is not None else ()
+            operation_filter = ("((j.resource='workspace' AND j.workflow IN ('workspace_execute','workspace_prepare')) "
+                                "OR (j.resource='remote-wsl' AND j.workflow='remote_wsl_enrollment'))")
             rows = [dict(row) for row in c.execute(
                 "SELECT j.id,j.created,j.result,j.workflow FROM jobs j "
-                "WHERE j.principal=? AND j.resource='workspace' "
-                "AND j.workflow IN ('workspace_execute','workspace_prepare') "
-                "ORDER BY j.created,j.id", (self.actor,))]
+                "WHERE j.principal=? AND " + operation_filter + job_filter +
+                " ORDER BY j.created,j.id", (self.actor, *job_params))]
             transitions = [dict(row) for row in c.execute(
                 "SELECT e.id,e.job_id,e.state,e.at FROM events e JOIN jobs j ON j.id=e.job_id "
-                "WHERE j.principal=? AND j.resource='workspace' "
-                "AND e.at>=? AND e.state IN ('SUCCEEDED','FAILED','BLOCKED','INTERRUPTED','CANCELLED') "
-                "ORDER BY e.id", (self.actor, since))]
+                "WHERE j.principal=? AND " + operation_filter +
+                " AND e.at>=? AND e.state IN ('SUCCEEDED','FAILED','BLOCKED','INTERRUPTED','CANCELLED')" +
+                job_filter + " ORDER BY e.id", (self.actor, since, *job_params))]
         by_job = {}
         for transition in transitions:
             by_job.setdefault(transition["job_id"], []).append(transition)
@@ -203,6 +232,18 @@ class NotificationSender:
             finalized_at = result.get("qa_finalization_at")
             if (row["id"] not in by_job and not any(t["at"] >= since for t in delivery_events)
                     and not (finalized_at and finalized_at >= since)):
+                continue
+            if row["workflow"] == "remote_wsl_enrollment":
+                admin = getattr(self.jobs.policy, "admin", None)
+                if admin is None:
+                    continue
+                try:
+                    request = admin.access_job(self.jobs, self.actor, row["id"])
+                except (OSError, ValueError, TypeError):
+                    continue
+                for t in by_job.get(row["id"], []):
+                    yield event("job/" + row["id"] + "/" + str(t["id"]), request["project"],
+                                "remote-wsl-enrollment", t["state"], t["at"], row["id"], row["created"])
                 continue
             try:
                 request = require_workspace_job(self.jobs, self.actor, row["id"], allow_execute=True)
@@ -227,6 +268,8 @@ class NotificationSender:
                     if t["at"] >= since:
                         yield event("delivery/" + row["id"] + "/" + str(t["sequence"]), project,
                                     "qa-delivery", t["state"], t["at"], row["id"])
+        if job_id is not None:
+            return
         try:
             self.jobs.policy.require(self.actor, "maintenance", "installation")
             if private_bytes(self.jobs.probe.root / FLAG, 0) != b"":
@@ -254,7 +297,10 @@ class NotificationSender:
     def deliver(self, cfg, item, recipient):
         if not self.authorized(item) or config(self.jobs.probe.root) != cfg:
             return False
-        key = digest("project-os/v1/" + item["identity"] + "/" + recipient.casefold())
+        start = scope_start(cfg, recipient, item["project"])
+        if start is None or item["at"] < start:
+            return False
+        key = receipt_key(item["identity"], recipient)
         payload = email_body(item, cfg["from"], recipient)
         payload_hash = digest(canonical(payload))
         credential_hash = digest(cfg["api_key"])

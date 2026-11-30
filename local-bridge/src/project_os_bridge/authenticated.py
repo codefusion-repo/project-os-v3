@@ -17,6 +17,8 @@ from pydantic import StrictBool, StrictInt, StrictStr
 from mcp.server import MCPServer
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.settings import AuthSettings
+from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from starlette.middleware import Middleware
@@ -45,8 +47,14 @@ from .observability import (list_authorized, wait_for_job, measure_wait, WAIT_LI
 def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, github_provider=None, maintenance=None, workspace_candidate=False, workspace_backend=None):
     from .workspace_jobs import SupervisedWorkspacePolicy
     supervised_workspace = type(jobs.policy) is SupervisedWorkspacePolicy
+    admin = jobs.policy.admin if supervised_workspace else None
     if supervised_workspace:
         workflows = {"probe_check", "workspace_prepare"}
+        if admin is not None:
+            from .remote_wsl import WORKFLOW
+            if diagnostics is None or type(github_provider) is not MultiProjectContext:
+                raise ValueError("Remote administration requires the supervised multi-project service")
+            workflows.add(WORKFLOW)
         if workspace_backend is not None:
             from .execution import WorkspaceWSL
             if type(workspace_backend) is not WorkspaceWSL or jobs.policy.backend is not workspace_backend:
@@ -150,6 +158,8 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             if maintenance is not None:
                 result["maintenance_registered"] = True
                 result["maintenance_authorized"] = maintenance.enabled()
+            if admin is not None:
+                result["remote_wsl_registered"] = True
             if github_provider is not None:
                 if type(github_provider) is MultiProjectContext:
                     available = github_provider.available(actor)
@@ -682,6 +692,10 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                 raise PermissionError("DENIED")
             if row["resource"] == "disposable" and row["workflow"] == "probe_check":
                 return
+            if admin is not None:
+                from .remote_wsl import RESOURCE, WORKFLOW
+                if (row["resource"], row["workflow"]) == (RESOURCE, WORKFLOW):
+                    return admin.access_job(jobs, actor, job_id)
         if workspace_candidate:
             try:
                 request = require_workspace_job(jobs, actor, job_id, allow_execute=workspace_backend is not None)
@@ -711,6 +725,70 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                     or token.expires_at <= time.time()):
                 raise PermissionError("DENIED")
         return check
+
+    if admin is not None:
+        from .remote_wsl import RESOURCE, SCRIPT, WORKFLOW
+        from .core import QueueLimitError
+
+        async def admin_call(perform):
+            try:
+                actor = principal()
+            except PermissionError:
+                raise ToolError("DENIED") from None
+            check = live_reader(actor)
+            token = get_access_token()
+
+            def invoke():
+                try:
+                    check()
+                    result = perform(actor, check, token.expires_at)
+                    check()
+                    return result
+                except PermissionError:
+                    raise ToolError("DENIED") from None
+                except QueueLimitError:
+                    raise ToolError("REMOTE_WSL_QUEUE_OR_RECONCILIATION_REQUIRED") from None
+                except Exception:
+                    raise ToolError("REMOTE_WSL_REQUEST_BLOCKED_OR_UNAVAILABLE") from None
+
+            return await asyncio.to_thread(invoke)
+
+        @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
+        async def remote_wsl_status(project: StrictStr, job_id: StrictStr | None = None) -> dict:
+            """Observe the approved enrollment and optional per-event notification receipts."""
+            return await admin_call(lambda actor, check, _: admin.status(jobs, actor, project, check, job_id))
+
+        @mcp.tool(annotations=read)
+        async def preview_remote_wsl(project: StrictStr, request_key: StrictStr) -> dict:
+            """Preview a fixed, operator-staged enrollment for approval. No Job is created."""
+            return await admin_call(lambda actor, _, __: admin.preview(actor, project, request_key))
+
+        @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
+                                            idempotent_hint=True, open_world_hint=True))
+        async def submit_remote_wsl(project: StrictStr, script: Literal["wsl-enrollment-v1"],
+                                    script_sha256: StrictStr, operation_sha256: StrictStr,
+                                    request_key: StrictStr, ctx: Context) -> dict:
+            """Queue one exact approved enrollment. Same key returns the original Job."""
+            params = ctx.request_context.params or {}
+            arguments = params.get("arguments", {})
+            if set(arguments) != {"project", "script", "script_sha256", "operation_sha256", "request_key"}:
+                raise ToolError("INVALID_REMOTE_WSL_ARGUMENTS")
+
+            def submit(actor, check, expires):
+                canonical = admin.resolve(actor, project)
+                request = admin.request(actor, canonical, request_key)
+                if (script != SCRIPT or request["script_sha256"] != script_sha256
+                        or request["operation_sha256"] != operation_sha256):
+                    raise PermissionError("DENIED")
+                check()
+                ident = jobs.submit(actor, RESOURCE, WORKFLOW, request_key, admin=request, expires=expires)
+                return {"job_id": ident, "project": canonical}
+            return await admin_call(submit)
+
+        @mcp.tool(annotations=write)
+        async def reconcile_remote_wsl(job_id: StrictStr) -> dict:
+            """Observe local targets and reconcile an interrupted enrollment without replay."""
+            return await admin_call(lambda actor, check, _: admin.reconcile(jobs, actor, job_id, check))
 
     @mcp.tool(annotations=read)
     async def list_jobs(project: StrictStr | None = None, resource: StrictStr | None = None,
@@ -1024,6 +1102,9 @@ def serve_with_worker(server, jobs, verifier, *, readiness=None, workspace_backe
         expected = {"workspace_prepare", "workspace_execute"}
         if supervised:
             expected.add("probe_check")
+            if jobs.policy.admin is not None:
+                from .remote_wsl import WORKFLOW
+                expected.add(WORKFLOW)
         if (type(workspace_backend) is not WorkspaceWSL or readiness is None
                 or jobs.workflows != frozenset(expected)
                 or (supervised and (jobs.probe.root != verifier.state_dir
@@ -1177,6 +1258,9 @@ def main():
             workflows = (*workflows, "workspace_prepare")
         if workspace_backend is not None:
             workflows = (*workflows, "workspace_execute")
+        if workspace_policy is not None and workspace_policy.admin is not None:
+            from .remote_wsl import WORKFLOW
+            workflows = (*workflows, WORKFLOW)
         jobs = Jobs(args.state_dir, workspace_policy or Policy(grants), workflows=workflows)
         try:
             github_provider = load_operational_provider(verifier, supervised=diagnostics is not None,

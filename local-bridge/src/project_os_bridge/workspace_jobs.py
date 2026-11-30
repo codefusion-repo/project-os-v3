@@ -35,15 +35,32 @@ WORKSPACE_OPS = PREPARATION_OPS | {"workspace_execute", "workspace_delivery"} | 
 
 class SupervisedWorkspacePolicy(Policy):
     """Explicit private grants; execution additionally requires the frozen local binding."""
-    def __init__(self, verifier, base_grants):
+    def __init__(self, verifier, base_grants, *, admin_manifest=None):
         super().__init__(base_grants)
         self.verifier = verifier
         self.root = verifier.state_dir
         self.runtime = self.root.parent / "service" / "runtime.json"
+        self.allow_empty_grants = admin_manifest is not None
         self.initial_entries = registry_entries(self.runtime)
+        self.registered_at_startup = frozenset(self.initial_entries)
+        if admin_manifest is not None:
+            from .remote_wsl import augment_entries
+            self.initial_entries = augment_entries(self.initial_entries, admin_manifest)
         self.initial = self.current(startup=True)
-        self.infisical = (InfisicalBindings(self.root, self.initial, entries=self.initial_entries)
-                          if os.path.lexists(self.root / INFISICAL_BINDINGS) else None)
+        self.admin = None
+        allow_missing_infisical = False
+        if admin_manifest is not None:
+            from .remote_wsl import RemoteWSL
+            self.admin = RemoteWSL(self, admin_manifest)
+            for project, plan in admin_manifest["projects"].items():
+                if self.initial_entries.get(project) == plan["entry"]:
+                    # The operator fixes the ceiling. Only the live grant file
+                    # and the exact live registry entry can activate a grant.
+                    self.initial[project] = self.initial.get(project, frozenset()) | frozenset(plan["grants_after"])
+                    allow_missing_infisical |= "infisical" in plan and plan["infisical"] is not None
+        self.infisical = (InfisicalBindings(self.root, self.initial, entries=self.initial_entries,
+                                           allow_missing=allow_missing_infisical)
+                          if allow_missing_infisical or os.path.lexists(self.root / INFISICAL_BINDINGS) else None)
         self.execution_binding = None
         self.backend = None
 
@@ -71,7 +88,7 @@ class SupervisedWorkspacePolicy(Policy):
             data = json.loads(_private_bytes(self.root / SUPERVISED_GRANTS, 65536),
                               object_pairs_hook=_unique_object)
             entries = registry_entries(self.runtime)
-            if (not isinstance(data, dict) or not data
+            if (not isinstance(data, dict) or (not data and not self.allow_empty_grants)
                     or (startup and not set(data) <= set(entries))
                     or any(not PROJECT.fullmatch(key) for key in data)):
                 raise ValueError("Invalid workspace grants")
@@ -132,6 +149,11 @@ class SupervisedWorkspacePolicy(Policy):
             raise PermissionError("DENIED") from None
 
     def require(self, principal, operation, resource):
+        if resource == "remote-wsl":
+            if self.admin is not None and operation in {"submit", "read", "cancel"}:
+                self.admin.require(principal)
+                return
+            raise PermissionError("DENIED")
         if resource == "workspace" or operation in WORKSPACE_OPS:
             if principal != self.verifier.subject or not self.verifier.enabled():
                 raise PermissionError("DENIED")
@@ -149,13 +171,23 @@ class SupervisedWorkspacePolicy(Policy):
 
 
 def load_supervised_workspace_policy(verifier, base_grants, *, supervised, multi):
+    from .remote_wsl import MANIFEST, read_manifest
+
     if not os.path.lexists(verifier.state_dir / SUPERVISED_GRANTS):
         return None
     if (not supervised or not multi or verifier.state_dir.name != "state"
             or any(os.path.lexists(verifier.state_dir / name) for name in
                    (MARKER, "local-fixture-mode", "local-package-mode", "fixture-image", "fixture-context"))):
         raise PermissionError("Supervised preparation profile required")
-    return SupervisedWorkspacePolicy(verifier, base_grants)
+    manifest = verifier.state_dir / MANIFEST
+    admin_manifest = None
+    if os.path.lexists(manifest):
+        from .diagnostics import bounded_text
+        kernel = bounded_text(Path("/proc/sys/kernel/osrelease"), 4096).casefold()
+        if os.getuid() == 0 or "microsoft" not in kernel or "wsl2" not in kernel:
+            raise PermissionError("Dedicated WSL2 profile required")
+        admin_manifest = read_manifest(manifest)
+    return SupervisedWorkspacePolicy(verifier, base_grants, admin_manifest=admin_manifest)
 
 
 def load_supervised_workspace_backend(policy):
