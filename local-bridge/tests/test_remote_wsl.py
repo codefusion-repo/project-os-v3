@@ -91,9 +91,23 @@ class RemoteWSLTests(unittest.TestCase):
 
     def run_worker(self, *, verified_id=9):
         with patch("project_os_bridge.wsl_enrollment_v1.exclusive_lifecycle", nullcontext), \
+             patch("project_os_bridge.wsl_enrollment_v1.require_no_installation"), \
              patch("project_os_bridge.github.GitHubReader._request", return_value={
                  "complete": True, "data": {"id": verified_id, "full_name": "example/demo"}}):
             run_pending(self.jobs)
+
+    def test_unfinished_installation_blocks_without_touching_targets(self):
+        job_id = self.submit()
+        with patch("project_os_bridge.wsl_enrollment_v1.exclusive_lifecycle", nullcontext), \
+             patch("project_os_bridge.wsl_enrollment_v1.require_no_installation",
+                   side_effect=RuntimeError("synthetic-private-setup-detail")):
+            run_pending(self.jobs)
+        result = self.jobs.get(ACTOR, job_id)
+        self.assertEqual(result["state"], "BLOCKED")
+        self.assertEqual(result["result"]["reason"], "INSTALLATION_RECONCILIATION_REQUIRED")
+        self.assertEqual(result["result"]["steps"], {})
+        self.assertNotIn("synthetic-private-setup-detail", json.dumps(result))
+        self.assertNotIn(PROJECT, registry_entries(self.runtime))
 
     def test_register_and_repair_exact_scope_once_with_real_git(self):
         self.assertTrue(git_status()["verified"])

@@ -358,7 +358,10 @@ def apply_resend(admin, project, recipient, check):
 
 def apply_enrollment(admin, jobs, actor, project, check, steps):
     with exclusive_lifecycle():
-        require_no_installation(Path(sys.executable))
+        try:
+            require_no_installation(Path(sys.executable))
+        except RuntimeError:
+            raise EnrollmentBlocked("INSTALLATION_RECONCILIATION_REQUIRED") from None
         check()
         plan = admin.require(actor, project, script=True)
         if not git_status()["verified"]:
