@@ -2,6 +2,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -11,8 +12,8 @@ import httpx
 from project_os_bridge.core import Jobs
 from project_os_bridge.execution import WorkspaceWSL
 from project_os_bridge.infisical import (
-    BINDINGS, CREATE, ENROLL, PUBLIC_MARKER, READ, USE, WRITE, InfisicalBindings,
-    InfisicalError, creation_description, profile_marker, validate_binding,
+    BINDINGS, CREATE, ENROLL, ENROLLMENT, FOLDERS, PROJECTS, PUBLIC_MARKER, READ, USE, WRITE,
+    InfisicalBindings, InfisicalError, creation_description, profile_marker, reservation, validate_binding,
 )
 from project_os_bridge.worker import run_pending
 from project_os_bridge.workspace_jobs import (
@@ -154,6 +155,95 @@ class Cloud:
         return sum(call[:2] == (method, path) for call in self.calls)
 
 
+def enrollment_policy():
+    return {"region": "eu", "organization_id": ORG, "organization_slug": "synthetic",
+            "environment": "dev", "creator": "creator", "reader": "reader", "writer": "writer",
+            "public_path": "/build/public", "private_path": "/test"}
+
+
+class EnrollmentCloud(Cloud):
+    def __init__(self):
+        super().__init__()
+        self.projects = {}
+        self.folders = {}
+        self.denied_folder = None
+        self.reader_denied = False
+        self.lost_folder_reply = None
+        self.folder_requests = []
+        self.on_verify = None
+
+    def reserved_project(self, new):
+        def id_for(name):
+            return str(uuid.uuid5(uuid.NAMESPACE_OID, new["slug"] + name))
+
+        project = {"id": id_for("project"), "orgId": ORG, "type": "secret-manager",
+                   "slug": new["slug"], "name": new["name"], "description": creation_description(new),
+                   "environments": [{"slug": "dev", "id": id_for("dev")}], "root": id_for("root")}
+        self.projects[new["slug"]] = project
+        return project
+
+    def handle(self, req):
+        method, path, params = req.method, req.url.path, dict(req.url.params)
+        payload = json.loads(req.content) if req.content else {}
+        if method == "POST" and path == PROJECTS:
+            self.calls.append((method, path, params, None))
+            slug = payload["slug"]
+            assert slug not in self.projects and payload["type"] == "secret-manager"
+            new = {"slug": slug, "name": payload["projectName"],
+                   "registration": payload["projectDescription"].split()[-1]}
+            project = self.reserved_project(new)
+            if self.abort_after_write:
+                self.abort_after_write = False
+                raise httpx.ReadTimeout(PRIVATE)
+            return httpx.Response(200, json={"project": project})
+        if method == "GET" and path.startswith(PROJECTS + "/slug/"):
+            slug = path.rsplit("/", 1)[1]
+            if slug != NEW["slug"]:
+                self.calls.append((method, path, params, None))
+                project = self.projects.get(slug)
+                return httpx.Response(200, json=project) if project else httpx.Response(404)
+        projects_by_id = {project["id"]: project for project in self.projects.values()}
+        if method == "GET" and path.rsplit("/", 1)[1] in projects_by_id:
+            self.calls.append((method, path, params, None))
+            return httpx.Response(200, json={"project": projects_by_id[path.rsplit("/", 1)[1]]})
+        if method == "GET" and path == "/api/v4/secrets" and params["projectId"] in projects_by_id:
+            self.calls.append((method, path, params, None))
+            if self.on_verify is not None:
+                self.on_verify()
+            if self.reader_denied:
+                return httpx.Response(403, json={"message": PRIVATE})
+            return httpx.Response(200, json={"secrets": [], "upstream": PRIVATE})
+        if path == FOLDERS:
+            assert req.url.host == "eu.infisical.com" and req.headers["Authorization"] == "Bearer " + BEARER
+            self.calls.append((method, path, params, None))
+            scope = params if method == "GET" else payload
+            project = projects_by_id[scope["projectId"]]
+            assert scope["environment"] == "dev"
+            parent = scope["path"]
+            assert method in ("GET", "POST")
+            self.folder_requests.append((method, project["id"], parent, scope.get("name")))
+            if method == "GET":
+                assert set(params) == {"projectId", "environment", "path", "recursive"}
+                assert params["recursive"] == "false"
+                return httpx.Response(200, json={"folders": [entry for (pid, path), entry in self.folders.items()
+                    if pid == project["id"] and path.rsplit("/", 1)[0] == parent.rstrip("/")]})
+            assert set(payload) == {"projectId", "environment", "path", "name"}
+            target = parent.rstrip("/") + "/" + payload["name"]
+            if target == self.denied_folder:
+                return httpx.Response(403, json={"message": PRIVATE})
+            key = project["id"], target
+            assert key not in self.folders
+            parent_id = project["root"] if parent == "/" else self.folders[project["id"], parent]["id"]
+            folder = {"id": str(uuid.uuid5(uuid.UUID(project["id"]), target)), "name": payload["name"],
+                      "envId": project["environments"][0]["id"], "parentId": parent_id, "isReserved": False}
+            self.folders[key] = folder
+            if target == self.lost_folder_reply:
+                self.lost_folder_reply = None
+                raise httpx.ReadTimeout(PRIVATE)
+            return httpx.Response(200, json={"folder": {**folder, "path": target}})
+        return super().handle(req)
+
+
 class InfisicalTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -170,6 +260,129 @@ class InfisicalTests(unittest.TestCase):
         raw = json.dumps(payload)
         for value in (PRIVATE, BOOTSTRAP, BEARER, str(self.root)):
             self.assertNotIn(value, raw)
+
+    def enrollment_bindings(self):
+        self.cloud = EnrollmentCloud()
+        pilot = {**config(), "profiles": {"flutter-test": [PUBLIC_KEY]}}
+        enroll(self.root, pilot)
+        original = {ENROLLMENT: enrollment_policy(), "demo": pilot}
+        write_private(self.root / BINDINGS, original)
+        grants = dict.fromkeys(("demo", "alpha", "beta"), OPS)
+        entries = {"alpha": {"repository_id": 17}, "beta": {"repository_id": 29}}
+
+        def load():
+            return InfisicalBindings(self.root, grants, entries=entries, transport=self.cloud.transport)
+
+        return original, load
+
+    @staticmethod
+    def scope(repository_id, *profiles):
+        return lambda eligible, *, verify: (repository_id, eligible.intersection(profiles))
+
+    def test_two_reservations_resume_independently_and_activate_only_verified_routes(self):
+        original, load = self.enrollment_bindings()
+        bindings = load()
+        toolchains = {route: {"PATH": "/usr/bin:/bin"} for route in
+                      ("demo:flutter-test", "alpha:flutter-test", "alpha:expo-test", "beta:expo-test")}
+        backend = WorkspaceWSL(toolchains, infisical=bindings)
+        before = backend.identities()
+        alpha = self.scope(17, "flutter-test")
+        beta = self.scope(29, "expo-test")
+        check = lambda: None
+        first, second = reservation(ORG, 17), reservation(ORG, 29)
+        self.assertNotEqual(first, second)
+        self.assertNotEqual(first, reservation(PROJECT, 17))
+        self.cloud.abort_after_write = True
+        self.cloud.lost_folder_reply = "/build/public"
+        self.assertEqual(bindings.create("alpha", check, scope=alpha), {"project": "alpha", "status": "reconciled"})
+        self.assertEqual(bindings.create("beta", check, scope=beta)["status"], "created")
+        ids = {slug: project["id"] for slug, project in self.cloud.projects.items()}
+        self.assertEqual(set(ids), {first["slug"], second["slug"]})
+        self.assertEqual(set(self.cloud.folders), {(ids[first["slug"]], "/build"),
+                         (ids[first["slug"]], "/build/public"), (ids[second["slug"]], "/test")})
+        self.assertEqual(backend.identities(), before)
+        self.assertEqual(bindings.read(), original)
+        self.assertEqual(load().create("alpha", check, scope=alpha)["status"], "present")
+        self.assertEqual(self.cloud.methods("POST", PROJECTS), 2)
+        self.assertEqual(self.cloud.methods("POST", FOLDERS), 3)
+        for pid, parent, name in ((ids[first["slug"]], "/", "build"),
+                                  (ids[first["slug"]], "/build", "public"),
+                                  (ids[second["slug"]], "/", "test")):
+            requests = self.cloud.folder_requests
+            i = requests.index(("POST", pid, parent, name))
+            self.assertEqual(requests[i - 1], ("GET", pid, parent, None))
+            self.assertEqual(requests[i + 1], ("GET", pid, parent, None))
+
+        for alias, scope in (("alpha", alpha), ("beta", beta), ("alpha", alpha)):
+            result = bindings.enroll(alias, check, scope=scope)
+            self.assertEqual(result, {"project": alias, "environment": "dev", "status": "verified"})
+            self.assert_safe(result)
+        after = backend.identities()
+        self.assertEqual({key for key in before if before[key] != after[key]}, {"alpha:flutter-test", "beta:expo-test"})
+        self.assertEqual(WorkspaceWSL(toolchains, infisical=load()).identities(), after)
+        saved = bindings.read()
+        for alias, new, profile in (("alpha", first, "flutter-test"), ("beta", second, "expo-test")):
+            self.assertEqual(saved[alias]["project_id"], ids[new["slug"]])
+            self.assertEqual(saved[alias]["profiles"], {profile: []})
+            self.assertNotIn("public_keys", saved[alias])
+            self.assertNotIn("creator", saved[alias])
+        self.assertEqual({key: saved[key] for key in original}, original)
+        self.assert_safe(saved)
+        self.assertTrue(all(params["viewSecretValue"] == "false" for method, path, params, _ in self.cloud.calls
+                            if method == "GET" and path == "/api/v4/secrets"))
+        self.assertEqual(bindings.job_values("beta", "expo-test", lambda: True), {})
+
+    def test_declined_folder_and_reader_resume_without_activating_or_duplicating(self):
+        original, load = self.enrollment_bindings()
+        bindings = load()
+        scope = self.scope(17, "flutter-test")
+        check = lambda: None
+        self.cloud.denied_folder = "/build/public"
+        with self.assertRaisesRegex(InfisicalError, "^INFISICAL_DENIED$"):
+            bindings.create("alpha", check, scope=scope)
+        with self.assertRaisesRegex(InfisicalError, "^INFISICAL_FOLDER_UNAVAILABLE$"):
+            bindings.enroll("alpha", check, scope=scope)
+        self.assertEqual(bindings.read(), original)
+        self.cloud.denied_folder = None
+        self.assertEqual(load().create("alpha", check, scope=scope)["status"], "present")
+        self.cloud.reader_denied = True
+        with self.assertRaisesRegex(InfisicalError, "^INFISICAL_DENIED$"):
+            bindings.enroll("alpha", check, scope=scope)
+        self.assertEqual(bindings.read(), original)
+        self.cloud.reader_denied = False
+        with patch("project_os_bridge.infisical.os.replace", side_effect=OSError(PRIVATE)):
+            with self.assertRaisesRegex(InfisicalError, "^INFISICAL_ENROLLMENT_UNCONFIRMED$"):
+                bindings.enroll("alpha", check, scope=scope)
+        self.assertEqual(bindings.read(), original)
+        self.assertEqual(list(self.root.glob(".infisical-*")), [])
+        self.assertEqual(bindings.enroll("alpha", check, scope=scope)["status"], "verified")
+        self.assertEqual(self.cloud.methods("POST", PROJECTS), 1)
+        self.assertEqual(len(self.cloud.folders), 2)
+
+    def test_conflicting_slug_and_wrong_folder_scope_cannot_be_adopted(self):
+        original, load = self.enrollment_bindings()
+        bindings = load()
+        scope = self.scope(17, "flutter-test")
+        check = lambda: None
+        new = reservation(ORG, 17)
+        project = self.cloud.reserved_project(new)
+        project["description"] = PRIVATE
+        for operation in (bindings.create, bindings.enroll):
+            with self.assertRaisesRegex(InfisicalError, "^INFISICAL_PROJECT_MISMATCH$"):
+                operation("alpha", check, scope=scope)
+        self.assertEqual(self.cloud.methods("POST", PROJECTS), 0)
+        self.assertEqual(self.cloud.folder_requests, [])
+        project["description"] = creation_description(new)
+        bindings.create("alpha", check, scope=scope)
+        folder = self.cloud.folders[project["id"], "/build/public"]
+        for field, bad in (("envId", PROJECT), ("parentId", PROJECT), ("name", "PUBLIC")):
+            old = folder[field]
+            folder[field] = bad
+            with self.subTest(field=field), self.assertRaisesRegex(InfisicalError, "^INFISICAL_FOLDER_SCOPE_MISMATCH$"):
+                bindings.enroll("alpha", check, scope=scope)
+            folder[field] = old
+        self.assertEqual(bindings.read(), original)
+        self.assertEqual(self.cloud.methods("POST", FOLDERS), 2)
 
     def test_metadata_and_enrollment_are_scoped_and_read_only(self):
         bindings = self.bindings()

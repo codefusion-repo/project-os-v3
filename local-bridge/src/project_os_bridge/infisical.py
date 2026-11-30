@@ -2,16 +2,24 @@
 import hashlib
 import json
 import logging
+import os
 import re
+import stat
+import tempfile
 import threading
 import time
+import uuid
+from pathlib import Path
 
 import httpx
 
 from .github_operational import _private_bytes, _unique_object
+from .workos_auth import private_file
 from .workspace_profiles import PROFILES
 
 BINDINGS = "workspace-infisical.json"
+ENROLLMENT = "$enrollment"
+MAX_BINDINGS = 65536
 USE = "infisical_use"
 READ = "infisical_read"
 ENROLL = "infisical_enroll"
@@ -21,6 +29,7 @@ OPS = frozenset({USE, READ, ENROLL, CREATE, WRITE})
 
 HOSTS = {"us": "https://us.infisical.com", "eu": "https://eu.infisical.com"}
 PROJECTS = "/api/v1/projects"
+FOLDERS = "/api/v2/folders"
 SECRETS = "/api/v4/secrets"
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -33,6 +42,7 @@ FOLDER = re.compile(r"/(?:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*)?")
 PUBLIC_MARKER = {"key": "project-os-public", "value": "true", "isEncrypted": False}
 PROFILE_METADATA = "project-os-profile"
 PUBLIC_PROFILES = frozenset(name for name, profile in PROFILES.items() if profile.artifact_kind == "apk") | {"flutter-test"}
+PROFILE_FOLDERS = {**dict.fromkeys(PUBLIC_PROFILES, "public_path"), "expo-test": "private_path"}
 MAX_RESPONSE = 1024 * 1024
 REQUEST_TIMEOUT = 12
 
@@ -66,18 +76,29 @@ def valid_names(names, pattern):
             and all(matches(pattern, name) for name in names) and len(set(names)) == len(names))
 
 
-def validate_binding(data):
-    if not isinstance(data, dict):
-        raise ValueError("INFISICAL_BINDING_INVALID")
-    required = {"region", "organization_id", "organization_slug", "reader", "environment", "profiles"}
-    optional = {"public_path", "private_path", "public_keys", "writer", "creator", "project_id", "new_project"}
-    if (not required <= set(data) <= required | optional
-            or not isinstance(data["region"], str) or data["region"] not in HOSTS
+SCOPE_FIELDS = frozenset({"region", "organization_id", "organization_slug", "reader", "environment"})
+PATH_FIELDS = ("public_path", "private_path")
+
+
+def validate_scope(data):
+    paths = [data[key] for key in PATH_FIELDS if key in data]
+    if (not isinstance(data["region"], str) or data["region"] not in HOSTS
             or not matches(UUID, data["organization_id"]) or not matches(SLUG, data["organization_slug"])
             or data["environment"] not in ("dev", "staging")
             or not all(matches(SLUG, data[key]) for key in ("reader", "writer", "creator") if key in data)
+            or any(not matches(FOLDER, path) or len(path) > 256 for path in paths)
+            or len(set(paths)) != len(paths) or data.get("public_path") == "/"):
+        raise ValueError("INFISICAL_BINDING_INVALID")
+
+
+def validate_binding(data):
+    required = SCOPE_FIELDS | {"profiles"}
+    optional = {"public_path", "private_path", "public_keys", "writer", "creator", "project_id", "new_project",
+                "repository_id"}
+    if (not isinstance(data, dict) or not required <= set(data) <= required | optional
             or ("project_id" in data) == ("new_project" in data)):
         raise ValueError("INFISICAL_BINDING_INVALID")
+    validate_scope(data)
     if "project_id" in data:
         if not matches(UUID, data["project_id"]) or "creator" in data:
             raise ValueError("INFISICAL_BINDING_INVALID")
@@ -89,10 +110,7 @@ def validate_binding(data):
                 or not matches(UUID, new["registration"])):
             raise ValueError("INFISICAL_BINDING_INVALID")
 
-    paths = [data[key] for key in ("public_path", "private_path") if key in data]
-    if (any(not matches(FOLDER, path) or len(path) > 256 for path in paths)
-            or len(set(paths)) != len(paths) or data.get("public_path") == "/"
-            or not valid_names(data.get("public_keys", []), NAME)
+    if (not valid_names(data.get("public_keys", []), NAME)
             or (data.get("public_keys") and "public_path" not in data)):
         raise ValueError("INFISICAL_BINDING_INVALID")
 
@@ -100,6 +118,10 @@ def validate_binding(data):
     if (not isinstance(profiles, dict)
             or ("writer" in data and not data.get("public_keys")
                 and not PUBLIC_PROFILES.intersection(profiles))):
+        raise ValueError("INFISICAL_BINDING_INVALID")
+    if "repository_id" in data and (type(data["repository_id"]) is not int
+            or not 0 < data["repository_id"] <= 2**63 - 1 or "project_id" not in data
+            or not profiles or any(profiles.values()) or data.get("public_keys")):
         raise ValueError("INFISICAL_BINDING_INVALID")
     for profile, keys in profiles.items():
         if (profile == "expo-test" and "private_path" in data
@@ -110,6 +132,28 @@ def validate_binding(data):
                 or not valid_names(keys, pattern)
                 or not set(keys) <= set(data.get("public_keys", []))):
             raise ValueError("INFISICAL_BINDING_INVALID")
+    return data
+
+
+def reservation(organization_id, repository_id):
+    marker = uuid.uuid5(uuid.UUID(organization_id), f"project-os-dev-qa:{repository_id}")
+    return {"slug": "project-os-" + marker.hex, "name": f"Project OS dev/QA {repository_id}",
+            "registration": str(marker)}
+
+
+def validate_enrollment(data):
+    required = SCOPE_FIELDS | {"creator"}
+    paths = set(PATH_FIELDS)
+    if (not isinstance(data, dict) or not required <= set(data) <= required | paths | {"writer"}
+            or not paths.intersection(data) or ("writer" in data and "public_path" not in data)
+            or any(data[key] == "/" for key in paths.intersection(data))):
+        raise ValueError("INFISICAL_ENROLLMENT_POLICY_INVALID")
+    validate_scope(data)
+    public, private = data.get("public_path"), data.get("private_path")
+    if public and private:
+        public, private = public.casefold() + "/", private.casefold() + "/"
+        if public.startswith(private) or private.startswith(public):
+            raise ValueError("INFISICAL_ENROLLMENT_POLICY_INVALID")
     return data
 
 
@@ -196,31 +240,97 @@ class InfisicalClient:
         self.expires = start + ttl
 
     def project(self, *, missing=False):
+        details = self.project_details(missing=missing)
+        return details[0] if details is not None else None
+
+    def project_details(self, *, missing=False, project_id=None):
         config = self.config
         new = config.get("new_project")
-        if new is None:
-            body = self.request("GET", PROJECTS + "/" + config["project_id"], missing=missing)
+        project_id = config.get("project_id", project_id)
+        if project_id is not None:
+            body = self.request("GET", PROJECTS + "/" + project_id, missing=missing)
         else:
             body = self.request("GET", PROJECTS + "/slug/" + new["slug"], missing=missing)
         if body is None:
             return None
-        entry = body.get("project") if new is None else body
+        entry = body.get("project") if project_id is not None else body
         if (not isinstance(entry, dict) or entry.get("type") != "secret-manager"
                 or entry.get("orgId") != config["organization_id"]
                 or not matches(UUID, entry.get("id"))):
             raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
-        if new is None:
-            if entry["id"] != config["project_id"]:
-                raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
-        elif (entry.get("slug") != new["slug"] or entry.get("name") != new["name"]
-              or entry.get("description") != creation_description(new)):
+        if project_id is not None and entry["id"] != project_id:
+            raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
+        if "repository_id" in config:
+            new = reservation(config["organization_id"], config["repository_id"])
+        if new is not None and (entry.get("slug") != new["slug"] or entry.get("name") != new["name"]
+                                or entry.get("description") != creation_description(new)):
             raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
         environments = entry.get("environments")
-        if (not isinstance(environments, list) or
-                sum(isinstance(env, dict) and env.get("slug") == config["environment"]
-                    for env in environments) != 1):
+        if not isinstance(environments, list):
             raise InfisicalError("INFISICAL_ENVIRONMENT_UNAVAILABLE")
-        return entry["id"]
+        selected = [env for env in environments
+                    if isinstance(env, dict) and env.get("slug") == config["environment"]]
+        if len(selected) != 1:
+            raise InfisicalError("INFISICAL_ENVIRONMENT_UNAVAILABLE")
+        return entry["id"], selected[0].get("id")
+
+    def folder(self, scope, name, env_id, parent_id):
+        entries = self.request("GET", FOLDERS, params={**scope, "recursive": "false"}).get("folders")
+        if not isinstance(entries, list):
+            raise InfisicalError("INFISICAL_FOLDER_SCOPE_MISMATCH")
+        matching, ids, parents = [], set(), set()
+        for item in entries:
+            if (not isinstance(item, dict) or item.get("envId") != env_id
+                    or not matches(UUID, item.get("id")) or not matches(UUID, item.get("parentId"))
+                    or not isinstance(item.get("name"), str) or item["id"] in ids
+                    or (parent_id is not None and item["parentId"] != parent_id)):
+                raise InfisicalError("INFISICAL_FOLDER_SCOPE_MISMATCH")
+            ids.add(item["id"])
+            parents.add(item["parentId"])
+            if item["name"].casefold() == name.casefold():
+                matching.append(item)
+        if len(parents) > 1 or len(matching) > 1 or (matching and matching[0]["name"] != name):
+            raise InfisicalError("INFISICAL_FOLDER_SCOPE_MISMATCH")
+        if matching:
+            item = matching[0]
+            if item.get("isReserved", False) is not False:
+                raise InfisicalError("INFISICAL_FOLDER_SCOPE_MISMATCH")
+            return (item["id"], item["parentId"]), item["parentId"]
+        return None, next(iter(parents), parent_id)
+
+    def verify_folders(self, project_details, *, create=False):
+        project_id, env_id = project_details
+        if not matches(UUID, env_id):
+            raise InfisicalError("INFISICAL_ENVIRONMENT_UNAVAILABLE")
+        for key in PATH_FIELDS:
+            if key not in self.config:
+                continue
+            parent, parent_id = "/", None
+            for name in self.config[key][1:].split("/"):
+                scope = {"projectId": project_id, "environment": self.config["environment"], "path": parent}
+                found, parent_id = self.folder(scope, name, env_id, parent_id)
+                if found is None:
+                    if not create:
+                        raise InfisicalError("INFISICAL_FOLDER_UNAVAILABLE")
+                    found = self.create_folder(scope, name, env_id, parent_id)
+                parent, parent_id = parent.rstrip("/") + "/" + name, found[0]
+
+    def create_folder(self, scope, name, env_id, parent_id):
+        try:
+            reply = self.request("POST", FOLDERS, json={**scope, "name": name})
+        except InfisicalError as exc:
+            if exc.code not in RECONCILABLE:
+                raise
+            verified, _ = self.folder(scope, name, env_id, parent_id)
+            if verified is not None:
+                return verified
+            raise InfisicalError("INFISICAL_FOLDER_CREATE_UNCONFIRMED") from None
+        verified, _ = self.folder(scope, name, env_id, parent_id)
+        expected = reply.get("folder")
+        if (verified is None or not isinstance(expected, dict) or expected.get("envId") != env_id
+                or expected.get("name") != name or (expected.get("id"), expected.get("parentId")) != verified):
+            raise InfisicalError("INFISICAL_FOLDER_CREATE_UNCONFIRMED")
+        return verified
 
     def scope(self, project_id, path):
         return {"projectId": project_id, "environment": self.config["environment"], "secretPath": path}
@@ -255,9 +365,9 @@ class InfisicalClient:
         if (not isinstance(org, dict) or org.get("id") != self.config["organization_id"]
                 or org.get("slug") != self.config["organization_slug"]):
             raise InfisicalError("INFISICAL_ORGANIZATION_MISMATCH")
-        before = self.project(missing=True)
+        before = self.project_details(missing=True)
         if before is not None:
-            return "present"
+            return "present", before
         try:
             reply = self.request("POST", PROJECTS, json={
                 "projectName": new["name"], "slug": new["slug"],
@@ -266,14 +376,15 @@ class InfisicalClient:
         except InfisicalError as exc:
             if exc.code not in RECONCILABLE:
                 raise
-            if self.project(missing=True) is not None:
-                return "reconciled"
+            verified = self.project_details(missing=True)
+            if verified is not None:
+                return "reconciled", verified
             raise InfisicalError("INFISICAL_CREATE_UNCONFIRMED") from None
         expected = reply.get("project")
-        verified = self.project(missing=True)
-        if not isinstance(expected, dict) or verified is None or expected.get("id") != verified:
+        verified = self.project_details(missing=True)
+        if not isinstance(expected, dict) or verified is None or expected.get("id") != verified[0]:
             raise InfisicalError("INFISICAL_CREATE_UNCONFIRMED")
-        return "created"
+        return "created", verified
 
     def public_entry(self, project_id, path, name, profile, *, values=False):
         data = self.request("GET", SECRETS + "/" + name, missing=True, params={
@@ -403,20 +514,26 @@ def selected_entries(data, profile, entries, static_names):
 
 
 class InfisicalBindings:
-    def __init__(self, root, initial_grants, *, transport=None):
+    def __init__(self, root, initial_grants, *, entries=None, transport=None):
         self.path = root / BINDINGS
         self.identities = root / "infisical-identities"
         self.transport = transport
         self.write_lock = threading.Lock()
+        self.entries = entries or {}
         self.bindings = self.read()
+        self.enrollment = (validate_enrollment(self.bindings.pop(ENROLLMENT))
+                           if ENROLLMENT in self.bindings else None)
         for project, data in self.bindings.items():
             validate_binding(data)
-            if project not in initial_grants or (data["profiles"] and USE not in initial_grants[project]):
+            if ("repository_id" not in data
+                    and (project not in initial_grants or (data["profiles"] and USE not in initial_grants[project]))):
                 raise ValueError("INFISICAL_BINDING_INVALID")
 
-    def read(self):
+    def read(self, raw=None):
         try:
-            data = json.loads(_private_bytes(self.path, 65536), object_pairs_hook=_unique_object)
+            if raw is None:
+                raw = _private_bytes(self.path, MAX_BINDINGS)
+            data = json.loads(raw, object_pairs_hook=_unique_object)
         except (OSError, ValueError, RecursionError):
             raise InfisicalError("INFISICAL_BINDING_UNAVAILABLE") from None
         if not isinstance(data, dict):
@@ -430,7 +547,10 @@ class InfisicalBindings:
         return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     def check_binding(self, project):
-        if self.read().get(project) != self.bindings.get(project):
+        binding = self.bindings.get(project)
+        if (self.read().get(project) != binding
+                or (binding is not None and "repository_id" in binding
+                    and self.entries.get(project, {}).get("repository_id") != binding["repository_id"])):
             raise InfisicalError("INFISICAL_BINDING_CHANGED")
 
     def access(self, project, check):
@@ -449,6 +569,70 @@ class InfisicalBindings:
         if role not in data:
             raise InfisicalError("INFISICAL_IDENTITY_NOT_ENROLLED")
         return InfisicalClient(data, self.identities / (data[role] + ".json"), current, transport=self.transport)
+
+    def approved_reservation(self, project, check, scope):
+        policy = self.enrollment
+        if policy is None or scope is None:
+            raise InfisicalError("INFISICAL_NOT_ENROLLED")
+        eligible = {profile for profile, key in PROFILE_FOLDERS.items() if key in policy}
+        check()
+        repository_id, profiles = scope(eligible, verify=True)
+        if not profiles:
+            raise InfisicalError("INFISICAL_PROFILE_UNAVAILABLE")
+        paths = {PROFILE_FOLDERS[profile] for profile in profiles}
+        data = {key: value for key, value in policy.items() if key not in PATH_FIELDS or key in paths}
+        if "public_path" not in data:
+            data.pop("writer", None)
+        data["profiles"] = {profile: [] for profile in sorted(profiles)}
+        data["new_project"] = reservation(policy["organization_id"], repository_id)
+
+        def current(*, verify=False):
+            check()
+            live = self.read()
+            if live.get(ENROLLMENT) != policy or project in live:
+                raise InfisicalError("INFISICAL_BINDING_CHANGED")
+            if scope(eligible, verify=verify) != (repository_id, profiles):
+                raise InfisicalError("INFISICAL_AUTHORIZATION_REVOKED")
+
+        current()
+        return data, repository_id, current
+
+    def activate(self, project, binding, current):
+        # The same-directory atomic replacement used for supervised enrollment.
+        # One Bridge serializes its writes. Recheck the owner-private file before
+        # replacing it so changes seen during the request are preserved.
+        temporary = None
+        try:
+            original = _private_bytes(self.path, MAX_BINDINGS)
+            mode = stat.S_IMODE(private_file(self.path).st_mode)
+            updated = {**self.read(original), project: binding}
+            payload = (json.dumps(updated, indent=2) + "\n").encode()
+            if len(payload) > MAX_BINDINGS:
+                raise InfisicalError("INFISICAL_BINDING_CAPACITY")
+            with tempfile.NamedTemporaryFile(dir=self.path.parent, prefix=".infisical-", delete=False) as stream:
+                temporary = Path(stream.name)
+                os.fchmod(stream.fileno(), mode)
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            current(verify=True)
+            if _private_bytes(self.path, MAX_BINDINGS) != original or project in self.read(original):
+                raise InfisicalError("INFISICAL_BINDING_CHANGED")
+            os.replace(temporary, self.path)
+            temporary = None
+            self.bindings[project] = binding
+            fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except (InfisicalError, PermissionError):
+            raise
+        except (OSError, ValueError):
+            raise InfisicalError("INFISICAL_ENROLLMENT_UNCONFIRMED") from None
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def job_values(self, project, profile, enabled, *, static_names=()):
         def check():
@@ -503,13 +687,43 @@ class InfisicalBindings:
                         result[kind + "_names"] = sorted(name for name in entries if matches(VISIBLE_NAME, name))
         return result
 
-    def create(self, project, check):
+    def enroll(self, project, check, *, scope=None):
         with self.write_lock:
+            if project in self.bindings:
+                return self.inspect(project, check, names=False)
+            data, repo_id, current = self.approved_reservation(project, check, scope)
+            with self.connection(data, current, "reader") as client:
+                details = client.project_details()
+                client.verify_folders(details)
+                for key in PATH_FIELDS:
+                    if key in data:
+                        client.secrets(details[0], data[key])
+                if client.project_details(project_id=details[0]) != details:
+                    raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
+            binding = {key: value for key, value in data.items() if key not in {"creator", "new_project"}}
+            binding.update(project_id=details[0], repository_id=repo_id)
+            self.activate(project, binding, current)
+            return {"project": project, "environment": data["environment"], "status": "verified"}
+
+    def create(self, project, check, *, scope=None):
+        with self.write_lock:
+            if project not in self.bindings:
+                data, _, current = self.approved_reservation(project, check, scope)
+                with self.connection(data, current, "creator") as client:
+                    status, details = client.create_project()
+                    client.verify_folders(details, create=True)
+                    if client.project_details() != details:
+                        raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
+                return {"project": project, "status": status}
             data, current = self.access(project, check)
+            if "repository_id" in data:
+                with self.connection(data, current, "reader") as client:
+                    client.verify_folders(client.project_details())
+                return {"project": project, "status": "present"}
             if "new_project" not in data:
                 raise InfisicalError("INFISICAL_CREATION_NOT_ENROLLED")
             with self.connection(data, current, "creator") as client:
-                status = client.create_project()
+                status, _ = client.create_project()
             return {"project": project, "status": status}
 
     def write_public(self, project, name, value, check, *, profile=None):

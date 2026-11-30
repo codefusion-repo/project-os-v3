@@ -1271,9 +1271,12 @@ class AuthTests(unittest.TestCase):
             self.assertEqual((source / "note.txt").read_text(), "dirty\n")
 
     def test_infisical_mcp_uses_independent_live_grants_and_never_returns_values(self):
-        from project_os_bridge.infisical import CREATE, ENROLL, READ, USE, WRITE
-        from project_os_bridge.workspace_jobs import SUPERVISED_GRANTS, load_supervised_workspace_policy
-        from test_infisical import Cloud, NEW, PRIVATE, PUBLIC_KEY, config, enroll, write_private
+        from project_os_bridge.execution import WorkspaceWSL
+        from project_os_bridge.infisical import BINDINGS, CREATE, ENROLL, ENROLLMENT, READ, USE, WRITE
+        from project_os_bridge.workspace_jobs import (SUPERVISED_EXECUTION, SUPERVISED_GRANTS,
+            direct_operation, load_supervised_workspace_policy)
+        from test_infisical import (EnrollmentCloud, NEW, PRIVATE, PUBLIC_KEY,
+                                    config, enroll, enrollment_policy, write_private)
 
         state, service = (self.root / name for name in ("state", "service"))
         for directory in (state, service):
@@ -1282,20 +1285,33 @@ class AuthTests(unittest.TestCase):
         write_private(service / "runtime.json", {
             "tunnel": "fixture", "tunnel_id": "fixture", "image": None,
             "github_projects": {"demo": {"config": "/tmp/fixture/.project-os/config.json",
-                                         "repository": "example/demo", "repository_id": 1}}})
+                                         "repository": "example/demo", "repository_id": 1},
+                                "second": {"config": "/tmp/second/.project-os/config.json",
+                                           "repository": "example/second", "repository_id": 2}}})
         binding = config()
         binding["profiles"]["expo-apk-qa"] = []
         del binding["project_id"]
-        enroll(state, {**binding, "new_project": NEW, "creator": "creator"})
+        pilot = {**binding, "new_project": NEW, "creator": "creator"}
+        enroll(state, pilot)
+        write_private(state / BINDINGS, {"demo": pilot, ENROLLMENT: enrollment_policy()})
         flag = state / SUPERVISED_GRANTS
         grants = [READ, ENROLL, USE, WRITE, "expo-apk-debug", "expo-apk-qa"]
-        write_private(flag, {"demo": grants})
+        second = [READ, ENROLL, CREATE, USE, "workspace_prepare", "workspace_materialize",
+                  "workspace_execute", "flutter-test", "expo-test"]
+        write_private(flag, {"demo": grants, "second": second})
         verifier = Verifier(ISSUER, RESOURCE, SUBJECT, state, jwks=self.jwks)
         policy = load_supervised_workspace_policy(verifier, [], supervised=True, multi=True)
-        cloud = Cloud()
+        cloud = EnrollmentCloud()
         policy.infisical.transport = cloud.transport
-        jobs = Jobs(state, policy, workflows=("probe_check", "workspace_prepare"))
-        app = build_http_app(verifier, jobs, workspace_candidate=True)
+        # Record a backend with only one of the second alias's granted profiles.
+        toolchains = {route: {"PATH": "/usr/bin:/bin"} for route in
+                      ("demo:expo-test", "demo:expo-apk-qa", "demo:flutter-test", "second:flutter-test")}
+        backend = WorkspaceWSL(toolchains, qa_plans={"demo:expo-apk-qa": {}}, infisical=policy.infisical)
+        execution = state / SUPERVISED_EXECUTION
+        write_private(execution, {})
+        policy.backend, policy.execution_binding = backend, execution.read_bytes()
+        jobs = Jobs(state, policy, workflows=("probe_check", "workspace_prepare", "workspace_execute"))
+        app = build_http_app(verifier, jobs, workspace_candidate=True, workspace_backend=backend)
         headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + self.token()}
 
         with TestClient(app, base_url="http://127.0.0.1:8765") as client:
@@ -1358,7 +1374,58 @@ class AuthTests(unittest.TestCase):
             self.assertEqual(payload("infisical_set_public", **new_key, profile="expo-apk-qa")["reason"],
                              "INFISICAL_DENIED")
             self.assertEqual(len(cloud.calls), seen)
-        self.assertEqual(json.loads(flag.read_text()), {"demo": [ENROLL, CREATE]})
+
+            initial = {"demo": grants, "second": second}
+            write_private(flag, initial)
+            with patch("project_os_bridge.workspace_jobs.read_project_binding") as identity:
+                def project(action, alias="SeCoNd"):
+                    return payload("infisical_project", project=alias, action=action)
+
+                def denied(action):
+                    self.assertEqual(project(action), {"status": "blocked", "reason": "INFISICAL_DENIED"})
+
+                identity.return_value = ("second", "example/second", 999)
+                denied("create")
+                identity.return_value = ("second", "example/second", 2)
+                runtime["github_projects"]["SECOND"] = {**runtime["github_projects"]["second"], "repository_id": 3}
+                write_private(runtime_path, runtime)
+                denied("create")
+                del runtime["github_projects"]["SECOND"]
+                runtime["github_projects"]["duplicate"] = dict(runtime["github_projects"]["second"])
+                write_private(runtime_path, runtime)
+                denied("create")
+                del runtime["github_projects"]["duplicate"]
+                write_private(runtime_path, runtime)
+                write_private(flag, {**initial, "second": [op for op in second if op != CREATE]})
+                denied("create")
+                self.assertEqual(len(cloud.calls), seen)
+                write_private(flag, initial)
+                cloud.denied_folder = "/build/public"
+                self.assertEqual(project("create"), {"status": "blocked", "reason": "INFISICAL_PROVIDER_DENIED"})
+                self.assertNotIn("second", policy.infisical.bindings)
+                cloud.denied_folder = None
+                self.assertEqual(project("create"), {"project": "second", "status": "present"})
+                self.assertNotIn("second", policy.infisical.bindings)
+                self.assertFalse(backend.configuration("second:flutter-test")[1])
+                cloud.on_verify = lambda: write_private(flag, {**initial, "second": [op for op in second if op != USE]})
+                denied("enroll")
+                self.assertNotIn("second", policy.infisical.bindings)
+                cloud.on_verify = None
+                write_private(flag, initial)
+                self.assertEqual(project("enroll"), {"project": "second", "environment": "dev", "status": "verified"})
+            execution_id, enrolled = backend.configuration("second:flutter-test")
+            self.assertTrue(enrolled)
+            request = {"project": "second", "profile": "flutter-test", "expected_sha": "a" * 40,
+                       "execution_id": execution_id, "context_id": execution_id}
+            self.assertTrue(direct_operation(policy, SUBJECT, request, "fixture")["infisical_at_execution"])
+            write_private(flag, {**initial, "second": [op for op in second if op != USE]})
+            with self.assertRaises(PermissionError):
+                direct_operation(policy, SUBJECT, request, "fixture")
+            self.assertEqual(backend.configuration("second:flutter-test"), (execution_id, True))
+            write_private(flag, initial)
+            self.assertEqual(policy.infisical.bindings["second"]["profiles"], {"flutter-test": []})
+            self.assertEqual(policy.infisical.bindings["demo"], pilot)
+            self.assertEqual(json.loads(flag.read_text()), initial)
 
     def test_supervised_execution_binding_is_local_and_revocable(self):
         from project_os_bridge.workspace_jobs import (SUPERVISED_GRANTS, SUPERVISED_EXECUTION,
@@ -1543,6 +1610,7 @@ else:
             with jobs.transaction() as conn:
                 before_count = conn.execute("SELECT count(*) FROM jobs").fetchone()[0]
             preview = payload("preview_workspace_execute", **direct_args)
+            self.assertEqual(preview, payload("preview_workspace_execute", **{**direct_args, "project": "DEMO"}))
             self.assertEqual(preview["commands"][-1], {"argv": ["npm", "run", "test"], "cwd": "."})
             denied(**direct_args)
             approved = {**direct_args, "operation_sha256": preview["operation_sha256"]}
@@ -1553,6 +1621,7 @@ else:
             with jobs.transaction() as conn:
                 self.assertEqual(conn.execute("SELECT count(*) FROM jobs").fetchone()[0], before_count)
             direct_job = payload("submit_workspace_execute", **approved)
+            self.assertEqual(direct_job, payload("submit_workspace_execute", **{**approved, "project": "DEMO"}))
             self.assertEqual(direct_job, payload("submit_workspace_execute", **approved))
             page = payload("list_jobs", project="demo", state="QUEUED")
             self.assertEqual([row["id"] for row in page["jobs"]], [direct_job["job_id"]])
