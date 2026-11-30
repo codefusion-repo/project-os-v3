@@ -443,8 +443,8 @@ def setup_git_ssh(ui, run, launch, which):
 
     gh = which("gh") and run(["gh", "auth", "status", "--hostname", "github.com"])[0] == 0
     if not verified():
-        if gh and ui.confirm("Preparar clave SSH", ["Selecciona una clave pública o genera Ed25519 localmente.",
-                                                    "GitHub recibirá únicamente la clave pública tras confirmación."]):
+        if ui.confirm("Preparar clave SSH", ["Selecciona una clave pública o genera Ed25519 localmente.",
+                                             "GitHub recibirá únicamente la clave pública tras confirmación."]):
             default = Path.home() / ".ssh/id_ed25519.pub"
             selected = ui.entry("Ruta de la clave pública (.pub). Vacío cancela.", default=str(default))
             if not selected:
@@ -459,10 +459,15 @@ def setup_git_ssh(ui, run, launch, which):
                     return
                 if launch(["ssh-keygen", "-t", "ed25519", "-f", str(public.with_suffix(""))]):
                     return
-            if (public_ssh_key(public) and run(["ssh-keygen", "-l", "-f", str(public)])[0] == 0
-                    and ui.confirm("Añadir clave pública a la cuenta GitHub activa", [str(public)])):
-                if launch(["env", "GH_HOST=github.com", "gh", "ssh-key", "add", str(public)]):
-                    ui.show("Git SSH", ["GitHub no confirmó el alta. Revisa la clave y el permiso de la sesión."])
+            if not (public_ssh_key(public) and run(["ssh-keygen", "-l", "-f", str(public)])[0] == 0):
+                ui.show("Git SSH", ["Selecciona una clave pública válida del usuario."])
+                return
+            uploaded = False
+            if gh and ui.confirm("Añadir clave pública a la cuenta GitHub activa", [str(public)]):
+                uploaded = launch(["env", "GH_HOST=github.com", "gh", "ssh-key", "add", str(public)]) == 0
+            if not uploaded:
+                ui.show("Git SSH", ["Si la clave aún no está registrada, añade solo el archivo .pub en GitHub.",
+                                    "https://github.com/settings/keys"])
         if ui.confirm("Comprobar conexión SSH interactiva", [
             "Solo acepta la clave de host si coincide con la huella oficial de GitHub.", SSH_FINGERPRINTS,
         ]):

@@ -200,13 +200,15 @@ class Providers(unittest.TestCase):
 
     def test_integrations_resume_codex_after_bridge_and_keep_independent_selections(self):
         ui = RecordingUI()
-        ui.menu = Mock(return_value=["Infisical", "Local Bridge", "Codex", "Vercel"])
+        ui.menu = Mock(return_value=["Infisical", "Local Bridge", "Codex", "Vercel", "GitHub CLI", "Git SSH"])
         enrollment = tui.Enrollment(selector, setup, ui=ui)
         events = []
         ready = False
 
-        def native(name, *_args, **_kwargs):
+        def native(name, config, *_args, **_kwargs):
             events.append(name)
+            if name == "GitHub CLI":
+                self.assertEqual(config["login"][-2:], ("--scopes", "write:public_key"))
             if name == "Vercel":
                 raise OSError("synthetic installation failure")
             return True
@@ -224,7 +226,7 @@ class Providers(unittest.TestCase):
         enrollment.action = Mock(side_effect=lambda *_: events.append("toolchain"))
         with patch.object(setup, "native_detect", return_value="Ausente"), patch.object(setup, "native_setup", side_effect=native):
             enrollment.integrations({})
-        self.assertEqual(events, ["Codex", "Vercel", "Local Bridge", "Infisical", "toolchain"])
+        self.assertEqual(events, ["GitHub CLI", "Git SSH", "Codex", "Vercel", "Local Bridge", "Infisical", "toolchain"])
         enrollment.action.assert_called_once()
         self.assertEqual(enrollment.action.call_args.args[1], ["codex-toolchain"])
         self.assertIn("Operación interrumpida", str(ui.shown))

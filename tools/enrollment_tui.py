@@ -232,7 +232,10 @@ class Enrollment:
                 continue
             try:
                 if name in native:
-                    verified = self.providers.native_setup(name, native[name], self.ui, root=self.root)
+                    config = native[name]
+                    if name == "GitHub CLI" and "Git SSH" in selected:
+                        config = {**config, "login": (*config["login"], "--scopes", "write:public_key")}
+                    verified = self.providers.native_setup(name, config, self.ui, root=self.root)
                     if name == "Codex":
                         codex_verified = verified
                 else:
