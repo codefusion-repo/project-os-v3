@@ -84,9 +84,9 @@ class MethodologyTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 installed_receipt()
 
-    def test_central_selection_ignores_legacy_pin_and_deduplicates(self):
+    def test_central_selection_ignores_dirty_and_deduplicates(self):
         (self.kit / "PROJECT_OS.md").write_text("uncommitted content\n")
-        result = build_context(self.kit, self.installed, self.project, "example/demo",
+        result = build_context(self.kit, self.installed,
                                "implement", ["testing", "repo-context", "testing"], ["comment", "comment"])
         self.assertEqual(result["methodology_revision"], self.installed)
         docs = {doc["path"]: doc for doc in result["documents"]}
@@ -98,89 +98,23 @@ class MethodologyTests(unittest.TestCase):
         self.assertIn("skills/testing/SKILL.md", docs)
         self.assertIn("templates/comment.md", docs)
         self.assertIn("adapters/browser-chat.md", docs)
-        self.assertEqual(docs["AGENTS.md"]["repository"], "example/demo")
+        self.assertNotIn("AGENTS.md", docs)
+        self.assertNotIn("docs/PRODUCT.md", docs)
+        self.assertNotIn("local-bridge/MVP.md", docs)
+        self.assertTrue(all(doc["repository"] == CANONICAL and doc["revision"] == self.installed
+                            for doc in docs.values()))
 
-    def test_kit_uses_installed_base_and_rejects_unknown_or_unsafe_selection(self):
-        result = build_context(self.kit, self.installed, self.project, CANONICAL, "implement", [], [])
+    def test_only_installed_revision_and_safe_selection(self):
+        result = build_context(self.kit, self.installed, "implement", [], [], expected_revision=self.installed)
         self.assertEqual(result["methodology_revision"], self.installed)
-        self.assertIn("docs/PRODUCT.md", {doc["path"] for doc in result["documents"]})
-        with self.assertRaises(ValueError):
-            build_context(self.kit, self.installed, self.project, CANONICAL, "implement", [], [],
-                          expected_revision=self.base)
+        (self.kit / "PROJECT_OS.md").write_text("new candidate\n")
+        newer = self.commit(self.kit)
+        for revision in (self.base, newer, "0" * 40, "HEAD"):
+            with self.assertRaises(ValueError):
+                build_context(self.kit, self.installed, "implement", [], [], expected_revision=revision)
         for workflow, skills in [("../AGENTS", []), ("implement", ["../secret"]), ("missing", [])]:
             with self.assertRaises(ValueError):
-                build_context(self.kit, self.installed, self.project, CANONICAL, workflow, skills, [])
-
-    def test_project_without_pin_uses_central_and_rejects_explicit_mismatch(self):
-        for marker in ("", "Project-OS-Version: " + "f" * 40, "Project-OS-Version: main"):
-            (self.project / "AGENTS.md").write_text("Canonical codefusion-repo/project-os-v3\n" + marker + "\n")
-            self.commit(self.project)
-            result = build_context(self.kit, self.installed, self.project, "example/demo", "implement", [], [])
-            self.assertEqual(result["methodology_revision"], self.installed)
-        with self.assertRaises(ValueError):
-            build_context(self.kit, self.installed, self.project, "example/demo", "implement", [], [],
-                          expected_revision=self.base)
-        result = build_context(self.kit, self.installed, None, CANONICAL, "implement", [], [])
-        self.assertEqual(result["methodology_revision"], self.installed)
-
-    def test_newer_integrated_pin_without_runtime_update(self):
-        (self.kit / "PROJECT_OS.md").write_text("integrated methodology\n")
-        integrated = self.commit(self.kit)
-        (self.project / "AGENTS.md").write_text(
-            "Canonical codefusion-repo/project-os-v3\nProject-OS-Version: " + integrated + "\n")
-        self.commit(self.project)
-        for repo in (CANONICAL,):
-            result = build_context(self.kit, self.installed, self.project, repo,
-                                   "implement", [], [], expected_revision=integrated,
-                                   integrated_head=lambda: integrated)
-            self.assertEqual(result["methodology_revision"], integrated)
-            self.assertEqual(result["installed_revision"], self.installed)
-            self.assertEqual(result["provenance"], "canonical_main_verified_git_objects")
-            self.assertEqual(next(d["content"] for d in result["documents"]
-                                  if d["path"] == "PROJECT_OS.md"), "integrated methodology\n")
-        (self.kit / "PROJECT_OS.md").write_text("unreviewed candidate\n")
-        candidate = self.commit(self.kit)
-        with self.assertRaises(ValueError):
-            build_context(self.kit, self.installed, self.project, CANONICAL,
-                          "implement", [], [], expected_revision=candidate,
-                          integrated_head=lambda: integrated)
-        with self.assertRaises(ValueError):
-            build_context(self.kit, self.installed, self.project, CANONICAL,
-                          "implement", [], [], expected_revision="0" * 40,
-                          integrated_head=lambda: integrated)
-        with self.assertRaises(PermissionError):
-            def denied():
-                raise PermissionError("DENIED")
-            build_context(self.kit, self.installed, self.project, CANONICAL,
-                          "implement", [], [], expected_revision=integrated,
-                          integrated_head=denied)
-
-    def test_newer_pin_from_separate_authorized_canonical_checkout(self):
-        # Two existing fixture roots model installation and development.
-        # Only development has fetched the newly integrated objects.
-        development = self.root / "development"
-        self.init(development, CANONICAL)
-        self.git(development, "fetch", str(self.kit), self.installed)
-        self.git(development, "checkout", "--detach", self.installed)
-        (development / "PROJECT_OS.md").write_text("integrated from development\n")
-        integrated = self.commit(development)
-        (development / "PROJECT_OS.md").write_text("dirty not authoritative\n")
-        (self.project / "AGENTS.md").write_text(
-            "Canonical codefusion-repo/project-os-v3\nProject-OS-Version: " + integrated + "\n")
-        self.commit(self.project)
-        for repository, root in ((CANONICAL, development),):
-            result = build_context(self.kit, self.installed, root, repository, "implement", [], [],
-                                   expected_revision=integrated, integrated_head=lambda: integrated,
-                                   canonical_checkout=lambda: development)
-            self.assertEqual(result["installed_revision"], self.installed)
-            self.assertEqual(result["methodology_revision"], integrated)
-            self.assertEqual(result["provenance"], "canonical_main_verified_git_objects")
-            self.assertEqual(next(d["content"] for d in result["documents"]
-                                  if d["path"] == "PROJECT_OS.md"), "integrated from development\n")
-        self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.installed)
-        self.assertEqual((development / "PROJECT_OS.md").read_text(), "dirty not authoritative\n")
-        for alternate, main in ((lambda: self.project, integrated), (lambda: development, self.installed)):
-            with self.assertRaises(ValueError):
-                build_context(self.kit, self.installed, development, CANONICAL, "implement", [], [],
-                              expected_revision=integrated, integrated_head=lambda: main,
-                              canonical_checkout=alternate)
+                build_context(self.kit, self.installed, workflow, skills, [])
+        # A project locator is no longer part of the methodology contract.
+        with self.assertRaises(TypeError):
+            build_context(self.kit, self.installed, "implement", [], [], project=self.project)

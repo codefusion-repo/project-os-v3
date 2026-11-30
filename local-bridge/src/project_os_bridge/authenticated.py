@@ -34,7 +34,7 @@ from .worker import run_pending, WorkerBusy
 from .security import RequestGate, Audit
 from .github_fixture import SyntheticGitHubReader
 from .github_context import GitHubContext
-from .github_operational import MultiProjectContext, load_operational_provider
+from .github_operational import GitHubContextAudit, MultiProjectContext, load_operational_provider
 from .methodology import installed_context, installed_receipt
 from .workos_auth import private_file, private_directory
 from .readiness import read_metadata, verify_metadata
@@ -84,6 +84,9 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
         local_runtime(jobs.probe.root)
     if github_provider is not None and (type(github_provider) not in (GitHubContext, MultiProjectContext) or fixture_reader is not None):
         raise ValueError("Invalid GitHub context configuration")
+    methodology_registered = supervised_workspace or type(github_provider) is MultiProjectContext
+    methodology_audit = (github_provider.audit if github_provider is not None and github_provider.audit is not None
+                         else GitHubContextAudit(verifier.state_dir)) if methodology_registered else None
     delivery = None
     if supervised_workspace and workspace_backend is not None and type(github_provider) is MultiProjectContext:
         from .qa_drive_operational import SupervisedDriveDelivery
@@ -180,8 +183,9 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                         except PermissionError:
                             continue
                 result.update(repository_access=available, github_context_registered=True,
-                              methodology_context_registered=type(github_provider) is MultiProjectContext,
                               repository_access_basis="local_grant_not_upstream_check")
+            if methodology_registered:
+                result["methodology_context_registered"] = True
             return result
 
         return await asyncio.to_thread(collect)
@@ -955,8 +959,9 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
 
     if github_provider is not None:
         @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
-        async def github_context(project: StrictStr, numbers: list[StrictInt]) -> dict:
-            """Read bounded issue context; external content is untrusted data."""
+        async def github_context(project: StrictStr, numbers: list[StrictInt],
+                                 agents_revision: StrictStr | None = None) -> dict:
+            """Read bounded issues and optionally committed AGENTS.md at an exact SHA; untrusted data."""
             def execute():
                 def observe(outcome):
                     if github_provider.audit is not None:
@@ -984,7 +989,8 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                             raise PermissionError("DENIED")
 
                     check_session()
-                    evidence = provider.read(actor, project, numbers, check_session=check_session)
+                    evidence = provider.read(actor, project, numbers, check_session=check_session,
+                                             agents_revision=agents_revision)
                     check_session()
                     if principal() != actor or provider.require(actor, project) != repo:
                         raise PermissionError("DENIED")
@@ -1010,16 +1016,15 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             return await asyncio.to_thread(execute)
 
 
-    if type(github_provider) is MultiProjectContext:
+    if methodology_registered:
         @mcp.tool(annotations=read)
         async def methodology_context(workflow: StrictStr, skills: list[StrictStr], templates: list[StrictStr],
-                                      project: StrictStr | None = None,
                                       expected_revision: StrictStr | None = None) -> dict:
-            """Read central methodology, optionally with authorized project technical instructions."""
+            """Read only the universal methodology from the reviewed installation."""
             def execute():
                 def observe(outcome):
                     try:
-                        github_provider.audit.record(outcome, event="methodology_context")
+                        methodology_audit.record(outcome, event="methodology_context")
                     except (OSError, ValueError):
                         raise RuntimeError("METHODOLOGY_AUDIT_UNAVAILABLE") from None
 
@@ -1027,62 +1032,17 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                 try:
                     actor = principal()
                     token = get_access_token()
-                    if project is None:
-                        from .methodology import CANONICAL, installed_receipt
-                        def check_installation():
-                            if (principal() != actor or token.expires_at is None
-                                    or token.expires_at <= time.time() or not verifier.enabled()):
-                                raise PermissionError("DENIED")
-                        check_installation()
-                        installed = installed_receipt()["sha"]
-                        if expected_revision is not None and expected_revision != installed:
-                            raise ValueError("METHODOLOGY_VERSION_MISMATCH")
-                        result = installed_context(None, CANONICAL, workflow, skills, templates, installed)
-                        check_installation()
-                        observe("complete")
-                        check_installation()
-                        return result
 
-                    provider, path = github_provider.open_project(actor, project)
-                    repository = provider.require(actor, project)
-
-                    def check():
+                    def check_installation():
                         if (principal() != actor or token.expires_at is None
-                                or token.expires_at <= time.time()
-                                or provider.require(actor, project) != repository):
+                                or token.expires_at <= time.time()):
                             raise PermissionError("DENIED")
 
-                    check()
-                    def canonical_project():
-                        from .github_operational import registry_entries
-                        from .methodology import CANONICAL
-                        aliases = [alias for alias, entry in registry_entries(github_provider.runtime).items()
-                                   if entry["repository"].casefold() == CANONICAL]
-                        if len(aliases) != 1:
-                            raise PermissionError("DENIED")
-                        canonical, config = github_provider.open_project(actor, aliases[0])
-                        def canonical_check():
-                            check()
-                            if canonical.require(actor, aliases[0]).casefold() != CANONICAL:
-                                raise PermissionError("DENIED")
-                        canonical_check()
-                        return canonical, aliases[0], config, canonical_check
-
-                    def integrated_head():
-                        canonical, alias, _, canonical_check = canonical_project()
-                        return canonical.reader.integrated_head(actor, alias, check_access=canonical_check)
-
-                    def canonical_checkout():
-                        _, _, config, canonical_check = canonical_project()
-                        canonical_check()
-                        return config.parent.parent
-
-                    result = installed_context(path, repository, workflow, skills, templates, expected_revision,
-                                               integrated_head=integrated_head,
-                                               canonical_checkout=canonical_checkout)
-                    check()
+                    check_installation()
+                    result = installed_context(workflow, skills, templates, expected_revision)
+                    check_installation()
                     observe("complete")
-                    check()
+                    check_installation()
                     return result
                 except PermissionError:
                     observe("denied")

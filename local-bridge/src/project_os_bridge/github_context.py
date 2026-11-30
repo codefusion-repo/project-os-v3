@@ -182,8 +182,15 @@ class GitHubContext:
         except (OSError, ValueError, TypeError):
             raise PermissionError("DENIED") from None
 
-    def read(self, principal, project, numbers, *, check_session=None):
+    def read(self, principal, project, numbers, *, check_session=None, agents_revision=None):
         repo = self.require(principal, project)
+        if agents_revision is not None and (not isinstance(agents_revision, str)
+                or not re.fullmatch(r"[0-9a-f]{40}", agents_revision)):
+            raise ValueError("Invalid revision")
+        if (not isinstance(numbers, (list, tuple)) or len(numbers) > 5
+                or (not numbers and agents_revision is None)
+                or any(type(n) is not int or not 1 <= n <= 2_147_483_647 for n in numbers)):
+            raise ValueError("Invalid issue selection")
 
         def check_access():
             if check_session is not None:
@@ -193,7 +200,8 @@ class GitHubContext:
 
         check_access()
         try:
-            raw = self.reader.batch_issues(principal, project, numbers, check_access=check_access)
+            raw = (self.reader.batch_issues(principal, project, numbers, check_access=check_access)
+                   if numbers else {"complete": True, "issues": {}})
             failure = None
         except GitHubReadError as exc:
             failure = _error(str(exc))
@@ -206,6 +214,17 @@ class GitHubContext:
         }
         if failure is not None:
             response["omitted_issues"] = list(dict.fromkeys(numbers))
+        if agents_revision is not None:
+            try:
+                agents = self.reader.agents_document(principal, project, agents_revision, check_access=check_access)
+                content, altered = _text(agents["content"])
+                if altered:
+                    response["agents"] = {"complete": False, "error": "CONTENT_FILTERED"}
+                else:
+                    response["agents"] = {"complete": True, "data": {**agents, "content": content}}
+            except GitHubReadError as exc:
+                response["agents"] = {"complete": False, "error": _error(str(exc))}
+            response["complete"] &= response["agents"]["complete"]
         # Reserve space for all omission identifiers and error metadata.
         budget = MAX_CONTEXT_BYTES - 1024
         for number, item in raw["issues"].items():
