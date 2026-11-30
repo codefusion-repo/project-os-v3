@@ -46,7 +46,7 @@ class SupervisedWorkspacePolicy(Policy):
         if admin_manifest is not None:
             from .remote_wsl import augment_entries
             self.initial_entries = augment_entries(self.initial_entries, admin_manifest)
-        self.initial = self.current(startup=True)
+        self.initial = self.current()
         self.admin = None
         allow_missing_infisical = False
         if admin_manifest is not None:
@@ -60,7 +60,7 @@ class SupervisedWorkspacePolicy(Policy):
                     allow_missing_infisical |= "infisical" in plan and plan["infisical"] is not None
         self.infisical = (InfisicalBindings(self.root, self.initial, entries=self.initial_entries,
                                            allow_missing=allow_missing_infisical)
-                          if allow_missing_infisical or (self.initial and os.path.lexists(self.root / INFISICAL_BINDINGS))
+                          if allow_missing_infisical or os.path.lexists(self.root / INFISICAL_BINDINGS)
                           else None)
         self.execution_binding = None
         self.installation_toolchains = {}
@@ -94,7 +94,7 @@ class SupervisedWorkspacePolicy(Policy):
         except (OSError, ValueError, TypeError):
             return False
 
-    def current(self, *, startup=False):
+    def current(self):
         path = self.root / SUPERVISED_GRANTS
         try:
             try:
@@ -106,7 +106,6 @@ class SupervisedWorkspacePolicy(Policy):
             data = json.loads(raw, object_pairs_hook=_unique_object)
             entries = registry_entries(self.runtime)
             if (not isinstance(data, dict) or (not data and not self.allow_empty_grants)
-                    or (startup and not set(data) <= set(entries))
                     or any(not PROJECT.fullmatch(key) for key in data)):
                 raise ValueError("Invalid workspace grants")
             for ops in data.values():
@@ -229,18 +228,16 @@ def load_supervised_workspace_backend(policy):
         _environment(config)
     candidates, toolchains, plans, signers = {}, {}, {}, {}
     required = {"workspace_prepare", "workspace_materialize", "workspace_execute"}
-    # Legacy bindings supply defaults only when there is exactly one distinct
-    # configuration among currently approved routes. Never guess between conflicts.
+    # Existing owner-private toolchains describe installed tools, not grants.
+    # Reuse an unambiguous configuration even if its old route is now dormant.
+    # Only the live resource grants below authorize execution.
     for project, profiles in data.items():
         if not PROJECT.fullmatch(project) or not isinstance(profiles, dict) or not profiles or not set(profiles) <= profiles_allowed:
             raise ValueError("Invalid workspace execution profiles")
-        ops = policy.initial.get(project, frozenset())
         for profile, entry in profiles.items():
             extra = {"qa", "qa_signing"} if profile in QA_PROFILES else set()
             if not isinstance(entry, dict) or not extra <= set(entry) <= extra | {"toolchain"}:
                 raise ValueError("Invalid workspace execution binding")
-            if not required | {profile} <= ops:
-                continue  # Keep dormant private configuration; do not authorize it.
             if "toolchain" in entry:
                 config = entry["toolchain"]
                 _environment(config)

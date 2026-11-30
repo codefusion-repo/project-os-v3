@@ -1698,6 +1698,47 @@ class AuthTests(unittest.TestCase):
         write_private(state / SUPERVISED_EXECUTION, {"$toolchains": {"expo-test": {"PATH": "/bin"}}})
         self.assertIsNone(policy.installation_toolchain("expo-test"))
 
+    def test_dormant_project_configuration_does_not_disable_installation(self):
+        from project_os_bridge.infisical import READ, USE, InfisicalError, BINDINGS
+        from project_os_bridge.remote_wsl import MANIFEST
+        from project_os_bridge.wsl_enrollment_v1 import SOURCE_SHA256
+        from project_os_bridge.workspace_jobs import (SUPERVISED_GRANTS, SUPERVISED_EXECUTION,
+            load_supervised_workspace_policy, load_supervised_workspace_backend)
+        from test_infisical import config, enroll, write_private
+
+        state, service = self.root / "state", self.root / "service"
+        for directory in (state, service):
+            directory.mkdir(mode=0o700)
+        (state / self.flag.name).touch(mode=0o600)
+        write_private(service / "runtime.json", {"tunnel": "fixture", "tunnel_id": "fixture",
+            "image": None, "github_projects": {}})
+        write_private(state / MANIFEST, {"script_sha256": SOURCE_SHA256, "projects": {}})
+        grants = {"demo": [READ, USE, "workspace_prepare", "workspace_materialize", "workspace_execute", "codex-implement"]}
+        execution = {"demo": {"codex-implement": {"toolchain": {"PATH": "/usr/bin:/bin"}}}}
+        write_private(state / SUPERVISED_GRANTS, grants)
+        write_private(state / SUPERVISED_EXECUTION, execution)
+        enroll(state, config())
+        verifier = Verifier(ISSUER, RESOURCE, SUBJECT, state, jwks=self.jwks)
+        with patch("project_os_bridge.diagnostics.bounded_text", return_value="microsoft-wsl2"), \
+             patch("project_os_bridge.workspace_jobs.os", wraps=os) as host_os:
+            host_os.getuid.return_value = 1000
+            policy = load_supervised_workspace_policy(verifier, [], supervised=True, multi=True)
+        self.assertEqual(policy.initial, {})
+        self.assertFalse(policy.available())
+        self.assertIsNone(load_supervised_workspace_backend(policy))
+        self.assertEqual(policy.installation_toolchain("codex-implement")["PATH"], "/usr/bin:/bin")
+        self.assertTrue(policy.admin.instance_status(SUBJECT)["authorized"])
+        with self.assertRaises(PermissionError):
+            policy.require(SUBJECT, READ, "demo")
+        with self.assertRaises(InfisicalError):
+            policy.infisical.job_values("demo", "expo-test", lambda: True)
+        with self.assertRaises(PermissionError):
+            policy.admin.infisical_status(SUBJECT, {"project_id": config()["project_id"],
+                "environment": "dev", "path": "/test"}, lambda: None)
+        self.assertEqual(json.loads((state / SUPERVISED_GRANTS).read_text()), grants)
+        self.assertEqual(json.loads((state / SUPERVISED_EXECUTION).read_text()), execution)
+        self.assertEqual(json.loads((state / BINDINGS).read_text()), {"demo": config()})
+
     def test_supervised_execution_binding_is_local_and_revocable(self):
         from project_os_bridge.workspace_jobs import (SUPERVISED_GRANTS, SUPERVISED_EXECUTION,
             load_supervised_workspace_policy, load_supervised_workspace_backend)

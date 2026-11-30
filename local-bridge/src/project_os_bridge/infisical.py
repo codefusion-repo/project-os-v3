@@ -577,6 +577,7 @@ class InfisicalBindings:
         self.write_lock = threading.Lock()
         self.entries = entries or {}
         self.allow_missing = allow_missing
+        self.use_projects = frozenset(project for project, ops in initial_grants.items() if USE in ops)
         self.bindings = self.read()
         self.enrollment = (validate_enrollment(self.bindings.pop(ENROLLMENT))
                            if ENROLLMENT in self.bindings else None)
@@ -588,9 +589,9 @@ class InfisicalBindings:
             validate_enrollment(policy)
         for project, data in self.bindings.items():
             validate_binding(data)
-            if ("repository_id" not in data
-                    and (project not in initial_grants or (data["profiles"] and USE not in initial_grants[project]))):
-                raise ValueError("INFISICAL_BINDING_INVALID")
+        # A valid but dormant binding is configuration, not authority.
+        # Live grants are checked by the operation; build use also retains its
+        # initial authorization ceiling. Do not block unrelated providers.
 
     def read(self, raw=None):
         try:
@@ -714,6 +715,9 @@ class InfisicalBindings:
                 temporary.unlink(missing_ok=True)
 
     def job_values(self, project, profile, enabled, *, static_names=()):
+        if project not in self.use_projects:
+            raise InfisicalError("INFISICAL_DENIED")
+
         def check():
             if not enabled():
                 raise InfisicalError("INFISICAL_AUTHORIZATION_REVOKED")

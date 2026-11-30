@@ -463,8 +463,11 @@ class InfisicalTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "INFISICAL_BINDING_INVALID"):
                 validate_binding({**config(), **change})
         enroll(self.root, config())
-        with self.assertRaisesRegex(ValueError, "INFISICAL_BINDING_INVALID"):
-            InfisicalBindings(self.root, {"demo": [READ]})
+        dormant = InfisicalBindings(self.root, {"demo": [READ]}, transport=self.cloud.transport)
+        self.assertEqual(dormant.bindings["demo"], config())
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_DENIED"):
+            dormant.job_values("demo", "expo-test", lambda: True)
+        self.assertEqual(self.cloud.calls, [])
         backend = WorkspaceWSL({"demo:expo-test": {"PATH": "/usr/bin:/bin"}}, infisical=self.bindings())
         self.assertTrue(backend.configuration("demo:expo-test")[1])
         with self.assertRaises(PermissionError):
@@ -512,8 +515,10 @@ class InfisicalTests(unittest.TestCase):
         self.assertEqual(validate_binding({**reader_only, "profiles": {"expo-test": []}})["profiles"],
                          {"expo-test": []})
         enroll(self.root, binding)
-        with self.assertRaisesRegex(ValueError, "INFISICAL_BINDING_INVALID"):
-            InfisicalBindings(self.root, {"demo": [READ, WRITE]})
+        dormant = InfisicalBindings(self.root, {"demo": [READ, WRITE]}, transport=self.cloud.transport)
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_DENIED"):
+            dormant.job_values("demo", "expo-test", lambda: True)
+        self.assertEqual(self.cloud.calls, [])
 
     def test_provider_faults_and_revocation_fail_without_old_values(self):
         bindings = self.bindings()
