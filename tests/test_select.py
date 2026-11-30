@@ -392,12 +392,12 @@ class AdministrationTerminal(unittest.TestCase):
                 # Consume the main menu through its last option before entering.
                 # "Proyecto" is also present in "Proyectos" on the old screen.
                 until(b'Salir')
-                os.write(master, b'\r')
+                os.write(master, b'\x0e\r')
                 until(b'A\xc3\xb1adir carpeta o repositorio')
                 os.write(master, b'\x03')
                 # The unique final option must be rendered again on return.
                 until(b'Salir')
-                # The menu starts at Proyectos; Up wraps to Salir.
+                # Up from the first action wraps to Salir.
                 os.write(master, b'\x10\r')
                 deadline = time.monotonic() + 8
                 while process.poll() is None:
@@ -419,6 +419,79 @@ class AdministrationTerminal(unittest.TestCase):
                 if process.poll() is None:
                     process.terminate()
                     process.wait(timeout=8)
+                os.close(master)
+
+    def test_tui_narrow_terminal_scrolls_to_selected_description(self):
+        with tempfile.TemporaryDirectory() as temp:
+            kit = install(Path(temp) / "kit")
+            script = ("import runpy; T=runpy.run_path(" + repr(str(kit / "tools/enrollment_tui.py")) +
+                      ")['Terminal']; print('RESULT:', T().menu('Menu', "
+                      "[(i, 'Option '+str(i)+' — Description '+str(i)) for i in range(9)]))")
+            master, slave = pty.openpty()
+            termios.tcsetwinsize(slave, (12, 40))
+            proc = subprocess.Popen([sys.executable, "-c", script], stdin=slave, stdout=slave,
+                                    stderr=slave, env=dict(os.environ, TERM="xterm"))
+            os.close(slave)
+            data = bytearray()
+            def wait_for(marker):
+                deadline = time.monotonic() + 8
+                while marker not in data:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+                        self.fail(f"Missing {marker!r}: {data[-1024:]!r}")
+                    try:
+                        data.extend(os.read(master, 65536))
+                    except OSError as exc:
+                        self.fail(str(exc))
+            try:
+                wait_for(b"Description 0")
+                os.write(master, b"\x10")
+                wait_for(b"Description 8")
+                os.write(master, b"\r")
+                wait_for(b"RESULT: 8")
+                self.assertEqual(proc.wait(timeout=8), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=8)
+                os.close(master)
+
+    def test_tui_narrow_confirmation_keeps_scope_readable_and_non_actionable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            kit = install(Path(temp) / "kit")
+            script = ("import runpy; T=runpy.run_path(" + repr(str(kit / "tools/enrollment_tui.py")) +
+                      ")['Terminal']; print('RESULT:', T().menu('Confirm', "
+                      "[(False, 'Cancel'), (True, 'Apply')], descriptions="
+                      "['Scope '+str(i) for i in range(10)], review_scope=True))")
+            master, slave = pty.openpty()
+            termios.tcsetwinsize(slave, (12, 40))
+            proc = subprocess.Popen([sys.executable, "-c", script], stdin=slave, stdout=slave,
+                                    stderr=slave, env=dict(os.environ, TERM="xterm"))
+            os.close(slave)
+            data = bytearray()
+            def wait_for(marker):
+                deadline = time.monotonic() + 8
+                while marker not in data:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+                        self.fail(f"Missing {marker!r}: {data[-1024:]!r}")
+                    data.extend(os.read(master, 65536))
+                del data[:data.index(marker) + len(marker)]
+            try:
+                wait_for(b"Scope 0")
+                # Enter on scope is navigation, not approval.
+                os.write(master, b"\r")
+                os.write(master, b"\x1b[6~")
+                wait_for(b"Cancel")
+                os.write(master, b"\x1b[5~")
+                wait_for(b"Scope 0")
+                os.write(master, b"\x1b[6~\r")
+                wait_for(b"RESULT: False")
+                self.assertEqual(proc.wait(timeout=8), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=8)
                 os.close(master)
 
     def test_noninteractive_cli_preserves_multiline_report(self):

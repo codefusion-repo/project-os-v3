@@ -117,6 +117,16 @@ print("INSTALL_RECEIPT_PASS")
 PY
 [ -z "$(git status --porcelain --untracked-files=normal)" ]
 echo 'CI INSTALL AND NEGATIVE CONTROLS PASS'
+# Exercise the exact UI preparation command used by supervised maintenance
+# with real prompt_toolkit rather than the selector unit-test wheel fixture.
+ui_home="$(mktemp -d "$RUNNER_TEMP/project-os-ui.XXXXXXXX")"
+env -i PATH=/usr/bin:/bin HOME="$ui_home" LC_ALL=C PIP_CONFIG_FILE=/dev/null \
+  /bin/sh "$PWD/install.sh" --prepare-current "$GITHUB_SHA"
+"$ui_home/.local/bin/project-os-v3" --help >/dev/null
+.venv/bin/python -I -c 'import importlib.metadata as m; import prompt_toolkit; assert m.version("prompt_toolkit") == "3.0.53"'
+[ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]
+[ -z "$(git status --porcelain --untracked-files=normal)" ]
+echo 'SUPERVISED UI PREPARATION COMMAND PASS'
 # Compare installed retained source files with the exact publishing commit
 # recorded by PyPI. Data only: never import or execute downloaded source.
 upstream=191854fba83d1c69534f974564af85632372d995

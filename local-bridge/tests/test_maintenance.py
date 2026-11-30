@@ -63,6 +63,23 @@ class MaintenanceTests(unittest.TestCase):
             self.submit()
         self.launch.assert_called_once()
 
+    def test_update_preview_never_submits_or_accepts_wrong_ci(self):
+        run = {"id": 123, "run_attempt": 1, "workflow_id": m.WORKFLOW_ID,
+               "head_sha": NEW, "event": "push", "status": "completed", "conclusion": "success"}
+        responses = [{"object": {"sha": NEW}}, {"total_count": 1, "workflow_runs": [run]},
+                     {"total_count": 1, "artifacts": [{"name": "maintenance-wheel-1-" + WHEEL}]}]
+        with (patch.object(m, "api", side_effect=responses),
+              patch.object(m, "approved_main") as approved):
+            info = self.service.update_info()
+            self.assertEqual(info, {"state": "available", "expected_sha": OLD,
+                                    "target_sha": NEW, "wheel_sha256": WHEEL, "ci_run_id": 123})
+            self.assertEqual(approved.call_args.args[0]["target_sha"], NEW)
+        self.launch.assert_not_called()
+        run["conclusion"] = "failure"
+        with patch.object(m, "api", side_effect=responses[:2]):
+            self.assertEqual(self.service.update_info()["state"], "ci_pending_or_unverified")
+        self.launch.assert_not_called()
+
     def test_revocation_at_dispatch_and_ambiguous_launch(self):
         self.authorize.side_effect = [None, PermissionError("DENIED")]
         with self.assertRaises(PermissionError):

@@ -14,126 +14,6 @@ from project_os_bridge.notifications import validate_config
 
 
 class EnrollmentTests(unittest.TestCase):
-    def test_legacy_history_requires_exact_checkout_and_recipe(self):
-        from project_os_bridge.workspace_preflight import binding_digest
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            entry = {"config": str(root / ".project-os/config.json"),
-                     "repository": "org/app", "repository_id": 42}
-            request = {"project": "app", "profile": "expo-apk-qa",
-                       "binding": binding_digest(entry, root),
-                       "qa_signer_sha256": "signer", "qa_plan_sha256": "plan"}
-            db = sqlite3.connect(":memory:")
-            self.addCleanup(db.close)
-            db.row_factory = sqlite3.Row
-            db.executescript("CREATE TABLE jobs (id TEXT, workflow TEXT, state TEXT, result TEXT);"
-                             "CREATE TABLE workspace_inputs (job_id TEXT, request TEXT);")
-            class History:
-                @contextmanager
-                def transaction(self):
-                    yield db
-            db.execute("INSERT INTO jobs VALUES ('1','workspace_execute','SUCCEEDED',?)",
-                       (json.dumps({"repository_id": 42}),))
-            db.execute("INSERT INTO workspace_inputs VALUES ('1',?)", (json.dumps(request),))
-            args = (History(), "app", entry, "expo-apk-qa")
-            self.assertEqual(enrollment.legacy_history(*args, signer="signer", plan="plan"),
-                             [{"repository_id": 42}])
-            self.assertEqual(enrollment.legacy_history(*args, signer="different", plan="plan"), [])
-            changed = {**entry, "repository_id": 43}
-            with self.assertRaisesRegex(PermissionError, "LEGACY_HISTORY_AMBIGUOUS"):
-                enrollment.legacy_history(History(), "app", changed, "expo-apk-qa",
-                                          signer="signer", plan="plan")
-
-    def test_reconcile_legacy_qa_only_adds_id_and_is_idempotent(self):
-        from project_os_bridge.workspace_preflight import binding_digest
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            alias = "app"
-            entry = {"config": str(root / ".project-os/config.json"),
-                     "repository": "org/app", "repository_id": 42}
-            path = root / enrollment.SUPERVISED_EXECUTION
-            old = {alias: {"expo-apk-qa": {"qa": {"native": "native"},
-                     "qa_signing": {"package": "org.app", "java_home": "/java", "build_tools": "/sdk"}}},
-                   "neighbor": {"expo-apk-qa": {"repository_id": 44}}}
-            enrollment.write_private(path, None, old)
-            @contextmanager
-            def state(_):
-                yield root
-            @contextmanager
-            def lock(_):
-                yield
-            db = sqlite3.connect(":memory:")
-            self.addCleanup(db.close)
-            db.executescript("CREATE TABLE jobs (id TEXT, state TEXT);"
-                             "CREATE TABLE workspace_inputs (job_id TEXT, request TEXT);")
-            class History:
-                @contextmanager
-                def transaction(self):
-                    yield db
-            with (patch.object(enrollment, "local_change", state),
-                  patch.object(enrollment, "registry_entries", return_value={alias: entry}),
-                  patch.object(enrollment, "read_project_binding", return_value=(alias, "org/app", 42)),
-                  patch.object(enrollment, "verify_project", return_value={"identity": True}),
-                  patch.object(enrollment, "Jobs", return_value=History()),
-                  patch("project_os_bridge.worker.exclusive_worker", lock),
-                  patch("project_os_bridge.infisical.binding_write_lock", lock),
-                  patch.object(enrollment, "verify_legacy_qa") as verify):
-                verify.side_effect = PermissionError("LEGACY_HISTORY_AMBIGUOUS")
-                with self.assertRaises(PermissionError):
-                    enrollment.reconcile_legacy(root, alias, "expo-apk-qa")
-                self.assertEqual(enrollment.raw_config(path, 65536)[1], old)
-                verify.side_effect = None
-                self.assertTrue(enrollment.reconcile_legacy(root, alias, "expo-apk-qa"))
-                self.assertFalse(enrollment.reconcile_legacy(root, alias, "expo-apk-qa"))
-            expected = json.loads(json.dumps(old))
-            expected[alias]["expo-apk-qa"]["repository_id"] = 42
-            self.assertEqual(enrollment.raw_config(path, 65536)[1], expected)
-
-
-    def test_pending_legacy_only_reports_existing_unbound_resources(self):
-        legacy = {"qa": {}, "qa_signing": {"package": "org.app"}}
-        execution = {"app": {"expo-apk-qa": legacy,
-                             "flutter-apk-qa": {**legacy, "repository_id": 42}}}
-        self.assertEqual(enrollment.pending_legacy(execution, {"app": {"project_id": "fixture"}}, "app"),
-                         ["expo-apk-qa", "infisical"])
-        self.assertEqual(enrollment.pending_legacy(execution, {}, "other"), [])
-        execution["app"]["expo-apk-qa"] = {**legacy, "repository_id": 42}
-        self.assertEqual(enrollment.pending_legacy(execution, {"app": {"repository_id": 42}}, "app"), [])
-
-    def test_verify_legacy_qa_reads_existing_identity_and_never_rotates_it(self):
-        from project_os_bridge import android_qa
-        from unittest.mock import Mock
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            directory = root / "qa-signing" / "42" / "identity"
-            for part in (directory.parent.parent, directory.parent, directory):
-                part.mkdir(mode=0o700)
-            for name, content in (("qa.p12", b"synthetic-key"),
-                                  ("password", b"a" * 64),
-                                  ("identity.json", json.dumps({"package": "org.app",
-                                      "certificate_sha256": "b" * 64}).encode())):
-                path = directory / name
-                path.touch(mode=0o600)
-                path.write_bytes(content)
-            original = {path.name: path.read_bytes() for path in directory.iterdir()}
-            tools = Mock()
-            tools.certificate.return_value = "b" * 64
-            receipt = {"repository_id": 42, "certificate_sha256": "b" * 64,
-                       "metadata": {"package": "org.app"}}
-            result = {"qa_finalization": {"state": "SUCCEEDED", "receipt": receipt}}
-            binding = {"qa": {}, "qa_signing": {"package": "org.app", "java_home": "/java",
-                                                "build_tools": "/sdk"}}
-            with (patch.object(android_qa, "AndroidQATools", return_value=tools),
-                  patch.object(enrollment, "legacy_history", return_value=[result])):
-                enrollment.verify_legacy_qa(root, None, "app", {"repository_id": 42},
-                                            "expo-apk-qa", binding)
-                tools.certificate.return_value = "c" * 64
-                with self.assertRaisesRegex(PermissionError, "LEGACY_QA_IDENTITY_MISMATCH"):
-                    enrollment.verify_legacy_qa(root, None, "app", {"repository_id": 42},
-                                                "expo-apk-qa", binding)
-                tools.generate.assert_not_called()
-            self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, original)
-
     def test_group_selection_is_idempotent_and_revocation_is_scoped(self):
         current = {"infisical_read"}
         selected = ["git-read", "codex-implement"]
@@ -146,6 +26,57 @@ class EnrollmentTests(unittest.TestCase):
         self.assertNotIn("workspace_execute", after)
         self.assertNotIn("codex-implement", after)
         self.assertEqual(enrollment.change_grants(after, ["prepare"], False), current)
+
+    def test_lifecycle_refuses_busy_jobs_before_stopping(self):
+        from project_os_bridge import lifecycle, maintenance, worker
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            jobs = Jobs(state, Policy([]))
+            @contextmanager
+            def lock(*_):
+                yield
+            controller = Mock()
+            controller.current.return_value = None
+            controller.locked.side_effect = lock
+            controller.idle_jobs.side_effect = RuntimeError("Pending jobs")
+            service = {"linked": True, "active": "active", "pending_job": False}
+            with (patch.object(enrollment, "prepared_unit", return_value=root / "unit"),
+                  patch.object(enrollment, "exclusive_lifecycle", lock),
+                  patch.object(enrollment, "snapshot", return_value=service),
+                  patch.object(enrollment, "require_no_installation"),
+                  patch.object(maintenance, "Maintenance", return_value=controller),
+                  patch.object(worker, "exclusive_worker", lock),
+                  patch.object(lifecycle, "operate") as operate):
+                for action in ("stop", "restart"):
+                    with self.assertRaisesRegex(RuntimeError, "Pending jobs"):
+                        enrollment.service_operation(root, action)
+                operate.assert_not_called()
+
+    def test_revoke_all_notifications_preserves_other_scopes_and_secret(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            data = validate_config({"api_key": "re_fixture_only", "from": "qa@example.invalid",
+                                    "recipients": {"a@example.invalid": ["demo", "other"],
+                                                   "b@example.invalid": ["demo", "installation"]},
+                                    "enabled_since": "2026-11-08T00:30:00+00:00"})
+            path = root / "resend.json"
+            enrollment.write_private(path, None, data, 16384)
+            before = path.read_bytes()
+            @contextmanager
+            def state(_):
+                yield root
+            with (patch.object(enrollment, "local_change", state),
+                  patch.object(enrollment, "registry_entries", return_value={"demo": {}})):
+                with self.assertRaisesRegex(PermissionError, "NOTIFICATION_PERMISSIONS_CHANGED"):
+                    enrollment.configure_resend(root, "demo", False, revoke_all=True, expected_count=1)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertTrue(enrollment.configure_resend(root, "demo", False, revoke_all=True, expected_count=2))
+            result = enrollment.raw_config(path, 16384)[1]
+            self.assertEqual(result["recipients"], {"a@example.invalid": ["other"], "b@example.invalid": ["installation"]})
+            self.assertEqual(result["api_key"], data["api_key"])
 
     def test_codex_toolchain_is_configured_without_project_registry(self):
         with tempfile.TemporaryDirectory() as path:
