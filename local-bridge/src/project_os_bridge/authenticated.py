@@ -848,28 +848,33 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
 
         @mcp.tool(annotations=read)
         async def preview_remote_wsl(project: StrictStr, request_key: StrictStr,
-                                     continue_from: StrictStr | None = None) -> dict:
-            """Preview a fixed, operator-staged enrollment for approval. No Job is created."""
-            return await admin_call(lambda actor, _, __: admin.preview(actor, project, request_key, continue_from))
+                                     continue_from: StrictStr | None = None,
+                                     enroll_infisical: StrictBool = False) -> dict:
+            """Derive a preview from existing authority. No local plan or Job is created."""
+            return await admin_call(lambda actor, _, __: admin.preview(
+                actor, project, request_key, continue_from, enroll_infisical=enroll_infisical))
 
         @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
                                             idempotent_hint=True, open_world_hint=True))
         async def submit_remote_wsl(project: StrictStr, script: Literal["wsl-enrollment-v1"],
                                     script_sha256: StrictStr, operation_sha256: StrictStr,
                                     request_key: StrictStr, ctx: Context,
-                                    continue_from: StrictStr | None = None) -> dict:
-            """Queue one exact approved enrollment. Same key returns the original Job."""
+                                    continue_from: StrictStr | None = None,
+                                    enroll_infisical: StrictBool = False) -> dict:
+            """Queue one authorized operation within existing grants. Same key returns the original Job."""
             params = ctx.request_context.params or {}
             arguments = params.get("arguments", {})
             expected = {"project", "script", "script_sha256", "operation_sha256", "request_key"}
             if continue_from is not None:
                 expected.add("continue_from")
+            if "enroll_infisical" in arguments:
+                expected.add("enroll_infisical")
             if set(arguments) != expected:
                 raise ToolError("INVALID_REMOTE_WSL_ARGUMENTS")
 
             def submit(actor, check, expires):
                 canonical = admin.resolve(actor, project)
-                request = admin.request(actor, canonical, request_key, continue_from)
+                request = admin.request(actor, canonical, request_key, continue_from, enroll_infisical=enroll_infisical)
                 if (script != SCRIPT or request["script_sha256"] != script_sha256
                         or request["operation_sha256"] != operation_sha256):
                     raise PermissionError("DENIED")

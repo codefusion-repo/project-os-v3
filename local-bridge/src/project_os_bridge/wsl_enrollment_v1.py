@@ -1,7 +1,7 @@
-"""Reviewed operation: converge one operator-selected WSL project enrollment.
+"""Reviewed operation: verify existing WSL authority and optionally enroll Infisical.
 
-This module is a registered handler. The caller selects an approved project
-alias and the exact operation digest. Destinations and values are local only.
+Only existing registry entries, grants and provider policy select the resource.
+No private operation approval or caller-supplied paths, grants or credentials.
 """
 import json
 import os
@@ -138,7 +138,7 @@ def profiles(admin, actor, project, plan):
 
     policy = admin.policy
     live = policy.current().get(project, frozenset())
-    requested = set(plan["grants_after"])
+    requested = set(plan["grants"])
     bound_profiles = set()
     try:
         execution_unchanged = (policy.backend is not None and
@@ -232,23 +232,28 @@ def observe(admin, jobs, actor, project, plan, check, *, job_id=None):
     result = {"project": project, "git": git_status(),
               "repository": repository(admin, actor, project, plan, check),
               "workspace": profiles(admin, actor, project, plan)}
-    if "infisical" in plan:
+    if READ in plan["grants"]:
         try:
             result["infisical"] = infisical_status(admin, actor, project, check)
         except (OSError, ValueError, TypeError):
             result["infisical"] = {"configured": "unavailable", "verified": False}
-    if "resend_recipient" in plan:
-        recipient = plan["resend_recipient"]
-        cfg, result["resend"] = resend_scope(admin.policy.root, recipient, project)
-        if job_id is not None:
-            if result["resend"]["scope"] != "configured":
-                raise PermissionError("DENIED")
-            result["resend"]["job"] = receipt_status(jobs, actor, project, job_id, cfg, recipient, check)
-            # A concurrent recipient/scope revocation must not disclose its receipts.
-            if resend_scope(admin.policy.root, recipient, project)[0] != cfg:
-                raise PermissionError("DENIED")
-    elif job_id is not None:
-        raise PermissionError("DENIED")
+    try:
+        cfg = config(admin.policy.root)
+        recipients = [recipient for recipient in cfg["recipients"]
+                      if scope_start(cfg, recipient, project) is not None]
+    except (OSError, ValueError, TypeError):
+        cfg, recipients = None, []
+    result["resend"] = {"configured": cfg is not None,
+                        "scope": "configured" if recipients else "absent" if cfg is not None else "unavailable"}
+    if job_id is not None:
+        if not recipients:
+            raise PermissionError("DENIED")
+        receipts = [receipt_status(jobs, actor, project, job_id, cfg, recipient, check)
+                    for recipient in recipients]
+        if config(admin.policy.root) != cfg:
+            raise PermissionError("DENIED")
+        result["resend"]["job"] = receipts[0] if len(receipts) == 1 else {
+            "job_id": job_id, "recipient_receipts": receipts, "inbox_receipt": "not_observed"}
     return result
 
 
@@ -289,56 +294,14 @@ def local_targets(admin, project, plan, *, required=None):
             enrollment = {"scope": "global", "policy": data[ENROLLMENT]}
         return data.get(project), enrollment
 
-    def resend():
-        raw, cfg = raw_config(policy.root / "resend.json", 16384, missing=True)
-        return (recipient_scope(validate_config(cfg), plan["resend_recipient"], project)
-                if raw is not None else None,)
-
     read(("registry",), lambda: (registry_entries(policy.runtime).get(project),))
     read(("grants",), grants)
     if "infisical" in plan:
         read(("infisical_binding", "infisical_policy"), infisical)
-    if "resend_recipient" in plan:
-        read(("resend_scope",), resend)
     return result
 
 
-def register(admin, project, plan, check, record, *, previously_present):
-    path = admin.policy.runtime
-    original, data = raw_config(path, MAX_BINDING)
-    entry = plan["entry"]
-    if registry_entries(path).get(project) == entry:
-        return "present"
-    if not plan["register"] or previously_present:
-        raise EnrollmentBlocked("OPERATOR_REGISTRATION_REQUIRED")
-    updated, migrated = next_runtime(data, config=entry["config"],
-                                     binding=(project, entry["repository"], entry["repository_id"]))
-    if migrated:
-        raise EnrollmentBlocked("OPERATOR_REGISTRY_MIGRATION_REQUIRED")
-    replace_config(path, original, updated, MAX_BINDING, check,
-                   lambda state: record("registry", entry, state))
-    return "applied"
-
-
-def apply_grants(admin, project, plan, check, record, guard):
-    from .workspace_jobs import SUPERVISED_GRANTS
-
-    path = admin.policy.root / SUPERVISED_GRANTS
-    original, data = raw_config(path, 65536)
-    guard("grants", sorted(data.get(project, [])))
-    current = set(data.get(project, []))
-    before, after = set(plan["grants_before"]), set(plan["grants_after"])
-    if current == after:
-        return "present"
-    if current != before or not admin.observed_grants.get(project, frozenset()) <= current:
-        raise EnrollmentBlocked("GRANTS_CHANGED")
-    data[project] = sorted(after)
-    replace_config(path, original, data, 65536, check,
-                   lambda state: record("grants", sorted(after), state))
-    return "applied"
-
-
-def enroll_infisical(admin, actor, project, template, check, record):
+def enroll_infisical(admin, actor, project, check, record):
     bindings = admin.policy.infisical
     if bindings is None:
         raise EnrollmentBlocked("INFISICAL_CONFIG_UNAVAILABLE")
@@ -346,28 +309,6 @@ def enroll_infisical(admin, actor, project, template, check, record):
     def enroll_check():
         check()
         admin.policy.require(actor, ENROLL, project)
-
-    enroll_check()
-    existing = bindings.read()
-    if project not in existing:
-        with bindings.write_lock:
-            original, data = raw_config(bindings.path, MAX_BINDINGS, missing=bindings.allow_missing)
-            scoped = data.get(PROJECT_ENROLLMENT, {})
-            current = scoped.get(project, data.get(ENROLLMENT))
-            if current is None:
-                if template is None:
-                    raise EnrollmentBlocked("INFISICAL_POLICY_OPERATOR_REQUIRED")
-                if bindings.project_enrollment.get(project) is not None or bindings.enrollment is not None:
-                    raise EnrollmentBlocked("INFISICAL_POLICY_CHANGED")
-                data[PROJECT_ENROLLMENT] = dict(scoped, **{project: template})
-                expected = {"scope": "project", "policy": template}
-                replace_config(bindings.path, original, data, MAX_BINDINGS, enroll_check,
-                               lambda state: record("infisical_policy", expected, state))
-                bindings.project_enrollment[project] = template
-            elif template is not None and current != template:
-                raise EnrollmentBlocked("INFISICAL_POLICY_CHANGED")
-            elif template is not None and scoped.get(project) == template:
-                bindings.project_enrollment[project] = template
 
     def scope(eligible, *, verify):
         return admin.policy.enrollment_scope(actor, project, eligible, verify=verify)
@@ -380,41 +321,13 @@ def enroll_infisical(admin, actor, project, template, check, record):
     return "verified"
 
 
-def apply_resend(admin, project, recipient, check, record, guard):
-    path = admin.policy.root / "resend.json"
-    try:
-        original, data = raw_config(path, 16384)
-        cfg = validate_config(data)
-    except (OSError, ValueError, TypeError):
-        raise EnrollmentBlocked("RESEND_CONFIG_OPERATOR_REQUIRED") from None
-    guard("resend_scope", recipient_scope(cfg, recipient, project))
-    targets = cfg["recipients"].get(recipient)
-    if targets is None:
-        raise EnrollmentBlocked("RESEND_RECIPIENT_OPERATOR_REQUIRED")
-    if project in targets:
-        return "present"
-    if project in admin.observed_mail:
-        raise EnrollmentBlocked("RESEND_SCOPE_REVOKED")
-    if any(alias.casefold() == project.casefold() for alias in targets):
-        raise EnrollmentBlocked("RESEND_ALIAS_CONFLICT")
-    targets.append(project)
-    cutoff = now()
-    cfg.setdefault("scope_since", {}).setdefault(recipient, {})[project] = cutoff
-    validate_config(cfg)
-    scope = recipient_scope(cfg, recipient, project)
-    replace_config(path, original, cfg, 16384, check,
-                   lambda state: record("resend_scope", scope, state))
-    return "applied"
-
-
-def apply_enrollment(admin, actor, project, check, steps, record, journal, target):
+def apply_enrollment(admin, actor, project, plan, check, steps, record, journal, target):
     with exclusive_lifecycle():
         try:
             require_no_installation(Path(sys.executable))
         except RuntimeError:
             raise EnrollmentBlocked("INSTALLATION_RECONCILIATION_REQUIRED") from None
         check()
-        plan = admin.require(actor, project, script=True)
         live = local_targets(admin, project, plan)
 
         def guard(name, value):
@@ -432,7 +345,7 @@ def apply_enrollment(admin, actor, project, check, steps, record, journal, targe
         if not git_status()["verified"]:
             raise EnrollmentBlocked("GIT_UNAVAILABLE_OPERATOR_REQUIRED")
         steps["git"] = "verified"
-        observed = repository(admin, actor, project, plan, check, preparing=True)
+        observed = repository(admin, actor, project, plan, check)
         if not observed["identity_verified"] or not observed["github"]["verified"]:
             raise EnrollmentBlocked("REPOSITORY_OR_PROVIDER_UNVERIFIED")
         steps["repository"] = "verified"
@@ -441,35 +354,18 @@ def apply_enrollment(admin, actor, project, check, steps, record, journal, targe
             raise EnrollmentBlocked("PROFILE_BINDING_OPERATOR_REQUIRED")
         steps["profiles"] = "verified"
 
-        def repository_current():
-            check()
-            entry = plan["entry"]
-            path = Path(entry["config"])
-            if (private_bytes(admin.policy.root / FLAG, 0) != b""
-                    or read_project_binding(path) != (project, entry["repository"], entry["repository_id"])):
-                raise PermissionError("DENIED")
-
-        steps["registry"] = register(admin, project, plan, repository_current, record,
-                                     previously_present=observed["registered"])
-        admin.registered.add(project)
-
-        def registered():
-            repository_current()
-            if registry_entries(admin.policy.runtime).get(project) != plan["entry"]:
-                raise PermissionError("DENIED")
-
-        steps["grants"] = apply_grants(admin, project, plan, registered, record, guard)
-        admin.observed_grants[project] = frozenset(plan["grants_after"])
+        if not observed["registered"]:
+            raise EnrollmentBlocked("OPERATOR_REGISTRATION_REQUIRED")
+        steps["registry"] = "present"
 
         def current():
-            registered()
-            for op in plan["grants_after"]:
-                admin.policy.require(actor, op, project)
+            check()
+            if admin.require(actor, project, script=True, enroll_infisical="infisical" in plan) != plan:
+                raise PermissionError("DENIED")
 
         current()
+        steps["grants"] = "present"
+        current()
         if "infisical" in plan:
-            steps["infisical"] = enroll_infisical(admin, actor, project, plan["infisical"], current, record)
-        if "resend_recipient" in plan:
-            steps["resend"] = apply_resend(admin, project, plan["resend_recipient"], current, record, guard)
-            admin.observed_mail.add(project)
+            steps["infisical"] = enroll_infisical(admin, actor, project, current, record)
         current()

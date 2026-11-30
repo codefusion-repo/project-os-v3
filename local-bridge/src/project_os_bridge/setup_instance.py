@@ -35,7 +35,7 @@ def initialize(root, issuer, resource, subject):
 
 
 def enable_remote_wsl(root):
-    """Stage only the installation opt-in, preserving existing resource approvals."""
+    """Record only installation opt-in; preserve existing credentials and grants."""
     from .diagnostics import bounded_text
     from .github_operational import registry_entries
     from .lifecycle import exclusive_lifecycle, prepared_unit, snapshot
@@ -66,10 +66,9 @@ def enable_remote_wsl(root):
         private_directory(state)
         path = state / MANIFEST
         if os.path.lexists(path):
-            if read_manifest(path)["script_sha256"] != SOURCE_SHA256:
-                raise PermissionError("Existing policy handler mismatch")
+            read_manifest(path)
             return False
-        data = {"script_sha256": SOURCE_SHA256, "projects": {}}
+        data = {"enabled": True}
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(data, stream)
