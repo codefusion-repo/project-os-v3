@@ -18,6 +18,8 @@ Mapea review.read a consultas reales del conector y review.publish a creación d
 
 ## Review y closeout en una operación
 
+Para localizar CI de un merge sin ejecutar terminal ni solicitar IDs al PM, usa la lectura GitHub REST del conector cuando esté disponible: `GET /repos/{owner}/{repo}/actions/runs?head_sha={SHA}&event=push`. Verifica el SHA completo, evento, workflow y conclusión, y consulta sus Jobs y artefactos reales. Un resultado vacío o incompleto no acredita PASS.
+
 Aplica los gates de [implementación, testing y review](../PROJECT_OS.md#implementación-testing-y-review). Para merge mediante conector exige expected_head_sha atómico igual al SHA revisado. Si no existe capacidad efectiva para una acción autorizada, distingue la causa y entrega solo un bloque gh/Git con comentarios breves y preflight: compara HEAD con el SHA revisado, usa gh pr merge --match-head-commit con método permitido, ready si procede, verifica merge, SHA, base y checks y cierra únicamente el issue identificado cuando los gates centrales lo permitan. No uses --admin ni --force. Ante resultado ambiguo consulta estado e historial antes de reintentar.
 
 Para limpieza local autorizada sin checkout accesible, entrega comandos de identidad, git status, git worktree list y ancestry hacia base integrada; Si corresponde y la rama local está integrada, usa `git branch -d <rama>` tras las comprobaciones; si falla, detente y conserva la rama. Aplica [seguridad y límites](../PROJECT_OS.md#seguridad-transversal-y-límites).

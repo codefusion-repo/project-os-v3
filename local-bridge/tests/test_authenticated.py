@@ -1343,7 +1343,8 @@ class AuthTests(unittest.TestCase):
         from project_os_bridge.maintenance import FLAG, Maintenance, request
         from project_os_bridge.notifications import NotificationSender, maintenance_event, receipt_key
         from project_os_bridge.remote_wsl import MANIFEST, WORKFLOW
-        from project_os_bridge.workspace_jobs import SUPERVISED_GRANTS, load_supervised_workspace_policy
+        from project_os_bridge.workspace_jobs import (SUPERVISED_EXECUTION, SUPERVISED_GRANTS,
+            load_supervised_workspace_policy, load_supervised_workspace_backend)
         from project_os_bridge.wsl_enrollment_v1 import SOURCE_SHA256
         from test_infisical import BEARER, BOOTSTRAP, PRIVATE, PRIVATE_KEY, ORG, PROJECT, Cloud, write_private
 
@@ -1384,6 +1385,8 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(policy.initial, {})
         self.assertFalse(policy.available())
         self.assertFalse((state / SUPERVISED_GRANTS).exists())
+        write_private(state / SUPERVISED_EXECUTION, {"$toolchains": {"codex-implement": {"PATH": "/usr/bin:/bin"}}})
+        self.assertIsNone(load_supervised_workspace_backend(policy))
         jobs = Jobs(state, policy, workflows=("probe_check", "workspace_prepare", WORKFLOW))
         sender = NotificationSender(jobs, SUBJECT, lambda: True)
         sender.schema()
@@ -1430,6 +1433,14 @@ class AuthTests(unittest.TestCase):
             self.assertFalse(health["workspace_prepare_available"] or health["repository_access"])
             global_status = tool("remote_wsl_status")
             self.assertEqual(global_status["scope"], "installation")
+            with patch("shutil.which", return_value="/usr/bin/codex"), patch(
+                    "project_os_bridge.codex_provider.provider_catalog",
+                    return_value=({"capacity": "available", "models": [], "windows": None, "model_windows": None}, True)) as catalog:
+                self.assertEqual(tool("codex_capabilities")["capacity"], "available")
+                self.assertEqual(catalog.call_args.args[1], Path("/"))
+                tool("codex_capabilities", expected_sha="a" * 40, denied=True)
+                tool("codex_capabilities", project="unknown", expected_sha="a" * 40, denied=True)
+                self.assertEqual(catalog.call_count, 1)
             with patch("project_os_bridge.methodology.installed_receipt", return_value={"sha": "a" * 40}), \
                     patch("project_os_bridge.authenticated.installed_context", return_value={"complete": True}) as context:
                 self.assertTrue(tool("methodology_context", workflow="implement", skills=[], templates=[])["complete"])
@@ -1465,6 +1476,7 @@ class AuthTests(unittest.TestCase):
             (state / MANIFEST).unlink()
             self.assertFalse(tool("health")["remote_wsl_authorized"])
             tool("remote_wsl_status", denied=True)
+            tool("codex_capabilities", denied=True)
 
     def test_infisical_mcp_uses_independent_live_grants_and_never_returns_values(self):
         from project_os_bridge.execution import WorkspaceWSL
@@ -1622,6 +1634,59 @@ class AuthTests(unittest.TestCase):
             self.assertEqual(policy.infisical.bindings["second"]["profiles"], {"flutter-test": []})
             self.assertEqual(policy.infisical.bindings["demo"], pilot)
             self.assertEqual(json.loads(flag.read_text()), initial)
+
+    def test_shared_toolchains_reuse_only_authorized_routes_and_existing_reader(self):
+        from project_os_bridge.infisical import READ, USE
+        from project_os_bridge.remote_wsl import MANIFEST
+        from project_os_bridge.wsl_enrollment_v1 import SOURCE_SHA256
+        from project_os_bridge.workspace_jobs import (SUPERVISED_GRANTS, SUPERVISED_EXECUTION,
+            load_supervised_workspace_policy, load_supervised_workspace_backend)
+        from test_infisical import config, enroll, write_private
+
+        state, service = self.root / "state", self.root / "service"
+        for directory in (state, service):
+            directory.mkdir(mode=0o700)
+        (state / self.flag.name).touch(mode=0o600)
+        registry = {name: {"config": "/tmp/" + name + "/.project-os/config.json",
+                           "repository": "example/" + name, "repository_id": n}
+                    for n, name in enumerate(("demo", "second", "third"), 1)}
+        write_private(service / "runtime.json", {"tunnel": "fixture", "tunnel_id": "fixture",
+            "image": None, "github_projects": registry})
+        write_private(state / MANIFEST, {"script_sha256": SOURCE_SHA256, "projects": {}})
+        ops = ["workspace_prepare", "workspace_materialize", "workspace_execute", "expo-test", "expo-apk-qa"]
+        grants = {"demo": ops + [READ, USE], "second": ops, "third": ["workspace_prepare"]}
+        write_private(state / SUPERVISED_GRANTS, grants)
+        binding = config()
+        enroll(state, binding)
+        execution = {"demo": {"expo-test": {"toolchain": {"PATH": "/usr/bin:/bin"}}}}
+        write_private(state / SUPERVISED_EXECUTION, execution)
+        verifier = Verifier(ISSUER, RESOURCE, SUBJECT, state, jwks=self.jwks)
+        with patch("project_os_bridge.diagnostics.bounded_text", return_value="microsoft-wsl2"), \
+             patch("project_os_bridge.workspace_jobs.os", wraps=os) as host_os:
+            host_os.getuid.return_value = 1000
+            policy = load_supervised_workspace_policy(verifier, [], supervised=True, multi=True)
+        backend = load_supervised_workspace_backend(policy)
+        self.assertEqual(set(backend.routes), {"demo:expo-test", "second:expo-test"})
+        self.assertEqual(policy.installation_toolchain("expo-test")["PATH"], "/usr/bin:/bin")
+        policy.require(SUBJECT, "workspace_execute", "second")
+        with self.assertRaises(PermissionError):
+            policy.require(SUBJECT, "workspace_execute", "third")
+        self.assertEqual(json.loads((state / SUPERVISED_EXECUTION).read_text()), execution)
+
+        target = {"project_id": binding["project_id"], "environment": "dev", "path": "/test"}
+        with patch("project_os_bridge.remote_wsl.reader_available", return_value=False):
+            status = policy.admin.infisical_status(SUBJECT, target, lambda: None)
+            self.assertTrue(status["configured"])
+            with self.assertRaises(PermissionError):
+                policy.admin.infisical_status(SUBJECT, {**target, "path": "/elsewhere"}, lambda: None)
+            write_private(state / SUPERVISED_GRANTS, {**grants, "demo": ops + [USE]})
+            with self.assertRaises(PermissionError):
+                policy.admin.infisical_status(SUBJECT, target, lambda: None)
+        write_private(state / SUPERVISED_GRANTS, {**grants, "second": ["workspace_prepare"]})
+        with self.assertRaises(PermissionError):
+            policy.require(SUBJECT, "workspace_execute", "second")
+        write_private(state / SUPERVISED_EXECUTION, {"$toolchains": {"expo-test": {"PATH": "/bin"}}})
+        self.assertIsNone(policy.installation_toolchain("expo-test"))
 
     def test_supervised_execution_binding_is_local_and_revocable(self):
         from project_os_bridge.workspace_jobs import (SUPERVISED_GRANTS, SUPERVISED_EXECUTION,

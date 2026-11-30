@@ -7,7 +7,7 @@ import time
 
 from .github_context import PROJECT
 from .github_operational import validate_entries
-from .infisical import (FOLDER, UUID, InfisicalClient, InfisicalError, matches,
+from .infisical import (FOLDER, UUID, READ, InfisicalClient, InfisicalError, matches,
                         reader_available, reader_credential, reader_scopes, resource_reader,
                         validate_enrollment)
 from .maintenance import private_bytes, unique
@@ -175,14 +175,41 @@ class RemoteWSL:
 
     def infisical_status(self, actor, target, check):
         root = self.policy.root
-        reader = self.infisical_reader
+        if (not matches(UUID, target["project_id"]) or target["environment"] not in ("dev", "staging")
+                or not matches(FOLDER, target["path"]) or target["path"] == "/" or len(target["path"]) > 256):
+            raise PermissionError("DENIED")
+
+        def approved_reader():
+            check()
+            manifest = self.require(actor)
+            if self.manifest.get("infisical_read") == target and manifest.get("infisical_read") == target:
+                observed = self.read_infisical_reader(target)
+                if observed != self.infisical_reader:
+                    raise PermissionError("DENIED")
+                return observed
+            # Reuse exact existing reader grants, never the organization-wide
+            # enrollment identity or a build-only grant as new read authority.
+            scopes = []
+            bindings = self.policy.infisical
+            if bindings is not None:
+                for alias, scope in bindings.bindings.items():
+                    if scope.get("project_id") != target["project_id"]:
+                        continue
+                    try:
+                        self.policy.require(actor, READ, alias)
+                        bindings.check_binding(alias)
+                    except (PermissionError, InfisicalError):
+                        continue
+                    scopes.append(scope)
+            observed = resource_reader(root, target, approved_scopes=scopes)
+            if observed is None:
+                raise PermissionError("DENIED")
+            return observed
+
+        reader = approved_reader()
 
         def current():
-            check()
-            if (self.manifest.get("infisical_read") != target
-                    or self.require(actor).get("infisical_read") != target):
-                raise PermissionError("DENIED")
-            if self.read_infisical_reader(target) != reader:
+            if approved_reader() != reader:
                 raise PermissionError("DENIED")
 
         current()

@@ -63,7 +63,17 @@ class SupervisedWorkspacePolicy(Policy):
                           if allow_missing_infisical or (self.initial and os.path.lexists(self.root / INFISICAL_BINDINGS))
                           else None)
         self.execution_binding = None
+        self.installation_toolchains = {}
         self.backend = None
+
+    def installation_toolchain(self, profile):
+        """A configured provider environment, not authority to execute a project."""
+        from .execution import _environment
+        if (self.execution_binding is None
+                or _private_bytes(self.root / SUPERVISED_EXECUTION, 65536) != self.execution_binding):
+            return None
+        config = self.installation_toolchains.get(profile)
+        return _environment(config) if config is not None else None
 
     def execution_available(self, project=None):
         if self.execution_binding is None or self.backend is None or not self.verifier.enabled():
@@ -199,8 +209,8 @@ def load_supervised_workspace_policy(verifier, base_grants, *, supervised, multi
 
 
 def load_supervised_workspace_backend(policy):
-    """Load only the private direct WSL profile bindings; no legacy fallback."""
-    from .execution import WorkspaceWSL
+    """Reuse installation toolchains; grants and QA targets remain resource-specific."""
+    from .execution import WorkspaceWSL, _environment
     from .android_qa import QASignerBinding
     if type(policy) is not SupervisedWorkspacePolicy:
         return None
@@ -209,27 +219,58 @@ def load_supervised_workspace_backend(policy):
         return None
     raw = _private_bytes(path, 65536)
     data = json.loads(raw, object_pairs_hook=_unique_object)
-    if not isinstance(data, dict) or not data or not set(data) <= set(policy.initial):
+    if not isinstance(data, dict) or not data:
         raise ValueError("Invalid workspace execution bindings")
-    toolchains, plans, signers = {}, {}, {}
+    profiles_allowed = {*PROFILES, CODEX_PROFILE}
+    shared = data.pop("$toolchains", {})
+    if not isinstance(shared, dict) or not set(shared) <= profiles_allowed:
+        raise ValueError("Invalid installation toolchains")
+    for config in shared.values():
+        _environment(config)
+    candidates, toolchains, plans, signers = {}, {}, {}, {}
+    required = {"workspace_prepare", "workspace_materialize", "workspace_execute"}
+    # Legacy bindings supply defaults only when there is exactly one distinct
+    # configuration among currently approved routes. Never guess between conflicts.
     for project, profiles in data.items():
-        if not isinstance(profiles, dict) or not profiles or not set(profiles) <= {*PROFILES, CODEX_PROFILE}:
+        if not PROJECT.fullmatch(project) or not isinstance(profiles, dict) or not profiles or not set(profiles) <= profiles_allowed:
             raise ValueError("Invalid workspace execution profiles")
+        ops = policy.initial.get(project, frozenset())
         for profile, entry in profiles.items():
-            fields = {"toolchain"} | ({"qa", "qa_signing"} if profile in QA_PROFILES else set())
-            if (not isinstance(entry, dict) or set(entry) != fields
-                    or not {"workspace_prepare", "workspace_materialize", "workspace_execute", profile}
-                           <= policy.initial[project]):
+            extra = {"qa", "qa_signing"} if profile in QA_PROFILES else set()
+            if not isinstance(entry, dict) or not extra <= set(entry) <= extra | {"toolchain"}:
                 raise ValueError("Invalid workspace execution binding")
+            if not required | {profile} <= ops:
+                continue  # Keep dormant private configuration; do not authorize it.
+            if "toolchain" in entry:
+                config = entry["toolchain"]
+                _environment(config)
+                choices = candidates.setdefault(profile, [])
+                if config not in choices:
+                    choices.append(config)
+    defaults = {profile: configs[0] for profile, configs in candidates.items() if len(configs) == 1}
+    defaults.update(shared)
+    for project, ops in policy.initial.items():
+        for profile in profiles_allowed & ops:
+            if not required <= ops:
+                continue
+            entry = data.get(project, {}).get(profile, {})
+            # QA signing and build targets identify a real resource, not a provider.
+            if profile in QA_PROFILES and not {"qa", "qa_signing"} <= set(entry):
+                continue
+            config = entry.get("toolchain", defaults.get(profile))
+            if config is None:
+                continue
             route = execution_route(profile, project)
-            toolchains[route] = entry["toolchain"]
+            toolchains[route] = config
             if profile in QA_PROFILES:
                 plans[route] = entry["qa"]
                 signers[route] = QASignerBinding(entry["qa_signing"])
-    backend = WorkspaceWSL(toolchains, qa_plans=plans, qa_signers=signers, infisical=policy.infisical)
+    backend = (WorkspaceWSL(toolchains, qa_plans=plans, qa_signers=signers, infisical=policy.infisical)
+               if toolchains else None)
     if _private_bytes(path, 65536) != raw:
         raise PermissionError("WORKSPACE_BINDING_CHANGED")
     policy.execution_binding, policy.backend = raw, backend
+    policy.installation_toolchains = defaults
     return backend
 
 

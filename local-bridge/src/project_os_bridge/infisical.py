@@ -186,8 +186,8 @@ def reader_scopes(root):
     return scopes
 
 
-def resource_reader(root, resource):
-    scopes = [scope for scope in reader_scopes(root)
+def resource_reader(root, resource, *, approved_scopes=None):
+    scopes = [scope for scope in (reader_scopes(root) if approved_scopes is None else approved_scopes)
               if scope["environment"] == resource["environment"]
               and resource["path"] in (scope.get(key) for key in PATH_FIELDS)
               and scope.get("project_id", resource["project_id"]) == resource["project_id"]]
