@@ -79,6 +79,42 @@ class OperationalGitHubTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             load_operational_provider(self.verifier, supervised=True, project_config=self.binding)
 
+    def test_maintenance_suspended_marker_allows_startup_but_denies_access(self):
+        self.configure()
+        service = self.root / "service"
+        service.mkdir(mode=0o700)
+        runtime = service / "runtime.json"
+        runtime.touch(mode=0o600)
+        runtime.write_text(json.dumps({"tunnel": "fixture", "tunnel_id": "fixture", "image": None,
+            "github_projects": {"demo": {"config": str(self.binding),
+                "repository": "example/demo", "repository_id": 123}}}))
+        self.flag.touch(mode=0o600)
+        marker = "maintenance:" + "a" * 64 + "\n"
+        self.flag.write_text(marker)
+        for options in ({"project_config": self.binding}, {"multi": True}):
+            with self.subTest(options=options):
+                self.verifier.enabled = lambda: False
+                provider = load_operational_provider(self.verifier, supervised=True, **options)
+                self.assertEqual(self.flag.read_text(), marker)
+
+                def require():
+                    if options.get("multi"):
+                        context, _ = provider.open_project("user_fixture", "demo")
+                        return context.require("user_fixture", "demo")
+                    return provider.require("user_fixture", "demo")
+
+                with self.assertRaises(PermissionError):
+                    require()
+                # Global admission alone must not grant GitHub access.
+                self.verifier.enabled = lambda: True
+                with self.assertRaises(PermissionError):
+                    require()
+                self.flag.write_text("")
+                self.assertEqual(require(), "example/demo")
+                self.flag.write_text(marker)
+        with self.assertRaises(PermissionError):
+            load_operational_provider(self.verifier, supervised=False, multi=True)
+
     def test_restart_rejects_malformed_persistent_opt_in(self):
         self.configure()
         self.flag.touch(mode=0o600)

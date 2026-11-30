@@ -230,7 +230,11 @@ def load_operational_provider(verifier, *, supervised, project_config=None, mult
     if os.path.lexists(flag):
         if supervised is not True or (not multi and project_config is None):
             raise PermissionError("GitHub opt-in requires supervised private binding")
-        if _private_bytes(flag, 0) != b"":
+        # Maintenance suspends existing opt-ins before starting the new
+        # runtime. Registration must not depend on live authorization:
+        # require() / open_project() still demand an empty private marker.
+        marker = _private_bytes(flag, len(b"maintenance:") + 64 + 1)
+        if marker and not re.fullmatch(rb"maintenance:[0-9a-f]{64}\n", marker):
             raise PermissionError("Invalid GitHub context opt-in")
     if multi:
         if supervised is not True or project_config is not None:
