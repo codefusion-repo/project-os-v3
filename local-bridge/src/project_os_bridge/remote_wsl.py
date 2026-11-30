@@ -257,10 +257,10 @@ class RemoteWSL:
                     raise PermissionError("DENIED")
             elif project != self.policy.canonical_project(project):
                 raise PermissionError("DENIED")
-            entry = entries[project]
+            entry = entries[project] if diagnostic else self.policy.project_entry(project, entries=entries, verify=True)
             if sum(other["repository_id"] == entry["repository_id"] for other in entries.values()) != 1:
                 raise PermissionError("DENIED")
-            ops = self.policy.initial.get(project, frozenset()) & self.policy.current().get(project, frozenset())
+            ops = self.policy.current().get(project, frozenset())
             if not diagnostic and not ops:
                 raise PermissionError("DENIED")
             plan = {"entry": entry, "grants": sorted(ops)}
@@ -272,7 +272,7 @@ class RemoteWSL:
                 live = bindings.read()
                 binding = bindings.bindings.get(project)
                 bindings.check_binding(project)
-                scope = bindings.project_enrollment.get(project, bindings.enrollment)
+                scope = bindings.enrollment_policy(project)
                 if live.get(PROJECT_ENROLLMENT, {}).get(project, live.get(ENROLLMENT)) != scope:
                     raise PermissionError("DENIED")
                 if scope is not None:

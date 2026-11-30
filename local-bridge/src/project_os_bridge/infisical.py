@@ -124,8 +124,7 @@ def validate_binding(data):
                 and not PUBLIC_PROFILES.intersection(profiles))):
         raise ValueError("INFISICAL_BINDING_INVALID")
     if "repository_id" in data and (type(data["repository_id"]) is not int
-            or not 0 < data["repository_id"] <= 2**63 - 1 or "project_id" not in data
-            or not profiles or any(profiles.values()) or data.get("public_keys")):
+            or not 0 < data["repository_id"] <= 2**63 - 1):
         raise ValueError("INFISICAL_BINDING_INVALID")
     for profile, keys in profiles.items():
         if (profile == "expo-test" and "private_path" in data
@@ -144,10 +143,13 @@ def reservation(organization_id, repository_id):
     return {"slug": "project-os-" + marker.hex, "registration": str(marker)}
 
 
-def validate_enrollment(data):
+def validate_enrollment(data, *, scoped=False):
     required = SCOPE_FIELDS | {"creator"}
     paths = set(PATH_FIELDS)
-    if (not isinstance(data, dict) or not required <= set(data) <= required | paths | {"writer"}
+    optional = paths | {"writer"} | ({"repository_id"} if scoped else set())
+    if (not isinstance(data, dict) or not required <= set(data) <= required | optional
+            or ("repository_id" in data and (type(data["repository_id"]) is not int
+                                              or not 0 < data["repository_id"] <= 2**63 - 1))
             or not paths.intersection(data) or ("writer" in data and "public_path" not in data)
             or any(data[key] == "/" for key in paths.intersection(data))):
         raise ValueError("INFISICAL_ENROLLMENT_POLICY_INVALID")
@@ -613,12 +615,14 @@ def binding_write_lock(directory):
 
 
 class InfisicalBindings:
-    def __init__(self, root, initial_grants, *, entries=None, transport=None, allow_missing=False):
+    def __init__(self, root, initial_grants, *, entries=None, transport=None, allow_missing=False,
+                 live_entry=None, write_lock=None):
         self.path = root / BINDINGS
         self.identities = root / "infisical-identities"
         self.transport = transport
-        self.write_lock = threading.Lock()
-        self.entries = entries or {}
+        self.write_lock = write_lock if write_lock is not None else threading.Lock()
+        self.entries = entries
+        self.live_entry = live_entry
         self.allow_missing = allow_missing
         self.use_projects = frozenset(project for project, ops in initial_grants.items() if USE in ops)
         self.bindings = self.read()
@@ -629,12 +633,11 @@ class InfisicalBindings:
                 or any(not PROJECT.fullmatch(alias) for alias in self.project_enrollment)):
             raise ValueError("INFISICAL_ENROLLMENT_POLICY_INVALID")
         for policy in self.project_enrollment.values():
-            validate_enrollment(policy)
+            validate_enrollment(policy, scoped=True)
         for project, data in self.bindings.items():
             validate_binding(data)
-        # A valid but dormant binding is configuration, not authority.
-        # Live grants are checked by the operation; build use also retains its
-        # initial authorization ceiling. Do not block unrelated providers.
+        # The instance snapshots configuration for one operation. Before each
+        # provider request, check the binding, repository identity and live grants.
 
     def read(self, raw=None):
         try:
@@ -654,10 +657,13 @@ class InfisicalBindings:
 
     def check_binding(self, project):
         binding = self.bindings.get(project)
-        if (self.read().get(project) != binding
-                or (binding is not None and "repository_id" in binding
-                    and self.entries.get(project, {}).get("repository_id") != binding["repository_id"])):
+        if self.read().get(project) != binding:
             raise InfisicalError("INFISICAL_BINDING_CHANGED")
+        if binding is not None and (self.entries is not None or "repository_id" in binding):
+            entry = (self.entries or {}).get(project)
+            if (entry is None or binding.get("repository_id") != entry["repository_id"]
+                    or (self.live_entry is not None and self.live_entry(project, verify=True) != entry)):
+                raise InfisicalError("INFISICAL_BINDING_CHANGED")
 
     def access(self, project, check):
         data = self.bindings.get(project)
@@ -676,8 +682,19 @@ class InfisicalBindings:
             raise InfisicalError("INFISICAL_IDENTITY_NOT_ENROLLED")
         return InfisicalClient(data, self.identities / (data[role] + ".json"), current, transport=self.transport)
 
+    def enrollment_policy(self, project):
+        if project not in self.project_enrollment:
+            return self.enrollment
+        policy = self.project_enrollment[project]
+        if self.entries is not None:
+            entry = self.entries.get(project)
+            repo_id = policy.get("repository_id", self.bindings.get(project, {}).get("repository_id"))
+            if entry is None or repo_id != entry["repository_id"]:
+                raise InfisicalError("INFISICAL_BINDING_CHANGED")
+        return policy
+
     def approved_reservation(self, project, check, scope):
-        policy = self.project_enrollment.get(project, self.enrollment)
+        policy = self.enrollment_policy(project)
         if policy is None or scope is None:
             raise InfisicalError("INFISICAL_NOT_ENROLLED")
         eligible = {profile for profile, key in PROFILE_FOLDERS.items() if key in policy}
@@ -690,7 +707,7 @@ class InfisicalBindings:
         if "public_path" not in data:
             data.pop("writer", None)
         data["profiles"] = {profile: [] for profile in sorted(profiles)}
-        entry = self.entries.get(project, {})
+        entry = (self.entries or {}).get(project, {})
         repository = entry.get("repository")
         if (entry.get("repository_id") != repository_id or not isinstance(repository, str)
                 or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)):
@@ -846,7 +863,7 @@ class InfisicalBindings:
                         raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
                 return {"project": project, "status": status}
             data, current = self.access(project, check)
-            if "repository_id" in data:
+            if "repository_id" in data and "project_id" in data:
                 with self.connection(data, current, "reader") as client:
                     client.verify_folders(client.project_details())
                 return {"project": project, "status": "present"}

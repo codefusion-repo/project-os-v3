@@ -337,8 +337,6 @@ def finalize_pending_locked(jobs, backend, *, enabled):
     The atomic receipt makes a crash after signing but before recording safe.
     Failed attempts are recorded and not retried automatically.
     """
-    if not backend.qa_signers:
-        return
     with jobs.transaction() as conn:
         rows = [dict(row) for row in conn.execute(
             "SELECT jobs.id,jobs.principal,jobs.result,workspace_inputs.request "
@@ -353,6 +351,8 @@ def finalize_pending_locked(jobs, backend, *, enabled):
         request = json.loads(row["request"])
         result = json.loads(row["result"])
         try:
+            if backend is None:
+                raise PermissionError("QA_SIGNER_BINDING_CHANGED")
             signer = backend.qa_signers[backend.route(request["profile"], request["project"])]
             if (backend.plan_digest(request["profile"], request["project"]) != request["qa_plan_sha256"]
                     or signer.digest != request["qa_signer_sha256"]):

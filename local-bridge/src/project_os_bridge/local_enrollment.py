@@ -27,7 +27,6 @@ from .setup_instance import enable_remote_wsl
 from .workos_auth import load_config, private_directory, private_file
 from .workspace_jobs import (
     SUPERVISED_EXECUTION, SUPERVISED_GRANTS, WORKSPACE_OPS, SupervisedWorkspacePolicy,
-    load_supervised_workspace_backend,
 )
 from .workspace_profiles import CODEX_PROFILE, PROFILES, QA_PROFILES, qa_plan
 from .wsl_enrollment_v1 import raw_config
@@ -138,7 +137,7 @@ def change_grants(current, selected, enable):
     return remaining
 
 
-def configure_profiles(state, alias, selected, checkout):
+def configure_profiles(state, alias, repository_id, selected, checkout):
     from .android_qa import AndroidQATools, QASignerBinding
     from .execution import _environment
 
@@ -149,6 +148,8 @@ def configure_profiles(state, alias, selected, checkout):
     raw, data = raw_config(path, 65536, missing=True)
     for profile in sorted(profiles):
         existing = data.get(alias, {}).get(profile, {})
+        if profile in QA_PROFILES and existing and existing.get("repository_id") != repository_id:
+            raise PermissionError("QA_REPOSITORY_BINDING_REQUIRED")
         choices = [per_project[profile]["toolchain"] for key, per_project in data.items()
                    if key != "$toolchains" and "toolchain" in per_project.get(profile, {})]
         known = existing.get("toolchain", data.get("$toolchains", {}).get(profile))
@@ -181,7 +182,8 @@ def configure_profiles(state, alias, selected, checkout):
             signer = {"package": package, "java_home": java, "build_tools": str(tools)}
             QASignerBinding(signer)
             qa_plan(profile, qa)
-            data.setdefault(alias, {})[profile] = {**existing, "qa": qa, "qa_signing": signer}
+            data.setdefault(alias, {})[profile] = {**existing, "qa": qa, "qa_signing": signer,
+                                                            "repository_id": repository_id}
     return write_private(path, raw, data)
 
 
@@ -264,7 +266,8 @@ def project_change(root, alias, selected, enabled):
                 if not os.path.lexists(state / BINDINGS):
                     raise ValueError("INFISICAL_POLICY_REQUIRED")
                 bindings = InfisicalBindings(state, data, entries=entries)
-                policy = bindings.project_enrollment.get(alias, bindings.enrollment)
+                bindings.check_binding(alias)
+                policy = bindings.enrollment_policy(alias)
                 if alias not in bindings.bindings and policy is None:
                     raise ValueError("INFISICAL_POLICY_REQUIRED")
                 if "infisical-write" in selected and "writer" not in bindings.bindings.get(alias, policy or {}):
@@ -277,7 +280,7 @@ def project_change(root, alias, selected, enabled):
                 from .infisical import PROFILE_FOLDERS
                 if not updated & PROFILE_FOLDERS.keys():
                     raise PermissionError("INFISICAL_PROFILE_REQUIRED")
-            changed = configure_profiles(state, alias, selected, file.parent.parent)
+            changed = configure_profiles(state, alias, entry["repository_id"], selected, file.parent.parent)
         if updated:
             data[alias] = sorted(updated)
         else:
@@ -510,11 +513,8 @@ def local_policy(root):
     runtime = root / "service/runtime.json"
     if "github_projects" not in read_runtime(runtime):
         return verifier, Policy(grants)
-    if not any(os.path.lexists(state / name) for name in (MANIFEST, SUPERVISED_GRANTS)):
-        return verifier, Policy(grants)
     from .workspace_jobs import load_supervised_workspace_policy
     policy = load_supervised_workspace_policy(verifier, grants, supervised=True, multi=True)
-    load_supervised_workspace_backend(policy)
     return verifier, policy
 
 
@@ -532,7 +532,7 @@ def observe_jobs(root, *, job=None, filters=None):
     def access(job_id):
         check()
         return job_access(jobs, actor, job_id, workspace=supervised,
-                          allow_execute=supervised and policy.backend is not None)
+                          allow_execute=supervised)
 
     if job is not None:
         if not re.fullmatch(r"[0-9a-f]{32}", job):
@@ -581,7 +581,8 @@ def apply_infisical(root, project, *, create):
     operation = CREATE if create else ENROLL
     with local_change(root):
         verifier, policy = local_policy(root)
-        if type(policy) is not SupervisedWorkspacePolicy or policy.infisical is None:
+        bindings = policy.infisical if type(policy) is SupervisedWorkspacePolicy else None
+        if bindings is None:
             raise PermissionError("INFISICAL_POLICY_REQUIRED")
         actor = verifier.subject
         project = policy.canonical_project(project)
@@ -603,7 +604,7 @@ def apply_infisical(root, project, *, create):
                 return policy.enrollment_scope(actor, project, eligible, verify=verify)
 
             check()
-            handler = policy.infisical.create if create else policy.infisical.enroll
+            handler = bindings.create if create else bindings.enroll
             result = handler(project, check, scope=scope)
             check()
             print("Infisical: " + result["status"])
@@ -684,30 +685,12 @@ def verify_project(root, alias):
         raise PermissionError("PROJECT_BINDING_MISMATCH")
     if repository_identity(root, binding[1]) != binding[2]:
         raise PermissionError("GITHUB_REPOSITORY_ID_CHANGED")
-    result = {"identity": True, "github_consent": marker_present(state / FLAG), "effective_local_grants": []}
-    verifier, policy = local_policy(root)
-    if type(policy) is SupervisedWorkspacePolicy:
-        for operation in sorted(policy.initial.get(alias, ())):
-            try:
-                policy.require(verifier.subject, operation, alias)
-            except PermissionError:
-                continue
-            result["effective_local_grants"].append(operation)
-        result["profiles"] = sorted(route.split(":", 1)[1] for route in
-                                    (policy.backend.routes if policy.backend else ()) if route.startswith(alias + ":"))
-        if policy.infisical is not None and "infisical_read" in result["effective_local_grants"]:
-            try:
-                observation = policy.infisical.inspect(alias, lambda: policy.require(
-                    verifier.subject, "infisical_read", alias), names=False)
-                result["infisical"] = observation.get("status")
-            except (OSError, ValueError, PermissionError):
-                result["infisical"] = "pending"
-        if "workspace_delivery" in result["effective_local_grants"]:
-            try:
-                verify_drive(state)
-                result["drive"] = "verified_owner_only"
-            except (OSError, ValueError, RuntimeError):
-                result["drive"] = "pending"
+    _, grants = raw_config(state / SUPERVISED_GRANTS, 65536, missing=True)
+    validate_grants(grants)
+    if registry_entries(root / "service/runtime.json").get(alias) != entry:
+        raise PermissionError("PROJECT_BINDING_MISMATCH")
+    result = {"identity": True, "github_consent": marker_present(state / FLAG),
+              "persisted_grants": sorted(grants.get(alias, [])), "active_admission": "not_checked"}
     return result
 
 

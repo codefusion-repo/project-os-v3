@@ -864,11 +864,14 @@ class InfisicalTests(unittest.TestCase):
         write_private(grants, {"demo": ops})
         write_private(state / SUPERVISED_EXECUTION, {"demo": {"expo-test": {"toolchain": {
             "PATH": str(tools) + ":/usr/bin:/bin"}}}})
-        binding = {**config(), "profiles": {"expo-test": [PRIVATE_KEY]}}
+        binding = {**config(), "repository_id": 42, "profiles": {"expo-test": [PRIVATE_KEY]}}
         enroll(state, binding)
         verifier = SimpleNamespace(state_dir=state, enabled=lambda: True, subject="operator")
         policy = SupervisedWorkspacePolicy(verifier, [])
-        policy.infisical.transport = self.cloud.transport
+        transport = patch("project_os_bridge.infisical.InfisicalClient", side_effect=lambda *args, **kw:
+                          InfisicalClient(*args, **{**kw, "transport": self.cloud.transport}))
+        transport.start()
+        self.addCleanup(transport.stop)
         backend = load_supervised_workspace_backend(policy)
         jobs = Jobs(state, policy, workflows=("workspace_prepare", "workspace_execute"))
         self.cloud.set_entry("/test", "APP_TEST_EXTRA", PRIVATE + "-extra")
@@ -910,7 +913,7 @@ class InfisicalTests(unittest.TestCase):
         self.assert_safe(result)
         self.assertEqual(self.cloud.calls, before)
         self.assertEqual(jobs.pending_effects(), [])
-        with self.assertRaisesRegex(InfisicalError, "^INFISICAL_BINDING_CHANGED$"):
+        with self.assertRaisesRegex(PermissionError, "^EXECUTION_BINDING_CHANGED$"):
             submit("after-retarget")
         write_private(state / BINDINGS, {"demo": binding})
 

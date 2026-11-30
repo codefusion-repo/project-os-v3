@@ -107,7 +107,7 @@ def profiles(admin, actor, project, plan):
     bound_profiles = {profile for profile in (*PROFILES, CODEX_PROFILE)
                       if profile in requested and policy.execution_available(project, profile)}
     effective = []
-    for op in sorted(live & policy.initial.get(project, frozenset())):
+    for op in sorted(live):
         try:
             policy.require(actor, op, project)
         except PermissionError:
@@ -225,9 +225,10 @@ def local_targets(admin, project, plan, *, required=None):
         return (sorted(ops),)
 
     def infisical():
-        if policy.infisical is None:
+        bindings = policy.infisical
+        if bindings is None:
             raise EnrollmentBlocked("INFISICAL_CONFIG_UNAVAILABLE")
-        data = policy.infisical.read()
+        data = bindings.read()
         scoped = data.get(PROJECT_ENROLLMENT, {})
         enrollment = None
         if project in scoped:

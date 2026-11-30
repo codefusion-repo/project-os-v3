@@ -1,11 +1,15 @@
 """Operator-controlled setup helpers; never execute workflows or enable services."""
-import os
+import hashlib
 import json
+import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
+import urllib.request
 from pathlib import Path
 
 MODES = ("terminal", "chatgpt", "both")
@@ -17,7 +21,7 @@ def probe(args, timeout=10, *, cwd=None):
     try:
         result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
                                 text=True, timeout=timeout, check=False, cwd=cwd)
-        return result.returncode, result.stdout
+        return result.returncode, result.stdout + (result.stderr if args[0] == "ssh" else "")
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return 1, ""
 
@@ -251,13 +255,13 @@ NATIVE = {
     "GitHub CLI": {"tool": "gh", "verify": ("gh", "auth", "status", "--hostname", "github.com"),
                    "login": ("gh", "auth", "login", "--hostname", "github.com", "--web", "--skip-ssh-key"),
                    "install": ("sudo", "apt-get", "install", "gh")},
+    "Git SSH": {"tool": "ssh", "version": "-V", "install": ("sudo", "apt-get", "install", "openssh-client")},
     "Codex": {"tool": "codex", "verify": ("codex", "login", "status"),
-              "login": ("codex", "login"), "package": "@openai/codex"},
-    "Supabase": {"tool": "supabase", "brew": "supabase/tap/supabase", "verify": ("supabase", "projects", "list"),
-                 "login": ("supabase", "login"),
-                 "help": "Instala la CLI oficial para Linux y vuelve a Verificar. https://supabase.com/docs/guides/local-development"},
+              "login": ("codex", "login"), "package": "@openai/codex@0.172.0", "node_min": 16},
+    "Supabase": {"tool": "supabase", "release": "supabase", "verify": ("supabase", "projects", "list"),
+                 "login": ("supabase", "login")},
     "Vercel": {"tool": "vercel", "verify": ("vercel", "whoami"),
-               "login": ("vercel", "login"), "package": "vercel"},
+               "login": ("vercel", "login"), "package": "vercel@68.0.0", "node_min": 20},
     "ADB": {"tool": "adb", "install": ("sudo", "apt-get", "install", "adb"),
             "help": "Inicia únicamente el emulador autorizado en Windows y utiliza el transporte ya configurado. La detección no concede acceso."},
 }
@@ -269,7 +273,7 @@ def native_detect(provider, *, run=probe, which=shutil.which):
     tool = provider["tool"]
     if not which(tool):
         return "Ausente"
-    return "Instalado" if run([tool, "--version"])[0] == 0 else "Incompatible"
+    return "Instalado" if run([tool, provider.get("version", "--version")])[0] == 0 else "Incompatible"
 
 
 def ubuntu():
@@ -277,6 +281,202 @@ def ubuntu():
         return platform.freedesktop_os_release().get("ID") == "ubuntu"
     except (AttributeError, OSError):
         return False
+
+
+# Official, versioned Linux archives. Pin the published digests before extracting.
+NODE_VERSION = "24.22.3"
+SUPABASE_VERSION = "3.4.0"
+RELEASES = {
+    "node": {
+        "x86_64": ("x64", "4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb"),
+        "aarch64": ("arm64", "6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c"),
+    },
+    "supabase": {
+        "x86_64": ("amd64", "d82f8fc8a1611c45b9422b10378f61df614325f7e25624acda3704544513d6ac"),
+        "aarch64": ("arm64", "35f211ede3b4b6ae479cb6aaf6f323dbf56f7268dab503cf4f549b2973580402"),
+    },
+}
+SSH_FINGERPRINTS = "https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints"
+
+
+def owned_directory(path, *, create=False, private=False):
+    """Use only real, protected directories inside the current user's home."""
+    home = Path.home()
+    ancestors = (home, *(home.joinpath(*path.relative_to(home).parts[:index])
+                         for index in range(1, len(path.relative_to(home).parts) + 1)))
+    try:
+        for parent in ancestors:
+            if create and parent != home:
+                parent.mkdir(mode=0o700, exist_ok=True)
+            info = parent.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                return False
+        return not private or not (info.st_mode & 0o077)
+    except OSError:
+        return False
+
+
+def provider_directory():
+    return Path.home() / ".local/share/project-os-v3/providers"
+
+
+def activate_native_paths():
+    if sys.platform != "linux":
+        return
+    root = provider_directory()
+    if not owned_directory(root, private=True):
+        return
+    paths = [str(path) for path in (root / "node/bin", root / "npm/bin", root / "supabase")
+             if owned_directory(path)]
+    current = os.environ.get("PATH", os.defpath).split(os.pathsep)
+    os.environ["PATH"] = os.pathsep.join(dict.fromkeys([*paths, *current]))
+
+
+def install_release(tool, ui, launch):
+    arch = RELEASES[tool].get(platform.machine())
+    if not arch or not ubuntu() or os.getuid() == 0 or not shutil.which("tar"):
+        ui.show(tool, ["Se requiere Ubuntu Linux x64/ARM64, tar y un usuario sin privilegios."])
+        return False
+    suffix, expected = arch
+    if tool == "node":
+        name = f"node-v{NODE_VERSION}-linux-{suffix}"
+        url = f"https://nodejs.org/dist/v{NODE_VERSION}/{name}.tar.xz"
+    else:
+        name = None
+        url = (f"https://github.com/supabase/cli/releases/download/v{SUPABASE_VERSION}/"
+               f"supabase_{SUPABASE_VERSION}_linux_{suffix}.tar.gz")
+    root = provider_directory()
+    destination = root / tool
+    if os.path.lexists(destination):
+        ui.show(tool, ["Conserva la instalación existente. Verifica su binario o repara el PATH."])
+        return False
+    if not ui.confirm("Instalar " + tool, [url, "Descarga oficial con SHA-256 fijado en el prefijo privado del usuario."]):
+        return False
+    try:
+        if not owned_directory(root, create=True, private=True):
+            raise PermissionError("Unsafe provider directory")
+        with tempfile.TemporaryDirectory(dir=root, prefix=".release-") as directory:
+            stage = Path(directory)
+            archive = stage / "release.tar"
+            digest = hashlib.sha256()
+            size = 0
+            with urllib.request.urlopen(url, timeout=30) as response, archive.open("xb") as stream:
+                for chunk in iter(lambda: response.read(1024 * 1024), b""):
+                    size += len(chunk)
+                    if size > 128 * 1024 * 1024:
+                        raise ValueError("Release download exceeds limit")
+                    digest.update(chunk)
+                    stream.write(chunk)
+            if digest.hexdigest() != expected:
+                raise ValueError("Release digest mismatch")
+            content = stage / "content"
+            content.mkdir(mode=0o700)
+            if launch(["tar", "-xf", str(archive), "-C", str(content), "--no-same-owner", "--no-same-permissions"]):
+                raise ValueError("Release extraction failed")
+            source = content / name if name else content
+            binary = source / ("bin/node" if name else "supabase")
+            if not binary.is_file() or not os.access(binary, os.X_OK) or os.path.lexists(destination):
+                raise ValueError("Release binary unavailable")
+            source.rename(destination)
+    except (OSError, ValueError):
+        ui.show(tool, ["Falló la descarga, verificación o instalación. Revisa la conectividad y vuelve a seleccionar."])
+        return False
+    activate_native_paths()
+    return True
+
+
+def install_npm_provider(provider, ui, run, launch, which):
+    def compatible():
+        if not which("node") or not which("npm"):
+            return False
+        rc, version = run(["node", "--version"])
+        match = re.fullmatch(r"v([0-9]+)\.[0-9]+\.[0-9]+", version.strip())
+        return not rc and bool(match) and int(match[1]) >= provider["node_min"] and run(["npm", "--version"])[0] == 0
+
+    if not compatible() and (not install_release("node", ui, launch) or not compatible()):
+        return False
+    if platform.system() != "Linux" or os.getuid() == 0:
+        return False
+    rc, output = run(["npm", "prefix", "-g"])
+    prefix = Path(output.strip())
+    if (rc or not prefix.is_relative_to(Path.home()) or not owned_directory(prefix / "bin")
+            or str(prefix / "bin") not in os.environ.get("PATH", "").split(os.pathsep)):
+        prefix = provider_directory() / "npm"
+    registry = "https://registry.npmjs.org"
+    command = ["npm", "install", "--global", "--prefix", str(prefix), "--engine-strict",
+               "--registry", registry, provider["package"]]
+    if not ui.confirm("Instalar " + provider["tool"], [" ".join(command)]):
+        return False
+    if prefix == provider_directory() / "npm":
+        if not (owned_directory(prefix.parent, create=True, private=True)
+                and owned_directory(prefix / "bin", create=True, private=True)):
+            raise PermissionError("Unsafe npm prefix")
+    if launch(command):
+        return False
+    activate_native_paths()
+    return True
+
+
+def public_ssh_key(path):
+    if not path.is_relative_to(Path.home()) or not owned_directory(path.parent):
+        return False
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                return False
+            data = stream.read(8193)
+        return len(data) <= 8192 and re.fullmatch(
+            rb"(?:ssh-[a-z0-9-]+|ecdsa-[a-z0-9-]+|sk-[a-z0-9-]+@openssh\.com) [A-Za-z0-9+/]+=*"
+            rb"(?: [^\r\n]*)?\r?\n?", data) is not None
+    except OSError:
+        return False
+
+
+def setup_git_ssh(ui, run, launch, which):
+    batch = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "git@github.com"]
+
+    def verified():
+        rc, output = run(batch)
+        return rc == 1 and re.search(r"(?m)^Hi [A-Za-z0-9-]+! You've successfully authenticated", output) is not None
+
+    gh = which("gh") and run(["gh", "auth", "status", "--hostname", "github.com"])[0] == 0
+    if not verified():
+        if gh and ui.confirm("Preparar clave SSH", ["Selecciona una clave pública o genera Ed25519 localmente.",
+                                                    "GitHub recibirá únicamente la clave pública tras confirmación."]):
+            default = Path.home() / ".ssh/id_ed25519.pub"
+            selected = ui.entry("Ruta de la clave pública (.pub). Vacío cancela.", default=str(default))
+            if not selected:
+                return
+            public = Path(selected).expanduser()
+            if public.suffix != ".pub" or not public.is_absolute():
+                ui.show("Git SSH", ["Selecciona un archivo de clave pública con ruta absoluta."])
+                return
+            if public == default and not os.path.lexists(public) and not os.path.lexists(public.with_suffix("")):
+                if not owned_directory(public.parent, create=True, private=True):
+                    ui.show("Git SSH", ["El directorio .ssh debe pertenecer al usuario con permisos privados."])
+                    return
+                if launch(["ssh-keygen", "-t", "ed25519", "-f", str(public.with_suffix(""))]):
+                    return
+            if (public_ssh_key(public) and run(["ssh-keygen", "-l", "-f", str(public)])[0] == 0
+                    and ui.confirm("Añadir clave pública a la cuenta GitHub activa", [str(public)])):
+                if launch(["env", "GH_HOST=github.com", "gh", "ssh-key", "add", str(public)]):
+                    ui.show("Git SSH", ["GitHub no confirmó el alta. Revisa la clave y el permiso de la sesión."])
+        if ui.confirm("Comprobar conexión SSH interactiva", [
+            "Solo acepta la clave de host si coincide con la huella oficial de GitHub.", SSH_FINGERPRINTS,
+        ]):
+            launch(["ssh", "-T", "-o", "StrictHostKeyChecking=ask", "git@github.com"])
+    if not verified():
+        ui.show("Git SSH", ["Conexión pendiente. Comprueba la cuenta, la clave y el agente SSH del usuario.",
+                            "Puedes añadir la clave pública en GitHub o usar la sesión de GitHub CLI."])
+        return
+    if gh and run(["gh", "config", "get", "git_protocol", "--host", "github.com"])[1].strip() != "ssh":
+        if ui.confirm("Usar SSH en GitHub CLI", ["Configura el protocolo para github.com. Los remotos Git existentes se conservan."]):
+            if launch(["gh", "config", "set", "git_protocol", "ssh", "--host", "github.com"]):
+                ui.show("Git SSH", ["Conexión verificada. La preferencia de GitHub CLI quedó pendiente."])
+                return
+    ui.show("Git SSH", ["Conexión SSH a github.com verificada. El acceso al repositorio se comprueba al seleccionarlo."])
 
 
 def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shutil.which):
@@ -288,31 +488,24 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
     ui.show(name, [status])
     if status == "Ausente":
         command = provider.get("install")
-        if command and (platform.system() != "Linux" or not ubuntu()):
-            command = None
-        if provider.get("brew") and which("brew"):
-            command = ("brew", "install", provider["brew"])
-        if provider.get("package") and which("npm") and which("node"):
-            rc, prefix = run(["npm", "prefix", "-g"])
-            prefix = Path(prefix.strip())
-            if not rc and prefix.is_absolute() and prefix.is_relative_to(Path.home()):
-                pkg = provider["package"]
-                registry = "https://registry.npmjs.org"
-                rc, version = run(["npm", "view", pkg, "version", "--registry", registry])
-                version = version.strip()
-                if not rc and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-                    command = ("npm", "install", "--global", "--engine-strict", "--registry", registry,
-                               pkg + "@" + version)
-        if not command:
-            ui.show(name, [provider.get("help", "Instala la CLI oficial en el PATH del usuario. Para npm, usa un Node.js compatible y un prefijo propio.")])
-            return
-        if not ui.confirm("Instalar " + name, [" ".join(command)]):
-            return
-        if launch(list(command)) or native_detect(provider, run=run, which=which) != "Instalado":
-            ui.show(name, ["Error de instalación o binario fuera del PATH. Revisa el comando antes de repetir."])
+        if provider.get("package"):
+            ok = install_npm_provider(provider, ui, run, launch, which)
+        elif provider.get("release"):
+            ok = install_release(provider["release"], ui, launch)
+        elif command and platform.system() == "Linux" and ubuntu():
+            if not ui.confirm("Instalar " + name, [" ".join(command)]):
+                return
+            ok = launch(list(command)) == 0
+        else:
+            ok = False
+        if not ok or native_detect(provider, run=run, which=which) != "Instalado":
+            ui.show(name, ["Instalación pendiente o binario fuera del PATH. Puedes reanudar desde Integraciones."])
             return
     elif status != "Instalado":
         ui.show(name, ["Repara la versión en el PATH antes de autenticar."])
+        return
+    if name == "Git SSH":
+        setup_git_ssh(ui, run, launch, which)
         return
     if name == "Git":
         if run(list(provider["verify"]))[0] != 0:
@@ -352,6 +545,10 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
         return True
     else:
         ui.show(name, ["Autenticación o consulta fallida. Revisa la sesión y conectividad del proveedor."])
+
+
+def codex_session(root):
+    return shutil.which("codex") is not None and probe(["codex", "login", "status"], cwd=root)[0] == 0
 
 
 def bridge_runtime(root, *, run=probe):

@@ -176,6 +176,7 @@ class Enrollment:
         return result
 
     def run(self):
+        self.providers.activate_native_paths()
         self.ui.progress("Detectando herramientas instaladas…")
         status = self.status()
         try:
@@ -224,19 +225,29 @@ class Enrollment:
         options.extend((name, name) for name in self.providers.BRIDGE_PROVIDERS)
         selected = self.ui.menu("Seleccionar integraciones", options, multiple=True,
                                 descriptions=["Elige las herramientas que necesitas. Se reutilizan sesiones y herramientas válidas."])
-        for name in selected or ():
+        selected = set(selected or ())
+        codex_verified = False
+        for name in (*native, *self.providers.BRIDGE_PROVIDERS):
+            if name not in selected:
+                continue
             try:
                 if name in native:
                     verified = self.providers.native_setup(name, native[name], self.ui, root=self.root)
-                    if name == "Codex" and verified and self.status().get("prepared"):
-                        self.action("Entorno de Codex para el Bridge", ["codex-toolchain"], [
-                            "Reutiliza la CLI local autenticada para la instalación.",
-                            "Los Jobs sobre repositorios requieren su grant y perfil específicos.",
-                        ])
+                    if name == "Codex":
+                        codex_verified = verified
                 else:
                     self.bridge_provider(name, self.status())
-            except (OSError, ValueError, KeyboardInterrupt):
+            except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
                 self.ui.show(name, ["Operación interrumpida o bloqueada. Puedes volver a seleccionarla."])
+        if codex_verified or ("Local Bridge" in selected and "Codex" not in selected
+                             and self.providers.codex_session(self.root)):
+            if self.status().get("prepared"):
+                self.action("Entorno de Codex para el Bridge", ["codex-toolchain"], [
+                    "Reutiliza la CLI local autenticada para la instalación.",
+                    "Los Jobs sobre repositorios requieren su grant y perfil específicos.",
+                ])
+            else:
+                self.ui.show("Codex", ["Sesión local verificada. Al preparar Local Bridge podrás reutilizarla."])
 
     def bridge_provider(self, name, status):
         if name == "Local Bridge":
@@ -634,7 +645,7 @@ class Enrollment:
             if entry is None:
                 return
             choice = self.ui.menu("Capacidades de " + alias, [
-                ("verify", "Verificar identidad, perfiles y permisos"),
+                ("verify", "Verificar identidad y permisos guardados"),
                 ("repair", "Reparar asociación del alias"),
                 ("enable", "Autorizar o reparar capacidades seleccionadas"),
                 ("revoke", "Revocar capacidades seleccionadas"),
@@ -653,7 +664,8 @@ class Enrollment:
                 return
             elif choice == "verify":
                 value = self.query("verify-project", alias)
-                self.ui.show("Verificación", self.evidence(value) if value else [
+                self.ui.show("Verificación", [*self.evidence(value),
+                    f"Para comprobar la admisión del servicio activo, consulta health(project={alias!r}) en Browser."] if value else [
                     "× Identidad, configuración o credencial dedicada no verificadas.",
                     "Comprueba origin, checkout y acceso del lector GitHub. Conserva el binding existente."])
             elif choice == "repair":
@@ -701,8 +713,8 @@ class Enrollment:
                                     "Vincular Infisical verifica y activa una reserva existente."
                                     if "infisical-enroll" in selected and mode == "enable" else ""]):
             if mode == "enable":
-                self.ui.show("Permisos preparados", ["Verifica el alcance local y luego health en Browser.",
-                            "Rutas nuevas del worker pueden requerir activación inicial del perfil revisado."])
+                self.ui.show("Permisos preparados", ["Permisos guardados en la instancia seleccionada.",
+                            f"Consulta health(project={alias!r}) en Browser para comprobar la admisión activa."])
 
     def infisical_project(self, alias, entry):
         operations = [("back", "Volver")]

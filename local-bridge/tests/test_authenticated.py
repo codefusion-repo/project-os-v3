@@ -47,6 +47,27 @@ class AuthTests(unittest.TestCase):
         self.addCleanup(patch.stopall)
         self.verifier=Verifier(ISSUER,RESOURCE,SUBJECT,self.root,jwks=self.jwks)
 
+    def checkout_fixture(self, alias, repository_id, *, repository=None):
+        from test_infisical import write_private
+        repository = repository or f"example/{alias}"
+        folder = self.root / repository.rsplit("/", 1)[-1]
+        folder.mkdir(mode=0o700)
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(folder), *args]).decode().strip()
+
+        git("init", "-q")
+        git("remote", "add", "origin", "https://github.com/" + repository + ".git")
+        for name, data in ((".gitignore", ".project-os/\n"), ("package.json", "{}"), ("package-lock.json", "{}")):
+            (folder / name).write_text(data)
+        git("add", ".")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
+        config = folder / ".project-os/config.json"
+        config.parent.mkdir(mode=0o700)
+        write_private(config, {"version": 2, "repositories": [repository],
+            "github_context": {"project": alias, "repository": repository, "repository_id": repository_id}})
+        return {"config": str(config), "repository": repository, "repository_id": repository_id}, git("rev-parse", "HEAD")
+
     def jwk(self,key,kid):
         return {**json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key())),
                 "kid":kid,"use":"sig","alg":"RS256"}
@@ -1191,7 +1212,7 @@ class AuthTests(unittest.TestCase):
             "github_projects": {"demo": {"config": str(config), "repository": "example/demo", "repository_id": 1}}}))
         verifier = Verifier(ISSUER, RESOURCE, SUBJECT, state, jwks=self.jwks)
         base = [(SUBJECT, op, "disposable") for op in ("submit", "read", "cancel")]
-        self.assertIsNone(load_supervised_workspace_policy(verifier, base, supervised=True, multi=True))
+        self.assertFalse(load_supervised_workspace_policy(verifier, base, supervised=True, multi=True).available())
         flag = state / SUPERVISED_GRANTS
         flag.touch(mode=0o600)
         original = ["workspace_prepare", "workspace_materialize", "workspace_git_read", "workspace_context",
@@ -1200,7 +1221,7 @@ class AuthTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             load_supervised_workspace_policy(verifier, base, supervised=False, multi=True)
         policy = load_supervised_workspace_policy(verifier, base, supervised=True, multi=True)
-        jobs = Jobs(state, policy, workflows=("probe_check", "workspace_prepare"))
+        jobs = Jobs(state, policy, workflows=("probe_check", "workspace_prepare", "workspace_execute"))
         app = build_http_app(verifier, jobs, workspace_candidate=True)
         headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + self.token()}
         with TestClient(app, base_url="http://127.0.0.1:8765") as client:
@@ -1221,7 +1242,7 @@ class AuthTests(unittest.TestCase):
             self.assertIn("submit_workspace_job", names)
             self.assertIn("workspace_context", names)
             self.assertIn("workspace_git_status", names)
-            self.assertNotIn("submit_workspace_execute", names)
+            self.assertIn("submit_workspace_execute", names)
             args = dict(project="demo", expected_sha=sha, profile="expo-test")
             status_args = dict(project="demo", expected_sha=sha)
             self.assertTrue(payload(tool("workspace_git_status", **status_args))["sha_present"])
@@ -1251,8 +1272,10 @@ class AuthTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 legacy.evidence(SUBJECT, job)
             flag.write_text(json.dumps({"demo": original + ["workspace_change"]}))
-            self.assertTrue(tool("submit_workspace_job", **args, request_key="new-grant",
-                                 changes=[{"path": "note2.txt", "before": None, "text": "synthetic"}]).get("isError", False))
+            expanded = payload(tool("submit_workspace_job", **args, request_key="new-grant",
+                                changes=[{"path": "note2.txt", "before": None, "text": "synthetic"}]))["job_id"]
+            run_pending(jobs)
+            self.assertEqual(payload(tool("get_job_evidence", job_id=expanded))["state"], "SUCCEEDED")
             # A live alias retarget cannot reuse an existing operation grant.
             original_runtime = runtime.read_text()
             changed_runtime = json.loads(original_runtime)
@@ -1389,12 +1412,12 @@ class AuthTests(unittest.TestCase):
              patch("project_os_bridge.workspace_jobs.os", wraps=os) as host_os:
             host_os.getuid.return_value = 1000
             policy = load_supervised_workspace_policy(verifier, grants, supervised=True, multi=True)
-        self.assertEqual(policy.initial, {})
+        self.assertEqual(policy.current(), {})
         self.assertFalse(policy.available())
         self.assertFalse((state / SUPERVISED_GRANTS).exists())
         write_private(state / SUPERVISED_EXECUTION, {"$toolchains": {"codex-implement": {"PATH": "/usr/bin:/bin"}}})
         self.assertIsNone(load_supervised_workspace_backend(policy))
-        jobs = Jobs(state, policy, workflows=("probe_check", "workspace_prepare", WORKFLOW))
+        jobs = Jobs(state, policy, workflows=("probe_check", "workspace_prepare", "workspace_execute", WORKFLOW))
         sender = NotificationSender(jobs, SUBJECT, lambda: True)
         sender.schema()
         item = maintenance_event(record)
@@ -1554,10 +1577,9 @@ class AuthTests(unittest.TestCase):
             tool("codex_capabilities", denied=True)
 
     def test_infisical_mcp_uses_independent_live_grants_and_never_returns_values(self):
-        from project_os_bridge.execution import WorkspaceWSL
-        from project_os_bridge.infisical import BINDINGS, CREATE, ENROLL, ENROLLMENT, READ, USE, WRITE
+        from project_os_bridge.infisical import BINDINGS, CREATE, ENROLL, ENROLLMENT, READ, USE, WRITE, InfisicalClient
         from project_os_bridge.workspace_jobs import (SUPERVISED_EXECUTION, SUPERVISED_GRANTS,
-            direct_operation, load_supervised_workspace_policy)
+            direct_operation, execution_snapshot, load_supervised_workspace_policy)
         from test_infisical import (EnrollmentCloud, NEW, PRIVATE, PUBLIC_KEY,
                                     config, enroll, enrollment_policy, write_private)
 
@@ -1567,14 +1589,12 @@ class AuthTests(unittest.TestCase):
         (state / "allow-authenticated-probe").touch(mode=0o600)
         write_private(service / "runtime.json", {
             "tunnel": "fixture", "tunnel_id": "fixture", "image": None,
-            "github_projects": {"demo": {"config": "/tmp/fixture/.project-os/config.json",
-                                         "repository": "example/demo", "repository_id": 1},
-                                "second": {"config": "/tmp/second/.project-os/config.json",
-                                           "repository": "example/second", "repository_id": 2}}})
+            "github_projects": {"demo": self.checkout_fixture("demo", 1)[0],
+                                "second": self.checkout_fixture("second", 2)[0]}})
         binding = config()
         binding["profiles"]["expo-apk-qa"] = []
         del binding["project_id"]
-        pilot = {**binding, "new_project": NEW, "creator": "creator"}
+        pilot = {**binding, "new_project": NEW, "creator": "creator", "repository_id": 1}
         enroll(state, pilot)
         write_private(state / BINDINGS, {"demo": pilot, ENROLLMENT: enrollment_policy()})
         flag = state / SUPERVISED_GRANTS
@@ -1585,16 +1605,15 @@ class AuthTests(unittest.TestCase):
         verifier = Verifier(ISSUER, RESOURCE, SUBJECT, state, jwks=self.jwks)
         policy = load_supervised_workspace_policy(verifier, [], supervised=True, multi=True)
         cloud = EnrollmentCloud()
-        policy.infisical.transport = cloud.transport
-        # Record a backend with only one of the second alias's granted profiles.
-        toolchains = {route: {"PATH": "/usr/bin:/bin"} for route in
-                      ("demo:expo-test", "demo:expo-apk-qa", "demo:flutter-test", "second:flutter-test")}
-        backend = WorkspaceWSL(toolchains, qa_plans={"demo:expo-apk-qa": {}}, infisical=policy.infisical)
+        cloud_client = patch("project_os_bridge.infisical.InfisicalClient", side_effect=lambda *args, **kw:
+                             InfisicalClient(*args, **{**kw, "transport": cloud.transport}))
+        cloud_client.start()
+        self.addCleanup(cloud_client.stop)
         execution = state / SUPERVISED_EXECUTION
-        write_private(execution, {})
-        policy.backend, policy.execution_binding = backend, {}
+        write_private(execution, {"$toolchains": {"flutter-test": {"PATH": "/usr/bin:/bin"}}})
+        backend = execution_snapshot(policy, "second", "flutter-test")
         jobs = Jobs(state, policy, workflows=("probe_check", "workspace_prepare", "workspace_execute"))
-        app = build_http_app(verifier, jobs, workspace_candidate=True, workspace_backend=backend)
+        app = build_http_app(verifier, jobs, workspace_candidate=True)
         headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + self.token()}
 
         with TestClient(app, base_url="http://127.0.0.1:8765") as client:
@@ -1648,7 +1667,7 @@ class AuthTests(unittest.TestCase):
             write_private(flag, {"demo": grants[:-1]})
             self.assertEqual(payload("infisical_set_public", **new_key, profile="expo-apk-qa")["reason"],
                              "INFISICAL_DENIED")
-            write_private(flag, {"demo": [ENROLL, CREATE]})
+            write_private(flag, {"demo": [ENROLL]})
             self.assertEqual(payload("infisical_context")["reason"], "INFISICAL_DENIED")
             self.assertEqual(payload("infisical_context", project="DEMO")["reason"], "INFISICAL_DENIED")
             self.assertEqual(payload("infisical_project", action="create")["reason"], "INFISICAL_DENIED")
@@ -1696,6 +1715,8 @@ class AuthTests(unittest.TestCase):
                 cloud.on_verify = None
                 write_private(flag, initial)
                 self.assertEqual(project("enroll"), {"project": "second", "environment": "dev", "status": "verified"})
+            self.assertFalse(backend.configuration("second:flutter-test")[1])
+            backend = execution_snapshot(policy, "second", "flutter-test")
             execution_id, enrolled = backend.configuration("second:flutter-test")
             self.assertTrue(enrolled)
             request = {"project": "second", "profile": "flutter-test", "expected_sha": "a" * 40,
@@ -1722,8 +1743,7 @@ class AuthTests(unittest.TestCase):
         for directory in (state, service):
             directory.mkdir(mode=0o700)
         (state / self.flag.name).touch(mode=0o600)
-        registry = {name: {"config": "/tmp/" + name + "/.project-os/config.json",
-                           "repository": "example/" + name, "repository_id": n}
+        registry = {name: self.checkout_fixture(name, n)[0]
                     for n, name in enumerate(("demo", "second", "third"), 1)}
         write_private(service / "runtime.json", {"tunnel": "fixture", "tunnel_id": "fixture",
             "image": None, "github_projects": registry})
@@ -1731,7 +1751,7 @@ class AuthTests(unittest.TestCase):
         ops = ["workspace_prepare", "workspace_materialize", "workspace_execute", "expo-test", "expo-apk-qa"]
         grants = {"demo": ops + [READ, USE], "second": ops, "third": ["workspace_prepare"]}
         write_private(state / SUPERVISED_GRANTS, grants)
-        binding = config()
+        binding = {**config(), "repository_id": 1}
         enroll(state, binding)
         execution = {"demo": {"expo-test": {"toolchain": {"PATH": "/usr/bin:/bin"}}}}
         write_private(state / SUPERVISED_EXECUTION, execution)
@@ -1764,7 +1784,7 @@ class AuthTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             policy.require(SUBJECT, "workspace_execute", "second")
         write_private(state / SUPERVISED_EXECUTION, {"$toolchains": {"expo-test": {"PATH": "/bin"}}})
-        self.assertIsNone(policy.installation_toolchain("expo-test"))
+        self.assertEqual(policy.installation_toolchain("expo-test")["PATH"], "/bin")
 
     def test_dormant_project_configuration_does_not_disable_installation(self):
         from project_os_bridge.infisical import READ, USE, InfisicalError, BINDINGS
@@ -1791,7 +1811,7 @@ class AuthTests(unittest.TestCase):
              patch("project_os_bridge.workspace_jobs.os", wraps=os) as host_os:
             host_os.getuid.return_value = 1000
             policy = load_supervised_workspace_policy(verifier, [], supervised=True, multi=True)
-        self.assertEqual(policy.initial, {})
+        self.assertEqual(policy.current(), {})
         self.assertFalse(policy.available())
         self.assertIsNone(load_supervised_workspace_backend(policy))
         self.assertEqual(policy.installation_toolchain("codex-implement")["PATH"], "/usr/bin:/bin")
@@ -1807,78 +1827,220 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(json.loads((state / SUPERVISED_EXECUTION).read_text()), execution)
         self.assertEqual(json.loads((state / BINDINGS).read_text()), {"demo": config()})
 
-    def test_supervised_execution_binding_is_local_and_revocable(self):
-        from project_os_bridge.workspace_jobs import (SUPERVISED_GRANTS, SUPERVISED_EXECUTION,
-            load_supervised_workspace_policy, load_supervised_workspace_backend)
-        root = self.root / "execution"
-        root.mkdir(mode=0o700)
-        state, service = root / "state", root / "service"
-        state.mkdir(mode=0o700)
-        service.mkdir(mode=0o700)
-        (state / "allow-authenticated-probe").touch(mode=0o600)
+    def test_empty_live_runtime_admits_enrollment_and_freezes_execution(self):
+        from contextlib import nullcontext
+        from project_os_bridge import local_enrollment, project_enrollment
+        import shlex
+        from project_os_bridge.worker import run_pending
+        from project_os_bridge.workspace_jobs import SUPERVISED_EXECUTION, load_supervised_workspace_policy
+        from test_infisical import write_private
+
+        state, service, tools = (self.root / name for name in ("state", "service", "bin"))
+        for path in (state, service, tools):
+            path.mkdir(mode=0o700)
+        (state / self.flag.name).touch(mode=0o600)
         runtime = service / "runtime.json"
-        runtime.touch(mode=0o600)
-        runtime.write_text(json.dumps({"tunnel": "fixture", "tunnel_id": "fixture", "image": None,
-            "github_projects": {"demo": {"config": "/tmp/fixture/.project-os/config.json",
-                                        "repository": "example/demo", "repository_id": 1}}}))
-        grants = state / SUPERVISED_GRANTS
-        grants.touch(mode=0o600)
-        ops = ["workspace_prepare", "workspace_materialize", "workspace_execute", "expo-test"]
-        grants.write_text(json.dumps({"demo": ops}))
+        write_private(runtime, {"tunnel": "fixture", "tunnel_id": "fixture", "image": None, "github_projects": {}})
         verifier = Verifier(ISSUER, RESOURCE, SUBJECT, state, jwks=self.jwks)
-        base = [(SUBJECT, op, "disposable") for op in ("submit", "read", "cancel")]
-        policy = load_supervised_workspace_policy(verifier, base, supervised=True, multi=True)
-        self.assertIsNone(load_supervised_workspace_backend(policy))
-        with self.assertRaises(PermissionError):
-            policy.require(SUBJECT, "workspace_execute", "demo")
-        config = state / SUPERVISED_EXECUTION
-        config.touch(mode=0o600)
-        data = {"demo": {"expo-test": {"toolchain": {"PATH": "/usr/bin:/bin"}}}}
-        config.write_text(json.dumps(data))
-        backend = load_supervised_workspace_backend(policy)
-        self.assertEqual(backend.binding("expo-test", "demo")[1], backend.identities()["demo:expo-test"])
-        with self.assertRaises(PermissionError):
-            backend.binding("expo-test", "other")
-        policy.require(SUBJECT, "workspace_execute", "demo")
+        policy = load_supervised_workspace_policy(verifier, [], supervised=True, multi=True)
         jobs = Jobs(state, policy, workflows=("probe_check", "workspace_prepare", "workspace_execute"))
-        app = build_http_app(verifier, jobs, workspace_candidate=True, workspace_backend=backend)
+        app = build_http_app(verifier, jobs, workspace_candidate=True)
         headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + self.token()}
-        with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        entry, sha = self.checkout_fixture("demo", 1)
+        other, other_sha = self.checkout_fixture("other", 2)
+        for tool in ("node", "npm"):
+            binary = tools / tool
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            binary.chmod(0o700)
+        exec_path = state / SUPERVISED_EXECUTION
+        lifecycle = {"linked": True, "pending_job": False, "active": "active", "enabled": True}
+        with (TestClient(app, base_url="http://127.0.0.1:8765") as client,
+              patch.object(project_enrollment, "prepared_unit"), patch.object(local_enrollment, "prepared_unit"),
+              patch.object(project_enrollment, "snapshot", return_value=lifecycle),
+              patch.object(local_enrollment, "snapshot", return_value=lifecycle),
+              patch.object(project_enrollment, "exclusive_lifecycle", nullcontext),
+              patch.object(local_enrollment, "exclusive_lifecycle", nullcontext),
+              patch.object(project_enrollment, "require_no_installation"),
+              patch.object(local_enrollment, "require_no_installation"),
+              patch.object(project_enrollment, "load_config"),
+              patch.object(project_enrollment, "repository_identity", side_effect=[1, 2, 1]),
+              patch.object(local_enrollment, "discover_toolchain", return_value={"PATH": str(tools) + ":/usr/bin:/bin"})):
             def call(method, params):
                 response = client.post("/mcp", headers=headers,
                     json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
                 self.assertEqual(response.status_code, 200)
                 return response.json()["result"]
+
             init = call("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                 "clientInfo": {"name": "test", "version": "1"}})
             headers["MCP-Protocol-Version"] = init["protocolVersion"]
-            self.assertIn("submit_workspace_execute",
-                {item["name"] for item in call("tools/list", {})["tools"]})
-            def health():
-                result = call("tools/call", {"name": "health", "arguments": {}})
-                return json.loads(result["content"][0]["text"])
-            self.assertTrue(health()["workspace_execution_available"])
+
+            def tool(name, *, denied=False, **args):
+                result = call("tools/call", {"name": name, "arguments": args})
+                self.assertEqual(bool(result.get("isError")), denied, result)
+                if not denied:
+                    return json.loads(result["content"][0]["text"])
+
+            def enqueue(key):
+                args = dict(project="DEMO", expected_sha=sha, profile="expo-test", request_key=key)
+                preview = tool("preview_workspace_execute", **args)
+                return tool("submit_workspace_execute", **args, operation_sha256=preview["operation_sha256"])["job_id"]
+
+            self.assertFalse(tool("health")["workspace_execution_available"])
+            tool("health", project="demo", denied=True)
+            project_enrollment.update_runtime(self.root, config=Path(entry["config"]))
+            project_enrollment.update_runtime(self.root, config=Path(other["config"]))
+            tool("health", project="demo", denied=True)
+            local_enrollment.project_change(self.root, "demo", ["expo-test"], True)
+            saved = local_enrollment.verify_project(self.root, "demo")
+            self.assertEqual(saved["active_admission"], "not_checked")
+            self.assertIn("expo-test", saved["persisted_grants"])
+            self.assertNotIn("admitted_grants", saved)
+            current = tool("health", project="Demo")
+            self.assertTrue(current["workspace_execution_available"])
+            self.assertEqual(current["workspace_project"]["execution_profiles"], ["expo-test"])
+            self.assertIn("workspace_execute", current["workspace_project"]["admitted_grants"])
+            tool("preview_workspace_execute", project="other", expected_sha=other_sha, profile="expo-test",
+                 request_key="neighbor", denied=True)
+
+            first = enqueue("first")
+            run_pending(jobs, enabled=verifier.enabled)
+            self.assertEqual(tool("get_job_evidence", job_id=first)["state"], "SUCCEEDED")
+
+            baseline = json.loads(exec_path.read_bytes())
+            changed = {"$toolchains": {"expo-test": {"PATH": "/usr/bin:/bin"}}}
+            changed_job = enqueue("queued")
+            write_private(exec_path, changed)
+            with patch("project_os_bridge.execution._command") as command:
+                run_pending(jobs, enabled=verifier.enabled)
+                command.assert_not_called()
+            self.assertEqual(jobs.get(SUBJECT, changed_job)["state"], "BLOCKED")
+            self.assertFalse(jobs.pending_effects())
+            write_private(exec_path, baseline)
+
+            running = enqueue("running")
+            started = self.root / "child-started"
+            npm = tools / "npm"
+            npm.write_text("#!/bin/sh\ntouch " + shlex.quote(str(started)) + "\nsleep 15\n")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(run_pending, jobs, enabled=verifier.enabled)
+                deadline = time.monotonic() + 5
+                while not started.exists() and time.monotonic() < deadline and not pending.done():
+                    time.sleep(0.05)
+                self.assertTrue(started.exists())
+                self.assertEqual(jobs.get(SUBJECT, running)["state"], "RUNNING")
+                write_private(exec_path, changed)
+                pending.result(timeout=10)
+            stopped = jobs.evidence(SUBJECT, running)
+            self.assertEqual(stopped["state"], "FAILED")
+            self.assertEqual(stopped["result"]["execution"]["reason"], "EXECUTION_STOPPED")
+            self.assertTrue(stopped["result"]["execution"]["cleanup_verified"])
+            self.assertFalse(jobs.pending_effects())
+            write_private(exec_path, baseline)
+
+            local_enrollment.project_change(self.root, "other", ["expo-test"], True)
+            revoked = enqueue("revoked")
+            project_enrollment.update_runtime(self.root, revoke="demo")
+            run_pending(jobs, enabled=verifier.enabled)
+            self.assertEqual(jobs.get(SUBJECT, revoked)["state"], "BLOCKED")
+            tool("get_job_evidence", job_id=first, denied=True)
+            tool("health", project="demo", denied=True)
+            self.assertEqual(tool("health", project="other")["workspace_project"]["execution_profiles"], ["expo-test"])
+            (state / self.flag.name).unlink()
+            response = client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 1,
+                "method": "tools/call", "params": {"name": "health", "arguments": {"project": "other"}}})
+            self.assertEqual(response.status_code, 403)
+
+    def test_reused_alias_cannot_admit_another_repositorys_qa_or_infisical_bindings(self):
+        from contextlib import nullcontext
+        from project_os_bridge import local_enrollment, project_enrollment
+        from project_os_bridge.infisical import BINDINGS, PROJECT_ENROLLMENT, READ, USE, InfisicalError
+        from project_os_bridge.workspace_jobs import (SUPERVISED_EXECUTION, SUPERVISED_GRANTS,
+                                                       SupervisedWorkspacePolicy)
+        from test_infisical import config, enrollment_policy, write_private
+
+        state, service = (self.root / name for name in ("state", "service"))
+        for directory in (state, service):
+            directory.mkdir(mode=0o700)
+        (state / self.flag.name).touch(mode=0o600)
+        first, _ = self.checkout_fixture("demo", 41, repository="example/first")
+        second, _ = self.checkout_fixture("demo", 42, repository="example/second")
+        runtime = service / "runtime.json"
+        write_private(runtime, {"tunnel": "fixture", "tunnel_id": "fixture", "image": None,
+                                "github_projects": {"demo": first}})
+        verifier = Verifier(ISSUER, RESOURCE, SUBJECT, state, jwks=self.jwks)
+        policy = SupervisedWorkspacePolicy(verifier, [])
+        execution, infisical, grants = (state / name for name in (SUPERVISED_EXECUTION, BINDINGS, SUPERVISED_GRANTS))
+        env = {"PATH": "/usr/bin:/bin"}
+        qa = {"qa": {}, "qa_signing": {"package": "example.first.qa", "java_home": "/fixture/java",
+                                        "build_tools": "/fixture/android"}, "repository_id": 41}
+        private = {**config(), "repository_id": 41}
+        scoped = {**enrollment_policy(), "repository_id": 41}
+        ops = ["workspace_prepare", "workspace_materialize", "workspace_execute", "expo-test",
+               "expo-typecheck", "expo-apk-qa", READ, USE]
+        def write_bindings(qa_config, infisical_config):
+            write_private(execution, {"$toolchains": {name: env for name in ("expo-test", "expo-typecheck", "expo-apk-qa")},
+                                     "demo": {"expo-apk-qa": qa_config}})
+            write_private(infisical, {"demo": infisical_config, PROJECT_ENROLLMENT: {"demo": scoped}})
+
+        lifecycle = {"linked": True, "pending_job": False, "active": "active"}
+        with (patch.object(project_enrollment, "prepared_unit"), patch.object(local_enrollment, "prepared_unit"),
+              patch.object(project_enrollment, "snapshot", return_value=lifecycle),
+              patch.object(local_enrollment, "snapshot", return_value=lifecycle),
+              patch.object(project_enrollment, "exclusive_lifecycle", nullcontext),
+              patch.object(local_enrollment, "exclusive_lifecycle", nullcontext),
+              patch.object(project_enrollment, "require_no_installation"),
+              patch.object(local_enrollment, "require_no_installation"),
+              patch.object(project_enrollment, "load_config"),
+              patch.object(project_enrollment, "repository_identity", side_effect=[42, 41]),
+              patch("project_os_bridge.android_qa.QASignerBinding") as signer,
+              patch("project_os_bridge.infisical.InfisicalClient") as provider):
+
+            write_bindings(qa, private)
+            write_private(grants, {"demo": ops})
+            self.assertTrue(policy.execution_available("demo", "expo-apk-qa"))
             self.assertTrue(policy.execution_available("demo", "expo-test"))
-            config.write_text(json.dumps({**data, "other": {"flutter-test": {
-                "toolchain": {"PATH": "/different/absolute/path"}}}}))
-            self.assertTrue(health()["workspace_execution_available"])
-            self.assertTrue(policy.execution_available("demo", "expo-test"))
-            self.assertFalse(policy.execution_available("other", "flutter-test"))
-            config.write_text(json.dumps({"demo": {"expo-test": {
-                "toolchain": {"PATH": "/different/absolute/path"}}}}))
+            policy.infisical.check_binding("demo")
+            original = {path: path.read_bytes() for path in (execution, infisical)}
+            project_enrollment.update_runtime(self.root, revoke="demo")
+            project_enrollment.update_runtime(self.root, config=Path(second["config"]))
+            self.assertEqual(policy.current(), {})
+            # Model fresh grants to repository B, including the two dormant profiles.
+            write_private(grants, {"demo": ops})
+            signer.reset_mock()
+            self.assertFalse(policy.execution_available("demo", "expo-apk-qa"))
             self.assertFalse(policy.execution_available("demo", "expo-test"))
-            config.unlink()
-            self.assertFalse(health()["workspace_execution_available"])
-            with self.assertRaises(PermissionError):
-                policy.require(SUBJECT, "workspace_execute", "demo")
-            policy.require(SUBJECT, "workspace_prepare", "demo")
-            config.touch(mode=0o600)
-            config.write_text(json.dumps(data))
-            self.assertTrue(health()["workspace_execution_available"])
-            grants.write_text(json.dumps({"demo": [op for op in ops if op != "workspace_execute"]}))
-            self.assertFalse(health()["workspace_execution_available"])
-            with self.assertRaises(PermissionError):
-                policy.require(SUBJECT, "workspace_execute", "demo")
+            self.assertTrue(policy.execution_available("demo", "expo-typecheck"))
+            with self.assertRaisesRegex(InfisicalError, "INFISICAL_BINDING_CHANGED"):
+                policy.infisical.inspect("demo", lambda: None)
+            with self.assertRaisesRegex(InfisicalError, "INFISICAL_BINDING_CHANGED"):
+                policy.infisical.enrollment_policy("demo")
+            with self.assertRaisesRegex(PermissionError, "QA_REPOSITORY_BINDING_REQUIRED"):
+                local_enrollment.project_change(self.root, "demo", ["expo-apk-qa"], True)
+            self.assertEqual({path: path.read_bytes() for path in original}, original)
+
+            write_bindings({key: value for key, value in qa.items() if key != "repository_id"},
+                           {key: value for key, value in private.items() if key != "repository_id"})
+            self.assertFalse(policy.execution_available("demo", "expo-apk-qa"))
+            self.assertFalse(policy.execution_available("demo", "expo-test"))
+            with self.assertRaisesRegex(InfisicalError, "INFISICAL_BINDING_CHANGED"):
+                policy.infisical.inspect("demo", lambda: None)
+            with self.assertRaisesRegex(InfisicalError, "INFISICAL_BINDING_CHANGED"):
+                local_enrollment.project_change(self.root, "demo", ["infisical-read"], True)
+            signer.assert_not_called()
+            provider.assert_not_called()
+
+            write_bindings(qa, private)
+            project_enrollment.update_runtime(self.root, revoke="demo")
+            project_enrollment.update_runtime(self.root, config=Path(first["config"]))
+            self.assertEqual(policy.current(), {})
+            local_enrollment.project_change(self.root, "demo", ["infisical-read"], True)
+            with patch.object(local_enrollment.shutil, "which", return_value="/usr/bin/node"):
+                local_enrollment.project_change(self.root, "demo", ["expo-apk-qa", "expo-test"], True)
+            self.assertTrue(policy.execution_available("demo", "expo-apk-qa"))
+            policy.infisical.check_binding("demo")
+            self.assertEqual({path: path.read_bytes() for path in original}, original)
+            provider.assert_not_called()
 
     def test_codex_http_queue_worker_and_cli_protocol(self):
         from project_os_bridge.workspace_jobs import (SUPERVISED_GRANTS, SUPERVISED_EXECUTION,
@@ -1974,7 +2136,7 @@ else:
         policy = load_supervised_workspace_policy(verifier, base, supervised=True, multi=True)
         backend = load_supervised_workspace_backend(policy)
         jobs = Jobs(state, policy, workflows=("probe_check", "workspace_prepare", "workspace_execute"))
-        app = build_http_app(verifier, jobs, workspace_candidate=True, workspace_backend=backend)
+        app = build_http_app(verifier, jobs, workspace_candidate=True)
         headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + self.token()}
         with TestClient(app, base_url="http://127.0.0.1:8765") as client:
             def call(method, params):

@@ -4,14 +4,14 @@ The existing authenticated supervised Local Bridge on dedicated WSL2 uses instal
 
 ## Installation opt-in
 
-On the reviewed installed version use **Integraciones → Local Bridge → Permisos de instalación → Administración WSL**. The existing local command is also available:
+On the reviewed installed version use **Integraciones → Local Bridge → Permisos de instalación → Administración WSL**. The existing local command is available for advanced recovery.
 
 ```bash
 "$HOME/project-os-v3-central/local-bridge/.venv/bin/python" -I -m project_os_bridge.setup_instance \
   --root "$HOME/.project-os-bridge" --remote-wsl-enable
 ```
 
-The owner-private `state/remote-wsl-operations.json` now records only installation consent (`{"enabled": true}`, mode 0600). Existing legacy opt-in files are read solely as installation consent; their project plans, grant additions and Infisical folder approvals are ignored. They are not an alternative admission path. Revoking administration in the menu removes the consent file and denies subsequent access. Initial service activation uses the existing lifecycle if needed; selecting another already authorized resource never requires a plan, local confirmation or restart. No provider is re-enrolled.
+The owner-private `state/remote-wsl-operations.json` now records only installation consent (`{"enabled": true}`, mode 0600). Existing legacy opt-in files are read solely as installation consent; their project plans, grant additions and Infisical folder approvals are ignored. They are not an alternative admission path. Revoking administration in the menu removes the consent file and denies subsequent access. Enable this installation capability before the first supervised start, then verify `remote_wsl_status()`. The running multi-project service admits newly enrolled project operations and profiles from the validated owner-private configuration. `health(project=…)` reports current local admission. The TUI checks identity and persisted grants, and the provider probes verify upstream access independently. A registered resource uses ordinary surface authorization for each write.
 
 ## Provider status without a repository
 

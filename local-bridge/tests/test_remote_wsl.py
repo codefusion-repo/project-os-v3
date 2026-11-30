@@ -49,8 +49,14 @@ def setup_policy(root, actor=ACTOR, verifier=None):
                                             "repository_id": 9}})
     entry = {"config": str(path), "repository": "example/demo", "repository_id": 9}
     runtime = service / "runtime.json"
-    unrelated = {"config": "/tmp/synthetic/.project-os/config.json",
-                 "repository": "example/other", "repository_id": 8}
+    other = root / "other"
+    subprocess.run(["/usr/bin/git", "init", "-q", str(other)], check=True)
+    (other / ".gitignore").write_text(".project-os/\n")
+    other_config = other / ".project-os/config.json"
+    other_config.parent.mkdir(mode=0o700)
+    write_private(other_config, {"version": 2, "repositories": ["example/other"],
+        "github_context": {"project": "other", "repository": "example/other", "repository_id": 8}})
+    unrelated = {"config": str(other_config), "repository": "example/other", "repository_id": 8}
     write_private(runtime, {"tunnel": "fixture", "tunnel_id": "fixture", "image": None,
                             "github_projects": {"other": unrelated, PROJECT: entry}})
     write_private(state / SUPERVISED_GRANTS, {"other": ["workspace_prepare"], PROJECT: ["workspace_prepare"]})
@@ -65,7 +71,7 @@ def setup_policy(root, actor=ACTOR, verifier=None):
     verifier = verifier or SimpleNamespace(state_dir=state, subject=actor, enabled=lambda: True)
     grants = [(actor, op, "disposable") for op in ("submit", "read")]
     policy = SupervisedWorkspacePolicy(verifier, grants, admin_manifest=read_manifest(state / MANIFEST))
-    jobs = Jobs(state, policy, workflows=("probe_check", "workspace_prepare", WORKFLOW))
+    jobs = Jobs(state, policy, workflows=("probe_check", "workspace_prepare", "workspace_execute", WORKFLOW))
     return state, runtime, manifest, jobs
 
 
@@ -440,7 +446,7 @@ class RemoteWSLTests(unittest.TestCase):
         from project_os_bridge.workspace_jobs import SUPERVISED_EXECUTION, load_supervised_workspace_backend
         from test_infisical import BOOTSTRAP, ORG, EnrollmentCloud, enrollment_policy
 
-        template = enrollment_policy()
+        template = {**enrollment_policy(), "repository_id": 9}
         write_private(self.state / BINDINGS, {PROJECT_ENROLLMENT: {PROJECT: template}})
         write_private(self.state / SUPERVISED_GRANTS, {"other": ["workspace_prepare"], PROJECT: [
             "workspace_prepare", "workspace_materialize", "workspace_execute", "flutter-test", READ, ENROLL, USE]})
@@ -460,20 +466,24 @@ class RemoteWSLTests(unittest.TestCase):
             cloud.folders[source["id"], path] = {"id": identity, "name": path.rsplit("/", 1)[1],
                 "envId": source["environments"][0]["id"], "parentId": parent, "isReserved": False}
             parent = identity
-        policy.infisical.transport = cloud.transport
-        self.jobs = Jobs(self.state, policy, workflows=("probe_check", "workspace_prepare", WORKFLOW))
+        from project_os_bridge.infisical import InfisicalBindings, InfisicalClient
+        transport = patch("project_os_bridge.infisical.InfisicalClient", side_effect=lambda *args, **kw:
+                          InfisicalClient(*args, **{**kw, "transport": cloud.transport}))
+        transport.start()
+        self.addCleanup(transport.stop)
+        self.jobs = Jobs(self.state, policy, workflows=("probe_check", "workspace_prepare", "workspace_execute", WORKFLOW))
         self.admin = policy.admin
         job_id = self.submit(enroll_infisical=True)
-        activate = policy.infisical.activate
+        activate = InfisicalBindings.activate
 
-        def lose_confirmation(project, binding, current, *, mark):
+        def lose_confirmation(bindings, project, binding, current, *, mark):
             def journal(value, state):
                 if state == "verified":
                     raise InfisicalError("INFISICAL_ENROLLMENT_UNCONFIRMED")
                 mark(value, state)
-            activate(project, binding, current, mark=journal)
+            activate(bindings, project, binding, current, mark=journal)
 
-        with patch.object(policy.infisical, "activate", side_effect=lose_confirmation):
+        with patch.object(InfisicalBindings, "activate", autospec=True, side_effect=lose_confirmation):
             self.run_worker()
         blocked = self.jobs.get(ACTOR, job_id)
         self.assertEqual((blocked["state"], blocked["result"]["effects"]), ("BLOCKED", "uncertain"))

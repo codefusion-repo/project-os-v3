@@ -1,6 +1,6 @@
 # Project OS v3
 
-Kit Markdown-first para desarrollar y prototipar con agentes de IA, evidencia verificable y continuidad entre sesiones. Una instalación central, adopción ligera por proyecto, selector de prompts; Local Bridge opcional para trabajos locales acotados. El selector no ejecuta workflows ni concede permisos.
+Kit Markdown-first para desarrollar y prototipar con agentes de IA, evidencia verificable y continuidad entre sesiones. Usa una instalación central y adopción ligera por proyecto. La TUI configura el entorno y abre el selector de encargos. Local Bridge amplía el entorno con Jobs locales acotados.
 
 - [Producto, arquitectura y operación avanzada](docs/PRODUCT.md)
 - [Metodología obligatoria](PROJECT_OS.md) · [Bootstrap](AGENTS.md)
@@ -51,32 +51,19 @@ Esto evita ejecutar la lógica antigua de actualización. Si falla, revisa orige
 
 Ejecuta `project-os-v3`. La pantalla inicial muestra herramientas detectadas. Usa flechas para moverte, Espacio para marcar varias opciones, Enter para elegir y Escape para volver.
 
-- **Integraciones** comprueba la CLI instalada y reutiliza sus sesiones. Selecciona cada instalación o inicio de sesión. Las sesiones de CLI, GitHub Connector y el lector dedicado del Bridge se autorizan por separado.
-- **Local Bridge** permite seleccionar una instancia existente, preparar HTTPS, verificar el ciclo de vida y administrar consentimientos. Consulta [el recorrido supervisado](local-bridge/README.md#enrolamiento-desde-project-os-v3) para las comprobaciones previas de WorkOS, HTTPS y túnel.
-- **Proyectos y workflows** toma el contexto del checkout actual o de `--project`. **Añadir carpeta o repositorio** busca Git en la carpeta elegida. Puedes elegir varios checkouts, agruparlos en un workspace y preparar un diff de adopción conservando las reglas técnicas. El alcance de herramientas, perfiles y recursos se elige explícitamente en cada proyecto.
+- **Integraciones** ofrece Git, GitHub CLI y Git SSH, Codex, Local Bridge, Infisical, Resend, Google Drive, Supabase, Vercel y ADB. Elige solo lo necesario. La TUI distingue binario ausente, incompatible e instalado, comprueba la sesión nativa y permite retomar una selección pendiente. Las sesiones de CLI, GitHub Connector y el lector dedicado del Bridge tienen consentimientos propios.
+- En Ubuntu x64 o ARM64, Codex y Vercel reutilizan Node/npm compatibles. Si faltan, la TUI ofrece el archivo oficial de Node.js 24 con SHA-256 fijado. Instala los paquetes seleccionados con npm en un prefijo del usuario y recupera el PATH gestionado al abrir el menú. Supabase usa su archivo Linux oficial con SHA-256 fijado. Puedes usar tus CLIs existentes. [Node.js](https://nodejs.org/dist/v24.22.3/) · [Codex](https://developers.openai.com/codex/cli) · [Vercel](https://vercel.com/docs/cli) · [Supabase](https://github.com/supabase/cli/releases/tag/v3.4.0)
+- **Git SSH** comprueba la conexión a GitHub, puede preparar una clave Ed25519 y usa GitHub CLI para añadir únicamente la parte pública con consentimiento. Verifica la huella de GitHub en la primera conexión. La preferencia SSH de GitHub CLI se configura por separado y conserva los remotos existentes. [Configurar y probar SSH](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/testing-your-ssh-connection)
+- **Local Bridge** permite seleccionar una instancia existente, preparar HTTPS, consultar el ciclo de vida y administrar consentimientos. Una sesión Codex verificada se puede reutilizar al completar la preparación del Bridge. Consulta [el recorrido supervisado](local-bridge/README.md#enrolamiento-desde-project-os-v3) para las comprobaciones previas de WorkOS, HTTPS y túnel.
+- **Proyectos y workflows** toma el contexto del checkout actual o de `--project`. **Añadir carpeta o repositorio** busca Git en la carpeta elegida. Puedes agrupar varios checkouts en un workspace y aplicar la adopción local tras revisar los archivos afectados y consentir. Elige explícitamente los permisos por proyecto. El Bridge activo admite los nuevos permisos compatibles sin reinicio por destino. Comprueba el alcance guardado desde la TUI y consulta `health(project=…)` desde Browser para verificar admisión activa.
 - **Job Monitor** lee el estado persistido y la evidencia de Jobs autorizados. Puedes filtrar por proyecto, recurso, estado y periodo, y actualizar la consulta. Las notificaciones operan en el Bridge y se configuran por separado.
 - **Actualización** usa el instalador central existente. La operación y recuperación del Bridge conservan su ciclo de vida explícito.
 
-## Adaptar un proyecto
+## Adoptar un proyecto
 
-Desde raíz del checkout Git del proyecto (no del kit central), sustituye los ejemplos:
+En **Proyectos y workflows → Añadir carpeta o repositorio**, selecciona el checkout y, si corresponde, confirma la adopción. La TUI aplica los cambios locales a `AGENTS.md` y `.gitignore`, conserva las reglas técnicas propias y referencia la instalación central. Revisa el diff y los archivos nuevos. Antes de publicar, verifica la exclusión de `.project-os/` con `git check-ignore` y comprueba que `git ls-files -- .project-os/` esté vacío. La publicación sigue el workflow autorizado.
 
-    cd /ruta/al/proyecto
-    git rev-parse --show-toplevel
-    git status --short
-    project-os-v3 --project "$PWD" --configure --name "Mi proyecto" --repo OWNER/REPO
-    project-os-v3 --project "$PWD" --adopt
-    find .project-os/prompts -maxdepth 1 -type f -name 'project-os-prompt-*.md' -print
-
-$PWD es la ruta actual. El wizard prepara preferencias privadas y un encargo; entrega el prompt a un agente terminal autorizado para adaptar AGENTS.md y .gitignore, validar y publicar el cambio autorizado. No copia kit ni ejecuta la adopción. AGENTS.md conserva un bootstrap mínimo que referencia PROJECT_OS.md y adapters/terminal-agent.md centrales, más las reglas técnicas propias; no una copia del adapter ni un SHA fijado por proyecto. Después comprueba:
-
-    git status --short
-    git diff -- AGENTS.md .gitignore
-    grep 'PROJECT_OS.md' AGENTS.md
-    git check-ignore -v .project-os/config.json .project-os/prompts/example.md
-    git ls-files -- .project-os/
-
-Revisa archivos nuevos también; Referencia central verificable, exclusión efectiva y ningún archivo privado rastreado. Si hay contenido rastreado, detén publicación; ignore no lo retira. [Adopción y migración avanzadas](docs/PRODUCT.md#adopción-privacidad-y-actualización-de-proyecto).
+Para automatización y recuperación, consulta [adopción avanzada y CLI](docs/PRODUCT.md#adopción-privacidad-y-actualización-de-proyecto). Los flags `--configure`, `--adopt` y `--providers terminal|chatgpt|both` conservan el recorrido CLI para esos usos.
 
 ## Usar diariamente
 
