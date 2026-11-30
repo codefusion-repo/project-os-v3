@@ -41,9 +41,32 @@ TERMINAL = {"SUCCEEDED", "BLOCKED"}
 STAGES = {"accepted", "preflight", "quiescing", "stopped", "fenced",
           "installing", "restoring", "starting", "complete"}
 STATES = {"ACCEPTED", "RUNNING", "SUCCEEDED", "BLOCKED", "LOCAL_RECOVERY_REQUIRED"}
-DIAGNOSTIC_STEPS = frozenset(["admission","lifecycle","idle_jobs","checkout","install_guard","runtime_profile","github_run","github_rules","github_checks","wheel_evidence","github_main","git_fetch","git_ancestry","rollback_identity","opt_ins","final_admission","accepted","preflight","quiescing","stopped","fenced","installing","restoring","starting","complete"])
+COORDINATOR_STEPS = frozenset({
+    "coordinator_preflight", "coordinator_host", "coordinator_guard", "coordinator_install",
+    "coordinator_fence", "coordinator_archive", "coordinator_unarchive", "coordinator_upgrade",
+    "coordinator_restore", "coordinator_release", "coordinator_recover_release",
+    "installer_launch", "installer_preflight", "installer_venv", "installer_source",
+    "installer_bootstrap", "installer_download", "installer_dependencies", "installer_wheel_build",
+    "installer_wheel_verify", "installer_project_install", "installer_regressions", "installer_receipt",
+    "candidate_validation",
+})
+DIAGNOSTIC_STEPS = COORDINATOR_STEPS | frozenset({
+    "admission", "lifecycle", "idle_jobs", "checkout", "install_guard", "runtime_profile",
+    "github_run", "github_rules", "github_checks", "wheel_evidence", "github_main", "git_fetch",
+    "git_ancestry", "rollback_identity", "opt_ins", "final_admission", "recovery_opt_ins",
+    "recovery_release", "recovery_start", "recovery_readiness", "recovery_stop",
+}) | STAGES
 DIAGNOSTIC_CODES = frozenset(["INSTANCE_INSIDE_GIT", "CHECK_FAILED","PERMISSION_DENIED","COMMAND_FAILED","COMMAND_TIMEOUT","COMMAND_UNAVAILABLE","GITHUB_HTTP_ERROR","GITHUB_RATE_LIMIT","GITHUB_AUTH_REQUIRED","GITHUB_CONFIG_UNAVAILABLE","GITHUB_EVIDENCE_INVALID","GITHUB_TRANSPORT_FAILED","INTERNAL_ERROR","IO_ERROR","INVALID_DATA"])
 LOG = logging.getLogger("project_os.maintenance")
+# Match remote_wsl.PENDING_EFFECT and the offline coordinator. The standalone
+# host runner has no package context or venv dependencies.
+PENDING_EFFECT = """j.workflow='remote_wsl_enrollment'
+    AND j.state IN ('BLOCKED','FAILED','INTERRUPTED')
+    AND json_extract(j.result,'$.reconciliation') IS NULL
+    AND (json_extract(j.result,'$.effects') = 'uncertain'
+         OR (json_extract(j.result,'$.effects') IS NULL
+             AND (j.state IN ('FAILED','INTERRUPTED')
+                  OR json_extract(j.result,'$.steps.profiles') IS NOT NULL)))"""
 
 # Host Python -I runs this installed script outside the venv interpreter.
 # Load only the fixed sibling stdlib module; do not change sys.path.
@@ -62,9 +85,10 @@ class CommandFailure(RuntimeError):
 
 
 class DiagnosticFailure(ValueError):
-    def __init__(self, diagnostic):
+    def __init__(self, diagnostic, rollback="none"):
         super().__init__(diagnostic["code"])
         self.diagnostic = diagnostic
+        self.rollback = rollback
 
 
 def valid_diagnostic(value):
@@ -74,6 +98,12 @@ def valid_diagnostic(value):
             and isinstance(value["code"], str) and value["code"] in DIAGNOSTIC_CODES
             and (value["exit_code"] is None or
                  type(value["exit_code"]) is int and -255 <= value["exit_code"] <= 599))
+
+
+def valid_recovery(value):
+    return (isinstance(value, dict) and set(value) == {"state", "diagnostic"}
+            and (value == {"state": "LOCAL_READY", "diagnostic": None}
+                 or value["state"] == "UNCONFIRMED" and valid_diagnostic(value["diagnostic"])))
 
 
 def failure(step, exc):
@@ -129,6 +159,33 @@ def private_bytes(path, limit):
         if len(data) > limit:
             raise ValueError("Maintenance file too large")
         return data
+
+
+def marker_stamp(path, expected, *, stamp=None, replacement=None):
+    def identity(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    access = os.O_RDONLY if replacement is None else os.O_RDWR
+    fd = os.open(path, access | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb" if replacement is None else "r+b", buffering=0) as stream:
+        info = os.fstat(fd)
+        observed = identity(info)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size != len(expected)
+                or stamp is not None and observed != stamp or stream.read(len(expected) + 1) != expected
+                or identity(path.lstat()) != observed):
+            raise PermissionError("Opt-in changed")
+        if replacement is not None:
+            # Only edit the same file. Concurrent removal cannot recreate it.
+            stream.seek(0)
+            if stream.write(replacement) != len(replacement):
+                raise OSError("Short opt-in write")
+            stream.truncate(len(replacement))
+            os.fsync(fd)
+            observed = identity(os.fstat(fd))
+            if identity(path.lstat()) != observed:
+                raise PermissionError("Opt-in changed")
+        return observed
 
 
 def unique(pairs):
@@ -233,16 +290,36 @@ def clean_env():
             "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0"}
 
 
-def command(*args, timeout=60):
+def coordinator_failure(stderr, returncode):
+    if returncode != 1 or len(stderr) > 1024:
+        return None
+    lines = [line for line in stderr.splitlines() if line.startswith(b"BRIDGE_DIAGNOSTIC ")]
+    if len(lines) != 1:
+        return None
+    match = re.fullmatch(rb"BRIDGE_DIAGNOSTIC ([a-z_]{1,40}) ([A-Z_]{1,40}) (-|-?[0-9]{1,3}) "
+                         rb"(none|restored|restore_unconfirmed)", lines[0])
+    if not match:
+        return None
+    step, code, raw_exit, rollback = (field.decode("ascii") for field in match.groups())
+    diagnostic = {"step": step, "code": code, "exit_code": None if raw_exit == "-" else int(raw_exit)}
+    if step in COORDINATOR_STEPS and valid_diagnostic(diagnostic):
+        return DiagnosticFailure(diagnostic, rollback)
+    return None
+
+
+def command(*args, timeout=60, coordinator=False):
     try:
         result = subprocess.run(args, env=clean_env(), stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL if coordinator else subprocess.PIPE,
+                                stderr=subprocess.PIPE if coordinator else subprocess.DEVNULL,
                                 timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         raise CommandFailure("COMMAND_TIMEOUT") from None
     except OSError:
         raise CommandFailure("COMMAND_UNAVAILABLE") from None
     if result.returncode:
+        if coordinator and (diagnostic := coordinator_failure(result.stderr, result.returncode)):
+            raise diagnostic
         raise CommandFailure("COMMAND_FAILED", result.returncode)
     return result.stdout
 
@@ -396,19 +473,21 @@ class Maintenance:
         result = public(record)
         if record["state"] not in {"BLOCKED", "LOCAL_RECOVERY_REQUIRED", "ACCEPTED"}:
             return result
-        path = self.store / (record["request"]["id"] + ".diagnostic.json")
-        if not os.path.lexists(path):
-            return result
-        try:
-            evidence = read_json(path, 1024)
-            if (not isinstance(evidence, dict)
-                    or set(evidence) != {"state", "stage", "updated_at", "diagnostic"}
-                    or not valid_diagnostic(evidence["diagnostic"])):
-                raise ValueError("Invalid diagnostic")
-            if all(evidence[key] == record[key] for key in ("state", "stage", "updated_at")):
-                result["diagnostic"] = evidence["diagnostic"]
-        except (OSError, ValueError, TypeError, KeyError):
-            LOG.warning("maintenance_diagnostic outcome=UNAVAILABLE")
+        for kind in ("diagnostic", "recovery"):
+            path = self.store / (record["request"]["id"] + "." + kind + ".json")
+            if not os.path.lexists(path):
+                continue
+            try:
+                evidence = read_json(path, 1024)
+                fields = {"state", "stage", "updated_at"}
+                value = evidence[kind]
+                valid = valid_diagnostic(value) if kind == "diagnostic" else valid_recovery(value)
+                if set(evidence) != fields | {kind} or not valid:
+                    raise ValueError("Invalid maintenance evidence")
+                if all(evidence[key] == record[key] for key in fields):
+                    result[kind] = value
+            except (OSError, ValueError, TypeError, KeyError):
+                LOG.warning("maintenance_evidence outcome=UNAVAILABLE")
         return result
 
     def status(self, key):
@@ -420,21 +499,22 @@ class Maintenance:
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             raise ValueError("MAINTENANCE_STATUS_UNAVAILABLE") from None
 
+    def write_evidence(self, record, kind, value):
+        # Status joins only the exact transition and keeps the old record schema.
+        path = self.store / (record["request"]["id"] + "." + kind + ".json")
+        try:
+            save(path, {"state": record["state"], "stage": record["stage"],
+                        "updated_at": record["updated_at"], kind: value})
+        except (OSError, ValueError):
+            LOG.warning("maintenance_evidence outcome=UNAVAILABLE")
+
     def transition(self, record, state, stage, diagnostic=None):
         record.update(state=state, stage=stage, updated_at=datetime.now(timezone.utc).isoformat())
         validate_record(record)
         if diagnostic is not None:
-            # Keep the authoritative state record byte-schema compatible with
-            # older runners. Publish the optional evidence first; status only
-            # joins the exact recorded transition, never an orphan/stale write.
-            path = self.store / (record["request"]["id"] + ".diagnostic.json")
             if not valid_diagnostic(diagnostic):
                 raise ValueError("Invalid diagnostic")
-            try:
-                save(path, {"state": state, "stage": stage,
-                            "updated_at": record["updated_at"], "diagnostic": diagnostic})
-            except (OSError, ValueError):
-                LOG.warning("maintenance_diagnostic outcome=UNAVAILABLE")
+            self.write_evidence(record, "diagnostic", diagnostic)
         save(self.active, record)
 
     def launch(self, ident):
@@ -521,14 +601,12 @@ class Maintenance:
     def coordinator(self, head, action, *args):
         command("/usr/bin/python3", "-I", "-B", str(self.kit / "local-bridge/scripts/upgrade.py"),
                 action, head, "--root", str(self.root), "--bound-python", str(self.python),
-                *args, timeout=1800)
+                *args, timeout=1800, coordinator=True)
 
     def rollback_tx(self):
         return read_json(self.venv.parent / ".venv-install.rollback/transaction.json")
 
     def idle_jobs(self):
-        from .remote_wsl import PENDING_EFFECT
-
         # Early read-only check to avoid a predictable service outage. The
         # existing coordinator repeats the authoritative check after stop.
         db = self.state / "jobs.sqlite3"
@@ -670,6 +748,64 @@ class Maintenance:
             time.sleep(0.25)
         raise RuntimeError("Local readiness unconfirmed")
 
+    def check_opt_ins(self, stamps, suspended, token):
+        private_dir(self.state)
+        if any(os.path.lexists(self.state / name) for name in
+               ("fixture-image", "local-fixture-mode", *(name for name in FLAGS if name not in stamps))):
+            raise PermissionError("Maintenance admission changed")
+        for name, stamp in stamps.items():
+            marker_stamp(self.state / name, token if name in suspended else b"", stamp=stamp)
+
+    def resume_opt_ins(self, record, stamps, token):
+        suspended = set(record["flags"])
+        try:
+            # Keep authentication suspended until every other opt-in is verified.
+            for name in reversed(record["flags"]):
+                self.check_opt_ins(stamps, suspended, token)
+                stamps[name] = marker_stamp(self.state / name, token, stamp=stamps[name], replacement=b"")
+                suspended.remove(name)
+            self.check_opt_ins(stamps, suspended, token)
+        except Exception:
+            if FLAGS[0] not in suspended:
+                try:
+                    marker_stamp(self.state / FLAGS[0], b"", stamp=stamps[FLAGS[0]], replacement=token)
+                except (OSError, ValueError):
+                    LOG.warning("maintenance_admission outcome=UNCONFIRMED")
+            raise
+
+    def recover_failed_update(self, record, head, branch, stamps, token):
+        req = record["request"]
+        suspended = set(record["flags"])
+        start_attempted = False
+        try:
+            with diagnostic_step("recovery_opt_ins"):
+                self.check_opt_ins(stamps, suspended, token)
+            with diagnostic_step("recovery_release"):
+                self.coordinator(head, "recover-release", "--maintenance-request", req["id"])
+                if (self.checkout() != (head, branch) or receipt(self.venv) != record["previous"]
+                        or os.path.lexists(self.venv.parent / ".venv-install.guard/active.json")):
+                    raise RuntimeError("Restore changed after release")
+            with diagnostic_step("recovery_opt_ins"):
+                self.check_opt_ins(stamps, suspended, token)
+            with diagnostic_step("recovery_start"):
+                start_attempted = True
+                self.lifecycle("start")
+            with diagnostic_step("recovery_readiness"):
+                self.readiness()
+                if receipt(self.venv) != record["previous"]:
+                    raise RuntimeError("Restored receipt changed")
+            with diagnostic_step("recovery_opt_ins"):
+                self.resume_opt_ins(record, stamps, token)
+        except DiagnosticFailure as exc:
+            if start_attempted:
+                try:
+                    with diagnostic_step("recovery_stop"):
+                        self.lifecycle("stop")
+                except DiagnosticFailure:
+                    pass  # preserve the earlier failure and deny authenticated admission
+            return {"state": "UNCONFIRMED", "diagnostic": exc.diagnostic}
+        return {"state": "LOCAL_READY", "diagnostic": None}
+
     def run(self, ident):
         # The lock is held only while recording state. ACCEPTED/RUNNING and
         # the fixed systemd service serialize requests through the outage.
@@ -680,20 +816,23 @@ class Maintenance:
             self.transition(record, "RUNNING", "preflight")
         req = record["request"]
         mutated = False
+        request_arg = ("--maintenance-request", ident)
+        token = ("maintenance:" + ident + "\n").encode("ascii")
         try:
             head, branch = self.preflight(record)
             with diagnostic_step("final_admission"):
                 self.idle_jobs()
                 if not self.enabled() or receipt(self.venv) != record["previous"]:
                     raise PermissionError("Maintenance admission changed")
+                stamps = {name: marker_stamp(self.state / name, b"") for name in (FLAG, *record["flags"])}
+                self.check_opt_ins(stamps, set(), token)
             with self.locked():
                 self.transition(record, "RUNNING", "quiescing")
             mutated = True
             for name in record["flags"]:
                 # Global first; no new authenticated admissions during stop.
-                private_bytes(self.state / name, 0)
-                (self.state / name).unlink()
-            sync_dir(self.state)
+                stamps[name] = marker_stamp(self.state / name, b"", stamp=stamps[name], replacement=token)
+            self.check_opt_ins(stamps, set(record["flags"]), token)
             self.lifecycle("stop")
             with self.locked():
                 self.transition(record, "RUNNING", "stopped")
@@ -710,16 +849,16 @@ class Maintenance:
                 if self.checkout() != (target, branch):
                     raise RuntimeError("Unexpected updated checkout")
                 head = target
-            self.coordinator(head, "fence")
+            self.coordinator(head, "fence", *request_arg)
             with self.locked():
                 self.transition(record, "RUNNING", "fenced")
             if req["action"] == "update":
                 if os.path.lexists(self.venv.parent / ".venv-install.rollback"):
                     tx = self.rollback_tx()
-                    self.coordinator(head, "archive", "--rollback-sha", tx["sha"])
+                    self.coordinator(head, "archive", *request_arg, "--rollback-sha", tx["sha"])
                 with self.locked():
                     self.transition(record, "RUNNING", "installing")
-                self.coordinator(head, "upgrade", "--expected-wheel", req["wheel_sha256"],
+                self.coordinator(head, "upgrade", *request_arg, "--expected-wheel", req["wheel_sha256"],
                                  "--previous-sha", record["previous"]["sha"],
                                  "--previous-wheel", record["previous"]["wheel_sha256"])
             else:
@@ -729,33 +868,37 @@ class Maintenance:
                 primary = self.state / "security-audit.jsonl"
                 before = private_bytes(primary, 4 * 1024 * 1024)
                 self.archive_oauth(ident)
-                self.coordinator(head, "restore")
+                self.coordinator(head, "restore", *request_arg)
                 if private_bytes(primary, 4 * 1024 * 1024) != before:
                     raise RuntimeError("Primary audit changed during restore")
             if receipt(self.venv) != {"sha": req["target_sha"], "wheel_sha256": req["wheel_sha256"]}:
                 raise RuntimeError("Installation receipt mismatch")
-            self.coordinator(head, "release")
+            self.coordinator(head, "release", *request_arg)
             with self.locked():
                 self.transition(record, "RUNNING", "starting")
+            self.check_opt_ins(stamps, set(record["flags"]), token)
             self.lifecycle("start")
             self.readiness()
-            # Restore only the originally authorized empty markers, global last.
-            # An unexpected existing marker is not overwritten.
-            for name in reversed(record["flags"]):
-                fd = os.open(self.state / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-                with os.fdopen(fd, "wb") as stream:
-                    os.fsync(stream.fileno())
-            sync_dir(self.state)
+            self.resume_opt_ins(record, stamps, token)
             with self.locked():
                 self.transition(record, "SUCCEEDED", "complete")
         except Exception as exc:
             diagnostic = failure(record["stage"], exc)
             LOG.warning("maintenance_failure step=%s code=%s exit_code=%s",
                         diagnostic["step"], diagnostic["code"], diagnostic["exit_code"])
-            # No guessing at a partial mutation, no second install or restart.
-            # Existing coordinator/rollback evidence remains intact for local recovery.
             with self.locked():
                 self.transition(record, "LOCAL_RECOVERY_REQUIRED" if mutated else "BLOCKED", record["stage"], diagnostic)
+            if (req["action"] == "update" and record["stage"] == "installing"
+                    and isinstance(exc, DiagnosticFailure)):
+                recovery = None
+                if exc.rollback == "restored":
+                    recovery = self.recover_failed_update(record, head, branch, stamps, token)
+                elif exc.rollback == "restore_unconfirmed":
+                    recovery = {"state": "UNCONFIRMED", "diagnostic": {
+                        "step": "coordinator_restore", "code": "CHECK_FAILED", "exit_code": None}}
+                if recovery is not None:
+                    with self.locked():
+                        self.write_evidence(record, "recovery", recovery)
             return False
         return True
 
