@@ -262,6 +262,43 @@ class ProductMenu(unittest.TestCase):
                          "--retain", "prepare", "--expected", "workspace_context",
                          "workspace_dirty_context", "workspace_prepare"])
 
+    def test_partial_grant_is_visible_and_removable(self):
+        ui = RecordingUI()
+        ui.menu = Mock(return_value=[])
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        flow.query = Mock(return_value={"dirty": ["workspace_context", "workspace_dirty_context", "workspace_prepare"]})
+        flow.action = Mock(return_value=True)
+        flow.status = Mock(return_value={})
+        flow.choose_grants("demo", {"grants": ["workspace_dirty_context"], "resend_scopes": 0})
+        self.assertIn("dirty", ui.menu.call_args.kwargs["selected"])
+        self.assertIn("parcial", ui.menu.call_args.args[1][0][1])
+        self.assertEqual(flow.action.call_args.args[1][:4], ["project", "demo", "revoke", "dirty"])
+
+    def test_unchecking_notifications_revokes_project_scope(self):
+        ui = RecordingUI()
+        ui.menu = Mock(return_value=[])
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        flow.query = Mock(return_value={})
+        flow.status = Mock(return_value={})
+        flow.action = Mock(return_value=True)
+        flow.choose_grants("demo", {"grants": [], "resend_scopes": 2})
+        self.assertEqual(flow.action.call_args.args[1], ["resend", "demo", "revoke-all", "--expected-count", "2"])
+
+    def test_update_reuses_approved_preview_and_existing_runner(self):
+        ui = RecordingUI()
+        ui.menu = Mock(return_value="search")
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        flow.status = Mock(return_value={"prepared": True, "service": {"active": "active", "pending_job": False}})
+        flow.query = Mock(return_value={"state": "available", "expected_sha": "a" * 40,
+                                        "target_sha": "b" * 40, "wheel_sha256": "c" * 64, "ci_run_id": 123})
+        flow.action = Mock(return_value=True)
+        self.assertTrue(flow.update())
+        self.assertEqual(flow.action.call_args.args[1], ["update-apply", "a" * 40, "b" * 40, "c" * 64, "123"])
+        flow.query.return_value = {"state": "ci_pending_or_unverified"}
+        flow.action.reset_mock()
+        self.assertFalse(flow.update())
+        flow.action.assert_not_called()
+
     def test_bridge_controls_follow_observed_state(self):
         flow = tui.Enrollment(selector, setup, ui=RecordingUI())
         self.assertEqual([key for key, _ in flow.bridge_actions({})], ["configure-bridge"])

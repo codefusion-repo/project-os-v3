@@ -475,7 +475,7 @@ def configure_github_reader(root):
         return True
 
 
-def configure_resend(root, project, enabled, *, configure_only=False):
+def configure_resend(root, project, enabled, *, configure_only=False, revoke_all=False, expected_count=None):
     from .notifications import EMAIL
     with local_change(root) as state:
         if project != "installation" and project not in registry_entries(root / "service/runtime.json"):
@@ -484,6 +484,8 @@ def configure_resend(root, project, enabled, *, configure_only=False):
         raw, data = raw_config(path, 16384, missing=True)
         timestamp = now()
         if raw is None:
+            if revoke_all and expected_count != 0:
+                raise PermissionError("NOTIFICATION_PERMISSIONS_CHANGED")
             if not enabled and not configure_only:
                 return False
             sender = input("Remitente verificado en Resend: ").strip()
@@ -492,6 +494,15 @@ def configure_resend(root, project, enabled, *, configure_only=False):
         else:
             data = validate_config(data)
         if configure_only:
+            return write_private(path, raw, validate_config(data), 16384)
+        if revoke_all:
+            if project == "installation" or enabled:
+                raise ValueError("INVALID_NOTIFICATION_SCOPE")
+            recipients = [address for address, aliases in data["recipients"].items() if project in aliases]
+            if len(recipients) != expected_count:
+                raise PermissionError("NOTIFICATION_PERMISSIONS_CHANGED")
+            for address in recipients:
+                resend_scope(data, project, address, False, timestamp)
             return write_private(path, raw, validate_config(data), 16384)
         address = input("Correo interno autorizado (vacío cancela): ").strip()
         if not address:
@@ -707,11 +718,13 @@ def local_status(root):
     result.update(
         consent={name: marker_present(state / filename) for name, filename in
                  {**INSTANCE_FLAGS, "github": FLAG, "admin": MANIFEST}.items()},
-        infisical={"policy": bool(bindings and bindings.enrollment), "reader_configured": bool(reader_ok)},
-        resend={"configured": cfg is not None,
+        infisical={"policy": bool(bindings and bindings.enrollment), "reader_configured": bool(reader_ok),
+                   "unverified": bindings is None and os.path.lexists(state / BINDINGS)},
+        resend={"configured": cfg is not None, "unverified": cfg is None and os.path.lexists(state / "resend.json"),
                 "installation_scope": sum("installation" in values for values in cfg["recipients"].values()) if cfg else 0},
         drive={"configured": drive.get("state") == "READY",
-               "credential_present": (state / "drive-delivery/credentials.json").is_file()},
+               "credential_present": (state / "drive-delivery/credentials.json").is_file(),
+               "unverified": not drive and os.path.lexists(state / "drive-delivery/binding.json")},
         projects={alias: {"repository": entry["repository"], "repository_id": entry["repository_id"],
                           "config": entry["config"], "grants": grants.get(alias, []),
                           "grants_readable": grants_readable, "infisical": bool(bindings and alias in bindings.bindings),
@@ -790,6 +803,12 @@ def main():
     verify = commands.add_parser("verify-project")
     verify.add_argument("alias")
     commands.add_parser("verify-drive")
+    commands.add_parser("update-info")
+    update = commands.add_parser("update-apply")
+    update.add_argument("expected")
+    update.add_argument("target")
+    update.add_argument("wheel")
+    update.add_argument("run_id", type=int)
     service = commands.add_parser("service")
     service.add_argument("operation", choices=("start", "stop", "restart"))
     install = commands.add_parser("installation")
@@ -807,7 +826,8 @@ def main():
     grants.add_argument("--expected", nargs="*", choices=tuple(sorted(WORKSPACE_OPS)))
     mail = commands.add_parser("resend")
     mail.add_argument("project")
-    mail.add_argument("mode", choices=("enable", "revoke", "configure"))
+    mail.add_argument("mode", choices=("enable", "revoke", "configure", "revoke-all"))
+    mail.add_argument("--expected-count", type=int)
     commands.add_parser("infisical")
     commands.add_parser("github-reader")
     commands.add_parser("codex-toolchain")
@@ -818,7 +838,7 @@ def main():
     os.umask(0o077)
     root, action = args.root, args.command
     try:
-        prepared = {"identity", "jobs", "verify-project", "verify-drive"}
+        prepared = {"identity", "jobs", "verify-project", "verify-drive", "update-info", "update-apply"}
         if action in prepared:
             prepared_unit(root)
         if action == "capabilities":
@@ -837,6 +857,11 @@ def main():
         if action == "verify-project":
             print(json.dumps(verify_project(root, args.alias)))
             return
+        if action == "update-info":
+            from .maintenance import Maintenance
+            service = Maintenance(root, Path(sys.executable).parents[3])
+            print(json.dumps(service.update_info()))
+            return
         if action == "verify-drive":
             verify_drive(root / "state")
             print(json.dumps({"verified": True}))
@@ -847,6 +872,21 @@ def main():
             print("Cancelado.")
             raise SystemExit(2)
         enabled = getattr(args, "mode", "") == "enable"
+        if action == "update-apply":
+            from .maintenance import Maintenance, request, request_id, approved_main
+            controller = Maintenance(root, Path(sys.executable).parents[3])
+            key = "tui-" + args.expected + "-" + args.target + "-" + str(args.run_id)
+            req = request("update", args.expected, args.target, args.wheel, args.run_id, request_id(key))
+            approved_main(req, root / "github-context-gh")
+            def authorize():
+                prepared_unit(root)
+                require_no_installation(Path(sys.executable))
+            outcome = controller.submit("update", args.expected, args.target, args.wheel,
+                                        args.run_id, key, authorize=authorize)
+            print("Mantenimiento: " + outcome["state"])
+            if outcome["state"] not in {"ACCEPTED", "RUNNING", "SUCCEEDED"}:
+                raise SystemExit(1)
+            return
         if action == "service":
             service_operation(root, args.operation)
             print("Estado del servicio verificado.")
@@ -868,7 +908,8 @@ def main():
             changed = project_change(root, args.alias, args.groups, False,
                                      retain=args.retain, expected=args.expected)
         elif action == "resend":
-            changed = configure_resend(root, args.project, enabled, configure_only=args.mode == "configure")
+            changed = configure_resend(root, args.project, enabled, configure_only=args.mode == "configure",
+                                       revoke_all=args.mode == "revoke-all", expected_count=args.expected_count)
         elif action == "codex-toolchain":
             changed = configure_codex_toolchain(root)
         elif action == "github-reader":

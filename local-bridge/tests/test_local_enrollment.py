@@ -55,6 +55,29 @@ class EnrollmentTests(unittest.TestCase):
                         enrollment.service_operation(root, action)
                 operate.assert_not_called()
 
+    def test_revoke_all_notifications_preserves_other_scopes_and_secret(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            data = validate_config({"api_key": "re_fixture_only", "from": "qa@example.invalid",
+                                    "recipients": {"a@example.invalid": ["demo", "other"],
+                                                   "b@example.invalid": ["demo", "installation"]},
+                                    "enabled_since": "2026-11-08T00:30:00+00:00"})
+            path = root / "resend.json"
+            enrollment.write_private(path, None, data, 16384)
+            before = path.read_bytes()
+            @contextmanager
+            def state(_):
+                yield root
+            with (patch.object(enrollment, "local_change", state),
+                  patch.object(enrollment, "registry_entries", return_value={"demo": {}})):
+                with self.assertRaisesRegex(PermissionError, "NOTIFICATION_PERMISSIONS_CHANGED"):
+                    enrollment.configure_resend(root, "demo", False, revoke_all=True, expected_count=1)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertTrue(enrollment.configure_resend(root, "demo", False, revoke_all=True, expected_count=2))
+            result = enrollment.raw_config(path, 16384)[1]
+            self.assertEqual(result["recipients"], {"a@example.invalid": ["other"], "b@example.invalid": ["installation"]})
+            self.assertEqual(result["api_key"], data["api_key"])
+
     def test_codex_toolchain_is_configured_without_project_registry(self):
         with tempfile.TemporaryDirectory() as path:
             root = Path(path)

@@ -434,12 +434,15 @@ def public_ssh_key(path):
         return False
 
 
-def setup_git_ssh(ui, run, launch, which):
+def git_ssh_verified(run):
     batch = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "git@github.com"]
+    rc, output = run(batch)
+    return rc == 1 and re.search(r"(?m)^Hi [A-Za-z0-9-]+! You've successfully authenticated", output) is not None
 
+
+def setup_git_ssh(ui, run, launch, which):
     def verified():
-        rc, output = run(batch)
-        return rc == 1 and re.search(r"(?m)^Hi [A-Za-z0-9-]+! You've successfully authenticated", output) is not None
+        return git_ssh_verified(run)
 
     gh = which("gh") and run(["gh", "auth", "status", "--hostname", "github.com"])[0] == 0
     if not verified():

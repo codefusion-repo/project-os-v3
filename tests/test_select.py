@@ -421,6 +421,41 @@ class AdministrationTerminal(unittest.TestCase):
                     process.wait(timeout=8)
                 os.close(master)
 
+    def test_tui_narrow_terminal_scrolls_to_selected_description(self):
+        with tempfile.TemporaryDirectory() as temp:
+            kit = install(Path(temp) / "kit")
+            script = ("import runpy; T=runpy.run_path(" + repr(str(kit / "tools/enrollment_tui.py")) +
+                      ")['Terminal']; print('RESULT:', T().menu('Menu', "
+                      "[(i, 'Option '+str(i)+' — Description '+str(i)) for i in range(9)]))")
+            master, slave = pty.openpty()
+            termios.tcsetwinsize(slave, (12, 40))
+            proc = subprocess.Popen([sys.executable, "-c", script], stdin=slave, stdout=slave,
+                                    stderr=slave, env=dict(os.environ, TERM="xterm"))
+            os.close(slave)
+            data = bytearray()
+            def wait_for(marker):
+                deadline = time.monotonic() + 8
+                while marker not in data:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+                        self.fail(f"Missing {marker!r}: {data[-1024:]!r}")
+                    try:
+                        data.extend(os.read(master, 65536))
+                    except OSError as exc:
+                        self.fail(str(exc))
+            try:
+                wait_for(b"Description 0")
+                os.write(master, b"\x10")
+                wait_for(b"Description 8")
+                os.write(master, b"\r")
+                wait_for(b"RESULT: 8")
+                self.assertEqual(proc.wait(timeout=8), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=8)
+                os.close(master)
+
     def test_noninteractive_cli_preserves_multiline_report(self):
         with tempfile.TemporaryDirectory() as temp:
             report = '# Reporte de ejecución\n\nPrimera línea\ng\ne\nc\nÚltima línea'

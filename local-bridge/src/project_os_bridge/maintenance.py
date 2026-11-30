@@ -334,6 +334,7 @@ def api(path, config_dir):
     # Only canonical read-only verification endpoints. No caller URL,
     # credential extraction, inherited token or anonymous fallback.
     if not re.fullmatch(r"/(?:actions/runs/[1-9][0-9]*(?:/artifacts\?per_page=100)?|"
+                        r"actions/runs\?head_sha=[0-9a-f]{40}&event=push&per_page=100|"
                         r"rules/branches/main|commits/[0-9a-f]{40}/check-runs\?per_page=100|"
                         r"git/ref/heads/main)", path):
         raise ValueError("Invalid maintenance GitHub endpoint")
@@ -590,6 +591,43 @@ class Maintenance:
             raise PermissionError("DENIED") from None
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
             raise ValueError("MAINTENANCE_REQUEST_BLOCKED_OR_UNCONFIRMED") from None
+
+    def update_info(self):
+        """Read canonical main and reuse the existing maintenance evidence gate."""
+        current = receipt(self.venv)["sha"]
+        config = self.root / "github-context-gh"
+        target = api("/git/ref/heads/main", config)["object"]["sha"]
+        if not SHA.fullmatch(target):
+            raise ValueError("Invalid main SHA")
+        if current == target:
+            return {"state": "current"}
+        if not self.enabled():
+            return {"state": "not_authorized"}
+        active = self.current()
+        if active and active["state"] not in TERMINAL:
+            return {"state": "busy"}
+        result = api("/actions/runs?head_sha=" + target + "&event=push&per_page=100", config)
+        runs = result["workflow_runs"]
+        if result["total_count"] != len(runs):
+            raise ValueError("Incomplete CI evidence")
+        candidates = [run for run in runs if run["workflow_id"] == WORKFLOW_ID
+                      and run["head_sha"] == target and run["event"] == "push"]
+        if len(candidates) != 1 or candidates[0]["status"] != "completed" or candidates[0]["conclusion"] != "success":
+            return {"state": "ci_pending_or_unverified"}
+        run = candidates[0]
+        if type(run["id"]) is not int or run["id"] <= 0 or type(run["run_attempt"]) is not int or run["run_attempt"] < 1:
+            raise ValueError("Invalid CI identity")
+        prefix = f"maintenance-wheel-{run['run_attempt']}-"
+        evidence = api("/actions/runs/" + str(run["id"]) + "/artifacts?per_page=100", config)
+        matches = [artifact["name"][len(prefix):] for artifact in evidence["artifacts"]
+                   if artifact["name"].startswith(prefix)]
+        if evidence["total_count"] != len(evidence["artifacts"]) or len(matches) != 1:
+            raise ValueError("Unconfirmed wheel evidence")
+        key = "tui-" + current + "-" + target + "-" + str(run["id"])
+        req = request("update", current, target, matches[0], run["id"], request_id(key))
+        approved_main(req, config)
+        return {"state": "available", "expected_sha": current, "target_sha": target,
+                "wheel_sha256": matches[0], "ci_run_id": run["id"]}
 
     def checkout(self):
         if (git(self.kit, "rev-parse", "--show-toplevel") != str(self.kit)

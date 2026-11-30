@@ -134,13 +134,14 @@ stage=51
 # runtime. This runs inside the existing recorded writer process group and
 # inherited maintenance locks, before receipt/activation. Initial standalone
 # Bridge installs do not change the owner's launcher.
-if "$host_python" -I - "$KIT/local-bridge/.venv-install.guard/active.json" <<'PY'
+supervised="$("$host_python" -I - "$KIT/local-bridge/.venv-install.guard/active.json" <<'PY'
 import json, sys
 from pathlib import Path
 tx = json.loads(Path(sys.argv[1]).read_text())
-sys.exit(0 if tx["root"] is not None else 1)
+print("yes" if tx["root"] is not None else "no")
 PY
-then
+)"
+if [ "$supervised" = yes ]; then
   env -i PATH=/usr/bin:/bin HOME="$HOME" LC_ALL=C PIP_CONFIG_FILE=/dev/null \
     /bin/sh "$KIT/install.sh" --prepare-current "$1"
 fi
