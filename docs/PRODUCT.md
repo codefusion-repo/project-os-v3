@@ -240,7 +240,7 @@ Resultado esperado: software implementado, compilado, probado y entregado sin qu
 
 #### Administración remota de WSL
 
-[#82](https://github.com/codefusion-repo/project-os-v3/issues/82) aporta un candidato al Bridge supervisado para verificar y reparar el enrolamiento de un proyecto autorizado en WSL2. Reutiliza OAuth, registro, perfiles, grants, Jobs, exclusividad, Infisical, Resend y mantenimiento. El [contrato operativo](../local-bridge/REMOTE-WSL.md) describe el consentimiento inicial del operador, la aprobación por operación y la evidencia sanitizada que consumirá #64. La revisión y CI preceden al dogfood.
+La [decisión revisada de #82](https://github.com/codefusion-repo/project-os-v3/issues/82#issuecomment-7270850270) habilita la administración WSL por instalación con consentimiento local, incluso con registro vacío y sin grants de repositorio. Browser consulta estado sanitizado y verifica únicamente recursos explícitamente autorizados. Infisical verifica un proyecto, entorno y carpeta aprobados con el lector existente. Resend consulta recibos de eventos de mantenimiento ya registrados bajo el alcance `installation`. La disponibilidad local, la prueba del proveedor y la recepción de correo se observan por separado. El [contrato operativo](../local-bridge/REMOTE-WSL.md) conserva las autorizaciones por proyecto y perfil, las aprobaciones de enrolamiento y la reconciliación. [#64](https://github.com/codefusion-repo/project-os-v3/issues/64#issuecomment-7270852487) reutilizará la configuración válida y solicitará consentimiento y selección de recursos según la operación. La revisión y CI preceden al dogfood.
 
 #### Prioridad funcional y certificación
 

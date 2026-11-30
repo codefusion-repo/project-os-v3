@@ -60,7 +60,8 @@ class SupervisedWorkspacePolicy(Policy):
                     allow_missing_infisical |= "infisical" in plan and plan["infisical"] is not None
         self.infisical = (InfisicalBindings(self.root, self.initial, entries=self.initial_entries,
                                            allow_missing=allow_missing_infisical)
-                          if allow_missing_infisical or os.path.lexists(self.root / INFISICAL_BINDINGS) else None)
+                          if allow_missing_infisical or (self.initial and os.path.lexists(self.root / INFISICAL_BINDINGS))
+                          else None)
         self.execution_binding = None
         self.backend = None
 
@@ -84,9 +85,15 @@ class SupervisedWorkspacePolicy(Policy):
             return False
 
     def current(self, *, startup=False):
+        path = self.root / SUPERVISED_GRANTS
         try:
-            data = json.loads(_private_bytes(self.root / SUPERVISED_GRANTS, 65536),
-                              object_pairs_hook=_unique_object)
+            try:
+                raw = _private_bytes(path, 65536)
+            except FileNotFoundError:
+                if self.allow_empty_grants and not os.path.lexists(path):
+                    return {}
+                raise
+            data = json.loads(raw, object_pairs_hook=_unique_object)
             entries = registry_entries(self.runtime)
             if (not isinstance(data, dict) or (not data and not self.allow_empty_grants)
                     or (startup and not set(data) <= set(entries))
@@ -173,15 +180,16 @@ class SupervisedWorkspacePolicy(Policy):
 def load_supervised_workspace_policy(verifier, base_grants, *, supervised, multi):
     from .remote_wsl import MANIFEST, read_manifest
 
-    if not os.path.lexists(verifier.state_dir / SUPERVISED_GRANTS):
+    manifest = verifier.state_dir / MANIFEST
+    admin_opt_in = os.path.lexists(manifest)
+    if not admin_opt_in and not os.path.lexists(verifier.state_dir / SUPERVISED_GRANTS):
         return None
     if (not supervised or not multi or verifier.state_dir.name != "state"
             or any(os.path.lexists(verifier.state_dir / name) for name in
                    (MARKER, "local-fixture-mode", "local-package-mode", "fixture-image", "fixture-context"))):
         raise PermissionError("Supervised preparation profile required")
-    manifest = verifier.state_dir / MANIFEST
     admin_manifest = None
-    if os.path.lexists(manifest):
+    if admin_opt_in:
         from .diagnostics import bounded_text
         kernel = bounded_text(Path("/proc/sys/kernel/osrelease"), 4096).casefold()
         if os.getuid() == 0 or "microsoft" not in kernel or "wsl2" not in kernel:

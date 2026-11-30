@@ -160,6 +160,11 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                 result["maintenance_authorized"] = maintenance.enabled()
             if admin is not None:
                 result["remote_wsl_registered"] = True
+                try:
+                    admin.require(actor)
+                    result["remote_wsl_authorized"] = True
+                except PermissionError:
+                    result["remote_wsl_authorized"] = False
             if github_provider is not None:
                 if type(github_provider) is MultiProjectContext:
                     available = github_provider.available(actor)
@@ -740,7 +745,7 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
         return check
 
     if admin is not None:
-        from .remote_wsl import RESOURCE, SCRIPT, WORKFLOW
+        from .remote_wsl import DIGEST, RESOURCE, SCRIPT, WORKFLOW
         from .core import QueueLimitError
 
         async def admin_call(perform):
@@ -767,9 +772,34 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             return await asyncio.to_thread(invoke)
 
         @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
-        async def remote_wsl_status(project: StrictStr, job_id: StrictStr | None = None) -> dict:
-            """Observe the approved enrollment and optional per-event notification receipts."""
+        async def remote_wsl_status(project: StrictStr | None = None, job_id: StrictStr | None = None) -> dict:
+            """Observe installation readiness, or an approved enrollment and its Job receipts."""
             return await admin_call(lambda actor, check, _: admin.status(jobs, actor, project, check, job_id))
+
+        @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
+        async def infisical_resource_status(project_id: StrictStr, environment: Literal["dev", "staging"],
+                                             path: StrictStr) -> dict:
+            """Verify reader access to the explicitly approved Infisical project, environment and folder."""
+            target = {"project_id": project_id, "environment": environment, "path": path}
+            return await admin_call(lambda actor, check, _: admin.infisical_status(actor, target, check))
+
+        if maintenance is not None:
+            from .notifications import installation_receipts
+
+            @mcp.tool(annotations=read)
+            async def resend_installation_status(request_id: StrictStr) -> dict:
+                """Read receipt states for an authorized terminal maintenance event in the existing installation scope."""
+                def observe(actor, check, _):
+                    if not DIGEST.fullmatch(request_id):
+                        raise PermissionError("DENIED")
+
+                    def current():
+                        check()
+                        admin.require(actor)
+
+                    return installation_receipts(jobs, actor, maintenance, request_id, current)
+
+                return await admin_call(observe)
 
         @mcp.tool(annotations=read)
         async def preview_remote_wsl(project: StrictStr, request_key: StrictStr,
