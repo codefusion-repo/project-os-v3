@@ -277,6 +277,39 @@ class CodexProviderTests(unittest.TestCase):
             self.assertEqual(result["after"]["head"], base)
             self.assertEqual(git("rev-parse", "work/entry"), entry)
 
+    def test_turn_prompt_preserves_resource_limits_without_installation_ban(self):
+        from project_os_bridge.codex_provider import execute_turn
+
+        for selection in ({}, {"model": "model-a", "reasoning_effort": "high"}):
+            with self.subTest(selection=selection):
+                with patch("project_os_bridge.codex_provider._Child") as cls:
+                    child = cls.return_value
+                    child.event.side_effect = [{"type": "turn.completed"}, None]
+                    child.process.wait.return_value = 0
+                    child.stop.return_value = True
+                    captured = {}
+
+                    def capture(argv, root, env, *, stdin):
+                        captured["argv"] = argv
+                        captured["prompt"] = stdin.read().decode("utf-8")
+                        return child
+
+                    cls.side_effect = capture
+                    result = execute_turn("/fixture/codex", Path("/fixture"), {},
+                                          {**self.task, **selection},
+                                          self.request["expected_sha"], lambda: True)
+                self.assertEqual(result["exit_code"], 0)
+                self.assertIn("Do not create clones, worktrees, containers.",
+                              captured["prompt"])
+                self.assertNotIn("or installations", captured["prompt"])
+                self.assertIn("existing credentials, configuration and permissions",
+                              captured["prompt"])
+                self.assertIn(self.task["prompt"], captured["prompt"])
+                expected = ["/fixture/codex", "--ask-for-approval", "never", "exec", "--json"]
+                if selection:
+                    expected += ["--model", "model-a", "--config", 'model_reasoning_effort="high"']
+                self.assertEqual(captured["argv"], expected + ["-"])
+
     def test_turn_has_no_execution_deadline(self):
         from project_os_bridge.codex_provider import execute_turn
         with patch("project_os_bridge.codex_provider._Child") as cls:

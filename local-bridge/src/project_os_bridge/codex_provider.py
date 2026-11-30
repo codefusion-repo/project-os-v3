@@ -348,7 +348,7 @@ def execute_turn(executable, root, env, task, expected_sha, enabled):
          if task.get("target_base_sha") else "") +
         ". Perform your own identity, branch, HEAD and existing-changes preflight before editing. "
         "Preserve preexisting changes and unrelated files, existing credentials, configuration and permissions. "
-        "Do not create clones, worktrees, containers or installations. Never read or reveal "
+        "Do not create clones, worktrees, containers. Never read or reveal "
         "secrets for reporting, never include private paths or raw logs in the final message. "
         "Do not push, merge, close issues, change settings or deploy unless the task "
         "explicitly authorizes that action. Report changes, checks and blockers briefly. "
