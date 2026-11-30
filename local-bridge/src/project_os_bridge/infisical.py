@@ -259,10 +259,9 @@ class InfisicalClient:
             raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
         if project_id is not None and entry["id"] != project_id:
             raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
-        if "repository_id" in config:
-            new = reservation(config["organization_id"], config["repository_id"])
-        # Dynamic reservations use stable repository identity, not the mutable display name.
-        # Explicit legacy reservations retain their original name check.
+        # Slug and registration description reconcile pending creation only.
+        # Once enrolled, the stored project ID, organization and type identify the
+        # remote resource; editable display metadata is not an authority check.
         if new is not None and (entry.get("slug") != new["slug"]
                                 or entry.get("description") != creation_description(new)
                                 or ("repository_id" not in config and entry.get("name") != new["name"])):
