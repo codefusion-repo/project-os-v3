@@ -27,6 +27,10 @@ class RecordingUI:
     def __init__(self, consent=True):
         self.consented = consent
         self.shown = []
+        self.progress_events = []
+
+    def progress(self, label):
+        self.progress_events.append(label)
 
     def show(self, title, lines):
         self.shown.append((title, lines))
@@ -227,6 +231,7 @@ class Providers(unittest.TestCase):
         with patch.object(setup, "native_detect", return_value="Ausente"), patch.object(setup, "native_setup", side_effect=native):
             enrollment.integrations({})
         self.assertEqual(events, ["GitHub CLI", "Git SSH", "Codex", "Vercel", "Local Bridge", "Infisical", "toolchain"])
+        self.assertEqual(ui.progress_events, ["Comprobando integraciones instaladas y sesiones…"])
         enrollment.action.assert_called_once()
         self.assertEqual(enrollment.action.call_args.args[1], ["codex-toolchain"])
         self.assertIn("Operación interrumpida", str(ui.shown))
