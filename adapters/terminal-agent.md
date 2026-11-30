@@ -18,4 +18,4 @@ La inspección Git de Browser utiliza el grant independiente `workspace_git_read
 
 Codex por Job acepta modelo y esfuerzo opcionales del catálogo autorizado; sin ellos conserva defaults. El modelo efectivo desconocido no se infiere del solicitado.
 
-Un pin metodológico posterior al receipt exige procedencia integrada de main canónico verificada; no reinstalar por un cambio documental. El diff seleccionado distingue index y worktree. Reconcilia consultas de capacidad interrumpidas sin repetir efectos.
+Para desarrollar/revisar el propio kit, una base metodológica posterior al receipt exige procedencia integrada de main canónico verificada; los proyectos usan la instalación central. El diff seleccionado distingue index y worktree. Reconcilia consultas de capacidad interrumpidas sin repetir efectos.

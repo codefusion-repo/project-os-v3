@@ -314,39 +314,12 @@ def discover_projects(start, exclude=None):
     return found
 
 
-def version(project):
-    directory = open_directory(project)
-    try:
-        try:
-            fd = os.open('AGENTS.md', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        except FileNotFoundError:
-            return None
-        except OSError as exc:
-            raise ProjectError('AGENTS.md no es un archivo regular seguro.') from exc
-        with os.fdopen(fd, encoding='utf-8') as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise ProjectError('AGENTS.md no es un archivo regular seguro.')
-            text = stream.read()
-    finally:
-        os.close(directory)
-    markers = re.findall(r'(?im)^\s*(?:<!--\s*)?Project-OS-Version\s*:\s*(.*?)\s*$', text)
-    refs = [value.removesuffix('-->').strip() for value in markers]
-    if any(not re.fullmatch(r'[0-9a-fA-F]{40}', value) for value in refs):
-        raise ProjectError('AGENTS.md declara una versión inválida; se requiere SHA completo.')
-    refs = [value.lower() for value in refs]
-    if len(set(refs)) > 1:
-        raise ProjectError('AGENTS.md contiene versiones de Project OS contradictorias.')
-    if refs and 'codefusion-repo/project-os-v3' not in text.lower():
-        raise ProjectError('AGENTS.md fija un SHA sin identificar el repositorio canónico de Project OS.')
-    return refs[0].lower() if refs else None
-
-
 def commit(root, revision):
     if not re.fullmatch(r'[0-9a-f]{40}', revision):
         raise ProjectError('La referencia del kit debe ser un SHA completo.')
     result = git(root, 'rev-parse', '--verify', revision + '^{commit}', check=False)
     if result.returncode or result.stdout.decode('ascii', 'ignore').strip() != revision:
-        raise ProjectError('La versión fijada no está disponible localmente; no se mezclaron instrucciones.')
+        raise ProjectError('La revisión solicitada no está disponible localmente; no se mezclaron instrucciones.')
     return revision
 
 
@@ -383,10 +356,10 @@ def git_document(root, revision, relative):
     tree = git(root, 'ls-tree', '-z', revision, '--', relative, check=False)
     entry = tree.stdout.rstrip(b'\0').split(b'\t', 1)
     if tree.returncode or len(entry) != 2 or entry[1] != relative.encode('utf-8') or not entry[0].startswith((b'100644 blob ', b'100755 blob ')):
-        raise ProjectError('El documento operativo no es un archivo regular de la versión fijada.')
+        raise ProjectError('El documento operativo no es un archivo regular de la revisión seleccionada.')
     result = git(root, 'show', revision + ':' + relative, check=False)
     if result.returncode:
-        raise ProjectError('Falta un documento operativo en la versión fijada.')
+        raise ProjectError('Falta un documento operativo en la revisión seleccionada.')
     try:
         return result.stdout.decode('utf-8')
     except UnicodeError as exc:

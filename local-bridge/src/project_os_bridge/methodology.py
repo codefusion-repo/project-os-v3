@@ -99,7 +99,9 @@ def build_context(kit, installed, project_root, repository, workflow, skills, te
         commit(root, revision)
         return root
 
+    version = installed
     if canonical:
+        # A newer integrated base may be selected only for development of the kit.
         version = expected_revision if expected_revision is not None else installed
         paths.extend(["docs/PRODUCT.md", "local-bridge/MVP.md"])
     else:
@@ -108,12 +110,9 @@ def build_context(kit, installed, project_root, repository, workflow, skills, te
         agents = document(project_root, repository, head, "AGENTS.md")
         if SENSITIVE.search(agents["content"]):
             raise ValueError("METHODOLOGY_DOCUMENT_UNAVAILABLE")
-        markers = re.findall(r"(?im)^\s*(?:<!--\s*)?Project-OS-Version\s*:\s*(.*?)\s*$", agents["content"])
-        refs = [marker.removesuffix("-->").strip().lower() for marker in markers]
-        if (not refs or any(not SHA.fullmatch(ref) for ref in refs)
-                or len(set(refs)) != 1 or CANONICAL not in agents["content"].lower()):
+        if CANONICAL not in agents["content"].lower():
             raise ValueError("METHODOLOGY_VERSION_UNAVAILABLE")
-        version = refs[0]
+        # Historical project pins are not authority.
     if not isinstance(version, str) or not SHA.fullmatch(version):
         raise ValueError("METHODOLOGY_UNAVAILABLE")
     try:
@@ -126,12 +125,9 @@ def build_context(kit, installed, project_root, repository, workflow, skills, te
     if version != installed:
         try:
             git(source, "merge-base", "--is-ancestor", version, installed)
-            # Older adopted pins must come from the reviewed installed lineage.
-            # The alternate checkout is used only for later integrated pins.
-            if canonical or source != kit:
-                raise ValueError("METHODOLOGY_VERSION_MISMATCH")
+            raise ValueError("METHODOLOGY_VERSION_MISMATCH")
         except ValueError:
-            # A newer pin must be a descendant of the installed baseline and
+            # A newer kit review base must be a descendant of the installed baseline and
             # reachable from the independently observed canonical main tip.
             git(source, "merge-base", "--is-ancestor", installed, version)
             if integrated_head is None:
@@ -180,6 +176,7 @@ def installed_receipt():
 def installed_context(project_config, repository, workflow, skills, templates, expected_revision=None, *,
                       integrated_head=None, canonical_checkout=None):
     receipt = installed_receipt()
-    return build_context(Path(sys.prefix).parents[1], receipt["sha"], project_config.parent.parent,
+    return build_context(Path(sys.prefix).parents[1], receipt["sha"],
+                         project_config.parent.parent if project_config is not None else None,
                          repository, workflow, skills, templates, expected_revision=expected_revision,
                          integrated_head=integrated_head, canonical_checkout=canonical_checkout)

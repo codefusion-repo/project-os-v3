@@ -162,13 +162,13 @@ def guide(mode, root, run=probe, out=print, ask=input, interactive=False, launch
     if mode not in MODES:
         raise ValueError("Modo inválido")
     root = Path(root).resolve()
-    out("Project OS — configuración de proveedores")
+    out("Project OS — configuración de proveedores de la instalación")
     if project is not None:
         if mode == "terminal" or local is None:
             return 1
         return enroll_project(root, project, local, interactive=interactive,
                               out=out, ask=ask, launch=launch, run=run)
-    out("Para incorporar un proyecto existente: --providers chatgpt --project RUTA")
+    out("Los proveedores se configuran una vez por instalación. Para autorizar acceso a un repositorio concreto: --providers chatgpt --project RUTA")
     out("Python: " + ("AVAILABLE" if sys.version_info >= (3, 9) else "BLOCKED"))
     for name in ("git", "gh", "python3"):
         rc, _ = run([name, "--version"])
@@ -180,14 +180,14 @@ def guide(mode, root, run=probe, out=print, ask=input, interactive=False, launch
     if mode in ("chatgpt", "both"):
         out("ChatGPT: conecta GitHub Connector y comprueba lectura del repositorio autorizado.")
         out("Local Bridge es opcional; GitHub Connector funciona independientemente.")
-        for name in ("podman", "tunnel-client", "systemctl"):
+        for name in ("codex", "adb", "tunnel-client", "systemctl"):
             rc, _ = run([name, "--version"])
             out(name + ": " + ("AVAILABLE" if rc == 0 else "UNAVAILABLE_OR_FAILED"))
         out("Local Bridge: sigue local-bridge/README.md para instalación por SHA y preflight.")
         out("WorkOS y túnel: sigue local-bridge/WORKOS.md; consentimiento OAuth externo y privado.")
         out("HTTPS: usa --bridge-setup únicamente con instancia privada existente e instalación revisada.")
         out("Verifica health autenticado y evidencia descartable según local-bridge/WSL-VALIDATION.md.")
-        out("ADB y Codex: capacidades futuras, no se activan aquí.")
+        out("ADB y Codex: disponibilidad del binario no acredita autenticación, dispositivos ni autorización de ejecución.")
     out("AVAILABLE indica comando exitoso; versiones exactas, autenticación y aislamiento no verificados.")
     if not interactive:
         out("Sin TTY: no se solicitaron credenciales ni se iniciaron instalaciones.")

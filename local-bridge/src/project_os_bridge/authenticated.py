@@ -978,10 +978,10 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
 
     if type(github_provider) is MultiProjectContext:
         @mcp.tool(annotations=read)
-        async def methodology_context(project: StrictStr, workflow: StrictStr,
-                                      skills: list[StrictStr], templates: list[StrictStr],
+        async def methodology_context(workflow: StrictStr, skills: list[StrictStr], templates: list[StrictStr],
+                                      project: StrictStr | None = None,
                                       expected_revision: StrictStr | None = None) -> dict:
-            """Read selected versioned methodology documents; no arbitrary file paths."""
+            """Read central methodology, optionally with authorized project technical instructions."""
             def execute():
                 def observe(outcome):
                     try:
@@ -993,6 +993,22 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                 try:
                     actor = principal()
                     token = get_access_token()
+                    if project is None:
+                        from .methodology import CANONICAL, installed_receipt
+                        def check_installation():
+                            if (principal() != actor or token.expires_at is None
+                                    or token.expires_at <= time.time() or not verifier.enabled()):
+                                raise PermissionError("DENIED")
+                        check_installation()
+                        installed = installed_receipt()["sha"]
+                        if expected_revision is not None and expected_revision != installed:
+                            raise ValueError("METHODOLOGY_VERSION_MISMATCH")
+                        result = installed_context(None, CANONICAL, workflow, skills, templates, installed)
+                        check_installation()
+                        observe("complete")
+                        check_installation()
+                        return result
+
                     provider, path = github_provider.open_project(actor, project)
                     repository = provider.require(actor, project)
 

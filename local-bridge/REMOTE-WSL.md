@@ -4,14 +4,14 @@ The existing supervised Local Bridge on dedicated WSL2 supports installation-lev
 
 ## Installation opt-in
 
-1. On the reviewed corrected version, compare the SHA reported by authenticated `health` under `installation` with the approved integrated SHA. From the existing kit checkout, compare the two handler digests below. Set `REVIEWED_SHA` to that approved SHA and `ROOT` to the existing instance root locally.
+1. On the reviewed installed version, run the existing setup module locally with the current instance root. It verifies the installed handler against the central receipt, reuses the existing private state, and asks only for operator consent. No repository, email, secret, or provider identifier is required.
 
    ```bash
-   git show "$REVIEWED_SHA:local-bridge/src/project_os_bridge/wsl_enrollment_v1.py" | sha256sum
-   local-bridge/.venv/bin/python -I -B -c 'from project_os_bridge.wsl_enrollment_v1 import SOURCE_SHA256; print(SOURCE_SHA256)'
+   "$HOME/project-os-v3-central/local-bridge/.venv/bin/python" -I -m project_os_bridge.setup_instance \
+     --root "$HOME/.project-os-bridge" --remote-wsl-enable
    ```
 
-2. With operator consent, create an owner-private regular `state/remote-wsl-operations.json` (mode `0600`) in the existing instance. Use the matching digest in `{"script_sha256":"<matching SHA-256>","projects":{}}`. Preserve any existing project approvals and provider settings. An empty registry in the supervised multi-project profile is supported, and `workspace-grants.json` can be absent or empty. This opt-in requires only the reviewed digest and operator consent.
+2. The opt-in uses the existing owner-private `state/remote-wsl-operations.json` (mode `0600`) with an empty project map. Existing valid approvals are preserved. The supervised multi-project profile may have an empty registry and no workspace grants. No provider is re-enrolled and no service is restarted by setup.
 3. When the instance is idle and clear of unresolved effects, use the existing [local lifecycle](README.md#supervised-https-preparation-explicit-local-only) `stop`, `start` and `status` actions against the same `ROOT`. Verify authenticated health and refresh the Browser tool list. `remote_wsl_status()` reads installation-level status. Removing the manifest revokes administrative access immediately. Startup controls tool registration, and health reports live admission separately.
 
 ## Provider status without a repository

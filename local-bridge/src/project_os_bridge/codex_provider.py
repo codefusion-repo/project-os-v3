@@ -336,8 +336,9 @@ def execute_turn(executable, root, env, task, expected_sha, enabled):
     code = 125
     failure = None
     task_text = (
-        "Project OS implementation task. Follow the repository AGENTS.md and its pinned "
-        "methodology. Work only in this existing checkout, entering on branch " + task["branch"] +
+        "Project OS implementation task. Follow repository AGENTS.md for technical rules and "
+        "the verified central installation methodology identified in the task, never a historical project pin. "
+        "Work only in this existing checkout, entering on branch " + task["branch"] +
         " starting from " + expected_sha + ". GitHub issue #" + str(task["issue"]) +
         ("; PR #" + str(task["pr"]) if task["pr"] is not None else "") +
         (". Prepare and finish on the explicitly authorized branch " + task["target_branch"]

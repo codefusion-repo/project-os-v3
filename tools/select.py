@@ -392,7 +392,7 @@ def render(operation, selected, context, locator, operations, skills, templates,
     if warning:
         out.extend([f'**Advertencia:** {warning}', ''])
     if SOURCE_CHANGED:
-        out.extend(['**Documentos locales distintos de la referencia:** ' + ', '.join(sorted(SOURCE_CHANGED)) + '. Comprueba las instrucciones de la versión fijada antes de actuar.', ''])
+        out.extend(['**Documentos locales distintos de la referencia:** ' + ', '.join(sorted(SOURCE_CHANGED)) + '. Comprueba las instrucciones de la versión central antes de actuar.', ''])
     if feedback:
         out.extend(['## Comentario del PM — PM_FEEDBACK_HUMANO', '', feedback, ''])
     if question:
@@ -400,13 +400,12 @@ def render(operation, selected, context, locator, operations, skills, templates,
     paths = ['PROJECT_OS.md', f'workflows/{operation}.md', *[f'skills/{name}/SKILL.md' for name in selected]]
     out.extend(['## Instrucciones para el agente', '',
                 'Identifica los repositorios necesarios para la tarea dentro del alcance indicado; inspecciona solo los pertinentes. '
-                'En cada repositorio, lee su AGENTS.md principal si está disponible e identifica su versión declarada de Project OS. '
-                'La referencia de versión indicada es inicial: cada repositorio puede fijar otra versión; no mezcles sus instrucciones. '
-                'Recupera desde codefusion-repo/project-os-v3, en la versión aplicable, los documentos indicados abajo; '
+                'En cada repositorio, lee su AGENTS.md principal si está disponible para sus reglas técnicas. '
+                'Todos los proyectos usan la misma metodología de la instalación central; no mezcles revisiones ni sigas pins históricos. '
+                'Recupera desde codefusion-repo/project-os-v3, en la referencia central indicada, los documentos de abajo; '
                 'verifica la referencia y que los documentos sean accesibles. Lee PROJECT_OS.md como metodología obligatoria; '
                 'aplica el workflow, las skills, el adapter y los templates pertinentes de esa versión. '
-                'Si el proyecto no fija versión, '
-                'verifica la procedencia y disponibilidad del SHA indicado antes de aplicarlo. '
+                'Verifica la procedencia y disponibilidad del SHA central antes de aplicarlo. '
                 'Si faltan instrucciones o acceso, informa el límite sin inventar su contenido y continúa solo lo seguro.', '',
                 'Verifica por separado permisos, visibilidad, rama, cambios y autorización de cada repositorio; su inclusión en el proyecto no concede escritura. '
                 'Inspecciona su estado y unidad de trabajo pertinente; realiza la operación autorizada y valida lo realizado. '
@@ -421,7 +420,7 @@ def render(operation, selected, context, locator, operations, skills, templates,
     return text
 
 
-def adoption_prompt(revision, previous=None, repositories=None, scope=None, project_name=''):
+def adoption_prompt(revision, repositories=None, scope=None, project_name=''):
     if not revision:
         raise InputError('No hay un SHA verificable del kit para preparar la adopción.')
     project_local.commit(ROOT, revision)
@@ -430,10 +429,9 @@ def adoption_prompt(revision, previous=None, repositories=None, scope=None, proj
         verified = True
     except project_local.ProjectError:
         verified = False
-    version_label = 'Versión objetivo' if verified else 'Versión propuesta local (no verificada en GitHub)'
-    version_to_fix = revision if verified else '<SHA_CANONICO_VERIFICADO>'
+    version_label = 'Versión central' if verified else 'Versión propuesta local (no verificada en GitHub)'
     evidence = ('SHA confirmado en el repositorio canónico en esta ejecución.' if verified else
-                'Borrador no verificado: comprueba que el SHA propuesto es recuperable del repositorio canónico antes de fijarlo; si no puedes, informa el límite y no actualices la referencia.')
+                'Borrador no verificado: comprueba que el SHA propuesto es recuperable del repositorio canónico antes de adaptar el proyecto; si no puedes, informa el límite y no actualices la referencia.')
     repositories = list(repositories or [])
     scope = list(scope or [])
     visible_repositories = [repo for repo in repositories if not scope or repo.casefold() in {entry.casefold() for entry in scope}]
@@ -444,13 +442,12 @@ def adoption_prompt(revision, previous=None, repositories=None, scope=None, proj
 **Repositorios conocidos (sin verificar):** {", ".join(visible_repositories) if visible_repositories else "No indicados dentro del alcance"}
 **Alcance explícito:** {", ".join(scope) if scope else "No restringido; identifica los repositorios necesarios."}
 **{version_label}:** {revision}
-**Versión declarada actualmente:** {previous or 'No identificada; inspecciona antes de cambiar.'}
 **Repositorio canónico a consultar:** https://github.com/codefusion-repo/project-os-v3
 **Verificación:** {evidence}
 
 Identifica los repositorios necesarios y comprueba de manera independiente visibilidad, permisos, rama, cambios y autorizaciones de cada uno. Recupera sus unidades GitHub pertinentes. Consulta las instrucciones del kit en el SHA indicado. No copies el kit al proyecto ni publiques asociaciones privadas o rutas locales sin autorización.
 
-Inspecciona AGENTS.md y las instrucciones secundarias en cada repositorio pertinente. Compara la referencia declarada, la objetivo y sus contratos antes de una actualización. Conserva reglas técnicas propias y especializadas; reemplaza instrucciones operativas v2 o copias antiguas contradictorias por un único bootstrap principal por repositorio. Incluye en AGENTS.md la línea `Project-OS-Version: {version_to_fix}`, el repositorio canónico, la ruta PROJECT_OS.md como metodología obligatoria, carga de workflows, skills, adapter y templates pertinentes, seguridad, permisos y trazabilidad. No insertes rutas locales. No elimines archivos desconocidos; haz inventario de los componentes obsoletos y no los retires si la operación solicitada no incluye ese borrado.
+Inspecciona AGENTS.md y las instrucciones secundarias en cada repositorio pertinente. Usa la metodología central verificada, no una versión del proyecto. Conserva reglas técnicas propias y especializadas; reemplaza instrucciones operativas v2 o copias antiguas contradictorias por un único bootstrap principal por repositorio. Incluye en AGENTS.md el repositorio canónico y la ruta PROJECT_OS.md de la instalación central como metodología obligatoria, sin pin por proyecto; retira los marcadores históricos de versión en esta adaptación. Incluye carga de workflows, skills, adapter y templates pertinentes, seguridad, permisos y trazabilidad. No insertes rutas locales. No elimines archivos desconocidos; haz inventario de los componentes obsoletos y no los retires si la operación solicitada no incluye ese borrado.
 
 Incorpora `.project-os/` a .gitignore; verifica si ya hay archivos privados versionados sin leerlos ni exponerlos y prepara una corrección revisable. No crees configuración privada del dispositivo del PM desde otro entorno. Documenta relaciones multirrepositorio solo si son verificadas, necesarias y su divulgación está autorizada. Preserva instrucciones y archivos ajenos.
 
@@ -553,7 +550,7 @@ def choose_operation(operations, current='continue', session_controls=True):
         if query.isdecimal() and 1 <= int(query) <= len(visible):
             return visible[int(query) - 1]
         if query in ('review', 'close'):
-            print('Operación retirada: usa review_for_close. Si la versión fijada no la contiene, actualiza el proyecto explícitamente.')
+            print('Operación retirada: usa review_for_close. Si la instalación no la contiene, actualiza la instalación central.')
             continue
         if query in operations:
             return query
@@ -681,24 +678,6 @@ def operation_prompt(operation, operations, skills, templates, values):
                   feedback=values['feedback'], question=values['question'], local_only=values['local_only'])
 
 
-def ask_adoption_version(project):
-    current = project_local.version(project) if project else None
-    if current is None:
-        return SOURCE_VERSION, None
-    head = project_local.git(ROOT, 'rev-parse', '--verify', 'HEAD', check=False).stdout.decode('ascii', 'ignore').strip()
-    print(f'Versión actual del proyecto: {current}')
-    if re.fullmatch(r'[0-9a-f]{40}', head):
-        print(f'Versión disponible en el kit central: {head}')
-    while True:
-        target = ask(f'SHA objetivo [Enter conserva {current}]: ', current=current, strip=True).lower()
-        try:
-            target = project_local.commit(ROOT, target)
-            print(f'Versión objetivo seleccionada: {target}')
-            return target, current
-        except project_local.ProjectError as exc:
-            print(str(exc))
-
-
 def preview(operation, content, folder):
     print('\n3/3 — Vista previa')
     print(f'Operación: {operation} | Carpeta: {folder}')
@@ -726,8 +705,6 @@ def interactive(operations, skills, templates, folder, repositories, project=Non
     protection_checked = False
     values = {'repositories': list(repositories), 'scope': [], 'project_name': (config or {}).get('name', ''),
               'local_only': False, 'skills': [], 'context': '', 'locator': '', 'feedback': '', 'question': ''}
-    if project is not None and project_local.version(project) is None:
-        print('Proyecto sin versión fijada: usa /adoptar para preparar su integración.')
     while True:
         print(f'\nRepositorios: {", ".join(values["repositories"]) or "(sin indicar)"} | Carpeta: {folder}')
         try:
@@ -753,7 +730,6 @@ def interactive(operations, skills, templates, folder, repositories, project=Non
                 operation = 'continue'
                 continue
             adopting = operation == '/adoptar'
-            adoption_target, adoption_previous = ask_adoption_version(project) if adopting else (None, None)
             if not values['repositories'] and not values['local_only']:
                 values['repositories'] = ask_repositories()
                 values['local_only'] = not values['repositories']
@@ -783,7 +759,7 @@ def interactive(operations, skills, templates, folder, repositories, project=Non
             if not adopting:
                 values = fill_fields(operation, operations, skills, values)
             while True:
-                content = adoption_prompt(adoption_target, adoption_previous, repositories=values['repositories'],
+                content = adoption_prompt(SOURCE_VERSION, repositories=values['repositories'],
                                           scope=values['scope'], project_name=values['project_name']) if adopting else operation_prompt(operation, operations, skills, templates, values)
                 action = preview(operation, content, folder)
                 if action == 'operation':
@@ -905,26 +881,8 @@ def select_project(explicit, interactive_mode):
         print('Indica un directorio local accesible o owner/repo.')
 
 
-def choose_sources(project, allow_unavailable=False):
+def choose_sources(project=None, allow_unavailable=False):
     global SOURCE_VERSION, SOURCE_DESCRIPTION, SOURCE_LOCAL_AVAILABLE
-    requested = project_local.version(project) if project is not None else None
-    if requested:
-        try:
-            SOURCE_VERSION = project_local.commit(ROOT, requested)
-        except project_local.ProjectError:
-            if not allow_unavailable:
-                raise
-            SOURCE_VERSION = requested
-            SOURCE_LOCAL_AVAILABLE = False
-            SOURCE_DESCRIPTION = 'versión fijada por el proyecto, no disponible localmente; procedencia y documentos pendientes de verificar'
-            print('La versión fijada no está disponible localmente; el prompt señalará esa limitación.')
-            return False
-        SOURCE_LOCAL_AVAILABLE = True
-        SOURCE_DESCRIPTION = f'commit {SOURCE_VERSION} disponible en Git local (versión fijada por el proyecto); disponibilidad remota no comprobada'
-        head = project_local.git(ROOT, 'rev-parse', '--verify', 'HEAD', check=False).stdout.decode('ascii', 'ignore').strip()
-        if head != SOURCE_VERSION:
-            print(f'Versión fijada {SOURCE_VERSION}; instalación en {head or "HEAD no disponible"}. Se usarán los documentos fijados; para actualizar usa --adopt --target-version <SHA>.')
-        return True
     result = project_local.git(ROOT, 'rev-parse', '--show-toplevel', check=False)
     if result.returncode == 0 and Path(os.fsdecode(result.stdout).strip()) == ROOT:
         head = project_local.git(ROOT, 'rev-parse', '--verify', 'HEAD', check=False)
@@ -932,11 +890,11 @@ def choose_sources(project, allow_unavailable=False):
         if re.fullmatch(r'[0-9a-f]{40}', revision):
             SOURCE_VERSION = project_local.commit(ROOT, revision)
             SOURCE_LOCAL_AVAILABLE = True
-            SOURCE_DESCRIPTION = f'commit {SOURCE_VERSION} disponible en Git local; proyecto sin versión fijada y disponibilidad remota no comprobada'
+            SOURCE_DESCRIPTION = f'commit {SOURCE_VERSION} disponible en Git local; instalación central; disponibilidad remota no comprobada'
             return True
     SOURCE_VERSION = None
     SOURCE_LOCAL_AVAILABLE = False
-    SOURCE_DESCRIPTION = 'contenido local no equivalente a un SHA canónico verificado; proyecto sin versión fijada'
+    SOURCE_DESCRIPTION = 'contenido local no equivalente a un SHA canónico verificado'
     return True
 
 
@@ -1010,7 +968,7 @@ def main(argv=None):
     parser.add_argument('--list', action='store_true', help='listar operaciones y skills')
     parser.add_argument('--project', help='raíz local del proyecto o workspace')
     parser.add_argument('--adopt', action='store_true', help='preparar encargo de adaptación')
-    parser.add_argument('--target-version', help='SHA completo objetivo de adaptación o actualización')
+    parser.add_argument('--target-version', help='Comprobación opcional del SHA de la instalación central (solo --adopt)')
     parser.add_argument('--configure', action='store_true', help='guardar preferencias locales explícitamente')
     parser.add_argument('--migrate-legacy', action='store_true', help='migrar preferencias centrales antiguas al proyecto elegido')
     parser.add_argument('--name', help='nombre local del proyecto (con --configure)')
@@ -1070,7 +1028,9 @@ def main(argv=None):
         if args.configure:
             configure_project(project, config, args)
             return 0
-        choose_sources(None if args.adopt and args.target_version else project, allow_unavailable=True)
+        choose_sources()
+        if args.target_version and args.target_version != SOURCE_VERSION:
+            parser.error('--target-version debe coincidir con la instalación central')
         operations, skills, templates = discover()
         if any(name not in skills for name in BASE):
             parser.error('Faltan skills base o sus rutas no son seguras.')
@@ -1078,7 +1038,7 @@ def main(argv=None):
         if operation in ('review', 'close'):
             parser.error('review y close fueron retiradas; usa review_for_close con una versión que lo contenga.')
         if operation == 'review_for_close' and operation not in operations:
-            parser.error('review_for_close no está disponible en la versión aplicable; actualiza el proyecto explícitamente.')
+            parser.error('review_for_close no está disponible en la versión aplicable; actualiza la instalación central.')
         selected = list(dict.fromkeys((['rapid-prototype'] if args.prototype else []) + args.skill))
         if operation not in operations or any(name not in skills for name in selected):
             parser.error('Operación o skill desconocida.')
@@ -1100,8 +1060,7 @@ def main(argv=None):
                 print('Hay configuración central antigua; no se utiliza automáticamente. Conserva sus archivos hasta migrar preferencias de forma explícita.')
             return interactive(operations, skills, templates, folder, repositories, project, config)
         locator = locator_value(args.locator or '')
-        target_version = project_local.commit(ROOT, args.target_version) if args.target_version else SOURCE_VERSION
-        content = adoption_prompt(target_version, project_local.version(project) if project else None,
+        content = adoption_prompt(SOURCE_VERSION,
                                   repositories=repositories, scope=scope, project_name=(config or {}).get('name', '')) if args.adopt else render(
             operation, selected, args.objective or '', locator, operations, skills, templates,
             repositories=repositories, scope=scope, project_name=(config or {}).get('name', ''),

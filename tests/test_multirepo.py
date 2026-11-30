@@ -272,7 +272,7 @@ class MultiRepository(unittest.TestCase):
             self.assertIn('experimento local y descartable', text)
             self.assertEqual(config.read_bytes(), before)
 
-    def test_each_repository_may_have_different_pinned_instructions(self):
+    def test_repositories_share_central_methodology(self):
         with tempfile.TemporaryDirectory() as temp:
             root = repo(Path(temp) / 'workspace')
             self.configured(root)
@@ -283,8 +283,8 @@ class MultiRepository(unittest.TestCase):
             result = execute('--project', root, '--workflow', 'implement', '--objective', 'Coordinar front y API')
             self.assertEqual(result.returncode, 0, result.stderr)
             text = next((root / '.project-os/prompts').glob('*.md')).read_text()
-            self.assertIn('cada repositorio puede fijar otra versión', text)
-            self.assertIn('no mezcles sus instrucciones', text)
+            self.assertIn('Todos los proyectos usan la misma metodología de la instalación central', text)
+            self.assertIn('no mezcles revisiones', text)
             self.assertNotIn(str(root / 'local-front'), text)
             self.assertNotIn(str(root / 'local-api'), text)
 

@@ -78,7 +78,7 @@ class Privacy(unittest.TestCase):
             self.assertIn('**Proyecto:** Project OS v3', text)
             self.assertIn('codefusion-repo/project-os-v3', text)
             self.assertIn('**Versión de Project OS:** ' + git(central, 'rev-parse', 'HEAD'), text)
-            self.assertIn('proyecto sin versión fijada', text)
+            self.assertIn('instalación central', text)
             self.assertFalse((central / '.project-os').exists())
             result = subprocess.run([str(launch), '--project', str(central), '--configure',
                                      '--repo', 'codefusion-repo/project-os-v3'],
@@ -378,44 +378,22 @@ class Versions(unittest.TestCase):
                 local.git_document(kit, sha, 'local.md')
             with self.assertRaises(local.ProjectError):
                 local.commit(kit, 'a' * 40)
-            (kit / 'AGENTS.md').write_text('codefusion-repo/project-os-v3\nProject-OS-Version: ' + sha + '\n')
-            self.assertEqual(local.version(kit), sha)
 
-    def test_unavailable_pinned_version_is_reported_without_mixing_content(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = repo(Path(temp) / 'repo')
-            save(root, 'a', 'org/a')
-            (root / 'AGENTS.md').write_text('codefusion-repo/project-os-v3\nProject-OS-Version: ' + 'a' * 40 + '\n')
-            result = execute('--project', root, '--workflow', 'continue')
-            self.assertEqual(result.returncode, 0, result.stderr)
-            previous = next((root / '.project-os/prompts').glob('*.md'))
-            self.assertIn('no disponible localmente', previous.read_text())
-            self.assertIn('**Versión de Project OS:** ' + 'a' * 40, previous.read_text())
-            self.assertNotIn('# Skill: repo-context', previous.read_text())
-
-    def test_malformed_declared_version_never_falls_back_to_head(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = repo(Path(temp) / 'repo')
-            save(root, 'a', 'org/a')
-            (root / 'AGENTS.md').write_text('codefusion-repo/project-os-v3\nProject-OS-Version: main\n')
-            result = execute('--project', root, '--workflow', 'continue')
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn('versión inválida', result.stderr)
-            self.assertFalse((root / '.project-os/prompts').exists())
-
-    def test_real_pinned_version_is_visible_in_generated_prompt(self):
+    def test_legacy_project_pins_do_not_select_methodology(self):
         sha = git(ROOT, 'rev-parse', 'HEAD')
-        with tempfile.TemporaryDirectory() as temp:
-            root = repo(Path(temp) / 'repo')
-            save(root, 'a', 'org/a')
-            (root / 'AGENTS.md').write_text('codefusion-repo/project-os-v3\nProject-OS-Version: ' + sha + '\n')
-            result = execute('--project', root, '--workflow', 'review_for_close')
-            self.assertEqual(result.returncode, 0, result.stderr)
-            text = next((root / '.project-os/prompts').glob('*.md')).read_text()
-            self.assertIn(sha, text)
-            self.assertIn('disponible en Git local (versión fijada por el proyecto)', text)
+        for legacy in ('a' * 40, 'main', sha, None):
+            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as temp:
+                root = repo(Path(temp) / 'repo')
+                save(root, 'a', 'org/a')
+                (root / 'AGENTS.md').write_text('codefusion-repo/project-os-v3\n' +
+                    ('Project-OS-Version: ' + legacy + '\n' if legacy else ''))
+                result = execute('--project', root, '--workflow', 'continue')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                text = next((root / '.project-os/prompts').glob('*.md')).read_text()
+                self.assertIn('**Versión de Project OS:** ' + sha, text)
+                self.assertIn('instalación central', text)
 
-    def test_full_prompt_uses_pinned_tree_after_kit_changes(self):
+    def test_full_prompt_uses_central_tree_after_kit_changes(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
             kit = repo(base / 'kit')
@@ -453,7 +431,7 @@ class Versions(unittest.TestCase):
             result = subprocess.run(cmd, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             text = next((project / '.project-os/prompts').glob('*.md')).read_text()
-            self.assertIn(old, text)
+            self.assertIn(newer, text)
             self.assertNotIn('CAMBIO_LOCAL_NO_OFICIAL', text)
             fixture_spec = importlib.util.spec_from_file_location('selector_version_fixture', kit / 'tools/select.py')
             fixture = importlib.util.module_from_spec(fixture_spec)
@@ -464,8 +442,8 @@ class Versions(unittest.TestCase):
                 self.assertEqual(status, 0)
                 verify.assert_called_once_with(kit, newer)
             text = next((project / '.project-os/prompts').glob('*.md')).read_text()
-            self.assertIn('**Versión objetivo:** ' + newer, text)
-            self.assertIn('**Versión declarada actualmente:** ' + old, text)
+            self.assertIn('**Versión central:** ' + newer, text)
+            self.assertNotIn('Project-OS-Version:', text)
             self.assertFalse((project / 'workflows').exists())
 
 

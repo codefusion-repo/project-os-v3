@@ -1430,6 +1430,12 @@ class AuthTests(unittest.TestCase):
             self.assertFalse(health["workspace_prepare_available"] or health["repository_access"])
             global_status = tool("remote_wsl_status")
             self.assertEqual(global_status["scope"], "installation")
+            with patch("project_os_bridge.methodology.installed_receipt", return_value={"sha": "a" * 40}), \
+                    patch("project_os_bridge.authenticated.installed_context", return_value={"complete": True}) as context:
+                self.assertTrue(tool("methodology_context", workflow="implement", skills=[], templates=[])["complete"])
+                context.assert_called_once_with(None, "codefusion-repo/project-os-v3", "implement", [], [], "a" * 40)
+                tool("methodology_context", workflow="implement", skills=[], templates=[],
+                     expected_revision="b" * 40, denied=True)
             for integration in ("infisical", "resend"):
                 self.assertEqual(global_status[integration], {"configured": True, "available": True,
                     "authenticated": "not_checked", "authorized": "resource_required"})

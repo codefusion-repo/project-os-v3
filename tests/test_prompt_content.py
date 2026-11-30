@@ -12,7 +12,7 @@ from test_select import outputs, selector
 
 
 class PromptContent(unittest.TestCase):
-    def test_pinned_legacy_version_is_not_silently_mixed(self):
+    def test_missing_central_workflow_is_not_silently_mixed(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
             kit, project, _, _ = fixture(base)
@@ -33,7 +33,7 @@ class PromptContent(unittest.TestCase):
     def test_cli_keeps_request_and_version_without_copying_the_kit(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
-            kit, project, old, _ = fixture(base)
+            kit, project, _, central = fixture(base)
             folder = base / 'out'
             args = [sys.executable, str(kit / 'tools/select.py'), '--project', str(project),
                     '--workflow', 'review_for_close', '--skill', 'testing', '--skill', 'code-review',
@@ -44,7 +44,7 @@ class PromptContent(unittest.TestCase):
             result = subprocess.run(args, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             text = outputs(folder)[0].read_text()
-            self.assertIn('**Versión de Project OS:** ' + old, text)
+            self.assertIn('**Versión de Project OS:** ' + central, text)
             self.assertIn('**Workflow:** review_for_close', text)
             self.assertIn('**Skills:** repo-context, github-traceability, testing, code-review', text)
             self.assertIn('**Referencia:** https://github.com/org/main/pull/42', text)
@@ -68,7 +68,7 @@ class PromptContent(unittest.TestCase):
             self.assertIn('Recupera la solicitud, alcance y restricciones vigentes', text)
             self.assertIn('review_for_close resuelve PASS con cierre y BLOCKED con findings', text)
             self.assertIn('Preserva esos datos al reanudar, sin introducir nuevas barreras', text)
-            self.assertIn('Documentos locales distintos de la referencia:** PROJECT_OS.md', text)
+            self.assertNotIn('Documentos locales distintos de la referencia:** PROJECT_OS.md', text)
             self.assertNotIn('Cambio local para prueba.', text)
 
     def test_continue_preserves_explicit_scope_and_exclusions(self):
@@ -93,7 +93,7 @@ class PromptContent(unittest.TestCase):
 
     def test_wizard_has_no_format_switch_and_preserves_fields(self):
         with tempfile.TemporaryDirectory() as temp:
-            kit, project, old, _ = fixture(Path(temp))
+            kit, project, _, central = fixture(Path(temp))
             dest = Path(temp) / 'out'
             entries = ['review_for_close', 'testing', 'Solicitud', '#42', 'Nota', 'Pregunta', 'g', 's']
             result = subprocess.run([sys.executable, str(kit / 'tools/select.py'), '--project', str(project),
@@ -104,7 +104,7 @@ class PromptContent(unittest.TestCase):
             self.assertNotIn('/compacto', result.stdout)
             self.assertNotIn('[F]ormato', result.stdout)
             text = outputs(dest)[0].read_text()
-            self.assertIn('**Versión de Project OS:** ' + old, text)
+            self.assertIn('**Versión de Project OS:** ' + central, text)
             self.assertIn('Solicitud', text)
             self.assertIn('Nota', text)
             self.assertIn('Pregunta', text)
