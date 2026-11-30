@@ -220,6 +220,27 @@ def discover_toolchain(required, checkout, *, android):
     return environment
 
 
+def configure_codex_toolchain(root):
+    """Bind the installed Codex CLI to the Bridge without a project or execution grant."""
+    from .execution import _environment
+    from .workspace_jobs import default_toolchain
+    with local_change(root) as state:
+        path = state / SUPERVISED_EXECUTION
+        raw, data = raw_config(path, 65536, missing=True)
+        current = default_toolchain(data, CODEX_PROFILE)
+        if current is not None:
+            if shutil.which("codex", path=_environment(current)["PATH"]):
+                return False
+            raise ValueError("CONFIGURED_CODEX_TOOLCHAIN_UNAVAILABLE")
+        configured = any(CODEX_PROFILE in profiles for alias, profiles in data.items() if alias != "$toolchains")
+        if configured:
+            raise ValueError("CODEX_TOOLCHAIN_AMBIGUOUS")
+        toolchain = discover_toolchain(("codex",), root, android=False)
+        _environment(toolchain)
+        data.setdefault("$toolchains", {})[CODEX_PROFILE] = toolchain
+        return write_private(path, raw, data)
+
+
 def project_change(root, alias, selected, enabled):
     with local_change(root) as state:
         entries = registry_entries(root / "service/runtime.json")
@@ -742,6 +763,7 @@ def main():
     mail.add_argument("mode", choices=("enable", "revoke", "configure"))
     commands.add_parser("infisical")
     commands.add_parser("github-reader")
+    commands.add_parser("codex-toolchain")
     infisical_project = commands.add_parser("infisical-project")
     infisical_project.add_argument("alias")
     infisical_project.add_argument("operation", choices=("create", "enroll"))
@@ -795,6 +817,8 @@ def main():
             changed = project_change(root, args.alias, args.groups, False)
         elif action == "resend":
             changed = configure_resend(root, args.project, enabled, configure_only=args.mode == "configure")
+        elif action == "codex-toolchain":
+            changed = configure_codex_toolchain(root)
         elif action == "github-reader":
             changed = configure_github_reader(root)
         elif action == "infisical-project":

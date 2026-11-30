@@ -349,6 +349,7 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
         ui.show(name, ["Autenticación verificada. Selecciona el recurso nativo al operar.",
                        "GitHub Connector y el lector dedicado del Bridge se autorizan por separado."
                        ] if name == "GitHub CLI" else ["Autenticación verificada. El acceso depende del recurso nativo."])
+        return True
     else:
         ui.show(name, ["Autenticación o consulta fallida. Revisa la sesión y conectividad del proveedor."])
 

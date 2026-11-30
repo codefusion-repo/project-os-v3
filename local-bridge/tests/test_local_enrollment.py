@@ -26,6 +26,22 @@ class EnrollmentTests(unittest.TestCase):
         self.assertNotIn("codex-implement", after)
         self.assertEqual(enrollment.change_grants(after, ["prepare"], False), current)
 
+    def test_codex_toolchain_is_configured_without_project_registry(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            @contextmanager
+            def state(_):
+                yield root
+            environment = {"PATH": "/usr/bin:/bin"}
+            with (patch.object(enrollment, "local_change", state),
+                  patch.object(enrollment, "registry_entries", side_effect=AssertionError("No registry")),
+                  patch.object(enrollment, "discover_toolchain", return_value=environment),
+                  patch.object(enrollment.shutil, "which", return_value="/usr/bin/codex")):
+                self.assertTrue(enrollment.configure_codex_toolchain(root))
+                self.assertFalse(enrollment.configure_codex_toolchain(root))
+            _, config = enrollment.raw_config(root / enrollment.SUPERVISED_EXECUTION, 65536)
+            self.assertEqual(config, {"$toolchains": {"codex-implement": environment}})
+
     def test_optional_provider_failure_keeps_independent_profile_and_bindings(self):
         root = Path("/fixture")
         calls = []

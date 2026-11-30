@@ -227,7 +227,12 @@ class Enrollment:
         for name in selected or ():
             try:
                 if name in native:
-                    self.providers.native_setup(name, native[name], self.ui, root=self.root)
+                    verified = self.providers.native_setup(name, native[name], self.ui, root=self.root)
+                    if name == "Codex" and verified and self.status().get("prepared"):
+                        self.action("Entorno de Codex para el Bridge", ["codex-toolchain"], [
+                            "Reutiliza la CLI local autenticada para la instalación.",
+                            "Los Jobs sobre repositorios requieren su grant y perfil específicos.",
+                        ])
                 else:
                     self.bridge_provider(name, self.status())
             except (OSError, ValueError, KeyboardInterrupt):
