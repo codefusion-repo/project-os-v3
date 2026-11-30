@@ -1,6 +1,6 @@
-# WorkOS Connect bootstrap (Staging)
+# WorkOS Connect — requisitos externos y recuperación técnica
 
-Only disposable jobs and synthetic GitHub fixtures. No adopted repos, real gh calls or execution tools. Keep identifiers local. No tokens, API keys, private signing keys or config in Git.
+El recorrido habitual utiliza Integraciones → Local Bridge en la TUI. Esta referencia explica los requisitos del proveedor OAuth y del túnel, y conserva el piloto staging histórico separado de la configuración supervisada. Keep identifiers local. No tokens, API keys, private signing keys or config in Git.
 
 ## Configure
 

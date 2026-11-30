@@ -1,4 +1,4 @@
-"""Installation and project setup menus for the existing prompt selector."""
+"""Installation, administration and enrollment menus for Project OS."""
 import os
 import platform
 import re
@@ -196,7 +196,7 @@ class Enrollment:
                 return 0
         while True:
             action = self.ui.menu("Menú principal", [
-                ("projects", "Proyectos y workflows"), ("integrations", "Integraciones"),
+                ("projects", "Proyectos"), ("integrations", "Integraciones"),
                 ("environment", "Entorno y diagnóstico"), ("jobs", "Job Monitor"),
                 ("update", "Actualización"), ("exit", "Salir"),
             ])
@@ -407,7 +407,7 @@ class Enrollment:
                   "En caso de enrolamiento parcial, vuelve a seleccionar el recurso y verifica la misma identidad."])
 
     def update(self):
-        if self.ui.confirm("Revisar actualización del selector", ["Ejecuta install.sh sobre main con verificación del origen y avance limpio.",
+        if self.ui.confirm("Revisar actualización central", ["Ejecuta install.sh sobre main con verificación del origen y avance limpio.",
                  "El mantenimiento Bridge se ejecuta por su ciclo de vida revisado y separado."]):
             if self.providers.execute(["sh", str(self.root / "install.sh")]):
                 self.ui.show("Actualización", ["El instalador no confirmó la actualización."])
@@ -445,13 +445,10 @@ class Enrollment:
         status = self.status()
         candidates = self.project_candidates(status)
         options = [(path, self.project_label(path, status)) for path in candidates]
-        options += [("add", "Añadir carpeta o repositorio"), ("remote", "Workflows sin checkout")]
-        choice = self.ui.menu("Proyectos y workflows", options)
+        options += [("add", "Añadir carpeta o repositorio")]
+        choice = self.ui.menu("Proyectos", options)
         if choice == "add":
             self.add_projects()
-        elif choice == "remote":
-            repo = self.ui.entry("Repositorio owner/repo (vacío para contexto sin repo)")
-            self.workflows(None, remote=self.selector.repo_value(repo) if repo else "")
         elif isinstance(choice, Path):
             if not choice.is_dir():
                 self.ui.show("Ruta no disponible", ["Selecciona la ruta correcta desde Añadir carpeta.",
@@ -499,7 +496,7 @@ class Enrollment:
                 self.local.save_workspace(path, [(path, repo)])
                 self.project_menu(path)
             elif repo is None and self.ui.confirm("Abrir " + path.name, [
-                    "Checkout local sin origin GitHub verificable. Puedes adoptar y generar prompts."]):
+                    "Checkout local sin origin GitHub verificable. El enrolamiento remoto requiere un origin verificable."]):
                 self.project_menu(path)
         if len(known) > 1 and all(repo for _, repo in known):
             if self.ui.confirm("Agrupar en un workspace lógico", ["Elige una carpeta contenedora distinta de los checkouts."]):
@@ -512,24 +509,13 @@ class Enrollment:
                     self.known.add(folder)
                     self.project_menu(folder)
 
-    def workflows(self, root, *, remote=""):
-        config = self.selector.project_preferences(root) if root is not None else None
-        folder = (self.selector.safe_path(self.output_dir) if self.output_dir else
-                  self.selector.preference_folder(root, config) if root is not None else None)
-        self.selector.choose_sources()
-        operations, skills, templates = self.selector.discover()
-        repositories = list((config or {}).get("repositories", []))
-        if remote and not repositories:
-            repositories = [remote]
-        self.selector.interactive(operations, skills, templates, folder, repositories, root, config)
-
     def project_menu(self, root):
         host = self.local.git_root(root)
         if host and host != root and not self.selector.project_preferences(root):
             root = host
             host = root
         while True:
-            choices = [("workflow", "Elegir workflow o generar prompt")]
+            choices = []
             config = self.selector.project_preferences(root)
             if host == root:
                 choices.extend([("adopt", "Adoptar o verificar instrucciones centrales"),
@@ -540,9 +526,7 @@ class Enrollment:
             choice = self.ui.menu("Proyecto " + root.name, choices)
             if choice in ("back", None):
                 return
-            if choice == "workflow":
-                self.workflows(root, remote=self.local.github_origin(root) or "" if host == root else "")
-            elif choice == "adopt":
+            if choice == "adopt":
                 self.adopt(root)
             elif choice == "enroll":
                 self.enroll(root)
