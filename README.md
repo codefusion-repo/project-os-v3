@@ -1,6 +1,10 @@
 # Project OS v3
 
-Entorno de desarrollo con agentes de IA. Desde Browser Chat puedes coordinar implementación, revisión, testing y entrega con evidencia verificable. Una instalación central proporciona la metodología; Local Bridge permite ejecutar Jobs locales y delegar implementación a Codex cuando está autorizado.
+Project OS v3 es un entorno de desarrollo con agentes de IA, pensado para operar proyectos reales desde ChatGPT Browser Chat sin depender de una conversación específica. La metodología central verificable, GitHub (issues, PRs, commits y checks) y la evidencia durable de Jobs permiten retomar trabajo desde una conversación independiente sin reconstruir manualmente su historial.
+
+- **Entorno guiado:** prepara WSL2, adopta proyectos y configura herramientas y proveedores reales con una TUI administrativa.
+- **Ejecución híbrida:** Browser implementa directamente mediante conectores y Local Bridge, o delega a Codex local cuando está autorizado y disponible. Usar Browser para tareas adecuadas puede reducir el consumo de cuota Codex; no implica cuota ilimitada de ChatGPT ni un ahorro medido.
+- **Operación remota:** consulta contexto, aplica cambios autorizados, ejecuta testing y compilaciones mediante perfiles registrados y recupera evidencia verificable. Incluye builds Android QA y entrega privada; la disponibilidad depende de los permisos, herramientas y recursos efectivos.
 
 ## Instalar y actualizar
 
@@ -27,7 +31,11 @@ La TUI guía la configuración inicial y la administración posterior. Elige ún
 
 ## Integraciones
 
-Git y GitHub (CLI, SSH y conector), Codex, Local Bridge, Infisical, Resend, Google Drive, Supabase, Vercel y ADB. Su disponibilidad depende de configuración, autenticación y permisos efectivos; algunas capacidades tienen aceptación operativa pendiente.
+Git y GitHub (CLI y SSH), Codex, Local Bridge, Infisical, Resend, Google Drive, Supabase, Vercel y ADB. La TUI guía la configuración y el enrolamiento de las integraciones elegidas. En ChatGPT utiliza el conector **GitHub** para operar el repositorio, **Project OS Local Bridge OAuth** para contexto y operaciones locales tipadas, e **Infisical Skills** cuando trabajes con Infisical. Los conectores no transfieren permisos entre sí. La disponibilidad depende de configuración, autenticación y permisos efectivos; algunas capacidades tienen aceptación operativa pendiente.
+
+## Roadmap
+
+Los despliegues web multiproveedor ([#80](https://github.com/codefusion-repo/project-os-v3/issues/80)) y la publicación en Google Play ([#81](https://github.com/codefusion-repo/project-os-v3/issues/81)) son funcionalidades futuras. La configuración actual de CLI y conectores, los builds QA y su entrega no equivalen a despliegue o publicación productiva automatizada.
 
 ## Usar diariamente
 

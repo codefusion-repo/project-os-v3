@@ -11,6 +11,8 @@ Documento de producto para PM y desarrolladores del kit. La metodología obligat
 
 Project OS v3 reduce fricción entre una intención del PM y un resultado verificable, incluyendo prototipos, desarrollo y continuidad entre agentes. Es un entorno de desarrollo con agentes, con Browser Chat como orquestador habitual y TUI administrativa; no es un SaaS, IDE, flota de agentes ni sistema de gestión de proyectos. La hipótesis es menor tiempo, créditos/tokens, intervención y retrabajo respecto de v2 sin sacrificar calidad ni seguridad; todavía requiere benchmark comparable. La estrategia original fue documentar → implementar → probar en proyecto real; el PM ratificó que el MVP funcional está logrado y que el objetivo actual es producción (LB-PLAN-20261124-28, [#8](https://github.com/codefusion-repo/project-os-v3/issues/8)). No confundir integración de un hito con release o certificación integral.
 
+La propuesta de valor incluye continuidad entre conversaciones independientes: desde un locator, Browser recupera la metodología central, las decisiones, el estado GitHub y la evidencia durable autorizada, sin exigir que el PM copie el chat anterior. La TUI prepara y administra un entorno WSL dedicado para agentes, con enrolamiento guiado de proveedores nativos. Browser directo y Codex local permiten repartir el trabajo según capacidad y riesgo; evitar delegaciones innecesarias puede reducir el consumo de cuota Codex, pero Browser tiene sus propios límites y no existe aún una medición comparativa de ahorro. El Bridge permite operación remota, pruebas y compilaciones acotadas por perfiles, no shell irrestricto. Los conectores GitHub y Project OS Local Bridge OAuth cumplen funciones complementarias; Infisical Skills aporta contexto especializado cuando se utiliza ese proveedor, sin sustituir la autorización nativa.
+
 ## Arquitectura y límites ratificados
 
 - Núcleo versionado: [metodología](../PROJECT_OS.md), [5 workflows](../workflows/), [9 skills](../skills/), [14 templates](../templates/), [2 adapters](../adapters/). La metodología Markdown central es obligatoria; la CLI no interactiva es compatible con automatización y no ejecuta workflows. Los cinco workflows son continue, create, implement, review_for_close y release; review/close legados fueron sustituidos por la operación única.
@@ -304,6 +306,8 @@ La [decisión del PM del 30-11-2026](https://github.com/codefusion-repo/project-
 | [LB-07 #16](https://github.com/codefusion-repo/project-os-v3/issues/16) | completado | Cambios Git tipados sobre repos autorizados, HEAD/digest, ejecución local WSL, operaciones tipadas, sin backend alternativo, exclusividad y reconciliación |
 | [LB-08 #17](https://github.com/codefusion-repo/project-os-v3/issues/17) | pendiente P1 | Android QA Attach y entrega de APK exacto, según arquitectura ratificada abajo |
 | [LB-09 #18](https://github.com/codefusion-repo/project-os-v3/issues/18) | pendiente P1 | Router y Codex opt-in con disponibilidad/cuota verificadas, handoff y exclusividad, no doble ejecución |
+
+Los despliegues web multiproveedor [#80](https://github.com/codefusion-repo/project-os-v3/issues/80) y la publicación Google Play [#81](https://github.com/codefusion-repo/project-os-v3/issues/81) son unidades de roadmap abiertas: reutilizarán el enrolamiento y los mecanismos existentes, pero no se acreditan como capacidades operativas por instalar Vercel, preparar un SDK Android o producir un APK QA.
 
 ### Android QA Attach — arquitectura ratificada
 

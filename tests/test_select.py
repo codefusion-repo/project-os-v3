@@ -389,15 +389,29 @@ class AdministrationTerminal(unittest.TestCase):
                 index = pending.index(marker) + len(marker)
                 del pending[:index]
             try:
-                until(b'Job Monitor')
+                # Consume the main menu through its last option before entering.
+                # "Proyecto" is also present in "Proyectos" on the old screen.
+                until(b'Salir')
                 os.write(master, b'\r')
-                until(b'Proyecto')
-                # Enter the selected local project when present; leaving the
-                # menu must return to administration, not the old wizard.
+                until(b'A\xc3\xb1adir carpeta o repositorio')
                 os.write(master, b'\x03')
-                until(b'Job Monitor')
-                os.write(master, b'\x03')
-                self.assertEqual(process.wait(timeout=8), 0)
+                # The unique final option must be rendered again on return.
+                until(b'Salir')
+                # The menu starts at Proyectos; Up wraps to Salir.
+                os.write(master, b'\x10\r')
+                deadline = time.monotonic() + 8
+                while process.poll() is None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self.fail(f'La TUI no salió: {observed[-2048:]!r}')
+                    if select.select([master], [], [], min(remaining, 0.1))[0]:
+                        try:
+                            observed.extend(os.read(master, 65536))
+                        except OSError as exc:
+                            import errno
+                            if exc.errno != errno.EIO:
+                                raise
+                self.assertEqual(process.returncode, 0)
                 for label in (b'Workflows sin checkout', b'Elegir workflow', b'generar prompt'):
                     self.assertNotIn(label, observed)
                 self.assertFalse(dest.exists())
