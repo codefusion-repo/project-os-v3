@@ -92,7 +92,7 @@ class SupervisedWorkspacePolicy(Policy):
                 raise
             data = json.loads(raw, object_pairs_hook=_unique_object)
             entries = registry_entries(self.runtime)
-            if (not isinstance(data, dict) or (not data and not self.allow_empty_grants)
+            if (not isinstance(data, dict)
                     or any(not PROJECT.fullmatch(key) for key in data)):
                 raise ValueError("Invalid workspace grants")
             for ops in data.values():

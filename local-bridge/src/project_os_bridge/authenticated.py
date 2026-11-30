@@ -41,7 +41,8 @@ from .readiness import read_metadata, verify_metadata
 from .diagnostics import Diagnostics, Section
 from .maintenance import Maintenance
 from .workspace_profiles import QA_PROFILES, CODEX_PROFILE
-from .observability import (list_authorized, wait_for_job, measure_wait, WAIT_LIMIT_SECONDS)
+from .observability import (job_access, list_authorized, redact_delivery,
+                            wait_for_job, measure_wait, WAIT_LIMIT_SECONDS)
 
 
 def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, github_provider=None, maintenance=None, workspace_candidate=False, workspace_backend=None):
@@ -737,38 +738,10 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             return await asyncio.to_thread(collect)
 
     def workspace_access(actor, job_id):
-        if supervised_workspace:
-            with jobs.transaction() as conn:
-                row = conn.execute("SELECT resource, workflow FROM jobs WHERE id=? AND principal=?",
-                                   (job_id, actor)).fetchone()
-            if row is None:
-                raise PermissionError("DENIED")
-            if row["resource"] == "disposable" and row["workflow"] == "probe_check":
-                return
-            if admin is not None:
-                from .remote_wsl import RESOURCE, WORKFLOW
-                if (row["resource"], row["workflow"]) == (RESOURCE, WORKFLOW):
-                    return admin.access_job(jobs, actor, job_id)
-                if (row["resource"], row["workflow"]) == (RESOURCE, "codex_capabilities"):
-                    admin.require(actor)
-                    return
-        if workspace_candidate:
-            try:
-                request = require_workspace_job(jobs, actor, job_id, allow_execute=workspace_backend is not None)
-            except (PermissionError, OSError, ValueError, TypeError):
-                raise PermissionError("DENIED") from None
-            if principal() != actor:
-                raise PermissionError("DENIED")
-            return request
-
-    def redact_delivery(actor, job_id, result):
-        payload = result.get("result")
-        if isinstance(payload, dict) and "qa_delivery_request" in payload:
-            payload["qa_delivery_request"] = {"state": payload["qa_delivery_request"].get("state")}
-        if isinstance(payload, dict) and "qa_delivery" in payload:
-            # Historical generic job reads reveal state only, not the private file ID/link.
-            # The delivery tool revalidates live PR, current grant and remote file.
-            payload["qa_delivery"] = {"state": payload["qa_delivery"].get("state")}
+        result = job_access(jobs, actor, job_id, workspace=workspace_candidate,
+                            allow_execute=workspace_backend is not None)
+        if principal() != actor:
+            raise PermissionError("DENIED")
         return result
 
     # One long read per service; the remaining HTTP slots and worker remain free.
@@ -928,7 +901,7 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             result = jobs.get(actor, job_id)
             workspace_access(actor, job_id)
             check()
-            return redact_delivery(actor, job_id, result)
+            return redact_delivery(result)
         if wait_slot.locked() and timeout_seconds:
             raise ValueError("WAIT_SLOT_BUSY")
         if timeout_seconds:
@@ -945,7 +918,7 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
         workspace_access(actor, job_id)
         result = jobs.get(actor, job_id)
         workspace_access(actor, job_id)
-        return redact_delivery(actor, job_id, result)
+        return redact_delivery(result)
 
     @mcp.tool(annotations=read)
     def get_job_evidence(job_id: str) -> dict:
@@ -954,7 +927,7 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
         workspace_access(actor, job_id)
         result = jobs.evidence(actor, job_id)
         workspace_access(actor, job_id)
-        return redact_delivery(actor, job_id, result)
+        return redact_delivery(result)
 
     @mcp.tool(annotations=write)
     def cancel_job(job_id: str) -> dict:

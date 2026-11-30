@@ -30,10 +30,15 @@ class QueueLimitError(RuntimeError):
 
 class Jobs:
     """Single-host SQLite queue; no automatic retry of interrupted side effects."""
-    def __init__(self, root: Path, policy: Policy, *, workflows=("probe_check",)):
-        self.probe = Probe(root)
+    def __init__(self, root: Path, policy: Policy, *, workflows=("probe_check",), read_only=False):
+        self.probe = Probe(root, read_only=read_only)
         self.policy = policy
+        self.read_only = read_only
+        self.db = root / "jobs.sqlite3"
         self.workflows = frozenset(workflows)
+        if read_only:
+            self.probe._check_file(self.db)
+            return
         if not self.workflows <= {"probe_check", "fixture_package", "workspace_prepare", "workspace_execute",
                                   "remote_wsl_enrollment"}:
             raise ValueError("Unknown workflow configuration")
@@ -41,7 +46,6 @@ class Jobs:
             from .workspace_jobs import SupervisedWorkspacePolicy
             if type(policy) is not SupervisedWorkspacePolicy or policy.admin is None or policy.root != root:
                 raise ValueError("Supervised remote administration required")
-        self.db = root / "jobs.sqlite3"
         import os
         try:
             fd = os.open(self.db, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
@@ -109,9 +113,10 @@ class Jobs:
     def transaction(self):
         self.probe._check_directory()
         self.probe._check_file(self.db)
-        with closing(sqlite3.connect(self.db, timeout=5)) as c, c:
+        database = self.db.as_uri() + "?mode=ro" if self.read_only else self.db
+        with closing(sqlite3.connect(database, timeout=5, uri=self.read_only)) as c, c:
             c.row_factory = sqlite3.Row
-            c.execute("BEGIN IMMEDIATE")
+            c.execute("BEGIN" if self.read_only else "BEGIN IMMEDIATE")
             yield c
 
     def event(self, c, job_id, state):

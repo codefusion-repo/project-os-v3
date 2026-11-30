@@ -1024,6 +1024,18 @@ def main(argv=None):
         if args.configure and (args.adopt or args.workflow or args.skill or args.locator or args.objective or args.feedback or args.question or args.prototype):
             parser.error('--configure no se combina con generación de prompts')
         cli = bool(args.repo or args.workflow or args.skill or args.locator or args.objective or args.feedback or args.question or args.prototype or args.adopt or args.configure)
+        if not cli and sys.stdin.isatty() and sys.stdout.isatty():
+            if terminal_prompt is None:
+                print('Falta prompt_toolkit; repara la instalación antes de usar la interfaz interactiva.', file=sys.stderr)
+                return 1
+            def load(name):
+                spec = importlib.util.spec_from_file_location(name, ROOT / 'tools' / (name + '.py'))
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                return module
+            return load('enrollment_tui').Enrollment(
+                sys.modules[__name__], load('provider_setup'), project=args.project,
+                output_dir=args.output_dir).run()
         project, config, remote = select_project(args.project, not cli)
         if args.configure:
             configure_project(project, config, args)

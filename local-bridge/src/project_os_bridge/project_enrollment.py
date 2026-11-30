@@ -63,6 +63,12 @@ def next_runtime(data, *, config=None, binding=None, revoke=None):
         project, repository, repository_id = binding
         entry = {"config": str(config), "repository": repository,
                  "repository_id": repository_id}
+        if project.casefold() == "installation" and project not in entries:
+            raise PermissionError("Reserved installation alias")
+        if any(alias != project and (alias.casefold() == project.casefold()
+                                     or existing["repository_id"] == repository_id)
+               for alias, existing in entries.items()):
+            raise PermissionError("Repository identity or alias already registered")
         if project in entries and entries[project] != entry:
             raise PermissionError("Revoke the previous binding before changing it")
         entries[project] = entry
@@ -138,10 +144,19 @@ def update_runtime(root, *, config=None, revoke=None):
             if repository_identity(root, binding[1]) != binding[2]:
                 raise PermissionError("Repository identity changed")
         updated, migrated = next_runtime(data, config=config, binding=binding, revoke=revoke)
+        # Disconnect orphaned grants/scopes before reusing a dormant alias.
+        # Revoke the registry mapping before cleaning auxiliary authority below.
+        if binding is not None and binding[0] not in data.get("github_projects", {}):
+            from .local_enrollment import remove_dormant_authority
+            if not migrated:
+                remove_dormant_authority(root / "state", binding[0])
         payload = (json.dumps(updated, indent=2) + "\n").encode()
         if len(payload) > MAX_BINDING:
             raise ValueError("Service configuration capacity reached")
         if updated == data:
+            if revoke is not None:
+                from .local_enrollment import remove_dormant_authority
+                remove_dormant_authority(root / "state", revoke)
             return False, False
         temp = None
         try:
@@ -171,4 +186,7 @@ def update_runtime(root, *, config=None, revoke=None):
         finally:
             if temp is not None:
                 temp.unlink(missing_ok=True)
+        if revoke is not None:
+            from .local_enrollment import remove_dormant_authority
+            remove_dormant_authority(root / "state", revoke)
         return True, migrated

@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 from pathlib import Path
@@ -23,7 +24,8 @@ def install(root):
     root = Path(root)
     (root / 'tools').mkdir(parents=True)
     shutil.copy2(SCRIPT, root / 'tools/select.py')
-    shutil.copy2(ROOT / 'tools/project_local.py', root / 'tools/project_local.py')
+    for name in ('project_local.py', 'provider_setup.py', 'enrollment_tui.py'):
+        shutil.copy2(ROOT / 'tools' / name, root / 'tools' / name)
     (root / 'project').mkdir()
     shutil.copy2(ROOT / 'PROJECT_OS.md', root / 'PROJECT_OS.md')
     for name in ('workflows', 'skills', 'templates'):
@@ -367,6 +369,7 @@ class PasteInTerminal(unittest.TestCase):
             kit = install(root / 'kit')
             dest = root / 'out'
             master, slave = pty.openpty()
+            termios.tcsetwinsize(slave, (28, 90))
             process = subprocess.Popen([sys.executable, str(kit / 'tools/select.py'), '--project', str(kit / 'project'), '--output-dir', str(dest)],
                                        stdin=slave, stdout=slave, stderr=slave, cwd=kit,
                                        env=dict(os.environ, TERM='xterm'))
@@ -377,8 +380,11 @@ class PasteInTerminal(unittest.TestCase):
                 while marker not in pending:
                     timeout = deadline - time.monotonic()
                     if timeout <= 0 or not select.select([master], [], [], timeout)[0]:
-                        self.fail(f'No apareció {marker!r}')
-                    pending.extend(os.read(master, 65536))
+                        self.fail(f'No apareció {marker!r}: {pending[-2048:]!r}')
+                    try:
+                        pending.extend(os.read(master, 65536))
+                    except OSError:
+                        self.fail(pending.decode(errors='replace'))
                 index = pending.index(marker) + len(marker)
                 data = bytes(pending[:index])
                 del pending[:index]
@@ -388,6 +394,12 @@ class PasteInTerminal(unittest.TestCase):
             report = '# Reporte de ejecución\n\nPrimera línea\ng\ne\nc\nÚltima línea'
             feedback = 'Comentario uno\n\nComentario dos'
             try:
+                until(b'Job Monitor')
+                send(b'\r')
+                until(b'Workflows sin checkout')
+                send(b'\r')
+                until(b'Elegir workflow')
+                send(b'\r')
                 until(b'Operaci')
                 send(b'review_for_close\n')
                 until(b'Repositorios owner/repo')
@@ -428,6 +440,12 @@ class PasteInTerminal(unittest.TestCase):
                 send(b'g\n')
                 until(b'[N]ueva')
                 send(b's\n')
+                until(b'Elegir workflow')
+                send(b'\x03')
+                time.sleep(0.25)
+                send(b'\x03')
+                until(b'Job Monitor')
+                send(b'\x03')
                 self.assertEqual(process.wait(timeout=8), 0)
                 text = outputs(dest)[0].read_text()
                 self.assertIn(report, text)

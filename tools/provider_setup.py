@@ -12,11 +12,11 @@ MODES = ("terminal", "chatgpt", "both")
 ORIGIN = "https://github.com/codefusion-repo/project-os-v3.git"
 
 
-def probe(args, timeout=10):
+def probe(args, timeout=10, *, cwd=None):
     """Return exit status and bounded-use output; never print raw tool output."""
     try:
         result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
-                                text=True, timeout=timeout, check=False)
+                                text=True, timeout=timeout, check=False, cwd=cwd)
         return result.returncode, result.stdout
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return 1, ""
@@ -42,9 +42,9 @@ def reviewed_checkout(root, sha, run=probe):
     return True
 
 
-def execute(args):
+def execute(args, *, cwd=None):
     # Interactive local process: no shell, no capture or persistence of credentials.
-    return subprocess.run(args, check=False).returncode
+    return subprocess.run(args, check=False, cwd=cwd).returncode
 
 
 def private_setup(root, sha, run, out, ask, launch):
@@ -241,3 +241,138 @@ def guide(mode, root, run=probe, out=print, ask=input, interactive=False, launch
     except OSError:
         out("BLOCKED: no se pudo iniciar la acción; conserva el estado.")
         return 1
+
+
+# Catalog entries describe the native tool. The same flow drives detection,
+# selected setup, verification and repair; none of these steps needs a project.
+NATIVE = {
+    "Git": {"tool": "git", "verify": ("git", "var", "GIT_AUTHOR_IDENT"),
+            "install": ("sudo", "apt-get", "install", "git")},
+    "GitHub CLI": {"tool": "gh", "verify": ("gh", "auth", "status", "--hostname", "github.com"),
+                   "login": ("gh", "auth", "login", "--hostname", "github.com", "--web", "--skip-ssh-key"),
+                   "install": ("sudo", "apt-get", "install", "gh")},
+    "Codex": {"tool": "codex", "verify": ("codex", "login", "status"),
+              "login": ("codex", "login"), "package": "@openai/codex"},
+    "Supabase": {"tool": "supabase", "verify": ("supabase", "projects", "list"),
+                 "login": ("supabase", "login"),
+                 "help": "Instala la CLI oficial para Linux y vuelve a Verificar. https://supabase.com/docs/guides/local-development"},
+    "Vercel": {"tool": "vercel", "verify": ("vercel", "whoami"),
+               "login": ("vercel", "login"), "package": "vercel"},
+    "ADB": {"tool": "adb", "install": ("sudo", "apt-get", "install", "adb"),
+            "help": "Inicia únicamente el emulador autorizado en Windows y utiliza el transporte ya configurado. La detección no concede acceso."},
+}
+
+BRIDGE_PROVIDERS = ("Local Bridge", "Infisical", "Resend", "Google Drive")
+
+
+def native_detect(provider, *, run=probe, which=shutil.which):
+    tool = provider["tool"]
+    if not which(tool):
+        return "Ausente"
+    return "Instalado" if run([tool, "--version"])[0] == 0 else "Incompatible"
+
+
+def ubuntu():
+    try:
+        return platform.freedesktop_os_release().get("ID") == "ubuntu"
+    except (AttributeError, OSError):
+        return False
+
+
+def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shutil.which):
+    if run is None:
+        run = lambda args: probe(args, cwd=root)
+    if launch is None:
+        launch = lambda args: execute(args, cwd=root)
+    status = native_detect(provider, run=run, which=which)
+    ui.show(name, [status])
+    if status == "Ausente":
+        command = provider.get("install")
+        if command and (platform.system() != "Linux" or not ubuntu()):
+            command = None
+        if provider.get("package") and which("npm"):
+            rc, prefix = run(["npm", "prefix", "-g"])
+            prefix = Path(prefix.strip())
+            if not rc and prefix.is_absolute() and prefix.is_relative_to(Path.home()):
+                command = ("npm", "install", "--global", "--registry", "https://registry.npmjs.org", provider["package"])
+        if not command:
+            ui.show(name, [provider.get("help", "Instala la CLI oficial en el PATH del usuario. Para npm, usa un Node.js compatible y un prefijo propio.")])
+            return
+        if not ui.confirm("Instalar " + name, [" ".join(command)]):
+            return
+        if launch(list(command)) or native_detect(provider, run=run, which=which) != "Instalado":
+            ui.show(name, ["Error de instalación o binario fuera del PATH. Revisa el comando antes de repetir."])
+            return
+    elif status != "Instalado":
+        ui.show(name, ["Repara la versión en el PATH antes de autenticar."])
+        return
+    if name == "Git":
+        if run(list(provider["verify"]))[0] != 0:
+            identity = ui.entry("Nombre para commits Git (vacío omite)")
+            email = ui.entry("Correo para commits Git (vacío omite)") if identity else ""
+            if not identity or not email or not ui.confirm("Guardar identidad Git del usuario", ["git config --global user.name / user.email"]):
+                return
+            if any(launch(["git", "config", "--global", key, value])
+                   for key, value in (("user.name", identity), ("user.email", email))):
+                ui.show(name, ["Identidad incompleta. Verifica la configuración global."])
+        ui.show(name, ["Identidad verificada." if run(list(provider["verify"]))[0] == 0
+                       else "Identidad Git pendiente."])
+        return
+    if name == "ADB":
+        if ui.confirm("Consultar dispositivos ADB", ["adb devices; puede iniciar el servidor ADB local.",
+                                                       provider["help"]]):
+            rc, output = run(["adb", "devices"])
+            states = [line.split()[1] for line in output.splitlines()[1:] if len(line.split()) >= 2]
+            ui.show(name, ["Dispositivos activos: " + str(states.count("device")),
+                           "Offline: " + str(states.count("offline")),
+                           "Sin autorización: " + str(states.count("unauthorized")),
+                           "Selecciona y verifica el emulador autorizado con el contrato Android QA."
+                           ] if not rc else ["Consulta ADB fallida."])
+        return
+    verify = list(provider["verify"])
+    if run(verify)[0] != 0:
+        if not ui.confirm("Autenticar " + name, [" ".join(provider["login"]),
+                                                   "Completa el consentimiento en la CLI o navegador oficial."]):
+            return
+        if launch(list(provider["login"])):
+            ui.show(name, ["Autenticación interrumpida o fallida."])
+            return
+    if run(verify)[0] == 0:
+        ui.show(name, ["Autenticación verificada. Selecciona el recurso nativo al operar.",
+                       "GitHub Connector y el lector dedicado del Bridge se autorizan por separado."
+                       ] if name == "GitHub CLI" else ["Autenticación verificada. El acceso depende del recurso nativo."])
+    else:
+        ui.show(name, ["Autenticación o consulta fallida. Revisa la sesión y conectividad del proveedor."])
+
+
+def bridge_runtime(root, *, run=probe):
+    """Reuse exactly the reviewed wheel bound to this central checkout."""
+    venv = root / "local-bridge/.venv"
+    python = venv / "bin/python"
+    receipt = venv / ".project-os-bridge-install.json"
+    try:
+        if venv.is_symlink() or receipt.is_symlink() or not python.is_file() or receipt.stat().st_size > 1024:
+            return None
+        installed = json.loads(receipt.read_text(encoding="utf-8"))
+        if (not re.fullmatch(r"[0-9a-f]{64}", installed["wheel_sha256"])
+                or not reviewed_checkout(root, installed["sha"], run)):
+            return None
+        return python
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def bridge_query(python, instance, *args, run=probe):
+    rc, output = run([str(python), "-I", "-m", "project_os_bridge.local_enrollment",
+                      "--root", str(instance), *args], timeout=60)
+    if rc:
+        return None
+    try:
+        return json.loads(output)
+    except ValueError:
+        return None
+
+
+def bridge_action(python, instance, *args, launch=execute):
+    return launch([str(python), "-I", "-m", "project_os_bridge.local_enrollment",
+                   "--root", str(instance), *args])

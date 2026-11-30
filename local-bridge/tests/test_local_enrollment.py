@@ -1,0 +1,96 @@
+import hashlib
+import os
+import sqlite3
+import tempfile
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import patch
+
+from project_os_bridge import local_enrollment as enrollment
+from project_os_bridge.core import Jobs, Policy
+from project_os_bridge.notifications import validate_config
+
+
+class EnrollmentTests(unittest.TestCase):
+    def test_group_selection_is_idempotent_and_revocation_is_scoped(self):
+        current = {"infisical_read"}
+        selected = ["git-read", "codex-implement"]
+        result = enrollment.change_grants(current, selected, True)
+        self.assertEqual(result, current | {"workspace_git_read", "workspace_prepare",
+                         "workspace_materialize", "workspace_execute", "codex-implement"})
+        self.assertEqual(enrollment.change_grants(result, selected, True), result)
+        after = enrollment.change_grants(result, ["codex-implement"], False)
+        self.assertIn("workspace_git_read", after)
+        self.assertNotIn("workspace_execute", after)
+        self.assertNotIn("codex-implement", after)
+        self.assertEqual(enrollment.change_grants(after, ["prepare"], False), current)
+
+    def test_read_only_handle_uses_real_rows_and_never_initializes_a_database(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            actor = "user_TestSubject"
+            policy = Policy([(actor, "submit", "disposable"), (actor, "read", "disposable")])
+            with self.assertRaises(FileNotFoundError):
+                Jobs(root, policy, read_only=True)
+            self.assertEqual(list(root.iterdir()), [])
+            jobs = Jobs(root, policy)
+            job_id = jobs.submit(actor, "disposable", "probe_check", "fixture")
+            original = hashlib.sha256(jobs.db.read_bytes()).hexdigest()
+            class Verifier:
+                state_dir = root
+                subject = actor
+                enabled = lambda self: True
+            with patch.object(enrollment, "local_policy", return_value=(Verifier(), policy)):
+                result = enrollment.observe_jobs(root, filters={"state": "QUEUED"})
+                self.assertEqual(result["jobs"][0]["id"], job_id)
+                self.assertEqual(enrollment.observe_jobs(root, job=job_id)["events"][0]["state"], "QUEUED")
+                Verifier.enabled = lambda self: False
+                with self.assertRaises(PermissionError):
+                    enrollment.observe_jobs(root, job=job_id)
+            reader = Jobs(root, policy, read_only=True)
+            with self.assertRaises(sqlite3.OperationalError):
+                reader.submit(actor, "disposable", "probe_check", "refuse-write")
+            self.assertEqual(original, hashlib.sha256(jobs.db.read_bytes()).hexdigest())
+
+    def test_resend_scopes_keep_cutoffs_and_revoke_last_recipient_without_losing_key(self):
+        start = "2026-11-08T00:30:00+00:00"
+        later = "2026-11-08T00:31:00+00:00"
+        data = validate_config({"api_key": "re_fixture_only", "from": "qa@example.invalid",
+                                "recipients": {}, "enabled_since": start})
+        address = "owner@example.invalid"
+        enrollment.resend_scope(data, "a", address, True, start)
+        enrollment.resend_scope(data, "A-other", address, True, later)
+        enrollment.resend_scope(data, "a", address.upper(), True, later)
+        self.assertEqual(data["scope_since"][address], {"a": start, "A-other": later})
+        enrollment.resend_scope(data, "a", address, False, later)
+        self.assertEqual(data["recipients"], {address: ["A-other"]})
+        enrollment.resend_scope(data, "A-other", address, False, later)
+        self.assertEqual(validate_config(data)["recipients"], {})
+        self.assertEqual(data["api_key"], "re_fixture_only")
+
+    def test_project_mismatch_blocks_expansion_but_does_not_block_revocation(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            grants = root / enrollment.SUPERVISED_GRANTS
+            enrollment.write_private(grants, None, {"a": ["workspace_git_read"], "b": ["infisical_read"]})
+            @contextmanager
+            def state(_):
+                yield root
+            entry = {"a": {"config": str(root / "config.json"), "repository": "test/a", "repository_id": 12}}
+            with patch.object(enrollment, "local_change", state), patch.object(enrollment, "registry_entries", return_value=entry), patch.object(enrollment, "read_project_binding", return_value=("a", "test/other", 13)):
+                with self.assertRaises(PermissionError):
+                    enrollment.project_change(root, "a", ["git-fetch"], True)
+                self.assertTrue(enrollment.project_change(root, "a", ["git-read"], False))
+                self.assertFalse(enrollment.project_change(root, "a", ["git-read"], False))
+            self.assertEqual(enrollment.raw_config(grants, 65536)[1], {"b": ["infisical_read"]})
+
+    def test_dormant_authority_cannot_be_restored_by_registering_one_alias(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            grants = root / enrollment.SUPERVISED_GRANTS
+            enrollment.write_private(grants, None, {"a": ["infisical_read"], "b": ["infisical_read"]})
+            enrollment.remove_dormant_authority(root, "a")
+            self.assertEqual(enrollment.raw_config(grants, 65536)[1], {"b": ["infisical_read"]})
+            self.assertEqual(grants.stat().st_mode & 0o777, 0o600)
+            enrollment.remove_dormant_authority(root, "a")

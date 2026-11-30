@@ -1,5 +1,6 @@
 """Scoped Infisical Cloud access for the supervised workspace."""
 import hashlib
+import fcntl
 import json
 import logging
 import os
@@ -9,6 +10,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -598,6 +600,18 @@ def selected_entries(data, profile, entries, static_names):
     return selected
 
 
+@contextmanager
+def binding_write_lock(directory):
+    """Serialize the existing binding file across the local setup and Bridge processes."""
+    private_directory(directory)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
 class InfisicalBindings:
     def __init__(self, root, initial_grants, *, entries=None, transport=None, allow_missing=False):
         self.path = root / BINDINGS
@@ -701,6 +715,10 @@ class InfisicalBindings:
         return data, repository_id, current
 
     def activate(self, project, binding, current, *, mark=None):
+        with binding_write_lock(self.path.parent):
+            self._activate(project, binding, current, mark=mark)
+
+    def _activate(self, project, binding, current, *, mark=None):
         # The same-directory atomic replacement used for supervised enrollment.
         # One Bridge serializes its writes. Recheck the owner-private file before
         # replacing it so changes seen during the request are preserved.

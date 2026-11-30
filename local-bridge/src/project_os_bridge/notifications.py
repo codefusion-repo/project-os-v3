@@ -59,7 +59,7 @@ def validate_config(data):
         raise ValueError("INVALID_RESEND_CONFIG")
     data["enabled_since"] = utc_stamp(data["enabled_since"])
     recipients = data["recipients"]
-    if not isinstance(recipients, dict) or not 1 <= len(recipients) <= 10:
+    if not isinstance(recipients, dict) or len(recipients) > 10:
         raise ValueError("INVALID_RESEND_RECIPIENTS")
     if len({address.casefold() for address in recipients}) != len(recipients):
         raise ValueError("DUPLICATE_RESEND_RECIPIENT")

@@ -45,7 +45,17 @@ Confirma que el SHA y el código son los revisados; luego, desde la raíz del ch
     INSTALLER=$(git show "$REVIEWED_SHA:install.sh") && \
         sh -c "$INSTALLER" project-os-install --project-os-internal "$PWD" "$REVIEWED_SHA"
 
-Esto evita ejecutar la lógica antigua de actualización. Si falla, revisa origen, estado y PATH; no descartes cambios. Actualizar central actualiza la metodología de todos los proyectos sin modificar sus repositorios. Para proveedores, usa project-os-v3 --providers terminal, chatgpt o both según necesidad y consentimiento; [setup revisado por SHA y rollback](docs/PRODUCT.md#instalación-proveedores-y-actualización). No habilita recursos reales automáticamente.
+Esto evita ejecutar la lógica antigua de actualización. Si falla, revisa origen, estado y PATH; no descartes cambios. Actualizar central actualiza la metodología de todos los proyectos sin modificar sus repositorios. Abre `project-os-v3` en una terminal WSL o VS Code para configurar proveedores. El [setup revisado por SHA y rollback](docs/PRODUCT.md#instalación-proveedores-y-actualización) describe el recorrido del instalador. `--providers terminal|chatgpt|both` conserva la guía CLI.
+
+## Primera configuración y enrolamiento
+
+Ejecuta `project-os-v3`. La pantalla inicial muestra herramientas detectadas. Usa flechas para moverte, Espacio para marcar varias opciones, Enter para elegir y Escape para volver.
+
+- **Integraciones** comprueba la CLI instalada y reutiliza sus sesiones. Selecciona cada instalación o inicio de sesión. Las sesiones de CLI, GitHub Connector y el lector dedicado del Bridge se autorizan por separado.
+- **Local Bridge** permite seleccionar una instancia existente, preparar HTTPS, verificar el ciclo de vida y administrar consentimientos. Consulta [el recorrido supervisado](local-bridge/README.md#enrolamiento-desde-project-os-v3) para las comprobaciones previas de WorkOS, HTTPS y túnel.
+- **Proyectos y workflows** toma el contexto del checkout actual o de `--project`. **Añadir carpeta o repositorio** busca Git en la carpeta elegida. Puedes elegir varios checkouts, agruparlos en un workspace y preparar un diff de adopción conservando las reglas técnicas. El alcance de herramientas, perfiles y recursos se elige explícitamente en cada proyecto.
+- **Job Monitor** lee el estado persistido y la evidencia de Jobs autorizados. Puedes filtrar por proyecto, recurso, estado y periodo, y actualizar la consulta. Las notificaciones operan en el Bridge y se configuran por separado.
+- **Actualización** usa el instalador central existente. La operación y recuperación del Bridge conservan su ciclo de vida explícito.
 
 ## Adaptar un proyecto
 
@@ -70,7 +80,7 @@ Revisa archivos nuevos también; Referencia central verificable, exclusión efec
 
 ## Usar diariamente
 
-Desde el proyecto ejecuta project-os-v3, selecciona workflow (Enter: continue), skills y contexto; previsualiza y guarda. O usa CLI:
+Desde el proyecto ejecuta `project-os-v3` y abre **Proyectos y workflows → Elegir workflow o generar prompt**. Selecciona workflow, skills y contexto, previsualiza y guarda. También puedes usar la CLI:
 
     project-os-v3 --project "$PWD" --workflow continue
     project-os-v3 --project "$PWD" --prototype --objective "Validar una hipótesis con datos simulados"

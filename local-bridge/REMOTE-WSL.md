@@ -4,14 +4,14 @@ The existing authenticated supervised Local Bridge on dedicated WSL2 uses instal
 
 ## Installation opt-in
 
-On the reviewed installed version, run the existing setup module once if installation consent is absent:
+On the reviewed installed version use **Integraciones → Local Bridge → Permisos de instalación → Administración WSL**. The existing local command is also available:
 
 ```bash
 "$HOME/project-os-v3-central/local-bridge/.venv/bin/python" -I -m project_os_bridge.setup_instance \
   --root "$HOME/.project-os-bridge" --remote-wsl-enable
 ```
 
-The owner-private `state/remote-wsl-operations.json` now records only installation consent (`{"enabled": true}`, mode 0600). Existing legacy opt-in files are read solely as installation consent; their project plans, grant additions and Infisical folder approvals are ignored. They are not an alternative admission path. Removing the consent file revokes administrative access. Initial service activation uses the existing lifecycle if needed; selecting another already authorized resource never requires a plan, local confirmation or restart. No provider is re-enrolled.
+The owner-private `state/remote-wsl-operations.json` now records only installation consent (`{"enabled": true}`, mode 0600). Existing legacy opt-in files are read solely as installation consent; their project plans, grant additions and Infisical folder approvals are ignored. They are not an alternative admission path. Revoking administration in the menu removes the consent file and denies subsequent access. Initial service activation uses the existing lifecycle if needed; selecting another already authorized resource never requires a plan, local confirmation or restart. No provider is re-enrolled.
 
 ## Provider status without a repository
 
@@ -32,4 +32,4 @@ The owner-private `state/remote-wsl-operations.json` now records only installati
 
 ## Verification and limits
 
-CI exercises consent-only admission, selection of authorized existing destinations, negative authorization, digest/idempotency, scoped enrollment, read-only receipts and interrupted binding recovery. Operational acceptance requires a real authorized script execution and the actual enrollment effects requested by the PM; fixture evidence cannot establish those effects. If no authorized enrollment or repair exists, report that criterion pending instead of creating a resource or widening authority. Registration, grant repair and notification-scope mutation cannot be inferred from read access or from the installation opt-in: the existing configuration contains no independent authority to perform these changes once the old per-destination plan is removed. These capabilities and their operational acceptance remain incomplete; do not treat diagnostic success or a passing CI as completion of #82. #64 consolidates initial resource enrollment and provider setup using the same two-level contract. No new servers, credentials, approval mechanisms, or manual destination plans.
+CI exercises consent-only admission, selection of authorized existing destinations, negative authorization, digest/idempotency, scoped enrollment, read-only receipts and interrupted binding recovery. Operational acceptance requires a real authorized script execution and the actual enrollment effects requested by the PM; fixture evidence cannot establish those effects. If no authorized enrollment or repair exists, report that criterion pending instead of creating a resource or widening authority. Registration, grant repair and notification-scope mutation cannot be inferred from read access or from the installation opt-in: the existing configuration contains no independent authority to perform these changes once the old per-destination plan is removed. Apply registration, grant repair and notification scope changes through the [operator-local enrollment menu](README.md#enrolamiento-desde-project-os-v3). Verify effective access separately from the configuration operation. No new servers, credentials, approval mechanisms, or manual destination plans.

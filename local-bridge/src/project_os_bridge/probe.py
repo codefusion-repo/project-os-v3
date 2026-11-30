@@ -9,12 +9,14 @@ MARKER = "project-os-bridge-probe-v1"
 
 
 class Probe:
-    def __init__(self, state_dir: Path):
+    def __init__(self, state_dir: Path, *, read_only=False):
         if not state_dir.is_absolute():
             raise ValueError("State directory must be absolute")
         self.root = state_dir
         self._check_directory()
         self.db = self.root / "probe.sqlite3"
+        if read_only:
+            return
         if self.db.is_symlink():
             raise PermissionError("State database must not be a symlink")
         if not self.db.exists():
