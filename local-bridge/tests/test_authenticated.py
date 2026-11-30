@@ -1305,7 +1305,14 @@ class AuthTests(unittest.TestCase):
             protocol = call("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                                            "clientInfo": {"name": "test", "version": "1"}})
             headers["MCP-Protocol-Version"] = protocol["protocolVersion"]
-            self.assertTrue(tool("preview_remote_wsl", project="other", request_key="mcp").get("isError"))
+            self.assertTrue(tool("preview_remote_wsl", project="unknown", request_key="mcp").get("isError"))
+            self.assertFalse(tool("preview_remote_wsl", project="other", request_key="other").get("isError"))
+            catalog = {item["name"]: item for item in call("tools/list", {})["tools"]}
+            self.assertTrue(catalog["preview_remote_wsl"]["annotations"]["readOnlyHint"])
+            self.assertTrue(catalog["remote_wsl_status"]["annotations"]["readOnlyHint"])
+            self.assertFalse(catalog["submit_remote_wsl"]["annotations"]["readOnlyHint"])
+            self.assertTrue(tool("preview_remote_wsl", project="demo", request_key="denied",
+                                 enroll_infisical=True).get("isError"))
             approval = result(tool("preview_remote_wsl", project="demo", request_key="mcp"))
             args = {key: approval[key] for key in ("project", "script", "script_sha256", "operation_sha256")}
             args["request_key"] = "mcp"
@@ -1313,6 +1320,8 @@ class AuthTests(unittest.TestCase):
             self.assertTrue(tool("submit_remote_wsl", **(args | {"script": "shell"})).get("isError"))
             self.assertTrue(tool("submit_remote_wsl", **(args | {"operation_sha256": "0" * 64})).get("isError"))
             self.assertTrue(tool("submit_remote_wsl", **(args | {"command": "uname"})).get("isError"))
+            self.assertTrue(tool("submit_remote_wsl", **(args | {"enroll_infisical": True})).get("isError"))
+            self.assertTrue(tool("submit_remote_wsl", **(args | {"grants_after": ["infisical_enroll"]})).get("isError"))
             first = result(tool("submit_remote_wsl", **args))
             self.assertEqual(result(tool("submit_remote_wsl", **args)), first)
             self.assertEqual(result(tool("get_job_status", job_id=first["job_id"]))["state"], "QUEUED")
@@ -1503,13 +1512,10 @@ class AuthTests(unittest.TestCase):
             denied_project = tool("infisical_resource_status", project_id=PROJECT)
             self.assertEqual((denied_project["authenticated"], denied_project["authorized"]), ("verified", "denied"))
             cloud.project_code = 200
+            # A legacy manifest folder target is not an effective read grant.
             write_private(state / MANIFEST, manifest)
-            self.assertEqual(tool("infisical_resource_status", **target)["authorized"], "verified")
-            reads = [call for call in cloud.calls if call[1] == SECRETS]
-            self.assertEqual([(p[2]["secretPath"], p[2]["viewSecretValue"]) for p in reads], [("/test", "false")])
-            cloud.project_code = 403
-            blocked = tool("infisical_resource_status", **target)
-            self.assertEqual((blocked["authenticated"], blocked["authorized"]), ("verified", "denied"))
+            tool("infisical_resource_status", **target, denied=True)
+            self.assertFalse(any(call[1] == SECRETS for call in cloud.calls))
             self.assertEqual(tool("resend_installation_status", request_id=ident)["receipt_states"], ["accepted"])
             tool("resend_installation_status", request_id="f" * 64, denied=True)
             mail["scope_since"] = {recipient: {"installation": "2026-01-03T00:00:00+00:00"}}

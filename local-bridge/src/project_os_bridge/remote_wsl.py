@@ -6,12 +6,11 @@ import re
 import time
 
 from .github_context import PROJECT
-from .github_operational import validate_entries
-from .infisical import (ENROLLMENT, FOLDER, UUID, READ, SCOPE_FIELDS, InfisicalClient, InfisicalError, matches,
-                        reader_available, reader_credential, reader_scopes, resource_reader,
-                        validate_enrollment)
+from .github_operational import FLAG, registry_entries
+from .infisical import (ENROLLMENT, PROJECT_ENROLLMENT, FOLDER, UUID, READ, ENROLL, SCOPE_FIELDS, InfisicalClient, InfisicalError, matches,
+                        reader_available, reader_credential, reader_scopes, resource_reader)
 from .maintenance import private_bytes, unique
-from .notifications import EMAIL, canonical, config as resend_config
+from .notifications import canonical, config as resend_config
 
 MANIFEST = "remote-wsl-operations.json"
 WORKFLOW = "remote_wsl_enrollment"
@@ -54,71 +53,21 @@ def effect_state(conn, job_id):
 def protected_targets(live, target):
     return {name: {"digest": fingerprint([target, value]), "state": "protected"}
             for name, value in live.items()
-            if value and (name != "resend_scope" or value["effective_since"])}
+            if value}
 
 
 def read_manifest(path):
-    from .workspace_jobs import WORKSPACE_OPS
-
+    """Read installation consent only. Legacy target plans confer no authority."""
     data = json.loads(private_bytes(path, MAX_CONFIG), object_pairs_hook=unique)
-    required = {"script_sha256", "projects"}
-    if not isinstance(data, dict) or not required <= set(data) <= required | {"infisical_read"}:
-        raise ValueError("INVALID_REMOTE_WSL_POLICY")
-    projects = data["projects"]
-    if (not isinstance(data["script_sha256"], str) or not DIGEST.fullmatch(data["script_sha256"])
-            or not isinstance(projects, dict) or len(projects) > 32
-            or len({name.casefold() for name in projects}) != len(projects)):
-        raise ValueError("INVALID_REMOTE_WSL_POLICY")
-    if "infisical_read" in data:
-        target = data["infisical_read"]
-        if (not isinstance(target, dict) or set(target) != {"project_id", "environment", "path"}
-                or not matches(UUID, target["project_id"]) or target["environment"] not in ("dev", "staging")
-                or not matches(FOLDER, target["path"]) or target["path"] == "/" or len(target["path"]) > 256):
-            raise ValueError("INVALID_REMOTE_WSL_INFISICAL_RESOURCE")
-    entries = {}
-    for project, plan in projects.items():
-        required = {"approval", "entry", "register", "grants_before", "grants_after"}
-        if (not isinstance(plan, dict) or not required <= set(plan) <= required | {"resend_recipient", "infisical"}
-                or not isinstance(plan["approval"], str) or not JOB_ID.fullmatch(plan["approval"])
-                or type(plan["register"]) is not bool):
-            raise ValueError("INVALID_REMOTE_WSL_POLICY")
-        entries[project] = plan["entry"]
-        before, after = plan["grants_before"], plan["grants_after"]
-        for ops in (before, after):
-            if (not isinstance(ops, list) or len(ops) > len(WORKSPACE_OPS)
-                    or not all(isinstance(op, str) and op in WORKSPACE_OPS for op in ops)
-                    or len(set(ops)) != len(ops)):
-                raise ValueError("INVALID_REMOTE_WSL_GRANTS")
-        if not set(before) <= set(after) or not after:
-            raise ValueError("INVALID_REMOTE_WSL_GRANTS")
-        if "infisical" in plan:
-            if plan["infisical"] is not None:
-                validate_enrollment(plan["infisical"])
-        if "resend_recipient" in plan:
-            recipient = plan["resend_recipient"]
-            if (project.casefold() == "installation" or not isinstance(recipient, str)
-                    or len(recipient) > 254 or not EMAIL.fullmatch(recipient)):
-                raise ValueError("INVALID_REMOTE_WSL_RECIPIENT")
-    validate_entries(entries)
-    if len({entry["repository_id"] for entry in entries.values()}) != len(entries):
-        raise ValueError("INVALID_REMOTE_WSL_POLICY")
-    return data
-
-
-def augment_entries(entries, manifest):
-    result = dict(entries)
-    for project, plan in manifest["projects"].items():
-        entry = plan["entry"]
-        existing = entries.get(project)
-        if existing is None and not plan["register"]:
-            continue
-        if existing not in (None, entry):
-            continue
-        if any(key != project and (key.casefold() == project.casefold()
-               or other["repository_id"] == entry["repository_id"]) for key, other in result.items()):
-            continue
-        result[project] = entry
-    return validate_entries(result)
+    if isinstance(data, dict) and set(data) == {"enabled"} and data["enabled"] is True:
+        return {"enabled": True}
+    # Preserve the existing opt-in on upgrade; never activate a legacy plan.
+    if (isinstance(data, dict) and {"script_sha256", "projects"} <= set(data) <=
+            {"script_sha256", "projects", "infisical_read"}
+            and isinstance(data["script_sha256"], str) and DIGEST.fullmatch(data["script_sha256"])
+            and isinstance(data["projects"], dict)):
+        return {"enabled": True}
+    raise ValueError("INVALID_REMOTE_WSL_CONSENT")
 
 
 class RemoteWSL:
@@ -130,19 +79,6 @@ class RemoteWSL:
         self.path = policy.root / MANIFEST
         self.script_path = Path(wsl_enrollment_v1.__file__)
         self.script_sha256 = wsl_enrollment_v1.SOURCE_SHA256
-        target = manifest.get("infisical_read")
-        self.infisical_reader = self.read_infisical_reader(target) if target is not None else None
-        self.registered = set(policy.registered_at_startup)
-        self.observed_grants = dict(policy.initial)
-        self.observed_mail = {project for project, plan in manifest["projects"].items()
-                             if "resend_recipient" in plan and wsl_enrollment_v1.resend_scope(
-                                 policy.root, plan["resend_recipient"], project)[1]["scope"] == "configured"}
-
-    def read_infisical_reader(self, target):
-        try:
-            return resource_reader(self.policy.root, target)
-        except (OSError, ValueError, RecursionError):
-            return None
 
     def instance_status(self, actor):
         from .wsl_enrollment_v1 import git_status
@@ -163,8 +99,7 @@ class RemoteWSL:
         except PermissionError:
             script_verified = False
         result = {"scope": "installation", "authorized": True, "script_verified": script_verified,
-                  "staged_enrollment_count": len(manifest["projects"]),
-                  "loaded_enrollment_count": len(self.manifest["projects"]),
+                  "destination_approval_required": False,
                   "git": git_status(),
                   "infisical": {"configured": bool(scopes),
                                 "available": any(reader_available(self.policy.root, scope) for scope in scopes)},
@@ -231,7 +166,7 @@ class RemoteWSL:
 
         def approved_reader():
             check()
-            manifest = self.require(actor)
+            self.require(actor)
             if discovery:
                 reader = self.infisical_project_reader(actor, None)
                 if resolved is not None:
@@ -242,11 +177,6 @@ class RemoteWSL:
                 return reader
             if metadata_only:
                 return self.infisical_project_reader(actor, target["project_id"])
-            if self.manifest.get("infisical_read") == target and manifest.get("infisical_read") == target:
-                observed = self.read_infisical_reader(target)
-                if observed != self.infisical_reader:
-                    raise PermissionError("DENIED")
-                return observed
             # Reuse exact existing reader grants, never the organization-wide
             # enrollment identity or a build-only grant as new read authority.
             scopes = []
@@ -306,53 +236,68 @@ class RemoteWSL:
         current()
         return result
 
-    def require(self, actor, project=None, *, script=False, check_registry=True):
-        if actor != self.policy.verifier.subject or not self.policy.verifier.enabled():
+    def require(self, actor, project=None, *, script=False, enroll_infisical=False, diagnostic=False):
+        if (actor != self.policy.verifier.subject or not self.policy.verifier.enabled()
+                or (diagnostic and (script or enroll_infisical))):
             raise PermissionError("DENIED")
         try:
             current = read_manifest(self.path)
-            if current["script_sha256"] != self.manifest["script_sha256"]:
+            if current != self.manifest:
                 raise PermissionError("DENIED")
-            if script and (self.script_sha256 != current["script_sha256"]
-                           or sha256(self.script_path.read_bytes()) != self.script_sha256):
+            if script and sha256(self.script_path.read_bytes()) != self.script_sha256:
                 raise PermissionError("DENIED")
             if project is None:
                 return current
-            startup = self.manifest["projects"][project]
-            plan = current["projects"][project]
-            if ({**plan, "approval": startup["approval"]} != startup
-                    or self.policy.initial_entries.get(project) != plan["entry"]):
+            if private_bytes(self.policy.root / FLAG, 0) != b"":
                 raise PermissionError("DENIED")
-            if not check_registry:
-                return plan
-            from .github_operational import registry_entries
             entries = registry_entries(self.policy.runtime)
-            entry = entries.get(project)
-            if (entry != plan["entry"] and (entry is not None or not plan["register"] or project in self.registered)
-                    or any(name != project and (name.casefold() == project.casefold()
-                           or other["repository_id"] == plan["entry"]["repository_id"])
-                           for name, other in entries.items())):
+            if diagnostic:
+                if (not PROJECT.fullmatch(project) or
+                        sum(alias.casefold() == project.casefold() for alias in entries) != 1):
+                    raise PermissionError("DENIED")
+            elif project != self.policy.canonical_project(project):
                 raise PermissionError("DENIED")
+            entry = entries[project]
+            if sum(other["repository_id"] == entry["repository_id"] for other in entries.values()) != 1:
+                raise PermissionError("DENIED")
+            ops = self.policy.initial.get(project, frozenset()) & self.policy.current().get(project, frozenset())
+            if not diagnostic and not ops:
+                raise PermissionError("DENIED")
+            plan = {"entry": entry, "grants": sorted(ops)}
+            if enroll_infisical:
+                self.policy.require(actor, ENROLL, project)
+                bindings = self.policy.infisical
+                if bindings is None:
+                    raise PermissionError("DENIED")
+                live = bindings.read()
+                binding = bindings.bindings.get(project)
+                bindings.check_binding(project)
+                scope = bindings.project_enrollment.get(project, bindings.enrollment)
+                if live.get(PROJECT_ENROLLMENT, {}).get(project, live.get(ENROLLMENT)) != scope:
+                    raise PermissionError("DENIED")
+                if scope is not None:
+                    plan["infisical"] = {"policy_sha256": fingerprint(scope)}
+                elif binding is not None:
+                    plan["infisical"] = {"binding_sha256": fingerprint(binding)}
+                else:
+                    raise PermissionError("DENIED")
             return plan
-        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        except (OSError, ValueError, KeyError, TypeError, RecursionError, InfisicalError):
             raise PermissionError("DENIED") from None
 
     def resolve(self, actor, project):
-        if not isinstance(project, str) or not PROJECT.fullmatch(project):
-            raise PermissionError("DENIED")
-        matches = [name for name in self.manifest["projects"] if name.casefold() == project.casefold()]
-        if len(matches) != 1:
-            raise PermissionError("DENIED")
-        self.require(actor, matches[0])
-        return matches[0]
+        self.require(actor)
+        canonical_project = self.policy.canonical_project(project)
+        self.require(actor, canonical_project)
+        return canonical_project
 
-    def request(self, actor, project, request_key, continue_from=None):
-        if not isinstance(request_key, str) or not REQUEST_KEY.fullmatch(request_key):
+    def request(self, actor, project, request_key, continue_from=None, *, enroll_infisical=False):
+        if (not isinstance(request_key, str) or not REQUEST_KEY.fullmatch(request_key)
+                or type(enroll_infisical) is not bool):
             raise ValueError("INVALID_REMOTE_WSL_REQUEST")
-        plan = self.require(actor, project, script=True)
-        # Bind private targets without returning a digest of unsalted private data.
+        plan = self.require(actor, project, script=True, enroll_infisical=enroll_infisical)
         request = {"project": project, "script": SCRIPT, "script_sha256": self.script_sha256,
-                   "target_sha256": fingerprint(plan)}
+                   "target_sha256": fingerprint(plan), "enroll_infisical": enroll_infisical}
         if continue_from is not None:
             if not isinstance(continue_from, str) or not JOB_ID.fullmatch(continue_from):
                 raise ValueError("INVALID_REMOTE_WSL_REQUEST")
@@ -362,24 +307,18 @@ class RemoteWSL:
 
     def authorize(self, actor, request, key):
         try:
-            if request != self.request(actor, request["project"], key, request.get("continue_from")):
+            if request != self.request(actor, request["project"], key, request.get("continue_from"),
+                                       enroll_infisical=request["enroll_infisical"]):
                 raise PermissionError("DENIED")
         except (ValueError, KeyError, TypeError):
             raise PermissionError("DENIED") from None
 
-    def preview(self, actor, project, request_key, continue_from=None):
+    def preview(self, actor, project, request_key, continue_from=None, *, enroll_infisical=False):
         project = self.resolve(actor, project)
-        request = self.request(actor, project, request_key, continue_from)
-        plan = self.require(actor, project)
-        effects = ["verify-git", "verify-repository", "verify-profiles"]
-        if plan["register"]:
-            effects.append("register-selected-repository")
-        if set(plan["grants_before"]) != set(plan["grants_after"]):
-            effects.append("apply-operator-approved-project-grants")
-        if "infisical" in plan:
+        request = self.request(actor, project, request_key, continue_from, enroll_infisical=enroll_infisical)
+        effects = ["verify-git", "verify-repository", "verify-profiles", "verify-existing-grants"]
+        if enroll_infisical:
             effects.append("verify-and-enroll-existing-infisical-project")
-        if "resend_recipient" in plan:
-            effects.append("configure-forward-only-internal-notification-scope")
         return {key: value for key, value in request.items() if key != "target_sha256"} | {"effects": effects}
 
     def admit(self, conn, actor, request, plan):
@@ -387,7 +326,6 @@ class RemoteWSL:
         from .wsl_enrollment_v1 import local_targets
 
         project = request["project"]
-        approval = plan["approval"]
         parent = request.get("continue_from")
         target = request["target_sha256"]
         if fingerprint(plan) != target:
@@ -395,51 +333,62 @@ class RemoteWSL:
         history = conn.execute(
             "SELECT j.id,j.principal,j.state,j.result,i.request,i.approval,e.authority,"
             f"({PENDING_EFFECT}) AS pending FROM remote_wsl_inputs i JOIN jobs j ON j.id=i.job_id "
-            "LEFT JOIN remote_wsl_effects e ON e.job_id=j.id WHERE i.project=?",
+            "LEFT JOIN remote_wsl_effects e ON e.job_id=j.id WHERE i.project=? ORDER BY j.created,j.id",
             (project,)).fetchall()
-        if any(row["pending"] for row in history):
+        if any(row["pending"] or row["state"] in {"QUEUED", "RUNNING"} for row in history):
             raise QueueLimitError("REMOTE_WSL_RECONCILIATION_REQUIRED")
-        same_scope = [row for row in history if
-                      json.loads(row["request"])["target_sha256"] ==
-                      fingerprint({**plan, "approval": row["authority"] or row["approval"]})]
-        if parent is None and (same_scope or any(row["approval"] == approval for row in history)):
-            raise ValueError("REMOTE_WSL_APPROVAL_ALREADY_USED")
-        if any(row["state"] in {"QUEUED", "RUNNING"} for row in history):
-            raise QueueLimitError("REMOTE_WSL_RECONCILIATION_REQUIRED")
+        same_scope = [row for row in history if row["principal"] == actor
+                      and json.loads(row["request"]).get("target_sha256") == target
+                      and row["authority"] == target]
+        live = local_targets(self, project, plan)
         if parent is None:
-            return approval, protected_targets(local_targets(self, project, plan), target)
-        previous = next((row for row in same_scope if row["id"] == parent and row["principal"] == actor), None)
-        if (previous is None or (previous["authority"] or previous["approval"]) != approval
-                or json.loads(previous["request"])["script_sha256"] != request["script_sha256"]):
+            if request["enroll_infisical"]:
+                # A removed binding is not a request to restore it. An incomplete
+                # mutation must be continued under its original journal.
+                prior = [row for row in history if json.loads(row["request"]).get("enroll_infisical")]
+                if prior and (prior[-1]["state"] != "SUCCEEDED" or not live.get("infisical_binding")):
+                    raise ValueError("REMOTE_WSL_CONTINUATION_REQUIRED")
+            return fingerprint([actor, request["operation_sha256"]]), protected_targets(live, target)
+        previous = next((row for row in same_scope if row["id"] == parent), None)
+        if previous is None or json.loads(previous["request"])["script_sha256"] != request["script_sha256"]:
             raise PermissionError("DENIED")
         result = json.loads(previous["result"] or "{}")
         journal = read_journal(conn, parent)
         if (previous["state"] not in {"BLOCKED", "FAILED", "INTERRUPTED", "CANCELLED"}
                 or result.get("continuation_available") is not True or journal is None):
             raise ValueError("REMOTE_WSL_CONTINUATION_UNAVAILABLE")
-        slot = fingerprint([approval, parent])
+        slot = fingerprint([actor, parent])
         if any(row["approval"] == slot for row in history):
             raise ValueError("REMOTE_WSL_CONTINUATION_ALREADY_USED")
-        live = local_targets(self, project, plan)
-        if any(item["digest"] != fingerprint([target, live[name]]) for name, item in journal.items()):
+        if any(name not in live or item["digest"] != fingerprint([target, live[name]]) for name, item in journal.items()):
             raise PermissionError("DENIED")
         return slot, protected_targets(live, target) | {
             name: {**item, "state": "protected"} for name, item in journal.items()}
 
-    def access_job(self, jobs, actor, job_id, *, check_registry=True):
+    def _job_request(self, jobs, actor, job_id):
+        self.require(actor)
         if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
             raise PermissionError("DENIED")
         with jobs.transaction() as conn:
             row = conn.execute(
-                "SELECT i.request,i.approval,e.authority FROM jobs j JOIN remote_wsl_inputs i ON j.id=i.job_id "
-                "LEFT JOIN remote_wsl_effects e ON e.job_id=j.id "
+                "SELECT i.request,e.authority FROM jobs j JOIN remote_wsl_inputs i ON j.id=i.job_id "
+                "LEFT JOIN remote_wsl_effects e ON e.job_id=i.job_id "
                 "WHERE j.id=? AND j.principal=? AND j.resource=? AND j.workflow=?",
                 (job_id, actor, RESOURCE, WORKFLOW)).fetchone()
         if row is None:
             raise PermissionError("DENIED")
         request = json.loads(row["request"])
-        plan = self.require(actor, request["project"], check_registry=check_registry)
-        if request["target_sha256"] != fingerprint({**plan, "approval": row["authority"] or row["approval"]}):
+        if (type(request.get("enroll_infisical")) is not bool
+                or not PROJECT.fullmatch(request.get("project", ""))
+                or not DIGEST.fullmatch(request.get("target_sha256", ""))
+                or row["authority"] != request["target_sha256"]):
+            raise PermissionError("DENIED")
+        return request
+
+    def access_job(self, jobs, actor, job_id):
+        request = self._job_request(jobs, actor, job_id)
+        plan = self.require(actor, request["project"], enroll_infisical=request["enroll_infisical"])
+        if request["target_sha256"] != fingerprint(plan):
             raise PermissionError("DENIED")
         return request
 
@@ -474,7 +423,8 @@ class RemoteWSL:
                 journal = read_journal(conn, row["id"])
             if journal is None:
                 raise PermissionError("DENIED")
-            apply_enrollment(self, actor, project, check, steps, record, journal, request["target_sha256"])
+            plan = self.require(actor, project, script=True, enroll_infisical=request["enroll_infisical"])
+            apply_enrollment(self, actor, project, plan, check, steps, record, journal, request["target_sha256"])
             check()
         except PermissionError:
             state, reason = "BLOCKED", "AUTHORIZATION_OR_TARGET_CHANGED"
@@ -493,12 +443,23 @@ class RemoteWSL:
             if job_id is not None:
                 raise PermissionError("DENIED")
             return self.instance_status(actor)
-        project = self.resolve(actor, project)
-        plan = self.require(actor, project)
+        self.require(actor)
+        try:
+            if not isinstance(project, str) or not PROJECT.fullmatch(project):
+                raise PermissionError("DENIED")
+            aliases = [alias for alias in registry_entries(self.policy.runtime)
+                       if alias.casefold() == project.casefold()]
+            if len(aliases) != 1:
+                raise PermissionError("DENIED")
+            project = aliases[0]
+        except (OSError, ValueError, TypeError):
+            raise PermissionError("DENIED") from None
+        plan = self.require(actor, project, diagnostic=True)
 
         def current():
             check()
-            self.require(actor, project)
+            if self.require(actor, project, diagnostic=True) != plan:
+                raise PermissionError("DENIED")
 
         result = observe(self, jobs, actor, project, plan, current, job_id=job_id)
         current()
@@ -510,11 +471,26 @@ class RemoteWSL:
         from .worker import exclusive_worker
         from .wsl_enrollment_v1 import local_targets
 
-        request = self.access_job(jobs, actor, job_id, check_registry=False)
+        # The installation grant and original Job owner authorize only local,
+        # sanitized reconciliation of already-recorded effects, even if a
+        # project grant was revoked. They do not authorize continuation.
+        request = self._job_request(jobs, actor, job_id)
         project = request["project"]
+        target = request["target_sha256"]
+        plan = {"infisical": None} if request["enroll_infisical"] else {}
+
+        def current_authority():
+            check()
+            self.require(actor)
+            try:
+                current = self.require(actor, project, enroll_infisical=request["enroll_infisical"])
+                return fingerprint(current) == target
+            except PermissionError:
+                return False
+
         with exclusive_worker(jobs), exclusive_lifecycle():
             check()
-            plan = self.require(actor, project, check_registry=False)
+            self.require(actor)
             with jobs.transaction() as conn:
                 row = conn.execute(
                     "SELECT j.state,j.result,i.approval,e.authority "
@@ -525,8 +501,7 @@ class RemoteWSL:
                 result = json.loads(row["result"] or "{}")
                 journal = read_journal(conn, job_id)
             authority = row["authority"] or row["approval"]
-            target = request["target_sha256"]
-            if target != fingerprint({**plan, "approval": authority}):
+            if authority != target:
                 raise PermissionError("DENIED")
             if "reconciliation" not in result:
                 # Older jobs did not commit the expected binding, so a live
@@ -538,29 +513,22 @@ class RemoteWSL:
                 live = local_targets(self, project, plan, required=required)
                 matches = {name: name in live and item["digest"] == fingerprint([target, live[name]])
                            for name, item in (journal or {}).items()}
-                snapshot = {"registry": live["registry"] == plan["entry"] if "registry" in live else "unavailable",
-                            "grants": live["grants"] == sorted(plan["grants_after"]) if "grants" in live else "unavailable",
+                snapshot = {"registry": matches.get("registry", "unavailable"),
+                            "grants": matches.get("grants", "unavailable"),
                             "recorded_targets_match": matches}
-                if "resend_recipient" in plan:
-                    scope = live.get("resend_scope")
-                    snapshot["resend_scope"] = ("unavailable" if scope is None else
-                        "configured" if scope["effective_since"] else
-                        "absent" if scope["recipient_configured"] else "recipient_not_preconfigured")
                 if "infisical" in plan:
                     for name in ("infisical_binding", "infisical_policy"):
                         snapshot[name] = ("unavailable" if name not in live else
                             "matches" if matches.get(name) else "absent" if live[name] is None else
                             "changed" if name in matches else "unconfirmed")
                 result["reconciliation"] = snapshot
-                result["continuation_available"] = journal is not None and all(matches.values())
+                result["continuation_available"] = journal is not None and all(matches.values()) and current_authority()
                 check()
-                if self.require(actor, project, check_registry=False) != plan:
-                    raise PermissionError("DENIED")
+                self.require(actor)
                 with jobs.transaction() as conn:
                     conn.execute("UPDATE jobs SET result=? WHERE id=?", (json.dumps(result), job_id))
             check()
-            current = self.require(actor, project, check_registry=False)
             return {"job_id": job_id, "state": row["state"], "targets": result["reconciliation"],
                     "continuation_available": (result.get("continuation_available", False)
-                                               and current["approval"] == authority
+                                               and current_authority()
                                                and request["script_sha256"] == self.script_sha256)}

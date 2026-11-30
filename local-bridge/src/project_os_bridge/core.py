@@ -150,7 +150,7 @@ class Jobs:
                 raise PermissionError("DENIED")
             self.policy.admin.authorize(principal, admin, request_key)
             project = admin["project"]
-            plan = self.policy.admin.require(principal, project)
+            plan = self.policy.admin.require(principal, project, enroll_infisical=admin["enroll_infisical"])
             admin_json = json.dumps(admin, sort_keys=True, separators=(",", ":"))
         elif admin is not None or expires is not None:
             raise ValueError("Unexpected administration parameters")
@@ -220,7 +220,7 @@ class Jobs:
                 c.execute("INSERT INTO remote_wsl_inputs VALUES(?,?,?,?,?)",
                           (job_id, admin_json, expires, project, approval))
                 c.execute("INSERT INTO remote_wsl_effects VALUES(?,?,?)",
-                          (job_id, plan["approval"], json.dumps(journal)))
+                          (job_id, admin["target_sha256"], json.dumps(journal)))
             self.event(c, job_id, "QUEUED")
             return job_id
 

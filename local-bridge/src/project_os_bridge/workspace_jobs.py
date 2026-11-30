@@ -42,26 +42,13 @@ class SupervisedWorkspacePolicy(Policy):
         self.runtime = self.root.parent / "service" / "runtime.json"
         self.allow_empty_grants = admin_manifest is not None
         self.initial_entries = registry_entries(self.runtime)
-        self.registered_at_startup = frozenset(self.initial_entries)
-        if admin_manifest is not None:
-            from .remote_wsl import augment_entries
-            self.initial_entries = augment_entries(self.initial_entries, admin_manifest)
         self.initial = self.current()
         self.admin = None
-        allow_missing_infisical = False
         if admin_manifest is not None:
             from .remote_wsl import RemoteWSL
             self.admin = RemoteWSL(self, admin_manifest)
-            for project, plan in admin_manifest["projects"].items():
-                if self.initial_entries.get(project) == plan["entry"]:
-                    # The operator fixes the ceiling. Only the live grant file
-                    # and the exact live registry entry can activate a grant.
-                    self.initial[project] = self.initial.get(project, frozenset()) | frozenset(plan["grants_after"])
-                    allow_missing_infisical |= "infisical" in plan and plan["infisical"] is not None
-        self.infisical = (InfisicalBindings(self.root, self.initial, entries=self.initial_entries,
-                                           allow_missing=allow_missing_infisical)
-                          if allow_missing_infisical or os.path.lexists(self.root / INFISICAL_BINDINGS)
-                          else None)
+        self.infisical = (InfisicalBindings(self.root, self.initial, entries=self.initial_entries)
+                          if os.path.lexists(self.root / INFISICAL_BINDINGS) else None)
         self.execution_binding = None
         self.installation_toolchains = {}
         self.backend = None
