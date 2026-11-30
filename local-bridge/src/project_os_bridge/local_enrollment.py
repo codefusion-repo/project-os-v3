@@ -199,9 +199,10 @@ def verify_legacy_infisical(state, jobs, alias, entry, binding, current):
     from .workspace_profiles import execution_route
     validate_binding(binding)
     marker = reservation(binding["organization_id"], entry["repository_id"])
-    if "new_project" in binding:
-        if any(binding["new_project"].get(key) != value for key, value in marker.items()):
-            raise PermissionError("LEGACY_INFISICAL_HISTORY_REQUIRED")
+    # A pending reservation is not an enrolled native resource. Do not revive
+    # its creator authority or make a slug into a durable project identity.
+    if "project_id" not in binding:
+        raise PermissionError("LEGACY_INFISICAL_PROJECT_ID_REQUIRED")
     with InfisicalClient(binding, reader_credential(state, binding), current) as client:
         metadata = client.project_metadata()
         native_match = (metadata.get("slug") == marker["slug"]
@@ -230,13 +231,15 @@ def verify_legacy_infisical(state, jobs, alias, entry, binding, current):
         for key in PATH_FIELDS:
             if key in binding:
                 client.secrets(details[0], binding[key])  # metadata only
-        if client.project_details() != details:
+        if (client.project_details() != details
+                or client.project_metadata() != metadata):
             raise PermissionError("LEGACY_INFISICAL_IDENTITY_MISMATCH")
 
 
 def reconcile_legacy(root, alias, resource):
     """Owner-local, explicit repair. Add only identity to a proven binding."""
-    from .infisical import PROJECT_ENROLLMENT, SCOPE_FIELDS, PATH_FIELDS, binding_write_lock, validate_enrollment
+    from .infisical import (PROJECT_ENROLLMENT, SCOPE_FIELDS, PATH_FIELDS, binding_write_lock,
+                            validate_binding, validate_enrollment, reservation)
     from .worker import exclusive_worker
     from .workspace_preflight import binding_digest
     from .remote_wsl import PENDING_EFFECT
@@ -258,7 +261,7 @@ def reconcile_legacy(root, alias, resource):
             if not isinstance(binding, dict) or not binding:
                 raise PermissionError("LEGACY_BINDING_UNAVAILABLE")
             if "repository_id" in binding:
-                if binding["repository_id"] != repo_id:
+                if type(binding["repository_id"]) is not int or binding["repository_id"] != repo_id:
                     raise PermissionError("LEGACY_REPOSITORY_MISMATCH")
                 return False
             def current():
@@ -279,20 +282,26 @@ def reconcile_legacy(root, alias, resource):
                                 "AND j.state IN ('QUEUED','RUNNING') LIMIT 1", (alias,)).fetchone():
                     raise PermissionError("LEGACY_JOB_ACTIVE")
             if resource == "infisical":
+                validate_binding(binding)
                 # A legacy scoped policy must not gain authority through an unrelated binding.
                 scoped = data.get(PROJECT_ENROLLMENT, {}).get(alias)
                 if scoped is not None:
                     validate_enrollment(scoped, scoped=True)
-                    if (scoped.get("repository_id", repo_id) != repo_id
+                    if (scoped.get("repository_id") != repo_id
                             or any(scoped.get(k) != binding.get(k) for k in SCOPE_FIELDS)
                             or any(scoped.get(k) != binding.get(k) for k in (*PATH_FIELDS, "writer")
                                    if k in scoped)):
                         raise PermissionError("LEGACY_INFISICAL_POLICY_AMBIGUOUS")
-                native = binding.get("project_id", binding.get("new_project", {}).get("slug"))
-                if any(other != alias and isinstance(value, dict)
-                       and value.get("project_id", value.get("new_project", {}).get("slug")) == native
-                       for other, value in data.items() if not other.startswith("$")):
-                    raise PermissionError("LEGACY_INFISICAL_HISTORY_AMBIGUOUS")
+                marker = reservation(binding["organization_id"], repo_id)
+                for other, value in data.items():
+                    if other == alias or other.startswith("$"):
+                        continue
+                    validate_binding(value)
+                    if (value["region"] == binding["region"]
+                            and value["organization_id"] == binding["organization_id"]
+                            and (("project_id" in binding and value.get("project_id") == binding["project_id"])
+                                 or value.get("new_project", {}).get("slug") == marker["slug"])):
+                        raise PermissionError("LEGACY_INFISICAL_HISTORY_AMBIGUOUS")
                 verify_legacy_infisical(state, jobs, alias, entry, binding, current)
             else:
                 verify_legacy_qa(state, jobs, alias, entry, resource, binding)
@@ -777,6 +786,19 @@ def apply_infisical(root, project, *, create):
 
 
 
+def pending_legacy(execution, bindings, alias):
+    """Expose only fixed resource names, never binding contents or credentials."""
+    profiles = execution.get(alias, {})
+    pending = [profile for profile in sorted(QA_PROFILES)
+               if isinstance(profiles, dict) and isinstance(profiles.get(profile), dict)
+               and {"qa", "qa_signing"} <= set(profiles[profile])
+               and "repository_id" not in profiles[profile]]
+    binding = bindings.get(alias)
+    if isinstance(binding, dict) and "repository_id" not in binding:
+        pending.append("infisical")
+    return pending
+
+
 def local_status(root):
     """Enumerate only local configuration and sanitized observation."""
     from .github_operational import read_runtime
@@ -807,6 +829,10 @@ def local_status(root):
     except (OSError, ValueError, TypeError):
         bindings, reader_ok = None, False
     try:
+        _, execution = raw_config(state / SUPERVISED_EXECUTION, 65536, missing=True)
+    except (OSError, ValueError, TypeError):
+        execution = {}
+    try:
         _, drive = raw_config(state / "drive-delivery/binding.json", 16384, missing=True)
     except (OSError, ValueError):
         drive = {}
@@ -821,6 +847,7 @@ def local_status(root):
         projects={alias: {"repository": entry["repository"], "repository_id": entry["repository_id"],
                           "config": entry["config"], "grants": grants.get(alias, []),
                           "grants_readable": grants_readable, "infisical": bool(bindings and alias in bindings.bindings),
+                          "legacy_pending": pending_legacy(execution, bindings.bindings if bindings else {}, alias),
                           "resend_scopes": sum(alias in values for values in cfg["recipients"].values()) if cfg else 0}
                   for alias, entry in entries.items()},
     )

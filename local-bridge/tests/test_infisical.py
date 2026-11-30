@@ -161,6 +161,49 @@ def enrollment_policy():
             "public_path": "/build/public", "private_path": "/test"}
 
 
+
+class LegacyInfisicalVerification(unittest.TestCase):
+    def test_native_identity_and_exact_legacy_execution_without_secret_reads(self):
+        import hashlib
+        from project_os_bridge import local_enrollment as local
+        from project_os_bridge.execution import _environment
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            binding = config()
+            enroll(root, binding)
+            cloud = Cloud()
+            entry = {"repository_id": 42}
+            marker = reservation(ORG, 42)
+            cloud.project.update(slug=marker["slug"], description=creation_description(marker))
+            credential = root / "infisical-identities" / "reader.json"
+            original = credential.read_bytes()
+            def client(*args):
+                return InfisicalClient(*args, transport=cloud.transport)
+            with patch.object(local, "InfisicalClient", side_effect=client):
+                with patch.object(local, "legacy_history", side_effect=AssertionError("Native identity sufficient")):
+                    local.verify_legacy_infisical(root, None, "demo", entry, binding, lambda: None)
+                wrong = reservation(ORG, 43)
+                cloud.project.update(slug=wrong["slug"], description=creation_description(wrong))
+                with self.assertRaisesRegex(PermissionError, "LEGACY_INFISICAL_HISTORY_REQUIRED"):
+                    local.verify_legacy_infisical(root, None, "demo", entry, binding, lambda: None)
+                env = {"PATH": "/usr/bin:/bin"}
+                write_private(root / SUPERVISED_EXECUTION, {"demo": {"expo-test": {"toolchain": env}}})
+                digest = hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                identity = WorkspaceWSL._identity("demo:expo-test", _environment(env), digest)
+                with patch.object(local, "legacy_history", return_value=[{"repository_id": 42}]) as history:
+                    local.verify_legacy_infisical(root, None, "demo", entry, binding, lambda: None)
+                    history.assert_called_once_with(None, "demo", entry, "expo-test", execution=identity)
+                cloud.project["orgId"] = PROJECT
+                with self.assertRaises(InfisicalError):
+                    local.verify_legacy_infisical(root, None, "demo", entry, binding, lambda: None)
+            self.assertEqual(credential.read_bytes(), original)
+            self.assertTrue(any(path == "/api/v4/secrets" for _, path, _, _ in cloud.calls))
+            self.assertTrue(all(method == "GET" or path == "/api/v1/auth/universal-auth/login"
+                                for method, path, _, _ in cloud.calls))
+            self.assertFalse(any(params.get("viewSecretValue") == "true"
+                                 for _, _, params, _ in cloud.calls))
+
+
 class EnrollmentCloud(Cloud):
     def __init__(self):
         super().__init__()

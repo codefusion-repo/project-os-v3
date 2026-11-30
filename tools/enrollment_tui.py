@@ -634,7 +634,8 @@ class Enrollment:
             choice = self.ui.menu("Capacidades de " + alias, [
                 ("verify", "Verificar identidad y permisos guardados"),
                 ("repair", "Reparar asociación del alias"),
-                ("legacy", "Reconciliar binding legado QA o Infisical"),
+                *([("legacy", "Reconciliar binding legado QA o Infisical")]
+                  if entry.get("legacy_pending") else []),
                 ("enable", "Autorizar o reparar capacidades seleccionadas"),
                 ("revoke", "Revocar capacidades seleccionadas"),
                 ("resend", "Notificaciones internas Resend"),
@@ -659,11 +660,12 @@ class Enrollment:
             elif choice == "repair":
                 self.repair_binding(alias, entry)
             elif choice == "legacy":
+                labels = {"expo-apk-qa": "Firma y perfil Expo QA",
+                          "flutter-apk-qa": "Firma y perfil Flutter QA",
+                          "infisical": "Binding Infisical dev/QA"}
                 resource = self.ui.menu("Reconciliar binding legado", [
-                    ("expo-apk-qa", "Firma y perfil Expo QA"),
-                    ("flutter-apk-qa", "Firma y perfil Flutter QA"),
-                    ("infisical", "Binding Infisical dev/QA"),
-                    ("back", "Volver")])
+                    (key, labels[key]) for key in entry.get("legacy_pending", []) if key in labels
+                ] + [("back", "Volver")])
                 if resource not in (None, "back"):
                     self.action("Verificar y reconciliar binding existente",
                                 ["reconcile-legacy", alias, resource], [

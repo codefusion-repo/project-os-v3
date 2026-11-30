@@ -232,6 +232,20 @@ class Providers(unittest.TestCase):
         self.assertIn("Operación interrumpida", str(ui.shown))
 
 
+class LegacyMenu(unittest.TestCase):
+    def test_repair_option_only_visible_for_pending_bindings(self):
+        ui = RecordingUI()
+        ui.menu = Mock(return_value="back")
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        entry = {"grants": [], "infisical": False, "resend_scopes": 0, "legacy_pending": []}
+        flow.status = lambda: {"projects": {"demo": entry}}
+        flow.project_capabilities("demo")
+        self.assertNotIn("legacy", [key for key, _ in ui.menu.call_args.args[1]])
+        entry["legacy_pending"] = ["infisical"]
+        flow.project_capabilities("demo")
+        self.assertIn("legacy", [key for key, _ in ui.menu.call_args.args[1]])
+
+
 class LocalProjects(unittest.TestCase):
     def git_repo(self, root, name, remote=None):
         folder = root / name

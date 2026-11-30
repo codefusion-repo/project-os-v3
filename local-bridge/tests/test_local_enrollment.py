@@ -90,6 +90,50 @@ class EnrollmentTests(unittest.TestCase):
             self.assertEqual(enrollment.raw_config(path, 65536)[1], expected)
 
 
+    def test_pending_legacy_only_reports_existing_unbound_resources(self):
+        legacy = {"qa": {}, "qa_signing": {"package": "org.app"}}
+        execution = {"app": {"expo-apk-qa": legacy,
+                             "flutter-apk-qa": {**legacy, "repository_id": 42}}}
+        self.assertEqual(enrollment.pending_legacy(execution, {"app": {"project_id": "fixture"}}, "app"),
+                         ["expo-apk-qa", "infisical"])
+        self.assertEqual(enrollment.pending_legacy(execution, {}, "other"), [])
+        execution["app"]["expo-apk-qa"] = {**legacy, "repository_id": 42}
+        self.assertEqual(enrollment.pending_legacy(execution, {"app": {"repository_id": 42}}, "app"), [])
+
+    def test_verify_legacy_qa_reads_existing_identity_and_never_rotates_it(self):
+        from project_os_bridge import android_qa
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            directory = root / "qa-signing" / "42" / "identity"
+            for part in (directory.parent.parent, directory.parent, directory):
+                part.mkdir(mode=0o700)
+            for name, content in (("qa.p12", b"synthetic-key"),
+                                  ("password", b"a" * 64),
+                                  ("identity.json", json.dumps({"package": "org.app",
+                                      "certificate_sha256": "b" * 64}).encode())):
+                path = directory / name
+                path.touch(mode=0o600)
+                path.write_bytes(content)
+            original = {path.name: path.read_bytes() for path in directory.iterdir()}
+            tools = Mock()
+            tools.certificate.return_value = "b" * 64
+            receipt = {"repository_id": 42, "certificate_sha256": "b" * 64,
+                       "metadata": {"package": "org.app"}}
+            result = {"qa_finalization": {"state": "SUCCEEDED", "receipt": receipt}}
+            binding = {"qa": {}, "qa_signing": {"package": "org.app", "java_home": "/java",
+                                                "build_tools": "/sdk"}}
+            with (patch.object(android_qa, "AndroidQATools", return_value=tools),
+                  patch.object(enrollment, "legacy_history", return_value=[result])):
+                enrollment.verify_legacy_qa(root, None, "app", {"repository_id": 42},
+                                            "expo-apk-qa", binding)
+                tools.certificate.return_value = "c" * 64
+                with self.assertRaisesRegex(PermissionError, "LEGACY_QA_IDENTITY_MISMATCH"):
+                    enrollment.verify_legacy_qa(root, None, "app", {"repository_id": 42},
+                                                "expo-apk-qa", binding)
+                tools.generate.assert_not_called()
+            self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, original)
+
     def test_group_selection_is_idempotent_and_revocation_is_scoped(self):
         current = {"infisical_read"}
         selected = ["git-read", "codex-implement"]
