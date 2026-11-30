@@ -242,6 +242,26 @@ class ProductMenu(unittest.TestCase):
         flow.project_capabilities("demo")
         self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["permissions", "unregister", "back"])
 
+    def test_unavailable_bridge_is_not_reported_as_unconfigured(self):
+        flow = tui.Enrollment(selector, setup, ui=RecordingUI())
+        self.assertEqual(flow.bridge_state({"unavailable": True}), "No verificado")
+        self.assertEqual(flow.bridge_actions({"unavailable": True})[0][0], "diagnose-bridge")
+
+    def test_permission_revocation_retains_explicit_shared_groups(self):
+        ui = RecordingUI()
+        ui.menu = Mock(return_value=["prepare"])
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        flow.query = Mock(return_value={"prepare": ["workspace_prepare", "workspace_context"],
+                                       "dirty": ["workspace_prepare", "workspace_context", "workspace_dirty_context"]})
+        flow.action = Mock(return_value=True)
+        flow.status = Mock(return_value={})
+        entry = {"grants": ["workspace_prepare", "workspace_context", "workspace_dirty_context"],
+                 "resend_scopes": 0}
+        flow.choose_grants("demo", entry)
+        self.assertEqual(flow.action.call_args.args[1], ["project", "demo", "revoke", "dirty",
+                         "--retain", "prepare", "--expected", "workspace_context",
+                         "workspace_dirty_context", "workspace_prepare"])
+
     def test_bridge_controls_follow_observed_state(self):
         flow = tui.Enrollment(selector, setup, ui=RecordingUI())
         self.assertEqual([key for key, _ in flow.bridge_actions({})], ["configure-bridge"])

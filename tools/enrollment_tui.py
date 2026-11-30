@@ -63,6 +63,10 @@ class Terminal:
             event.app.exit(result=None)
 
         def rows():
+            for line in descriptions:
+                line = clean(line)
+                style = {"✓": "success", "●": "pending", "×": "error"}.get(line[:1], "hint")
+                yield "class:" + style, line + "\n"
             for row, (key, label) in enumerate(options):
                 if row == index:
                     yield "[SetCursorPosition]", ""
@@ -76,19 +80,17 @@ class Terminal:
 
         head = [("class:title", TITLE + "\n"), ("class:hint", SUBTITLE + "\n"),
                 ("class:rule", "─" * 52 + "\n"), ("", clean(title))]
-        styles = {"✓": "success", "●": "pending", "×": "error"}
         header = Window(FormattedTextControl(head), height=4, wrap_lines=False)
-        details = [("class:" + styles.get(line[:1], "hint"), clean(line))
-                   for line in list(descriptions)[:9]]
         instructions = "↑ ↓ mover   Espacio marcar   Enter aplicar   Esc volver" if multiple else "↑ ↓ mover   Enter elegir   Esc volver"
         body = Window(FormattedTextControl(lambda: list(rows()), focusable=True), wrap_lines=True, always_hide_cursor=True)
-        panels = [header]
-        if details:
-            panels.append(Window(FormattedTextControl(
-                [(style, line + "\n") for style, line in details]), height=lambda: min(len(details), max(1, self.terminal_rows() - 8)), wrap_lines=True))
-        panels.extend((body, Window(FormattedTextControl([("class:hint", instructions)]), height=1, wrap_lines=False)))
+        panels = [header, body, Window(FormattedTextControl([("class:hint", instructions)]),
+                                       height=lambda: 2 if self.terminal_columns() < 64 else 1, wrap_lines=True)]
         return Application(layout=Layout(HSplit(panels), focused_element=body),
                            key_bindings=keys, style=STYLE, full_screen=True).run()
+
+    def terminal_columns(self):
+        from shutil import get_terminal_size
+        return get_terminal_size().columns
 
     def terminal_rows(self):
         from shutil import get_terminal_size
@@ -119,7 +121,7 @@ class Terminal:
 
 
 def state_row(name, state):
-    icon = "×" if state in {"Incompatible", "Error", "No verificado"} else ("✓" if state in {"Verificado", "Disponible", "Activo", "Configurado"} else "●")
+    icon = "×" if state in {"Incompatible", "Error", "No verificado", "Sesión no verificada"} else ("✓" if state in {"Verificado", "Disponible", "Activo", "Configurado", "Sesión verificada", "Identidad verificada"} else "●")
     return f"{icon} {name:<32} {state}"
 
 
@@ -137,9 +139,12 @@ class Enrollment:
 
     def status(self):
         python = self.providers.bridge_runtime(self.root)
-        if not python or not self.instance.is_dir():
+        if not self.instance.exists():
             return {}
-        return self.providers.bridge_query(python, self.instance, "status") or {}
+        if not python:
+            return {"unavailable": True}
+        result = self.providers.bridge_query(python, self.instance, "status")
+        return result if isinstance(result, dict) else {"unavailable": True}
 
     def query(self, *args):
         python = self.providers.bridge_runtime(self.root)
@@ -168,6 +173,8 @@ class Enrollment:
         return True
 
     def bridge_state(self, status):
+        if status.get("unavailable"):
+            return "No verificado"
         if not status.get("prepared"):
             return "Sin configurar"
         service = status["service"]
@@ -180,13 +187,20 @@ class Enrollment:
         observed = {}
         for name, config in self.providers.NATIVE.items():
             state = self.providers.native_detect(config)
+            if state == "Instalado" and "verify" in config:
+                ok = self.providers.probe(list(config["verify"]), cwd=self.root)[0] == 0
+                state = ("Identidad verificada" if name == "Git" else "Sesión verificada") if ok else "Sesión no verificada"
             observed[name] = state
         observed.update({
             "Local Bridge": self.bridge_state(status),
-            "Infisical": "Configurado" if status.get("infisical", {}).get("policy") else "Sin configurar",
+            "Infisical": ("Configurado" if status.get("infisical", {}).get("reader_configured")
+                          else "Pendiente" if status.get("infisical", {}).get("policy") else "Sin configurar"),
             "Resend": "Configurado" if status.get("resend", {}).get("configured") else "Sin configurar",
             "Google Drive": "Configurado" if status.get("drive", {}).get("configured") else "Sin configurar",
         })
+        if status.get("unavailable"):
+            for name in ("Infisical", "Resend", "Google Drive"):
+                observed[name] = "No verificado"
         return observed
 
     def environment(self, status):
@@ -194,7 +208,9 @@ class Enrollment:
                 state_row("Systemd", "Disponible" if Path("/run/systemd/system").is_dir() else "No verificado"),
                 state_row("Python", ".".join(map(str, sys.version_info[:3]))),
                 state_row("prompt_toolkit", "Disponible"),
-                state_row("Local Bridge", self.bridge_state(status))]
+                state_row("Local Bridge", self.bridge_state(status)),
+                state_row("HTTPS local", status.get("local_https", "No verificado")),
+                "Jobs activos: " + str(status.get("active_jobs", "no verificado"))]
 
     def bridge_actions(self, status):
         state = self.bridge_state(status)
@@ -208,6 +224,8 @@ class Enrollment:
                     ("diagnose-bridge", "Diagnosticar Local Bridge — Consultar estado")]
         if state == "En transición":
             return [("diagnose-bridge", "Consultar progreso del Bridge — Ver estado actual")]
+        if state == "No verificado":
+            return [("diagnose-bridge", "Diagnosticar Local Bridge — Consultar estado no confirmado")]
         return [("configure-bridge", "Configurar Local Bridge — Preparar acceso remoto")]
 
     def run(self):
@@ -433,13 +451,22 @@ class Enrollment:
             ("back", "Volver")], descriptions=rows)
         if choice == "refresh":
             fresh = self.status()
-            self.ui.show("Diagnóstico", self.environment(fresh))
+            self.ui.show("Diagnóstico", self.environment(fresh) +
+                         [state_row(name, state) for name, state in self.integration_states(fresh).items()])
         elif choice == "details":
             self.ui.show("Detalles técnicos", [state_row(name, state) for name, state in states.items()])
 
     def update(self):
-        if self.ui.confirm("Revisar actualización central", ["Ejecuta install.sh sobre main con verificación del origen y avance limpio.",
-                 "El mantenimiento Bridge se ejecuta por su ciclo de vida revisado y separado."]):
+        status = self.status()
+        if status.get("prepared") or status.get("unavailable") or (self.root / "local-bridge/.venv").exists():
+            self.ui.show("Actualización", [
+                "Runtime instalado: " + status.get("revision", "no verificado"),
+                "Dependencia TUI: disponible",
+                "Solicita actualización central en Browser: valida main, CI y wheel; actualiza Bridge y TUI juntos.",
+                "No avances el checkout por separado."])
+            return
+        if self.ui.confirm("Revisar actualización central", ["Consulta main y prepara metodología, launcher y TUI.",
+                 "Todavía no hay runtime Bridge instalado."]):
             if self.providers.execute(["sh", str(self.root / "install.sh")]):
                 self.ui.show("Actualización", ["El instalador no confirmó la actualización."])
             else:
@@ -549,7 +576,13 @@ class Enrollment:
             choices = []
             config = self.selector.project_preferences(root)
             if host == root:
-                choices.append(("enroll", "Administrar proyecto — Incorporar o consultar permisos"))
+                status = self.status()
+                aliases = [alias for alias, entry in status.get("projects", {}).items()
+                           if Path(entry["config"]).parent.parent == root]
+                if len(aliases) == 1:
+                    self.project_capabilities(aliases[0])
+                    return
+                choices.append(("enroll", "Incorporar proyecto — Verificar identidad y configurar permisos"))
             elif config:
                 choices += [(repo, "Abrir checkout · " + repo) for repo in config.get("checkouts", {})]
             choices.append(("back", "Volver"))
@@ -570,12 +603,14 @@ class Enrollment:
         revision = self.selector.SOURCE_VERSION
         if not revision:
             self.ui.show("Adopción", ["Falta una revisión central verificable."])
-            return
+            return False
         if self.ui.confirm("Preparar adopción local", [revision, "Conserva reglas y prepara un diff de AGENTS.md y .gitignore."]):
             self.ui.progress("Comprobando objetos Git y referencia canónica…")
             changed = self.local.adopt_checkout(root, self.root, revision)
             self.ui.show("Adopción local", [("Revisa el diff de " + ", ".join(changed)) if changed
                          else "El bootstrap y la exclusión están presentes.", "SHA de metodología: " + revision])
+            return True
+        return False
 
     def enroll(self, root):
         status = self.status()
@@ -591,7 +626,8 @@ class Enrollment:
         if aliases:
             self.project_capabilities(aliases[0])
             return
-        self.adopt(root)
+        if not self.adopt(root):
+            return
         ident = self.query("identity", repository)
         if type(ident) is not int or ident <= 0:
             self.ui.show("Identidad pendiente", ["Verifica acceso de lectura al repositorio con la credencial dedicada del Bridge.",
@@ -666,8 +702,18 @@ class Enrollment:
         active = {key for key, ops in capabilities.items() if set(ops) <= granted}
         if entry["resend_scopes"]:
             active.add("notifications")
-        options = [(key, labels.get(key, key) + " — " +
-                    ("Autoriza el perfil registrado" if key not in labels else "Permiso sobre este proyecto"))
+        purposes = {"prepare": "Leer contexto y preparar el checkout", "git-read": "Consultar rama y estado local",
+                    "git-fetch": "Descargar referencias remotas", "dirty": "Consultar cambios sin commit",
+                    "changes": "Aplicar cambios tipados autorizados", "infisical-enroll": "Enrolar y usar secretos sin exponerlos",
+                    "infisical-create": "Autorizar reserva dev/QA", "infisical-read": "Consultar carpetas y metadata",
+                    "infisical-write": "Autorizar escritura de valores públicos", "drive-delivery": "Entregar APK al propietario",
+                    "codex-implement": "Delegar cambios al agente local"}
+        profiles = {"flutter-analyze": "Testing · Flutter analyze", "flutter-test": "Testing · Flutter test",
+                    "expo-typecheck": "Testing · Expo typecheck", "expo-test": "Testing · Expo test",
+                    "flutter-apk-debug": "Compilar APK debug Flutter", "expo-apk-debug": "Compilar APK debug Expo",
+                    "flutter-apk-qa": "Compilación QA · Flutter", "expo-apk-qa": "Compilación QA · Expo"}
+        options = [(key, labels.get(key, profiles.get(key, key)) + " — " +
+                    purposes.get(key, "Ejecutar este perfil registrado sobre el proyecto"))
                    for key in capabilities]
         options.append(("notifications", "Notificaciones — Recibir resultados internos de Jobs"))
         selected = self.ui.menu("Permisos de " + alias, options, multiple=True, selected=active,
@@ -678,21 +724,23 @@ class Enrollment:
         selected = set(selected)
         remove = sorted((active - selected) - {"notifications"})
         add = sorted((selected - active) - {"notifications"})
-        if "prepare" in remove and any("workspace_prepare" in capabilities[key]
-                                      for key in selected if key in capabilities):
-            self.ui.show("Permisos", ["Conserva Contexto del repositorio para las capacidades dependientes."])
-            return
-        if remove and not self.action("Revocar permisos", ["project", alias, "revoke", *remove], remove):
-            return
+        if remove:
+            retained = sorted((active & selected) - {"notifications"})
+            args = ["project", alias, "revoke", *remove, "--retain", *retained,
+                    "--expected", *sorted(granted)]
+            if not self.action("Revocar permisos", args, [
+                "Retirar: " + ", ".join(labels.get(key, key) for key in remove),
+                "Conservar: " + ", ".join(labels.get(key, key) for key in retained)]):
+                return
         if add:
             self.action("Autorizar permisos", ["project", alias, "enable", *add], add)
         if ("notifications" in active) != ("notifications" in selected):
             self.action("Notificaciones internas", ["resend", alias,
                         "enable" if "notifications" in selected else "revoke"],
                         ["Configura únicamente el destinatario interno de este proyecto."])
-        if "infisical-create" in add:
-            fresh = self.status().get("projects", {}).get(alias, {})
-            if "infisical_create" in fresh.get("grants", []):
+        fresh = self.status().get("projects", {}).get(alias, {})
+        if ("infisical-create" in selected or "infisical-enroll" in selected) and not fresh.get("infisical"):
+            if set(fresh.get("grants", [])) & {"infisical_create", "infisical_enroll"}:
                 self.infisical_project(alias, fresh)
         self.ui.show("Permisos", ["Consulta el estado actualizado del proyecto; los requisitos pendientes permanecen bloqueados."])
 

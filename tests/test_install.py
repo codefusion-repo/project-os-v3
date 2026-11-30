@@ -57,6 +57,26 @@ def transport(root):
 
 
 class Installer(unittest.TestCase):
+    def test_prepare_current_installs_ui_without_fetch_or_advancing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            kit = install_fixture(root)
+            wheels = root / "wheels"
+            wheels.mkdir()
+            wheel(wheels)
+            env = dict(os.environ, HOME=str(root), PIP_NO_INDEX="1", PIP_FIND_LINKS=wheels.as_uri())
+            sha = subprocess.check_output(["git", "-C", str(kit), "rev-parse", "HEAD"], text=True).strip()
+            result = subprocess.run([str(kit / "install.sh"), "--prepare-current", "f" * 40],
+                                    env=env, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((root / ".local/bin/project-os-v3").exists())
+            result = subprocess.run([str(kit / "install.sh"), "--prepare-current", sha],
+                                    env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((root / ".local/bin/project-os-v3").exists())
+            self.assertEqual(subprocess.check_output(["git", "-C", str(kit), "rev-parse", "HEAD"],
+                                                    text=True).strip(), sha)
+
     def test_unexpected_origin_and_unsafe_bin_are_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

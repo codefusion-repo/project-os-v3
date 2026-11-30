@@ -13,6 +13,12 @@ if [ "${1-}" != '--project-os-internal' ]; then
 fi
 KIT_DIR=$2
 shift 2
+PREPARE_CURRENT=no
+if [ "${1-}" = '--prepare-current' ]; then
+    PREPARE_CURRENT=yes
+    shift
+    [ "$#" -eq 1 ] || exit 1
+fi
 REVIEWED=${1-}
 MODE=${2-}
 [ "$#" -le 2 ] || exit 1
@@ -99,12 +105,27 @@ fi
 # Only the canonical main branch is an update source. Never merge local work.
 [ "$(git -C "$KIT_DIR" rev-parse --show-toplevel 2>/dev/null || :)" = "$KIT_DIR" ] || { printf '%s\n' 'La instalación central debe ser un checkout Git completo.' >&2; exit 1; }
 [ "$(git -C "$KIT_DIR" config --local --get remote.origin.url || :)" = 'https://github.com/codefusion-repo/project-os-v3.git' ] || { printf '%s\n' 'Origen no esperado; se conserva la instalación.' >&2; exit 1; }
-[ "$(git -C "$KIT_DIR" symbolic-ref --quiet --short HEAD || :)" = main ] || { printf '%s\n' 'La instalación central debe estar en main.' >&2; exit 1; }
+if [ "$PREPARE_CURRENT" = no ]; then
+    [ "$(git -C "$KIT_DIR" symbolic-ref --quiet --short HEAD || :)" = main ] || { printf '%s\n' 'La instalación central debe estar en main.' >&2; exit 1; }
+fi
 CHANGES=$(git -C "$KIT_DIR" status --porcelain --untracked-files=normal) || { printf '%s\n' 'No se pudo comprobar el checkout; se conserva.' >&2; exit 1; }
 [ -z "$CHANGES" ] || { printf '%s\n' 'Hay cambios locales; consérvalos y usa un checkout central limpio.' >&2; exit 1; }
-git -C "$KIT_DIR" fetch --no-tags origin main || { printf '%s\n' 'No se pudo consultar main; se conserva la instalación anterior.' >&2; exit 1; }
-TARGET=$(git -C "$KIT_DIR" rev-parse --verify 'FETCH_HEAD^{commit}')
-[ -z "$REVIEWED" ] || [ "$TARGET" = "$REVIEWED" ] || { echo 'main cambió respecto al SHA revisado; instalación anterior conservada.' >&2; exit 1; }
+if [ "$PREPARE_CURRENT" = yes ]; then
+    # The maintenance coordinator already checked canonical main, CI and SHA.
+    # Prepare only the UI for that exact checkout; never fetch or move HEAD.
+    TARGET=$(git -C "$KIT_DIR" rev-parse --verify HEAD)
+    [ -n "$REVIEWED" ] && [ "$TARGET" = "$REVIEWED" ] || { echo 'HEAD no coincide con SHA revisado.' >&2; exit 1; }
+else
+    git -C "$KIT_DIR" fetch --no-tags origin main || { printf '%s\n' 'No se pudo consultar main; se conserva la instalación anterior.' >&2; exit 1; }
+    TARGET=$(git -C "$KIT_DIR" rev-parse --verify 'FETCH_HEAD^{commit}')
+    [ -z "$REVIEWED" ] || [ "$TARGET" = "$REVIEWED" ] || { echo 'main cambió respecto al SHA revisado; instalación anterior conservada.' >&2; exit 1; }
+    if [ -e "$KIT_DIR/local-bridge/.venv" ] || [ -L "$KIT_DIR/local-bridge/.venv" ]; then
+        [ "$(git -C "$KIT_DIR" rev-parse HEAD)" = "$TARGET" ] || {
+            echo 'Actualiza la instalación completa mediante maintenance_update autorizado desde Browser.' >&2
+            exit 1
+        }
+    fi
+fi
 git -C "$KIT_DIR" merge-base --is-ancestor HEAD "$TARGET" || { printf '%s\n' 'main no avanza limpiamente; se conserva la instalación anterior.' >&2; exit 1; }
 # Prepare the required UI runtime before advancing the checkout. A dependency
 # failure must leave a previously working launcher and revision intact.
@@ -132,7 +153,7 @@ with open(sys.argv[1], 'w', encoding='utf-8') as f:
 PY
 chmod 700 "$TEMP_LAUNCHER"
 # Prepare both prerequisites before exposing the new selector to the old launcher.
-if ! git -C "$KIT_DIR" merge --ff-only --no-overwrite-ignore "$TARGET"; then
+if [ "$PREPARE_CURRENT" = no ] && ! git -C "$KIT_DIR" merge --ff-only --no-overwrite-ignore "$TARGET"; then
     rm -- "$TEMP_LAUNCHER"
     printf '%s\n' 'No se pudo actualizar; revisa el checkout central.' >&2
     exit 1

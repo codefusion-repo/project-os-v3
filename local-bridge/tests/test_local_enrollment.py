@@ -27,6 +27,34 @@ class EnrollmentTests(unittest.TestCase):
         self.assertNotIn("codex-implement", after)
         self.assertEqual(enrollment.change_grants(after, ["prepare"], False), current)
 
+    def test_lifecycle_refuses_busy_jobs_before_stopping(self):
+        from project_os_bridge import lifecycle, maintenance, worker
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            jobs = Jobs(state, Policy([]))
+            @contextmanager
+            def lock(*_):
+                yield
+            controller = Mock()
+            controller.current.return_value = None
+            controller.locked.side_effect = lock
+            controller.idle_jobs.side_effect = RuntimeError("Pending jobs")
+            service = {"linked": True, "active": "active", "pending_job": False}
+            with (patch.object(enrollment, "prepared_unit", return_value=root / "unit"),
+                  patch.object(enrollment, "exclusive_lifecycle", lock),
+                  patch.object(enrollment, "snapshot", return_value=service),
+                  patch.object(enrollment, "require_no_installation"),
+                  patch.object(maintenance, "Maintenance", return_value=controller),
+                  patch.object(worker, "exclusive_worker", lock),
+                  patch.object(lifecycle, "operate") as operate):
+                for action in ("stop", "restart"):
+                    with self.assertRaisesRegex(RuntimeError, "Pending jobs"):
+                        enrollment.service_operation(root, action)
+                operate.assert_not_called()
+
     def test_codex_toolchain_is_configured_without_project_registry(self):
         with tempfile.TemporaryDirectory() as path:
             root = Path(path)

@@ -92,12 +92,14 @@ def service_operation(root, action):
     from .maintenance import Maintenance
     from .worker import exclusive_worker
     unit = prepared_unit(root)
-    with exclusive_lifecycle():
+    if action not in {"start", "stop", "restart"}:
+        raise ValueError("INVALID_SERVICE_OPERATION")
+    maintenance = Maintenance(root, Path(sys.executable).parent.parent.parent.parent)
+    with exclusive_lifecycle(), maintenance.locked():
         require_no_installation(Path(sys.executable))
         before = snapshot(unit)
         if before["pending_job"] or before["active"] in {"activating", "deactivating"}:
             raise RuntimeError("BRIDGE_LIFECYCLE_BUSY")
-        maintenance = Maintenance(root, Path(sys.executable).parent.parent.parent.parent)
         record = maintenance.current()
         if record and record["state"] not in {"SUCCEEDED", "BLOCKED"}:
             raise RuntimeError("BRIDGE_MAINTENANCE_BUSY")
@@ -278,7 +280,7 @@ def configure_codex_toolchain(root):
         return write_private(path, raw, data)
 
 
-def project_change(root, alias, selected, enabled):
+def project_change(root, alias, selected, enabled, *, retain=(), expected=None):
     with local_change(root) as state:
         entries = registry_entries(root / "service/runtime.json")
         entry = entries.get(alias)
@@ -294,7 +296,16 @@ def project_change(root, alias, selected, enabled):
         raw, data = raw_config(path, 65536, missing=True)
         validate_grants(data)
         current = set(data.get(alias, []))
+        if expected is not None and current != set(expected):
+            raise PermissionError("PROJECT_PERMISSIONS_CHANGED")
+        if set(selected) & set(retain) or (retain and enabled):
+            raise ValueError("INVALID_PERMISSION_SELECTION")
         updated = change_grants(current, selected, enabled)
+        # Preserve shared prerequisites only if they already existed and the
+        # user explicitly retained a group; never grant through revocation.
+        if retain:
+            shared = set().union(*(GROUPS[name] for name in retain))
+            updated |= current & shared
         changed = False
         if enabled:
             if any(name.startswith("infisical-") for name in selected):
@@ -658,6 +669,20 @@ def local_status(root):
         return result
     unit = prepared_unit(root)
     result.update(prepared=True, service=snapshot(unit))
+    result["local_https"] = "No verificado"
+    if result["service"]["active"] == "active":
+        try:
+            require_https(root, state)
+            result["local_https"] = "Verificado"
+        except (OSError, ValueError, RuntimeError):
+            pass
+    try:
+        jobs = Jobs(state, Policy([]), read_only=True)
+        with jobs.transaction() as conn:
+            result["active_jobs"] = conn.execute(
+                "SELECT count(*) FROM jobs WHERE state IN ('QUEUED','RUNNING')").fetchone()[0]
+    except (OSError, ValueError, sqlite3.Error):
+        result["active_jobs"] = "no verificado"
     runtime = root / "service/runtime.json"
     entries = registry_entries(runtime) if "github_projects" in read_runtime(runtime) else {}
     try:
@@ -778,6 +803,8 @@ def main():
     grants.add_argument("alias")
     grants.add_argument("mode", choices=("enable", "revoke"))
     grants.add_argument("groups", nargs="+", choices=tuple(GROUPS))
+    grants.add_argument("--retain", nargs="*", choices=tuple(GROUPS), default=())
+    grants.add_argument("--expected", nargs="*", choices=tuple(sorted(WORKSPACE_OPS)))
     mail = commands.add_parser("resend")
     mail.add_argument("project")
     mail.add_argument("mode", choices=("enable", "revoke", "configure"))
@@ -838,7 +865,8 @@ def main():
                 if any("pendiente" in outcome for outcome in outcomes.values()):
                     raise SystemExit(1)
                 return
-            changed = project_change(root, args.alias, args.groups, False)
+            changed = project_change(root, args.alias, args.groups, False,
+                                     retain=args.retain, expected=args.expected)
         elif action == "resend":
             changed = configure_resend(root, args.project, enabled, configure_only=args.mode == "configure")
         elif action == "codex-toolchain":
