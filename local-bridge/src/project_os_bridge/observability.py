@@ -72,7 +72,7 @@ def list_authorized(jobs, actor, access, check, *, project=None, resource=None,
         jobs.policy.require(actor, "read", row["resource"])
         request = access(row["id"])
         alias = request.get("project") if isinstance(request, dict) else None
-        operation = request.get("profile") if isinstance(request, dict) else row["workflow"]
+        operation = request.get("profile", row["workflow"]) if isinstance(request, dict) else row["workflow"]
         if alias != row["project"] or operation != row["operation"]:
             raise PermissionError("DENIED")
     check()

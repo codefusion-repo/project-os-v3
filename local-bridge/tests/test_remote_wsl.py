@@ -13,6 +13,7 @@ from project_os_bridge.diagnostics import Diagnostics
 from project_os_bridge.github_operational import CONFIG_DIR, FLAG, registry_entries
 from project_os_bridge.maintenance import Maintenance
 from project_os_bridge.notifications import NotificationSender, config, receipt_key
+from project_os_bridge.observability import list_authorized
 from project_os_bridge.remote_wsl import MANIFEST, RESOURCE, SCRIPT, WORKFLOW, read_manifest
 from project_os_bridge.worker import WorkerBusy, exclusive_worker, run_pending
 from project_os_bridge.workspace_jobs import SUPERVISED_GRANTS, SupervisedWorkspacePolicy
@@ -165,6 +166,36 @@ class RemoteWSLTests(unittest.TestCase):
         self.assertNotEqual(repeat, job_id)
         self.run_worker()
         self.assertEqual(self.jobs.get(ACTOR, repeat)["state"], "SUCCEEDED")
+
+    def test_list_administrative_job_without_execution_profile(self):
+        job_id = self.submit()
+        self.run_worker()
+        before = self.jobs.evidence(ACTOR, job_id)
+        self.assertEqual(before["state"], "SUCCEEDED")
+
+        def access(ident):
+            return self.admin.access_job(self.jobs, ACTOR, ident)
+
+        for filters in ({}, {"resource": RESOURCE}, {"project": PROJECT},
+                        {"resource": RESOURCE, "project": PROJECT, "state": "SUCCEEDED"}):
+            page = list_authorized(self.jobs, ACTOR, access, lambda: None, **filters)
+            self.assertEqual(len(page["jobs"]), 1)
+            row = page["jobs"][0]
+            self.assertEqual((row["id"], row["project"], row["operation"], row["state"]),
+                             (job_id, PROJECT, WORKFLOW, "SUCCEEDED"))
+            self.assertIsNone(page["next_cursor"])
+        self.assertEqual(before, self.jobs.evidence(ACTOR, job_id))
+
+        # A grant revoked between selection and final revalidation must
+        # still abort the page; never replace the check with cached access.
+        original = access(job_id)
+        with self.assertRaises(PermissionError):
+            list_authorized(self.jobs, ACTOR,
+                            Mock(side_effect=[original, PermissionError("DENIED")]),
+                            lambda: None, resource=RESOURCE)
+        write_private(self.state / SUPERVISED_GRANTS, {"other": ["workspace_prepare"]})
+        self.assertEqual(list_authorized(self.jobs, ACTOR, access, lambda: None,
+                                         resource=RESOURCE)["jobs"], [])
 
     def test_digest_target_and_no_privilege_escalation(self):
         for target in ("unknown", "/tmp/x", "Demo;id"):
