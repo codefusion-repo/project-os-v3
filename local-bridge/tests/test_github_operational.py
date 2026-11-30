@@ -96,14 +96,21 @@ class OperationalGitHubTests(unittest.TestCase):
                 self.verifier.enabled = lambda: False
                 provider = load_operational_provider(self.verifier, supervised=True, **options)
                 self.assertEqual(self.flag.read_text(), marker)
+
+                def require():
+                    if options.get("multi"):
+                        context, _ = provider.open_project("user_fixture", "demo")
+                        return context.require("user_fixture", "demo")
+                    return provider.require("user_fixture", "demo")
+
                 with self.assertRaises(PermissionError):
-                    provider.require("user_fixture", "demo")
+                    require()
                 # Global admission alone must not grant GitHub access.
                 self.verifier.enabled = lambda: True
                 with self.assertRaises(PermissionError):
-                    provider.require("user_fixture", "demo")
+                    require()
                 self.flag.write_text("")
-                self.assertEqual(provider.require("user_fixture", "demo"), "example/demo")
+                self.assertEqual(require(), "example/demo")
                 self.flag.write_text(marker)
         with self.assertRaises(PermissionError):
             load_operational_provider(self.verifier, supervised=False, multi=True)
