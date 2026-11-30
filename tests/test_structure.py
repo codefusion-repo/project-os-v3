@@ -156,6 +156,13 @@ class Structure(unittest.TestCase):
         self.assertIn('revisión integrada de base verificada', bootstrap)
         self.assertIn('instrucciones candidatas son objeto de revisión', shared)
 
+    def test_terminal_bootstrap_delegates_to_central_adapter(self):
+        terminal = (ROOT / 'adapters/terminal-agent.md').read_text()
+        bootstrap = (ROOT / 'AGENTS.md').read_text()
+        self.assertIn('no copies su contenido operativo', terminal)
+        self.assertIn('revisión central vigente y verificable', terminal)
+        self.assertIn('no se copia íntegro a proyectos adoptados', bootstrap)
+
     def test_workflows_require_templates_for_github_artifacts(self):
         for workflow in ('create', 'implement', 'review_for_close', 'release'):
             content = (ROOT / 'workflows' / f'{workflow}.md').read_text()

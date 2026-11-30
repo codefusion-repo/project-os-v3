@@ -45,7 +45,7 @@ Desde raíz del checkout Git del proyecto (no del kit central), sustituye los ej
     project-os-v3 --project "$PWD" --adopt
     find .project-os/prompts -maxdepth 1 -type f -name 'project-os-prompt-*.md' -print
 
-$PWD es la ruta actual. El wizard prepara preferencias privadas y un encargo; entrega el prompt a un agente terminal autorizado para adaptar AGENTS.md y .gitignore, validar y publicar el cambio autorizado. No copia kit ni ejecuta la adopción. Después comprueba:
+$PWD es la ruta actual. El wizard prepara preferencias privadas y un encargo; entrega el prompt a un agente terminal autorizado para adaptar AGENTS.md y .gitignore, validar y publicar el cambio autorizado. No copia kit ni ejecuta la adopción. AGENTS.md conserva un bootstrap mínimo que referencia PROJECT_OS.md y adapters/terminal-agent.md centrales, más las reglas técnicas propias; no una copia del adapter ni un SHA fijado por proyecto. Después comprueba:
 
     git status --short
     git diff -- AGENTS.md .gitignore
