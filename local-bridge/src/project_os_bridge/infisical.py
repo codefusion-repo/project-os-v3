@@ -137,8 +137,7 @@ def validate_binding(data):
 
 def reservation(organization_id, repository_id):
     marker = uuid.uuid5(uuid.UUID(organization_id), f"project-os-dev-qa:{repository_id}")
-    return {"slug": "project-os-" + marker.hex, "name": f"Project OS dev/QA {repository_id}",
-            "registration": str(marker)}
+    return {"slug": "project-os-" + marker.hex, "registration": str(marker)}
 
 
 def validate_enrollment(data):
@@ -262,8 +261,11 @@ class InfisicalClient:
             raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
         if "repository_id" in config:
             new = reservation(config["organization_id"], config["repository_id"])
-        if new is not None and (entry.get("slug") != new["slug"] or entry.get("name") != new["name"]
-                                or entry.get("description") != creation_description(new)):
+        # Dynamic reservations use stable repository identity, not the mutable display name.
+        # Explicit legacy reservations retain their original name check.
+        if new is not None and (entry.get("slug") != new["slug"]
+                                or entry.get("description") != creation_description(new)
+                                or ("repository_id" not in config and entry.get("name") != new["name"])):
             raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
         environments = entry.get("environments")
         if not isinstance(environments, list):
@@ -584,7 +586,16 @@ class InfisicalBindings:
         if "public_path" not in data:
             data.pop("writer", None)
         data["profiles"] = {profile: [] for profile in sorted(profiles)}
-        data["new_project"] = reservation(policy["organization_id"], repository_id)
+        entry = self.entries.get(project, {})
+        repository = entry.get("repository")
+        if (entry.get("repository_id") != repository_id or not isinstance(repository, str)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)):
+            raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
+        # Use the verified repository name, not the caller's alias; keep the existing
+        # 64-character display-name limit without changing the stable slug or marker.
+        data["repository_id"] = repository_id
+        data["new_project"] = {**reservation(policy["organization_id"], repository_id),
+                               "name": repository.rsplit("/", 1)[1][:61] + " QA"}
 
         def current(*, verify=False):
             check()
