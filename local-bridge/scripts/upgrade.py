@@ -40,7 +40,7 @@ OPT_INS = ("allow-authenticated-probe", "allow-operational-diagnostics", "allow-
 INSTALL_STAGES = ("installer_preflight", "installer_venv", "installer_source", "installer_bootstrap",
                   "installer_download", "installer_dependencies", "installer_wheel_build",
                   "installer_wheel_verify", "installer_project_install", "installer_regressions",
-                  "installer_receipt")
+                  "installer_receipt", "installer_smoke")
 
 
 class InstallFailure(RuntimeError):

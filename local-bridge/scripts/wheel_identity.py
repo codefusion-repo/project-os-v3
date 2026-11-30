@@ -1,4 +1,4 @@
-"""Require byte-identical wheels from independently prepared source trees."""
+"""Identify a wheel or compare two independently built wheels."""
 import hashlib
 from pathlib import Path
 import sys
@@ -22,4 +22,8 @@ def compare(first, second):
 
 
 if __name__ == "__main__":
-    print("PROJECT_WHEEL_REPRODUCIBLE", *compare(Path(sys.argv[1]), Path(sys.argv[2])))
+    directories = [Path(arg) for arg in sys.argv[1:]]
+    if len(directories) == 1:
+        print("PROJECT_WHEEL_IDENTITY", *identity(*directories))
+    else:
+        print("PROJECT_WHEEL_REPRODUCIBLE", *compare(*directories))

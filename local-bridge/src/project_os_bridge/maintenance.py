@@ -48,7 +48,7 @@ COORDINATOR_STEPS = frozenset({
     "installer_launch", "installer_preflight", "installer_venv", "installer_source",
     "installer_bootstrap", "installer_download", "installer_dependencies", "installer_wheel_build",
     "installer_wheel_verify", "installer_project_install", "installer_regressions", "installer_receipt",
-    "candidate_validation",
+    "installer_smoke", "candidate_validation",
 })
 DIAGNOSTIC_STEPS = COORDINATOR_STEPS | frozenset({
     "admission", "lifecycle", "idle_jobs", "checkout", "install_guard", "runtime_profile",
@@ -679,7 +679,8 @@ class Maintenance:
                     raise ValueError("Main moved")
             with diagnostic_step("git_ancestry"):
                 git(self.kit, "merge-base", "--is-ancestor", head, target)
-                git(self.kit, "merge-base", "--is-ancestor", req["expected_sha"], target)
+                if head != req["expected_sha"]:
+                    git(self.kit, "merge-base", "--is-ancestor", req["expected_sha"], target)
             with diagnostic_step("rollback_identity"):
                 if os.path.lexists(self.venv.parent / ".venv-install.rollback"):
                     tx = self.rollback_tx()

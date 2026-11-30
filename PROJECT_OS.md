@@ -28,6 +28,8 @@ Prioriza la solución más simple que satisfaga el outcome, los criterios de ace
 
 **Reutilización de recursos:** trabaja sobre el checkout existente mediante ramas Git. No crees copias, clones ni worktrees adicionales, ni descargues SDKs, herramientas o dependencias innecesariamente. Reutiliza los recursos instalados y sus caches. Si falta un recurso indispensable, informa la necesidad concreta antes de incorporarlo. Conserva los cambios ajenos y los mecanismos ya existentes de snapshots de Jobs, artefactos autorizados y rollback; no los dupliques. Git fetch/push ordinarios forman parte del trabajo con ramas. No borres recursos ajenos ni agregues infraestructura.
 
+Ante una validación que provoca fricción operativa, primero evaluar si es necesaria, antes de construir otro mecanismo para satisfacerla.
+
 ## Selección y composición de skills
 
 Aplica [repo-context](skills/repo-context/SKILL.md) en tareas con repositorio y [github-traceability](skills/github-traceability/SKILL.md) según su contrato, incluso sin selector. Cárgalas una vez y añade solo las necesarias: [implement-change](skills/implement-change/SKILL.md) para cambios acotados; [rapid-prototype](skills/rapid-prototype/SKILL.md) para hipótesis y slice vertical; [debug](skills/debug/SKILL.md) para reproducción y causa; [testing](skills/testing/SKILL.md) para pruebas y regresiones; [code-review](skills/code-review/SKILL.md) para findings; [security-review](skills/security-review/SKILL.md) para riesgos; [documentation](skills/documentation/SKILL.md) para contratos y guías útiles. Una skill solicitada explícitamente se incorpora, sin ampliar permisos. Combina técnicas sin duplicar pasos ni construir un grafo de aprobaciones.

@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 # Fixed stage exit codes consumed by upgrade.py. The coordinator discards
-# worker stdout/stderr, including pip and test output.
+# worker stdout/stderr, including pip and CLI output.
 stage=40
 trap 'exit "$stage"' ERR
 [ "$(id -u)" -ne 0 ] || { echo 'Run as an unprivileged operator.' >&2; exit "$stage"; }
@@ -84,12 +84,12 @@ PY
 stage=42
 work="$(mktemp -d /tmp/project-os-install.XXXXXXXX)"
 trap 'rm -rf -- "$work"' EXIT
-mkdir "$work/wheels" "$work/source" "$work/source-repeat" "$work/home" "$work/project-wheel" "$work/project-repeat"
+mkdir "$work/wheels" "$work/source" "$work/home" "$work/project-wheel"
 source_epoch="$(git -C "$KIT" show -s --format=%ct "$1")"
 if ! [[ "$source_epoch" =~ ^[0-9]+$ ]] || [ "$source_epoch" -lt 315532800 ]; then
   echo "Invalid source timestamp" >&2; exit "$stage"
 fi
-# Build and test from the reviewed Git tree, not ignored files in the checkout.
+# Build from the reviewed Git tree, independent of ignored checkout files.
 git -C "$KIT" archive "$1" local-bridge | tar -xf - -C "$work/source"
 source_dir="$work/source/local-bridge"
 source "$source_dir/scripts/bootstrap.sh"
@@ -104,25 +104,32 @@ stage=44
 pip_run download --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r "$source_dir/requirements-linux-py312.lock" -r "$source_dir/requirements-build.lock" -d "$work/wheels"
 stage=45
 pip_run install --no-index --find-links "$work/wheels" --only-binary=:all: --require-hashes -r "$source_dir/requirements-linux-py312.lock" -r "$source_dir/requirements-build.lock"
-# Independent source trees, same reviewed commit and deterministic build inputs.
-stage=42
-git -C "$KIT" archive "$1" local-bridge | tar -xf - -C "$work/source-repeat"
 stage=46
 pip_run wheel --no-index --no-build-isolation --no-deps "$source_dir" -w "$work/project-wheel"
-pip_run wheel --no-index --no-build-isolation --no-deps "$work/source-repeat/local-bridge" -w "$work/project-repeat"
+wheel_dirs=("$work/project-wheel")
+if [ -z "$expected_wheel" ]; then
+  # Without independently reviewed wheel evidence, compare two local builds.
+  stage=42
+  mkdir "$work/source-repeat" "$work/project-repeat"
+  git -C "$KIT" archive "$1" local-bridge | tar -xf - -C "$work/source-repeat"
+  stage=46
+  pip_run wheel --no-index --no-build-isolation --no-deps "$work/source-repeat/local-bridge" -w "$work/project-repeat"
+  wheel_dirs+=("$work/project-repeat")
+fi
 stage=47
-"$VENV/bin/python" -I "$source_dir/scripts/wheel_identity.py" "$work/project-wheel" "$work/project-repeat"
-project_wheels=("$work/project-wheel/"*.whl)
-[ "${#project_wheels[@]}" = 1 ]
-wheel_sha="$("$VENV/bin/python" -I -c 'import hashlib,sys; print(hashlib.file_digest(open(sys.argv[1],"rb"),"sha256").hexdigest())' "${project_wheels[0]}")"
+wheel_identity="$("$VENV/bin/python" -I "$source_dir/scripts/wheel_identity.py" "${wheel_dirs[@]}")"
+read -r wheel_result wheel_name wheel_sha <<< "$wheel_identity"
 if [ -n "$expected_wheel" ] && [ "$wheel_sha" != "$expected_wheel" ]; then
   echo 'Expected project wheel digest mismatch.' >&2; exit "$stage"
 fi
+printf '%s %s %s\n' "$wheel_result" "$wheel_name" "$wheel_sha"
 stage=48
-pip_run install --no-index --no-deps "${project_wheels[0]}"
+pip_run install --no-index --no-deps "$work/project-wheel/$wheel_name"
 pip_run check
-stage=49
-"$VENV/bin/python" -I -m unittest discover -s "$source_dir/tests" -v
+# Stage 49 is retained for historical regression diagnostics. CI runs the
+# full suite. Here the installed HTTP entry point must import and parse help.
+stage=51
+"${clean[@]}" "$VENV/bin/python" -I -B "$VENV/bin/project-os-bridge-http" --help >/dev/null
 # A receipt is evidence of this successful installation, not a signature or
 # a substitute for reviewed Git/CI and host provenance.
 stage=50

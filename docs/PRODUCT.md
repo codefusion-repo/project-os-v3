@@ -275,6 +275,8 @@ La implementación anterior queda retirada por la decisión definitiva. La evide
 
 Estado vivo en [coordinador #8](https://github.com/codefusion-repo/project-os-v3/issues/8); esta tabla orienta desde la base consolidada, no duplica checklist ni autoriza acción. P0 ordena dependencias; P1 no excluye del objetivo.
 
+La [decisión del PM del 30-11-2026](https://github.com/codefusion-repo/project-os-v3/issues/8#issuecomment-7270181339) fija el orden operativo vigente: #62 → #87 (prioridad a instalación y mantenimiento) → actualización central única del nuevo main revisado con CI PASS y aceptación pendiente #82/#87 → #17 → #72 → #80 → #81 → #64 → #8. #73 permanece cerrado.
+
 | Unidad | Estado de referencia | Requisito de producción |
 |---|---|---|
 | [LB-01 #10](https://github.com/codefusion-repo/project-os-v3/issues/10) | completed | Cadena segura y mantenimiento hash-verificado |
