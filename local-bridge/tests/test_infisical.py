@@ -13,7 +13,7 @@ from project_os_bridge.core import Jobs
 from project_os_bridge.execution import WorkspaceWSL
 from project_os_bridge.infisical import (
     BINDINGS, CREATE, ENROLL, ENROLLMENT, FOLDERS, PROJECTS, PUBLIC_MARKER, READ, USE, WRITE,
-    InfisicalBindings, InfisicalError, creation_description, profile_marker, reservation, validate_binding,
+    InfisicalBindings, InfisicalClient, InfisicalError, creation_description, profile_marker, reservation, validate_binding,
 )
 from project_os_bridge.worker import run_pending
 from project_os_bridge.workspace_jobs import (
@@ -369,13 +369,15 @@ class InfisicalTests(unittest.TestCase):
         check = lambda: None
         new = {**reservation(ORG, 17), "name": "Project OS dev/QA 17"}
         project = self.cloud.reserved_project(new)
-        project["description"] = PRIVATE
-        for operation in (bindings.create, bindings.enroll):
-            with self.assertRaisesRegex(InfisicalError, "^INFISICAL_PROJECT_MISMATCH$"):
-                operation("alpha", check, scope=scope)
+        for field, bad in (("description", PRIVATE), ("slug", "different-slug")):
+            old = project[field]
+            project[field] = bad
+            for operation in (bindings.create, bindings.enroll):
+                with self.subTest(field=field), self.assertRaisesRegex(InfisicalError, "^INFISICAL_PROJECT_MISMATCH$"):
+                    operation("alpha", check, scope=scope)
+            project[field] = old
         self.assertEqual(self.cloud.methods("POST", PROJECTS), 0)
         self.assertEqual(self.cloud.folder_requests, [])
-        project["description"] = creation_description(new)
         bindings.create("alpha", check, scope=scope)
         folder = self.cloud.folders[project["id"], "/build/public"]
         for field, bad in (("envId", PROJECT), ("parentId", PROJECT), ("name", "PUBLIC")):
@@ -387,7 +389,7 @@ class InfisicalTests(unittest.TestCase):
         self.assertEqual(bindings.read(), original)
         self.assertEqual(self.cloud.methods("POST", FOLDERS), 2)
 
-    def test_dynamic_legacy_name_and_display_rename_preserve_identity(self):
+    def test_dynamic_legacy_name_and_editable_metadata_preserve_identity(self):
         original, load = self.enrollment_bindings()
         bindings = load()
         scope = self.scope(17, "flutter-test")
@@ -398,20 +400,28 @@ class InfisicalTests(unittest.TestCase):
         project["name"] = "Alpha-App QA"
         self.assertEqual(bindings.enroll("alpha", check, scope=scope)["status"], "verified")
         persisted = bindings.read()
-        project["name"] = "Renamed QA"
+        project.update(name="Renamed QA", slug="renamed-qa", description="Operator description")
+        # Provider now indexes the project by its new slug; the enrolled binding
+        # must use the stored ID, never the old creation reservation.
+        self.cloud.projects[project["slug"]] = self.cloud.projects.pop(new["slug"])
         self.assertEqual(load().inspect("alpha", check)["status"], "verified")
+        self.assertEqual(load().enroll("alpha", check)["status"], "verified")
         self.assertEqual(load().create("alpha", check)["status"], "present")
         self.assertEqual(load().job_values("alpha", "flutter-test", lambda: True), {})
         self.assertEqual(bindings.read(), persisted)
         self.assertEqual({key: persisted[key] for key in original}, original)
         self.assertEqual(self.cloud.methods("POST", PROJECTS), 0)
-        for field, bad in (("slug", "different-slug"), ("orgId", PROJECT),
-                           ("description", "wrong marker"), ("type", "other")):
+        for field, bad in (("orgId", PROJECT), ("type", "other")):
             old = project[field]
             project[field] = bad
             with self.subTest(field=field), self.assertRaisesRegex(InfisicalError, "^INFISICAL_PROJECT_MISMATCH$"):
                 bindings.inspect("alpha", check)
             project[field] = old
+        # A provider response for the wrong ID must still be rejected even
+        # when the request endpoint was addressed to the correct stored ID.
+        with patch.object(InfisicalClient, "request", return_value={"project": {**project, "id": PROJECT}}):
+            with self.assertRaisesRegex(InfisicalError, "^INFISICAL_PROJECT_MISMATCH$"):
+                bindings.inspect("alpha", check)
 
     def test_dynamic_display_name_is_bounded_and_scope_mismatch_is_denied(self):
         _, load = self.enrollment_bindings()
