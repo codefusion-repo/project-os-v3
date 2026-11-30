@@ -12,7 +12,7 @@ from project_os_bridge.core import Jobs
 from project_os_bridge.execution import WorkspaceWSL
 from project_os_bridge.infisical import (
     BINDINGS, CREATE, ENROLL, PUBLIC_MARKER, READ, USE, WRITE, InfisicalBindings,
-    InfisicalError, creation_description, validate_binding,
+    InfisicalError, creation_description, profile_marker, validate_binding,
 )
 from project_os_bridge.worker import run_pending
 from project_os_bridge.workspace_jobs import (
@@ -70,13 +70,17 @@ class Cloud:
         self.abort_after_write = False
         self.org = ORG
         self.on_list = None
+        self.on_create = None
         self.on_read_value = None
         self.transport = httpx.MockTransport(self.handle)
 
-    def set_entry(self, path, name, value, *, public=False):
+    def set_entry(self, path, name, value, *, public=False, profile=None):
+        metadata = [PUBLIC_MARKER] if public else []
+        if profile is not None:
+            metadata.append(profile_marker(profile))
         self.entries[path, name] = {
             "id": ENTRY, "secretKey": name, "secretValue": value, "version": 1,
-            "secretMetadata": [PUBLIC_MARKER] if public else [], "secretValueHidden": False,
+            "secretMetadata": metadata, "secretValueHidden": False,
             "workspace": PROJECT, "environment": "dev", "type": "shared", "secretPath": path,
         }
 
@@ -130,8 +134,13 @@ class Cloud:
             return httpx.Response(200, json={"secret": response(entry)}) if entry else httpx.Response(404)
         name = path.rsplit("/", 1)[1]
         if method == "POST":
-            assert payload["secretMetadata"] == [PUBLIC_MARKER] and (folder, name) not in self.entries
+            if self.on_create is not None:
+                self.on_create()
+            if (folder, name) in self.entries:
+                return httpx.Response(400)
+            assert payload["secretMetadata"][0] == PUBLIC_MARKER
             self.set_entry(folder, name, payload["secretValue"], public=True)
+            self.entries[folder, name]["secretMetadata"] = payload["secretMetadata"]
         elif method == "PATCH":
             assert "secretMetadata" not in payload and self.entries[folder, name]["secretMetadata"] == [PUBLIC_MARKER]
             self.entries[folder, name]["secretValue"] = payload["secretValue"]
@@ -251,6 +260,65 @@ class InfisicalTests(unittest.TestCase):
         with self.assertRaisesRegex(InfisicalError, "^INFISICAL_AUTHORIZATION_REVOKED$"):
             bindings.job_values("demo", "expo-test", lambda: active)
 
+    def test_profile_metadata_changes_and_provider_revocation_drop_the_snapshot(self):
+        bindings = self.bindings()
+        name = "APP_TEST_EXTRA"
+        path = "/test"
+        for change, reason in (("metadata", "CONFIG_CHANGED"), ("version", "CONFIG_CHANGED"),
+                               ("provider", "DENIED")):
+            with self.subTest(change=change):
+                self.cloud.set_entry(path, name, PRIVATE, profile="expo-test")
+                entry = self.cloud.entries[path, name]
+                transport = self.cloud.handle
+
+                def confirm(req):
+                    if req.url.path == "/api/v4/secrets" and req.url.params["viewSecretValue"] == "false":
+                        if change == "metadata":
+                            entry["secretMetadata"].clear()
+                        elif change == "version":
+                            entry["version"] += 1
+                        else:
+                            return httpx.Response(403)
+                    return transport(req)
+
+                bindings.transport = httpx.MockTransport(confirm)
+                with self.assertRaisesRegex(InfisicalError, "^INFISICAL_" + reason + "$") as error:
+                    bindings.job_values("demo", "expo-test", lambda: True)
+                self.assert_safe(error.exception.evidence())
+        bindings.transport = self.cloud.transport
+        self.cloud.entries[path, name]["secretMetadata"].clear()
+        self.assertEqual(bindings.job_values("demo", "expo-test", lambda: True), {PRIVATE_KEY: PRIVATE})
+
+    def test_dynamic_selection_denies_wrong_scope_missing_classification_and_collisions(self):
+        bindings = self.bindings()
+        path = "/public"
+        name = "FLUTTER_PUBLIC_EXTRA"
+        load = lambda **kwargs: bindings.job_values("demo", "flutter-test", lambda: True, **kwargs)
+        self.cloud.set_entry(path, name, PRIVATE, public=True, profile="flutter-apk-qa")
+        self.assertNotIn(name, load())
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_PROFILE_UNAVAILABLE"):
+            bindings.job_values("demo", "flutter-apk-qa", lambda: True)
+        self.cloud.set_entry(path, name, PRIVATE, profile="flutter-test")
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_PUBLIC_CLASSIFICATION_REQUIRED"):
+            load()
+        self.cloud.set_entry(path, name, "synthetic-public", public=True, profile="flutter-test")
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_CONFIG_COLLISION"):
+            load(static_names={name})
+        self.cloud.entries[path, name]["secretMetadata"].append(profile_marker("flutter-test"))
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_PROFILE_CLASSIFICATION_INVALID"):
+            load()
+        self.cloud.set_entry(path, PUBLIC_KEY, "synthetic-public", public=True, profile="flutter-test")
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_CONFIG_COLLISION"):
+            load()
+        self.cloud.set_entry(path, PUBLIC_KEY, "synthetic-public", public=True)
+        del self.cloud.entries[path, name]
+        self.cloud.set_entry(path, "PATH", "synthetic-control", public=True, profile="flutter-test")
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_PROFILE_CLASSIFICATION_INVALID"):
+            load()
+        self.cloud.set_entry("/test", "APP_EXTRA", PRIVATE, public=True, profile="expo-test")
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_PROFILE_CLASSIFICATION_INVALID"):
+            bindings.job_values("demo", "expo-test", lambda: True)
+
     def test_public_write_requires_allowed_key_and_classification(self):
         bindings = self.bindings()
         endpoint = "/api/v4/secrets/" + PUBLIC_KEY
@@ -284,6 +352,44 @@ class InfisicalTests(unittest.TestCase):
         self.assertEqual(self.cloud.methods("POST", endpoint), 1)
         self.assertEqual(self.cloud.methods("PATCH", endpoint), 2)
         self.assertTrue(any(call[3] == "writer" for call in self.cloud.calls))
+
+    def test_dynamic_public_create_is_profile_scoped_and_never_overwrites(self):
+        bindings = self.bindings()
+        name = "EXPO_PUBLIC_EXTRA"
+        folder = "/public"
+        value = "synthetic-public-value"
+        endpoint = "/api/v4/secrets/" + name
+
+        def create(key=name, profile="expo-apk-qa", desired=value):
+            return bindings.write_public("demo", key, desired, lambda: None, profile=profile)
+
+        for key, profile in ((name, None), (name, "expo-apk-debug"), (PUBLIC_KEY, "expo-apk-qa"),
+                             (name, "flutter-test"), ("PATH", "flutter-test"),
+                             ("APP_EXTRA", "flutter-test"), ("APP_EXTRA", "expo-test")):
+            with self.subTest(key=key, profile=profile), self.assertRaisesRegex(
+                    InfisicalError, "INFISICAL_PUBLIC_INPUT_DENIED"):
+                create(key, profile)
+        self.assertEqual(self.cloud.calls, [])
+        self.cloud.set_entry(folder, name, PRIVATE, public=True)
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_PUBLIC_CLASSIFICATION_REQUIRED"):
+            create()
+        del self.cloud.entries[folder, name]
+        self.cloud.on_create = lambda: self.cloud.set_entry(folder, name, PRIVATE)
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_PUBLIC_CLASSIFICATION_REQUIRED"):
+            create()
+        self.assertTrue(all(params["viewSecretValue"] == "false"
+                            for method, path, params, _ in self.cloud.calls if method == "GET" and path == endpoint))
+        self.assertEqual(self.cloud.entries[folder, name]["secretValue"], PRIVATE)
+        del self.cloud.entries[folder, name]
+        self.cloud.on_create = None
+        self.cloud.abort_after_write = True
+        self.assertEqual(create()["status"], "reconciled")
+        self.assertEqual(create(), {"project": "demo", "status": "present"})
+        with self.assertRaisesRegex(InfisicalError, "INFISICAL_PUBLIC_UPDATE_REQUIRES_DASHBOARD"):
+            create(desired="different-public-value")
+        self.assertEqual(self.cloud.methods("POST", endpoint), 2)
+        self.assertEqual(self.cloud.methods("PATCH", endpoint), 0)
+        self.assertEqual(bindings.job_values("demo", "expo-apk-qa", lambda: True)[name], value)
 
     def test_creation_verifies_org_marker_and_reconciles_without_duplicate(self):
         binding = config()
@@ -319,6 +425,14 @@ class InfisicalTests(unittest.TestCase):
         plans = dict((stable, expo))
         backend = WorkspaceWSL(routes, qa_plans=plans, infisical=bindings)
         self.assertNotEqual(backend.identities(), WorkspaceWSL(routes, qa_plans=plans).identities())
+        identities = backend.identities()
+        flutter_name = "FLUTTER_PUBLIC_EXTRA"
+        expo_name = "EXPO_PUBLIC_EXTRA"
+        self.cloud.set_entry("/public", flutter_name, "synthetic-flutter", public=True, profile="flutter-apk-qa")
+        self.cloud.set_entry("/public", expo_name, "synthetic-expo", public=True, profile="expo-apk-qa")
+        self.cloud.set_entry("/public", "EXPO_PUBLIC_UNDECLARED", "synthetic-unselected", public=True)
+        self.cloud.set_entry("/test", "APP_EXTRA", PRIVATE, profile="expo-test")
+        self.assertEqual(backend.identities(), identities)
         calls = []
 
         def command(argv, cwd, env, *, enabled):
@@ -327,6 +441,7 @@ class InfisicalTests(unittest.TestCase):
             if "prebuild" in argv:
                 (workspace / "android").mkdir()
                 self.cloud.set_entry("/public", PUBLIC_KEY, "https://updated.invalid", public=True)
+                self.cloud.entries["/public", expo_name]["secretMetadata"].remove(profile_marker("expo-apk-qa"))
             return 0, True
 
         for profile in binding["profiles"]:
@@ -344,18 +459,31 @@ class InfisicalTests(unittest.TestCase):
             self.assert_safe(report)
             self.assertEqual(report["exit_code"], 0)
             self.assertEqual(report["artifact_stage"], "unfinalized")
-            self.assertNotIn(PUBLIC_KEY, calls[0][1])
-            self.assertNotIn(PRIVATE_KEY, calls[-1][1])
+            for name in (PUBLIC_KEY, flutter_name, expo_name):
+                self.assertNotIn(name, calls[0][1])
+                self.assertFalse(any(name + "=" in arg for arg in calls[0][0]))
+            for argv, env in calls:
+                self.assertNotIn(PRIVATE, str((argv, env)))
+                self.assertNotIn("EXPO_PUBLIC_UNDECLARED", env)
             if profile.startswith("flutter-"):
                 self.assertIn("--dart-define=" + PUBLIC_KEY + "=https://example.invalid", calls[-1][0])
+                self.assertIn("--dart-define=" + flutter_name + "=synthetic-flutter", calls[-1][0])
                 self.assertNotIn("--dart-define=" + PUBLIC_KEY + "=static", calls[-1][0])
                 self.assertIn("--dart-define=OTHER=kept", calls[-1][0])
             else:
                 self.assertEqual([env[PUBLIC_KEY] for _, env in calls[1:]], ["https://example.invalid"] * 2)
+                self.assertEqual([env[expo_name] for _, env in calls[1:]], ["synthetic-expo"] * 2)
                 self.assertEqual(calls[-1][1]["EXPO_PUBLIC_OTHER"], "kept")
             calls.clear()
         self.assertEqual(bindings.job_values("demo", "expo-apk-qa", lambda: True),
                          {PUBLIC_KEY: "https://updated.invalid"})
+        self.assertEqual(backend.identities(), identities)
+        self.cloud.set_entry("/public", "EXPO_PUBLIC_OTHER", "synthetic-collision", public=True, profile="expo-apk-qa")
+        with patch("project_os_bridge.execution._command") as build:
+            collision = backend.execute(workspace, row, snapshot)
+        build.assert_not_called()
+        self.assertEqual(collision["reason"], "INFISICAL_CONFIG_COLLISION")
+        del self.cloud.entries["/public", "EXPO_PUBLIC_OTHER"]
         del self.cloud.entries["/public", PUBLIC_KEY]
         with patch("project_os_bridge.execution._command") as build:
             missing = backend.execute(workspace, row, snapshot)
@@ -404,11 +532,13 @@ class InfisicalTests(unittest.TestCase):
             folder.mkdir(mode=0o700)
         npm = tools / "npm"
         npm.write_text("#!/bin/sh\ncase \"$1\" in\n"
-                       "ci) test -z \"${APP_TEST_TOKEN+x}${APP_TEST_EXTRA+x}\";;\n"
+                       "ci) test -z \"${APP_TEST_TOKEN+x}${APP_TEST_EXTRA+x}${APP_UNDECLARED+x}\";;\n"
                        "--ignore-scripts) printf '%s' \"$APP_TEST_TOKEN\"; printf '%s' \"$APP_TEST_TOKEN\" >&2;"
                        " test \"$#\" -eq 3 && test \"$2\" = run && test \"$3\" = test && test -n \"$APP_TEST_TOKEN\""
-                       " && test -z \"${APP_TEST_EXTRA+x}\""
-                       " && case \"$APP_TEST_TOKEN\" in *fresh*) exit 0;; *) exit 19;; esac;;\n"
+                       " && test -z \"${APP_UNDECLARED+x}\""
+                       " && case \"$APP_TEST_TOKEN\" in"
+                       " *fresh*) printf '%s' \"$APP_TEST_EXTRA\"; test -n \"$APP_TEST_EXTRA\";;"
+                       " *) test -z \"${APP_TEST_EXTRA+x}\" && exit 19;; esac;;\n"
                        "*) exit 99;;\nesac\n")
         npm.chmod(0o700)
         write_private(service / "runtime.json", {"tunnel": "fixture", "tunnel_id": "fixture", "image": None,
@@ -425,7 +555,8 @@ class InfisicalTests(unittest.TestCase):
         policy.infisical.transport = self.cloud.transport
         backend = load_supervised_workspace_backend(policy)
         jobs = Jobs(state, policy, workflows=("workspace_prepare", "workspace_execute"))
-        self.cloud.set_entry("/test", "APP_TEST_EXTRA", "synthetic-unselected")
+        self.cloud.set_entry("/test", "APP_TEST_EXTRA", PRIVATE + "-extra")
+        self.cloud.set_entry("/test", "APP_UNDECLARED", PRIVATE + "-unselected")
 
         def submit(key, **kwargs):
             args = (jobs, "operator", "demo", sha, "expo-test", key)
@@ -442,6 +573,8 @@ class InfisicalTests(unittest.TestCase):
             self.cloud.set_entry("/test", PRIVATE_KEY, value)
             job = submit(key)
             self.assertEqual(submit(key), job)
+            if key == "second":
+                self.cloud.entries["/test", "APP_TEST_EXTRA"]["secretMetadata"].append(profile_marker("expo-test"))
             run_pending(jobs, workspace_backend=backend)
             result = jobs.evidence("operator", job)
             self.assertEqual(result["result"]["execution"]["exit_code"], code)

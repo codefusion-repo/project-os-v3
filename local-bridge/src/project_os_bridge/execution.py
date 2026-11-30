@@ -258,11 +258,15 @@ class WorkspaceWSL:
             return {**result, "exit_code": 125, "started": False,
                     "reason": "INFISICAL_PRIVATE_REQUIRES_COMMITTED_INPUT"}
         config_step = 1 if private_test else 0
+        static_names = set()
+        if enrolled and plan is not None:
+            static_names = {name for name, _ in plan.env}
+            static_names.update(arg.split("=", 2)[1] for arg in plan.argv if arg.startswith("--dart-define="))
         values = {}
         for index, (command, cwd) in enumerate(steps):
             if enrolled and index == config_step:
                 try:
-                    values = self.infisical.job_values(request["project"], profile, enabled)
+                    values = self.infisical.job_values(request["project"], profile, enabled, static_names=static_names)
                 except InfisicalError as exc:
                     return {**result, "exit_code": 125, "started": index > 0, **exc.evidence()}
             result["step"] = "dependencies" if index == 0 else "native_generation" if index < len(steps) - 1 else "profile"

@@ -1271,7 +1271,7 @@ class AuthTests(unittest.TestCase):
             self.assertEqual((source / "note.txt").read_text(), "dirty\n")
 
     def test_infisical_mcp_uses_independent_live_grants_and_never_returns_values(self):
-        from project_os_bridge.infisical import CREATE, ENROLL, READ, WRITE
+        from project_os_bridge.infisical import CREATE, ENROLL, READ, USE, WRITE
         from project_os_bridge.workspace_jobs import SUPERVISED_GRANTS, load_supervised_workspace_policy
         from test_infisical import Cloud, NEW, PRIVATE, PUBLIC_KEY, config, enroll, write_private
 
@@ -1285,9 +1285,10 @@ class AuthTests(unittest.TestCase):
                                          "repository": "example/demo", "repository_id": 1}}})
         binding = config()
         del binding["project_id"]
-        enroll(state, {**binding, "profiles": {}, "new_project": NEW, "creator": "creator"})
+        enroll(state, {**binding, "new_project": NEW, "creator": "creator"})
         flag = state / SUPERVISED_GRANTS
-        write_private(flag, {"demo": [READ, ENROLL, WRITE]})
+        grants = [READ, ENROLL, USE, WRITE, "expo-apk-debug", "expo-apk-qa"]
+        write_private(flag, {"demo": grants})
         verifier = Verifier(ISSUER, RESOURCE, SUBJECT, state, jwks=self.jwks)
         policy = load_supervised_workspace_policy(verifier, [], supervised=True, multi=True)
         cloud = Cloud()
@@ -1302,6 +1303,7 @@ class AuthTests(unittest.TestCase):
                     json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
                 self.assertEqual(response.status_code, 200)
                 self.assertNotIn(PRIVATE, response.text)
+                self.assertNotIn("synthetic-public", response.text)
                 return response.json()["result"]
 
             protocol = call("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
@@ -1326,12 +1328,23 @@ class AuthTests(unittest.TestCase):
             self.assertEqual(payload("infisical_project", action="enroll")["status"], "verified")
             self.assertEqual(payload("infisical_set_public", name=PUBLIC_KEY, value="synthetic-public"),
                              {"project": "demo", "status": "updated"})
+            new_key = {"name": "EXPO_PUBLIC_EXTRA", "value": "synthetic-public"}
+            self.assertEqual(payload("infisical_set_public", **new_key)["reason"], "INFISICAL_PUBLIC_INPUT_DENIED")
+            self.assertEqual(payload("infisical_set_public", **new_key, profile="expo-apk-debug")["reason"],
+                             "INFISICAL_PUBLIC_INPUT_DENIED")
+            for expected in ("created", "present"):
+                self.assertEqual(payload("infisical_set_public", **new_key, profile="expo-apk-qa")["status"], expected)
             seen = len(cloud.calls)
+            write_private(flag, {"demo": grants[:-1]})
+            self.assertEqual(payload("infisical_set_public", **new_key, profile="expo-apk-qa")["reason"],
+                             "INFISICAL_DENIED")
             write_private(flag, {"demo": [ENROLL, CREATE]})
             self.assertEqual(payload("infisical_context")["reason"], "INFISICAL_DENIED")
             self.assertEqual(payload("infisical_project", action="create")["reason"], "INFISICAL_DENIED")
             self.assertEqual(payload("infisical_set_public", name=PUBLIC_KEY,
                                      value="synthetic-public")["reason"], "INFISICAL_DENIED")
+            self.assertEqual(payload("infisical_set_public", **new_key, profile="expo-apk-qa")["reason"],
+                             "INFISICAL_DENIED")
             self.assertEqual(len(cloud.calls), seen)
         self.assertEqual(json.loads(flag.read_text()), {"demo": [ENROLL, CREATE]})
 
