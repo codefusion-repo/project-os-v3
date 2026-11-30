@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from project_os_bridge.core import Jobs, QueueLimitError, now
 from project_os_bridge.diagnostics import Diagnostics
 from project_os_bridge.github_operational import CONFIG_DIR, FLAG, registry_entries
-from project_os_bridge.maintenance import Maintenance, sync_dir
+from project_os_bridge.maintenance import Maintenance
 from project_os_bridge.notifications import NotificationSender, config, receipt_key
 from project_os_bridge.remote_wsl import MANIFEST, RESOURCE, SCRIPT, WORKFLOW, read_manifest
 from project_os_bridge.worker import WorkerBusy, exclusive_worker, run_pending
@@ -51,17 +51,15 @@ def setup_policy(root, actor=ACTOR, verifier=None):
     unrelated = {"config": "/tmp/synthetic/.project-os/config.json",
                  "repository": "example/other", "repository_id": 8}
     write_private(runtime, {"tunnel": "fixture", "tunnel_id": "fixture", "image": None,
-                            "github_projects": {"other": unrelated}})
-    write_private(state / SUPERVISED_GRANTS, {"other": ["workspace_prepare"]})
+                            "github_projects": {"other": unrelated, PROJECT: entry}})
+    write_private(state / SUPERVISED_GRANTS, {"other": ["workspace_prepare"], PROJECT: ["workspace_prepare"]})
     write_private(state / "resend.json", {"api_key": "re_synthetic_fixture", "from": "fixture@example.test",
-                   "recipients": {RECIPIENT: ["other"], "other@example.test": ["other"]},
+                   "recipients": {RECIPIENT: ["other", PROJECT], "other@example.test": ["other"]},
+                   "scope_since": {RECIPIENT: {PROJECT: "2021-01-01T00:00:00+00:00"}},
                    "enabled_since": "2000-01-01T00:00:00+00:00"})
     (state / FLAG).touch(mode=0o600)
     (state / "allow-authenticated-probe").touch(mode=0o600)
-    manifest = {"script_sha256": SOURCE_SHA256, "projects": {PROJECT: {
-        "approval": "a" * 32, "entry": entry, "register": True,
-        "grants_before": [], "grants_after": ["workspace_prepare"],
-        "resend_recipient": RECIPIENT}}}
+    manifest = {"enabled": True}
     write_private(state / MANIFEST, manifest)
     verifier = verifier or SimpleNamespace(state_dir=state, subject=actor, enabled=lambda: True)
     grants = [(actor, op, "disposable") for op in ("submit", "read")]
@@ -88,8 +86,8 @@ class RemoteWSLTests(unittest.TestCase):
             override.start()
             self.addCleanup(override.stop)
 
-    def submit(self, key="case-1", *, continue_from=None):
-        request = self.admin.request(ACTOR, PROJECT, key, continue_from)
+    def submit(self, key="case-1", *, continue_from=None, enroll_infisical=False):
+        request = self.admin.request(ACTOR, PROJECT, key, continue_from, enroll_infisical=enroll_infisical)
         return self.jobs.submit(ACTOR, RESOURCE, WORKFLOW, key, admin=request, expires=time.time() + 300)
 
     def reconcile(self, job_id):
@@ -110,6 +108,7 @@ class RemoteWSLTests(unittest.TestCase):
             run_pending(self.jobs)
 
     def test_unfinished_installation_blocks_without_touching_targets(self):
+        before = self.runtime.read_bytes()
         job_id = self.submit()
         with patch("project_os_bridge.wsl_enrollment_v1.exclusive_lifecycle", nullcontext), \
              patch("project_os_bridge.wsl_enrollment_v1.require_no_installation",
@@ -121,40 +120,34 @@ class RemoteWSLTests(unittest.TestCase):
         self.assertEqual(result["result"]["effects"], "none")
         self.assertEqual(result["result"]["steps"], {})
         self.assertNotIn("synthetic-private-setup-detail", json.dumps(result))
-        self.assertNotIn(PROJECT, registry_entries(self.runtime))
+        self.assertEqual(before, self.runtime.read_bytes())
 
-    def test_register_and_repair_exact_scope_once_with_real_git(self):
+    def test_existing_scope_without_destination_plan_and_real_git(self):
         self.assertTrue(git_status()["verified"])
+        before = {path: path.read_bytes() for path in (self.runtime, self.state / SUPERVISED_GRANTS,
+                    self.state / MANIFEST, self.state / "resend.json")}
         preview = self.admin.preview(ACTOR, "dEmO", "case-1")
         self.assertEqual(preview["project"], PROJECT)
         self.assertEqual(preview["script"], SCRIPT)
-        self.assertIn("verify-repository", preview["effects"])
+        self.assertEqual(preview["effects"], ["verify-git", "verify-repository", "verify-profiles",
+                                              "verify-existing-grants"])
         self.assertNotIn(RECIPIENT, json.dumps(preview))
         self.assertNotIn(str(self.state.parent), json.dumps(preview))
-        self.assertNotIn(PROJECT, registry_entries(self.runtime))
-        with self.assertRaises(PermissionError):
-            self.jobs.policy.require(ACTOR, "workspace_prepare", PROJECT)
+        self.assertFalse(self.admin.instance_status(ACTOR)["destination_approval_required"])
+        # Selecting a second existing authorized resource requires no restart.
+        self.assertEqual(self.admin.preview(ACTOR, "other", "other-key")["project"], "other")
         job_id = self.submit()
         self.assertEqual(self.submit(), job_id)
-        with self.assertRaisesRegex(ValueError, "APPROVAL_ALREADY_USED"):
-            self.submit("new-key")
         self.run_worker()
-
         result = self.jobs.get(ACTOR, job_id)
         self.assertEqual(result["state"], "SUCCEEDED", result)
         self.assertEqual(result["result"]["steps"],
                          {"git": "verified", "repository": "verified", "profiles": "verified",
-                          "registry": "applied", "grants": "applied", "resend": "applied"})
-        self.jobs.policy.require(ACTOR, "workspace_prepare", PROJECT)
-        self.assertEqual(set(registry_entries(self.runtime)), {"other", PROJECT})
-        self.assertEqual(json.loads((self.state / SUPERVISED_GRANTS).read_text())["other"], ["workspace_prepare"])
-        cfg = config(self.state)
-        self.assertEqual(cfg["recipients"][RECIPIENT], ["other", PROJECT])
-        self.assertEqual(cfg["recipients"]["other@example.test"], ["other"])
-        self.assertEqual(cfg["api_key"], "re_synthetic_fixture")
+                          "registry": "present", "grants": "present"})
         self.assertEqual(self.submit(), job_id)
         self.assertEqual(self.jobs.pending_effects(), [])
-        self.assertNotIn("internal@example", json.dumps(result))
+        self.assertNotIn(RECIPIENT, json.dumps(result))
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
 
         sent = []
         sender = NotificationSender(self.jobs, ACTOR, lambda: True,
@@ -168,13 +161,19 @@ class RemoteWSLTests(unittest.TestCase):
         self.assertEqual(status["resend"]["job"]["inbox_receipt"], "not_observed")
         self.assertNotIn("b" * 36, json.dumps(status))
         self.assertNotIn(RECIPIENT, json.dumps(status))
+        repeat = self.submit("new-verification")
+        self.assertNotEqual(repeat, job_id)
+        self.run_worker()
+        self.assertEqual(self.jobs.get(ACTOR, repeat)["state"], "SUCCEEDED")
 
-    def test_digest_target_and_operator_scope(self):
-        for target in ("other", "/tmp/x", "Demo;id"):
+    def test_digest_target_and_no_privilege_escalation(self):
+        for target in ("unknown", "/tmp/x", "Demo;id"):
             with self.assertRaises(PermissionError):
                 self.admin.preview(ACTOR, target, "case-1")
         with self.assertRaises(PermissionError):
             self.admin.preview("other-subject", PROJECT, "case-1")
+        with self.assertRaises(PermissionError):
+            self.admin.preview(ACTOR, PROJECT, "case-1", enroll_infisical=True)
         request = self.admin.request(ACTOR, PROJECT, "case-1")
         request["script_sha256"] = "0" * 64
         with self.assertRaises(PermissionError):
@@ -182,25 +181,37 @@ class RemoteWSLTests(unittest.TestCase):
         for key in ("../different", "a;b"):
             with self.assertRaises(ValueError):
                 self.admin.preview(ACTOR, PROJECT, key)
-        self.manifest["projects"][PROJECT]["grants_after"].append("maintenance")
-        write_private(self.state / MANIFEST, self.manifest)
+        grants = self.state / SUPERVISED_GRANTS
+        write_private(grants, {"other": ["workspace_prepare"], PROJECT: ["workspace_prepare", "infisical_enroll"]})
+        # Ordinary grants added after startup are not newly authorized by a request.
+        with self.assertRaises(PermissionError):
+            self.admin.preview(ACTOR, PROJECT, "case-1", enroll_infisical=True)
+        write_private(grants, {"other": ["workspace_prepare"]})
         with self.assertRaises(PermissionError):
             self.submit()
-        self.assertNotIn(PROJECT, registry_entries(self.runtime))
+        self.assertIn(PROJECT, registry_entries(self.runtime))
+
+    def test_legacy_plan_is_not_authority(self):
+        registry = registry_entries(self.runtime)
+        write_private(self.state / MANIFEST, {"script_sha256": SOURCE_SHA256, "projects": {
+            "missing": {"approval": "a" * 32, "entry": registry[PROJECT], "register": True,
+                        "grants_before": [], "grants_after": ["workspace_prepare"]}}})
+        self.restart_policy()
+        self.assertTrue(self.admin.instance_status(ACTOR)["authorized"])
+        with self.assertRaises(PermissionError):
+            self.admin.preview(ACTOR, "missing", "case-1")
+        self.assertEqual(registry_entries(self.runtime), registry)
 
     def test_worker_refuses_revocation_expiry_or_wrong_provider_identity(self):
+        before = self.runtime.read_bytes()
         job_id = self.submit()
         self.run_worker(verified_id=10)
         self.assertEqual(self.jobs.get(ACTOR, job_id)["result"]["reason"], "REPOSITORY_OR_PROVIDER_UNVERIFIED")
-        self.assertNotIn(PROJECT, registry_entries(self.runtime))
-        self.assertNotIn(PROJECT, config(self.state)["recipients"][RECIPIENT])
-
         self.assertTrue(self.reconcile(job_id)["continuation_available"])
         token_job = self.submit("short-lived", continue_from=job_id)
         with patch("time.time", return_value=time.time() + 600):
             self.run_worker()
         self.assertEqual(self.jobs.get(ACTOR, token_job)["state"], "BLOCKED")
-
         self.assertTrue(self.reconcile(token_job)["continuation_available"])
         revoked = self.submit("revoked", continue_from=token_job)
         (self.state / MANIFEST).unlink()
@@ -209,9 +220,10 @@ class RemoteWSLTests(unittest.TestCase):
             self.admin.access_job(self.jobs, ACTOR, revoked)
         with self.jobs.transaction() as conn:
             self.assertEqual(conn.execute("SELECT state FROM jobs WHERE id=?", (revoked,)).fetchone()[0], "BLOCKED")
-        self.assertNotIn(PROJECT, registry_entries(self.runtime))
+        self.assertEqual(before, self.runtime.read_bytes())
 
     def test_interruption_reconciles_under_existing_worker_lock_without_replay(self):
+        before = self.runtime.read_bytes()
         job_id = self.submit()
         with exclusive_worker(self.jobs):
             self.assertEqual(self.jobs.claim()["id"], job_id)
@@ -222,147 +234,34 @@ class RemoteWSLTests(unittest.TestCase):
         self.assertEqual(self.submit(), job_id)
         first = self.reconcile(job_id)
         self.assertEqual(first, self.reconcile(job_id))
-        self.assertEqual(first["targets"], {"registry": False, "grants": False,
-                                           "resend_scope": "absent", "recorded_targets_match": {}})
+        self.assertEqual(first["targets"], {"registry": True, "grants": True,
+                                           "recorded_targets_match": {"registry": True, "grants": True}})
         self.assertEqual(self.jobs.get(ACTOR, job_id)["result"]["effects"], "none")
-        self.assertNotIn(PROJECT, registry_entries(self.runtime))
+        self.assertTrue(first["continuation_available"])
+        second = self.submit("continue", continue_from=job_id)
+        self.assertEqual(second, self.submit("continue", continue_from=job_id))
+        self.run_worker()
+        self.assertEqual(self.jobs.get(ACTOR, second)["state"], "SUCCEEDED")
+        with self.assertRaisesRegex(ValueError, "CONTINUATION_ALREADY_USED"):
+            self.submit("duplicate", continue_from=job_id)
+        self.assertEqual(before, self.runtime.read_bytes())
 
-    def test_live_revocation_is_not_healed_by_a_pending_approval(self):
-        plan = self.manifest["projects"][PROJECT]
-        data = json.loads(self.runtime.read_text())
-        data["github_projects"][PROJECT] = plan["entry"]
-        write_private(self.runtime, data)
-        grants = self.state / SUPERVISED_GRANTS
-        write_private(grants, {"other": ["workspace_prepare"], PROJECT: ["workspace_prepare"]})
-        policy = SupervisedWorkspacePolicy(self.jobs.policy.verifier, [],
-                                            admin_manifest=read_manifest(self.state / MANIFEST))
-        self.jobs = Jobs(self.state, policy, workflows=("probe_check", "workspace_prepare", WORKFLOW))
-        self.admin = policy.admin
+    def test_live_revocation_and_retargeting_are_not_healed(self):
         job_id = self.submit()
+        grants = self.state / SUPERVISED_GRANTS
         write_private(grants, {"other": ["workspace_prepare"]})
         self.run_worker()
         result = self.jobs.get(ACTOR, job_id)
         self.assertEqual(result["state"], "BLOCKED")
-        self.assertEqual(result["result"]["reason"], "RECONCILED_TARGET_CHANGED")
         self.assertNotIn(PROJECT, json.loads(grants.read_text()))
-        self.assertNotIn(PROJECT, config(self.state)["recipients"][RECIPIENT])
-
-    def test_resume_known_partial_enrollment_with_the_same_approval(self):
-        path = self.state / "resend.json"
-        original = config(self.state)
-        partial = {**original, "recipients": {"other@example.test": ["other"]}}
-        write_private(path, partial)
-        first = self.submit()
-        self.run_worker()
-        result = self.jobs.get(ACTOR, first)
-        self.assertEqual(result["state"], "BLOCKED")
-        self.assertEqual(result["result"]["reason"], "RESEND_RECIPIENT_OPERATOR_REQUIRED")
-        self.assertEqual(result["result"]["effects"], "partial")
-        self.assertEqual(result["result"]["steps"]["registry"], "applied")
-        self.assertEqual(result["result"]["steps"]["grants"], "applied")
-        Maintenance.idle_jobs(SimpleNamespace(state=self.state))
-        write_private(path, original)
-        with self.assertRaisesRegex(ValueError, "CONTINUATION_UNAVAILABLE"):
-            self.submit("repair", continue_from=first)
-        self.assertTrue(self.reconcile(first)["continuation_available"])
-        second = self.submit("repair", continue_from=first)
-        self.assertEqual(second, self.submit("repair", continue_from=first))
-        self.run_worker()
-        result = self.jobs.get(ACTOR, second)
-        self.assertEqual(result["state"], "SUCCEEDED")
-        self.assertEqual(result["result"]["steps"]["registry"], "present")
-        self.assertEqual(result["result"]["steps"]["grants"], "present")
-        self.assertEqual(result["result"]["steps"]["resend"], "applied")
-        with self.assertRaisesRegex(ValueError, "CONTINUATION_ALREADY_USED"):
-            self.submit("duplicate", continue_from=first)
-
-    def test_rotating_approval_keeps_exact_readback_but_revokes_continuation(self):
-        first = self.submit()
-        self.run_worker(verified_id=10)
-        self.manifest["projects"][PROJECT]["approval"] = "b" * 32
-        write_private(self.state / MANIFEST, self.manifest)
-        self.assertFalse(self.reconcile(first)["continuation_available"])
         with self.assertRaises(PermissionError):
-            self.submit("continue", continue_from=first)
-        with self.assertRaisesRegex(ValueError, "APPROVAL_ALREADY_USED"):
-            self.submit("new-operation")
-        self.assertNotIn(PROJECT, registry_entries(self.runtime))
-
-    def test_interruption_after_write_reconciles_exactly_without_replay(self):
-        import runpy
-
-        check_jobs = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts" / "upgrade.py"))["check_jobs"]
-
-        class Interrupted(BaseException):
-            pass
-
-        first = self.submit()
-        with patch("project_os_bridge.wsl_enrollment_v1.sync_dir", side_effect=Interrupted):
-            with self.assertRaises(Interrupted):
-                self.run_worker()
-        before = self.runtime.read_bytes()
-        self.assertIn(PROJECT, registry_entries(self.runtime))
-        diagnostics = Diagnostics(self.jobs.policy.verifier, self.state.parent)
-        self.assertEqual(diagnostics.jobs()["counts"]["RUNNING"], 1)
-
-        self.restart_policy()
-        unrelated = self.jobs.submit(ACTOR, "disposable", "probe_check", "unrelated")
-        self.run_worker()
-        self.assertEqual(self.jobs.get(ACTOR, unrelated)["state"], "SUCCEEDED")
-        record = self.jobs.get(ACTOR, first)
-        self.assertEqual((record["state"], record["result"]["effects"]), ("INTERRUPTED", "uncertain"))
-        self.assertEqual(diagnostics.jobs()["unresolved_administration_effects"], 1)
-        with self.assertRaises(QueueLimitError):
-            self.submit("repair", continue_from=first)
-        with self.assertRaisesRegex(RuntimeError, "Unresolved remote administration effects"):
-            Maintenance.idle_jobs(SimpleNamespace(state=self.state))
-        with self.assertRaisesRegex(RuntimeError, "Unresolved remote administration effects"):
-            check_jobs(self.state)
-        with patch("project_os_bridge.wsl_enrollment_v1.registry_entries", side_effect=OSError):
-            with self.assertRaises(OSError):
-                self.reconcile(first)
-        self.assertEqual(diagnostics.jobs()["unresolved_administration_effects"], 1)
-        self.assertTrue(self.reconcile(first)["targets"]["recorded_targets_match"]["registry"])
-        self.assertEqual(diagnostics.jobs()["unresolved_administration_effects"], 0)
-        Maintenance.idle_jobs(SimpleNamespace(state=self.state))
-        check_jobs(self.state)
-        # Maintenance protects all principals, while diagnostics are caller-only.
-        with self.jobs.transaction() as conn:
-            conn.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)", (
-                "f" * 32, "other-actor", RESOURCE, WORKFLOW, "foreign", "BLOCKED",
-                '{"effects":"uncertain"}', now(), now()))
-        self.assertEqual(diagnostics.jobs()["unresolved_administration_effects"], 0)
-        with self.assertRaisesRegex(RuntimeError, "Unresolved remote administration effects"):
-            check_jobs(self.state)
-        second = self.submit("repair", continue_from=first)
-        self.run_worker()
-        self.assertEqual(self.jobs.get(ACTOR, second)["state"], "SUCCEEDED")
-        self.assertEqual(self.runtime.read_bytes(), before)
-
-    def test_lost_readback_then_scope_revocation_cannot_be_replayed(self):
-        self.submit()
-        path = self.state / "resend.json"
-
-        def lose_readback(directory):
-            sync_dir(directory)
-            if PROJECT in config(self.state)["recipients"][RECIPIENT]:
-                from project_os_bridge.wsl_enrollment_v1 import EnrollmentBlocked
-                raise EnrollmentBlocked("CONFIG_CHANGED")
-
-        with patch("project_os_bridge.wsl_enrollment_v1.sync_dir", side_effect=lose_readback):
-            self.run_worker()
-        first = self.submit()
-        result = self.jobs.get(ACTOR, first)
-        self.assertEqual((result["state"], result["result"]["effects"]), ("BLOCKED", "uncertain"))
-        live = config(self.state)
-        live["recipients"][RECIPIENT].remove(PROJECT)
-        live["scope_since"][RECIPIENT].pop(PROJECT)
-        write_private(path, live)
-        self.restart_policy()
-        self.assertFalse(self.reconcile(first)["continuation_available"])
-        with self.assertRaisesRegex(ValueError, "CONTINUATION_UNAVAILABLE"):
-            self.submit("repair", continue_from=first)
-        self.assertNotIn(PROJECT, config(self.state)["recipients"][RECIPIENT])
+            self.admin.access_job(self.jobs, ACTOR, job_id)
+        write_private(grants, {"other": ["workspace_prepare"], PROJECT: ["workspace_prepare"]})
+        data = json.loads(self.runtime.read_text())
+        data["github_projects"][PROJECT]["repository_id"] = 99
+        write_private(self.runtime, data)
+        with self.assertRaises(PermissionError):
+            self.admin.preview(ACTOR, PROJECT, "new-target")
 
     def test_scope_never_backfills_prior_events_or_replays_receipts(self):
         job_id = self.submit()
@@ -462,15 +361,15 @@ class RemoteWSLTests(unittest.TestCase):
                 self.assertEqual([row[0] for row in conn.execute(
                     "SELECT state FROM notification_receipts")], ["ACCEPTED", "ACCEPTED"])
 
-    def test_missing_infisical_policy_is_scoped_and_verifies_existing_provider_resource(self):
+    def test_existing_infisical_policy_and_uncertain_binding_reconciliation(self):
         from project_os_bridge.infisical import BINDINGS, ENROLL, PROJECT_ENROLLMENT, READ, USE, InfisicalError, reservation
         from project_os_bridge.workspace_jobs import SUPERVISED_EXECUTION, load_supervised_workspace_backend
         from test_infisical import BOOTSTRAP, ORG, EnrollmentCloud, enrollment_policy
 
-        plan = self.manifest["projects"][PROJECT]
-        plan["grants_after"].extend(["workspace_materialize", "workspace_execute", "flutter-test", READ, ENROLL, USE])
-        plan["infisical"] = template = enrollment_policy()
-        write_private(self.state / MANIFEST, self.manifest)
+        template = enrollment_policy()
+        write_private(self.state / BINDINGS, {PROJECT_ENROLLMENT: {PROJECT: template}})
+        write_private(self.state / SUPERVISED_GRANTS, {"other": ["workspace_prepare"], PROJECT: [
+            "workspace_prepare", "workspace_materialize", "workspace_execute", "flutter-test", READ, ENROLL, USE]})
         write_private(self.state / SUPERVISED_EXECUTION, {PROJECT: {
             "flutter-test": {"toolchain": {"PATH": "/usr/bin:/bin"}}}})
         identities = self.state / "infisical-identities"
@@ -490,7 +389,7 @@ class RemoteWSLTests(unittest.TestCase):
         policy.infisical.transport = cloud.transport
         self.jobs = Jobs(self.state, policy, workflows=("probe_check", "workspace_prepare", WORKFLOW))
         self.admin = policy.admin
-        job_id = self.submit()
+        job_id = self.submit(enroll_infisical=True)
         activate = policy.infisical.activate
 
         def lose_confirmation(project, binding, current, *, mark):
@@ -505,17 +404,25 @@ class RemoteWSLTests(unittest.TestCase):
         blocked = self.jobs.get(ACTOR, job_id)
         self.assertEqual((blocked["state"], blocked["result"]["effects"]), ("BLOCKED", "uncertain"))
         before = json.loads((self.state / BINDINGS).read_text())
+        diagnostics = Diagnostics(policy.verifier, self.state.parent)
+        self.assertEqual(diagnostics.jobs()["unresolved_administration_effects"], 1)
+        with self.assertRaises(QueueLimitError):
+            self.submit("new-key", enroll_infisical=True)
+        with self.assertRaisesRegex(RuntimeError, "Unresolved remote administration effects"):
+            Maintenance.idle_jobs(SimpleNamespace(state=self.state))
         reconciled = self.reconcile(job_id)
+        self.assertEqual(diagnostics.jobs()["unresolved_administration_effects"], 0)
+        Maintenance.idle_jobs(SimpleNamespace(state=self.state))
         self.assertEqual(reconciled["targets"]["infisical_binding"], "matches")
         self.assertEqual(reconciled["targets"]["infisical_policy"], "matches")
         alternate = {**before, PROJECT: {**before[PROJECT], "project_id": "1" * 36}}
         write_private(self.state / BINDINGS, alternate)
         with self.assertRaises(PermissionError):
-            self.submit("finish", continue_from=job_id)
+            self.submit("finish", continue_from=job_id, enroll_infisical=True)
         self.assertEqual(json.loads((self.state / BINDINGS).read_text()), alternate)
 
         write_private(self.state / BINDINGS, before)
-        second = self.submit("finish", continue_from=job_id)
+        second = self.submit("finish", continue_from=job_id, enroll_infisical=True)
         self.run_worker()
         result = self.jobs.get(ACTOR, second)
         self.assertEqual(result["state"], "SUCCEEDED", result)
@@ -528,6 +435,11 @@ class RemoteWSLTests(unittest.TestCase):
         self.assertFalse(any(call[0] == "POST" for call in cloud.folder_requests))
         self.assertFalse(any(call[:2] == ("POST", "/api/v1/projects") for call in cloud.calls))
         self.assertNotIn(BOOTSTRAP, json.dumps(result))
+        # Revocation is not repaired by a new request after a process restart.
+        write_private(self.state / BINDINGS, {PROJECT_ENROLLMENT: {PROJECT: template}})
+        self.restart_policy()
+        with self.assertRaisesRegex(ValueError, "CONTINUATION_REQUIRED"):
+            self.submit("revoked-binding", enroll_infisical=True)
 
     def test_compilation_signing_delivery_receipts_are_distinct_and_read_only(self):
         job_id = "d" * 32

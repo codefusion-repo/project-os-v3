@@ -236,7 +236,7 @@ class RemoteWSL:
         current()
         return result
 
-    def require(self, actor, project=None, *, script=False, enroll_infisical=False):
+    def require(self, actor, project=None, *, script=False, enroll_infisical=False, reconcile=False):
         if actor != self.policy.verifier.subject or not self.policy.verifier.enabled():
             raise PermissionError("DENIED")
         try:
@@ -263,7 +263,11 @@ class RemoteWSL:
                     raise PermissionError("DENIED")
                 live = bindings.read()
                 binding = bindings.bindings.get(project)
-                bindings.check_binding(project)
+                # Reconciliation is read-only with respect to provider bindings.
+                # Observe a changed binding without restoring it; normal execution
+                # and disclosure still require the current exact binding.
+                if not reconcile:
+                    bindings.check_binding(project)
                 scope = bindings.project_enrollment.get(project, bindings.enrollment)
                 if live.get(PROJECT_ENROLLMENT, {}).get(project, live.get(ENROLLMENT)) != scope:
                     raise PermissionError("DENIED")
@@ -357,7 +361,7 @@ class RemoteWSL:
         return slot, protected_targets(live, target) | {
             name: {**item, "state": "protected"} for name, item in journal.items()}
 
-    def access_job(self, jobs, actor, job_id):
+    def access_job(self, jobs, actor, job_id, *, reconcile=False):
         if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
             raise PermissionError("DENIED")
         with jobs.transaction() as conn:
@@ -371,7 +375,8 @@ class RemoteWSL:
         request = json.loads(row["request"])
         if type(request.get("enroll_infisical")) is not bool:
             raise PermissionError("DENIED")
-        plan = self.require(actor, request["project"], enroll_infisical=request["enroll_infisical"])
+        plan = self.require(actor, request["project"], enroll_infisical=request["enroll_infisical"],
+                            reconcile=reconcile)
         if request["target_sha256"] != fingerprint(plan) or row["authority"] != request["target_sha256"]:
             raise PermissionError("DENIED")
         return request
@@ -445,11 +450,11 @@ class RemoteWSL:
         from .worker import exclusive_worker
         from .wsl_enrollment_v1 import local_targets
 
-        request = self.access_job(jobs, actor, job_id)
+        request = self.access_job(jobs, actor, job_id, reconcile=True)
         project = request["project"]
         with exclusive_worker(jobs), exclusive_lifecycle():
             check()
-            plan = self.require(actor, project, enroll_infisical=request["enroll_infisical"])
+            plan = self.require(actor, project, enroll_infisical=request["enroll_infisical"], reconcile=True)
             with jobs.transaction() as conn:
                 row = conn.execute(
                     "SELECT j.state,j.result,i.approval,e.authority "
@@ -484,12 +489,12 @@ class RemoteWSL:
                 result["reconciliation"] = snapshot
                 result["continuation_available"] = journal is not None and all(matches.values())
                 check()
-                if self.require(actor, project, enroll_infisical=request["enroll_infisical"]) != plan:
+                if self.require(actor, project, enroll_infisical=request["enroll_infisical"], reconcile=True) != plan:
                     raise PermissionError("DENIED")
                 with jobs.transaction() as conn:
                     conn.execute("UPDATE jobs SET result=? WHERE id=?", (json.dumps(result), job_id))
             check()
-            current = self.require(actor, project, enroll_infisical=request["enroll_infisical"])
+            current = self.require(actor, project, enroll_infisical=request["enroll_infisical"], reconcile=True)
             return {"job_id": job_id, "state": row["state"], "targets": result["reconciliation"],
                     "continuation_available": (result.get("continuation_available", False)
                                                and fingerprint(current) == authority

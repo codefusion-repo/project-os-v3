@@ -430,7 +430,7 @@ The provider's documented idempotency window is 24 hours (https://resend.com/doc
 
 ### Remote WSL operations (#82)
 
-The [remote WSL guide](REMOTE-WSL.md) documents installation-level opt-in and diagnostics with an empty project registry, optional Infisical resource verification and inspection of existing Resend installation receipts. Project enrollment still requires its exact project and operation approval and uses the existing Job worker. Review and CI precede live dogfood.
+The [remote WSL guide](REMOTE-WSL.md) documents installation-level opt-in and diagnostics with an empty project registry, optional Infisical resource verification and inspection of existing Resend installation receipts. Project verification and eligible provider enrollment derive the exact resource and effective grants from existing enrollment state and use the existing Job worker. Reads require authentication and effective access; writes use ordinary connector authorization. No staged destination approval or destination restart; no implicit grant or recipient expansion. Review and CI precede live dogfood.
 
 ### Durable execution and supervised Codex recovery (#73)
 

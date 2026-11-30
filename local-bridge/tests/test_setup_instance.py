@@ -134,7 +134,7 @@ class SetupTests(unittest.TestCase):
                         enable_remote_wsl(root)
                     return
                 self.assertTrue(enable_remote_wsl(root))
-                self.assertEqual(read_manifest(state / MANIFEST), {"script_sha256": SOURCE_SHA256, "projects": {}})
+                self.assertEqual(read_manifest(state / MANIFEST), {"enabled": True})
                 self.assertEqual((state / MANIFEST).stat().st_mode & 0o777, 0o600)
                 self.assertFalse(enable_remote_wsl(root))
                 self.assertEqual(list(state.iterdir()), [state / MANIFEST])

@@ -10,21 +10,18 @@ import re
 import shutil
 import stat
 import sys
-import tempfile
 
-from .core import Policy, now
+from .core import Policy
 from .github import GitHubReadError, GitHubReader
-from .github_operational import CONFIG_DIR, FLAG, MAX_BINDING, read_project_binding, registry_entries
+from .github_operational import CONFIG_DIR, FLAG, read_project_binding, registry_entries
 from .infisical import ENROLL, ENROLLMENT, MAX_BINDINGS, PROJECT_ENROLLMENT, READ, InfisicalError
 from .lifecycle import exclusive_lifecycle
-from .maintenance import command, private_bytes, sync_dir, unique
+from .maintenance import command, private_bytes, unique
 from .maintenance_guard import require_no_installation
 from .methodology import checkout
 from .notifications import NotificationSender, config, receipt_key, scope_start, validate_config
-from .project_enrollment import next_runtime
 from .remote_wsl import fingerprint, protected_targets, sha256
 from .workspace_profiles import CODEX_PROFILE, PROFILES, execution_route
-from .workos_auth import private_file
 
 SOURCE_SHA256 = sha256(Path(__file__).read_bytes())
 OFFICIAL_GIT = Path("/usr/bin/git")
@@ -50,36 +47,6 @@ def raw_config(path, limit, *, missing=False):
     return raw, data
 
 
-def replace_config(path, original, data, limit, check, mark):
-    payload = (json.dumps(data, indent=2) + "\n").encode()
-    if len(payload) > limit:
-        raise EnrollmentBlocked("CONFIG_CAPACITY")
-    mode = 0o600 if original is None else stat.S_IMODE(private_file(path).st_mode)
-    fd, tmp = tempfile.mkstemp(prefix=".enrollment-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            os.fchmod(stream.fileno(), mode)
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        check()
-        if raw_config(path, limit, missing=True)[0] != original:
-            raise EnrollmentBlocked("CONFIG_CHANGED")
-        mark("pending")
-        if original is None:
-            os.link(tmp, path, follow_symlinks=False)
-            os.unlink(tmp)
-        else:
-            os.replace(tmp, path)
-        sync_dir(path.parent)
-        if private_bytes(path, limit) != payload:
-            raise EnrollmentBlocked("CONFIG_CHANGED")
-        mark("verified")
-    finally:
-        if os.path.lexists(tmp):
-            os.unlink(tmp)
-
-
 def git_status():
     try:
         st = OFFICIAL_GIT.lstat()
@@ -96,7 +63,7 @@ def git_status():
     return {"installed": True, "verified": False}
 
 
-def repository(admin, actor, project, plan, check, *, preparing=False):
+def repository(admin, actor, project, plan, check):
     entry = plan["entry"]
     path = Path(entry["config"])
     binding = (project, entry["repository"], entry["repository_id"])
@@ -111,7 +78,7 @@ def repository(admin, actor, project, plan, check, *, preparing=False):
             return result
         checkout(path.parent.parent, binding[1])
         result["identity_verified"] = True
-        if not result["registered"] and not preparing:
+        if not result["registered"]:
             return result
 
         def reader_check():
@@ -158,17 +125,6 @@ def profiles(admin, actor, project, plan):
         effective.append(op)
     return {"effective_grants": effective, "selected_grants": sorted(requested),
             "bound_profiles": sorted(bound_profiles), "selected_profiles": sorted(requested & {*PROFILES, CODEX_PROFILE})}
-
-
-def resend_scope(root, recipient, project):
-    try:
-        cfg = config(root)
-    except (OSError, ValueError, TypeError):
-        return None, {"configured": False, "scope": "unavailable"}
-    if recipient not in cfg["recipients"]:
-        return cfg, {"configured": True, "scope": "recipient_not_preconfigured"}
-    scope = "configured" if scope_start(cfg, recipient, project) is not None else "absent"
-    return cfg, {"configured": True, "scope": scope}
 
 
 def receipt_status(jobs, actor, project, job_id, cfg, recipient, check):
@@ -255,12 +211,6 @@ def observe(admin, jobs, actor, project, plan, check, *, job_id=None):
         result["resend"]["job"] = receipts[0] if len(receipts) == 1 else {
             "job_id": job_id, "recipient_receipts": receipts, "inbox_receipt": "not_observed"}
     return result
-
-
-def recipient_scope(cfg, recipient, project):
-    return {"recipient_configured": recipient in cfg["recipients"],
-            "cutoff": cfg.get("scope_since", {}).get(recipient, {}).get(project),
-            "effective_since": scope_start(cfg, recipient, project)}
 
 
 def local_targets(admin, project, plan, *, required=None):
@@ -365,7 +315,6 @@ def apply_enrollment(admin, actor, project, plan, check, steps, record, journal,
 
         current()
         steps["grants"] = "present"
-        current()
         if "infisical" in plan:
             steps["infisical"] = enroll_infisical(admin, actor, project, current, record)
         current()
