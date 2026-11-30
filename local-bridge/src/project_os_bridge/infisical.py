@@ -27,9 +27,11 @@ UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 NAME = re.compile(r"[A-Z_][A-Z0-9_]{0,79}")
 VISIBLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,127}")
 EXPO_NAME = re.compile(r"EXPO_PUBLIC_[A-Z0-9_]{1,64}")
+FLUTTER_NAME = re.compile(r"FLUTTER_PUBLIC_[A-Z0-9_]{1,64}")
 PRIVATE_NAME = re.compile(r"APP_[A-Z0-9_]{1,64}")
 FOLDER = re.compile(r"/(?:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*)?")
 PUBLIC_MARKER = {"key": "project-os-public", "value": "true", "isEncrypted": False}
+PROFILE_METADATA = "project-os-profile"
 PUBLIC_PROFILES = frozenset(name for name, profile in PROFILES.items() if profile.artifact_kind == "apk") | {"flutter-test"}
 MAX_RESPONSE = 1024 * 1024
 REQUEST_TIMEOUT = 12
@@ -91,19 +93,21 @@ def validate_binding(data):
     if (any(not matches(FOLDER, path) or len(path) > 256 for path in paths)
             or len(set(paths)) != len(paths) or data.get("public_path") == "/"
             or not valid_names(data.get("public_keys", []), NAME)
-            or (data.get("public_keys") and "public_path" not in data)
-            or ("writer" in data and not data.get("public_keys"))):
+            or (data.get("public_keys") and "public_path" not in data)):
         raise ValueError("INFISICAL_BINDING_INVALID")
 
     profiles = data["profiles"]
-    if not isinstance(profiles, dict):
+    if (not isinstance(profiles, dict)
+            or ("writer" in data and not data.get("public_keys")
+                and not PUBLIC_PROFILES.intersection(profiles))):
         raise ValueError("INFISICAL_BINDING_INVALID")
     for profile, keys in profiles.items():
-        if (profile == "expo-test" and "private_path" in data and keys
+        if (profile == "expo-test" and "private_path" in data
                 and valid_names(keys, PRIVATE_NAME) and not set(keys).intersection(data.get("public_keys", []))):
             continue
         pattern = EXPO_NAME if profile.startswith("expo-") else NAME
-        if (profile not in PUBLIC_PROFILES or not keys or not valid_names(keys, pattern)
+        if (profile not in PUBLIC_PROFILES or "public_path" not in data
+                or not valid_names(keys, pattern)
                 or not set(keys) <= set(data.get("public_keys", []))):
             raise ValueError("INFISICAL_BINDING_INVALID")
     return data
@@ -271,7 +275,7 @@ class InfisicalClient:
             raise InfisicalError("INFISICAL_CREATE_UNCONFIRMED")
         return "created"
 
-    def public_entry(self, project_id, path, name, *, values=False):
+    def public_entry(self, project_id, path, name, profile, *, values=False):
         data = self.request("GET", SECRETS + "/" + name, missing=True, params={
             **self.scope(project_id, path), "viewSecretValue": "true" if values else "false",
             "expandSecretReferences": "false", "includeImports": "false", "type": "shared"})
@@ -281,24 +285,32 @@ class InfisicalClient:
         if (not self.secret_in_scope(item, project_id, path) or item.get("secretKey") != name
                 or not matches(UUID, item.get("id")) or not explicitly_public(item)):
             raise InfisicalError("INFISICAL_PUBLIC_CLASSIFICATION_REQUIRED")
+        fields = metadata_fields(item, PROFILE_METADATA)
+        classified = not fields if profile is None else matches_marker(fields, profile_marker(profile))
+        if not classified:
+            raise InfisicalError("INFISICAL_PUBLIC_CLASSIFICATION_REQUIRED")
         return item
 
-    def set_public(self, project_id, name, value):
+    def set_public(self, project_id, name, value, profile):
         path = self.config["public_path"]
-        entry = self.public_entry(project_id, path, name)
+        entry = self.public_entry(project_id, path, name, profile)
         previous = entry["id"] if entry is not None else None
         if previous is not None:
-            found = self.public_entry(project_id, path, name, values=True)
+            found = self.public_entry(project_id, path, name, profile, values=True)
             if (found is None or found["id"] != previous or found.get("version") != entry.get("version")
                     or found.get("secretValueHidden") is not False):
                 raise InfisicalError("INFISICAL_PUBLIC_CHANGED")
             if found.get("secretValue") == value:
                 return "present"
+            if profile is not None:
+                raise InfisicalError("INFISICAL_PUBLIC_UPDATE_REQUIRES_DASHBOARD")
 
         method = "POST" if previous is None else "PATCH"
         payload = {**self.scope(project_id, path), "type": "shared", "secretValue": value}
         if method == "POST":
             payload["secretMetadata"] = [PUBLIC_MARKER]
+            if profile is not None:
+                payload["secretMetadata"].append(profile_marker(profile))
         try:
             reply = self.request(method, SECRETS + "/" + name, json=payload)
             changed = reply.get("secret")
@@ -310,9 +322,17 @@ class InfisicalClient:
             if exc.code not in RECONCILABLE:
                 raise
             changed = None
-        verified = self.public_entry(project_id, path, name, values=True)
+        confirmed = None
         expected = previous or (changed["id"] if changed is not None else None)
+        if profile is not None or (method == "POST" and changed is None):
+            # Reconcile a create collision without requesting the value of an unclassified entry.
+            confirmed = self.public_entry(project_id, path, name, profile)
+            if confirmed is None or (expected is not None and confirmed["id"] != expected):
+                raise InfisicalError("INFISICAL_WRITE_UNCONFIRMED")
+            expected = confirmed["id"]
+        verified = self.public_entry(project_id, path, name, profile, values=True)
         if (verified is None or (expected is not None and verified["id"] != expected)
+                or (confirmed is not None and verified.get("version") != confirmed.get("version"))
                 or verified.get("secretValueHidden") is not False or verified.get("secretValue") != value):
             raise InfisicalError("INFISICAL_WRITE_UNCONFIRMED")
         return "reconciled" if changed is None else ("created" if method == "POST" else "updated")
@@ -327,11 +347,59 @@ def creation_description(new):
     return "Project OS dev/QA enrollment " + new["registration"]
 
 
-def explicitly_public(item):
+def metadata_fields(item, key):
     metadata = item.get("secretMetadata")
-    return isinstance(metadata, list) and [
-        field for field in metadata if isinstance(field, dict) and field.get("key") == PUBLIC_MARKER["key"]
-    ] == [PUBLIC_MARKER]
+    if not isinstance(metadata, list):
+        return []
+    return [field for field in metadata if isinstance(field, dict) and field.get("key") == key]
+
+
+def explicitly_public(item):
+    return matches_marker(metadata_fields(item, PUBLIC_MARKER["key"]), PUBLIC_MARKER)
+
+
+def matches_marker(fields, marker):
+    return fields == [marker] and fields[0]["isEncrypted"] is False
+
+
+def profile_marker(profile):
+    return {"key": PROFILE_METADATA, "value": profile, "isEncrypted": False}
+
+
+def dynamic_name_pattern(profile):
+    if profile == "expo-test":
+        return PRIVATE_NAME
+    return EXPO_NAME if profile.startswith("expo-") else FLUTTER_NAME
+
+
+def selected_entries(data, profile, entries, static_names):
+    required = data["profiles"][profile]
+    public = profile in PUBLIC_PROFILES
+    selected = {}
+    for name in required:
+        if name not in entries:
+            raise InfisicalError("INFISICAL_REQUIRED_CONFIG_UNAVAILABLE")
+        item = entries[name]
+        if metadata_fields(item, PROFILE_METADATA):
+            raise InfisicalError("INFISICAL_CONFIG_COLLISION")
+        if public and not explicitly_public(item):
+            raise InfisicalError("INFISICAL_PUBLIC_CLASSIFICATION_REQUIRED")
+        selected[name] = item
+
+    for name, item in sorted(entries.items()):
+        fields = metadata_fields(item, PROFILE_METADATA)
+        if not any(field.get("value") == profile for field in fields):
+            continue
+        if not matches_marker(fields, profile_marker(profile)) or not matches(dynamic_name_pattern(profile), name):
+            raise InfisicalError("INFISICAL_PROFILE_CLASSIFICATION_INVALID")
+        if name in data.get("public_keys", []) or name in static_names:
+            raise InfisicalError("INFISICAL_CONFIG_COLLISION")
+        if public and not explicitly_public(item):
+            raise InfisicalError("INFISICAL_PUBLIC_CLASSIFICATION_REQUIRED")
+        if not public and metadata_fields(item, PUBLIC_MARKER["key"]):
+            raise InfisicalError("INFISICAL_PROFILE_CLASSIFICATION_INVALID")
+        selected[name] = item
+    return selected
 
 
 class InfisicalBindings:
@@ -382,24 +450,37 @@ class InfisicalBindings:
             raise InfisicalError("INFISICAL_IDENTITY_NOT_ENROLLED")
         return InfisicalClient(data, self.identities / (data[role] + ".json"), current, transport=self.transport)
 
-    def job_values(self, project, profile, enabled):
+    def job_values(self, project, profile, enabled, *, static_names=()):
         def check():
             if not enabled():
                 raise InfisicalError("INFISICAL_AUTHORIZATION_REVOKED")
 
         data, current = self.access(project, check)
+        if profile not in data["profiles"]:
+            raise InfisicalError("INFISICAL_PROFILE_UNAVAILABLE")
         public = profile in PUBLIC_PROFILES
         path = data["public_path" if public else "private_path"]
         with self.connection(data, current, "reader") as client:
-            entries = client.secrets(client.project(), path, values=True)
+            project_id = client.project()
+            entries = selected_entries(data, profile, client.secrets(project_id, path, values=True), static_names)
+            # Recheck the authorization metadata and revision of the one in-memory value snapshot.
+            confirmed = selected_entries(data, profile, client.secrets(project_id, path), static_names)
+            if entries.keys() != confirmed.keys():
+                raise InfisicalError("INFISICAL_CONFIG_CHANGED")
+            for name, item in entries.items():
+                other = confirmed[name]
+                version = item.get("version")
+                if (not matches(UUID, item.get("id")) or item["id"] != other.get("id")
+                        or type(version) is not int or type(other.get("version")) is not int
+                        or version != other["version"]):
+                    raise InfisicalError("INFISICAL_CONFIG_CHANGED")
         values = {}
-        for name in data["profiles"][profile]:
-            item = entries.get(name)
-            if item is None or item.get("secretValueHidden") is not False:
+        for name, item in entries.items():
+            if item.get("secretValueHidden") is not False:
                 raise InfisicalError("INFISICAL_REQUIRED_CONFIG_UNAVAILABLE")
             value = item.get("secretValue")
             if public:
-                if not explicitly_public(item) or not public_value(value):
+                if not public_value(value):
                     raise InfisicalError("INFISICAL_PUBLIC_CLASSIFICATION_REQUIRED")
             elif (not isinstance(value, str) or not value or len(value) > 16384
                   or "\0" in value or "${" in value or re.search(r"[\ud800-\udfff]", value)
@@ -431,11 +512,15 @@ class InfisicalBindings:
                 status = client.create_project()
             return {"project": project, "status": status}
 
-    def write_public(self, project, name, value, check):
+    def write_public(self, project, name, value, check, *, profile=None):
         with self.write_lock:
             data, current = self.access(project, check)
-            if name not in data.get("public_keys", []) or not public_value(value):
+            legacy = name in data.get("public_keys", [])
+            permitted = (legacy if profile is None else
+                         not legacy and profile in data["profiles"] and profile in PUBLIC_PROFILES
+                         and matches(dynamic_name_pattern(profile), name))
+            if not permitted or not public_value(value):
                 raise InfisicalError("INFISICAL_PUBLIC_INPUT_DENIED")
             with self.connection(data, current, "writer") as client:
-                status = client.set_public(client.project(), name, value)
+                status = client.set_public(client.project(), name, value, profile)
             return {"project": project, "status": status}

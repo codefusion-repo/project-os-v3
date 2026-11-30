@@ -283,13 +283,13 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                                                       operation_sha256=operation_sha256)
 
         if supervised_workspace and jobs.policy.infisical is not None:
-            from .infisical import CREATE, ENROLL, READ, WRITE, InfisicalError
+            from .infisical import CREATE, ENROLL, PUBLIC_PROFILES, READ, WRITE, InfisicalError
 
             cloud_read = ToolAnnotations(read_only_hint=True, open_world_hint=True)
             cloud_write = ToolAnnotations(read_only_hint=False, destructive_hint=False,
                                           idempotent_hint=True, open_world_hint=True)
 
-            async def infisical_request(project, operation, perform):
+            async def infisical_request(project, operation, perform, *, profile=None):
                 denied = {"status": "blocked", "reason": "INFISICAL_DENIED"}
                 try:
                     actor = principal()
@@ -301,6 +301,8 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                     if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
                         raise PermissionError("DENIED")
                     jobs.policy.require(actor, operation, project)
+                    if profile in PUBLIC_PROFILES:
+                        jobs.policy.require(actor, profile, project)
 
                 def invoke():
                     try:
@@ -326,9 +328,12 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                 return await infisical_request(project, ENROLL, lambda bindings, check: bindings.inspect(project, check, names=False))
 
             @mcp.tool(annotations=cloud_write)
-            async def infisical_set_public(project: StrictStr, name: StrictStr, value: StrictStr) -> dict:
-                """Set a permitted public build variable and confirm status without returning its value."""
-                return await infisical_request(project, WRITE, lambda bindings, check: bindings.write_public(project, name, value, check))
+            async def infisical_set_public(project: StrictStr, name: StrictStr, value: StrictStr,
+                                           profile: StrictStr | None = None) -> dict:
+                """Set a legacy public variable, or create a new public name for an enrolled build profile."""
+                return await infisical_request(
+                    project, WRITE, lambda bindings, check: bindings.write_public(project, name, value, check, profile=profile),
+                    profile=profile)
 
         if supervised_workspace and workspace_backend is not None:
             @mcp.tool(annotations=read)
