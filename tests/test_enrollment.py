@@ -232,18 +232,24 @@ class Providers(unittest.TestCase):
         self.assertIn("Operación interrumpida", str(ui.shown))
 
 
-class LegacyMenu(unittest.TestCase):
-    def test_repair_option_only_visible_for_pending_bindings(self):
+class ProductMenu(unittest.TestCase):
+    def test_project_menu_has_only_permissions_and_unlink(self):
         ui = RecordingUI()
         ui.menu = Mock(return_value="back")
         flow = tui.Enrollment(selector, setup, ui=ui)
-        entry = {"grants": [], "infisical": False, "resend_scopes": 0, "legacy_pending": []}
-        flow.status = lambda: {"projects": {"demo": entry}}
+        flow.status = lambda: {"projects": {"demo": {"grants": [], "infisical": False, "resend_scopes": 0}}}
+        flow.query = Mock(return_value={"identity": True})
         flow.project_capabilities("demo")
-        self.assertNotIn("legacy", [key for key, _ in ui.menu.call_args.args[1]])
-        entry["legacy_pending"] = ["infisical"]
-        flow.project_capabilities("demo")
-        self.assertIn("legacy", [key for key, _ in ui.menu.call_args.args[1]])
+        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["permissions", "unregister", "back"])
+
+    def test_bridge_controls_follow_observed_state(self):
+        flow = tui.Enrollment(selector, setup, ui=RecordingUI())
+        self.assertEqual([key for key, _ in flow.bridge_actions({})], ["configure-bridge"])
+        for state, expected in (("active", ["restart", "stop"]), ("inactive", ["start"]),
+                                ("failed", ["restart", "diagnose-bridge"]),
+                                ("activating", ["diagnose-bridge"])):
+            status = {"prepared": True, "service": {"active": state, "pending_job": False}}
+            self.assertEqual([key for key, _ in flow.bridge_actions(status)], expected)
 
 
 class LocalProjects(unittest.TestCase):

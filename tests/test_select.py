@@ -392,12 +392,12 @@ class AdministrationTerminal(unittest.TestCase):
                 # Consume the main menu through its last option before entering.
                 # "Proyecto" is also present in "Proyectos" on the old screen.
                 until(b'Salir')
-                os.write(master, b'\r')
+                os.write(master, b'\x0e\r')
                 until(b'A\xc3\xb1adir carpeta o repositorio')
                 os.write(master, b'\x03')
                 # The unique final option must be rendered again on return.
                 until(b'Salir')
-                # The menu starts at Proyectos; Up wraps to Salir.
+                # Up from the first action wraps to Salir.
                 os.write(master, b'\x10\r')
                 deadline = time.monotonic() + 8
                 while process.poll() is None:

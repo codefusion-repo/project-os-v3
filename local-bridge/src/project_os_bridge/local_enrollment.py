@@ -1,6 +1,5 @@
 """Owner-local enrollment for the existing supervised Bridge instance."""
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -86,6 +85,41 @@ def local_change(root):
         yield root / "state"
 
 
+def service_operation(root, action):
+    """Owner-local control of the exact unit; serialize with dispatch and admission."""
+    from contextlib import closing
+    from .lifecycle import operate
+    from .maintenance import Maintenance
+    from .worker import exclusive_worker
+    unit = prepared_unit(root)
+    with exclusive_lifecycle():
+        require_no_installation(Path(sys.executable))
+        before = snapshot(unit)
+        if before["pending_job"] or before["active"] in {"activating", "deactivating"}:
+            raise RuntimeError("BRIDGE_LIFECYCLE_BUSY")
+        maintenance = Maintenance(root, Path(sys.executable).parent.parent.parent.parent)
+        record = maintenance.current()
+        if record and record["state"] not in {"SUCCEEDED", "BLOCKED"}:
+            raise RuntimeError("BRIDGE_MAINTENANCE_BUSY")
+        if action in {"stop", "restart"} and before["active"] == "active":
+            jobs = Jobs(root / "state", Policy([]), read_only=True)
+            # Prevent claims and new durable submissions between idle check and stop.
+            with exclusive_worker(jobs), closing(sqlite3.connect(jobs.db, timeout=1)) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                maintenance.idle_jobs()
+                operate(unit, "stop")
+        if action in {"start", "restart"}:
+            current = snapshot(unit)
+            if not current["linked"]:
+                operate(unit, "link")
+            if current["active"] == "failed":
+                operate(unit, "reset-failed")
+            operate(unit, "start")
+        elif action != "stop":
+            raise ValueError("INVALID_SERVICE_OPERATION")
+        return snapshot(unit)
+
+
 def marker(path, enabled, *, manifest=False):
     if os.path.lexists(path):
         if manifest:
@@ -136,180 +170,6 @@ def change_grants(current, selected, enable):
     if not remaining & {*PROFILES, CODEX_PROFILE}:
         remaining.discard("workspace_execute")
     return remaining
-
-
-def legacy_history(jobs, alias, entry, profile, *, signer=None, plan=None, execution=None):
-    """Require a successful old Job with the exact checkout and resource recipe."""
-    from .workspace_preflight import binding_digest
-    expected = binding_digest(entry, Path(entry["config"]).parent.parent)
-    matched = []
-    with jobs.transaction() as conn:
-        rows = conn.execute(
-            "SELECT j.result, i.request FROM jobs j JOIN workspace_inputs i ON j.id=i.job_id "
-            "WHERE j.workflow='workspace_execute' AND j.state='SUCCEEDED' "
-            "AND json_extract(i.request,'$.project')=? AND json_extract(i.request,'$.profile')=?",
-            (alias, profile))
-        for row in rows:
-            request, result = json.loads(row["request"]), json.loads(row["result"])
-            if signer is not None and (request.get("qa_signer_sha256") != signer
-                                       or request.get("qa_plan_sha256") != plan):
-                continue
-            if execution is not None and (request.get("execution_id") != execution
-                                           or request.get("context_id") != execution):
-                continue
-            if (request.get("binding") != expected
-                    or result.get("repository_id") != entry["repository_id"]):
-                raise PermissionError("LEGACY_HISTORY_AMBIGUOUS")
-            matched.append(result)
-    return matched
-
-
-def verify_legacy_qa(state, jobs, alias, entry, profile, binding):
-    from .android_qa import CERT, QASignerBinding, _read_json
-    signer = QASignerBinding(binding["qa_signing"])
-    plan = qa_plan(profile, binding["qa"]).digest()
-    history = legacy_history(jobs, alias, entry, profile, signer=signer.digest, plan=plan)
-    directory = state / "qa-signing" / str(entry["repository_id"]) / "identity"
-    # Never provision a key during reconciliation, even when history is absent.
-    for parent in (directory.parent.parent, directory.parent, directory):
-        private_directory(parent)
-    private_file(directory / "qa.p12")
-    identity = _read_json(directory / "identity.json")
-    password = private_bytes(directory / "password", 64).decode("ascii")
-    cert = identity.get("certificate_sha256", "")
-    if (identity.get("package") != signer.package or not CERT.fullmatch(cert)
-            or not re.fullmatch(r"[0-9a-f]{64}", password)):
-        raise PermissionError("LEGACY_QA_IDENTITY_MISMATCH")
-    receipts = [item.get("qa_finalization", {}).get("receipt", {}) for item in history
-                if item.get("qa_finalization", {}).get("state") == "SUCCEEDED"]
-    if not receipts or any(receipt.get("repository_id") != entry["repository_id"]
-                           or receipt.get("certificate_sha256") != cert
-                           or receipt.get("metadata", {}).get("package") != signer.package
-                           for receipt in receipts):
-        raise PermissionError("LEGACY_QA_HISTORY_REQUIRED")
-    with tempfile.TemporaryDirectory(prefix=".verify-qa-", dir=state) as work:
-        if signer.tools.certificate(directory, password, Path(work)) != cert:
-            raise PermissionError("LEGACY_QA_IDENTITY_MISMATCH")
-
-
-def verify_legacy_infisical(state, jobs, alias, entry, binding, current):
-    from .execution import WorkspaceWSL, _environment
-    from .infisical import (PATH_FIELDS, creation_description, reservation, validate_binding)
-    from .workspace_jobs import default_toolchain
-    from .workspace_profiles import execution_route
-    validate_binding(binding)
-    marker = reservation(binding["organization_id"], entry["repository_id"])
-    # A pending reservation is not an enrolled native resource. Do not revive
-    # its creator authority or make a slug into a durable project identity.
-    if "project_id" not in binding:
-        raise PermissionError("LEGACY_INFISICAL_PROJECT_ID_REQUIRED")
-    with InfisicalClient(binding, reader_credential(state, binding), current) as client:
-        metadata = client.project_metadata()
-        native_match = (metadata.get("slug") == marker["slug"]
-                        and metadata.get("description") == creation_description(marker))
-        if not native_match:
-            # Manually enrolled resources may lack the deterministic marker.
-            # Match the exact old binding digest inside a successful execution.
-            _, execution = raw_config(state / SUPERVISED_EXECUTION, 65536, missing=True)
-            digest = hashlib.sha256(json.dumps(binding, sort_keys=True,
-                                              separators=(",", ":")).encode()).hexdigest()
-            found = False
-            for profile in binding["profiles"]:
-                route = execution_route(profile, alias)
-                config = execution.get(alias, {}).get(profile, {}).get("toolchain",
-                                                                         default_toolchain(execution, profile))
-                if config is None:
-                    continue
-                identity = WorkspaceWSL._identity(route, _environment(config), digest)
-                if legacy_history(jobs, alias, entry, profile, execution=identity):
-                    found = True
-            if not found:
-                raise PermissionError("LEGACY_INFISICAL_HISTORY_REQUIRED")
-        details = client.project_details()
-        if details[0] != metadata["id"]:
-            raise PermissionError("LEGACY_INFISICAL_IDENTITY_MISMATCH")
-        for key in PATH_FIELDS:
-            if key in binding:
-                client.secrets(details[0], binding[key])  # metadata only
-        if (client.project_details() != details
-                or client.project_metadata() != metadata):
-            raise PermissionError("LEGACY_INFISICAL_IDENTITY_MISMATCH")
-
-
-def reconcile_legacy(root, alias, resource):
-    """Owner-local, explicit repair. Add only identity to a proven binding."""
-    from .infisical import (PROJECT_ENROLLMENT, SCOPE_FIELDS, PATH_FIELDS, binding_write_lock,
-                            validate_binding, validate_enrollment, reservation)
-    from .worker import exclusive_worker
-    from .workspace_preflight import binding_digest
-    from .remote_wsl import PENDING_EFFECT
-    if resource not in {*QA_PROFILES, "infisical"}:
-        raise ValueError("LEGACY_RESOURCE_INVALID")
-    with local_change(root) as state:
-        runtime = root / "service/runtime.json"
-        entries = registry_entries(runtime)
-        entry = entries[alias]
-        repo_id = entry["repository_id"]
-        checkout = Path(entry["config"]).parent.parent
-        original = binding_digest(entry, checkout)
-        verification = verify_project(root, alias)
-        path = state / (BINDINGS if resource == "infisical" else SUPERVISED_EXECUTION)
-        jobs = Jobs(state, Policy([]), read_only=True)
-        with exclusive_worker(jobs), binding_write_lock(state):
-            raw, data = raw_config(path, 65536)
-            binding = data.get(alias) if resource == "infisical" else data.get(alias, {}).get(resource)
-            if not isinstance(binding, dict) or not binding:
-                raise PermissionError("LEGACY_BINDING_UNAVAILABLE")
-            if "repository_id" in binding:
-                if type(binding["repository_id"]) is not int or binding["repository_id"] != repo_id:
-                    raise PermissionError("LEGACY_REPOSITORY_MISMATCH")
-                return False
-            def current():
-                if (registry_entries(runtime) != entries or binding_digest(entry, checkout) != original
-                        or read_project_binding(Path(entry["config"])) != (alias, entry["repository"], repo_id)
-                        or raw_config(path, 65536)[0] != raw):
-                    raise PermissionError("LEGACY_BINDING_CHANGED")
-            current()
-            with jobs.transaction() as conn:
-                table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                                     "AND name='remote_wsl_inputs'").fetchone()
-                if table and conn.execute("SELECT 1 FROM remote_wsl_inputs i JOIN jobs j ON j.id=i.job_id "
-                                          "WHERE i.project=? AND (j.state IN ('QUEUED','RUNNING') OR ("
-                                          + PENDING_EFFECT + ")) LIMIT 1", (alias,)).fetchone():
-                    raise PermissionError("RECONCILE_EXISTING_ENROLLMENT_JOB")
-                if conn.execute("SELECT 1 FROM workspace_inputs i JOIN jobs j ON j.id=i.job_id "
-                                "WHERE json_extract(i.request,'$.project')=? "
-                                "AND j.state IN ('QUEUED','RUNNING') LIMIT 1", (alias,)).fetchone():
-                    raise PermissionError("LEGACY_JOB_ACTIVE")
-            if resource == "infisical":
-                validate_binding(binding)
-                # A legacy scoped policy must not gain authority through an unrelated binding.
-                scoped = data.get(PROJECT_ENROLLMENT, {}).get(alias)
-                if scoped is not None:
-                    validate_enrollment(scoped, scoped=True)
-                    if (scoped.get("repository_id") != repo_id
-                            or any(scoped.get(k) != binding.get(k) for k in SCOPE_FIELDS)
-                            or any(scoped.get(k) != binding.get(k) for k in (*PATH_FIELDS, "writer")
-                                   if k in scoped)):
-                        raise PermissionError("LEGACY_INFISICAL_POLICY_AMBIGUOUS")
-                marker = reservation(binding["organization_id"], repo_id)
-                for other, value in data.items():
-                    if other == alias or other.startswith("$"):
-                        continue
-                    validate_binding(value)
-                    if (value["region"] == binding["region"]
-                            and value["organization_id"] == binding["organization_id"]
-                            and (("project_id" in binding and value.get("project_id") == binding["project_id"])
-                                 or value.get("new_project", {}).get("slug") == marker["slug"])):
-                        raise PermissionError("LEGACY_INFISICAL_HISTORY_AMBIGUOUS")
-                verify_legacy_infisical(state, jobs, alias, entry, binding, current)
-            else:
-                verify_legacy_qa(state, jobs, alias, entry, resource, binding)
-            if verify_project(root, alias) != verification:
-                raise PermissionError("LEGACY_BINDING_CHANGED")
-            current()
-            binding["repository_id"] = repo_id
-            return write_private(path, raw, data)
 
 
 def configure_profiles(state, alias, repository_id, selected, checkout):
@@ -786,19 +646,6 @@ def apply_infisical(root, project, *, create):
 
 
 
-def pending_legacy(execution, bindings, alias):
-    """Expose only fixed resource names, never binding contents or credentials."""
-    profiles = execution.get(alias, {})
-    pending = [profile for profile in sorted(QA_PROFILES)
-               if isinstance(profiles, dict) and isinstance(profiles.get(profile), dict)
-               and {"qa", "qa_signing"} <= set(profiles[profile])
-               and "repository_id" not in profiles[profile]]
-    binding = bindings.get(alias)
-    if isinstance(binding, dict) and "repository_id" not in binding:
-        pending.append("infisical")
-    return pending
-
-
 def local_status(root):
     """Enumerate only local configuration and sanitized observation."""
     from .github_operational import read_runtime
@@ -829,10 +676,6 @@ def local_status(root):
     except (OSError, ValueError, TypeError):
         bindings, reader_ok = None, False
     try:
-        _, execution = raw_config(state / SUPERVISED_EXECUTION, 65536, missing=True)
-    except (OSError, ValueError, TypeError):
-        execution = {}
-    try:
         _, drive = raw_config(state / "drive-delivery/binding.json", 16384, missing=True)
     except (OSError, ValueError):
         drive = {}
@@ -847,7 +690,6 @@ def local_status(root):
         projects={alias: {"repository": entry["repository"], "repository_id": entry["repository_id"],
                           "config": entry["config"], "grants": grants.get(alias, []),
                           "grants_readable": grants_readable, "infisical": bool(bindings and alias in bindings.bindings),
-                          "legacy_pending": pending_legacy(execution, bindings.bindings if bindings else {}, alias),
                           "resend_scopes": sum(alias in values for values in cfg["recipients"].values()) if cfg else 0}
                   for alias, entry in entries.items()},
     )
@@ -923,9 +765,8 @@ def main():
     verify = commands.add_parser("verify-project")
     verify.add_argument("alias")
     commands.add_parser("verify-drive")
-    repair = commands.add_parser("reconcile-legacy")
-    repair.add_argument("alias")
-    repair.add_argument("resource", choices=(*sorted(QA_PROFILES), "infisical"))
+    service = commands.add_parser("service")
+    service.add_argument("operation", choices=("start", "stop", "restart"))
     install = commands.add_parser("installation")
     install.add_argument("capability", choices=(*INSTANCE_FLAGS, "admin", "github"))
     install.add_argument("mode", choices=("enable", "revoke"))
@@ -954,7 +795,7 @@ def main():
         if action in prepared:
             prepared_unit(root)
         if action == "capabilities":
-            print(json.dumps(list(GROUPS)))
+            print(json.dumps({key: sorted(value) for key, value in GROUPS.items()}))
             return
         if action == "status":
             print(json.dumps(local_status(root)))
@@ -979,6 +820,10 @@ def main():
             print("Cancelado.")
             raise SystemExit(2)
         enabled = getattr(args, "mode", "") == "enable"
+        if action == "service":
+            service_operation(root, args.operation)
+            print("Estado del servicio verificado.")
+            return
         if action == "installation":
             changed = installation(root, args.capability, enabled)
         elif action == "register":
@@ -994,8 +839,6 @@ def main():
                     raise SystemExit(1)
                 return
             changed = project_change(root, args.alias, args.groups, False)
-        elif action == "reconcile-legacy":
-            changed = reconcile_legacy(root, args.alias, args.resource)
         elif action == "resend":
             changed = configure_resend(root, args.project, enabled, configure_only=args.mode == "configure")
         elif action == "codex-toolchain":
