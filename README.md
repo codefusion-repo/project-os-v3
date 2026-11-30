@@ -34,7 +34,18 @@ PATH solo para esta sesión; no modifica .bashrc ni requiere sudo. Para actualiz
     ./install.sh
     git rev-parse HEAD
 
-Si falla, revisa origen, estado y PATH; no descartes cambios. Actualizar central actualiza la metodología de todos los proyectos sin modificar sus repositorios. Para proveedores, usa project-os-v3 --providers terminal, chatgpt o both según necesidad y consentimiento; [setup revisado por SHA y rollback](docs/PRODUCT.md#instalación-proveedores-y-actualización). No habilita recursos reales automáticamente.
+Al migrar desde una revisión anterior que aún permite el selector sin prompt_toolkit, ejecuta el instalador de la nueva revisión integrada antes de avanzar el checkout. Desde el mismo checkout limpio, verifica primero el SHA completo revisado de main y su instalador (sin modificar main local):
+
+    git fetch --no-tags origin main
+    REVIEWED_SHA=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+    git show "$REVIEWED_SHA:install.sh"
+
+Confirma que el SHA y el código son los revisados; luego, desde la raíz del checkout:
+
+    INSTALLER=$(git show "$REVIEWED_SHA:install.sh") && \
+        sh -c "$INSTALLER" project-os-install --project-os-internal "$PWD" "$REVIEWED_SHA"
+
+Esto evita ejecutar la lógica antigua de actualización. Si falla, revisa origen, estado y PATH; no descartes cambios. Actualizar central actualiza la metodología de todos los proyectos sin modificar sus repositorios. Para proveedores, usa project-os-v3 --providers terminal, chatgpt o both según necesidad y consentimiento; [setup revisado por SHA y rollback](docs/PRODUCT.md#instalación-proveedores-y-actualización). No habilita recursos reales automáticamente.
 
 ## Adaptar un proyecto
 

@@ -3,6 +3,7 @@ import csv
 import hashlib
 import io
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -189,6 +190,64 @@ class Installer(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('dependencia requerida', result.stderr)
             self.assertFalse((bindir / 'project-os-v3').exists())
+
+    def test_failed_dependency_upgrade_preserves_previous_revision_and_launcher(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            kit = install_fixture(root)
+            def git(*args, checkout=kit):
+                return subprocess.check_output(
+                    ['git', '-C', str(checkout), *args], text=True,
+                    stderr=subprocess.PIPE).strip()
+
+            # Synthetic prior selector and owned legacy launcher: both worked before
+            # the new mandatory dependency was available.
+            old_selector = kit / 'tools/select.py'
+            old_selector.write_text("print('previous selector works')\n")
+            git('add', 'tools/select.py')
+            git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                'commit', '-qm', 'legacy selector')
+            previous = git('rev-parse', 'HEAD')
+            git('push', '-q', str(root / 'remote.git'), 'main', checkout=kit)
+            bindir = root / 'bin'
+            bindir.mkdir()
+            launcher = bindir / 'project-os-v3'
+            kit_id = hashlib.sha256(os.fsencode(kit)).hexdigest()
+            launcher.write_text('#!/bin/sh\n# project-os-v3 launcher\n# kit-id: ' +
+                                kit_id + '\nexec python3 ' + shlex.quote(str(old_selector)) + ' "$@"\n')
+            launcher.chmod(0o700)
+            original = launcher.read_bytes()
+            writer = root / 'writer'
+            subprocess.run(['git', 'clone', '-q', str(root / 'remote.git'), str(writer)], check=True)
+            shutil.copy2(ROOT / 'tools/select.py', writer / 'tools/select.py')
+            git('add', 'tools/select.py', checkout=writer)
+            git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                'commit', '-qm', 'new selector', checkout=writer)
+            target = git('rev-parse', 'HEAD', checkout=writer)
+            git('push', '-q', 'origin', 'main', checkout=writer)
+            self.assertNotEqual(previous, target)
+            env = dict(os.environ, HOME=str(root), PROJECT_OS_BIN_DIR=str(bindir),
+                       PIP_NO_INDEX='1', PIP_FIND_LINKS=str(root / 'missing'), **transport(root))
+
+            def assert_preserved(args, diagnostic):
+                result = subprocess.run([str(kit / 'install.sh'), *args], env=env,
+                                        cwd=root, text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertEqual(git('rev-parse', 'HEAD'), previous)
+                self.assertEqual(git('status', '--porcelain'), '')
+                self.assertEqual(launcher.read_bytes(), original)
+                self.assertEqual(subprocess.check_output([str(launcher)], env=env,
+                                                         text=True).strip(), 'previous selector works')
+
+            assert_preserved([], 'dependencia requerida')
+            assert_preserved([target], 'dependencia requerida')
+            foreign = kit / '.venv'
+            foreign.mkdir()
+            sentinel = foreign / 'keep'
+            sentinel.write_text('foreign environment')
+            assert_preserved([target], 'Entorno existente incompleto o incompatible')
+            self.assertEqual(sentinel.read_text(), 'foreign environment')
 
     def test_launcher_symlink_rejected(self):
         with tempfile.TemporaryDirectory() as temp:

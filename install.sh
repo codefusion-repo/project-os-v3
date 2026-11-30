@@ -106,9 +106,8 @@ git -C "$KIT_DIR" fetch --no-tags origin main || { printf '%s\n' 'No se pudo con
 TARGET=$(git -C "$KIT_DIR" rev-parse --verify 'FETCH_HEAD^{commit}')
 [ -z "$REVIEWED" ] || [ "$TARGET" = "$REVIEWED" ] || { echo 'main cambió respecto al SHA revisado; instalación anterior conservada.' >&2; exit 1; }
 git -C "$KIT_DIR" merge-base --is-ancestor HEAD "$TARGET" || { printf '%s\n' 'main no avanza limpiamente; se conserva la instalación anterior.' >&2; exit 1; }
-git -C "$KIT_DIR" merge --ff-only "$TARGET" || { printf '%s\n' 'No se pudo actualizar; revisa el checkout central.' >&2; exit 1; }
-[ "$(git -C "$KIT_DIR" rev-parse HEAD)" = "$TARGET" ] || { printf '%s\n' 'No se pudo verificar la versión instalada.' >&2; exit 1; }
-# Both reviewed and ordinary installations require the same pinned UI runtime.
+# Prepare the required UI runtime before advancing the checkout. A dependency
+# failure must leave a previously working launcher and revision intact.
 PYTHON=$KIT_DIR/.venv/bin/python
 if [ -L "$KIT_DIR/.venv" ]; then
     printf '%s\n' 'El entorno .venv es un enlace; se conserva. Repara la instalación.' >&2; exit 1
@@ -132,6 +131,13 @@ with open(sys.argv[1], 'w', encoding='utf-8') as f:
     f.write('#!/bin/sh\n# project-os-v3 launcher\n# kit-id: ' + sys.argv[4] + '\nexec ' + shlex.quote(sys.argv[2]) + ' ' + shlex.quote(sys.argv[3]) + ' "$@"\n')
 PY
 chmod 700 "$TEMP_LAUNCHER"
+# Prepare both prerequisites before exposing the new selector to the old launcher.
+if ! git -C "$KIT_DIR" merge --ff-only --no-overwrite-ignore "$TARGET"; then
+    rm -- "$TEMP_LAUNCHER"
+    printf '%s\n' 'No se pudo actualizar; revisa el checkout central.' >&2
+    exit 1
+fi
+[ "$(git -C "$KIT_DIR" rev-parse HEAD)" = "$TARGET" ] || { rm -- "$TEMP_LAUNCHER"; printf '%s\n' 'No se pudo verificar la versión instalada.' >&2; exit 1; }
 if [ -f "$LAUNCHER" ] && cmp -s "$TEMP_LAUNCHER" "$LAUNCHER" && [ "$(stat -c %a "$LAUNCHER")" = 700 ]; then
     rm -- "$TEMP_LAUNCHER"
 else
