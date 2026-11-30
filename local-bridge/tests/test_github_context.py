@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import json
 import tempfile
 import unittest
@@ -238,3 +240,48 @@ class GitHubContextTests(unittest.TestCase):
         self.assertIsNone(result["issues"][1]["issue"]["data"]["body"])
         self.assertNotIn("repository_url", json.dumps(result))
         self.assertNotIn("issue_url", json.dumps(result))
+
+    def test_agents_context_uses_exact_remote_commit_and_blob(self):
+        revision, tree_sha = "a" * 40, "b" * 40
+        raw = b"Technical context\n"
+        blob_sha = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+        reader = GitHubReader(self.reader.policy, {"demo": "example/demo"},
+                              self.reader.config_dir, repository_ids={"demo": 101})
+        context = GitHubContext(reader, lambda *grant: grant in self.grants)
+        prefix = "repos/example/demo"
+        responses = {
+            prefix: {"id": 101, "full_name": "example/demo"},
+            f"{prefix}/git/commits/{revision}": {"sha": revision, "tree": {"sha": tree_sha}},
+            f"{prefix}/git/trees/{tree_sha}": {"sha": tree_sha, "truncated": False, "tree": [
+                {"path": "AGENTS.md", "mode": "100644", "type": "blob", "sha": blob_sha, "size": len(raw)}]},
+            f"{prefix}/git/blobs/{blob_sha}": {"sha": blob_sha, "size": len(raw), "encoding": "base64",
+                                                "content": base64.b64encode(raw).decode()},
+        }
+        def upstream(endpoint):
+            return {"complete": True, "data": responses[endpoint]} if endpoint in responses else self.fixture(endpoint)
+        with patch.object(reader, "_request", side_effect=upstream) as request:
+            result = context.read("owner", "demo", [1], agents_revision=revision)
+            self.assertTrue(result["complete"])
+            self.assertEqual(result["agents"]["data"]["content"], raw.decode())
+            self.assertEqual(result["agents"]["data"]["revision"], revision)
+            self.assertEqual(result["agents"]["data"]["blob_sha"], blob_sha)
+            self.assertIn(1, result["issues"])
+            self.assertTrue(context.read("owner", "demo", [], agents_revision=revision)["complete"])
+            count = request.call_count
+            with self.assertRaises(ValueError):
+                context.read("owner", "demo", [], agents_revision="main")
+            self.assertEqual(request.call_count, count)
+            entry = responses[f"{prefix}/git/trees/{tree_sha}"]["tree"][0]
+            entry["mode"] = "120000"
+            self.assertFalse(context.read("owner", "demo", [], agents_revision=revision)["complete"])
+            entry["mode"] = "100644"
+            responses[f"{prefix}/git/blobs/{blob_sha}"]["content"] = base64.b64encode(b"wrong").decode()
+            self.assertFalse(context.read("owner", "demo", [], agents_revision=revision)["complete"])
+        def revoked(endpoint):
+            result = upstream(endpoint)
+            if "/git/trees/" in endpoint:
+                self.grants.clear()
+            return result
+        with patch.object(reader, "_request", side_effect=revoked):
+            with self.assertRaises(PermissionError):
+                context.read("owner", "demo", [], agents_revision=revision)

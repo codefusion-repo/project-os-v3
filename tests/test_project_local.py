@@ -444,6 +444,9 @@ class Versions(unittest.TestCase):
             text = next((project / '.project-os/prompts').glob('*.md')).read_text()
             self.assertIn('**Versión central:** ' + newer, text)
             self.assertNotIn('Project-OS-Version:', text)
+            self.assertIn('bootstrap mínimo', text)
+            self.assertIn('adapters/terminal-agent.md', text)
+            self.assertIn('No copies el contenido operativo del adapter', text)
             self.assertFalse((project / 'workflows').exists())
 
 

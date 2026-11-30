@@ -6,7 +6,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .github_context import SENSITIVE
 from .github_operational import _private_bytes, _unique_object
 
 CANONICAL = "codefusion-repo/project-os-v3"
@@ -82,77 +81,16 @@ def selection(workflow, skills, templates):
             "adapters/browser-chat.md"]
 
 
-def build_context(kit, installed, project_root, repository, workflow, skills, templates, *,
-                  expected_revision=None, integrated_head=None, canonical_checkout=None):
+def build_context(kit, installed, workflow, skills, templates, *, expected_revision=None):
     paths = selection(workflow, skills, templates)
     checkout(kit, CANONICAL)
     installed = commit(kit, installed)
-    canonical = repository.casefold() == CANONICAL
-    source = kit
-
-    def registered_source(revision):
-        if canonical_checkout is None:
-            raise ValueError("METHODOLOGY_UNAVAILABLE")
-        root = canonical_checkout()
-        checkout(root, CANONICAL)
-        commit(root, installed)
-        commit(root, revision)
-        return root
-
-    version = installed
-    if canonical:
-        # A newer integrated base may be selected only for development of the kit.
-        version = expected_revision if expected_revision is not None else installed
-        paths.extend(["docs/PRODUCT.md", "local-bridge/MVP.md"])
-    else:
-        checkout(project_root, repository)
-        head = commit(project_root, git(project_root, "rev-parse", "--verify", "HEAD").decode().strip())
-        agents = document(project_root, repository, head, "AGENTS.md")
-        if SENSITIVE.search(agents["content"]):
-            raise ValueError("METHODOLOGY_DOCUMENT_UNAVAILABLE")
-        if CANONICAL not in agents["content"].lower():
-            raise ValueError("METHODOLOGY_VERSION_UNAVAILABLE")
-        # Historical project pins are not authority.
-    if not isinstance(version, str) or not SHA.fullmatch(version):
-        raise ValueError("METHODOLOGY_UNAVAILABLE")
-    try:
-        commit(source, version)
-    except ValueError:
-        # The authorized development checkout and the installation checkout
-        # may be different. Reuse the fetched Git objects, never dirty files.
-        source = registered_source(version)
-    provenance = "local_reviewed_installation_git_objects"
-    if version != installed:
-        try:
-            git(source, "merge-base", "--is-ancestor", version, installed)
-            raise ValueError("METHODOLOGY_VERSION_MISMATCH")
-        except ValueError:
-            # A newer kit review base must be a descendant of the installed baseline and
-            # reachable from the independently observed canonical main tip.
-            git(source, "merge-base", "--is-ancestor", installed, version)
-            if integrated_head is None:
-                raise ValueError("METHODOLOGY_INTEGRATION_UNVERIFIED")
-            main = integrated_head()
-            try:
-                commit(source, main)
-            except ValueError:
-                if source != kit:
-                    raise
-                source = registered_source(version)
-                commit(source, main)
-                git(source, "merge-base", "--is-ancestor", installed, version)
-            git(source, "merge-base", "--is-ancestor", version, main)
-            provenance = "canonical_main_verified_git_objects"
-    if expected_revision is not None and expected_revision != version:
+    if expected_revision is not None and expected_revision != installed:
         raise ValueError("METHODOLOGY_VERSION_MISMATCH")
-    if canonical:
-        agents = document(source, CANONICAL, version, "AGENTS.md")
-    documents = [agents] + [document(source, CANONICAL, version, path) for path in paths]
-    if source != kit and canonical_checkout() != source:
-        raise PermissionError("DENIED")
-    result = {"complete": True, "methodology_revision": version,
-              "installed_revision": installed, "documents": documents,
-              "provenance": provenance}
+    result = {"complete": True, "methodology_revision": installed,
+              "installed_revision": installed,
+              "documents": [document(kit, CANONICAL, installed, path) for path in paths],
+              "provenance": "local_reviewed_installation_git_objects"}
     if len(json.dumps(result, ensure_ascii=True).encode("ascii")) > MAX_RESPONSE:
         raise ValueError("METHODOLOGY_LIMIT")
     return result
@@ -173,10 +111,7 @@ def installed_receipt():
     return receipt
 
 
-def installed_context(project_config, repository, workflow, skills, templates, expected_revision=None, *,
-                      integrated_head=None, canonical_checkout=None):
+def installed_context(workflow, skills, templates, expected_revision=None):
     receipt = installed_receipt()
     return build_context(Path(sys.prefix).parents[1], receipt["sha"],
-                         project_config.parent.parent if project_config is not None else None,
-                         repository, workflow, skills, templates, expected_revision=expected_revision,
-                         integrated_head=integrated_head, canonical_checkout=canonical_checkout)
+                         workflow, skills, templates, expected_revision=expected_revision)

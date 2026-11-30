@@ -1,4 +1,6 @@
 """Local-only read provider. Do not expose until trusted caller identity is verified."""
+import base64
+import hashlib
 import json
 import os
 import re
@@ -92,6 +94,57 @@ class GitHubReader:
                 or not re.fullmatch(r"[0-9a-f]{40}", sha)):
             raise GitHubReadError("CANONICAL_MAIN_UNVERIFIED")
         return sha
+
+    def agents_document(self, principal, project, revision, *, check_access=None):
+        """Read the root AGENTS.md regular blob at an exact upstream commit."""
+        repo = self._repo(principal, project)
+        if project not in self.repository_ids:
+            raise PermissionError("DENIED")
+        if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+            raise ValueError("Invalid revision")
+        self._verify_identity(principal, project, check_access)
+
+        def read(suffix):
+            response = self._authorized_request(principal, project, f"repos/{repo}/git/{suffix}", check_access)
+            data = response.get("data")
+            if response.get("complete") is not True:
+                raise GitHubReadError(response.get("error", "INVALID_RESPONSE"))
+            if not isinstance(data, dict):
+                raise GitHubReadError("INVALID_RESPONSE")
+            return data
+
+        commit = read(f"commits/{revision}")
+        tree = commit.get("tree")
+        tree_sha = tree.get("sha") if isinstance(tree, dict) else None
+        if (commit.get("sha") != revision or not isinstance(tree_sha, str)
+                or not re.fullmatch(r"[0-9a-f]{40}", tree_sha)):
+            raise GitHubReadError("RESOURCE_MISMATCH")
+        tree = read(f"trees/{tree_sha}")
+        if (tree.get("sha") != tree_sha or tree.get("truncated") is not False
+                or not isinstance(tree.get("tree"), list)):
+            raise GitHubReadError("INVALID_RESPONSE")
+        entries = [entry for entry in tree["tree"] if isinstance(entry, dict) and entry.get("path") == "AGENTS.md"]
+        if len(entries) != 1:
+            raise GitHubReadError("INVALID_RESPONSE")
+        entry = entries[0]
+        blob_sha, size = entry.get("sha"), entry.get("size")
+        if (entry.get("type") != "blob" or entry.get("mode") not in ("100644", "100755")
+                or not isinstance(blob_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", blob_sha)
+                or type(size) is not int or not 0 <= size <= 16_384):
+            raise GitHubReadError("INVALID_RESPONSE")
+        blob = read(f"blobs/{blob_sha}")
+        if (blob.get("sha") != blob_sha or blob.get("size") != size
+                or blob.get("encoding") != "base64" or not isinstance(blob.get("content"), str)):
+            raise GitHubReadError("INVALID_RESPONSE")
+        try:
+            raw = base64.b64decode(blob["content"].replace("\n", ""), validate=True)
+            content = raw.decode("utf-8")
+        except (ValueError, UnicodeError):
+            raise GitHubReadError("INVALID_RESPONSE") from None
+        if len(raw) != size or hashlib.sha1(b"blob " + str(size).encode() + b"\0" + raw).hexdigest() != blob_sha:
+            raise GitHubReadError("RESOURCE_MISMATCH")
+        return {"repository": repo, "revision": revision, "path": "AGENTS.md",
+                "blob_sha": blob_sha, "content": content}
 
     def _issue_context(self, principal, project, number, check_access):
         repo = self._repo(principal, project)

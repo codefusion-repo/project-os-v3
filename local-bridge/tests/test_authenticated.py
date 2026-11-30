@@ -804,16 +804,9 @@ class AuthTests(unittest.TestCase):
                                                 "body": None, "state": "open", "comments": 0,
                                                 "repository_url": base, "url": base + "/issues/1"}}
 
-        def methodology(path, repository, workflow, skills, templates, expected_revision, *, integrated_head=None, canonical_checkout=None):
-            self.assertEqual(str(path), grants[repository.split("/")[1]]["config"])
-            return {"complete": True, "documents": [{"content": repository + "-fixture-methodology"}]}
-
         def call(client, tool, project, number):
-            args = {"project": project}
-            if tool == "github_context":
-                args["numbers"] = [1]
-            else:
-                args.update(workflow="implement", skills=[], templates=[])
+            args = ({"project": project, "numbers": [1]} if tool == "github_context"
+                    else {"workflow": "implement", "skills": [], "templates": []})
             return client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": number,
                                "method": "tools/call", "params": {"name": tool, "arguments": args}})
 
@@ -823,12 +816,15 @@ class AuthTests(unittest.TestCase):
             headers["MCP-Protocol-Version"] = initialized.json()["result"]["protocolVersion"]
             listing = client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 2,
                                   "method": "tools/list", "params": {}})
-            self.assertTrue({"github_context", "methodology_context"} <=
-                            {tool["name"] for tool in listing.json()["result"]["tools"]})
+            catalog = {tool["name"]: tool for tool in listing.json()["result"]["tools"]}
+            self.assertTrue({"github_context", "methodology_context"} <= set(catalog))
+            self.assertNotIn("project", catalog["methodology_context"]["inputSchema"]["properties"])
+            self.assertIn("agents_revision", catalog["github_context"]["inputSchema"]["properties"])
             with patch.object(GitHubReader, "_request", autospec=True, side_effect=upstream), \
-                    patch("project_os_bridge.authenticated.installed_context", side_effect=methodology):
-                for index, (slow_tool, revoke) in enumerate(
-                        (("github_context", False), ("methodology_context", True))):
+                    patch("project_os_bridge.authenticated.installed_context",
+                          return_value={"complete": True, "documents": [{"content": "central-fixture-methodology"}]}) as methodology:
+                for index, revoke in enumerate((False, True)):
+                    slow_tool = "github_context"
                     with self.subTest(tool=slow_tool):
                         publish(grants)
                         entered, release = threading.Event(), threading.Event()
@@ -858,10 +854,12 @@ class AuthTests(unittest.TestCase):
                             self.assertEqual(answer.status_code, 200)
                             self.assertEqual(bool(answer.json()["result"].get("isError", False)), revoke)
                             if revoke:
-                                self.assertNotIn("alpha-fixture-methodology", answer.text)
-                                still = call(client, "methodology_context", "beta", 12 + index * 3)
+                                self.assertNotIn("alpha-fixture-issue", answer.text)
+                                publish({})
+                                still = call(client, "methodology_context", None, 12 + index * 3)
                                 self.assertFalse(still.json()["result"].get("isError", False))
-                                self.assertIn("beta-fixture-methodology", still.text)
+                                self.assertIn("central-fixture-methodology", still.text)
+                                methodology.assert_called_once_with("implement", [], [], None)
                             else:
                                 self.assertIn("alpha-fixture-issue", answer.text)
                                 self.assertNotIn("beta-fixture-issue", answer.text)
@@ -1441,10 +1439,9 @@ class AuthTests(unittest.TestCase):
                 tool("codex_capabilities", expected_sha="a" * 40, denied=True)
                 tool("codex_capabilities", project="unknown", expected_sha="a" * 40, denied=True)
                 self.assertEqual(catalog.call_count, 1)
-            with patch("project_os_bridge.methodology.installed_receipt", return_value={"sha": "a" * 40}), \
-                    patch("project_os_bridge.authenticated.installed_context", return_value={"complete": True}) as context:
+            with patch("project_os_bridge.authenticated.installed_context", side_effect=[{"complete": True}, ValueError("METHODOLOGY_VERSION_MISMATCH")]) as context:
                 self.assertTrue(tool("methodology_context", workflow="implement", skills=[], templates=[])["complete"])
-                context.assert_called_once_with(None, "codefusion-repo/project-os-v3", "implement", [], [], "a" * 40)
+                context.assert_called_once_with("implement", [], [], None)
                 tool("methodology_context", workflow="implement", skills=[], templates=[],
                      expected_revision="b" * 40, denied=True)
             for integration in ("infisical", "resend"):

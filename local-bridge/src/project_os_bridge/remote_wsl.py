@@ -163,6 +163,8 @@ class RemoteWSL:
         except PermissionError:
             script_verified = False
         result = {"scope": "installation", "authorized": True, "script_verified": script_verified,
+                  "staged_enrollment_count": len(manifest["projects"]),
+                  "loaded_enrollment_count": len(self.manifest["projects"]),
                   "git": git_status(),
                   "infisical": {"configured": bool(scopes),
                                 "available": any(reader_available(self.policy.root, scope) for scope in scopes)},

@@ -17,7 +17,7 @@ Repositorio o checkout accesible; locator primario solo ante ambigüedad materia
 
 ## Validación y salida
 
-Cuando el Bridge autorizado ofrezca `github_context` o `methodology_context`, reutiliza sus respuestas completas y verificadas; complementa con fuentes vivas lo faltante o desactualizado sin repetir lecturas satisfechas. `workspace_context` requiere sus grants y perfil; la lectura de cambios locales seleccionados requiere además `workspace_dirty_context`. La ausencia de estos grants no bloquea por sí sola QA. No deduzcas permisos de la disponibilidad de una herramienta.
+Cuando el Bridge autorizado ofrezca `github_context`, recupera contexto remoto agrupado (incluido AGENTS.md comprometido si se indica `agents_revision` exacto); `methodology_context` recupera únicamente la metodología central, sin proyecto. Reutiliza respuestas completas y verificadas; complementa con fuentes vivas lo faltante o desactualizado sin repetir lecturas satisfechas. `workspace_context` requiere sus grants y perfil; la lectura de cambios locales seleccionados requiere además `workspace_dirty_context`. La ausencia de estos grants no bloquea por sí sola QA. No deduzcas permisos de la disponibilidad de una herramienta.
 
 Refs, archivos y comandos observados; siguiente acción y límites de acceso. No afirmar estado remoto si no fue consultado.
 
