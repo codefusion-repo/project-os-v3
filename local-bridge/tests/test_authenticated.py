@@ -1397,7 +1397,13 @@ class AuthTests(unittest.TestCase):
         env_id = "50000000-0000-4000-8000-000000000000"
         cloud.project["environments"][0]["id"] = env_id
 
+        catalog = [cloud.project]
         def provider(req):
+            if req.url.path == "/api/v1/projects" and req.method == "GET":
+                self.assertEqual(dict(req.url.params), {"type": "secret-manager", "includeRoles": "false"})
+                self.assertEqual(req.headers["Authorization"], "Bearer " + BEARER)
+                cloud.calls.append(("GET", req.url.path, dict(req.url.params), None))
+                return httpx.Response(200, json={"projects": catalog, "totalCount": len(catalog)})
             if req.url.path == FOLDERS:
                 return httpx.Response(200, json={"folders": [{"name": "test", "envId": env_id,
                     "id": "60000000-0000-4000-8000-000000000000", "parentId": "70000000-0000-4000-8000-000000000000"}]})
@@ -1413,8 +1419,9 @@ class AuthTests(unittest.TestCase):
                 response = client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 1,
                     "method": method, "params": params})
                 self.assertEqual(response.status_code, 200)
+                discovery = params.get("name") == "infisical_resource_status" and "project_name" in params.get("arguments", {})
                 for private in (recipient, mail["from"], mail["api_key"], "provider-id-fixture", str(self.root),
-                                BEARER, BOOTSTRAP, PRIVATE, PRIVATE_KEY, PROJECT):
+                                BEARER, BOOTSTRAP, PRIVATE, PRIVATE_KEY) + (() if discovery else (PROJECT,)):
                     self.assertNotIn(private, response.text)
                 return response.json()["result"]
 
@@ -1463,6 +1470,29 @@ class AuthTests(unittest.TestCase):
                              ["/api/v1/auth/universal-auth/login", "/api/v1/projects/" + PROJECT])
             cloud.project["environments"] = saved
             cloud.calls.clear()
+            tool("infisical_resource_status", project_id=PROJECT, project_name="sandbox-qa", denied=True)
+            tool("infisical_resource_status", project_name="sandbox-qa", environment="dev", path="/test", denied=True)
+            self.assertEqual(cloud.calls, [])
+            catalog.append({**cloud.project, "id": "90000000-0000-4000-8000-000000000000", "slug": "unrelated", "name": "Unrelated"})
+            found = tool("infisical_resource_status", project_name=cloud.project["slug"])
+            self.assertEqual(found, {"configured": True, "available": True, "authenticated": "verified",
+                                     "authorized": "verified", "project_id": PROJECT})
+            self.assertEqual([call[1] for call in cloud.calls],
+                             ["/api/v1/auth/universal-auth/login", "/api/v1/projects", "/api/v1/projects/" + PROJECT])
+            self.assertEqual(tool("infisical_resource_status", project_name=cloud.project["name"]), found)
+            missing = tool("infisical_resource_status", project_name="absent")
+            self.assertEqual(missing["reason"], "INFISICAL_NOT_FOUND")
+            self.assertNotIn("project_id", missing)
+            catalog[1]["name"] = cloud.project["name"]
+            ambiguous = tool("infisical_resource_status", project_name=cloud.project["name"])
+            self.assertEqual(ambiguous["reason"], "INFISICAL_PROJECT_MISMATCH")
+            self.assertNotIn("project_id", ambiguous)
+            catalog.pop()
+            cloud.project_code = 403
+            blocked_discovery = tool("infisical_resource_status", project_name=cloud.project["name"])
+            self.assertEqual(blocked_discovery["authorized"], "denied")
+            self.assertNotIn("project_id", blocked_discovery)
+            cloud.calls.clear()
             cloud.project_code = 403
             denied_project = tool("infisical_resource_status", project_id=PROJECT)
             self.assertEqual((denied_project["authenticated"], denied_project["authorized"]), ("verified", "denied"))
@@ -1488,8 +1518,13 @@ class AuthTests(unittest.TestCase):
             tool("infisical_resource_status", **target, denied=True)
             self.assertTrue(tool("remote_wsl_status")["authorized"])
             original_policy = json.loads((state / BINDINGS).read_text())
+            # A newly bound resource with no live READ grant must not be discoverable.
+            from test_infisical import config
+            write_private(state / BINDINGS, {**original_policy, "revoked": config()})
+            tool("infisical_resource_status", project_name=cloud.project["name"], denied=True)
             write_private(state / BINDINGS, {})
             tool("infisical_resource_status", project_id=PROJECT, denied=True)
+            tool("infisical_resource_status", project_name=cloud.project["name"], denied=True)
             write_private(state / BINDINGS, original_policy)
             def revoke_during_catalog(*args):
                 (state / MANIFEST).unlink()

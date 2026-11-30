@@ -297,6 +297,27 @@ class InfisicalClient:
         details = self.project_details(missing=missing)
         return details[0] if details is not None else None
 
+    def discover_project(self, name):
+        """Resolve exactly one accessible secret-manager project by native name or slug."""
+        if not isinstance(name, str) or not 1 <= len(name) <= 128 or not name.isprintable() or name != name.strip():
+            raise InfisicalError("INFISICAL_INVALID_RESPONSE")
+        body = self.request("GET", PROJECTS, params={"type": "secret-manager", "includeRoles": "false"})
+        projects = body.get("projects")
+        if not isinstance(projects, list) or type(body.get("totalCount")) is not int or body["totalCount"] != len(projects):
+            raise InfisicalError("INFISICAL_INVALID_RESPONSE")
+        if any(not isinstance(entry, dict) for entry in projects):
+            raise InfisicalError("INFISICAL_INVALID_RESPONSE")
+        selected = [entry for entry in projects if name in (entry.get("name"), entry.get("slug"))]
+        if not selected:
+            raise InfisicalError("INFISICAL_NOT_FOUND")
+        if len(selected) != 1:
+            raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
+        entry = selected[0]
+        if (entry.get("orgId") != self.config["organization_id"] or entry.get("type") != "secret-manager"
+                or not matches(UUID, entry.get("id"))):
+            raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
+        return entry["id"]
+
     def project_metadata(self, *, missing=False, project_id=None):
         """Validate project identity without requiring an environment or secret scope."""
         config = self.config

@@ -815,12 +815,15 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             return await admin_call(lambda actor, check, _: admin.status(jobs, actor, project, check, job_id))
 
         @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
-        async def infisical_resource_status(project_id: StrictStr, environment: Literal["dev", "staging"] | None = None,
-                                             path: StrictStr | None = None) -> dict:
-            """Verify native project metadata; optionally verify an explicitly authorized folder."""
-            if (environment is None) != (path is None):
+        async def infisical_resource_status(project_id: StrictStr | None = None,
+                                             environment: Literal["dev", "staging"] | None = None,
+                                             path: StrictStr | None = None,
+                                             project_name: StrictStr | None = None) -> dict:
+            """Verify a native project ID or discover one exact name/slug; optional authorized folder probe."""
+            if ((project_id is None) == (project_name is None) or (environment is None) != (path is None)
+                    or (project_name is not None and environment is not None)):
                 raise ToolError("DENIED")
-            target = {"project_id": project_id}
+            target = {"project_name": project_name} if project_name is not None else {"project_id": project_id}
             if environment is not None:
                 target.update(environment=environment, path=path)
             return await admin_call(lambda actor, check, _: admin.infisical_status(actor, target, check))
