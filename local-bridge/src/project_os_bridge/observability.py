@@ -46,7 +46,7 @@ def list_authorized(jobs, actor, access, check, *, project=None, resource=None,
         check()
         # Internal capability/fetch records lack the workspace reader contract.
         if row["workflow"] not in {"probe_check", "fixture_package",
-                                    "workspace_prepare", "workspace_execute"}:
+                                    "workspace_prepare", "workspace_execute", "remote_wsl_enrollment"}:
             continue
         try:
             jobs.policy.require(actor, "read", row["resource"])
@@ -56,7 +56,7 @@ def list_authorized(jobs, actor, access, check, *, project=None, resource=None,
         alias = request.get("project") if isinstance(request, dict) else None
         if project is not None and alias != project:
             continue
-        operation = request.get("profile") if isinstance(request, dict) else row["workflow"]
+        operation = request.get("profile", row["workflow"]) if isinstance(request, dict) else row["workflow"]
         elapsed = (datetime.fromisoformat(row["updated"]) if row["state"] in TERMINAL
                    else datetime.now(timezone.utc)) - datetime.fromisoformat(row["created"])
         visible.append({**row, "project": alias, "operation": operation,

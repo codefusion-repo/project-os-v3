@@ -1272,6 +1272,68 @@ class AuthTests(unittest.TestCase):
             self.assertEqual(payload(tool("get_job_evidence", job_id=revoked))["state"], "BLOCKED")
             self.assertEqual((source / "note.txt").read_text(), "dirty\n")
 
+    def test_remote_wsl_uses_oauth_exact_plan_and_no_replay(self):
+        from project_os_bridge.diagnostics import Diagnostics
+        from project_os_bridge.github_operational import MultiProjectContext
+        from project_os_bridge.remote_wsl import MANIFEST, SCRIPT
+        from test_remote_wsl import RECIPIENT, setup_policy
+
+        state = self.root / "state"
+        state.mkdir(mode=0o700)
+        verifier = Verifier(ISSUER, RESOURCE, SUBJECT, state, jwks=self.jwks)
+        _, _, _, jobs = setup_policy(self.root, SUBJECT, verifier)
+        app = build_http_app(verifier, jobs, workspace_candidate=True,
+                             diagnostics=Diagnostics(verifier, self.root),
+                             github_provider=MultiProjectContext(verifier))
+        headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + self.token()}
+        with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+            def call(method, params):
+                response = client.post("/mcp", headers=headers,
+                    json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn(RECIPIENT, response.text)
+                self.assertNotIn(str(self.root), response.text)
+                return response.json()["result"]
+
+            def tool(name, **args):
+                return call("tools/call", {"name": name, "arguments": args})
+
+            def result(reply):
+                self.assertFalse(reply.get("isError"), reply)
+                return json.loads(reply["content"][0]["text"])
+
+            protocol = call("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                           "clientInfo": {"name": "test", "version": "1"}})
+            headers["MCP-Protocol-Version"] = protocol["protocolVersion"]
+            self.assertTrue(tool("preview_remote_wsl", project="other", request_key="mcp").get("isError"))
+            approval = result(tool("preview_remote_wsl", project="demo", request_key="mcp"))
+            args = {key: approval[key] for key in ("project", "script", "script_sha256", "operation_sha256")}
+            args["request_key"] = "mcp"
+            self.assertEqual(args["script"], SCRIPT)
+            self.assertTrue(tool("submit_remote_wsl", **(args | {"script": "shell"})).get("isError"))
+            self.assertTrue(tool("submit_remote_wsl", **(args | {"operation_sha256": "0" * 64})).get("isError"))
+            self.assertTrue(tool("submit_remote_wsl", **(args | {"command": "uname"})).get("isError"))
+            first = result(tool("submit_remote_wsl", **args))
+            self.assertEqual(result(tool("submit_remote_wsl", **args)), first)
+            self.assertEqual(result(tool("get_job_status", job_id=first["job_id"]))["state"], "QUEUED")
+            self.assertEqual(result(tool("cancel_job", job_id=first["job_id"])), {"cancelled": True})
+            continuation = result(tool("preview_remote_wsl", project="demo", request_key="continue",
+                                       continue_from=first["job_id"]))
+            args = {key: continuation[key] for key in
+                    ("project", "script", "script_sha256", "operation_sha256", "continue_from")}
+            args["request_key"] = "continue"
+            self.assertTrue(tool("submit_remote_wsl", **args).get("isError"))
+            from contextlib import nullcontext
+            with patch("project_os_bridge.lifecycle.exclusive_lifecycle", nullcontext):
+                observed = result(tool("reconcile_remote_wsl", job_id=first["job_id"]))
+            self.assertTrue(observed["continuation_available"])
+            second = result(tool("submit_remote_wsl", **args))
+            self.assertNotEqual(second["job_id"], first["job_id"])
+            self.assertEqual(result(tool("submit_remote_wsl", **args)), second)
+            (state / MANIFEST).unlink()
+            self.assertTrue(tool("get_job_evidence", job_id=first["job_id"]).get("isError"))
+            self.assertTrue(tool("submit_remote_wsl", **args).get("isError"))
+
     def test_infisical_mcp_uses_independent_live_grants_and_never_returns_values(self):
         from project_os_bridge.execution import WorkspaceWSL
         from project_os_bridge.infisical import BINDINGS, CREATE, ENROLL, ENROLLMENT, READ, USE, WRITE

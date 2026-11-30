@@ -527,6 +527,8 @@ class Maintenance:
         return read_json(self.venv.parent / ".venv-install.rollback/transaction.json")
 
     def idle_jobs(self):
+        from .remote_wsl import PENDING_EFFECT
+
         # Early read-only check to avoid a predictable service outage. The
         # existing coordinator repeats the authoritative check after stop.
         db = self.state / "jobs.sqlite3"
@@ -552,6 +554,9 @@ class Maintenance:
                     raise RuntimeError("Pending QA finalization")
             if conn.execute("SELECT 1 FROM fixture_effects WHERE resolved_at IS NULL LIMIT 1").fetchone():
                 raise RuntimeError("Unresolved effects")
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_wsl_inputs'").fetchone() and conn.execute(
+                    "SELECT 1 FROM jobs j WHERE " + PENDING_EFFECT + " LIMIT 1").fetchone():
+                raise RuntimeError("Unresolved remote administration effects")
 
     def preflight(self, record):
         req = record["request"]

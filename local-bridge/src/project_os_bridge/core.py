@@ -34,8 +34,13 @@ class Jobs:
         self.probe = Probe(root)
         self.policy = policy
         self.workflows = frozenset(workflows)
-        if not self.workflows <= {"probe_check", "fixture_package", "workspace_prepare", "workspace_execute"}:
+        if not self.workflows <= {"probe_check", "fixture_package", "workspace_prepare", "workspace_execute",
+                                  "remote_wsl_enrollment"}:
             raise ValueError("Unknown workflow configuration")
+        if "remote_wsl_enrollment" in self.workflows:
+            from .workspace_jobs import SupervisedWorkspacePolicy
+            if type(policy) is not SupervisedWorkspacePolicy or policy.admin is None or policy.root != root:
+                raise ValueError("Supervised remote administration required")
         self.db = root / "jobs.sqlite3"
         import os
         try:
@@ -62,6 +67,13 @@ class Jobs:
             if self.workflows & {"workspace_prepare", "workspace_execute"}:
                 c.execute("""CREATE TABLE IF NOT EXISTS workspace_inputs (
                     job_id TEXT PRIMARY KEY, request TEXT NOT NULL)""")
+            if "remote_wsl_enrollment" in self.workflows:
+                c.execute("""CREATE TABLE IF NOT EXISTS remote_wsl_inputs (
+                    job_id TEXT PRIMARY KEY, request TEXT NOT NULL, expires REAL NOT NULL,
+                    project TEXT NOT NULL, approval TEXT NOT NULL, UNIQUE(project, approval))""")
+            if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_wsl_inputs'").fetchone():
+                c.execute("""CREATE TABLE IF NOT EXISTS remote_wsl_effects (
+                    job_id TEXT PRIMARY KEY, authority TEXT NOT NULL, journal TEXT NOT NULL)""")
 
             # Legacy interrupted/uncertain fixtures have no recorded identity.
             # Do not infer absence or silently migrate their external effects.
@@ -105,12 +117,15 @@ class Jobs:
     def event(self, c, job_id, state):
         c.execute("INSERT INTO events(job_id,state,at) VALUES(?,?,?)", (job_id,state,now()))
 
-    def submit(self, principal, resource, workflow, request_key, *, expected_sha=None, workspace=None):
+    def submit(self, principal, resource, workflow, request_key, *, expected_sha=None, workspace=None,
+               admin=None, expires=None):
         self.policy.require(principal, "submit", resource)
         expected_resource = "disposable"
         if workflow in {"workspace_prepare", "workspace_execute"}:
             from .workspace_jobs import workspace_resource
             expected_resource = workspace_resource(self.policy)
+        if workflow == "remote_wsl_enrollment":
+            expected_resource = "remote-wsl"
         if resource != expected_resource or workflow not in self.workflows:
             raise ValueError("Unknown workflow or resource")
         if workflow == "fixture_package":
@@ -128,6 +143,17 @@ class Jobs:
             raise ValueError("Unexpected workspace parameters")
         if not isinstance(request_key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", request_key):
             raise ValueError("Invalid request key")
+        if workflow == "remote_wsl_enrollment":
+            import math
+            import time
+            if type(expires) not in (int, float) or not math.isfinite(expires) or expires <= time.time():
+                raise PermissionError("DENIED")
+            self.policy.admin.authorize(principal, admin, request_key)
+            project = admin["project"]
+            plan = self.policy.admin.require(principal, project)
+            admin_json = json.dumps(admin, sort_keys=True, separators=(",", ":"))
+        elif admin is not None or expires is not None:
+            raise ValueError("Unexpected administration parameters")
         with self.transaction() as c:
             row = c.execute("SELECT * FROM jobs WHERE principal=? AND resource=? AND request_key=?",
                             (principal,resource,request_key)).fetchone()
@@ -144,7 +170,14 @@ class Jobs:
                                            (row["id"],)).fetchone()
                     if not parameters or parameters["request"] != workspace:
                         raise ValueError("Idempotency conflict")
+                if workflow == "remote_wsl_enrollment":
+                    parameters = c.execute("SELECT request FROM remote_wsl_inputs WHERE job_id=?",
+                                           (row["id"],)).fetchone()
+                    if not parameters or parameters["request"] != admin_json:
+                        raise ValueError("Idempotency conflict")
                 return row["id"]
+            if workflow == "remote_wsl_enrollment":
+                approval, journal = self.policy.admin.admit(c, principal, admin, plan)
             # An active workspace execution owns a journaled effect until cleanup.
             # Admit other workspace jobs to the queue only; claim still fences all
             # unresolved effects and the exclusive worker remains unchanged.
@@ -183,6 +216,11 @@ class Jobs:
                 c.execute("INSERT INTO package_inputs VALUES(?,?)", (job_id, expected_sha))
             if workflow in {"workspace_prepare", "workspace_execute"}:
                 c.execute("INSERT INTO workspace_inputs VALUES(?,?)", (job_id, workspace))
+            if workflow == "remote_wsl_enrollment":
+                c.execute("INSERT INTO remote_wsl_inputs VALUES(?,?,?,?,?)",
+                          (job_id, admin_json, expires, project, approval))
+                c.execute("INSERT INTO remote_wsl_effects VALUES(?,?,?)",
+                          (job_id, plan["approval"], json.dumps(journal)))
             self.event(c, job_id, "QUEUED")
             return job_id
 
@@ -190,7 +228,7 @@ class Jobs:
         """Bounded metadata snapshot, never results, prompts or request keys.
         Caller must apply the same per-Job live authorization before disclosure.
         """
-        if not principal or resource not in (None, "disposable", "workspace"):
+        if not principal or resource not in (None, "disposable", "workspace", "remote-wsl"):
             raise ValueError("INVALID_JOB_FILTER")
         if state not in (None, "QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "BLOCKED",
                          "INTERRUPTED", "CANCELLED"):
@@ -277,6 +315,14 @@ class Jobs:
                         except (ValueError, TypeError):
                             raise PermissionError("Invalid workspace request") from None
                     selected_context = None
+                    if row["workflow"] == "remote_wsl_enrollment":
+                        import time
+                        parameters = c.execute("SELECT request,expires FROM remote_wsl_inputs WHERE job_id=?",
+                                               (row["id"],)).fetchone()
+                        if not parameters or parameters["expires"] <= time.time():
+                            raise PermissionError("DENIED")
+                        admin = json.loads(parameters["request"])
+                        self.policy.admin.authorize(row["principal"], admin, row["request_key"])
                     if row["workflow"] == "workspace_execute":
                         if workspace_contexts is not None:
                             from .workspace_profiles import execution_route
@@ -287,7 +333,8 @@ class Jobs:
                         if workspace.get("context_id") != selected_context:
                             raise PermissionError("Workspace context unavailable")
                 except PermissionError:
-                    self.transition(c,row["id"],"QUEUED","BLOCKED")
+                    result = {"effects": "none"} if row["workflow"] == "remote_wsl_enrollment" else None
+                    self.transition(c,row["id"],"QUEUED","BLOCKED",result)
                     continue
                 self.transition(c,row["id"],"QUEUED","RUNNING")
                 claimed = dict(row)
@@ -295,7 +342,9 @@ class Jobs:
                     claimed["workspace"] = workspace
                 if row["workflow"] == "fixture_package":
                     claimed["expected_sha"] = parameters["expected_sha"]
-                if row["workflow"] == "workspace_execute" and selected_context is not None:
+                if row["workflow"] == "remote_wsl_enrollment":
+                    claimed["admin"], claimed["admin_expires"] = admin, parameters["expires"]
+                if selected_context is not None:
                     effect_context = selected_context
                     token = uuid.uuid4().hex
                     c.execute("INSERT INTO fixture_effects(job_id,token,context_id) VALUES(?,?,?)",
@@ -314,6 +363,10 @@ class Jobs:
         if state not in {"SUCCEEDED","FAILED","BLOCKED"}:
             raise ValueError("Invalid terminal state")
         with self.transaction() as c:
+            if c.execute("SELECT 1 FROM jobs WHERE id=? AND workflow='remote_wsl_enrollment'",
+                         (job_id,)).fetchone():
+                from .remote_wsl import effect_state
+                result = {**(result or {}), "effects": "complete" if state == "SUCCEEDED" else effect_state(c, job_id)}
             self.transition(c,job_id,"RUNNING",state,result)
             if fixture_absent is True:
                 c.execute("UPDATE fixture_effects SET resolved_at=? WHERE job_id=? AND context_id=? AND resolved_at IS NULL",
@@ -333,7 +386,11 @@ class Jobs:
     def recover_interrupted(self):
         """Only call after exclusive worker lock is acquired."""
         with self.transaction() as c:
-            rows = c.execute("SELECT id FROM jobs WHERE state='RUNNING'").fetchall()
+            rows = c.execute("SELECT id,workflow FROM jobs WHERE state='RUNNING'").fetchall()
             for row in rows:
-                self.transition(c,row["id"],"RUNNING","INTERRUPTED")
+                result = None
+                if row["workflow"] == "remote_wsl_enrollment":
+                    from .remote_wsl import effect_state
+                    result = {"effects": effect_state(c, row["id"])}
+                self.transition(c,row["id"],"RUNNING","INTERRUPTED",result)
             return len(rows)

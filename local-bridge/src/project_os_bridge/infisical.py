@@ -14,11 +14,13 @@ from pathlib import Path
 import httpx
 
 from .github_operational import _private_bytes, _unique_object
+from .github_context import PROJECT
 from .workos_auth import private_file
 from .workspace_profiles import PROFILES
 
 BINDINGS = "workspace-infisical.json"
 ENROLLMENT = "$enrollment"
+PROJECT_ENROLLMENT = "$project_enrollment"
 MAX_BINDINGS = 65536
 USE = "infisical_use"
 READ = "infisical_read"
@@ -515,15 +517,22 @@ def selected_entries(data, profile, entries, static_names):
 
 
 class InfisicalBindings:
-    def __init__(self, root, initial_grants, *, entries=None, transport=None):
+    def __init__(self, root, initial_grants, *, entries=None, transport=None, allow_missing=False):
         self.path = root / BINDINGS
         self.identities = root / "infisical-identities"
         self.transport = transport
         self.write_lock = threading.Lock()
         self.entries = entries or {}
+        self.allow_missing = allow_missing
         self.bindings = self.read()
         self.enrollment = (validate_enrollment(self.bindings.pop(ENROLLMENT))
                            if ENROLLMENT in self.bindings else None)
+        self.project_enrollment = self.bindings.pop(PROJECT_ENROLLMENT, {})
+        if (not isinstance(self.project_enrollment, dict)
+                or any(not PROJECT.fullmatch(alias) for alias in self.project_enrollment)):
+            raise ValueError("INFISICAL_ENROLLMENT_POLICY_INVALID")
+        for policy in self.project_enrollment.values():
+            validate_enrollment(policy)
         for project, data in self.bindings.items():
             validate_binding(data)
             if ("repository_id" not in data
@@ -535,6 +544,10 @@ class InfisicalBindings:
             if raw is None:
                 raw = _private_bytes(self.path, MAX_BINDINGS)
             data = json.loads(raw, object_pairs_hook=_unique_object)
+        except FileNotFoundError:
+            if self.allow_missing and not os.path.lexists(self.path):
+                return {}
+            raise InfisicalError("INFISICAL_BINDING_UNAVAILABLE") from None
         except (OSError, ValueError, RecursionError):
             raise InfisicalError("INFISICAL_BINDING_UNAVAILABLE") from None
         if not isinstance(data, dict):
@@ -572,7 +585,7 @@ class InfisicalBindings:
         return InfisicalClient(data, self.identities / (data[role] + ".json"), current, transport=self.transport)
 
     def approved_reservation(self, project, check, scope):
-        policy = self.enrollment
+        policy = self.project_enrollment.get(project, self.enrollment)
         if policy is None or scope is None:
             raise InfisicalError("INFISICAL_NOT_ENROLLED")
         eligible = {profile for profile, key in PROFILE_FOLDERS.items() if key in policy}
@@ -599,7 +612,9 @@ class InfisicalBindings:
         def current(*, verify=False):
             check()
             live = self.read()
-            if live.get(ENROLLMENT) != policy or project in live:
+            scoped = live.get(PROJECT_ENROLLMENT, {})
+            if (not isinstance(scoped, dict) or scoped.get(project, live.get(ENROLLMENT)) != policy
+                    or project in live):
                 raise InfisicalError("INFISICAL_BINDING_CHANGED")
             if scope(eligible, verify=verify) != (repository_id, profiles):
                 raise InfisicalError("INFISICAL_AUTHORIZATION_REVOKED")
@@ -607,7 +622,7 @@ class InfisicalBindings:
         current()
         return data, repository_id, current
 
-    def activate(self, project, binding, current):
+    def activate(self, project, binding, current, *, mark=None):
         # The same-directory atomic replacement used for supervised enrollment.
         # One Bridge serializes its writes. Recheck the owner-private file before
         # replacing it so changes seen during the request are preserved.
@@ -628,6 +643,8 @@ class InfisicalBindings:
             current(verify=True)
             if _private_bytes(self.path, MAX_BINDINGS) != original or project in self.read(original):
                 raise InfisicalError("INFISICAL_BINDING_CHANGED")
+            if mark is not None:
+                mark(binding, "pending")
             os.replace(temporary, self.path)
             temporary = None
             self.bindings[project] = binding
@@ -636,6 +653,10 @@ class InfisicalBindings:
                 os.fsync(fd)
             finally:
                 os.close(fd)
+            if mark is not None:
+                if _private_bytes(self.path, MAX_BINDINGS) != payload:
+                    raise InfisicalError("INFISICAL_BINDING_CHANGED")
+                mark(binding, "verified")
         except (InfisicalError, PermissionError):
             raise
         except (OSError, ValueError):
@@ -697,7 +718,7 @@ class InfisicalBindings:
                         result[kind + "_names"] = sorted(name for name in entries if matches(VISIBLE_NAME, name))
         return result
 
-    def enroll(self, project, check, *, scope=None):
+    def enroll(self, project, check, *, scope=None, mark=None):
         with self.write_lock:
             if project in self.bindings:
                 return self.inspect(project, check, names=False)
@@ -712,7 +733,7 @@ class InfisicalBindings:
                     raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
             binding = {key: value for key, value in data.items() if key not in {"creator", "new_project"}}
             binding.update(project_id=details[0], repository_id=repo_id)
-            self.activate(project, binding, current)
+            self.activate(project, binding, current, mark=mark)
             return {"project": project, "environment": data["environment"], "status": "verified"}
 
     def create(self, project, check, *, scope=None):
