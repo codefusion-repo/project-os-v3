@@ -268,7 +268,8 @@ class InfisicalTests(unittest.TestCase):
         original = {ENROLLMENT: enrollment_policy(), "demo": pilot}
         write_private(self.root / BINDINGS, original)
         grants = dict.fromkeys(("demo", "alpha", "beta"), OPS)
-        entries = {"alpha": {"repository_id": 17}, "beta": {"repository_id": 29}}
+        entries = {"alpha": {"repository_id": 17, "repository": "example/Alpha-App"},
+                   "beta": {"repository_id": 29, "repository": "example/Beta"}}
 
         def load():
             return InfisicalBindings(self.root, grants, entries=entries, transport=self.cloud.transport)
@@ -298,6 +299,8 @@ class InfisicalTests(unittest.TestCase):
         self.assertEqual(bindings.create("beta", check, scope=beta)["status"], "created")
         ids = {slug: project["id"] for slug, project in self.cloud.projects.items()}
         self.assertEqual(set(ids), {first["slug"], second["slug"]})
+        self.assertEqual(self.cloud.projects[first["slug"]]["name"], "Alpha-App QA")
+        self.assertEqual(self.cloud.projects[second["slug"]]["name"], "Beta QA")
         self.assertEqual(set(self.cloud.folders), {(ids[first["slug"]], "/build"),
                          (ids[first["slug"]], "/build/public"), (ids[second["slug"]], "/test")})
         self.assertEqual(backend.identities(), before)
@@ -364,7 +367,7 @@ class InfisicalTests(unittest.TestCase):
         bindings = load()
         scope = self.scope(17, "flutter-test")
         check = lambda: None
-        new = reservation(ORG, 17)
+        new = {**reservation(ORG, 17), "name": "Project OS dev/QA 17"}
         project = self.cloud.reserved_project(new)
         project["description"] = PRIVATE
         for operation in (bindings.create, bindings.enroll):
@@ -383,6 +386,44 @@ class InfisicalTests(unittest.TestCase):
             folder[field] = old
         self.assertEqual(bindings.read(), original)
         self.assertEqual(self.cloud.methods("POST", FOLDERS), 2)
+
+    def test_dynamic_legacy_name_and_display_rename_preserve_identity(self):
+        original, load = self.enrollment_bindings()
+        bindings = load()
+        scope = self.scope(17, "flutter-test")
+        check = lambda: None
+        new = {**reservation(ORG, 17), "name": "Project OS dev/QA 17"}
+        project = self.cloud.reserved_project(new)
+        self.assertEqual(bindings.create("alpha", check, scope=scope)["status"], "present")
+        project["name"] = "Alpha-App QA"
+        self.assertEqual(bindings.enroll("alpha", check, scope=scope)["status"], "verified")
+        persisted = bindings.read()
+        project["name"] = "Renamed QA"
+        self.assertEqual(load().inspect("alpha", check)["status"], "verified")
+        self.assertEqual(load().create("alpha", check)["status"], "present")
+        self.assertEqual(load().job_values("alpha", "flutter-test", lambda: True), {})
+        self.assertEqual(bindings.read(), persisted)
+        self.assertEqual({key: persisted[key] for key in original}, original)
+        self.assertEqual(self.cloud.methods("POST", PROJECTS), 0)
+        for field, bad in (("slug", "different-slug"), ("orgId", PROJECT),
+                           ("description", "wrong marker"), ("type", "other")):
+            old = project[field]
+            project[field] = bad
+            with self.subTest(field=field), self.assertRaisesRegex(InfisicalError, "^INFISICAL_PROJECT_MISMATCH$"):
+                bindings.inspect("alpha", check)
+            project[field] = old
+
+    def test_dynamic_display_name_is_bounded_and_scope_mismatch_is_denied(self):
+        _, load = self.enrollment_bindings()
+        bindings = load()
+        scope = self.scope(17, "flutter-test")
+        check = lambda: None
+        bindings.entries["alpha"]["repository"] = "example/" + "A" * 100
+        data, _, _ = bindings.approved_reservation("alpha", check, scope)
+        self.assertEqual(data["new_project"]["name"], "A" * 61 + " QA")
+        self.assertEqual(data["new_project"]["slug"], reservation(ORG, 17)["slug"])
+        with self.assertRaisesRegex(InfisicalError, "^INFISICAL_PROJECT_MISMATCH$"):
+            bindings.approved_reservation("alpha", check, self.scope(29, "flutter-test"))
 
     def test_metadata_and_enrollment_are_scoped_and_read_only(self):
         bindings = self.bindings()
