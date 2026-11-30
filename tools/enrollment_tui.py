@@ -634,6 +634,7 @@ class Enrollment:
             choice = self.ui.menu("Capacidades de " + alias, [
                 ("verify", "Verificar identidad y permisos guardados"),
                 ("repair", "Reparar asociación del alias"),
+                ("legacy", "Reconciliar binding legado QA o Infisical"),
                 ("enable", "Autorizar o reparar capacidades seleccionadas"),
                 ("revoke", "Revocar capacidades seleccionadas"),
                 ("resend", "Notificaciones internas Resend"),
@@ -657,6 +658,20 @@ class Enrollment:
                     "Comprueba origin, checkout y acceso del lector GitHub. Conserva el binding existente."])
             elif choice == "repair":
                 self.repair_binding(alias, entry)
+            elif choice == "legacy":
+                resource = self.ui.menu("Reconciliar binding legado", [
+                    ("expo-apk-qa", "Firma y perfil Expo QA"),
+                    ("flutter-apk-qa", "Firma y perfil Flutter QA"),
+                    ("infisical", "Binding Infisical dev/QA"),
+                    ("back", "Volver")])
+                if resource not in (None, "back"):
+                    self.action("Verificar y reconciliar binding existente",
+                                ["reconcile-legacy", alias, resource], [
+                        entry["repository"] + " · ID " + str(entry["repository_id"]),
+                        "Se comprueba el vínculo histórico y la identidad del recurso.",
+                        "No se crean firmas, credenciales, grants ni recursos nuevos.",
+                        "Si la evidencia es insuficiente, se conserva el binding bloqueado.",
+                    ])
             elif choice == "resend":
                 if alias.casefold() == "installation":
                     self.ui.show("Resend", ["Este alias está reservado para mantenimiento."])

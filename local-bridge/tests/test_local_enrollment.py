@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import sqlite3
 import tempfile
@@ -13,6 +14,82 @@ from project_os_bridge.notifications import validate_config
 
 
 class EnrollmentTests(unittest.TestCase):
+    def test_legacy_history_requires_exact_checkout_and_recipe(self):
+        from project_os_bridge.workspace_preflight import binding_digest
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            entry = {"config": str(root / ".project-os/config.json"),
+                     "repository": "org/app", "repository_id": 42}
+            request = {"project": "app", "profile": "expo-apk-qa",
+                       "binding": binding_digest(entry, root),
+                       "qa_signer_sha256": "signer", "qa_plan_sha256": "plan"}
+            db = sqlite3.connect(":memory:")
+            self.addCleanup(db.close)
+            db.row_factory = sqlite3.Row
+            db.executescript("CREATE TABLE jobs (id TEXT, workflow TEXT, state TEXT, result TEXT);"
+                             "CREATE TABLE workspace_inputs (job_id TEXT, request TEXT);")
+            class History:
+                @contextmanager
+                def transaction(self):
+                    yield db
+            db.execute("INSERT INTO jobs VALUES ('1','workspace_execute','SUCCEEDED',?)",
+                       (json.dumps({"repository_id": 42}),))
+            db.execute("INSERT INTO workspace_inputs VALUES ('1',?)", (json.dumps(request),))
+            args = (History(), "app", entry, "expo-apk-qa")
+            self.assertEqual(enrollment.legacy_history(*args, signer="signer", plan="plan"),
+                             [{"repository_id": 42}])
+            self.assertEqual(enrollment.legacy_history(*args, signer="different", plan="plan"), [])
+            changed = {**entry, "repository_id": 43}
+            with self.assertRaisesRegex(PermissionError, "LEGACY_HISTORY_AMBIGUOUS"):
+                enrollment.legacy_history(History(), "app", changed, "expo-apk-qa",
+                                          signer="signer", plan="plan")
+
+    def test_reconcile_legacy_qa_only_adds_id_and_is_idempotent(self):
+        from project_os_bridge.workspace_preflight import binding_digest
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            alias = "app"
+            entry = {"config": str(root / ".project-os/config.json"),
+                     "repository": "org/app", "repository_id": 42}
+            path = root / enrollment.SUPERVISED_EXECUTION
+            old = {alias: {"expo-apk-qa": {"qa": {"native": "native"},
+                     "qa_signing": {"package": "org.app", "java_home": "/java", "build_tools": "/sdk"}}},
+                   "neighbor": {"expo-apk-qa": {"repository_id": 44}}}
+            enrollment.write_private(path, None, old)
+            @contextmanager
+            def state(_):
+                yield root
+            @contextmanager
+            def lock(_):
+                yield
+            db = sqlite3.connect(":memory:")
+            self.addCleanup(db.close)
+            db.executescript("CREATE TABLE jobs (id TEXT, state TEXT);"
+                             "CREATE TABLE workspace_inputs (job_id TEXT, request TEXT);")
+            class History:
+                @contextmanager
+                def transaction(self):
+                    yield db
+            with (patch.object(enrollment, "local_change", state),
+                  patch.object(enrollment, "registry_entries", return_value={alias: entry}),
+                  patch.object(enrollment, "read_project_binding", return_value=(alias, "org/app", 42)),
+                  patch.object(enrollment, "verify_project", return_value={"identity": True}),
+                  patch.object(enrollment, "Jobs", return_value=History()),
+                  patch("project_os_bridge.worker.exclusive_worker", lock),
+                  patch("project_os_bridge.infisical.binding_write_lock", lock),
+                  patch.object(enrollment, "verify_legacy_qa") as verify):
+                verify.side_effect = PermissionError("LEGACY_HISTORY_AMBIGUOUS")
+                with self.assertRaises(PermissionError):
+                    enrollment.reconcile_legacy(root, alias, "expo-apk-qa")
+                self.assertEqual(enrollment.raw_config(path, 65536)[1], old)
+                verify.side_effect = None
+                self.assertTrue(enrollment.reconcile_legacy(root, alias, "expo-apk-qa"))
+                self.assertFalse(enrollment.reconcile_legacy(root, alias, "expo-apk-qa"))
+            expected = json.loads(json.dumps(old))
+            expected[alias]["expo-apk-qa"]["repository_id"] = 42
+            self.assertEqual(enrollment.raw_config(path, 65536)[1], expected)
+
+
     def test_group_selection_is_idempotent_and_revocation_is_scoped(self):
         current = {"infisical_read"}
         selected = ["git-read", "codex-implement"]
