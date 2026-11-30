@@ -98,6 +98,18 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             raise PermissionError("DENIED")
         return token.subject
 
+    def workspace_alias(project):
+        """Resolve the user-facing spelling without changing the authorized resource."""
+        if not supervised_workspace:
+            return project, lambda: None
+        canonical = jobs.policy.canonical_project(project)
+
+        def check_alias():
+            if jobs.policy.canonical_project(project) != canonical:
+                raise PermissionError("DENIED")
+
+        return canonical, check_alias
+
     @mcp.tool(annotations=read)
     async def health() -> dict:
         """Report authenticated service status and local capability admission."""
@@ -226,23 +238,28 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
         async def submit_workspace_request(project, expected_sha, profile, request_key, *, execute, changes=None, pr=None, preview=False, operation_sha256=None):
             actor = principal()
             token = get_access_token()
+            canonical = None
 
             def check():
                 if (principal() != actor or token.expires_at is None
                         or token.expires_at <= time.time()):
                     raise PermissionError("DENIED")
+                if canonical is not None and supervised_workspace and jobs.policy.canonical_project(project) != canonical:
+                    raise PermissionError("DENIED")
 
             def submit():
+                nonlocal canonical
                 try:
                     check()
+                    canonical = jobs.policy.canonical_project(project) if supervised_workspace else project
                     target = None
                     if supervised_workspace and execute and profile in QA_PROFILES:
                         if delivery is None or pr is None or changes is not None:
                             raise ValueError("QA_DELIVERY_TARGET_REQUIRED")
-                        target = delivery.build_target(actor, project, expected_sha, pr, check_session=check)
+                        target = delivery.build_target(actor, canonical, expected_sha, pr, check_session=check)
                     elif pr is not None:
                         raise ValueError("QA_DELIVERY_TARGET_INVALID")
-                    job = submit_workspace(jobs, actor, project, expected_sha, profile,
+                    job = submit_workspace(jobs, actor, canonical, expected_sha, profile,
                                            request_key, authorize=check,
                                            backend=workspace_backend if execute else None, changes=changes,
                                            delivery_target=target, preview=preview, operation_sha256=operation_sha256)
@@ -300,39 +317,54 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                 def check():
                     if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
                         raise PermissionError("DENIED")
-                    jobs.policy.require(actor, operation, project)
+                    if jobs.policy.canonical_project(project) != canonical:
+                        raise PermissionError("DENIED")
+                    jobs.policy.require(actor, operation, canonical)
                     if profile in PUBLIC_PROFILES:
-                        jobs.policy.require(actor, profile, project)
+                        jobs.policy.require(actor, profile, canonical)
 
                 def invoke():
                     try:
+                        nonlocal canonical
+                        canonical = jobs.policy.canonical_project(project)
                         check()
-                        return perform(jobs.policy.infisical, check)
+                        def scope(eligible, *, verify):
+                            return jobs.policy.enrollment_scope(actor, canonical, eligible, verify=verify)
+
+                        return perform(jobs.policy.infisical, canonical, check, scope)
                     except PermissionError:
                         return denied
                     except InfisicalError as exc:
+                        if exc.code == "INFISICAL_DENIED":
+                            return {"status": "blocked", "reason": "INFISICAL_PROVIDER_DENIED"}
                         return {"status": "blocked", **exc.evidence()}
 
+                canonical = None
                 return await asyncio.to_thread(invoke)
 
             @mcp.tool(annotations=cloud_read)
             async def infisical_context(project: StrictStr) -> dict:
                 """Verify the bound dev/QA project and environment and list variable names only."""
-                return await infisical_request(project, READ, lambda bindings, check: bindings.inspect(project, check))
+                return await infisical_request(project, READ,
+                    lambda bindings, canonical, check, _: bindings.inspect(canonical, check))
 
             @mcp.tool(annotations=cloud_write)
             async def infisical_project(project: StrictStr, action: Literal["enroll", "create"]) -> dict:
-                """Verify an approved enrollment or create the privately reserved dev/QA project."""
-                if action == "create":
-                    return await infisical_request(project, CREATE, lambda bindings, check: bindings.create(project, check))
-                return await infisical_request(project, ENROLL, lambda bindings, check: bindings.inspect(project, check, names=False))
+                """Prepare a reserved dev/QA project and folders, or verify reader access and enroll it."""
+                operation = CREATE if action == "create" else ENROLL
+
+                def perform(bindings, canonical, check, scope):
+                    request = bindings.create if action == "create" else bindings.enroll
+                    return request(canonical, check, scope=scope)
+
+                return await infisical_request(project, operation, perform)
 
             @mcp.tool(annotations=cloud_write)
             async def infisical_set_public(project: StrictStr, name: StrictStr, value: StrictStr,
                                            profile: StrictStr | None = None) -> dict:
                 """Set a legacy public variable, or create a new public name for an enrolled build profile."""
                 return await infisical_request(
-                    project, WRITE, lambda bindings, check: bindings.write_public(project, name, value, check, profile=profile),
+                    project, WRITE, lambda bindings, canonical, check, _: bindings.write_public(canonical, name, value, check, profile=profile),
                     profile=profile)
 
         if supervised_workspace and workspace_backend is not None:
@@ -357,9 +389,11 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                 from .workspace_jobs import workspace_resource
                 actor = principal()
                 token = get_access_token()
+                project, check_alias = workspace_alias(project)
                 def check():
                     if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
                         raise PermissionError("DENIED")
+                    check_alias()
                     jobs.policy.require(actor, "workspace_execute", project)
                     jobs.policy.require(actor, CODEX_PROFILE, project)
                 def collect():
@@ -423,10 +457,12 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                 from .codex_provider import validate_task, MODES
                 actor = principal()
                 token = get_access_token()
+                project, check_alias = workspace_alias(project)
                 def check():
                     if (principal() != actor or token.expires_at is None
                             or token.expires_at <= time.time()):
                         raise PermissionError("DENIED")
+                    check_alias()
                 if mode not in MODES:
                     raise ValueError("INVALID_CODEX_ROUTE")
                 check()
@@ -495,9 +531,11 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             from .workspace_jobs import workspace_git_status as inspect_git
             actor = principal()
             token = get_access_token()
+            project, check_alias = workspace_alias(project)
             def check():
                 if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
                     raise PermissionError("DENIED")
+                check_alias()
             def collect():
                 try:
                     return inspect_git(jobs, actor, project, expected_sha, authorize=check)
@@ -514,9 +552,11 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             from .workspace_jobs import workspace_git_fetch as fetch_git
             actor = principal()
             token = get_access_token()
+            project, check_alias = workspace_alias(project)
             def check():
                 if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
                     raise PermissionError("DENIED")
+                check_alias()
             def fetch():
                 try:
                     return fetch_git(jobs, actor, project, expected_sha, authorize=check)
@@ -550,12 +590,14 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             """Read selected committed text, or with a separate grant, its tracked local diff."""
             actor = principal()
             token = get_access_token()
+            project, check_alias = workspace_alias(project)
             def collect():
                 try:
                     result = read_workspace_context(jobs, actor, project, expected_sha, profile, paths,
                                                     include_dirty=include_dirty)
                     if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
                         raise PermissionError("DENIED")
+                    check_alias()
                     return result
                 except PermissionError:
                     raise PermissionError("DENIED") from None
@@ -571,10 +613,12 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             Explicit reconciliation uses the same job and reserved remote ID."""
             actor = principal()
             token = get_access_token()
+            project, check_alias = workspace_alias(project)
 
             def check():
                 if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
                     raise PermissionError("DENIED")
+                check_alias()
 
             def execute():
                 try:
@@ -596,9 +640,11 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             """Return delivery status and verified link only for the authorized current PR."""
             actor = principal()
             token = get_access_token()
+            project, check_alias = workspace_alias(project)
             def check():
                 if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
                     raise PermissionError("DENIED")
+                check_alias()
             def collect():
                 try:
                     return delivery.status(actor, job_id, project, expected_sha, pr, check_session=check)
@@ -613,9 +659,11 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             """Check actual private PR read permission without touching Drive."""
             actor = principal()
             token = get_access_token()
+            project, check_alias = workspace_alias(project)
             def check():
                 if principal() != actor or token.expires_at is None or token.expires_at <= time.time():
                     raise PermissionError("DENIED")
+                check_alias()
             def collect():
                 try:
                     return delivery.preflight(actor, project, expected_sha, pr, check_session=check)
@@ -670,7 +718,13 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                         cursor: StrictStr | None = None, limit: StrictInt = 20) -> dict:
         """List authorized Jobs with bounded metadata, filters and keyset pagination."""
         actor = principal()
-        check = live_reader(actor)
+        check_session = live_reader(actor)
+        project, check_alias = workspace_alias(project) if project is not None else (None, lambda: None)
+
+        def check():
+            check_session()
+            check_alias()
+
         def access(job_id):
             check()
             return workspace_access(actor, job_id)

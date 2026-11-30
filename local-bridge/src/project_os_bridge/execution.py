@@ -189,17 +189,19 @@ class WorkspaceWSL:
         self.toolchains = MappingProxyType(self.toolchains)
         self.routes = frozenset(self.toolchains)
         self.infisical = infisical
-        remote = {} if infisical is None else {
-            execution_route(profile, project): infisical.profile_digest(project, profile)
-            for project, data in infisical.bindings.items() for profile in data["profiles"]}
-        if not set(remote) <= self.routes:
+        legacy_routes = set() if infisical is None else {
+            execution_route(profile, project) for project, data in infisical.bindings.items()
+            if "repository_id" not in data for profile in data["profiles"]}
+        if not legacy_routes <= self.routes:
             raise ValueError("INFISICAL_PROFILE_UNAVAILABLE")
-        self.infisical_routes = frozenset(remote)
         self._identities = MappingProxyType({
-            route: hashlib.sha256(json.dumps(["wsl-direct-v1", route, dict(env)]
-                              + ([remote[route]] if route in remote else []),
-                              sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            route: self._identity(route, env)
             for route, env in self.toolchains.items()})
+
+    @staticmethod
+    def _identity(route, env, *remote):
+        return hashlib.sha256(json.dumps(["wsl-direct-v1", route, dict(env), *remote],
+                                        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     def route(self, profile, project=None):
         key = execution_route(profile, project)
@@ -208,10 +210,17 @@ class WorkspaceWSL:
         return key
 
     def identities(self):
-        return dict(self._identities)
+        return {route: self.configuration(route)[0] for route in self.routes}
+
+    def configuration(self, route):
+        project, profile = route.split(":", 1)
+        digest = self.infisical.profile_digest(project, profile) if self.infisical is not None else None
+        if digest is not None:
+            return self._identity(route, self.toolchains[route], digest), True
+        return self._identities[route], False
 
     def binding(self, profile, project=None):
-        identity = self._identities[self.route(profile, project)]
+        identity, _ = self.configuration(self.route(profile, project))
         return identity, identity
 
     def plan_digest(self, profile, project=None):
@@ -222,7 +231,8 @@ class WorkspaceWSL:
         request = row["workspace"]
         profile = request["profile"]
         key = self.route(profile, request["project"])
-        identity, context = self.binding(profile, request["project"])
+        identity, enrolled = self.configuration(key)
+        context = identity
         plan = self.qa_plans.get(key)
         signer = self.qa_signers.get(key)
         if profile == CODEX_PROFILE:
@@ -241,7 +251,6 @@ class WorkspaceWSL:
             raise PermissionError("EXECUTION_BINDING_CHANGED")
         private_directory(workspace)
         env = dict(self.toolchains[key])
-        enrolled = key in self.infisical_routes
         private_test = enrolled and profile == "expo-test"
         if plan is not None and not enrolled:
             env.update(plan.env)

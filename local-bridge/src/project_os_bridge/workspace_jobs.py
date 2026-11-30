@@ -8,9 +8,10 @@ import re
 import json
 import subprocess
 import uuid
+from pathlib import Path
 
 from .github_context import PROJECT
-from .github_operational import _private_bytes, _unique_object, registry_entries
+from .github_operational import _private_bytes, _unique_object, read_project_binding, registry_entries
 from .core import Policy
 from .infisical import (
     BINDINGS as INFISICAL_BINDINGS, OPS as INFISICAL_OPS, USE as INFISICAL_USE, InfisicalBindings,
@@ -41,7 +42,7 @@ class SupervisedWorkspacePolicy(Policy):
         self.runtime = self.root.parent / "service" / "runtime.json"
         self.initial_entries = registry_entries(self.runtime)
         self.initial = self.current(startup=True)
-        self.infisical = (InfisicalBindings(self.root, self.initial)
+        self.infisical = (InfisicalBindings(self.root, self.initial, entries=self.initial_entries)
                           if os.path.lexists(self.root / INFISICAL_BINDINGS) else None)
         self.execution_binding = None
         self.backend = None
@@ -94,6 +95,41 @@ class SupervisedWorkspacePolicy(Policy):
                        for project, ops in self.initial.items())
         except PermissionError:
             return False
+
+    def canonical_project(self, project):
+        """Resolve only a unique, unchanged entry in the live trusted registry."""
+        if not isinstance(project, str) or not PROJECT.fullmatch(project):
+            raise PermissionError("DENIED")
+        try:
+            entries = registry_entries(self.runtime)
+            matches = [name for name in entries if name.casefold() == project.casefold()]
+            if len(matches) != 1 or entries[matches[0]] != self.initial_entries.get(matches[0]):
+                raise PermissionError("DENIED")
+            return matches[0]
+        except (OSError, ValueError, TypeError):
+            raise PermissionError("DENIED") from None
+
+    def enrollment_scope(self, principal, project, eligible, *, verify):
+        """Use the operator-verified repository identity and existing execution routes."""
+        required = {"workspace_prepare", "workspace_materialize", "workspace_execute", INFISICAL_USE}
+        try:
+            entries = registry_entries(self.runtime)
+            entry = entries[project]
+            repo_id = entry["repository_id"]
+            if (entry != self.initial_entries.get(project)
+                    or sum(other["repository_id"] == repo_id for other in entries.values()) != 1):
+                raise PermissionError("DENIED")
+            self.require(principal, "workspace_execute", project)
+            if verify and read_project_binding(Path(entry["config"])) != (project, entry["repository"], repo_id):
+                raise PermissionError("DENIED")
+            ops = self.initial[project] & self.current().get(project, frozenset())
+            if not required <= ops:
+                raise PermissionError("DENIED")
+            profiles = {profile for profile in eligible & ops
+                        if execution_route(profile, project) in self.backend.routes}
+            return repo_id, profiles
+        except (OSError, ValueError, KeyError, TypeError):
+            raise PermissionError("DENIED") from None
 
     def require(self, principal, operation, resource):
         if resource == "workspace" or operation in WORKSPACE_OPS:
@@ -191,12 +227,12 @@ def direct_operation(policy, principal, request, request_key):
     route = backend.route(profile, project)
     plan = backend.qa_plans.get(route)
     signer = backend.qa_signers.get(route)
-    identity, context = backend.binding(profile, project)
+    identity, enrolled = backend.configuration(route)
+    context = identity
     if (request.get("execution_id") != identity or request.get("context_id") != context
             or request.get("qa_plan_sha256") != (plan.digest() if plan else None)
             or request.get("qa_signer_sha256") != (signer.digest if signer else None)):
         raise PermissionError("EXECUTION_BINDING_CHANGED")
-    enrolled = route in backend.infisical_routes
     private_test = enrolled and profile == "expo-test"
     if enrolled:
         policy.require(principal, INFISICAL_USE, project)
@@ -460,6 +496,8 @@ def workspace_git_fetch(jobs, principal, project, expected_sha, *, authorize=lam
 
 
 def submit_workspace(jobs, principal, project, expected_sha, profile, request_key, *, authorize=lambda: None, backend=None, changes=None, delivery_target=None, codex_task=None, preview=False, operation_sha256=None):
+    if type(jobs.policy) is SupervisedWorkspacePolicy:
+        project = jobs.policy.canonical_project(project)
     if (profile == CODEX_PROFILE) != (codex_task is not None):
         raise ValueError("INVALID_CODEX_TASK")
     runtime = local_runtime(jobs.probe.root, jobs.policy)
