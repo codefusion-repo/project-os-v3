@@ -79,6 +79,29 @@ class ServiceSetupTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 commands(root)
 
+    @unittest.skipIf(os.getuid() == 0, "Requires unprivileged user")
+    def test_guided_service_failure_can_retry_without_touching_existing_instance(self):
+        import contextlib
+        from project_os_bridge.setup_instance import initialize
+        with tempfile.TemporaryDirectory() as folder, patch("project_os_bridge.lifecycle.exclusive_lifecycle", side_effect=contextlib.nullcontext):
+            root = Path(folder).resolve() / "instance"
+            initialize(root, "https://fixture.authkit.app", "https://api.openai.com/v1/mcp/tunnel_fixture", "user_fixture")
+            before = (root / "oauth.json").read_bytes()
+            tunnel = root / "tunnel-client"
+            write_new(tunnel, b"synthetic executable")
+            tunnel.chmod(0o700)
+            with patch.object(sys, "base_prefix", "/synthetic-base"):
+                with patch("project_os_bridge.service_setup.generate_tls", side_effect=OSError("synthetic interruption")):
+                    with self.assertRaises(OSError):
+                        prepare_service(root, tunnel, "synthetic-only-runtime-key", staged=True)
+                self.assertFalse((root / "service").exists())
+                prepared = prepare_service(root, tunnel, "synthetic-only-runtime-key", staged=True)
+                unit = (prepared / "project-os-bridge.service").read_bytes()
+                with self.assertRaises(FileExistsError):
+                    prepare_service(root, tunnel, "different-synthetic-key", staged=True)
+                self.assertEqual((prepared / "project-os-bridge.service").read_bytes(), unit)
+                self.assertEqual((root / "oauth.json").read_bytes(), before)
+
     def test_stop_child(self):
         import subprocess
         child=subprocess.Popen([sys.executable,"-c","import time; time.sleep(60)"])

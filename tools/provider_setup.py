@@ -332,7 +332,7 @@ def activate_native_paths():
     root = provider_directory()
     if not owned_directory(root, private=True):
         return
-    paths = [str(path) for path in (root / "node/bin", root / "npm/bin", root / "supabase", root / "tunnel-client")
+    paths = [str(path) for path in (root / "node/bin", root / "npm/bin", root / "supabase")
              if owned_directory(path)]
     current = os.environ.get("PATH", os.defpath).split(os.pathsep)
     os.environ["PATH"] = os.pathsep.join(dict.fromkeys([*paths, *current]))
@@ -362,7 +362,7 @@ def installed_tunnel(*, run=probe):
         if rc or not re.search(r"(?<![0-9.])" + re.escape(TUNNEL_VERSION) + r"(?![0-9.])", version):
             return None
         return binary
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, TypeError):
         return None
 
 
@@ -370,7 +370,7 @@ def ensure_tunnel(ui, *, run=probe, launch=execute):
     binary = installed_tunnel(run=run)
     if binary:
         return binary
-    if not install_release("tunnel-client", ui, launch, confirm=False):
+    if not install_release("tunnel-client", ui, launch, confirm=False, run=run):
         return None
     binary = installed_tunnel(run=run)
     if not binary:
@@ -378,7 +378,7 @@ def ensure_tunnel(ui, *, run=probe, launch=execute):
     return binary
 
 
-def install_release(tool, ui, launch, *, confirm=True):
+def install_release(tool, ui, launch, *, confirm=True, run=probe):
     arch = RELEASES[tool].get(platform.machine())
     if not arch or not ubuntu() or os.getuid() == 0 or (tool != "tunnel-client" and not shutil.which("tar")):
         ui.show(tool, ["Se requiere Ubuntu Linux x64/ARM64, tar y un usuario sin privilegios."])
@@ -436,6 +436,9 @@ def install_release(tool, ui, launch, *, confirm=True):
                     with bundle.open(item) as src, binary.open("xb") as dst:
                         shutil.copyfileobj(src, dst)
                     binary.chmod(0o700)
+                    rc, version = run([str(binary), "--version"])
+                    if rc or not re.search(r"(?<![0-9.])" + re.escape(TUNNEL_VERSION) + r"(?![0-9.])", version):
+                        raise ValueError("Release executable version mismatch")
                     (content / "release.json").write_text(json.dumps({
                         "version": TUNNEL_VERSION, "archive_sha256": expected,
                         "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest()

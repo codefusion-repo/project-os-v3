@@ -4,6 +4,8 @@ import json
 import os
 import re
 import sys
+import tempfile
+from contextlib import contextmanager
 import warnings
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -86,7 +88,28 @@ WantedBy=default.target
 """
 
 
-def prepare_service(root, tunnel, runtime_key):
+@contextmanager
+def new_service_directory(root, *, staged):
+    service = root / "service"
+    if not staged:
+        # Keep the explicit technical CLI's historical recovery semantics.
+        service.mkdir(mode=0o700)
+        yield service
+        return
+    from .lifecycle import exclusive_lifecycle
+    with exclusive_lifecycle():
+        if os.path.lexists(service):
+            raise FileExistsError("Existing service preparation preserved")
+        with tempfile.TemporaryDirectory(prefix=".service-setup-", dir=root) as folder:
+            stage = Path(folder) / "service"
+            stage.mkdir(mode=0o700)
+            yield stage
+            if os.path.lexists(service):
+                raise FileExistsError("Existing service preparation preserved")
+            stage.rename(service)
+
+
+def prepare_service(root, tunnel, runtime_key, *, staged=False):
     if os.getuid() == 0:
         raise PermissionError("Unprivileged account required")
     checked_path(root)
@@ -106,16 +129,17 @@ def prepare_service(root, tunnel, runtime_key):
     if sys.prefix == sys.base_prefix:
         raise ValueError("Dedicated installed virtual environment required")
     service = root / "service"
-    # Never replace existing credentials or certificates, even after failure.
-    service.mkdir(mode=0o700)
-    generate_tls(service)
-    runtime = {"tunnel": str(tunnel), "tunnel_id": verifier.resource.rsplit("/", 1)[-1],
-               "image": None, "github_projects": {}}
-    write_new(service / "runtime.json", json.dumps(runtime).encode())
-    write_new(service / "tunnel.yaml", b"{}\n")
-    unit = render_unit(root, python)
-    write_new(service / "runtime-key", runtime_key.encode("ascii"))
-    write_new(service / "project-os-bridge.service", unit.encode())
+    # Guided setup publishes the completed service as one directory; interruption
+    # before publication leaves the saved OAuth instance available for retry.
+    with new_service_directory(root, staged=staged) as target:
+        generate_tls(target)
+        runtime = {"tunnel": str(tunnel), "tunnel_id": verifier.resource.rsplit("/", 1)[-1],
+                   "image": None, "github_projects": {}}
+        write_new(target / "runtime.json", json.dumps(runtime).encode())
+        write_new(target / "tunnel.yaml", b"{}\n")
+        unit = render_unit(root, python)
+        write_new(target / "runtime-key", runtime_key.encode("ascii"))
+        write_new(target / "project-os-bridge.service", unit.encode())
     return service
 
 
@@ -133,5 +157,6 @@ def interactive_prepare(root, *, tunnel=None, guided=False):
             if not guided or re.fullmatch(r"[!-~]{16,4096}", key):
                 break
             print("Formato inválido. Usa la clave runtime del túnel; Ctrl+C cancela.", file=sys.stderr)
-    prepare_service(root, tunnel, key)
-    print("Private service prepared; not linked, enabled, started or authorized.")
+    prepare_service(root, tunnel, key, staged=guided)
+    print("Servicio privado preparado; todavía no vinculado, iniciado ni autorizado." if guided else
+          "Private service prepared; not linked, enabled, started or authorized.")

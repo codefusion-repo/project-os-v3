@@ -18,7 +18,6 @@ if ! command -v python3 >/dev/null 2>&1 || ! python3 -I -c 'import venv, ensurep
     fi
 fi
 command -v python3 >/dev/null 2>&1 || { printf '%s\n' 'Falta Python 3.9 o superior.' >&2; exit 1; }
-python3 -I -c 'import venv, ensurepip' >/dev/null 2>&1 || { printf '%s\n' 'Falta soporte venv; instala python3-venv desde los paquetes oficiales de Ubuntu.' >&2; exit 1; }
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || { printf '%s\n' 'Se requiere Python 3.9 o superior.' >&2; exit 1; }
 KIT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 if [ "${1-}" != '--project-os-internal' ]; then
@@ -151,6 +150,7 @@ elif [ -e "$KIT_DIR/.venv" ]; then
         printf '%s\n' 'Entorno existente incompleto o incompatible; se conserva. Repara la instalación.' >&2; exit 1
     fi
 else
+    python3 -I -c 'import venv, ensurepip' >/dev/null 2>&1 || { printf '%s\\n' 'Falta soporte venv; instala python3-venv desde los paquetes oficiales de Ubuntu.' >&2; exit 1; }
     TEMP_VENV=$(mktemp -d "$KIT_DIR/.venv-install.XXXXXXXX")
     if python3 -m venv "$TEMP_VENV" && "$TEMP_VENV/bin/python" -I -m pip install 'prompt_toolkit==3.0.53' && "$TEMP_VENV/bin/python" -I -c 'import importlib.metadata as m; import prompt_toolkit; assert m.version("prompt_toolkit") == "3.0.53"'; then
         printf '%s\n' 'project-os-v3 isolated environment' > "$TEMP_VENV/.project-os-v3"

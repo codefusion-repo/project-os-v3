@@ -26,7 +26,7 @@ def clean(value):
 
 
 class Terminal:
-    def menu(self, title, options, *, descriptions=(), multiple=False, selected=(), review_scope=False):
+    def menu(self, title, options, *, descriptions=(), multiple=False, selected=(), review_scope=False, dismiss=False):
         options = list(options)
         descriptions = [clean(line) for line in descriptions]
         if not options:
@@ -72,8 +72,11 @@ class Terminal:
         @keys.add("enter")
         def accept(event):
             nonlocal index
-            if index < 0:
+            if index < 0 and not dismiss:
                 index += 1
+                return
+            if dismiss:
+                event.app.exit(result=options[0][0])
                 return
             result = ([key for key, _ in options if key in checked] if multiple else options[index][0])
             event.app.exit(result=result)
@@ -132,7 +135,7 @@ class Terminal:
 
     def show(self, title, lines):
         lines = list(lines)
-        self.menu(title, [("back", "Volver")], descriptions=lines, review_scope=True)
+        self.menu(title, [("back", "Volver")], descriptions=lines, review_scope=True, dismiss=True)
 
     def entry(self, label, *, paths=False, default=""):
         keys = KeyBindings()
@@ -246,7 +249,7 @@ class Enrollment:
                 state_row("Python", ".".join(map(str, sys.version_info[:3]))),
                 state_row("prompt_toolkit", "Disponible"),
                 state_row("Local Bridge", self.bridge_state(status)),
-                state_row("HTTPS local", status.get("local_https", "No verificado" if status.get("unavailable") else "Pendiente" if status.get("prepared") else "Sin configurar")),
+                state_row("HTTPS local", status.get("local_https", "No verificado" if status.get("unavailable") else "Pendiente" if status.get("revision") or status.get("prepared") else "Sin configurar")),
                 "Jobs activos: " + str(status.get("active_jobs", "no verificado"))]
 
     def bridge_actions(self, status):
@@ -335,8 +338,7 @@ class Enrollment:
                     "Google Drive": "Entrega privada de compilaciones"}
         options = [(name, f"{name} · {states[name]} — {purposes[name]}")
                    for name in (*native, *self.providers.BRIDGE_PROVIDERS)]
-        if status.get("prepared"):
-            options.append(("github-reader", "GitHub · Lectura remota — Credencial limitada para repositorios autorizados"))
+        options.append(("github-reader", "GitHub · Lectura remota — Opcional; requiere Bridge preparado"))
         selected = self.ui.menu("Seleccionar integraciones", options, multiple=True,
                                 descriptions=["Elige las herramientas que necesitas. Se reutilizan sesiones y herramientas válidas."])
         selected = set(selected or ())
@@ -357,7 +359,10 @@ class Enrollment:
             except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
                 self.ui.show(name, ["Operación interrumpida o bloqueada. Puedes volver a seleccionarla."])
         if "github-reader" in selected:
-            self.configure_reader()
+            try:
+                self.configure_reader()
+            except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
+                self.ui.show("GitHub · Lectura remota", ["Configuración pendiente; conserva la credencial existente y vuelve a seleccionarla."])
         if codex_verified or ("Local Bridge" in selected and "Codex" not in selected
                              and self.providers.codex_session(self.root)):
             if self.status().get("prepared"):
@@ -445,14 +450,15 @@ class Enrollment:
                 self.ui.show("Local Bridge", ["No se pudo verificar la versión instalada. Revisa Actualización y el checkout central."])
                 return
             self.local.verify_canonical(self.root, sha)
+            wheel = self.local.bootstrap_wheel(sha)
         if not self.ui.confirm("Configurar Local Bridge", [
-                "Instalar solo runtime y cliente del túnel faltantes, desde fuentes oficiales verificadas.",
+                "Instalar solo runtime y cliente del túnel faltantes, desde CI integrado y fuentes oficiales verificadas.",
                 "Crear o reutilizar la instancia privada y preparar HTTPS; no iniciar servicio ni conceder permisos.",
                 "Necesitarás el dominio AuthKit, URL MCP, ID de usuario y clave runtime del túnel.",
                 "Puedes cancelar y retomar los pasos ya guardados."]):
             return
         if python is None:
-            if self.providers.execute(["bash", str(self.root / "local-bridge/scripts/install.sh"), sha]):
+            if self.providers.execute(["bash", str(self.root / "local-bridge/scripts/install.sh"), sha, wheel]):
                 self.ui.show("Local Bridge", ["Instalación inconclusa. Conserva el entorno parcial para inspección."])
                 return
             python = self.providers.bridge_runtime(self.root)
@@ -481,14 +487,18 @@ class Enrollment:
             self.ui.show("Configuración pendiente", ["No se confirmó la preparación del servicio. Consulta Diagnóstico."])
             return
         if current["service"]["active"] == "inactive" and self.action("Iniciar Local Bridge", ["service", "start"], [
-                "Comprueba que no existe otra instancia conectada al mismo túnel.",
+                "Verifica el entorno dedicado, credencial Read + Use, TLS/OAuth y ausencia de otra instancia o Jobs activos en el túnel.",
+                "Si aún no has comprobado el alcance y exclusividad (WSL-VALIDATION.md), omite el inicio.",
                 "Inicia el servicio local HTTPS y la conexión saliente; no concede permisos remotos."]):
             current = self.status()
         if current.get("local_https") == "Verificado":
             self.consents(current)
             self.ui.show("Local Bridge", ["Verifica desde ChatGPT la conexión autenticada mediante health."])
         else:
-            self.ui.show("Local Bridge preparado", ["Inicia el servicio desde el menú principal para verificar HTTPS y autorizar capacidades."])
+            message = ("Servicio iniciado: consulta Diagnóstico hasta verificar HTTPS; después abre Permisos de instalación."
+                       if current.get("service", {}).get("active") == "active" else
+                       "Inicia el servicio desde el menú principal cuando hayas verificado la exclusividad del túnel.")
+            self.ui.show("Local Bridge preparado", [message])
 
     def consents(self, status):
         capabilities = {
@@ -526,6 +536,7 @@ class Enrollment:
         choice = self.ui.menu("Entorno y diagnóstico", [
             ("refresh", "Ejecutar diagnóstico — Actualizar observaciones"),
             ("details", "Consultar detalles técnicos — Ver estados de proveedores"),
+            ("instance", "Recuperación avanzada — Seleccionar una instancia existente"),
             ("back", "Volver")], descriptions=rows)
         if choice == "refresh":
             fresh = self.status()
@@ -533,6 +544,21 @@ class Enrollment:
                          [state_row(name, state) for name, state in self.integration_states(fresh).items()])
         elif choice == "details":
             self.ui.show("Detalles técnicos", [state_row(name, state) for name, state in states.items()])
+        elif choice == "instance":
+            value = self.ui.entry("Ruta de instancia privada existente (solo recuperación)", paths=True)
+            if value:
+                previous = self.instance
+                candidate = self.local.path(value)
+                if not candidate.is_dir():
+                    self.ui.show("Recuperación", ["La instancia no existe; se conserva la selección actual."])
+                    return
+                self.instance = candidate
+                observed = self.status()
+                if not observed.get("prepared") and not observed.get("revision"):
+                    self.instance = previous
+                    self.ui.show("Recuperación", ["No se pudo verificar esa instancia; se conserva la selección anterior."])
+                else:
+                    self.ui.show("Recuperación", ["Instancia existente seleccionada para esta sesión; no se modifica su estado."])
 
     def update(self):
         status = self.status()

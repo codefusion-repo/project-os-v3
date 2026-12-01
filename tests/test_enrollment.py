@@ -290,6 +290,29 @@ class ProductMenu(unittest.TestCase):
         self.assertEqual(setup.installed_revision(ROOT, run=run), sha)
         self.assertIsNone(setup.installed_revision(ROOT, run=lambda _: (0, "invalid")))
 
+    def test_bootstrap_wheel_exact_integrated_ci(self):
+        sha = "a" * 40
+        wheel = "b" * 64
+        repository = {"id": 1456935737}
+        run = {"id": 123, "workflow_id": 417662346, "path": ".github/workflows/selector-ci.yml",
+               "event": "push", "head_branch": "main", "head_sha": sha, "repository": repository,
+               "head_repository": repository, "run_attempt": 2, "status": "completed", "conclusion": "success"}
+        jobs = [{"name": name, "head_sha": sha, "status": "completed", "conclusion": "success"}
+                for name in ("tests", "probe", "dependency-evidence", "build-backend-evidence")]
+        artifact = {"name": "maintenance-wheel-2-" + wheel, "expired": False,
+                    "workflow_run": {"id": 123, "repository_id": repository["id"], "head_repository_id": repository["id"],
+                                     "head_branch": "main", "head_sha": sha}}
+        responses = {
+            "actions/runs?head_sha=" + sha + "&event=push&branch=main&per_page=100": {"total_count": 1, "workflow_runs": [run]},
+            "actions/runs/123/attempts/2/jobs?per_page=100": {"total_count": 4, "jobs": jobs},
+            "actions/runs/123/artifacts?per_page=100": {"total_count": 1, "artifacts": [artifact]}}
+        self.assertEqual(local.bootstrap_wheel(sha, api=responses.__getitem__), wheel)
+        for obj, key, bad in ((run, "event", "pull_request"), (run, "conclusion", "failure"),
+                              (jobs[0], "head_sha", "f" * 40), (artifact, "expired", True),
+                              (artifact, "name", "maintenance-wheel-1-" + wheel)):
+            with self.subTest(key=key), patch.dict(obj, {key: bad}), self.assertRaises(local.ProjectError):
+                local.bootstrap_wheel(sha, api=responses.__getitem__)
+
     def test_https_not_configured_is_not_error(self):
         flow = tui.Enrollment(selector, setup, ui=RecordingUI())
         row = next(r for r in flow.environment({}) if "HTTPS local" in r)

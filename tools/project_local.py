@@ -326,10 +326,9 @@ def commit(root, revision):
     return revision
 
 
-def verify_canonical(root, revision):
-    """Verify the exact local commit is retrievable from the canonical GitHub repo."""
-    revision = commit(root, revision)
-    url = 'https://api.github.com/repos/codefusion-repo/project-os-v3/commits/' + revision
+def canonical_json(endpoint):
+    """Read bounded public metadata from the one canonical repository."""
+    url = 'https://api.github.com/repos/codefusion-repo/project-os-v3/' + endpoint
     request = urllib.request.Request(url, headers={'Accept': 'application/vnd.github+json',
                                                    'User-Agent': 'project-os-v3'})
 
@@ -348,9 +347,66 @@ def verify_canonical(root, revision):
             data = json.loads(payload)
     except (OSError, ValueError, urllib.error.URLError) as exc:
         raise ProjectError('No se pudo verificar el SHA en el repositorio canónico; comprueba acceso y disponibilidad.') from exc
+    return data
+
+
+def verify_canonical(root, revision):
+    """Verify the exact local commit is retrievable from the canonical GitHub repo."""
+    revision = commit(root, revision)
+    data = canonical_json('commits/' + revision)
     if not isinstance(data, dict) or data.get('sha') != revision:
         raise ProjectError('El repositorio canónico no confirmó el SHA solicitado.')
     return revision
+
+
+def bootstrap_wheel(revision, *, api=None):
+    """Find the exact integrated push CI and its wheel receipt without a login."""
+    api = api or canonical_json
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ProjectError("Revisión instalada inválida.")
+    repo_id = 1456935737
+    required = {"tests", "probe", "dependency-evidence", "build-backend-evidence"}
+    try:
+        # A successful PR/merge-preview run is not an integrated main run.
+        evidence = api("actions/runs?head_sha=" + revision + "&event=push&branch=main&per_page=100")
+        runs = evidence["workflow_runs"]
+        if evidence["total_count"] != len(runs):
+            raise ValueError()
+        matches = [run for run in runs if run["workflow_id"] == 417662346
+                   and run["path"].split("@", 1)[0] == ".github/workflows/selector-ci.yml"
+                   and run["event"] == "push" and run["head_branch"] == "main"
+                   and run["head_sha"] == revision and run["repository"]["id"] == repo_id
+                   and run["head_repository"]["id"] == repo_id]
+        run = max(matches, key=lambda value: value["id"])
+        run_id, attempt = run["id"], run["run_attempt"]
+        if (type(run_id) is not int or run_id <= 0 or type(attempt) is not int or attempt <= 0
+                or run["status"] != "completed" or run["conclusion"] != "success"):
+            raise ValueError()
+        jobs = api(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+        if jobs["total_count"] != len(jobs["jobs"]):
+            raise ValueError()
+        names = [job["name"] for job in jobs["jobs"] if job["head_sha"] == revision
+                 and job["status"] == "completed" and job["conclusion"] == "success"]
+        if not required <= set(names) or any(names.count(name) != 1 for name in required):
+            raise ValueError()
+        artifacts = api(f"actions/runs/{run_id}/artifacts?per_page=100")
+        if artifacts["total_count"] != len(artifacts["artifacts"]):
+            raise ValueError()
+        prefix = f"maintenance-wheel-{attempt}-"
+        found = [item for item in artifacts["artifacts"] if item["name"].startswith(prefix)]
+        if len(found) != 1:
+            raise ValueError()
+        artifact = found[0]
+        identity = artifact["workflow_run"]
+        wheel = artifact["name"][len(prefix):]
+        if (artifact["expired"] is not False or not re.fullmatch(r"[0-9a-f]{64}", wheel)
+                or identity["id"] != run_id or identity["repository_id"] != repo_id
+                or identity["head_repository_id"] != repo_id or identity["head_branch"] != "main"
+                or identity["head_sha"] != revision):
+            raise ValueError()
+        return wheel
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise ProjectError("No se confirmó el CI integrado y el wheel de esta versión. Consulta Actualización o el estado de CI; no se instaló el runtime.") from None
 
 
 def git_document(root, revision, relative):

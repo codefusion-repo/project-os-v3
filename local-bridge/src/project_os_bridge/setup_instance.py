@@ -1,5 +1,8 @@
 """Local operator setup and explicit capability opt-in; no provider credentials provisioned."""
 import argparse
+import getpass
+import tempfile
+import warnings
 import json
 import os
 import sys
@@ -15,9 +18,12 @@ def validate_subject(subject):
     return subject
 
 
-def guided_value(label, validator, hint):
+def guided_value(label, validator, hint, *, hidden=False):
     while True:
-        value = input(label + " (Ctrl+C cancela): ").strip()
+        prompt = label + " (Ctrl+C cancela): "
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            value = (getpass.getpass(prompt) if hidden else input(prompt)).strip()
         try:
             return validator(value)
         except ValueError:
@@ -46,6 +52,23 @@ def initialize(root, issuer, resource, subject):
         f.flush()
         os.fsync(f.fileno())
     return state
+
+
+def initialize_guided(root, issuer, resource, subject):
+    """Stage only newly created files; never replace an existing instance."""
+    from .lifecycle import exclusive_lifecycle
+    if (not root.is_absolute() or root.parent.resolve(strict=True) != root.parent
+            or root.name in ("", ".", "..")):
+        raise ValueError("Canonical new directory required")
+    with exclusive_lifecycle():
+        if os.path.lexists(root):
+            raise FileExistsError("Existing instance preserved")
+        with tempfile.TemporaryDirectory(prefix=".project-os-init-", dir=root.parent) as folder:
+            stage = Path(folder) / "instance"
+            initialize(stage, issuer, resource, subject)
+            if os.path.lexists(root):
+                raise FileExistsError("Existing instance preserved")
+            stage.rename(root)
 
 
 def enable_remote_wsl(root):
@@ -150,13 +173,15 @@ def main():
         interactive_prepare(args.root, tunnel=args.tunnel_client, guided=args.guided)
         return
     if args.guided:
+        if not sys.stdin.isatty() or not sys.stderr.isatty():
+            raise PermissionError("Interactive local terminal required")
         issuer = guided_value("Dominio AuthKit (WorkOS Dashboard; https://ejemplo.authkit.app)",
                               validate_issuer, "Usa el dominio HTTPS exacto, sin barra final.")
         resource = guided_value("URL MCP del complemento (https://api.openai.com/v1/mcp/ID_DEL_TUNEL)",
                                 validate_resource, "Copia la URL completa del túnel, sin barra final.")
-        subject = guided_value("ID de usuario WorkOS (Users; user_...)",
-                               validate_subject, "Copia el ID del usuario, no el correo ni una API key.")
-        initialize(args.root, issuer, resource, subject)
+        subject = guided_value("ID de usuario WorkOS (Users; user_..., entrada oculta)",
+                               validate_subject, "Copia el ID del usuario, no el correo ni una API key.", hidden=True)
+        initialize_guided(args.root, issuer, resource, subject)
     else:
         initialize(args.root,input("Exact AuthKit issuer: ").strip(),
                    input("Exact MCP resource: ").strip(),input("WorkOS subject: ").strip())
