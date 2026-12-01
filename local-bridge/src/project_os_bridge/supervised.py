@@ -78,6 +78,9 @@ def commands(root):
                   "--mcp.server-url","https://127.0.0.1:8765/mcp",
                   "--ca-bundle",str(ca),"--mcp.oauth-trusted-origin",verifier.issuer]
     tunnel_env = dict(env, CONTROL_PLANE_TUNNEL_ID=config["tunnel_id"], CONTROL_PLANE_API_KEY=key)
+    # The private HTTP observation is scoped to this systemd invocation.
+    if os.environ.get("INVOCATION_ID"):
+        env["INVOCATION_ID"] = os.environ["INVOCATION_ID"]
     return bridge, tunnel_cmd, env, tunnel_env, context, verifier
 
 

@@ -190,7 +190,7 @@ def redact_delivery(result):
 
 
 def browser_authority(verifier):
-    """Observation only: tie a receipt to the current local authorization marker."""
+    """Bind the observed HTTP connection to the current instance and authorization."""
     import hashlib
     import json
     from .workos_auth import private_file
@@ -211,10 +211,8 @@ def record_browser_connection(verifier):
     from .maintenance import save
     invocation = os.environ.get("INVOCATION_ID", "")
     if not re.fullmatch(r"[0-9a-f]{32}", invocation):
-        return
+        raise ValueError("BROWSER_INVOCATION_UNAVAILABLE")
     authority = browser_authority(verifier)
-    if authority != browser_authority(verifier):
-        return
     save(verifier.state_dir / "browser-observation.json", {
         "invocation": invocation, "authority": authority,
         "at": datetime.now(timezone.utc).isoformat()})
@@ -225,14 +223,13 @@ def browser_connection(verifier):
     from .maintenance import private_bytes
     from .lifecycle import systemctl, UNIT
     try:
-        authority = browser_authority(verifier)
         data = json.loads(private_bytes(verifier.state_dir / "browser-observation.json", 1024))
         active = systemctl("show", "--property=ActiveState", "--value", UNIT, timeout=5)
         observed = systemctl("show", "--property=InvocationID", "--value", UNIT, timeout=5)
         if (active.returncode or active.stdout.strip() != "active"
                 or observed.returncode or not re.fullmatch(r"[0-9a-f]{32}", observed.stdout.strip())
-                or data["invocation"] != observed.stdout.strip() or data["authority"] != authority
-                or authority != browser_authority(verifier)):
+                or data["invocation"] != observed.stdout.strip()
+                or data["authority"] != browser_authority(verifier)):
             return None
         stamp = utc_stamp(data["at"])
         if datetime.fromisoformat(stamp) > datetime.now(timezone.utc):

@@ -138,8 +138,10 @@ class CodexProviderTests(unittest.TestCase):
                 wrong = run_codex(root, {"PATH": "/bin"}, {**request, "codex_task": {**task, "branch": "work/authorized", "target_branch": "work/other"}}, enabled=lambda: True)
             self.assertTrue(wrong["cleanup_verified"])
             self.assertFalse(wrong["effects_reconciled"])
-            self.assertFalse(wrong["checkout_verified"])
-            self.assertEqual(wrong["reason"], "CODEX_CHECKOUT_UNCERTAIN")
+            self.assertTrue(wrong["checkout_verified"])
+            self.assertEqual(wrong["after"]["branch"], "work/authorized")
+            self.assertEqual(wrong["exit_code"], 0)
+            self.assertTrue(wrong["external_review_required"])
 
     def test_catalog_allowlist_and_selection(self):
         responses = [{}, {"ordinaryUsageAllowed": True, "accountId": "private",
@@ -370,6 +372,30 @@ class CodexProviderTests(unittest.TestCase):
                     expected += ["--model", "model-a", "--config", 'model_reasoning_effort="high"']
                 self.assertEqual(captured["argv"], expected + ["-"])
 
+    def test_completed_turn_on_unexpected_branch_releases_local_execution(self):
+        task = {**self.task, "target_branch": "work/target"}
+        for branch in (self.task["branch"], "work/other", "HEAD"):
+            after = {**self.before, "branch": branch, "head": "b" * 40}
+            with self.subTest(branch=branch), \
+                 patch("project_os_bridge.codex_provider.require_checkout", return_value=self.before), \
+                 patch("project_os_bridge.codex_provider.shutil.which", return_value="codex"), \
+                 patch("project_os_bridge.codex_provider.probe_capacity", return_value=("available", True)), \
+                 patch("project_os_bridge.codex_provider.checkout_state", return_value=after), \
+                 patch("project_os_bridge.codex_provider.git") as git_check, \
+                 patch("project_os_bridge.codex_provider.execute_turn", return_value={
+                     "started": True, "exit_code": 0, "cleanup_verified": True,
+                     "turn_completed": True, "process_group_stopped": True,
+                     "descendants_stopped": True, "agent_message": "Target not reached"}):
+                result = run_codex(Path("/fixture"), {"PATH": "/bin"},
+                                   {**self.request, "codex_task": task}, enabled=lambda: True)
+                self.assertEqual(result["after"], after)
+                self.assertEqual(result["exit_code"], 0)
+                self.assertTrue(result["local_execution_released"])
+                self.assertTrue(result["external_review_required"])
+                self.assertFalse(result["effects_reconciled"])
+                self.assertEqual(result["agent_message"], "Target not reached")
+                git_check.assert_not_called()
+
     def test_turn_has_no_execution_deadline(self):
         from project_os_bridge.codex_provider import execute_turn
         with patch("project_os_bridge.codex_provider._Child") as cls:
@@ -388,7 +414,10 @@ class CodexProviderTests(unittest.TestCase):
         from project_os_bridge.codex_provider import execute_turn
         with patch("project_os_bridge.codex_provider._Child") as cls:
             child = cls.return_value
-            child.event.side_effect = [{"type": "turn.failed"}, None]
+            child.event.side_effect = [
+                {"type": "item.completed", "item": {"type": "agent_message", "text": "Branch creation denied"}},
+                {"type": "item.completed", "item": {"type": "command_execution", "exit_code": 128}},
+                {"type": "turn.failed", "error": {"message": "Operation not permitted"}}, None]
             child.process.wait.return_value = 2
             child.stop.return_value = True
             result = execute_turn("/fixture/codex", Path("/fixture"), {}, self.task,
@@ -397,3 +426,7 @@ class CodexProviderTests(unittest.TestCase):
         self.assertTrue(result["descendants_stopped"])
         self.assertFalse(result["effects_reconciled"])
         self.assertEqual(result["reason"], "CODEX_TURN_FAILED")
+        self.assertEqual(result["cli_exit_code"], 2)
+        self.assertEqual(result["agent_message"], "Branch creation denied")
+        self.assertEqual(result["provider_error"], "Operation not permitted")
+        self.assertEqual(result["command_exit_codes"], [128])

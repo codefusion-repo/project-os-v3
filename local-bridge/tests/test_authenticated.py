@@ -2121,6 +2121,10 @@ if sys.argv[1:] == ["app-server"]:
 elif sys.argv[1:] in (["--ask-for-approval", "never", "exec", "--json", "-"],
                      ["--ask-for-approval", "never", "exec", "--json", "--model", "fixture-model", "--config", 'model_reasoning_effort="high"', "-"]):
     prompt = sys.stdin.read()
+    if "Fixture no branch change" in prompt:
+        emit({"type": "item.completed", "item": {"type": "agent_message", "text": "Fixture remained on main."}})
+        emit({"type": "turn.completed", "usage": {}})
+        sys.exit(0)
     if "Fixture review from main" in prompt:
         assert "entering on branch main" in prompt
         assert "based on commit " + subprocess.check_output(["git", "rev-parse", "HEAD"]).decode().strip() in prompt
@@ -2163,8 +2167,13 @@ else:
                     json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
                 self.assertEqual(response.status_code, 200)
                 return response.json()["result"]
-            init = call("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
-                "clientInfo": {"name": "test", "version": "1"}})
+            from unittest.mock import patch
+            with patch.dict(os.environ, {"INVOCATION_ID": "a" * 32}):
+                init = call("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1"}})
+            observed = json.loads((state / "browser-observation.json").read_text())
+            self.assertEqual(observed["invocation"], "a" * 32)
+            self.assertNotIn("subject", observed)
             headers["MCP-Protocol-Version"] = init["protocolVersion"]
             def payload(name, **arguments):
                 result = call("tools/call", {"name": name, "arguments": arguments})
@@ -2223,6 +2232,36 @@ else:
             git("switch", "-c", "main")
             review_args = {**args, "branch": "main", "target_branch": "work/review",
                            "request_key": "main-review", "prompt": "Fixture review from main"}
+            no_change = {**review_args, "request_key": "main-no-change", "prompt": "Fixture no branch change"}
+            job = payload("submit_codex_job", **no_change, mode="codex")
+            run_pending(jobs, workspace_backend=backend, enabled=verifier.enabled)
+            evidence = payload("get_job_evidence", job_id=job["job_id"])
+            self.assertEqual(evidence["state"], "SUCCEEDED")
+            execution = evidence["result"]["execution"]
+            self.assertEqual(execution["before"], execution["after"])
+            self.assertEqual(execution["agent_message"], "Fixture remained on main.")
+            self.assertTrue(execution["external_review_required"])
+            self.assertFalse(execution["effects_reconciled"])
+            self.assertEqual(jobs.pending_effects(), [])
+            # Historical receipt from the old branch-verdict finalizer.
+            from project_os_bridge.codex_provider import run_codex as actual_run
+            from unittest.mock import patch
+            def old_branch_verdict(*args, **kwargs):
+                receipt = actual_run(*args, **kwargs)
+                receipt.update(checkout_verified=False, local_execution_released=False,
+                               exit_code=125, reason="CODEX_CHECKOUT_UNCERTAIN")
+                return receipt
+            old_job = payload("submit_codex_job", **{**no_change, "request_key": "historical-main"}, mode="codex")
+            with patch("project_os_bridge.codex_provider.run_codex", side_effect=old_branch_verdict):
+                run_pending(jobs, workspace_backend=backend, enabled=verifier.enabled)
+            old_evidence = payload("get_job_evidence", job_id=old_job["job_id"])
+            self.assertEqual(old_evidence["state"], "BLOCKED")
+            self.assertEqual(len(jobs.pending_effects()), 1)
+            old_after = old_evidence["result"]["execution"]["after"]
+            recovery = payload("recover_codex_job", job_id=old_job["job_id"], expected_head=sha,
+                               expected_status_sha256=old_after["status_sha256"], external_effects_reviewed=True)
+            self.assertEqual(recovery["state"], "RECONCILED")
+            self.assertEqual(jobs.pending_effects(), [])
             review = payload("submit_codex_job", **review_args, mode="codex")
             run_pending(jobs, workspace_backend=backend, enabled=verifier.enabled)
             reviewed = payload("get_job_evidence", job_id=review["job_id"])
