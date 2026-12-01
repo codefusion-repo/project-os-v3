@@ -187,8 +187,11 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                 if principal() != actor or jobs.policy.current().get(alias) != ops:
                     raise PermissionError("DENIED")
                 routes = (backend.routes if backend is not None else ())
+                contexts = backend.dispatch_contexts() if backend is not None else {}
                 profiles = sorted(route.split(":", 1)[1] for route in routes
-                                  if not backend.profile_environments(route) or USE in effective)
+                                  if (not backend.profile_environments(route) and route in contexts)
+                                  or (USE in effective and any(
+                                      route + ":" + env in contexts for env in backend.profile_environments(route))))
                 result["workspace_project"] = {"project": alias, "admitted_grants": effective,
                                                "execution_profiles": profiles}
             if delivery is not None:
@@ -388,6 +391,8 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                         raise PermissionError("DENIED")
                     check_alias()
                     jobs.policy.require(actor, operation, canonical)
+                    if operation in {CREATE, ENROLL} and jobs.policy.current().get(canonical) != grants:
+                        raise PermissionError("DENIED")
                     if profile in PUBLIC_PROFILES:
                         jobs.policy.require(actor, profile, canonical)
                     if operation in {CREATE, ENROLL, WRITE}:
@@ -402,8 +407,9 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
 
                 def invoke():
                     try:
-                        nonlocal canonical, check_alias
+                        nonlocal canonical, check_alias, grants
                         canonical, check_alias = workspace_alias(project)
+                        grants = jobs.policy.current().get(canonical)
                         check()
                         bindings = jobs.policy.infisical
                         if bindings is None:
@@ -422,6 +428,7 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                         return denied
 
                 canonical = None
+                grants = None
                 check_alias = lambda: None
                 return await asyncio.to_thread(invoke)
 
