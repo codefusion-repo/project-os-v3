@@ -725,7 +725,6 @@ def recover_codex_job(jobs, principal, job_id, *, expected_head, expected_status
     """
     from .worker import exclusive_worker
     from .codex_provider import checkout_state, unchanged_clean_entry
-    from .methodology import git
     from .core import now
     if (type(jobs.policy) is not SupervisedWorkspacePolicy
             or external_effects_reviewed is not True
@@ -755,9 +754,7 @@ def recover_codex_job(jobs, principal, job_id, *, expected_head, expected_status
                 or (execution.get("checkout_verified") is not True and not unchanged_entry)
                 or execution.get("effects_reconciled") is not False
                 or after.get("head") != expected_head
-                or after.get("status_sha256") != expected_status_sha256
-                or (after.get("branch") != task.get("target_branch", task.get("branch"))
-                    and not unchanged_entry)):
+                or after.get("status_sha256") != expected_status_sha256):
             raise ValueError("CODEX_RECOVERY_EVIDENCE_UNAVAILABLE")
         runtime = local_runtime(jobs.probe.root, jobs.policy)
         entry, root = project_checkout(runtime, jobs.policy, principal, request["project"], expected_head)
@@ -778,9 +775,6 @@ def recover_codex_job(jobs, principal, job_id, *, expected_head, expected_status
                 raise ValueError("CODEX_RECOVERY_BUSY")
             if checkout_state(root) != after:
                 raise ValueError("CODEX_RECOVERY_CHECKOUT_CHANGED")
-            if not unchanged_entry:
-                git(root, "merge-base", "--is-ancestor",
-                    task.get("target_base_sha", request["expected_sha"]), expected_head)
             current_entry, current_root = project_checkout(runtime, jobs.policy, principal,
                                                           request["project"], expected_head)
             if binding_digest(current_entry, current_root) != request["binding"]:
@@ -884,33 +878,22 @@ def run_workspace(jobs, row, *, executor=None):
         if execute and executor is None:
             return "BLOCKED", {**result, "reason": "EXECUTION_BACKEND_UNAVAILABLE"}
         if request["profile"] == CODEX_PROFILE:
-            from .codex_provider import require_checkout
             args = (runtime, jobs.policy, row["principal"], request["project"],
                     request["expected_sha"], request["profile"])
             snapshot = prepare_workspace(*args)
             _, entry, root = _binding(*args)
             if binding_digest(entry, root) != request["binding"]:
                 raise PermissionError("WORKSPACE_BINDING_CHANGED")
-            require_checkout(root, request["expected_sha"], request["codex_task"]["branch"])
             authorize_request(jobs.policy, row["principal"], request, execute=True)
             dispatched = True
             execution = executor(root, row, snapshot)
-            verified = (execution.get("cleanup_verified") is True
-                        and execution.get("effects_reconciled", True) is True
-                        and execution.get("checkout_verified", True) is True
-                        and execution.get("execution_id") == request["execution_id"])
-            # A stopped failed turn is a functional failure, not an active
-            # local effect. Keep the separate remote-review requirement.
+            # The executor owns the process lifecycle receipt. SUCCEEDED is
+            # a completed CLI turn, not a verdict about the requested work.
             local_released = (execution.get("local_execution_released") is True
-                              and execution.get("cleanup_verified") is True
-                              and execution.get("process_group_stopped") is True
-                              and execution.get("descendants_stopped") is True
-                              and execution.get("checkout_verified") is True
                               and execution.get("execution_id") == request["execution_id"])
-            state = ("SUCCEEDED" if verified and execution.get("exit_code") == 0
-                     and execution.get("executor") == "codex" else
-                     "FAILED" if local_released and execution.get("executor") == "codex"
-                     else "BLOCKED")
+            state = ("SUCCEEDED" if local_released and execution.get("exit_code") == 0
+                     and execution.get("turn_completed") is True else
+                     "FAILED" if local_released else "BLOCKED")
             return state, {**result, **snapshot, "operation": "codex",
                            "execution_available": execution.get("started") is True,
                            "issue": request["codex_task"]["issue"], "pr": request["codex_task"]["pr"],
