@@ -370,6 +370,19 @@ class ProductMenu(unittest.TestCase):
             self.assertFalse(flow.update())
         flow.action.assert_not_called()
 
+    def test_update_does_not_apply_changed_evidence(self):
+        ui = RecordingUI()
+        ui.menu = Mock(return_value="search")
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        flow.status = Mock(return_value={"prepared": True, "revision": "a" * 40,
+                                         "service": {"active": "active", "pending_job": False}})
+        flow.query = Mock(return_value={"state": "available", "expected_sha": "a" * 40,
+                                       "target_sha": "d" * 40, "wheel_sha256": "c" * 64, "ci_run_id": 123})
+        flow.action = Mock()
+        with patch.object(local, "canonical_json", return_value={"object": {"sha": "b" * 40}}), patch.object(local, "bootstrap_wheel", return_value="c" * 64):
+            self.assertFalse(flow.update())
+        flow.action.assert_not_called()
+
     def test_browser_completion_waits_and_requires_consent(self):
         flow = tui.Enrollment(selector, setup, ui=RecordingUI())
         state = {"prepared": True, "service": {"active": "active", "pending_job": False},

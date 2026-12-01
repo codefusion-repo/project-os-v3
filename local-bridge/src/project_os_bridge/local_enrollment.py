@@ -722,7 +722,7 @@ def local_status(root):
     if os.path.lexists(reader):
         try:
             private_directory(reader)
-            reader_state = "Configurado"  # upstream session not asserted
+            reader_state = "Configuración presente · sesión no verificada"
         except (OSError, ValueError):
             reader_state = "No verificado"
     result.update(

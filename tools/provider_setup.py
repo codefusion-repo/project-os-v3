@@ -254,7 +254,7 @@ NATIVE = {
     "Git": {"tool": "git", "verify": ("git", "var", "GIT_AUTHOR_IDENT"),
             "install": ("sudo", "apt-get", "install", "git")},
     "GitHub CLI": {"tool": "gh", "verify": ("gh", "auth", "status", "--hostname", "github.com"),
-                   "login": ("gh", "auth", "login", "--hostname", "github.com", "--web", "--skip-ssh-key"),
+                   "login": ("gh", "auth", "login", "--hostname", "github.com", "--web", "--git-protocol", "https", "--skip-ssh-key"),
                    "install": ("sudo", "apt-get", "install", "gh")},
     "Git SSH": {"tool": "ssh", "version": "-V", "install": ("sudo", "apt-get", "install", "openssh-client")},
     "Codex": {"tool": "codex", "verify": ("codex", "login", "status"),

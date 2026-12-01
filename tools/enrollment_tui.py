@@ -16,7 +16,7 @@ from prompt_toolkit.styles import Style
 
 STYLE = Style.from_dict({
     "": "fg:#e3e5ed bg:#252830", "panel": "fg:#e3e5ed bg:#252830", "title": "bold #87adf0", "hint": "#a9aec3", "rule": "#555b70",
-    "active": "bold fg:#a6c8ff bg:#363f52", "success": "#86c99a", "pending": "#d0bd85", "error": "#e89b91",
+    "active": "bold fg:#a6c8ff bg:#363f52", "detail-focus": "underline", "success": "#86c99a", "pending": "#d0bd85", "error": "#e89b91",
 })
 TITLE = "PROJECT OS v3"
 SUBTITLE = "Agent Development Environment"
@@ -93,7 +93,7 @@ class Terminal:
                 style = {"✓": "success", "●": "pending", "×": "error"}.get(line[:1], "hint")
                 if row == index:
                     yield "[SetCursorPosition]", ""
-                yield "class:" + style, line + "\n"
+                yield "class:" + style + (" class:detail-focus" if row == index else ""), line + "\n"
             for row, (key, label) in enumerate(options):
                 prefix = "❯ " if index == row else "  "
                 if multiple:
@@ -324,11 +324,11 @@ class Enrollment:
             focus = action
             try:
                 if action in {"start", "stop", "restart"}:
-                    self.action({"start": "Iniciar", "stop": "Detener", "restart": "Reiniciar"}[action] + " Local Bridge",
+                    accepted = self.action({"start": "Iniciar", "stop": "Detener", "restart": "Reiniciar"}[action] + " Local Bridge",
                                 ["service", action], ["Para iniciar o reiniciar, confirma que no hay otra instancia conectada al mismo túnel.",
                                 "El servicio protege Jobs activos antes de detenerse.",
                                 "El estado local no acredita conexión remota de Browser."])
-                    if action in {"start", "restart"} and self.status().get("consent", {}).get("browser") is False:
+                    if accepted and action in {"start", "restart"} and self.status().get("consent", {}).get("browser") is False:
                         self.complete_browser()
                 elif action == "complete-bridge":
                     self.complete_browser()
@@ -387,10 +387,11 @@ class Enrollment:
                             self.ui.show("Codex", ["Sesión local verificada. Prepara Local Bridge para usar Jobs."])
                 else:
                     self.bridge_provider(name, self.status())
-                    if name == "Local Bridge" and self.status().get("prepared") and self.providers.codex_session(self.root):
+                    if (name == "Local Bridge" and not status.get("prepared")
+                            and self.status().get("prepared") and self.providers.codex_session(self.root)):
                         self.action("Entorno de Codex para el Bridge", ["codex-toolchain"], [
                             "Reutiliza la sesión local existente; no concede permisos de proyectos."])
-            except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
+            except (OSError, ValueError, RuntimeError, EOFError, KeyboardInterrupt):
                 self.ui.show(name, ["Operación interrumpida o bloqueada. Puedes volver a seleccionarla."])
             finally:
                 self.native_observations.pop(name, None)
@@ -401,7 +402,7 @@ class Enrollment:
             states = self.integration_states(self.status())
             choice = self.ui.menu("Git y GitHub", [
                 ("Git", "Configurar identidad Git — Nombre y correo para commits"),
-                ("GitHub CLI", "Conectar GitHub local — CLI y transporte HTTPS"),
+                ("GitHub CLI", "Conectar GitHub local — Cuenta y CLI; HTTPS por defecto"),
                 ("Git SSH", "Configurar SSH (opcional) — Transporte Git alternativo"),
                 ("github-reader", "Acceso restringido del Bridge — Lectura e identidad de repositorios"),
                 ("back", "Volver")], descriptions=[state_row(name, states[name])
@@ -414,6 +415,8 @@ class Enrollment:
                     self.configure_reader()
                 else:
                     self.providers.native_setup(choice, self.providers.NATIVE[choice], self.ui, root=self.root)
+            except (OSError, ValueError, RuntimeError, EOFError, KeyboardInterrupt):
+                self.ui.show("Git y GitHub", ["Operación pendiente. Se conserva la configuración existente."])
             finally:
                 self.native_observations.pop(choice, None)
 
@@ -645,7 +648,7 @@ class Enrollment:
 
     def update(self):
         status = self.status()
-        revision = status.get("revision", "no verificado")
+        revision = status.get("revision") or self.providers.installed_revision(self.root) or "no verificado"
         choice = self.ui.menu("Actualización", [
             ("search", "Buscar actualizaciones — Consultar la revisión central disponible"),
             ("back", "Volver — Regresar al menú principal")],
@@ -661,7 +664,11 @@ class Enrollment:
         if current == target:
             self.ui.show("Actualización", ["La revisión instalada coincide con main."])
             return False
-        self.local.bootstrap_wheel(target)
+        try:
+            wheel = self.local.bootstrap_wheel(target)
+        except self.local.ProjectError:
+            self.ui.show("Actualización pendiente", ["Main: " + target, "La evidencia de CI o el receipt no están disponibles. No se instalará."])
+            return False
         self.ui.show("Actualización disponible", ["Instalada: " + current, "Disponible: " + target, "CI integrado y recibo verificados."])
         if status.get("prepared") or status.get("unavailable") or (self.root / "local-bridge/.venv").exists():
             if self.bridge_state(status) != "Activo":
@@ -677,6 +684,9 @@ class Enrollment:
             if preview["state"] != "available":
                 self.ui.show("Actualización", ["La versión o el mantenimiento no están disponibles. Revisa el estado antes de continuar."])
                 return False
+            if (preview.get("expected_sha"), preview.get("target_sha"), preview.get("wheel_sha256")) != (current, target, wheel):
+                self.ui.show("Actualización", ["La versión o evidencia cambió durante la consulta. Busca actualizaciones nuevamente."])
+                return False
             accepted = self.action("Instalar versión verificada",
                                    ["update-apply", preview["expected_sha"], preview["target_sha"],
                                     preview["wheel_sha256"], str(preview["ci_run_id"])],
@@ -689,9 +699,9 @@ class Enrollment:
                 self.ui.show("Actualización", ["Solicitud registrada. Cierra la TUI durante la actualización.",
                              "Al volver, verifica estado y versión; ACCEPTED no significa instalación completada."])
             return accepted
-        if self.ui.confirm("Actualizar metodología y TUI", ["Consulta main y prepara el launcher.",
+        if self.ui.confirm("Actualizar metodología y TUI", ["Versión verificada: " + target, "Prepara el launcher.",
                            "Todavía no hay runtime Bridge instalado."]):
-            if self.providers.execute(["sh", str(self.root / "install.sh")]):
+            if self.providers.execute(["sh", str(self.root / "install.sh"), target]):
                 self.ui.show("Actualización", ["El instalador no confirmó la actualización."])
             else:
                 self.ui.show("Actualización", ["Abre de nuevo project-os-v3 para cargar la revisión instalada."])
@@ -875,11 +885,11 @@ class Enrollment:
             self.ui.show("Identidad pendiente", ["Verifica acceso de lectura al repositorio con la credencial dedicada del Bridge.",
                 "Consulta Integraciones → Git y GitHub → Acceso restringido del Bridge."])
             return
-        if not self.adopt(root):
-            return
         conflicts = [name for name, entry in entries.items() if entry["repository_id"] == ident]
         if conflicts:
             self.ui.show("Identidad ya registrada", ["La identidad corresponde a otro checkout. Conserva el registro hasta revocarlo explícitamente."])
+            return
+        if not self.adopt(root):
             return
         self.local.save_workspace(root, [(root, repository)])
         config = self.local.read_config(root)
@@ -1046,7 +1056,8 @@ class Enrollment:
                 return
             if not status.get("consent", {}).get("browser"):
                 self.ui.show("Job Monitor", ["Jobs activos observados localmente: " + str(status.get("active_jobs", "no verificado")),
-                             "La evidencia por recurso está protegida hasta autorizar Browser. No se ha consultado la lista de Jobs."])
+                             "La evidencia por recurso está protegida hasta autorizar Browser. No se ha consultado la lista de Jobs.",
+                             "Puedes completar la autorización en Local Bridge; no es necesaria para este resumen local."])
                 return
             result = self.query("jobs", *args)
             if result is None:

@@ -463,6 +463,52 @@ class AdministrationTerminal(unittest.TestCase):
                     proc.wait(timeout=8)
                 os.close(master)
 
+    def test_tui_browser_resume_and_cancel_do_not_reinstall(self):
+        # External status and executor are fixture boundaries; real navigation
+        # and confirmation-result screens remain active.
+        with tempfile.TemporaryDirectory() as temp:
+            kit = install(Path(temp) / "kit")
+            script = (
+                "import sys; from pathlib import Path; from types import SimpleNamespace; "
+                "sys.path.insert(0," + repr(str(kit / "tools")) + "); "
+                "import enrollment_tui as tui, provider_setup as p; "
+                "s=SimpleNamespace(ROOT=Path(" + repr(str(kit)) + "), project_local=None); "
+                "f=tui.Enrollment(s,p); "
+                "state={'prepared':True,'service':{'active':'active','pending_job':False},"
+                "'consent':{'browser':False},'local_https':'Verificado'}; "
+                "f.status=lambda:state; p.bridge_runtime=lambda root:sys.executable; "
+                "p.bridge_action=lambda *args: (print('EXECUTOR_BROWSER',flush=True) or 2); "
+                "f.bridge_setup(state); print('RETURNED_WITHOUT_GRANT',state['consent']['browser'])")
+            master, slave = pty.openpty()
+            termios.tcsetwinsize(slave, (28, 90))
+            proc = subprocess.Popen([sys.executable, "-c", script], stdin=slave, stdout=slave,
+                                    stderr=slave, env=dict(os.environ, TERM="xterm", HOME=temp))
+            os.close(slave)
+            pending = bytearray()
+            def wait_for(marker):
+                deadline = time.monotonic() + 10
+                while marker not in pending:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+                        self.fail(f"Missing {marker!r}: {pending[-2048:]!r}")
+                    pending.extend(os.read(master, 65536))
+                del pending[:pending.index(marker) + len(marker)]
+            try:
+                wait_for(b"Completar")
+                os.write(master, b"\r")
+                wait_for(b"EXECUTOR_BROWSER")
+                wait_for(b"Cancelado.")
+                os.write(master, b"\r")
+                wait_for(b"Completar")
+                os.write(master, b"\x03")
+                wait_for(b"RETURNED_WITHOUT_GRANT False")
+                self.assertEqual(proc.wait(timeout=8), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=8)
+                os.close(master)
+
     def test_tui_narrow_terminal_scrolls_to_selected_description(self):
         with tempfile.TemporaryDirectory() as temp:
             kit = install(Path(temp) / "kit")
