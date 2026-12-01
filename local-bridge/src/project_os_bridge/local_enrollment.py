@@ -678,6 +678,8 @@ def configure_resend(root, project, enabled, *, configure_only=False, revoke_all
             data.update({"from": sender, "api_key": key})
         if configure_only:
             return write_private(path, raw, validate_config(data), 16384)
+        if expected_count is not None and sum(project in aliases for aliases in data["recipients"].values()) != expected_count:
+            raise PermissionError("NOTIFICATION_PERMISSIONS_CHANGED")
         if revoke_all:
             if project == "installation" or enabled:
                 raise ValueError("INVALID_NOTIFICATION_SCOPE")
@@ -703,8 +705,8 @@ def notification_count(root, alias):
     return sum(alias in values for values in cfg["recipients"].values()) if cfg else 0
 
 
-def enable_notifications(root, alias):
-    configure_resend(root, alias, True, reuse_recipient=True)
+def enable_notifications(root, alias, *, expected_count=None):
+    configure_resend(root, alias, True, reuse_recipient=True, expected_count=expected_count)
     return "verificado" if notification_count(root, alias) else "pendiente · DESTINATARIO_NO_AUTORIZADO"
 
 
@@ -736,7 +738,7 @@ def edit_project(root, alias, add, remove, retain, expected, *, notifications="k
             if notification_count(root, alias) != expected_count:
                 raise PermissionError("NOTIFICATION_PERMISSIONS_CHANGED")
             if notifications == "enable":
-                outcomes["notifications"] = enable_notifications(root, alias)
+                outcomes["notifications"] = enable_notifications(root, alias, expected_count=expected_count)
             else:
                 configure_resend(root, alias, False, revoke_all=True, expected_count=expected_count)
                 outcomes["notifications"] = "revocado" if not notification_count(root, alias) else "pendiente"
@@ -1016,15 +1018,25 @@ def verify_infisical(root):
 def select_infisical_scope(state, project, repository_id, profiles, *, environment=None, allow_write=False):
     """Extend an explicitly selected reservation without replacing prior scopes."""
     from .infisical import (PROJECT_ENROLLMENT, PROFILE_FOLDERS, connection_only,
-                            validate_enrollment, binding_write_lock, same_connection, environment_scopes)
+                            validate_enrollment, binding_write_lock, same_connection, environment_scopes,
+                            CONNECTION_FIELDS)
     path = state / BINDINGS
     raw, data = raw_config(path, 65536)
     connection = data.get(ENROLLMENT)
-    if not connection_only(connection):
-        return False  # Legacy global authority is not silently widened.
     scoped = data.get(PROJECT_ENROLLMENT, {})
     existing = scoped.get(project)
     binding = data.get(project)
+    legacy = not connection_only(connection)
+    if legacy:
+        # A technical legacy policy can be reused only for an explicitly
+        # selected environment of an already bound, identical native resource.
+        if environment is None or binding is None or existing is None and connection is None:
+            return False
+        authority = existing or connection
+        validate_enrollment(authority, scoped=existing is not None)
+        connection = {key: authority[key] for key in CONNECTION_FIELDS}
+        if existing is None:
+            existing = {**authority, "repository_id": repository_id}
     if binding is not None and (binding.get("repository_id") != repository_id
                                 or not same_connection(connection, binding)):
         raise PermissionError("INFISICAL_BINDING_CHANGED")
@@ -1051,7 +1063,7 @@ def select_infisical_scope(state, project, repository_id, profiles, *, environme
                     policy.setdefault(key, previous[key])
     for key in paths:
         policy.setdefault(key, defaults[key])
-    if allow_write and "public_path" in paths:
+    if allow_write and not legacy and "public_path" in paths:
         policy.setdefault("writer", connection["reader"])
     if environment is not None and policy.get("environment", environment) != environment:
         policy.pop("environment")
@@ -1248,9 +1260,13 @@ def apply_infisical(root, project, *, create, environment=None):
                                           + ")) LIMIT 1", (project,)).fetchone():
                     raise PermissionError("RECONCILE_EXISTING_ENROLLMENT_JOB")
 
+            grants = policy.current().get(project)
+
             def check():
                 policy.canonical_project(project)
                 policy.require(actor, operation, project)
+                if policy.current().get(project) != grants:
+                    raise PermissionError("PROJECT_PERMISSIONS_CHANGED")
 
             def scope(eligible, *, verify):
                 return policy.enrollment_scope(actor, project, eligible, verify=verify)
@@ -1265,7 +1281,8 @@ def apply_infisical(root, project, *, create, environment=None):
                         raise SystemExit(2)
                     rebind_infisical(verifier.state_dir, project, bindings, check, scope)
                     bindings = policy.infisical
-            if connection_only(bindings.enrollment):
+            if connection_only(bindings.enrollment) or (
+                    environment is not None and project in bindings.bindings):
                 repo_id, profiles = scope(set(PROFILE_FOLDERS), verify=True)
                 if create and environment == "prod":
                     raise PermissionError("INFISICAL_PRODUCTION_CREATE_DENIED")
