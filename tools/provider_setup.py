@@ -254,7 +254,7 @@ NATIVE = {
     "Git": {"tool": "git", "verify": ("git", "var", "GIT_AUTHOR_IDENT"),
             "install": ("sudo", "apt-get", "install", "git")},
     "GitHub CLI": {"tool": "gh", "verify": ("gh", "auth", "status", "--hostname", "github.com"),
-                   "login": ("gh", "auth", "login", "--hostname", "github.com", "--web", "--skip-ssh-key"),
+                   "login": ("gh", "auth", "login", "--hostname", "github.com", "--web", "--git-protocol", "https", "--skip-ssh-key"),
                    "install": ("sudo", "apt-get", "install", "gh")},
     "Git SSH": {"tool": "ssh", "version": "-V", "install": ("sudo", "apt-get", "install", "openssh-client")},
     "Codex": {"tool": "codex", "verify": ("codex", "login", "status"),
@@ -410,6 +410,8 @@ def install_release(tool, ui, launch, *, confirm=True, run=probe):
             archive = stage / "release.tar"
             digest = hashlib.sha256()
             size = 0
+            if hasattr(ui, "progress"):
+                ui.progress("Descargando " + tool + " desde la fuente oficial…")
             with urllib.request.urlopen(url, timeout=30) as response, archive.open("xb") as stream:
                 for chunk in iter(lambda: response.read(1024 * 1024), b""):
                     size += len(chunk)
@@ -417,6 +419,8 @@ def install_release(tool, ui, launch, *, confirm=True, run=probe):
                         raise ValueError("Release download exceeds limit")
                     digest.update(chunk)
                     stream.write(chunk)
+            if hasattr(ui, "progress"):
+                ui.progress("Verificando SHA-256 de " + tool + "…")
             if digest.hexdigest() != expected:
                 raise ValueError("Release digest mismatch")
             content = stage / "content"

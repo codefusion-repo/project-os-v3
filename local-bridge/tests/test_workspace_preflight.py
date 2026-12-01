@@ -58,6 +58,50 @@ class WorkspacePreflightTests(unittest.TestCase):
         return prepare_workspace(self.runtime, self.policy if policy is None else policy,
                                principal, project, self.sha if sha is None else sha, profile)
 
+    def test_owner_observation_workspace_binding_and_revocation_without_browser(self):
+        from project_os_bridge import local_enrollment as enrollment
+        state = self.root / "state"
+        state.mkdir(mode=0o700)
+        service = self.root / "service"
+        service.mkdir(mode=0o700)
+
+        def private_json(path, data):
+            path.touch(mode=0o600, exist_ok=True)
+            path.write_text(json.dumps(data))
+
+        actor = "user_TestSubject"
+        private_json(self.root / "oauth.json", {"issuer": "https://fixture.authkit.app",
+                     "resource": "https://api.openai.com/v1/mcp/fixture", "subject": actor})
+        runtime = service / "runtime.json"
+        private_json(runtime, self.data)
+        grants = state / "workspace-grants.json"
+        private_json(grants, {"demo": ["workspace_prepare", "workspace_materialize", "expo-test"]})
+        marker = state / enrollment.BROWSER
+        marker.touch(mode=0o600)
+        with patch.object(enrollment, "prepared_unit"):
+            verifier, policy = enrollment.local_policy(self.root)
+            jobs = Jobs(state, policy, workflows=("workspace_prepare",))
+            ident = submit_workspace(jobs, actor, "demo", self.sha, "expo-test", "owner-observation")
+            marker.unlink()
+            self.assertFalse(verifier.enabled())
+            before = jobs.db.read_bytes()
+            rows = enrollment.observe_jobs(self.root, filters={"resource": "workspace", "project": "demo"})
+            self.assertEqual([row["id"] for row in rows["jobs"]], [ident])
+            evidence = enrollment.observe_jobs(self.root, job=ident)
+            self.assertEqual(evidence["state"], "QUEUED")
+            self.assertNotIn(str(self.root), json.dumps(evidence))
+            self.data["github_projects"]["demo"]["repository_id"] = 456
+            private_json(runtime, self.data)
+            with self.assertRaises(PermissionError):
+                enrollment.observe_jobs(self.root, job=ident)
+            self.assertEqual(enrollment.observe_jobs(self.root)["jobs"], [])
+            grants.unlink()
+            with self.assertRaises(PermissionError):
+                enrollment.observe_jobs(self.root, filters={"resource": "workspace"})
+            self.assertEqual(enrollment.observe_jobs(self.root)["jobs"], [])
+            self.assertEqual(before, jobs.db.read_bytes())
+            self.assertFalse(marker.exists())
+
     def test_exact_revision_and_no_checkout_mutation(self):
         (self.project / "pubspec.yaml").write_text("dirty changes\n")
         before = self.git("status", "--porcelain")

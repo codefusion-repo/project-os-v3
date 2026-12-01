@@ -3,6 +3,7 @@ import os
 import platform
 import re
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from prompt_toolkit.styles import Style
 
 STYLE = Style.from_dict({
     "": "fg:#e3e5ed bg:#252830", "panel": "fg:#e3e5ed bg:#252830", "title": "bold #87adf0", "hint": "#a9aec3", "rule": "#555b70",
-    "active": "bold fg:#a6c8ff bg:#363f52", "success": "#86c99a", "pending": "#d0bd85", "error": "#e89b91",
+    "active": "bold fg:#a6c8ff bg:#363f52", "detail-focus": "underline", "success": "#86c99a", "pending": "#d0bd85", "error": "#e89b91",
 })
 TITLE = "PROJECT OS v3"
 SUBTITLE = "Agent Development Environment"
@@ -26,7 +27,7 @@ def clean(value):
 
 
 class Terminal:
-    def menu(self, title, options, *, descriptions=(), multiple=False, selected=(), review_scope=False, dismiss=False):
+    def menu(self, title, options, *, descriptions=(), multiple=False, selected=(), review_scope=False, dismiss=False, focus=None):
         options = list(options)
         descriptions = [clean(line) for line in descriptions]
         if not options:
@@ -34,7 +35,7 @@ class Terminal:
         # Negative indices focus informational rows, never an action. Review
         # screens start at the first scope row rather than scrolling it away.
         first_detail = -len(descriptions)
-        index = first_detail if review_scope else 0
+        index = first_detail if review_scope else next((i for i, (key, _) in enumerate(options) if key == focus), 0)
         checked = set(selected)
         keys = KeyBindings()
 
@@ -92,7 +93,7 @@ class Terminal:
                 style = {"✓": "success", "●": "pending", "×": "error"}.get(line[:1], "hint")
                 if row == index:
                     yield "[SetCursorPosition]", ""
-                yield ("class:active" if row == index else "class:" + style), line + "\n"
+                yield "class:" + style + (" class:detail-focus" if row == index else ""), line + "\n"
             for row, (key, label) in enumerate(options):
                 prefix = "❯ " if index == row else "  "
                 if multiple:
@@ -110,7 +111,7 @@ class Terminal:
             width = max(1, self.terminal_columns())
             return [("class:title", TITLE + "\n"), ("class:hint", SUBTITLE + "\n"),
                     ("class:rule", "─" * min(width, 52) + "\n"), ("", clean(title))]
-        header = Window(FormattedTextControl(head), style="class:panel", height=lambda: min(5, max(2, self.terminal_rows() // 3)),
+        header = Window(FormattedTextControl(head), style="class:panel", height=lambda: min(4, max(2, self.terminal_rows() // 3)),
                         wrap_lines=True)
         instructions = "↑ ↓ mover   Espacio marcar   Enter aplicar   Esc volver" if multiple else "↑ ↓ mover   Enter elegir   Esc volver"
         if descriptions:
@@ -170,6 +171,7 @@ class Enrollment:
         self.ui = ui or Terminal()
         self.instance = Path.home() / ".project-os-bridge"
         self.known = set()
+        self.native_observations = {}
 
     def status(self):
         python = self.providers.bridge_runtime(self.root)
@@ -192,18 +194,20 @@ class Enrollment:
         if not python:
             self.ui.show(title, ["Bridge revisado ausente. Abre Integraciones → Local Bridge."])
             return False
-        choice = self.ui.menu(title, [(False, "Atrás — Conservar el estado actual"), (True, "Revisar y confirmar en terminal — Aplicar el alcance descrito")],
-                              descriptions=description, review_scope=True)
-        if choice is not True:
-            return False
+        # The existing owner-local executor asks for explicit confirmation.
+        # Show scope immediately before that confirmation; do not ask twice.
         self.ui.progress(title)
+        for line in description:
+            self.ui.progress(line)
         rc = self.providers.bridge_action(python, self.instance, *args)
         if rc == 2:
+            self.ui.show(title, ["Cancelado. No se aplicó la operación."])
             return False
         if rc:
             self.ui.show(title, ["La operación no se confirmó. Consulta el código de error mostrado.",
-                                 "Los pasos independientes guardados se conservan y se pueden verificar desde el menú."])
+                                 "Los pasos independientes guardados se conservan."])
             return False
+        self.ui.show(title, ["Operación confirmada por el ejecutor local. Consulta el estado actualizado."])
         return True
 
     def bridge_state(self, status):
@@ -217,19 +221,25 @@ class Enrollment:
         return {"active": "Activo", "inactive": "Detenido", "failed": "Error"}.get(
             service["active"], "No verificado")
 
-    def integration_states(self, status):
-        self.ui.progress("Comprobando integraciones instaladas y sesiones…")
-        observed = {}
+    def integration_states(self, status, *, refresh=False):
+        if refresh:
+            self.native_observations.clear()
+        observed = dict(self.native_observations)
         for name, config in self.providers.NATIVE.items():
+            if name in observed:
+                continue
+            self.ui.progress("Comprobando " + name + "…")
             state = self.providers.native_detect(config)
             if state == "Instalado" and "verify" in config:
                 ok = self.providers.probe(list(config["verify"]), cwd=self.root)[0] == 0
-                state = ("Identidad verificada" if name == "Git" else "Sesión verificada") if ok else "Sesión no verificada"
+                state = ("Identidad verificada" if name == "Git" else "Sesión verificada") if ok else ("Identidad pendiente" if name == "Git" else "Sesión no verificada")
             if name == "Git SSH" and state == "Instalado":
                 state = ("Sesión verificada" if self.providers.git_ssh_verified(
                     lambda args: self.providers.probe(args, cwd=self.root)) else "Sesión no verificada")
             observed[name] = state
+            self.native_observations[name] = state
         observed.update({
+            "github-reader": status.get("github_reader", "Sin configurar" if not status.get("unavailable") else "No verificado"),
             "Local Bridge": self.bridge_state(status),
             "Infisical": ("Configurado" if status.get("infisical", {}).get("reader_configured")
                           else "Pendiente" if status.get("infisical", {}).get("policy") else "Sin configurar"),
@@ -250,12 +260,21 @@ class Enrollment:
                 state_row("prompt_toolkit", "Disponible"),
                 state_row("Local Bridge", self.bridge_state(status)),
                 state_row("HTTPS local", status.get("local_https", "No verificado" if status.get("unavailable") else "Pendiente" if status.get("revision") or status.get("prepared") else "Sin configurar")),
+                self.browser_row(status),
                 "Jobs activos: " + str(status.get("active_jobs", "no verificado"))]
+
+    def browser_row(self, status):
+        if status.get("unavailable"):
+            return state_row("Acceso Browser", "No verificado")
+        if status.get("consent", {}).get("browser"):
+            return "✓ Acceso Browser autorizado · conexión remota no comprobada"
+        return "● Acceso Browser pendiente" if status.get("prepared") else "● Acceso Browser sin configurar"
 
     def bridge_actions(self, status):
         state = self.bridge_state(status)
         if state == "Activo":
-            return [("restart", "Reiniciar Local Bridge — Restablecer servicio y conexión"),
+            pending = [("complete-bridge", "Completar configuración — Autorizar Browser")] if status.get("consent", {}).get("browser") is False else []
+            return pending + [("restart", "Reiniciar Local Bridge — Restablecer servicio y conexión"),
                     ("stop", "Detener Local Bridge — Desconectar acceso remoto")]
         if state == "Detenido":
             return [("start", "Iniciar Local Bridge — Iniciar servicio y túnel")]
@@ -288,6 +307,7 @@ class Enrollment:
                 self.add_projects()
             elif choice is None:
                 return 0
+        focus = None
         while True:
             status = self.status()
             action = self.ui.menu("Menú principal", [
@@ -298,15 +318,20 @@ class Enrollment:
                 ("jobs", "Job Monitor — Consultar ejecuciones y resultados"),
                 ("update", "Actualización — Consultar e instalar versiones"),
                 ("exit", "Salir — Cerrar la interfaz sin detener el servicio"),
-            ], descriptions=[state_row("Local Bridge", self.bridge_state(status))])
+            ], descriptions=[state_row("Local Bridge", self.bridge_state(status)), self.browser_row(status)], focus=focus)
             if action in (None, "exit"):
                 return 0
+            focus = action
             try:
                 if action in {"start", "stop", "restart"}:
-                    self.action({"start": "Iniciar", "stop": "Detener", "restart": "Reiniciar"}[action] + " Local Bridge",
+                    accepted = self.action({"start": "Iniciar", "stop": "Detener", "restart": "Reiniciar"}[action] + " Local Bridge",
                                 ["service", action], ["Para iniciar o reiniciar, confirma que no hay otra instancia conectada al mismo túnel.",
                                 "El servicio protege Jobs activos antes de detenerse.",
                                 "El estado local no acredita conexión remota de Browser."])
+                    if accepted and action in {"start", "restart"} and self.status().get("consent", {}).get("browser") is False:
+                        self.complete_browser()
+                elif action == "complete-bridge":
+                    self.complete_browser()
                 elif action == "configure-bridge":
                     self.bridge_setup(status)
                 elif action == "diagnose-bridge":
@@ -329,49 +354,71 @@ class Enrollment:
 
     def integrations(self, status):
         native = self.providers.NATIVE
-        states = self.integration_states(status)
-        purposes = {"Git": "Control de versiones", "GitHub CLI": "Acceso GitHub",
-                    "Git SSH": "Autenticación Git por SSH", "Codex": "Implementación local",
-                    "Supabase": "Backend y bases de datos", "Vercel": "Infraestructura web",
-                    "ADB": "Dispositivos Android", "Local Bridge": "Acceso remoto de agentes",
-                    "Infisical": "Secretos y variables", "Resend": "Notificaciones",
-                    "Google Drive": "Entrega privada de compilaciones"}
-        options = [(name, f"{name} · {states[name]} — {purposes[name]}")
-                   for name in (*native, *self.providers.BRIDGE_PROVIDERS)]
-        options.append(("github-reader", "GitHub · Lectura remota — Opcional; requiere Bridge preparado"))
-        selected = self.ui.menu("Seleccionar integraciones", options, multiple=True,
-                                descriptions=["Elige las herramientas que necesitas. Se reutilizan sesiones y herramientas válidas."])
-        selected = set(selected or ())
-        codex_verified = False
-        for name in (*native, *self.providers.BRIDGE_PROVIDERS):
-            if name not in selected:
+        purposes = {"Codex": "Implementación local", "Supabase": "Backend y bases de datos",
+                    "Vercel": "Infraestructura web", "ADB": "Dispositivos Android",
+                    "Local Bridge": "Acceso remoto de agentes", "Infisical": "Secretos y variables",
+                    "Resend": "Notificaciones", "Google Drive": "Entrega privada de compilaciones"}
+        focus = None
+        while True:
+            status = self.status()
+            states = self.integration_states(status)
+            options = [("git", "Git y GitHub — Identidad y acceso a repositorios")]
+            options += [(name, f"{name} · {states[name]} — {purposes[name]}")
+                        for name in (*native, *self.providers.BRIDGE_PROVIDERS)
+                        if name not in {"Git", "GitHub CLI", "Git SSH"}]
+            options += [("refresh", "Actualizar observaciones"), ("back", "Volver")]
+            name = self.ui.menu("Integraciones", options, focus=focus)
+            if name in (None, "back"):
+                return
+            focus = name
+            if name == "refresh":
+                self.integration_states(self.status(), refresh=True)
                 continue
             try:
-                if name in native:
-                    config = native[name]
-                    if name == "GitHub CLI" and "Git SSH" in selected:
-                        config = {**config, "login": (*config["login"], "--scopes", "write:public_key")}
-                    verified = self.providers.native_setup(name, config, self.ui, root=self.root)
-                    if name == "Codex":
-                        codex_verified = verified
+                if name == "git":
+                    self.github_menu()
+                elif name in native:
+                    verified = self.providers.native_setup(name, native[name], self.ui, root=self.root)
+                    if name == "Codex" and verified:
+                        if self.status().get("prepared"):
+                            self.action("Entorno de Codex para el Bridge", ["codex-toolchain"], [
+                                "Reutiliza la CLI local autenticada. Los proyectos requieren permisos propios."])
+                        else:
+                            self.ui.show("Codex", ["Sesión local verificada. Prepara Local Bridge para usar Jobs."])
                 else:
                     self.bridge_provider(name, self.status())
-            except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
+                    if (name == "Local Bridge" and not status.get("prepared")
+                            and self.status().get("prepared") and self.providers.codex_session(self.root)):
+                        self.action("Entorno de Codex para el Bridge", ["codex-toolchain"], [
+                            "Reutiliza la sesión local existente; no concede permisos de proyectos."])
+            except (OSError, ValueError, RuntimeError, EOFError, KeyboardInterrupt):
                 self.ui.show(name, ["Operación interrumpida o bloqueada. Puedes volver a seleccionarla."])
-        if "github-reader" in selected:
+            finally:
+                self.native_observations.pop(name, None)
+
+    def github_menu(self):
+        focus = None
+        while True:
+            states = self.integration_states(self.status())
+            choice = self.ui.menu("Git y GitHub", [
+                ("Git", "Configurar identidad Git — Nombre y correo para commits"),
+                ("GitHub CLI", "Conectar GitHub local — Cuenta y CLI; HTTPS por defecto"),
+                ("Git SSH", "Configurar SSH (opcional) — Transporte Git alternativo"),
+                ("github-reader", "Acceso restringido del Bridge — Lectura e identidad de repositorios"),
+                ("back", "Volver")], descriptions=[state_row(name, states[name])
+                    for name in ("Git", "GitHub CLI", "Git SSH", "github-reader")], focus=focus)
+            if choice in (None, "back"):
+                return
+            focus = choice
             try:
-                self.configure_reader()
-            except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
-                self.ui.show("GitHub · Lectura remota", ["Configuración pendiente; conserva la credencial existente y vuelve a seleccionarla."])
-        if codex_verified or ("Local Bridge" in selected and "Codex" not in selected
-                             and self.providers.codex_session(self.root)):
-            if self.status().get("prepared"):
-                self.action("Entorno de Codex para el Bridge", ["codex-toolchain"], [
-                    "Reutiliza la CLI local autenticada para la instalación.",
-                    "Los Jobs sobre repositorios requieren su grant y perfil específicos.",
-                ])
-            else:
-                self.ui.show("Codex", ["Sesión local verificada. Al preparar Local Bridge podrás reutilizarla."])
+                if choice == "github-reader":
+                    self.configure_reader()
+                else:
+                    self.providers.native_setup(choice, self.providers.NATIVE[choice], self.ui, root=self.root)
+            except (OSError, ValueError, RuntimeError, EOFError, KeyboardInterrupt):
+                self.ui.show("Git y GitHub", ["Operación pendiente. Se conserva la configuración existente."])
+            finally:
+                self.native_observations.pop(choice, None)
 
     def bridge_provider(self, name, status):
         if name == "Local Bridge":
@@ -414,10 +461,10 @@ class Enrollment:
     def configure_reader(self):
         if not self.status().get("prepared"):
             self.ui.show("GitHub · Lectura remota", ["Prepara primero Local Bridge."])
-            return
+            return False
         if not self.providers.ensure_reader_cli(self.ui):
-            return
-        self.action("GitHub · Lectura remota", ["github-reader"], [
+            return False
+        return self.action("GitHub · Lectura remota", ["github-reader"], [
             "Opcional: permite consultar repositorios privados autorizados desde Browser.",
             "Usa una credencial de solo lectura limitada a esos repositorios; no reutiliza una sesión personal con escritura.",
             "Si ya está configurada y válida, se conserva.",
@@ -427,15 +474,53 @@ class Enrollment:
         if not status.get("prepared") and not status.get("unavailable"):
             self.prepare_bridge(status)
             return
-        options = [("consent", "Permisos de instalación — Autorizar o revocar funciones remotas")] if status.get("prepared") else []
-        options += [("diagnose", "Diagnóstico — Consultar el estado y la recuperación"),
-                    ("back", "Volver — Regresar al menú anterior")]
-        choice = self.ui.menu("Local Bridge", options,
-                              descriptions=[state_row("Local Bridge", self.bridge_state(status))])
-        if choice == "consent":
-            self.consents(status)
-        elif choice == "diagnose":
-            self.diagnostics()
+        focus = None
+        while True:
+            status = self.status()
+            options = []
+            if status.get("prepared"):
+                if not status.get("consent", {}).get("browser"):
+                    options.append(("complete", "Completar configuración — Autorizar Browser"))
+                options.append(("consent", "Permisos de instalación — Autorizar o revocar funciones remotas"))
+            options += [("diagnose", "Diagnóstico — Consultar estado"), ("back", "Volver")]
+            choice = self.ui.menu("Local Bridge", options, descriptions=[
+                state_row("Local Bridge", self.bridge_state(status)), self.browser_row(status)], focus=focus)
+            if choice in (None, "back"):
+                return
+            focus = choice
+            if choice == "complete":
+                self.complete_browser()
+            elif choice == "consent":
+                self.consents(status)
+            elif choice == "diagnose":
+                self.diagnostics()
+
+    def complete_browser(self, *, wait_seconds=30):
+        deadline = time.monotonic() + wait_seconds
+        self.ui.progress("Verificando HTTPS local… Ctrl+C permite continuar más tarde.")
+        try:
+            while True:
+                current = self.status()
+                if current.get("local_https") == "Verificado":
+                    break
+                if self.bridge_state(current) not in {"Activo", "En transición"} or time.monotonic() >= deadline:
+                    self.ui.show("Configuración pendiente", ["HTTPS aún no verificado. Conserva los pasos guardados y vuelve a Completar configuración."])
+                    return False
+                time.sleep(min(1, max(0, deadline - time.monotonic())))
+        except KeyboardInterrupt:
+            self.ui.show("Configuración pendiente", ["Continúa más tarde desde el menú del Bridge."])
+            return False
+        if not current.get("consent", {}).get("browser"):
+            if not self.action("Autorizar Browser", ["installation", "browser", "enable"], [
+                    "Permite al sujeto WorkOS configurado acceder al Bridge. No concede permisos de proyectos ni otras capacidades.",
+                    "Puedes revocar este acceso desde Permisos de instalación."]):
+                return False
+        if not self.status().get("consent", {}).get("browser"):
+            self.ui.show("Configuración pendiente", ["La autorización Browser no está confirmada."])
+            return False
+        self.ui.show("Local Bridge", ["Acceso Browser autorizado localmente.",
+                                     "Verifica desde ChatGPT con health autenticado; la conexión remota aún no está comprobada."])
+        return True
 
     def prepare_bridge(self, status):
         python = self.providers.bridge_runtime(self.root)
@@ -449,6 +534,7 @@ class Enrollment:
             if not sha:
                 self.ui.show("Local Bridge", ["No se pudo verificar la versión instalada. Revisa Actualización y el checkout central."])
                 return
+            self.ui.progress("Verificando revisión y evidencia CI…")
             self.local.verify_canonical(self.root, sha)
             wheel = self.local.bootstrap_wheel(sha)
         if not self.ui.confirm("Configurar Local Bridge", [
@@ -458,6 +544,7 @@ class Enrollment:
                 "Puedes cancelar y retomar los pasos ya guardados."]):
             return
         if python is None:
+            self.ui.progress("Instalando runtime verificado…")
             if self.providers.execute(["bash", str(self.root / "local-bridge/scripts/install.sh"), sha, wheel]):
                 self.ui.show("Local Bridge", ["Instalación inconclusa. Conserva el entorno parcial para inspección."])
                 return
@@ -475,9 +562,11 @@ class Enrollment:
             self.ui.show("Configuración pendiente", ["La instancia existente no se puede verificar. Conserva sus archivos y consulta Diagnóstico."])
             return
         if not current.get("prepared"):
+            self.ui.progress("Verificando cliente del túnel…")
             tunnel = self.providers.ensure_tunnel(self.ui)
             if not tunnel:
                 return
+            self.ui.progress("Preparando HTTPS y túnel privado…")
             if self.providers.execute([*args, "--prepare-service", "--guided", "--tunnel-client", str(tunnel)]):
                 self.ui.show("Configuración pendiente", ["No se completó HTTPS y túnel. La instancia privada se conserva.",
                                                        "Retoma la configuración; si hay preparación parcial, consulta WSL-VALIDATION.md."])
@@ -491,14 +580,10 @@ class Enrollment:
                 "Si aún no has comprobado el alcance y exclusividad (WSL-VALIDATION.md), omite el inicio.",
                 "Inicia el servicio local HTTPS y la conexión saliente; no concede permisos remotos."]):
             current = self.status()
-        if current.get("local_https") == "Verificado":
-            self.consents(current)
-            self.ui.show("Local Bridge", ["Verifica desde ChatGPT la conexión autenticada mediante health."])
+        if self.bridge_state(current) in {"Activo", "En transición"}:
+            self.complete_browser()
         else:
-            message = ("Servicio iniciado: consulta Diagnóstico hasta verificar HTTPS; después abre Permisos de instalación."
-                       if current.get("service", {}).get("active") == "active" else
-                       "Inicia el servicio desde el menú principal cuando hayas verificado la exclusividad del túnel.")
-            self.ui.show("Local Bridge preparado", [message])
+            self.ui.show("Local Bridge preparado", ["Inicia el servicio desde el menú principal cuando hayas verificado la exclusividad del túnel."])
 
     def consents(self, status):
         capabilities = {
@@ -523,65 +608,97 @@ class Enrollment:
         self.ui.show("Autoridad de instalación", ["Prepara primero la instancia HTTPS supervisada."])
 
     def diagnostics(self):
-        status = self.status()
-        rows = self.environment(status)
-        states = self.integration_states(status)
-        optional = [name for name, state in states.items()
-                    if name != "Local Bridge" and state in {"Ausente", "Sin configurar"}]
-        rows.append("Integraciones opcionales sin configurar: " + str(len(optional)))
-        rows.append("Conexión Browser: requiere health autenticado desde el conector.")
-        if status.get("prepared"):
-            rows.append("Permisos de instalación autorizados: " +
-                        str(sum(bool(v) for v in status.get("consent", {}).values())))
-        choice = self.ui.menu("Entorno y diagnóstico", [
-            ("refresh", "Ejecutar diagnóstico — Actualizar observaciones"),
-            ("details", "Consultar detalles técnicos — Ver estados de proveedores"),
-            ("instance", "Recuperación avanzada — Seleccionar una instancia existente"),
-            ("back", "Volver")], descriptions=rows)
-        if choice == "refresh":
-            fresh = self.status()
-            self.ui.show("Diagnóstico", self.environment(fresh) +
-                         [state_row(name, state) for name, state in self.integration_states(fresh).items()])
-        elif choice == "details":
-            self.ui.show("Detalles técnicos", [state_row(name, state) for name, state in states.items()])
-        elif choice == "instance":
-            value = self.ui.entry("Ruta de instancia privada existente (solo recuperación)", paths=True)
-            if value:
-                previous = self.instance
-                candidate = self.local.path(value)
-                if not candidate.is_dir():
-                    self.ui.show("Recuperación", ["La instancia no existe; se conserva la selección actual."])
-                    return
-                self.instance = candidate
-                observed = self.status()
-                if not observed.get("prepared") and not observed.get("revision"):
-                    self.instance = previous
-                    self.ui.show("Recuperación", ["No se pudo verificar esa instancia; se conserva la selección anterior."])
-                else:
-                    self.ui.show("Recuperación", ["Instancia existente seleccionada para esta sesión; no se modifica su estado."])
+        while True:
+            status = self.status()
+            rows = self.environment(status)
+            rows.append("Proyectos registrados: " + str(len(status.get("projects", {}))))
+            rows.append("Conexión remota: comprobar health autenticado desde ChatGPT.")
+            if status.get("prepared"):
+                rows.append("Permisos de instalación autorizados: " +
+                            str(sum(bool(v) for v in status.get("consent", {}).values())))
+            choice = self.ui.menu("Entorno y diagnóstico", [
+                ("refresh", "Actualizar diagnóstico — Actualizar observaciones"),
+                ("details", "Consultar detalles técnicos — Ver estados de proveedores"),
+                ("instance", "Recuperación avanzada — Seleccionar una instancia existente"),
+                ("back", "Volver")], descriptions=rows)
+            if choice in (None, "back"):
+                return
+            if choice == "refresh":
+                self.integration_states(self.status(), refresh=True)
+                self.ui.show("Diagnóstico", ["Observaciones actualizadas."])
+            elif choice == "details":
+                states = self.integration_states(status)
+                self.ui.show("Detalles técnicos", [state_row(name, state) for name, state in states.items()
+                                                     if name != "Local Bridge"])
+            elif choice == "instance":
+                value = self.ui.entry("Ruta de instancia privada existente (solo recuperación)", paths=True)
+                if value:
+                    previous = self.instance
+                    candidate = self.local.path(value)
+                    if not candidate.is_dir():
+                        self.ui.show("Recuperación", ["La instancia no existe; se conserva la selección actual."])
+                        continue
+                    self.instance = candidate
+                    observed = self.status()
+                    if not observed.get("prepared") and not observed.get("revision"):
+                        self.instance = previous
+                        self.ui.show("Recuperación", ["No se pudo verificar esa instancia; se conserva la selección anterior."])
+                    else:
+                        self.ui.show("Recuperación", ["Instancia existente seleccionada para esta sesión; no se modifica su estado."])
 
     def update(self):
-        status = self.status()
-        revision = status.get("revision", "no verificado")
-        choice = self.ui.menu("Actualización", [
-            ("search", "Buscar actualizaciones — Consultar la revisión central disponible"),
-            ("back", "Volver — Regresar al menú principal")],
-            descriptions=["Runtime instalado: " + revision, "Dependencia TUI: disponible"])
-        if choice != "search":
+        while True:
+            status = self.status()
+            revision = status.get("revision") or self.providers.installed_revision(self.root) or "no verificado"
+            choice = self.ui.menu("Actualización", [
+                ("search", "Buscar actualizaciones — Consultar la revisión central disponible"),
+                ("back", "Volver — Regresar al menú principal")],
+                descriptions=["Runtime instalado: " + revision, "Dependencia TUI: disponible"])
+            if choice != "search":
+                return False
+            if self.search_update(status, revision):
+                return True
+
+    def search_update(self, status, revision):
+        self.ui.progress("Consultando main canónico…")
+        current = revision if re.fullmatch(r"[0-9a-f]{40}", revision) else self.providers.installed_revision(self.root)
+        try:
+            target = self.local.canonical_json("git/ref/heads/main").get("object", {}).get("sha", "")
+        except (self.local.ProjectError, AttributeError):
+            self.ui.show("Actualización pendiente", ["No se pudo consultar main canónico. Revisa el acceso a GitHub y vuelve a buscar."])
             return False
+        if not current or not isinstance(target, str) or not re.fullmatch(r"[0-9a-f]{40}", target):
+            self.ui.show("Actualización", ["No se confirmó la revisión local o remota."])
+            return False
+        if current == target:
+            self.ui.show("Actualización", ["La revisión instalada coincide con main."])
+            return False
+        try:
+            wheel = self.local.bootstrap_wheel(target)
+        except self.local.ProjectError:
+            self.ui.show("Actualización pendiente", ["Main: " + target, "La evidencia de CI o el receipt no están disponibles. No se instalará."])
+            return False
+        self.ui.show("Actualización disponible", ["Instalada: " + current, "Disponible: " + target, "CI integrado y recibo verificados."])
         if status.get("prepared") or status.get("unavailable") or (self.root / "local-bridge/.venv").exists():
             if self.bridge_state(status) != "Activo":
-                self.ui.show("Actualización", ["Inicia el Bridge y verifica la instalación antes de actualizar."])
+                self.ui.show("Actualización", ["La consulta está completa. Inicia el Bridge solo si deseas aplicar la actualización."])
                 return False
             preview = self.query("update-info")
+            if not preview and status.get("github_reader", "Sin configurar") == "Sin configurar":
+                self.ui.show("Acceso restringido pendiente", ["La consulta pública terminó. Aplicar requiere una credencial de lectura dedicada; puedes omitir su configuración."])
+                if self.configure_reader():
+                    preview = self.query("update-info")
             if not preview:
-                self.ui.show("Actualización", ["No se pudo verificar main y su evidencia CI. No se modificó la instalación."])
+                self.ui.show("Actualización", ["No se confirmó la evidencia autenticada. Revisa el acceso restringido en Git y GitHub; no se aplicó la actualización."])
                 return False
             if preview["state"] == "current":
                 self.ui.show("Actualización", ["La revisión instalada coincide con main."])
                 return False
             if preview["state"] != "available":
                 self.ui.show("Actualización", ["La versión o el mantenimiento no están disponibles. Revisa el estado antes de continuar."])
+                return False
+            if (preview.get("expected_sha"), preview.get("target_sha"), preview.get("wheel_sha256")) != (current, target, wheel):
+                self.ui.show("Actualización", ["La versión o evidencia cambió durante la consulta. Busca actualizaciones nuevamente."])
                 return False
             accepted = self.action("Instalar versión verificada",
                                    ["update-apply", preview["expected_sha"], preview["target_sha"],
@@ -595,9 +712,9 @@ class Enrollment:
                 self.ui.show("Actualización", ["Solicitud registrada. Cierra la TUI durante la actualización.",
                              "Al volver, verifica estado y versión; ACCEPTED no significa instalación completada."])
             return accepted
-        if self.ui.confirm("Actualizar metodología y TUI", ["Consulta main y prepara el launcher.",
+        if self.ui.confirm("Actualizar metodología y TUI", ["Versión verificada: " + target, "Prepara el launcher.",
                            "Todavía no hay runtime Bridge instalado."]):
-            if self.providers.execute(["sh", str(self.root / "install.sh")]):
+            if self.providers.execute(["sh", str(self.root / "install.sh"), target]):
                 self.ui.show("Actualización", ["El instalador no confirmó la actualización."])
             else:
                 self.ui.show("Actualización", ["Abre de nuevo project-os-v3 para cargar la revisión instalada."])
@@ -632,19 +749,26 @@ class Enrollment:
                            "registrado" if registered else "sin registro", ", ".join(tech)]).rstrip(" ·")
 
     def projects(self):
-        status = self.status()
-        candidates = self.project_candidates(status)
-        options = [(path, self.project_label(path, status)) for path in candidates]
-        options = [("add", "Añadir carpeta o repositorio — Buscar proyectos Git")] + options + [("back", "Volver — Regresar al menú principal")]
-        choice = self.ui.menu("Proyectos", options)
-        if choice == "add":
-            self.add_projects()
-        elif isinstance(choice, Path):
-            if not choice.is_dir():
-                self.ui.show("Ruta no disponible", ["Selecciona la ruta correcta desde Añadir carpeta.",
-                    "Se conserva la identidad registrada. Revoca el registro anterior antes de asociar otro checkout."])
-            else:
-                self.project_menu(choice)
+        focus = None
+        while True:
+            status = self.status()
+            candidates = self.project_candidates(status)
+            options = [(path, self.project_label(path, status)) for path in candidates if path != self.root]
+            rows = ["Instalación central administrada por Actualización; no se registra como proyecto normal."]
+            if not options:
+                rows.append("Todavía no tienes proyectos incorporados.")
+            options = [("add", "Añadir carpeta o repositorio — Buscar proyectos Git")] + options + [("back", "Volver")]
+            choice = self.ui.menu("Proyectos", options, descriptions=rows, focus=focus)
+            if choice in (None, "back"):
+                return
+            focus = choice
+            if choice == "add":
+                self.add_projects()
+            elif isinstance(choice, Path):
+                if not choice.is_dir():
+                    self.ui.show("Ruta no disponible", ["Selecciona la ruta correcta desde Añadir carpeta. Se conserva la identidad registrada."])
+                else:
+                    self.project_menu(choice)
 
     def add_projects(self):
         found = set()
@@ -657,6 +781,23 @@ class Enrollment:
             if choice in (None, "back"):
                 return
             if choice == "select":
+                if not found:
+                    self.ui.show("Sin repositorios", ["No hay repositorios seleccionables. Elige otra carpeta; la instalación central se administra en Actualización."])
+                    continue
+                status = self.status()
+                choices = self.ui.menu("Seleccionar checkouts", [(path, self.project_label(path, status))
+                                       for path in sorted(found)], multiple=True)
+                if choices is None:
+                    continue
+                if not choices:
+                    self.ui.show("Selección vacía", ["No se incorporó ningún repositorio. Puedes volver a buscar."])
+                    continue
+                known = [(path, self.local.github_origin(path)) for path in choices]
+                names = [repo.casefold() for _, repo in known if repo]
+                if len(names) != len(set(names)):
+                    self.ui.show("Repositorios ambiguos", ["Encontré varios checkouts del mismo remoto. Selecciona uno por identidad."])
+                    continue
+                self.known.update(choices)
                 break
             value = self.ui.entry("Carpeta de trabajo o checkout", paths=True, default=str(Path.cwd()))
             if not value:
@@ -668,19 +809,10 @@ class Enrollment:
                 self.ui.show("Carpeta no disponible", [str(exc)])
                 continue
             found.update(paths)
+            if not paths:
+                self.ui.show("Sin repositorios", ["No se detectaron checkouts seleccionables. La instalación central se excluye deliberadamente."])
             if truncated:
                 self.ui.show("Búsqueda acotada", ["Para encontrar más repositorios, elige una subcarpeta más específica."])
-        status = self.status()
-        choices = self.ui.menu("Seleccionar checkouts", [(path, self.project_label(path, status))
-                               for path in sorted(found)], multiple=True)
-        if not choices:
-            return
-        self.known.update(choices)
-        known = [(path, self.local.github_origin(path)) for path in choices]
-        names = [repo.casefold() for _, repo in known if repo]
-        if len(names) != len(set(names)):
-            self.ui.show("Repositorios ambiguos", ["Encontré varios checkouts del mismo remoto. Selecciona uno por identidad."])
-            return
         for path, repo in known:
             if repo and self.ui.confirm("Incorporar " + repo, ["Conservar preferencias y reglas técnicas.",
                                "Guardar contexto local y revisar adopción, permisos y recursos."]):
@@ -759,16 +891,20 @@ class Enrollment:
         if aliases:
             self.project_capabilities(aliases[0])
             return
-        if not self.adopt(root):
-            return
         ident = self.query("identity", repository)
         if type(ident) is not int or ident <= 0:
+            self.ui.show("Identidad pendiente", ["Se necesita acceso restringido GitHub para verificar la identidad del repositorio."])
+            if self.configure_reader():
+                ident = self.query("identity", repository)
+        if type(ident) is not int or ident <= 0:
             self.ui.show("Identidad pendiente", ["Verifica acceso de lectura al repositorio con la credencial dedicada del Bridge.",
-                "Consulta Integraciones → GitHub · Lectura remota."])
+                "Consulta Integraciones → Git y GitHub → Acceso restringido del Bridge."])
             return
         conflicts = [name for name, entry in entries.items() if entry["repository_id"] == ident]
         if conflicts:
             self.ui.show("Identidad ya registrada", ["La identidad corresponde a otro checkout. Conserva el registro hasta revocarlo explícitamente."])
+            return
+        if not self.adopt(root):
             return
         self.local.save_workspace(root, [(root, repository)])
         config = self.local.read_config(root)
@@ -929,10 +1065,14 @@ class Enrollment:
             args = [part for key, value in options.items() if value for part in ("--" + key, value)]
             if cursor:
                 args += ["--cursor", cursor]
+            status = self.status()
+            if not status.get("prepared"):
+                self.ui.show("Job Monitor", ["Prepara Local Bridge para consultar su base de Jobs."])
+                return
             result = self.query("jobs", *args)
             if result is None:
                 self.ui.show("Job Monitor", ["No se pudo leer la evidencia autorizada.",
-                             "Verifica instancia, autorización Browser y base de Jobs existente."])
+                             "Verifica la instancia privada, la base de Jobs y los permisos del recurso. Una denegación no equivale a una lista vacía."])
                 return
             rows = [(job["id"], f'{job["state"]:<12} {job["elapsed_seconds"]:>5}s  '
                      f'{job["project"] or job["resource"]}  {job["operation"]}') for job in result["jobs"]]
@@ -943,7 +1083,7 @@ class Enrollment:
             selection = self.ui.menu("Job Monitor · solo lectura", rows + controls,
                                      descriptions=["Duración desde la creación, incluida la espera.",
                                                    "Filtros: " + (", ".join(str(v) for v in options.values() if v) or "todos"),
-                                                   f"{len(rows)} Jobs autorizados en esta página."])
+                                                   f"{len(rows)} Jobs autorizados en esta página. Los recursos sin permiso no se muestran."])
             if selection in ("back", None):
                 return
             if selection == "next":
@@ -956,7 +1096,7 @@ class Enrollment:
             else:
                 evidence = self.query("jobs", "--job", selection)
                 lines = self.evidence(evidence) if evidence else ["Evidencia no disponible o acceso revocado."]
-                self.ui.menu("Evidencia de Job", [("back", "Volver")] + [(str(i), line) for i, line in enumerate(lines)])
+                self.ui.show("Evidencia de Job", lines)
 
     def monitor_filters(self, options):
         statuses = ["QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "BLOCKED", "INTERRUPTED", "CANCELLED"]

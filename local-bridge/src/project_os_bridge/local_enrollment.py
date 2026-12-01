@@ -562,10 +562,28 @@ def configure_infisical(root):
             return write_private(path, raw, data)
 
 
-def local_policy(root):
+def local_policy(root, *, owner_observation=False):
     from .github_operational import read_runtime
     state = root / "state"
     verifier = load_config(root / "oauth.json", state)
+    if owner_observation:
+        # This authority is constructed only for the owner-local, read-only
+        # monitor. It has no token verifier and is never used by MCP or workers.
+        from types import SimpleNamespace
+        identity = (verifier.issuer, verifier.resource, verifier.subject)
+
+        def local_enabled():
+            try:
+                prepared_unit(root)
+                current = load_config(root / "oauth.json", state)
+                return identity == (current.issuer, current.resource, current.subject)
+            except (OSError, ValueError, RuntimeError):
+                return False
+
+        if not local_enabled():
+            raise PermissionError("LOCAL_OBSERVATION_DENIED")
+        verifier = SimpleNamespace(state_dir=state, subject=verifier.subject,
+                                   enabled=local_enabled)
     grants = [(verifier.subject, "read", "disposable")]
     runtime = root / "service/runtime.json"
     if "github_projects" not in read_runtime(runtime):
@@ -577,14 +595,14 @@ def local_policy(root):
 
 def observe_jobs(root, *, job=None, filters=None):
     from .observability import job_access, redact_delivery
-    verifier, policy = local_policy(root)
+    verifier, policy = local_policy(root, owner_observation=True)
     actor = verifier.subject
     supervised = type(policy) is SupervisedWorkspacePolicy
     jobs = Jobs(verifier.state_dir, policy, read_only=True)
 
     def check():
         if not verifier.enabled():
-            raise PermissionError("BROWSER_OPT_IN_REQUIRED")
+            raise PermissionError("LOCAL_OBSERVATION_DENIED")
 
     def access(job_id):
         check()
@@ -625,8 +643,12 @@ def observe_jobs(root, *, job=None, filters=None):
         access(job)
         return details
     filters = dict(filters or {})
+    if filters.get("resource") is not None:
+        policy.require(actor, "read", filters["resource"])
     if filters.get("project") and supervised:
         filters["project"] = policy.canonical_project(filters["project"])
+        if not policy.current().get(filters["project"]):
+            raise PermissionError("DENIED")
     return list_authorized(jobs, actor, access, check, **filters)
 
 
@@ -717,7 +739,16 @@ def local_status(root):
         _, drive = raw_config(state / "drive-delivery/binding.json", 16384, missing=True)
     except (OSError, ValueError):
         drive = {}
+    reader = root / "github-context-gh"
+    reader_state = "Sin configurar"
+    if os.path.lexists(reader):
+        try:
+            private_directory(reader)
+            reader_state = "Configuración presente · sesión no verificada"
+        except (OSError, ValueError):
+            reader_state = "No verificado"
     result.update(
+        github_reader=reader_state,
         consent={name: marker_present(state / filename) for name, filename in
                  {**INSTANCE_FLAGS, "github": FLAG, "admin": MANIFEST}.items()},
         infisical={"policy": bool(bindings and bindings.enrollment), "reader_configured": bool(reader_ok),
@@ -870,7 +901,7 @@ def main():
             return
         if not (sys.stdin.isatty() and sys.stdout.isatty()) or os.getuid() == 0:
             raise PermissionError("LOCAL_INTERACTIVE_OWNER_REQUIRED")
-        if input("Aplica únicamente el alcance mostrado en Project OS. Escribe sí para continuar: ").strip().casefold() not in {"sí", "si"}:
+        if input("Confirma la operación local solicitada (" + action + "). Escribe sí para continuar: ").strip().casefold() not in {"sí", "si"}:
             print("Cancelado.")
             raise SystemExit(2)
         enabled = getattr(args, "mode", "") == "enable"

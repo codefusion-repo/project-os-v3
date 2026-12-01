@@ -139,6 +139,55 @@ class EnrollmentTests(unittest.TestCase):
                 reader.submit(actor, "disposable", "probe_check", "refuse-write")
             self.assertEqual(original, hashlib.sha256(jobs.db.read_bytes()).hexdigest())
 
+    def test_owner_monitor_is_independent_of_browser_and_rechecks_local_grants(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            service = root / "service"
+            service.mkdir(mode=0o700)
+
+            def private_json(path, value):
+                path.write_text(json.dumps(value))
+                path.chmod(0o600)
+
+            actor = "user_TestSubject"
+            config = {"issuer": "https://fixture.authkit.app",
+                      "resource": "https://api.openai.com/v1/mcp/fixture",
+                      "subject": actor}
+            private_json(root / "oauth.json", config)
+            private_json(service / "runtime.json", {"tunnel": "fixture", "tunnel_id": "fixture",
+                         "image": None, "github_projects": {"demo": {
+                         "config": str(root / "demo/.project-os/config.json"),
+                         "repository": "owner/demo", "repository_id": 1}}})
+            grants = state / "workspace-grants.json"
+            private_json(grants, {"demo": ["workspace_prepare"]})
+            writer = Jobs(state, Policy([(actor, "submit", "disposable"), (actor, "read", "disposable")]))
+            ident = writer.submit(actor, "disposable", "probe_check", "owner-local")
+            original = hashlib.sha256(writer.db.read_bytes()).hexdigest()
+            # Unit preparation is the external boundary in this synthetic
+            # installation. The real private-file, subject and DB checks run.
+            with patch.object(enrollment, "prepared_unit"):
+                remote, _ = enrollment.local_policy(root)
+                self.assertFalse(remote.enabled())
+                authority, policy = enrollment.local_policy(root, owner_observation=True)
+                self.assertTrue(authority.enabled())
+                self.assertFalse(hasattr(authority, "verify_token"))
+                self.assertEqual(enrollment.observe_jobs(root)["jobs"][0]["id"], ident)
+                self.assertEqual(enrollment.observe_jobs(root, job=ident)["id"], ident)
+                policy.require(actor, "read", "workspace")
+                grants.unlink()
+                with self.assertRaises(PermissionError):
+                    policy.require(actor, "read", "workspace")
+                with self.assertRaises(PermissionError):
+                    enrollment.observe_jobs(root, filters={"project": "demo"})
+                private_json(root / "oauth.json", {**config, "subject": "user_OtherSubject"})
+                self.assertFalse(authority.enabled())
+                with self.assertRaises(PermissionError):
+                    enrollment.observe_jobs(root, job=ident)
+            self.assertFalse((state / enrollment.BROWSER).exists())
+            self.assertEqual(original, hashlib.sha256(writer.db.read_bytes()).hexdigest())
+
     def test_resend_scopes_keep_cutoffs_and_revoke_last_recipient_without_losing_key(self):
         start = "2026-11-08T00:30:00+00:00"
         later = "2026-11-08T00:31:00+00:00"
