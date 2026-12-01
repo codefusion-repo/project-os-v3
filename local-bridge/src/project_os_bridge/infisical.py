@@ -861,8 +861,12 @@ class InfisicalBindings:
                 raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
             data["project_id"] = existing["project_id"]
 
+        credential = self.credential_revision(data)
+
         def current(*, verify=False):
             check()
+            if self.credential_revision(data) != credential:
+                raise InfisicalError("INFISICAL_CREDENTIAL_CHANGED")
             live = self.read()
             scoped = live.get(PROJECT_ENROLLMENT, {})
             if (not isinstance(scoped, dict) or live.get(ENROLLMENT) != self.enrollment
@@ -982,7 +986,7 @@ class InfisicalBindings:
         with self.write_lock:
             previous = self.bindings.get(project)
             policy = self.enrollment_policy(project)
-            if previous is not None and (policy is None or scope is None):
+            if previous is not None and (policy is None or scope is None or "new_project" in previous):
                 return self.inspect(project, check, names=False, environment=environment)
             data, repo_id, current = self.approved_reservation(project, check, scope, environment)
             with self.connection(data, current, "reader") as client:
@@ -1016,7 +1020,7 @@ class InfisicalBindings:
         with self.write_lock:
             previous = self.bindings.get(project)
             policy = self.enrollment_policy(project)
-            if previous is None or (policy is not None and scope is not None):
+            if previous is None or (policy is not None and scope is not None and "new_project" not in previous):
                 data, _, current = self.approved_reservation(project, check, scope, environment)
                 if data["environment"] == "prod":
                     raise InfisicalError("INFISICAL_PRODUCTION_CREATE_DENIED")
