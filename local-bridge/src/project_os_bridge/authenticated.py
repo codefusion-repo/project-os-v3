@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import fcntl
 import json
+import logging
 import stat
 from contextlib import contextmanager
 from typing import Literal
@@ -29,7 +30,7 @@ from starlette.routing import Route
 from starlette.middleware.cors import CORSMiddleware
 from mcp.server.auth.routes import build_resource_metadata_url
 
-from .workos_auth import Verifier, SCOPE, load_config, auth_outcome, AuthOutcome
+from .workos_auth import Verifier, SCOPE, load_config
 from .core import Jobs, Policy
 from .worker import run_pending, WorkerBusy
 from .security import RequestGate, Audit
@@ -225,15 +226,6 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                               repository_access_basis="local_grant_not_upstream_check")
             if methodology_registered:
                 result["methodology_context_registered"] = True
-            observation = auth_outcome.get()
-            if (supervised_workspace and fixture_reader is None and observation is not None
-                    and observation.outcome == AuthOutcome.TOKEN_ACCEPTED
-                    and result["status"] == "ready" and principal() == actor):
-                from .observability import record_browser_connection
-                try:
-                    record_browser_connection(verifier)
-                except (OSError, ValueError, RuntimeError):
-                    pass  # Observation is not authority and cannot block health.
             return result
 
         return await asyncio.to_thread(collect)
@@ -1132,17 +1124,25 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
 
 class LocalAuthorizationMiddleware:
     """Deny authenticated requests without issuing an OAuth challenge."""
-    def __init__(self, app, verifier):
+    def __init__(self, app, verifier, *, observe_browser=False):
         self.app = app
         self.verifier = verifier
+        self.observe_browser = observe_browser
 
     async def __call__(self, scope, receive, send):
+        # AuthenticationMiddleware has already verified the bearer token.
         if (scope["type"] == "http" and scope["path"] == "/mcp"
-                and isinstance(scope.get("user"), AuthenticatedUser)
-                and not self.verifier.enabled()):
-            response = JSONResponse({"error": "local_access_revoked"}, status_code=403)
-            await response(scope, receive, send)
-            return
+                and isinstance(scope.get("user"), AuthenticatedUser)):
+            if not self.verifier.enabled():
+                response = JSONResponse({"error": "local_access_revoked"}, status_code=403)
+                await response(scope, receive, send)
+                return
+            if self.observe_browser:
+                from .observability import record_browser_connection
+                try:
+                    await asyncio.to_thread(record_browser_connection, self.verifier)
+                except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                    logging.getLogger(__name__).warning("Browser connection observation unavailable")
         await self.app(scope, receive, send)
 
 
@@ -1180,8 +1180,11 @@ def build_http_app(verifier, jobs, fixture_reader=None, *, audit=None, limit=120
                  if m.cls is AuthenticationMiddleware]
     if len(positions) != 1:
         raise RuntimeError("Expected exactly one authentication middleware")
+    from .workspace_jobs import SupervisedWorkspacePolicy
     app.user_middleware.insert(positions[0] + 1,
-                               Middleware(LocalAuthorizationMiddleware, verifier=verifier))
+                               Middleware(LocalAuthorizationMiddleware, verifier=verifier,
+                                          observe_browser=type(jobs.policy) is SupervisedWorkspacePolicy
+                                          and fixture_reader is None))
     # Outer gate limits all HTTP requests, including malformed tokens before JWKS.
     # No reliance on client-controlled IP headers.
     app.add_middleware(RequestGate, audit=audit or Audit(jobs.probe.root), limit=limit)
