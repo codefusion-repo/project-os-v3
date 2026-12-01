@@ -14,7 +14,7 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 
-from .maintenance import read_json, private_dir, private_bytes, validate_record, FLAG
+from .maintenance import read_json, private_dir, private_bytes, maintenance_records, FLAG
 from .observability import utc_stamp
 from .github_context import PROJECT
 from .workspace_profiles import PROFILES, CODEX_PROFILE
@@ -122,11 +122,21 @@ def installation_receipts(jobs, actor, maintenance, request_id, check):
     record = maintenance.lookup(request_id)
     if record is None or record["state"] not in TERMINAL_MAINTENANCE:
         raise PermissionError("DENIED")
+    states = maintenance_receipt_states(jobs, record, cfg)
+    if not states:
+        raise PermissionError("DENIED")
+    if config(jobs.probe.root) != cfg or maintenance.lookup(request_id) != record:
+        raise PermissionError("DENIED")
+    authorized()
+    return {"configured": True, "available": True, "authenticated": "not_checked", "authorized": "verified",
+            "event_state": record["state"], "receipt_states": states, "inbox_receipt": "not_observed"}
+
+
+def maintenance_receipt_states(jobs, record, cfg):
+    """Read aggregate receipt states only; caller revalidates its authority and snapshot."""
     item = maintenance_event(record)
     starts = {recipient: start for recipient in cfg["recipients"]
               if (start := scope_start(cfg, recipient, "installation")) is not None}
-    if not starts:
-        raise PermissionError("DENIED")
     states = set()
     with jobs.transaction() as conn:
         table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
@@ -143,11 +153,7 @@ def installation_receipts(jobs, actor, maintenance, request_id, check):
                 if state is None:
                     state = "uncertain" if row["ambiguous"] or row["state"] == "SENDING" else "pending"
             states.add(state)
-    if config(jobs.probe.root) != cfg or maintenance.lookup(request_id) != record:
-        raise PermissionError("DENIED")
-    authorized()
-    return {"configured": True, "available": True, "authenticated": "not_checked", "authorized": "verified",
-            "event_state": item["state"], "receipt_states": sorted(states), "inbox_receipt": "not_observed"}
+    return sorted(states)
 
 
 def email_body(item, sender, recipient, *, drive_link=None):
@@ -335,20 +341,9 @@ class NotificationSender:
         except (OSError, ValueError):
             return
         directory = self.jobs.probe.root.parent / "service" / "maintenance"
-        try:
-            private_dir(directory)
-        except FileNotFoundError:
-            return
-        for path in sorted(directory.iterdir()):
-            if path.name != "active.json" and not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
-                continue
-            try:
-                record = validate_record(read_json(path))
-            except (OSError, ValueError, KeyError, TypeError):
-                continue
-            if record["state"] not in TERMINAL_MAINTENANCE or record["updated_at"] < since:
-                continue
-            yield maintenance_event(record)
+        for record in maintenance_records(directory):
+            if record["state"] in TERMINAL_MAINTENANCE and utc_stamp(record["updated_at"]) >= since:
+                yield maintenance_event(record)
 
     def deliver(self, cfg, item, recipient):
         if not self.authorized(item) or config(self.jobs.probe.root) != cfg:
