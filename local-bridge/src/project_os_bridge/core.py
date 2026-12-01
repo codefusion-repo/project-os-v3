@@ -332,6 +332,9 @@ class Jobs:
                         if workspace_contexts is not None:
                             from .workspace_profiles import execution_route
                             key = execution_route(workspace["profile"], workspace["project"])
+                            environment = workspace.get("environment")
+                            if environment is not None:
+                                key += ":" + environment
                             selected_context = workspace_contexts.get(key)
                             if selected_context is None:
                                 raise PermissionError("Workspace profile context unavailable")
