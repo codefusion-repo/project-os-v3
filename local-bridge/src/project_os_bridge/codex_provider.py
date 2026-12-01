@@ -463,29 +463,18 @@ def run_codex(root, env, request, *, enabled):
     result["effects_reconciled"] = result.get("effects_reconciled", result.get("cleanup_verified") is True and result.get("exit_code") == 0)
     result["checkout_verified"] = False
     try:
-        after = checkout_state(root)
-        result["after"] = after
-        if before["branch"] == "main" and git(root, "rev-parse", "--verify", "refs/heads/main").decode("ascii").strip() != before["head"]:
-            raise ValueError("CODEX_ENTRY_BRANCH_CHANGED")
-        if after["branch"] == task.get("target_branch", before["branch"]):
-            git(root, "merge-base", "--is-ancestor", base, after["head"])
-        elif unchanged_clean_entry(before, after, task, request["expected_sha"]):
-            # The requested branch was not reached, but local ownership is
-            # known. Fail the task without stranding unrelated operations.
-            result.update(effects_reconciled=False, exit_code=125, reason="CODEX_TARGET_NOT_REACHED")
-        else:
-            raise ValueError("CODEX_BRANCH_CHANGED")
+        result["after"] = checkout_state(root)
+        # Observe the actual checkout. Target compliance, ancestry, branch
+        # preservation and implementation acceptance belong to Browser review.
         result["checkout_verified"] = True
     except (OSError, ValueError):
-        result.update(effects_reconciled=False, exit_code=125, reason="CODEX_CHECKOUT_UNCERTAIN")
-    # The durable worker fence represents local ownership, not success of an
-    # arbitrary agent turn. Release it only when the child owner proved all
-    # descendants gone and the expected checkout/ancestry was verified.
+        result.update(effects_reconciled=False, reason="CODEX_CHECKOUT_UNCERTAIN")
+    # The fence represents local process ownership and observable effects,
+    # never acceptance of an implementation or a particular Git branch.
     result["local_execution_released"] = (
         result.get("started") is True and result.get("cleanup_verified") is True
         and result.get("process_group_stopped") is True
         and result.get("descendants_stopped") is True
         and result["checkout_verified"] is True)
-    result["external_review_required"] = (
-        result.get("started") is True and result.get("effects_reconciled") is not True)
+    result["external_review_required"] = result.get("started") is True
     return result
