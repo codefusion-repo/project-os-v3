@@ -53,7 +53,7 @@ def effect_state(conn, job_id):
 def protected_targets(live, target):
     return {name: {"digest": fingerprint([target, value]), "state": "protected"}
             for name, value in live.items()
-            if value}
+            if value or name == "infisical_binding"}
 
 
 def read_manifest(path):
@@ -291,6 +291,8 @@ class RemoteWSL:
                     raise PermissionError("DENIED")
                 if environment is not None:
                     plan["infisical"]["environment"] = environment
+                    identity = scope if scope is not None else select_environment(binding, environment)
+                    plan["infisical"]["credential_revision"] = fingerprint(bindings.credential_revision(identity))
             return plan
         except (OSError, ValueError, KeyError, TypeError, RecursionError, InfisicalError):
             raise PermissionError("DENIED") from None
@@ -310,6 +312,10 @@ class RemoteWSL:
                    "target_sha256": fingerprint(plan), "enroll_infisical": enroll_infisical}
         if environment is not None:
             request["environment"] = environment
+        if enroll_infisical and "policy_sha256" in plan.get("infisical", {}):
+            from .wsl_enrollment_v1 import local_targets
+            live = local_targets(self, project, plan)
+            request["binding_precondition_sha256"] = fingerprint(live["infisical_binding"])
         if continue_from is not None:
             if not isinstance(continue_from, str) or not JOB_ID.fullmatch(continue_from):
                 raise ValueError("INVALID_REMOTE_WSL_REQUEST")
@@ -319,8 +325,20 @@ class RemoteWSL:
 
     def authorize(self, actor, request, key):
         try:
-            if request != self.request(actor, request["project"], key, request.get("continue_from"),
-                                       enroll_infisical=request["enroll_infisical"], environment=request.get("environment")):
+            expected = self.request(actor, request["project"], key, request.get("continue_from"),
+                                    enroll_infisical=request["enroll_infisical"], environment=request.get("environment"))
+            # A binding change made by this Job must not invalidate its stable
+            # authority. Admission and the durable journal guard the effect.
+            expected.pop("operation_sha256")
+            if "binding_precondition_sha256" in request:
+                if ("binding_precondition_sha256" not in expected
+                        or not DIGEST.fullmatch(request["binding_precondition_sha256"])):
+                    raise PermissionError("DENIED")
+                expected["binding_precondition_sha256"] = request["binding_precondition_sha256"]
+            else:
+                expected.pop("binding_precondition_sha256", None)  # Historical request.
+            expected["operation_sha256"] = fingerprint([actor, key, expected])
+            if request != expected:
                 raise PermissionError("DENIED")
         except (ValueError, KeyError, TypeError):
             raise PermissionError("DENIED") from None
@@ -331,7 +349,7 @@ class RemoteWSL:
         effects = ["verify-git", "verify-repository", "verify-profiles", "verify-existing-grants"]
         if enroll_infisical:
             effects.append("verify-and-enroll-existing-infisical-project")
-        return {key: value for key, value in request.items() if key != "target_sha256"} | {"effects": effects}
+        return {key: value for key, value in request.items() if key not in {"target_sha256", "binding_precondition_sha256"}} | {"effects": effects}
 
     def admit(self, conn, actor, request, plan):
         from .core import QueueLimitError
@@ -353,6 +371,9 @@ class RemoteWSL:
                       and json.loads(row["request"]).get("target_sha256") == target
                       and row["authority"] == target]
         live = local_targets(self, project, plan)
+        if ("binding_precondition_sha256" in request
+                and request["binding_precondition_sha256"] != fingerprint(live.get("infisical_binding"))):
+            raise PermissionError("DENIED")
         if parent is None:
             if request["enroll_infisical"]:
                 # A removed binding is not a request to restore it. An incomplete
