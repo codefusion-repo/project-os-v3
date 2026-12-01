@@ -315,11 +315,14 @@ def project_change(root, alias, selected, enabled, *, retain=(), expected=None):
                 bindings = InfisicalBindings(state, data, entries=entries)
                 bindings.check_binding(alias)
                 policy = bindings.enrollment_policy(alias)
-                from .infisical import connection_only
+                from .infisical import connection_only, environment_scopes
                 connected = connection_only(bindings.enrollment)
                 if alias not in bindings.bindings and policy is None and not connected:
                     raise ValueError("INFISICAL_POLICY_REQUIRED")
-                if "infisical-write" in selected and "writer" not in bindings.bindings.get(alias, policy or {}) and not (connected and alias not in bindings.bindings):
+                if "infisical-write" in selected and not (
+                        "writer" in (policy or {}) or (alias in bindings.bindings and any(
+                            "writer" in item for item in environment_scopes(bindings.bindings[alias]).values()))
+                        or (connected and alias not in bindings.bindings)):
                     raise PermissionError("INFISICAL_WRITER_REQUIRED")
             if "drive-delivery" in selected:
                 verify_drive(state)
@@ -359,8 +362,8 @@ def enable_selected(root, alias, selected):
             outcomes[group] = "pendiente · " + category(exc)
     if "infisical-enroll" in outcomes and not outcomes["infisical-enroll"].startswith("pendiente"):
         try:
-            apply_infisical(root, alias, create=False)
-            outcomes["infisical-enroll"] = "binding verificado"
+            prepare_infisical_scope(root, alias)
+            outcomes["infisical-enroll"] = "reserva local guardada · verifica entornos al operar"
         except OPERATION_ERRORS as exc:
             outcomes["infisical-enroll"] = "grant guardado · binding pendiente · " + category(exc)
     return outcomes
@@ -711,43 +714,44 @@ def verify_infisical(root):
 
 
 def select_infisical_scope(state, project, repository_id, profiles):
-    """Configure only the paths needed by already selected project profiles."""
-    from .infisical import PROJECT_ENROLLMENT, PROFILE_FOLDERS, FOLDER, connection_only, validate_enrollment, binding_write_lock
+    """Prepare a repository reservation, independent of the operation environment."""
+    from .infisical import PROJECT_ENROLLMENT, PROFILE_FOLDERS, connection_only, validate_enrollment, binding_write_lock
     path = state / BINDINGS
     raw, data = raw_config(path, 65536)
     connection = data.get(ENROLLMENT)
     if not connection_only(connection):
         return
-    if project in data:
-        return  # Existing bindings are verified, never implicitly replaced.
     scoped = data.get(PROJECT_ENROLLMENT, {})
-    existing = scoped.get(project, {})
+    existing = scoped.get(project)
+    if existing is not None:
+        if existing.get("repository_id") != repository_id:
+            raise PermissionError("INFISICAL_BINDING_CHANGED")
+        if not all(existing.get(key) == value for key, value in connection.items()):
+            raise PermissionError("INFISICAL_IDENTITY_CHANGED")
+        # Retain previously approved scope, including any legacy environment.
+        return
     paths = {PROFILE_FOLDERS[profile] for profile in profiles if profile in PROFILE_FOLDERS}
     if not paths:
         raise ValueError("INFISICAL_PROFILE_REQUIRED")
-    if (existing.get("repository_id") == repository_id and paths <= set(existing)
-            and all(existing.get(key) == value for key, value in connection.items())):
-        return
-    print("Infisical: dev, staging o prod según los permisos concedidos en Infisical y Project OS.")
-    environment = infisical_field("Entorno dev/staging/prod", lambda v: v in {"dev", "staging", "prod"},
-                                      default=existing.get("environment", ""))
-    policy = {**connection, "environment": environment, "creator": connection["reader"],
-              "repository_id": repository_id}
-    for key in sorted(paths):
-        other = next((policy[k] for k in ("public_path", "private_path") if k in policy), None)
-        def valid(value):
-            if not FOLDER.fullmatch(value) or len(value) > 256 or value == "/":
-                return False
-            return not other or not ((value.casefold() + "/").startswith(other.casefold() + "/")
-                                     or (other.casefold() + "/").startswith(value.casefold() + "/"))
-        policy[key] = infisical_field("Carpeta " + ("pública" if key == "public_path" else "privada") +
-                                      " del entorno (ruta no raíz, sin solapamiento)", valid, default=existing.get(key, ""))
+    defaults = {"public_path": "/build-public", "private_path": "/integration-tests"}
+    policy = {**connection, "creator": connection["reader"], "repository_id": repository_id,
+              **{key: defaults[key] for key in paths}}
     if "public_path" in policy:
         policy["writer"] = connection["reader"]
     validate_enrollment(policy, scoped=True)
     with binding_write_lock(state):
         data[PROJECT_ENROLLMENT] = {**scoped, project: policy}
         write_private(path, raw, data)
+
+
+def prepare_infisical_scope(root, alias):
+    from .infisical import ENROLL, PROFILE_FOLDERS
+    with local_change(root) as state:
+        verifier, policy = local_policy(root)
+        project = policy.canonical_project(alias)
+        policy.require(verifier.subject, ENROLL, project)
+        repository_id, profiles = policy.enrollment_scope(verifier.subject, project, set(PROFILE_FOLDERS), verify=True)
+        select_infisical_scope(state, project, repository_id, profiles)
 
 
 def local_policy(root, *, owner_observation=False):
@@ -844,7 +848,10 @@ def rebind_infisical(state, project, bindings, check, scope):
     """Verifica la identidad nueva sobre el mismo recurso; no amplía grants."""
     from .infisical import (InfisicalError, PATH_FIELDS, PROJECT_ENROLLMENT,
                             binding_write_lock, connection_only, same_connection, validate_binding)
+    from .infisical import environment_scopes
     previous = bindings.bindings[project]
+    previous_scopes = environment_scopes(previous)
+    eligible = set().union(*(set(item["profiles"]) for item in previous_scopes.values()))
     connection = bindings.enrollment
     if not connection_only(connection) or same_connection(connection, previous):
         return False
@@ -852,7 +859,7 @@ def rebind_infisical(state, project, bindings, check, scope):
             or previous["organization_id"] != connection["organization_id"]):
         raise InfisicalError("INFISICAL_RESOURCE_REQUIRES_EXPLICIT_ENROLLMENT")
     check()
-    repository_id, profiles = scope(set(previous["profiles"]), verify=True)
+    repository_id, profiles = scope(eligible, verify=True)
     if repository_id != previous.get("repository_id") or not profiles:
         raise InfisicalError("INFISICAL_BINDING_CHANGED")
     path = state / BINDINGS
@@ -862,6 +869,9 @@ def rebind_infisical(state, project, bindings, check, scope):
     updated = {**previous, **connection}
     if "writer" in previous:
         updated["writer"] = connection["reader"]
+    if "environments" in updated:
+        updated["environments"] = {env: {**item, **({"writer": connection["reader"]} if "writer" in item else {})}
+                                   for env, item in previous["environments"].items()}
     validate_binding(updated)
     credential = reader_credential(state, connection)
     original = private_bytes(credential, 8192)
@@ -869,20 +879,21 @@ def rebind_infisical(state, project, bindings, check, scope):
     def current():
         check()
         if (raw_config(path, 65536)[0] != raw or private_bytes(credential, 8192) != original
-                or scope(set(previous["profiles"]), verify=False) != (repository_id, profiles)):
+                or scope(eligible, verify=False) != (repository_id, profiles)):
             raise InfisicalError("INFISICAL_BINDING_CHANGED")
 
-    with InfisicalClient(updated, credential, current) as client:
-        details = client.project_details()
-        client.verify_folders(details)
-        for key in PATH_FIELDS:
-            if key in updated:
-                client.secrets(details[0], updated[key])
-        if client.project_details() != details:
-            raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
+    for item in environment_scopes(updated).values():
+        with InfisicalClient(item, credential, current) as client:
+            details = client.project_details()
+            client.verify_folders(details)
+            for key in PATH_FIELDS:
+                if key in item:
+                    client.secrets(details[0], item[key])
+            if client.project_details() != details:
+                raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
     with binding_write_lock(state):
         current()
-        if scope(set(previous["profiles"]), verify=True) != (repository_id, profiles):
+        if scope(eligible, verify=True) != (repository_id, profiles):
             raise InfisicalError("INFISICAL_AUTHORIZATION_REVOKED")
         current()
         data[project] = updated
@@ -896,7 +907,7 @@ def rebind_infisical(state, project, bindings, check, scope):
         return write_private(path, raw, data)
 
 
-def apply_infisical(root, project, *, create):
+def apply_infisical(root, project, *, create, environment=None):
     """Reuse the existing reserved-resource reconciler and live local grants."""
     from .infisical import CREATE, ENROLL
     from .remote_wsl import PENDING_EFFECT
@@ -941,7 +952,7 @@ def apply_infisical(root, project, *, create):
                     rebind_infisical(verifier.state_dir, project, bindings, check, scope)
                     bindings = policy.infisical
             handler = bindings.create if create else bindings.enroll
-            result = handler(project, check, scope=scope)
+            result = handler(project, check, scope=scope, environment=environment)
             check()
             print("Infisical: " + result["status"])
 
@@ -1126,6 +1137,7 @@ def main():
     infisical_project = commands.add_parser("infisical-project")
     infisical_project.add_argument("alias")
     infisical_project.add_argument("operation", choices=("create", "enroll"))
+    infisical_project.add_argument("--environment", choices=("dev", "staging", "prod"))
     args = parser.parse_args()
     os.umask(0o077)
     root, action = args.root, args.command
@@ -1250,7 +1262,7 @@ def main():
         elif action == "codex-toolchain":
             changed = configure_codex_toolchain(root)
         elif action == "infisical-project":
-            apply_infisical(root, args.alias, create=args.operation == "create")
+            apply_infisical(root, args.alias, create=args.operation == "create", environment=args.environment)
             return
         else:
             changed = configure_infisical(root)
