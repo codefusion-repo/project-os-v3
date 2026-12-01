@@ -325,9 +325,9 @@ def configure_profiles(state, alias, repository_id, selected, checkout, *, previ
     raw, data = raw_config(path, 65536, missing=True)
     for profile in sorted(profiles):
         existing = data.get(alias, {}).get(profile, {})
-        profile_requirements(checkout, profile)
         if profile in QA_PROFILES and existing and existing.get("repository_id") != repository_id:
             raise PermissionError("QA_REPOSITORY_BINDING_REQUIRED")
+        profile_requirements(checkout, profile)
         choices = [per_project[profile]["toolchain"] for key, per_project in data.items()
                    if key != "$toolchains" and "toolchain" in per_project.get(profile, {})]
         known = existing.get("toolchain", data.get("$toolchains", {}).get(profile))
