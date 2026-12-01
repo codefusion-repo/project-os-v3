@@ -233,6 +233,26 @@ class WorkspaceWSL:
         return tuple(sorted(env for env, scope in environment_scopes(self.infisical.bindings[project]).items()
                             if profile in scope["profiles"]))
 
+    def dispatch_contexts(self):
+        """Use only exact operation identities; inventory digests are not authority."""
+        result = {}
+        for route in sorted(self.routes):
+            environments = self.profile_environments(route)
+            if not environments:
+                result[route] = self.configuration(route)[0]
+                continue
+            project = route.split(":", 1)[0]
+            legacy = "environments" not in self.infisical.bindings[project]
+            for environment in environments:
+                try:
+                    identity = self.configuration(route, environment=environment)[0]
+                except (OSError, ValueError):
+                    continue
+                result[route + ":" + environment] = identity
+                if legacy:
+                    result[route] = identity
+        return result
+
     def default_environment(self, route):
         environments = self.profile_environments(route)
         return None if not environments else environments[0] if len(environments) == 1 else False
