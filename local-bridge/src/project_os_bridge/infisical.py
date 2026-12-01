@@ -115,7 +115,49 @@ def validate_scope(data):
         raise ValueError("INFISICAL_BINDING_INVALID")
 
 
+ENVIRONMENTS = frozenset({"dev", "staging", "prod"})
+RESOURCE_FIELDS = CONNECTION_FIELDS | {"project_id", "repository_id"}
+
+
+def environment_scopes(binding):
+    if "environments" not in binding:
+        return {binding["environment"]: binding}
+    common = {key: binding[key] for key in RESOURCE_FIELDS}
+    return {env: {**common, **scope, "environment": env}
+            for env, scope in binding["environments"].items()}
+
+
+def select_environment(binding, environment=None):
+    scopes = environment_scopes(binding)
+    if environment is None and len(scopes) == 1:
+        return next(iter(scopes.values()))
+    if environment not in scopes:
+        raise InfisicalError("INFISICAL_ENVIRONMENT_REQUIRED" if environment is None
+                             else "INFISICAL_ENVIRONMENT_UNAVAILABLE")
+    return scopes[environment]
+
+
+def scoped_binding(data):
+    common = {key: data[key] for key in RESOURCE_FIELDS}
+    scope = {key: value for key, value in data.items() if key not in RESOURCE_FIELDS | {"environment"}}
+    return {**common, "environments": {data["environment"]: scope}}
+
+
 def validate_binding(data):
+    if isinstance(data, dict) and "environments" in data:
+        scopes = data["environments"]
+        if (set(data) != RESOURCE_FIELDS | {"environments"} or not isinstance(scopes, dict)
+                or not scopes or not set(scopes) <= ENVIRONMENTS):
+            raise ValueError("INFISICAL_BINDING_INVALID")
+        for scope in scopes.values():
+            if not isinstance(scope, dict) or set(scope) & (RESOURCE_FIELDS | {"environment", "environments", "new_project", "creator"}):
+                raise ValueError("INFISICAL_BINDING_INVALID")
+        for scope in environment_scopes(data).values():
+            validate_binding(scope)
+            validate_enrollment({key: value for key, value in scope.items()
+                                 if key in SCOPE_FIELDS | set(PATH_FIELDS) | {"repository_id", "writer"}}
+                                | {"creator": scope["reader"]}, scoped=True)
+        return data
     required = SCOPE_FIELDS | {"profiles"}
     optional = {"public_path", "private_path", "public_keys", "writer", "creator", "project_id", "new_project",
                 "repository_id"}
@@ -164,6 +206,10 @@ def reservation(organization_id, repository_id):
 
 
 def validate_enrollment(data, *, scoped=False):
+    # A new local reservation specifies paths, not an execution environment.
+    if scoped and isinstance(data, dict) and "environment" not in data:
+        validate_enrollment({**data, "environment": "dev"}, scoped=True)
+        return data
     required = SCOPE_FIELDS | {"creator"}
     paths = set(PATH_FIELDS)
     optional = paths | {"writer"} | ({"repository_id"} if scoped else set())
@@ -212,7 +258,9 @@ def reader_scopes(root):
 
 
 def resource_reader(root, resource, *, approved_scopes=None):
-    scopes = [scope for scope in (reader_scopes(root) if approved_scopes is None else approved_scopes)
+    candidates = reader_scopes(root) if approved_scopes is None else approved_scopes
+    scopes = [scope for binding in candidates
+              for scope in (environment_scopes(binding).values() if "environments" in binding else [binding])
               if scope.get("environment") == resource["environment"]
               and resource["path"] in (scope.get(key) for key in PATH_FIELDS)
               and scope.get("project_id", resource["project_id"]) == resource["project_id"]]
@@ -671,11 +719,24 @@ class InfisicalBindings:
         except (OSError, ValueError, RecursionError):
             raise InfisicalError("INFISICAL_BINDING_UNAVAILABLE") from None
 
-    def profile_digest(self, project, profile):
+    def has_profile(self, project, profile):
         data = self.bindings.get(project)
-        if data is None or profile not in data["profiles"]:
+        return data is not None and any(profile in scope["profiles"]
+                                        for scope in environment_scopes(data).values())
+
+    def profile_digest(self, project, profile, environment=None):
+        data = self.bindings.get(project)
+        if not self.has_profile(project, profile):
+            if environment is not None:
+                raise InfisicalError("INFISICAL_PROFILE_UNAVAILABLE")
             return None
-        return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        scope = select_environment(data, environment)
+        if profile not in scope["profiles"]:
+            raise InfisicalError("INFISICAL_PROFILE_UNAVAILABLE")
+        # Keep historical single-environment identity unchanged. New bindings
+        # bind both the selected scope and the current complete authorization.
+        payload = [data, scope["environment"]] if "environments" in data else data
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     def check_binding(self, project):
         binding = self.bindings.get(project)
@@ -689,7 +750,7 @@ class InfisicalBindings:
                     or (self.live_entry is not None and self.live_entry(project, verify=True) != entry)):
                 raise InfisicalError("INFISICAL_BINDING_CHANGED")
 
-    def access(self, project, check):
+    def access(self, project, check, *, environment=None):
         data = self.bindings.get(project)
         if data is None:
             raise InfisicalError("INFISICAL_NOT_ENROLLED")
@@ -699,7 +760,7 @@ class InfisicalBindings:
             self.check_binding(project)
 
         current()
-        return data, current
+        return select_environment(data, environment), current
 
     def connection(self, data, current, role):
         if role not in data:
@@ -736,10 +797,17 @@ class InfisicalBindings:
                 raise InfisicalError("INFISICAL_BINDING_CHANGED")
         return policy
 
-    def approved_reservation(self, project, check, scope):
+    def approved_reservation(self, project, check, scope, environment=None):
         policy = self.enrollment_policy(project)
         if policy is None or scope is None:
             raise InfisicalError("INFISICAL_NOT_ENROLLED")
+        if environment is None:
+            environment = policy.get("environment")
+        if environment not in ENVIRONMENTS or ("environment" in policy and policy["environment"] != environment):
+            raise InfisicalError("INFISICAL_ENVIRONMENT_REQUIRED")
+        existing = self.bindings.get(project)
+        if existing is not None:
+            self.check_binding(project)
         eligible = {profile for profile, key in PROFILE_FOLDERS.items() if key in policy}
         check()
         repository_id, profiles = scope(eligible, verify=True)
@@ -750,6 +818,7 @@ class InfisicalBindings:
         if "public_path" not in data:
             data.pop("writer", None)
         data["profiles"] = {profile: [] for profile in sorted(profiles)}
+        data["environment"] = environment
         entry = (self.entries or {}).get(project, {})
         repository = entry.get("repository")
         if (entry.get("repository_id") != repository_id or not isinstance(repository, str)
@@ -758,15 +827,20 @@ class InfisicalBindings:
         # Use the verified repository name, not the caller's alias; keep the existing
         # 64-character display-name limit without changing the stable slug or marker.
         data["repository_id"] = repository_id
-        data["new_project"] = {**reservation(policy["organization_id"], repository_id),
-                               "name": repository.rsplit("/", 1)[1][:61] + " QA"}
+        if existing is None:
+            data["new_project"] = {**reservation(policy["organization_id"], repository_id),
+                                   "name": repository.rsplit("/", 1)[1][:61] + " QA"}
+        else:
+            if existing.get("repository_id") != repository_id or "project_id" not in existing:
+                raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
+            data["project_id"] = existing["project_id"]
 
         def current(*, verify=False):
             check()
             live = self.read()
             scoped = live.get(PROJECT_ENROLLMENT, {})
             if (not isinstance(scoped, dict) or live.get(ENROLLMENT) != self.enrollment
-                    or scoped.get(project, live.get(ENROLLMENT)) != policy or project in live):
+                    or scoped.get(project, live.get(ENROLLMENT)) != policy or live.get(project) != existing):
                 raise InfisicalError("INFISICAL_BINDING_CHANGED")
             if scope(eligible, verify=verify) != (repository_id, profiles):
                 raise InfisicalError("INFISICAL_AUTHORIZATION_REVOKED")
@@ -786,6 +860,7 @@ class InfisicalBindings:
         try:
             original = _private_bytes(self.path, MAX_BINDINGS)
             mode = stat.S_IMODE(private_file(self.path).st_mode)
+            previous = self.bindings.get(project)
             updated = {**self.read(original), project: binding}
             payload = (json.dumps(updated, indent=2) + "\n").encode()
             if len(payload) > MAX_BINDINGS:
@@ -797,7 +872,7 @@ class InfisicalBindings:
                 stream.flush()
                 os.fsync(stream.fileno())
             current(verify=True)
-            if _private_bytes(self.path, MAX_BINDINGS) != original or project in self.read(original):
+            if _private_bytes(self.path, MAX_BINDINGS) != original or self.read(original).get(project) != previous:
                 raise InfisicalError("INFISICAL_BINDING_CHANGED")
             if mark is not None:
                 mark(binding, "pending")
@@ -821,7 +896,7 @@ class InfisicalBindings:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
-    def job_values(self, project, profile, enabled, *, static_names=()):
+    def job_values(self, project, profile, enabled, *, static_names=(), environment=None):
         if project not in self.use_projects:
             raise InfisicalError("INFISICAL_DENIED")
 
@@ -829,7 +904,7 @@ class InfisicalBindings:
             if not enabled():
                 raise InfisicalError("INFISICAL_AUTHORIZATION_REVOKED")
 
-        data, current = self.access(project, check)
+        data, current = self.access(project, check, environment=environment)
         if profile not in data["profiles"]:
             raise InfisicalError("INFISICAL_PROFILE_UNAVAILABLE")
         public = profile in PUBLIC_PROFILES
@@ -864,8 +939,8 @@ class InfisicalBindings:
         current()
         return values
 
-    def inspect(self, project, check, *, names=True):
-        data, current = self.access(project, check)
+    def inspect(self, project, check, *, names=True, environment=None):
+        data, current = self.access(project, check, environment=environment)
         with self.connection(data, current, "reader") as client:
             project_id = client.project()
             result = {"project": project, "environment": data["environment"], "status": "verified"}
@@ -877,11 +952,12 @@ class InfisicalBindings:
                         result[kind + "_names"] = sorted(name for name in entries if matches(VISIBLE_NAME, name))
         return result
 
-    def enroll(self, project, check, *, scope=None, mark=None):
+    def enroll(self, project, check, *, scope=None, mark=None, environment=None):
         with self.write_lock:
-            if project in self.bindings:
-                return self.inspect(project, check, names=False)
-            data, repo_id, current = self.approved_reservation(project, check, scope)
+            previous = self.bindings.get(project)
+            if previous is not None and (environment is None or environment in environment_scopes(previous)):
+                return self.inspect(project, check, names=False, environment=environment)
+            data, repo_id, current = self.approved_reservation(project, check, scope, environment)
             with self.connection(data, current, "reader") as client:
                 details = client.project_details()
                 client.verify_folders(details)
@@ -892,20 +968,34 @@ class InfisicalBindings:
                     raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
             binding = {key: value for key, value in data.items() if key not in {"creator", "new_project"}}
             binding.update(project_id=details[0], repository_id=repo_id)
+            if environment is not None or "environment" not in self.enrollment_policy(project):
+                binding = scoped_binding(binding)
+                if previous is not None:
+                    old = previous if "environments" in previous else scoped_binding(previous)
+                    if any(old[key] != binding[key] for key in RESOURCE_FIELDS):
+                        raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
+                    binding["environments"] = {**old["environments"], **binding["environments"]}
+                validate_binding(binding)
             self.activate(project, binding, current, mark=mark)
             return {"project": project, "environment": data["environment"], "status": "verified"}
 
-    def create(self, project, check, *, scope=None):
+    def create(self, project, check, *, scope=None, environment=None):
         with self.write_lock:
-            if project not in self.bindings:
-                data, _, current = self.approved_reservation(project, check, scope)
+            previous = self.bindings.get(project)
+            if previous is None or (environment is not None and environment not in environment_scopes(previous)):
+                data, _, current = self.approved_reservation(project, check, scope, environment)
+                if data["environment"] == "prod":
+                    raise InfisicalError("INFISICAL_PRODUCTION_CREATE_DENIED")
                 with self.connection(data, current, "creator") as client:
-                    status, details = client.create_project()
+                    if previous is None:
+                        status, details = client.create_project()
+                    else:
+                        status, details = "present", client.project_details()
                     client.verify_folders(details, create=True)
                     if client.project_details() != details:
                         raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
                 return {"project": project, "status": status}
-            data, current = self.access(project, check)
+            data, current = self.access(project, check, environment=environment)
             if "repository_id" in data and "project_id" in data:
                 with self.connection(data, current, "reader") as client:
                     client.verify_folders(client.project_details())
@@ -916,9 +1006,9 @@ class InfisicalBindings:
                 status, _ = client.create_project()
             return {"project": project, "status": status}
 
-    def write_public(self, project, name, value, check, *, profile=None):
+    def write_public(self, project, name, value, check, *, profile=None, environment=None):
         with self.write_lock:
-            data, current = self.access(project, check)
+            data, current = self.access(project, check, environment=environment)
             legacy = name in data.get("public_keys", [])
             permitted = (legacy if profile is None else
                          not legacy and profile in data["profiles"] and profile in PUBLIC_PROFILES

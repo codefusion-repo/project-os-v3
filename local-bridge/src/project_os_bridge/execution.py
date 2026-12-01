@@ -208,17 +208,29 @@ class WorkspaceWSL:
         return key
 
     def identities(self):
-        return {route: self.configuration(route)[0] for route in self.routes}
+        return dict(self._identities) if self.infisical is None else {
+            route: self.configuration(route, environment=env)[0]
+            for route in self.routes for env in [self.default_environment(route)]
+            if env is not False
+        }
 
-    def configuration(self, route):
+    def default_environment(self, route):
         project, profile = route.split(":", 1)
-        digest = self.infisical.profile_digest(project, profile) if self.infisical is not None else None
+        if self.infisical is None or not self.infisical.has_profile(project, profile):
+            return None
+        from .infisical import environment_scopes
+        scopes = environment_scopes(self.infisical.bindings[project])
+        return next(iter(scopes)) if len(scopes) == 1 else False
+
+    def configuration(self, route, environment=None):
+        project, profile = route.split(":", 1)
+        digest = self.infisical.profile_digest(project, profile, environment) if self.infisical is not None else None
         if digest is not None:
             return self._identity(route, self.toolchains[route], digest), True
         return self._identities[route], False
 
-    def binding(self, profile, project=None):
-        identity, _ = self.configuration(self.route(profile, project))
+    def binding(self, profile, project=None, environment=None):
+        identity, _ = self.configuration(self.route(profile, project), environment)
         return identity, identity
 
     def plan_digest(self, profile, project=None):
@@ -229,7 +241,7 @@ class WorkspaceWSL:
         request = row["workspace"]
         profile = request["profile"]
         key = self.route(profile, request["project"])
-        identity, enrolled = self.configuration(key)
+        identity, enrolled = self.configuration(key, request.get("environment"))
         context = identity
         plan = self.qa_plans.get(key)
         signer = self.qa_signers.get(key)
@@ -273,7 +285,7 @@ class WorkspaceWSL:
         for index, (command, cwd) in enumerate(steps):
             if enrolled and index == config_step:
                 try:
-                    values = self.infisical.job_values(request["project"], profile, enabled, static_names=static_names)
+                    values = self.infisical.job_values(request["project"], profile, enabled, static_names=static_names, environment=request.get("environment"))
                 except InfisicalError as exc:
                     return {**result, "exit_code": 125, "started": index > 0, **exc.evidence()}
             result["step"] = "dependencies" if index == 0 else "native_generation" if index < len(steps) - 1 else "profile"
