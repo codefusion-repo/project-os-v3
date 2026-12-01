@@ -14,6 +14,7 @@ import time
 import urllib.request
 import zipfile
 from pathlib import Path
+from contextlib import contextmanager
 
 MODES = ("terminal", "chatgpt", "both")
 ORIGIN = "https://github.com/codefusion-repo/project-os-v3.git"
@@ -26,6 +27,23 @@ def native_environment(args):
     return {key: value for key, value in os.environ.items() if key not in {
         "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
         "GH_HOST", "GH_DEBUG", "GH_PROMPT_DISABLED"}}
+
+
+@contextmanager
+def codex_environment(saved_home=None):
+    """Reuse the existing selected native home if the operator did not override it."""
+    added = bool(saved_home and not os.environ.get("CODEX_HOME"))
+    previous = os.environ.get("CODEX_HOME")
+    if added:
+        os.environ["CODEX_HOME"] = saved_home
+    try:
+        yield
+    finally:
+        if added:
+            if previous is None:
+                os.environ.pop("CODEX_HOME", None)
+            else:
+                os.environ["CODEX_HOME"] = previous
 
 
 def probe(args, timeout=10, *, cwd=None):
@@ -725,6 +743,11 @@ def native_verify(name, provider, ui, *, root, run=None):
                 if not rc else ["Consulta ADB fallida."])
         return rc == 0
     ok = run(list(provider["verify"]))[0] == 0
+    if name == "Codex" and ok:
+        if not codex_permissions_ready(root):
+            ui.show(name, ["Sesión verificada; perfiles pendientes. Abre Configurar para reconciliarlos."])
+            return False
+        ui.show(name, ["Perfiles nativos de implementación y review verificados."])
     ui.show(name, ["Autenticación verificada. El acceso depende del recurso nativo." if ok else
                    "No se confirmó la sesión. Edita la configuración y revisa la conectividad."])
     return ok
@@ -789,28 +812,33 @@ CODEX_PERMISSIONS = {
     },
     "project-os-review": {
         "extends": ":read-only",
-        "filesystem": {":tmpdir": "write", ":slash_tmp": "write"},
+        "filesystem": {":tmpdir": "write", ":slash_tmp": "write",
+                       ":workspace_roots": {".": "read"}},
         "network": {"enabled": True, "allow_local_binding": True},
     },
 }
 
 
-def reconcile_codex_permissions(rpc):
+def reconcile_codex_permissions(rpc, *, verify_only=False, confirm=None):
     """Use Codex's native config editor; do not parse or rewrite its TOML."""
     config = rpc("config/read", {"includeLayers": True})
     user = next(layer for layer in config["layers"] if layer["name"]["type"] == "user")
     current = user["config"].get("permissions", {})
     edits = [{"keyPath": "permissions." + name, "value": value, "mergeStrategy": "replace"}
              for name, value in CODEX_PERMISSIONS.items() if current.get(name) != value]
+    if verify_only:
+        return not edits
     if not edits:
         return False
+    if confirm is not None and not confirm():
+        raise PermissionError("CODEX_PROFILE_CONFIGURATION_CANCELLED")
     result = rpc("config/batchWrite", {"edits": edits, "expectedVersion": user["version"]})
     if result["status"] != "ok":
         raise ValueError("CODEX_PERMISSION_CONFIGURATION_NOT_APPLIED")
     return True
 
 
-def configure_codex_permissions(root):
+def configure_codex_permissions(root, *, verify_only=False, confirm=None):
     """Short-lived local JSON-RPC session, not another provider or login."""
     with subprocess.Popen(["codex", "app-server"], cwd=root, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
@@ -851,7 +879,7 @@ def configure_codex_permissions(root):
             rpc("initialize", {"clientInfo": {"name": "project-os", "version": "3"},
                                "capabilities": {"experimentalApi": True}})
             send({"method": "initialized"})
-            return reconcile_codex_permissions(rpc)
+            return reconcile_codex_permissions(rpc, verify_only=verify_only, confirm=confirm)
         finally:
             process.stdin.close()
             try:
@@ -865,7 +893,14 @@ def configure_codex_permissions(root):
                     process.wait()
 
 
-def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shutil.which, edit=False, reconnect=True):
+def codex_permissions_ready(root):
+    try:
+        return configure_codex_permissions(root, verify_only=True)
+    except (OSError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError):
+        return False
+
+
+def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shutil.which, edit=False, reconnect=None):
     if run is None:
         run = lambda args: probe(args, cwd=root)
     if launch is None:
@@ -901,6 +936,8 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
         return False
     verify = list(provider["verify"])
     initially_authenticated = run(verify)[0] == 0
+    if reconnect is None:
+        reconnect = name != "Codex"
     needs_login = (edit and reconnect) or not initially_authenticated
     if needs_login:
         if not ui.confirm("Editar configuración" if edit else "Autenticar " + name,
@@ -932,7 +969,10 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
                 return False
         if name == "Codex":
             try:
-                configure_codex_permissions(root)
+                configure_codex_permissions(root, confirm=lambda: ui.confirm(
+                    "Configurar perfiles Codex", [
+                        "Crea o actualiza solo project-os-implement y project-os-review en config.toml.",
+                        "Conserva la sesión, otras preferencias y la confianza de proyectos; ambos perfiles tienen red."]))
             except (OSError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError):
                 ui.show(name, ["Sesión verificada; configuración de perfiles Codex pendiente. Revisa la configuración nativa."])
                 return False

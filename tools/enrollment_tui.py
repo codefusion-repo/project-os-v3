@@ -265,6 +265,14 @@ class Enrollment:
                     identity = self.providers.git_identity(lambda args: self.providers.probe(args, cwd=self.root))
                     state = "Identidad configurada" if (self.providers.valid_git_name(identity[0]) and
                                                           self.providers.valid_git_email(identity[1])) else "Identidad pendiente"
+                elif name == "Codex":
+                    with self.providers.codex_environment(status.get("codex_home")):
+                        if self.providers.probe(list(config["verify"]), cwd=self.root)[0] != 0:
+                            state = "Sesión no verificada"
+                        elif self.providers.codex_permissions_ready(self.root):
+                            state = "Sesión verificada"
+                        else:
+                            state = "Sesión verificada; perfiles pendientes"
                 else:
                     state = "Sesión verificada" if self.providers.probe(list(config["verify"]), cwd=self.root)[0] == 0 else "Sesión no verificada"
             observed[name] = state
@@ -431,7 +439,7 @@ class Enrollment:
                 return False
             states = self.integration_states(status)
             state = states[model["states"][-1]]
-            configured = state in {"Sesión verificada", "Configurado", "Activo", "Detenido", "Error", "Instalado"}
+            configured = state in {"Sesión verificada", "Sesión verificada; perfiles pendientes", "Configurado", "Activo", "Detenido", "Error", "Instalado"}
             if name == "Local Bridge":
                 configured = bool(status.get("prepared"))
             extra = list(model.get("extra", ()))
@@ -480,6 +488,22 @@ class Enrollment:
     def native_operation(self, name, choice, status, configured):
         self.ui.clear()
         provider = self.providers.NATIVE[name]
+        if name == "Codex":
+            with self.providers.codex_environment(status.get("codex_home")):
+                if choice == "configure":
+                    reconnect = False
+                    if configured:
+                        session = self.ui.menu("Sesión Codex", [
+                            ("keep", "Conservar sesión actual y configurar perfiles"),
+                            ("reconnect", "Reconectar o cambiar cuenta"), ("back", "Volver")])
+                        if session in (None, "back"):
+                            return False
+                        reconnect = session == "reconnect"
+                    return self.providers.native_setup(name, provider, self.ui, root=self.root,
+                                                       edit=configured, reconnect=reconnect)
+                if choice == "verify":
+                    return self.providers.native_verify(name, provider, self.ui, root=self.root)
+                return self.providers.native_disconnect(name, provider, self.ui, root=self.root)
         if choice == "configure":
             return self.providers.native_setup(name, provider, self.ui, root=self.root, edit=configured)
         if choice == "verify":

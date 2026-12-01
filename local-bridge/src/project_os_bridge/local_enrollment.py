@@ -473,8 +473,6 @@ def configure_codex_toolchain(root):
         # Match the native CLI config/auth home selected by the operator.
         if os.environ.get("CODEX_HOME"):
             toolchain["CODEX_HOME"] = str(Path(os.environ["CODEX_HOME"]).expanduser().resolve())
-        else:
-            toolchain.pop("CODEX_HOME", None)
         _environment(toolchain)
         data.setdefault("$toolchains", {})[CODEX_PROFILE] = toolchain
         return write_private(path, raw, data)
@@ -1394,6 +1392,16 @@ def local_status(root):
                 "SELECT count(*) FROM jobs WHERE state IN ('QUEUED','RUNNING')").fetchone()[0]
     except (OSError, ValueError, sqlite3.Error):
         result["active_jobs"] = "no verificado"
+    # Owner-local TUI only: reuse the selected Codex home for native session and profiles.
+    from .workspace_jobs import default_toolchain
+    from .execution import _environment
+    try:
+        _, execution = raw_config(state / SUPERVISED_EXECUTION, 65536, missing=True)
+        codex = default_toolchain(execution, CODEX_PROFILE)
+        if codex and "CODEX_HOME" in codex:
+            result["codex_home"] = _environment(codex)["CODEX_HOME"]
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
     runtime = root / "service/runtime.json"
     entries = registry_entries(runtime) if "github_projects" in read_runtime(runtime) else {}
     try:

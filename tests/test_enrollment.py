@@ -178,14 +178,61 @@ class Providers(unittest.TestCase):
                 name = edit["keyPath"].removeprefix("permissions.")
                 config["permissions"][name] = copy.deepcopy(edit["value"])
             return {"status": "ok"}
+        self.assertFalse(setup.reconcile_codex_permissions(rpc, verify_only=True))
+        with self.assertRaises(PermissionError):
+            setup.reconcile_codex_permissions(rpc, confirm=lambda: False)
+        self.assertEqual(config, before)
         self.assertTrue(setup.reconcile_codex_permissions(rpc))
+        self.assertTrue(setup.reconcile_codex_permissions(rpc, verify_only=True))
         self.assertFalse(setup.reconcile_codex_permissions(rpc))
-        self.assertEqual([m for m, _ in calls], ["config/read", "config/batchWrite", "config/read"])
+        self.assertEqual([m for m, _ in calls], ["config/read", "config/read", "config/read",
+            "config/batchWrite", "config/read", "config/read"])
         for name, profile in setup.CODEX_PERMISSIONS.items():
             self.assertTrue(config["permissions"][name]["network"]["enabled"])
             self.assertTrue(profile["network"]["allow_local_binding"])
             del config["permissions"][name]
         self.assertEqual(config, before)
+
+    def test_codex_edit_reuses_session_and_verification_distinguishes_profiles(self):
+        provider = setup.NATIVE["Codex"]
+        ui = RecordingUI()
+        launch = Mock(return_value=0)
+        with patch.object(setup, "configure_codex_permissions", return_value=False) as configure:
+            self.assertTrue(setup.native_setup("Codex", provider, ui, root=ROOT, edit=True,
+                run=lambda _: (0, ""), launch=launch, which=lambda _: "/usr/bin/codex"))
+            launch.assert_not_called()
+            configure.assert_called_once()
+            self.assertTrue(setup.native_setup("Codex", provider, ui, root=ROOT, edit=True,
+                reconnect=True, run=lambda _: (0, ""), launch=launch, which=lambda _: "/usr/bin/codex"))
+            launch.assert_called_once_with(["codex", "login"])
+        with patch.object(setup, "codex_permissions_ready", return_value=False):
+            self.assertFalse(setup.native_verify("Codex", provider, ui, root=ROOT, run=lambda _: (0, "")))
+            self.assertIn("perfiles pendientes", str(ui.shown))
+        with patch.object(setup, "codex_permissions_ready", return_value=True):
+            self.assertTrue(setup.native_verify("Codex", provider, ui, root=ROOT, run=lambda _: (0, "")))
+
+    def test_codex_saved_home_and_pending_state_are_reused_without_mutation(self):
+        ui = RecordingUI()
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        status = {"codex_home": "/fixture/custom-codex"}
+        with patch.dict(os.environ, {"CODEX_HOME": ""}), patch.object(
+                setup, "native_detect", side_effect=lambda p: "Instalado" if p["tool"] == "codex" else "Ausente"), patch.object(
+                setup, "probe", return_value=(0, "")), patch.object(setup, "codex_permissions_ready") as ready:
+            def check(_):
+                self.assertEqual(os.environ["CODEX_HOME"], status["codex_home"])
+                return False
+            ready.side_effect = check
+            states = flow.integration_states(status)
+            self.assertEqual(states["Codex"], "Sesión verificada; perfiles pendientes")
+            self.assertEqual(os.environ["CODEX_HOME"], "")
+            ui.menu = Mock(return_value="keep")
+            with patch.object(setup, "native_setup", return_value=True) as native:
+                self.assertTrue(flow.native_operation("Codex", "configure", status, True))
+                self.assertFalse(native.call_args.kwargs["reconnect"])
+            self.assertEqual(os.environ["CODEX_HOME"], "")
+        with patch.dict(os.environ, {"CODEX_HOME": "/fixture/explicit"}):
+            with setup.codex_environment(status["codex_home"]):
+                self.assertEqual(os.environ["CODEX_HOME"], "/fixture/explicit")
 
     def test_reused_github_session_repairs_only_https_helper_with_consent(self):
         provider = setup.NATIVE["GitHub CLI"]

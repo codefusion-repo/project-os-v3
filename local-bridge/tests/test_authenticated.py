@@ -2118,8 +2118,14 @@ if sys.argv[1:] == ["app-server"]:
         elif data.get("method") == "model/list":
             emit({"id": data["id"], "result": {"data": [{"model": "fixture-model", "hidden": False,
                 "isDefault": True, "supportedReasoningEfforts": [{"reasoningEffort": "high"}]}], "nextCursor": None}})
-elif sys.argv[1:] in (["--ask-for-approval", "never", "exec", "--json", "-"],
-                     ["--ask-for-approval", "never", "exec", "--json", "--model", "fixture-model", "--config", 'model_reasoning_effort="high"', "-"]):
+elif sys.argv[1:] == ["--ask-for-approval", "never", "exec", "--json", "--config", 'default_permissions="project-os-review"', "-"]:
+    prompt = sys.stdin.read()
+    assert "Review only: preserve the checkout" in prompt
+    assert "entering on branch main" in prompt
+    emit({"type": "item.completed", "item": {"type": "agent_message", "text": "Fixture read-only review."}})
+    emit({"type": "turn.completed", "usage": {}})
+elif sys.argv[1:] in (["--ask-for-approval", "never", "exec", "--json", "--config", 'default_permissions="project-os-implement"', "-"],
+                     ["--ask-for-approval", "never", "exec", "--json", "--config", 'default_permissions="project-os-implement"', "--model", "fixture-model", "--config", 'model_reasoning_effort="high"', "-"]):
     prompt = sys.stdin.read()
     if "Fixture no branch change" in prompt:
         emit({"type": "item.completed", "item": {"type": "agent_message", "text": "Fixture remained on main."}})
@@ -2230,6 +2236,17 @@ else:
             self.assertEqual(capabilities["models"][0]["model"], "fixture-model")
             self.assertEqual(capabilities["capacity"], "available")
             git("switch", "-c", "main")
+            read_review = payload("submit_codex_job", **{**args, "branch": "main",
+                "request_key": "native-read-review", "prompt": "Fixture read-only review",
+                "operation": "review"}, mode="codex")
+            run_pending(jobs, workspace_backend=backend, enabled=verifier.enabled)
+            receipt = payload("get_job_evidence", job_id=read_review["job_id"])
+            self.assertEqual(receipt["state"], "SUCCEEDED")
+            execution = receipt["result"]["execution"]
+            self.assertEqual(execution["requested_permission_profile"], "project-os-review")
+            self.assertEqual(execution["before"], execution["after"])
+            self.assertEqual(execution["agent_message"], "Fixture read-only review.")
+            self.assertEqual(jobs.pending_effects(), [])
             review_args = {**args, "branch": "main", "target_branch": "work/review",
                            "request_key": "main-review", "prompt": "Fixture review from main"}
             no_change = {**review_args, "request_key": "main-no-change", "prompt": "Fixture no branch change"}
