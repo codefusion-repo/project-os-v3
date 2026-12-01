@@ -558,7 +558,13 @@ def enable_selected(root, alias, selected, *, expected=None):
             if category(exc) == "PROJECT_PERMISSIONS_CHANGED":
                 raise
             outcomes[group] = "pendiente · " + category(exc)
-    if "infisical-enroll" in outcomes and not outcomes["infisical-enroll"].startswith("pendiente"):
+    from .infisical import ENROLL, PROFILE_FOLDERS
+    completed = {group for group, outcome in outcomes.items() if not outcome.startswith("pendiente")}
+    refresh = "infisical-enroll" in completed
+    if not refresh and completed & (set(PROFILE_FOLDERS) | {"infisical-write"}):
+        _, live = raw_config(root / "state" / SUPERVISED_GRANTS, 65536, missing=True)
+        refresh = ENROLL in live.get(alias, [])
+    if refresh:
         try:
             prepare_infisical_scope(root, alias)
             outcomes["infisical-enroll"] = "reserva local guardada · verifica entornos al operar"
@@ -1075,13 +1081,24 @@ def select_infisical_scope(state, project, repository_id, profiles, *, environme
 
 def prepare_infisical_scope(root, alias):
     from .infisical import ENROLL, PROFILE_FOLDERS, WRITE
+    from .remote_wsl import PENDING_EFFECT
+    from .worker import exclusive_worker
     with local_change(root) as state:
         verifier, policy = local_policy(root)
         project = policy.canonical_project(alias)
         policy.require(verifier.subject, ENROLL, project)
-        repository_id, profiles = policy.enrollment_scope(verifier.subject, project, set(PROFILE_FOLDERS), verify=True)
-        select_infisical_scope(state, project, repository_id, profiles,
-                               allow_write=WRITE in policy.current().get(project, ()))
+        jobs = Jobs(state, policy, read_only=True)
+        with exclusive_worker(jobs):
+            with jobs.transaction() as conn:
+                table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                     "AND name='remote_wsl_inputs'").fetchone()
+                if table and conn.execute("SELECT 1 FROM remote_wsl_inputs i JOIN jobs j ON j.id=i.job_id "
+                                          "WHERE i.project=? AND (j.state='RUNNING' OR (" + PENDING_EFFECT
+                                          + ")) LIMIT 1", (project,)).fetchone():
+                    raise PermissionError("RECONCILE_EXISTING_ENROLLMENT_JOB")
+            repository_id, profiles = policy.enrollment_scope(verifier.subject, project, set(PROFILE_FOLDERS), verify=True)
+            select_infisical_scope(state, project, repository_id, profiles,
+                                   allow_write=WRITE in policy.current().get(project, ()))
 
 
 def local_policy(root, *, owner_observation=False):
