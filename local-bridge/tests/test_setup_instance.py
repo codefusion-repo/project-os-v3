@@ -24,6 +24,18 @@ def outside_git_tempdir(bases=None):
 
 
 class SetupTests(unittest.TestCase):
+    def test_guided_fields_retry_only_invalid_value(self):
+        from project_os_bridge.setup_instance import guided_value, validate_subject
+        with patch("builtins.input", side_effect=["", "not-a-user", SUBJECT]) as ask:
+            self.assertEqual(guided_value("ID de usuario", validate_subject, "Usa user_..."), SUBJECT)
+        self.assertEqual(ask.call_count, 3)
+
+    def test_guided_subject_cancellation(self):
+        from project_os_bridge.setup_instance import guided_value, validate_subject
+        with patch("builtins.input", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            guided_value("ID", validate_subject, "Usa user_...")
+
+
     @unittest.skipIf(os.getuid() == 0, "Positive setup requires an unprivileged user")
     def test_new_private_disabled_instance(self):
         with outside_git_tempdir() as folder:

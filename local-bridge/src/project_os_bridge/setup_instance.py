@@ -8,14 +8,28 @@ from pathlib import Path
 from .workos_auth import validate_issuer, validate_resource, private_directory
 
 
+def validate_subject(subject):
+    import re
+    if not isinstance(subject, str) or not re.fullmatch(r"user_[A-Za-z0-9]{1,128}", subject):
+        raise ValueError("Explicit WorkOS subject required")
+    return subject
+
+
+def guided_value(label, validator, hint):
+    while True:
+        value = input(label + " (Ctrl+C cancela): ").strip()
+        try:
+            return validator(value)
+        except ValueError:
+            print("Formato inválido. " + hint, file=sys.stderr)
+
+
 def initialize(root, issuer, resource, subject):
     if os.getuid()==0:
         raise PermissionError("Run as an unprivileged service user")
     validate_issuer(issuer)
     validate_resource(resource)
-    import re
-    if not isinstance(subject,str) or not re.fullmatch(r"user_[A-Za-z0-9]{1,128}",subject):
-        raise ValueError("Explicit WorkOS subject required")
+    validate_subject(subject)
     if not root.is_absolute() or root.parent.resolve(strict=True)!=root.parent or root.name in ("",".",".."):
         raise ValueError("Canonical new directory required")
     # Refuse any Git checkout ancestor, including linked worktrees.
@@ -90,7 +104,11 @@ def main():
     actions.add_argument("--github-project", type=Path, help="Enroll the explicitly selected private project configuration")
     actions.add_argument("--github-revoke", help="Revoke one locally authorized repository")
     actions.add_argument("--remote-wsl-enable", action="store_true", help="Opt in to installation-level WSL administration")
+    parser.add_argument("--guided", action="store_true", help="Guided local setup")
+    parser.add_argument("--tunnel-client", type=Path, help="Verified executable selected by the installer")
     args=parser.parse_args()
+    if args.tunnel_client is not None and not args.prepare_service:
+        parser.error("--tunnel-client requires --prepare-service")
     os.umask(0o077)
     if args.remote_wsl_enable:
         try:
@@ -129,12 +147,28 @@ def main():
             raise SystemExit(1)
     if args.prepare_service:
         from .service_setup import interactive_prepare
-        interactive_prepare(args.root)
+        interactive_prepare(args.root, tunnel=args.tunnel_client, guided=args.guided)
         return
-    initialize(args.root,input("Exact AuthKit issuer: ").strip(),
-               input("Exact MCP resource: ").strip(),input("WorkOS subject: ").strip())
-    print("Private instance initialized; access remains disabled. Review SECURITY.md and WORKOS.md.")
+    if args.guided:
+        issuer = guided_value("Dominio AuthKit (WorkOS Dashboard; https://ejemplo.authkit.app)",
+                              validate_issuer, "Usa el dominio HTTPS exacto, sin barra final.")
+        resource = guided_value("URL MCP del complemento (https://api.openai.com/v1/mcp/ID_DEL_TUNEL)",
+                                validate_resource, "Copia la URL completa del túnel, sin barra final.")
+        subject = guided_value("ID de usuario WorkOS (Users; user_...)",
+                               validate_subject, "Copia el ID del usuario, no el correo ni una API key.")
+        initialize(args.root, issuer, resource, subject)
+    else:
+        initialize(args.root,input("Exact AuthKit issuer: ").strip(),
+                   input("Exact MCP resource: ").strip(),input("WorkOS subject: ").strip())
+    print("Instancia privada guardada; acceso remoto todavía deshabilitado.")
 
 
 if __name__=="__main__":
-    main()
+    try:
+        main()
+    except (EOFError, KeyboardInterrupt):
+        print("Configuración cancelada; se conservan los pasos guardados.", file=sys.stderr)
+        raise SystemExit(2) from None
+    except (OSError, ValueError, RuntimeError, Warning):
+        print("Configuración bloqueada; verifica requisitos y conserva los archivos existentes.", file=sys.stderr)
+        raise SystemExit(1) from None

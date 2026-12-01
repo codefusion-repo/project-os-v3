@@ -680,7 +680,7 @@ def local_status(root):
         return result
     unit = prepared_unit(root)
     result.update(prepared=True, service=snapshot(unit))
-    result["local_https"] = "No verificado"
+    result["local_https"] = "No verificado" if result["service"]["active"] == "active" else "Pendiente"
     if result["service"]["active"] == "active":
         try:
             require_https(root, state)

@@ -238,6 +238,34 @@ class Providers(unittest.TestCase):
 
 
 class ProductMenu(unittest.TestCase):
+    def test_new_bridge_uses_direct_contextual_flow(self):
+        ui = RecordingUI()
+        ui.menu = Mock(side_effect=AssertionError("No administration menu on first setup"))
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        flow.prepare_bridge = Mock()
+        flow.bridge_setup({})
+        flow.prepare_bridge.assert_called_once_with({})
+
+    def test_installed_revision_checks_clean_origin_and_main(self):
+        sha = "a" * 40
+        def run(args):
+            cmd = args[3:]
+            values = {("rev-parse", "HEAD"): sha,
+                      ("rev-parse", "--show-toplevel"): str(ROOT),
+                      ("config", "--local", "--get", "remote.origin.url"): setup.ORIGIN,
+                      ("status", "--porcelain", "--untracked-files=normal"): "",
+                      ("symbolic-ref", "--quiet", "--short", "HEAD"): "main"}
+            return 0, values[tuple(cmd)]
+        self.assertEqual(setup.installed_revision(ROOT, run=run), sha)
+        self.assertIsNone(setup.installed_revision(ROOT, run=lambda _: (0, "invalid")))
+
+    def test_https_not_configured_is_not_error(self):
+        flow = tui.Enrollment(selector, setup, ui=RecordingUI())
+        row = next(r for r in flow.environment({}) if "HTTPS local" in r)
+        self.assertTrue(row.startswith("●"))
+        self.assertIn("Sin configurar", row)
+
+
     def test_project_menu_has_only_permissions_and_unlink(self):
         ui = RecordingUI()
         ui.menu = Mock(return_value="back")

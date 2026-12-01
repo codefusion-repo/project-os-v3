@@ -119,14 +119,19 @@ def prepare_service(root, tunnel, runtime_key):
     return service
 
 
-def interactive_prepare(root):
+def interactive_prepare(root, *, tunnel=None, guided=False):
     if not sys.stdin.isatty() or not sys.stderr.isatty():
         raise ValueError("Interactive local terminal required")
     if os.path.lexists(root / "service"):
         raise FileExistsError("Existing service preparation preserved")
-    tunnel = Path(input("Verified tunnel-client executable (absolute path): ").strip())
+    if tunnel is None:
+        tunnel = Path(input("Verified tunnel-client executable (absolute path): ").strip())
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
-        key = getpass.getpass("Runtime API key (Read + Use only): ")
+        while True:
+            key = getpass.getpass("Clave runtime de OpenAI del túnel (Read + Use, entrada oculta): " if guided else "Runtime API key (Read + Use only): ")
+            if not guided or re.fullmatch(r"[!-~]{16,4096}", key):
+                break
+            print("Formato inválido. Usa la clave runtime del túnel; Ctrl+C cancela.", file=sys.stderr)
     prepare_service(root, tunnel, key)
     print("Private service prepared; not linked, enabled, started or authorized.")
