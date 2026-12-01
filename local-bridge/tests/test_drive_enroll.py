@@ -37,6 +37,42 @@ class DriveEnrollmentTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "DRIVE_DESKTOP_CLIENT_REQUIRED"):
                 e.secure_import(path, home=home)
 
+    def test_import_rejects_unsafe_ancestors_and_replaced_file(self):
+        import json
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from project_os_bridge import drive_enroll as e
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            directory = home / ".config/project-os/drive"
+            directory.mkdir(parents=True, mode=0o700)
+            path = directory / "client.json"
+            payload = {"installed": {"client_id": "fixture", "client_secret": "fixture",
+                                    "token_uri": e.TOKEN, "auth_uri": e.AUTH}}
+            path.write_text(json.dumps(payload))
+            (home / ".config").chmod(0o777)
+            with self.assertRaises(PermissionError):
+                e.secure_import(path, home=home)
+            (home / ".config").chmod(0o700)
+            fifo = directory / "fifo.json"
+            os.mkfifo(fifo)
+            with self.assertRaises(PermissionError):
+                e.secure_import(fifo, home=home)
+            (directory / ".git").mkdir()
+            with self.assertRaises(PermissionError):
+                e.secure_import(path, home=home)
+            (directory / ".git").rmdir()
+            chmod = os.fchmod
+            def replace(fd, mode):
+                chmod(fd, mode)
+                path.rename(directory / "old.json")
+                path.write_text(json.dumps(payload))
+            with patch.object(e.os, "fchmod", side_effect=replace):
+                with self.assertRaisesRegex(PermissionError, "DRIVE_IMPORT_FILE_CHANGED"):
+                    e.secure_import(path, home=home)
+
     def test_pkce_offline_minimal_scope(self):
         verifier = "a" * 64
         url = authorization_url("client", "http://127.0.0.1:1234/callback", "state", verifier)
