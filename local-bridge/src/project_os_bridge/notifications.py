@@ -341,9 +341,15 @@ class NotificationSender:
         except (OSError, ValueError):
             return
         directory = self.jobs.probe.root.parent / "service" / "maintenance"
-        for record in maintenance_records(directory):
-            if record["state"] in TERMINAL_MAINTENANCE and utc_stamp(record["updated_at"]) >= since:
-                yield maintenance_event(record)
+        for record in maintenance_records(directory, strict=False):
+            try:
+                if record["state"] in TERMINAL_MAINTENANCE and utc_stamp(record["updated_at"]) >= since:
+                    item = maintenance_event(record)
+                else:
+                    continue
+            except (ValueError, TypeError, KeyError):
+                continue
+            yield item
 
     def deliver(self, cfg, item, recipient):
         if not self.authorized(item) or config(self.jobs.probe.root) != cfg:
