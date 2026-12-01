@@ -52,37 +52,93 @@ def validate_desktop_client(raw):
     return result
 
 
+class DriveImportError(ValueError):
+    """A rejected import before any OAuth or remote Drive effect."""
+
+
 def secure_import(path, *, home=None):
-    """Harden the selected import, then reuse the strict Desktop validator."""
+    """Read the selected Desktop client once, through a verified private chain."""
     home = Path.home() if home is None else Path(home)
     directory = home / ".config/project-os/drive"
-    if path.parent != directory or path.suffix.casefold() != ".json":
+    if (not home.is_absolute() or ".." in home.parts or path.parent != directory
+            or path.suffix.casefold() != ".json"):
         raise PermissionError("DRIVE_IMPORT_PATH_INVALID")
-    private_directory(directory)
-    if any(os.path.lexists(parent / ".git") for parent in (directory, *directory.parents)):
-        raise PermissionError("DRIVE_IMPORT_PATH_INVALID")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    chain = []
+    fd = None
+
+    def identity(info):
+        return info.st_dev, info.st_ino
+
+    def file_stamp(info):
+        return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def directory_check(descriptor, location):
+        info = os.fstat(descriptor)
+        # Root-owned sticky ancestors (e.g. /tmp) protect entries owned by
+        # this user; neither the home nor its descendants may be writable
+        # by another user.
+        owned = location == home or location.is_relative_to(home)
+        trusted_sticky = not owned and info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
+        if (info.st_uid not in ({os.getuid()} if owned else {0, os.getuid()})
+                or (info.st_mode & 0o022 and not trusted_sticky)
+                or (location == directory and stat.S_IMODE(info.st_mode) != 0o700)):
+            raise PermissionError("DRIVE_IMPORT_DIRECTORY_UNSAFE")
+        try:
+            os.stat(".git", dir_fd=descriptor, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise PermissionError("DRIVE_IMPORT_PATH_INVALID")
+
+    def check_chain():
+        for index, (location, descriptor) in enumerate(chain):
+            directory_check(descriptor, location)
+            if index:
+                current = os.stat(location.name, dir_fd=chain[index - 1][1], follow_symlinks=False)
+                if not stat.S_ISDIR(current.st_mode) or identity(current) != identity(os.fstat(descriptor)):
+                    raise PermissionError("DRIVE_IMPORT_DIRECTORY_CHANGED")
+
     try:
+        location = Path(directory.anchor)
+        chain.append((location, os.open(location, flags)))
+        directory_check(chain[-1][1], location)
+        for component in directory.parts[1:]:
+            location = location / component
+            child = os.open(component, flags, dir_fd=chain[-1][1])
+            chain.append((location, child))
+            directory_check(child, location)
+        parent = chain[-1][1]
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                     dir_fd=parent)
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_size > 16384:
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_size > 16384):
             raise PermissionError("DRIVE_IMPORT_FILE_UNSAFE")
-        def same_file():
-            current = path.lstat()
-            return (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_nlink) == (
-                info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, 1)
-        if not same_file():
+        check_chain()
+        if file_stamp(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) != file_stamp(info):
             raise PermissionError("DRIVE_IMPORT_FILE_CHANGED")
         os.fchmod(fd, 0o600)
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_size > 16384):
+            raise PermissionError("DRIVE_IMPORT_FILE_UNSAFE")
+        check_chain()
+        if file_stamp(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) != file_stamp(info):
+            raise PermissionError("DRIVE_IMPORT_FILE_CHANGED")
         with os.fdopen(os.dup(fd), "rb") as stream:
             payload = stream.read(16385)
-        if len(payload) > 16384:
-            raise PermissionError("DRIVE_IMPORT_FILE_UNSAFE")
-        result = validate_desktop_client(json.loads(payload, object_pairs_hook=_unique_object))
-        if not same_file():
+        check_chain()
+        if (len(payload) != info.st_size or file_stamp(os.fstat(fd)) != file_stamp(info)
+                or file_stamp(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) != file_stamp(info)):
             raise PermissionError("DRIVE_IMPORT_FILE_CHANGED")
-        return result
+        return validate_desktop_client(json.loads(payload, object_pairs_hook=_unique_object))
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
+        for _, descriptor in reversed(chain):
+            os.close(descriptor)
 
 
 def authorization_url(client_id, redirect, state, verifier):
@@ -252,7 +308,11 @@ def enroll(root, client_path=None, *, edit=False, import_client=False):
                 raise ValueError("DRIVE_ENROLLMENT_INVALID")
         if edit or not os.path.lexists(credential) or not read_json(credential).get("refresh_token"):
             if import_client:
-                reauthorize(credential, plan, imported_client=secure_import(client_path))
+                try:
+                    imported = secure_import(client_path)
+                except (OSError, ValueError, TypeError) as exc:
+                    raise DriveImportError("DRIVE_IMPORT_REJECTED") from None
+                reauthorize(credential, plan, imported_client=imported)
             else:
                 reauthorize(credential, plan, client_path)
         elif client_path is not None:
@@ -314,6 +374,8 @@ def main():
         parser.exit(1, "DRIVE_IMPORT_FILE_REQUIRED\n")
     try:
         enroll(args.root, args.client_json, edit=args.edit, import_client=args.import_client)
+    except DriveImportError:
+        parser.exit(3, "DRIVE_IMPORT_REJECTED; no OAuth attempted\n")
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, httpx.HTTPError, KeyboardInterrupt):
         parser.exit(1, "DRIVE_ENROLLMENT_BLOCKED; preserve local state and retry only the same enrollment\n")
     print("DRIVE_ENROLLMENT_READY; owner-private folder verified; no upload or grant activated.")
