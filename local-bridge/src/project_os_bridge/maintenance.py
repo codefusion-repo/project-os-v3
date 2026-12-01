@@ -276,8 +276,12 @@ def validate_record(record):
     return record
 
 
-def maintenance_records(directory):
-    """Read the existing private history; never create, migrate or replay records."""
+def maintenance_records(directory, *, strict=True):
+    """Read the existing private history; never create, migrate or replay records.
+
+    A monitor must report an unreadable history, not an empty page. The sender
+    can continue with valid unrelated events and must never send a corrupt one.
+    """
     try:
         private_dir(directory)
     except FileNotFoundError:
@@ -288,12 +292,16 @@ def maintenance_records(directory):
             continue
         try:
             record = validate_record(read_json(path))
+            ident = record["request"]["id"]
+            if path.name not in {"active.json", ident + ".json"}:
+                raise ValueError("Invalid historical request")
         except FileNotFoundError:
             # A concurrent archival can move active.json. Refresh observes it.
             continue
-        ident = record["request"]["id"]
-        if path.name not in {"active.json", ident + ".json"}:
-            raise ValueError("Invalid historical request")
+        except (OSError, ValueError, KeyError, TypeError):
+            if strict:
+                raise ValueError("INVALID_MAINTENANCE_HISTORY") from None
+            continue
         if ident not in seen:
             seen.add(ident)
             yield record
