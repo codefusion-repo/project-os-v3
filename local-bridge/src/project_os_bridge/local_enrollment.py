@@ -1,5 +1,6 @@
 """Owner-local enrollment for the existing supervised Bridge instance."""
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -314,9 +315,11 @@ def project_change(root, alias, selected, enabled, *, retain=(), expected=None):
                 bindings = InfisicalBindings(state, data, entries=entries)
                 bindings.check_binding(alias)
                 policy = bindings.enrollment_policy(alias)
-                if alias not in bindings.bindings and policy is None:
+                from .infisical import connection_only
+                connected = connection_only(bindings.enrollment)
+                if alias not in bindings.bindings and policy is None and not connected:
                     raise ValueError("INFISICAL_POLICY_REQUIRED")
-                if "infisical-write" in selected and "writer" not in bindings.bindings.get(alias, policy or {}):
+                if "infisical-write" in selected and "writer" not in bindings.bindings.get(alias, policy or {}) and not (connected and alias not in bindings.bindings):
                     raise PermissionError("INFISICAL_WRITER_REQUIRED")
             if "drive-delivery" in selected:
                 verify_drive(state)
@@ -421,7 +424,7 @@ def remove_dormant_authority(state, alias):
     path = state / "resend.json"
     raw, data = raw_config(path, 16384, missing=True)
     if raw is not None:
-        normalized = validate_config(data)
+        normalized = validate_config(data, allow_disconnected=True)
         recipients = [recipient for recipient, aliases in normalized["recipients"].items() if alias in aliases]
         for recipient in recipients:
             resend_scope(normalized, alias, recipient, False, now())
@@ -438,45 +441,8 @@ def hidden(prompt):
             raise PermissionError("PRIVATE_TERMINAL_REQUIRED") from None
 
 
-def configure_github_reader(root):
-    from .github_operational import CONFIG_DIR
-    with local_change(root):
-        directory = root / CONFIG_DIR
-        program = Path("/usr/bin/gh")
-        if not program.is_file():
-            raise ValueError("SYSTEM_GITHUB_CLI_REQUIRED")
-
-        def command(path, *args, input_data=None):
-            return subprocess.run([str(program), "auth", *args], input=input_data, text=True,
-                                  stdin=subprocess.DEVNULL if input_data is None else None,
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
-                                  env={"PATH": "/usr/bin:/bin", "HOME": str(path), "GH_CONFIG_DIR": str(path),
-                                       "GH_HOST": "github.com", "GH_PROMPT_DISABLED": "1"}).returncode
-
-        if os.path.lexists(directory):
-            private_directory(directory)
-            if command(directory, "status", "--hostname", "github.com"):
-                raise PermissionError("REVIEW_DEDICATED_GITHUB_CREDENTIAL")
-            return False
-        token = hidden("Credencial existente de lectura GitHub: ")
-        if not token or len(token) > 2048 or any(char.isspace() for char in token):
-            raise ValueError("INVALID_GITHUB_CREDENTIAL")
-        with tempfile.TemporaryDirectory(dir=root, prefix=".github-reader-") as stage:
-            staged = Path(stage)
-            if command(staged, "login", "--hostname", "github.com", "--with-token", "--insecure-storage", input_data=token + "\n"):
-                raise PermissionError("GITHUB_READ_CREDENTIAL_REJECTED")
-            if command(staged, "status", "--hostname", "github.com"):
-                raise PermissionError("GITHUB_READ_CREDENTIAL_UNCONFIRMED")
-            if os.path.lexists(directory):
-                raise PermissionError("GITHUB_READ_CONFIGURATION_CHANGED")
-            # Keep only the official CLI configuration in the existing private location.
-            os.rename(staged, directory)
-            sync_dir(root)
-        return True
-
-
 def configure_resend(root, project, enabled, *, configure_only=False, revoke_all=False, expected_count=None):
-    from .notifications import EMAIL
+    from .notifications import EMAIL, KEY
     with local_change(root) as state:
         if project != "installation" and project not in registry_entries(root / "service/runtime.json"):
             raise PermissionError("REGISTER_PROJECT_FIRST")
@@ -488,11 +454,27 @@ def configure_resend(root, project, enabled, *, configure_only=False, revoke_all
                 raise PermissionError("NOTIFICATION_PERMISSIONS_CHANGED")
             if not enabled and not configure_only:
                 return False
-            sender = input("Remitente verificado en Resend: ").strip()
-            key = hidden("Credencial Resend de solo envío: ")
-            data = {"from": sender, "api_key": key, "enabled_since": timestamp, "recipients": {}}
+            data = {"from": "", "api_key": "", "enabled_since": timestamp, "recipients": {}}
         else:
-            data = validate_config(data)
+            data = validate_config(data, allow_disconnected=True)
+        if raw is None or configure_only or (enabled and not data["api_key"]):
+            while True:
+                sender = input("Remitente verificado en Resend" + (
+                    " [" + data["from"] + "] (Enter conserva): " if data["from"] else " (vacío cancela): ")).strip()
+                sender = sender or data["from"]
+                if not sender:
+                    return False
+                if len(sender) <= 254 and EMAIL.fullmatch(sender):
+                    break
+                print("Introduce el correo del remitente autorizado en Resend.")
+            while True:
+                key = hidden("API Key de envío de Resend (Enter conserva la existente): ") or data["api_key"]
+                if not key:
+                    return False
+                if KEY.fullmatch(key):
+                    break
+                print("API Key inválida. Usa una clave de envío de Resend; no se mostrará.")
+            data.update({"from": sender, "api_key": key})
         if configure_only:
             return write_private(path, raw, validate_config(data), 16384)
         if revoke_all:
@@ -503,63 +485,269 @@ def configure_resend(root, project, enabled, *, configure_only=False, revoke_all
                 raise PermissionError("NOTIFICATION_PERMISSIONS_CHANGED")
             for address in recipients:
                 resend_scope(data, project, address, False, timestamp)
-            return write_private(path, raw, validate_config(data), 16384)
+            return write_private(path, raw, validate_config(data, allow_disconnected=True), 16384)
         address = input("Correo interno autorizado (vacío cancela): ").strip()
         if not address:
             return False
         if len(address) > 254 or not EMAIL.fullmatch(address):
             raise ValueError("INVALID_INTERNAL_RECIPIENT")
         modified = resend_scope(data, project, address, enabled, timestamp)
-        return write_private(path, raw, validate_config(modified), 16384)
+        return write_private(path, raw, validate_config(modified, allow_disconnected=not enabled), 16384)
+
+
+def disconnect_provider(root, provider):
+    """Retira acceso local; conserva recursos, vínculos y autorizaciones."""
+    from .maintenance import Maintenance
+    from .infisical import binding_write_lock, connection_only, validate_connection
+    unit = prepared_unit(root)
+    controller = Maintenance(root, Path(sys.executable).parents[3])
+    with exclusive_lifecycle(), controller.locked():
+        require_no_installation(Path(sys.executable))
+        service = snapshot(unit)
+        if service["active"] not in {"inactive", "failed"} or service["pending_job"]:
+            raise PermissionError("STOP_BRIDGE_FIRST")
+        record = controller.current()
+        if record and record["state"] not in {"SUCCEEDED", "BLOCKED"}:
+            raise PermissionError("BRIDGE_MAINTENANCE_BUSY")
+        state = root / "state"
+        private_directory(state)
+        if os.path.lexists(state / "jobs.sqlite3"):
+            controller.idle_jobs()
+        if provider == "resend":
+            path = state / "resend.json"
+            raw, data = raw_config(path, 16384, missing=True)
+            if raw is None:
+                return False
+            data = validate_config(data, allow_disconnected=True)
+            data["api_key"] = ""
+            return write_private(path, raw, data, 16384)
+        if provider == "infisical":
+            with binding_write_lock(state):
+                _, data = raw_config(state / BINDINGS, 65536, missing=True)
+                connection = data.get(ENROLLMENT)
+                if connection is None:
+                    return False
+                if not connection_only(connection):
+                    raise PermissionError("INFISICAL_NATIVE_CONNECTION_REQUIRED")
+                validate_connection(connection)
+                path = reader_credential(state, connection)
+                if not os.path.lexists(path):
+                    return False
+                private_directory(path.parent)
+                private_file(path)
+                path.unlink()
+                sync_dir(path.parent)
+                return True
+        if provider == "drive":
+            from .drive_enroll import disconnect
+            return disconnect(state)
+        raise ValueError("UNKNOWN_PROVIDER")
+
+
+def infisical_field(label, valid, *, default="", secret=False):
+    while True:
+        value = (hidden(label + " (Enter conserva; Ctrl+C cancela): ") if secret else
+                 input(label + (" [" + default + "] (Enter conserva; Ctrl+C cancela): " if default
+                                else " (Ctrl+C cancela): ")).strip())
+        value = value or default
+        if valid(value):
+            return value
+        print("Valor inválido. Revisa " + label + ".")
+
+
+def edit_bridge(root):
+    """Edit the existing stopped service without granting a new principal access."""
+    from .maintenance import Maintenance
+    from .service_setup import generate_tls
+    from .setup_instance import validate_subject
+    from .workos_auth import validate_issuer, validate_resource, Verifier
+    from .supervised import commands
+    from .github_operational import read_runtime
+    unit = prepared_unit(root)
+    controller = Maintenance(root, Path(sys.executable).parents[3])
+    with exclusive_lifecycle(), controller.locked():
+        require_no_installation(Path(sys.executable))
+        status = snapshot(unit)
+        if status["active"] not in {"inactive", "failed"} or status["pending_job"]:
+            raise PermissionError("STOP_BRIDGE_FIRST")
+        record = controller.current()
+        if record and record["state"] not in {"SUCCEEDED", "BLOCKED"}:
+            raise PermissionError("BRIDGE_MAINTENANCE_BUSY")
+        state = root / "state"
+        if os.path.lexists(state / "jobs.sqlite3"):
+            controller.idle_jobs()
+        service = root / "service"
+        oauth_path, runtime_path = root / "oauth.json", service / "runtime.json"
+        old_oauth, oauth = raw_config(oauth_path, 16384)
+        old_runtime, runtime = raw_config(runtime_path, 65536)
+        read_runtime(runtime_path)
+        key_path = service / "runtime-key"
+        old_key = private_bytes(key_path, 4096)
+        def valid(validator, value):
+            try:
+                validator(value)
+                return True
+            except ValueError:
+                return False
+        updated = {
+            "issuer": infisical_field("Dominio AuthKit (WorkOS)", lambda v: valid(validate_issuer, v), default=oauth["issuer"]),
+            "resource": infisical_field("URL MCP del túnel", lambda v: valid(validate_resource, v), default=oauth["resource"]),
+            "subject": infisical_field("ID de usuario WorkOS", lambda v: valid(validate_subject, v),
+                                       default=oauth["subject"], secret=True),
+        }
+        Verifier(updated["issuer"], updated["resource"], updated["subject"], state)
+        if updated != oauth:
+            # A new principal or tunnel must not inherit old remote authority.
+            if any(os.path.lexists(state / name) for name in (*INSTANCE_FLAGS.values(), FLAG, MANIFEST)):
+                raise PermissionError("REVOKE_INSTALLATION_PERMISSIONS_FIRST")
+            if (updated["issuer"], updated["subject"]) != (oauth["issuer"], oauth["subject"]):
+                _, grants = raw_config(state / SUPERVISED_GRANTS, 65536, missing=True)
+                if grants or runtime.get("github_projects") or runtime.get("project_config"):
+                    raise PermissionError("REVOKE_PROJECT_PERMISSIONS_FIRST")
+        key = infisical_field("Clave runtime del túnel (Read + Use)", lambda v: bool(re.fullmatch(r"[!-~]{16,4096}", v)),
+                               default=old_key.decode("ascii") if updated["resource"] == oauth["resource"] else "",
+                               secret=True).encode("ascii")
+        renew = input("¿Renovar TLS local? (s/N; Ctrl+C cancela): ").strip().casefold() in {"s", "si", "sí"}
+        updated_runtime = {**runtime, "tunnel_id": updated["resource"].rsplit("/", 1)[-1]}
+        replacements = {}
+        if updated != oauth:
+            replacements[oauth_path] = (json.dumps(updated) + "\n").encode()
+        if updated_runtime != runtime:
+            replacements[runtime_path] = (json.dumps(updated_runtime) + "\n").encode()
+        if key != old_key:
+            replacements[key_path] = key
+        with tempfile.TemporaryDirectory(dir=service) as folder:
+            stage = Path(folder)
+            if renew:
+                generate_tls(stage)
+                for name in ("ca.pem", "server.pem", "server-key.pem"):
+                    replacements[service / name] = private_bytes(stage / name, 16384)
+            originals = {path: private_bytes(path, 65536) for path in replacements}
+            applied = []
+            def replace_bytes(path, value):
+                with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".bridge-edit-", delete=False) as stream:
+                    pending = Path(stream.name)
+                    try:
+                        stream.write(value)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                        os.replace(pending, path)
+                        sync_dir(path.parent)
+                    finally:
+                        pending.unlink(missing_ok=True)
+            try:
+                for path, value in replacements.items():
+                    if private_bytes(path, 65536) != originals[path]:
+                        raise PermissionError("CONFIG_CHANGED")
+                    applied.append(path)
+                    replace_bytes(path, value)
+                commands(root)  # Local format, owner, tunnel and TLS consistency only.
+            except BaseException:
+                for path in reversed(applied):
+                    replace_bytes(path, originals[path])
+                raise
+        return bool(replacements)
 
 
 def configure_infisical(root):
-    from .infisical import binding_write_lock, validate_enrollment, SLUG
+    from .infisical import binding_write_lock, validate_connection, SLUG, UUID, connection_only
     with local_change(root) as state:
         path = state / BINDINGS
         raw, data = raw_config(path, 65536, missing=True)
-        policy = data.get(ENROLLMENT)
-        if policy is None:
-            policy = {
-                "region": input("Región Infisical (us/eu): ").strip(),
-                "organization_slug": input("Slug de organización: ").strip(),
-                "organization_id": input("ID de organización (UUID): ").strip(),
-                "environment": input("Entorno (dev/staging): ").strip(),
-                "reader": input("Etiqueta privada de la identidad lectora: ").strip(),
-                "creator": input("Etiqueta privada de la identidad de creación: ").strip(),
-            }
-            for kind in ("public", "private"):
-                value = input("Carpeta " + kind + " autorizada (vacío omite): ").strip()
-                if value:
-                    policy[kind + "_path"] = value
-            validate_enrollment(policy)
+        previous = data.get(ENROLLMENT) or {}
+        region = infisical_field("Región Infisical (us/eu)", lambda v: v in {"us", "eu"},
+                                 default=previous.get("region", ""))
+        slug = infisical_field("Slug de organización (Settings de Infisical)", lambda v: SLUG.fullmatch(v),
+                               default=previous.get("organization_slug", ""))
+        org = infisical_field("ID de organización UUID (Settings de Infisical)", lambda v: UUID.fullmatch(v),
+                              default=previous.get("organization_id", "") if slug == previous.get("organization_slug") else "")
         identities = state / "infisical-identities"
         identities.mkdir(mode=0o700, exist_ok=True)
         private_directory(identities)
-        for role in ("reader", "creator"):
-            label = policy[role]
-            if not SLUG.fullmatch(label):
-                raise ValueError("INVALID_INFISICAL_IDENTITY")
-            credential = identities / (label + ".json")
-            previous, _ = raw_config(credential, 8192, missing=True)
-            if previous is None:
-                value = {"clientId": hidden("Universal Auth client ID (" + role + "): "),
-                         "clientSecret": hidden("Universal Auth client secret (" + role + "): ")}
-                if not all(0 < len(item) <= 2048 and item.isascii() and item.isprintable()
-                           and not any(char.isspace() for char in item) for item in value.values()):
-                    raise ValueError("INVALID_INFISICAL_IDENTITY")
-                with tempfile.TemporaryDirectory(dir=identities) as stage:
-                    candidate = Path(stage) / "identity.json"
-                    write_private(candidate, None, value, 8192)
-                    with InfisicalClient(policy, candidate, lambda: None) as client:
-                        client.login()
-                    write_private(credential, previous, value, 8192)
-            else:
-                with InfisicalClient(policy, credential, lambda: None) as client:
+        old = {}
+        if connection_only(previous):
+            _, old = raw_config(reader_credential(state, previous), 8192, missing=True)
+        valid = lambda value: 0 < len(value) <= 2048 and value.isascii() and all(32 < ord(ch) < 127 for ch in value)
+        client_id = infisical_field("Universal Auth Client ID (Machine Identities)", valid,
+                                    default=old.get("clientId", ""), secret=True)
+        secret = infisical_field("Universal Auth Client Secret", valid,
+                                 default=old.get("clientSecret", "") if client_id == old.get("clientId") else "", secret=True)
+        label = "machine-" + hashlib.sha256((region + ":" + org + ":" + client_id).encode()).hexdigest()[:48]
+        policy = validate_connection({"region": region, "organization_slug": slug, "organization_id": org,
+                                      "reader": label})
+        credential = reader_credential(state, policy)
+        value = {"clientId": client_id, "clientSecret": secret}
+        with tempfile.TemporaryDirectory(dir=identities) as stage:
+            candidate = Path(stage) / "identity.json"
+            write_private(candidate, None, value, 8192)
+            from .infisical import InfisicalError
+            try:
+                with InfisicalClient(policy, candidate, lambda: None) as client:
                     client.login()
-        data[ENROLLMENT] = policy
-        with binding_write_lock(state):
-            return write_private(path, raw, data)
+            except InfisicalError as exc:
+                if exc.code in {"INFISICAL_REJECTED", "INFISICAL_AUTH_REQUIRED", "INFISICAL_DENIED"}:
+                    print("Revisa región, slug de organización, Client ID y Client Secret en Infisical; no se guardó el cambio.")
+                elif exc.code == "INFISICAL_RATE_LIMIT":
+                    print("Infisical limitó los intentos. Revisa la vigencia de la credencial antes de reintentar.")
+                raise
+            with binding_write_lock(state):
+                before, _ = raw_config(credential, 8192, missing=True)
+                if raw_config(path, 65536, missing=True)[0] != raw:
+                    raise PermissionError("CONFIG_CHANGED")
+                changed = write_private(credential, before, value, 8192)
+                data[ENROLLMENT] = policy
+                return write_private(path, raw, data) or changed
+
+
+def verify_infisical(root):
+    from .infisical import read_bindings
+    state = root / "state"
+    policy = read_bindings(state / BINDINGS).get(ENROLLMENT)
+    if not policy:
+        raise ValueError("INFISICAL_CONNECTION_REQUIRED")
+    with InfisicalClient(policy, reader_credential(state, policy), lambda: None) as client:
+        client.login()
+    return {"authenticated": True}
+
+
+def select_infisical_scope(state, project, repository_id, profiles):
+    """Configure only the paths needed by already selected project profiles."""
+    from .infisical import PROJECT_ENROLLMENT, PROFILE_FOLDERS, FOLDER, connection_only, validate_enrollment, binding_write_lock
+    path = state / BINDINGS
+    raw, data = raw_config(path, 65536)
+    connection = data.get(ENROLLMENT)
+    if not connection_only(connection):
+        return
+    if project in data:
+        return  # Existing bindings are verified, never implicitly replaced.
+    scoped = data.get(PROJECT_ENROLLMENT, {})
+    existing = scoped.get(project, {})
+    paths = {PROFILE_FOLDERS[profile] for profile in profiles if profile in PROFILE_FOLDERS}
+    if not paths:
+        raise ValueError("INFISICAL_PROFILE_REQUIRED")
+    if (existing.get("repository_id") == repository_id and paths <= set(existing)
+            and all(existing.get(key) == value for key, value in connection.items())):
+        return
+    print("Infisical: dev, staging o prod según los permisos concedidos en Infisical y Project OS.")
+    environment = infisical_field("Entorno dev/staging/prod", lambda v: v in {"dev", "staging", "prod"},
+                                      default=existing.get("environment", ""))
+    policy = {**connection, "environment": environment, "creator": connection["reader"],
+              "repository_id": repository_id}
+    for key in sorted(paths):
+        other = next((policy[k] for k in ("public_path", "private_path") if k in policy), None)
+        def valid(value):
+            if not FOLDER.fullmatch(value) or len(value) > 256 or value == "/":
+                return False
+            return not other or not ((value.casefold() + "/").startswith(other.casefold() + "/")
+                                     or (other.casefold() + "/").startswith(value.casefold() + "/"))
+        policy[key] = infisical_field("Carpeta " + ("pública" if key == "public_path" else "privada") +
+                                      " del entorno (ruta no raíz, sin solapamiento)", valid, default=existing.get(key, ""))
+    if "public_path" in policy:
+        policy["writer"] = connection["reader"]
+    validate_enrollment(policy, scoped=True)
+    with binding_write_lock(state):
+        data[PROJECT_ENROLLMENT] = {**scoped, project: policy}
+        write_private(path, raw, data)
 
 
 def local_policy(root, *, owner_observation=False):
@@ -652,6 +840,62 @@ def observe_jobs(root, *, job=None, filters=None):
     return list_authorized(jobs, actor, access, check, **filters)
 
 
+def rebind_infisical(state, project, bindings, check, scope):
+    """Verifica la identidad nueva sobre el mismo recurso; no amplía grants."""
+    from .infisical import (InfisicalError, PATH_FIELDS, PROJECT_ENROLLMENT,
+                            binding_write_lock, connection_only, same_connection, validate_binding)
+    previous = bindings.bindings[project]
+    connection = bindings.enrollment
+    if not connection_only(connection) or same_connection(connection, previous):
+        return False
+    if ("project_id" not in previous or previous["region"] != connection["region"]
+            or previous["organization_id"] != connection["organization_id"]):
+        raise InfisicalError("INFISICAL_RESOURCE_REQUIRES_EXPLICIT_ENROLLMENT")
+    check()
+    repository_id, profiles = scope(set(previous["profiles"]), verify=True)
+    if repository_id != previous.get("repository_id") or not profiles:
+        raise InfisicalError("INFISICAL_BINDING_CHANGED")
+    path = state / BINDINGS
+    raw, data = raw_config(path, 65536)
+    if data.get(project) != previous or data.get(ENROLLMENT) != connection:
+        raise InfisicalError("INFISICAL_BINDING_CHANGED")
+    updated = {**previous, **connection}
+    if "writer" in previous:
+        updated["writer"] = connection["reader"]
+    validate_binding(updated)
+    credential = reader_credential(state, connection)
+    original = private_bytes(credential, 8192)
+
+    def current():
+        check()
+        if (raw_config(path, 65536)[0] != raw or private_bytes(credential, 8192) != original
+                or scope(set(previous["profiles"]), verify=False) != (repository_id, profiles)):
+            raise InfisicalError("INFISICAL_BINDING_CHANGED")
+
+    with InfisicalClient(updated, credential, current) as client:
+        details = client.project_details()
+        client.verify_folders(details)
+        for key in PATH_FIELDS:
+            if key in updated:
+                client.secrets(details[0], updated[key])
+        if client.project_details() != details:
+            raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
+    with binding_write_lock(state):
+        current()
+        if scope(set(previous["profiles"]), verify=True) != (repository_id, profiles):
+            raise InfisicalError("INFISICAL_AUTHORIZATION_REVOKED")
+        current()
+        data[project] = updated
+        scoped = data.get(PROJECT_ENROLLMENT, {})
+        if project in scoped:
+            policy = scoped[project]
+            if policy.get("repository_id") == repository_id and policy.get("organization_id") == connection["organization_id"]:
+                scoped[project] = {**policy, **connection, "creator": connection["reader"]}
+                if "writer" in policy:
+                    scoped[project]["writer"] = connection["reader"]
+        return write_private(path, raw, data)
+
+
 def apply_infisical(root, project, *, create):
     """Reuse the existing reserved-resource reconciler and live local grants."""
     from .infisical import CREATE, ENROLL
@@ -683,6 +927,19 @@ def apply_infisical(root, project, *, create):
                 return policy.enrollment_scope(actor, project, eligible, verify=verify)
 
             check()
+            from .infisical import PROFILE_FOLDERS, connection_only
+            if connection_only(bindings.enrollment) and project not in bindings.bindings:
+                repo_id, profiles = scope(set(PROFILE_FOLDERS), verify=True)
+                select_infisical_scope(verifier.state_dir, project, repo_id, profiles)
+                bindings = policy.infisical
+            if not create and project in bindings.bindings:
+                from .infisical import same_connection
+                if not same_connection(bindings.enrollment, bindings.bindings[project]):
+                    if input("Verificar y actualizar la identidad del mismo recurso Infisical (sí/N): ").strip().casefold() not in {"sí", "si"}:
+                        print("Cancelado.")
+                        raise SystemExit(2)
+                    rebind_infisical(verifier.state_dir, project, bindings, check, scope)
+                    bindings = policy.infisical
             handler = bindings.create if create else bindings.enroll
             result = handler(project, check, scope=scope)
             check()
@@ -727,7 +984,8 @@ def local_status(root):
     except (OSError, ValueError, TypeError):
         grants, grants_readable = {}, False
     try:
-        cfg = resend_config(state)
+        _, cfg = raw_config(state / "resend.json", 16384, missing=True)
+        cfg = validate_config(cfg, allow_disconnected=True) if cfg else None
     except (OSError, ValueError):
         cfg = None
     try:
@@ -739,24 +997,20 @@ def local_status(root):
         _, drive = raw_config(state / "drive-delivery/binding.json", 16384, missing=True)
     except (OSError, ValueError):
         drive = {}
-    reader = root / "github-context-gh"
-    reader_state = "Sin configurar"
-    if os.path.lexists(reader):
-        try:
-            private_directory(reader)
-            reader_state = "Configuración presente · sesión no verificada"
-        except (OSError, ValueError):
-            reader_state = "No verificado"
+    try:
+        _, drive_credential = raw_config(state / "drive-delivery/credentials.json", 16384, missing=True)
+        drive_connected = bool(drive_credential.get("refresh_token") and drive_credential.get("client_secret"))
+    except (OSError, ValueError):
+        drive_connected = False
     result.update(
-        github_reader=reader_state,
         consent={name: marker_present(state / filename) for name, filename in
                  {**INSTANCE_FLAGS, "github": FLAG, "admin": MANIFEST}.items()},
         infisical={"policy": bool(bindings and bindings.enrollment), "reader_configured": bool(reader_ok),
                    "unverified": bindings is None and os.path.lexists(state / BINDINGS)},
-        resend={"configured": cfg is not None, "unverified": cfg is None and os.path.lexists(state / "resend.json"),
+        resend={"configured": bool(cfg and cfg["api_key"]), "disconnected": bool(cfg and not cfg["api_key"]), "unverified": cfg is None and os.path.lexists(state / "resend.json"),
                 "installation_scope": sum("installation" in values for values in cfg["recipients"].values()) if cfg else 0},
         drive={"configured": drive.get("state") == "READY",
-               "credential_present": (state / "drive-delivery/credentials.json").is_file(),
+               "credential_present": drive_connected,
                "unverified": not drive and os.path.lexists(state / "drive-delivery/binding.json")},
         projects={alias: {"repository": entry["repository"], "repository_id": entry["repository_id"],
                           "config": entry["config"], "grants": grants.get(alias, []),
@@ -836,6 +1090,7 @@ def main():
     verify = commands.add_parser("verify-project")
     verify.add_argument("alias")
     commands.add_parser("verify-drive")
+    commands.add_parser("verify-infisical")
     commands.add_parser("update-info")
     update = commands.add_parser("update-apply")
     update.add_argument("expected")
@@ -862,7 +1117,9 @@ def main():
     mail.add_argument("mode", choices=("enable", "revoke", "configure", "revoke-all"))
     mail.add_argument("--expected-count", type=int)
     commands.add_parser("infisical")
-    commands.add_parser("github-reader")
+    commands.add_parser("bridge-edit")
+    disconnect = commands.add_parser("disconnect-provider")
+    disconnect.add_argument("provider", choices=("infisical", "resend", "drive"))
     commands.add_parser("codex-toolchain")
     infisical_project = commands.add_parser("infisical-project")
     infisical_project.add_argument("alias")
@@ -871,7 +1128,7 @@ def main():
     os.umask(0o077)
     root, action = args.root, args.command
     try:
-        prepared = {"identity", "jobs", "verify-project", "verify-drive", "update-info", "update-apply"}
+        prepared = {"identity", "jobs", "verify-project", "verify-drive", "verify-infisical", "update-info", "update-apply"}
         if action in prepared:
             prepared_unit(root)
         if action == "capabilities":
@@ -899,6 +1156,9 @@ def main():
             verify_drive(root / "state")
             print(json.dumps({"verified": True}))
             return
+        if action == "verify-infisical":
+            print(json.dumps(verify_infisical(root)))
+            return
         if not (sys.stdin.isatty() and sys.stdout.isatty()) or os.getuid() == 0:
             raise PermissionError("LOCAL_INTERACTIVE_OWNER_REQUIRED")
         if input("Confirma la operación local solicitada (" + action + "). Escribe sí para continuar: ").strip().casefold() not in {"sí", "si"}:
@@ -910,7 +1170,7 @@ def main():
             controller = Maintenance(root, Path(sys.executable).parents[3])
             key = "tui-" + args.expected + "-" + args.target + "-" + str(args.run_id)
             req = request("update", args.expected, args.target, args.wheel, args.run_id, request_id(key))
-            approved_main(req, root / "github-context-gh")
+            approved_main(req)
             def authorize():
                 prepared_unit(root)
                 require_no_installation(Path(sys.executable))
@@ -943,10 +1203,12 @@ def main():
         elif action == "resend":
             changed = configure_resend(root, args.project, enabled, configure_only=args.mode == "configure",
                                        revoke_all=args.mode == "revoke-all", expected_count=args.expected_count)
+        elif action == "disconnect-provider":
+            changed = disconnect_provider(root, args.provider)
+        elif action == "bridge-edit":
+            changed = edit_bridge(root)
         elif action == "codex-toolchain":
             changed = configure_codex_toolchain(root)
-        elif action == "github-reader":
-            changed = configure_github_reader(root)
         elif action == "infisical-project":
             apply_infisical(root, args.alias, create=args.operation == "create")
             return

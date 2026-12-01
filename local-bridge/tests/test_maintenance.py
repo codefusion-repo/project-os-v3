@@ -36,6 +36,8 @@ class MaintenanceTests(unittest.TestCase):
         m.save(self.service.venv / m.RECEIPT, PREVIOUS)
         for name in (m.FLAG, m.FLAGS[0], m.FLAGS[2]):
             (self.service.state / name).touch(mode=0o600)
+        self.enterContext(patch.object(m, "native_session_stamp", return_value=("fixture",)))
+        self.enterContext(patch.object(m, "native_account", return_value=(123, "fixture")))
         self.authorize = Mock()
         self.launch = patch.object(self.service, "launch").start()
         self.addCleanup(patch.stopall)

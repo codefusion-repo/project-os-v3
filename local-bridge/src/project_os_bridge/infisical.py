@@ -82,13 +82,33 @@ def valid_names(names, pattern):
 
 SCOPE_FIELDS = frozenset({"region", "organization_id", "organization_slug", "reader", "environment"})
 PATH_FIELDS = ("public_path", "private_path")
+CONNECTION_FIELDS = SCOPE_FIELDS - {"environment"}
+
+
+def connection_only(data):
+    return isinstance(data, dict) and set(data) == CONNECTION_FIELDS
+
+
+def validate_connection(data):
+    if (not connection_only(data) or not isinstance(data["region"], str) or data["region"] not in HOSTS
+            or not matches(UUID, data["organization_id"]) or not matches(SLUG, data["organization_slug"])
+            or not matches(SLUG, data["reader"])):
+        raise ValueError("INFISICAL_CONNECTION_INVALID")
+    return data
+
+
+def same_connection(connection, scope):
+    # Existing technical policies remain readable; a new connection never
+    # silently inherits authority from a different identity or organization.
+    return not connection_only(connection) or all(scope.get(key) == connection[key] for key in CONNECTION_FIELDS)
+
 
 
 def validate_scope(data):
     paths = [data[key] for key in PATH_FIELDS if key in data]
     if (not isinstance(data["region"], str) or data["region"] not in HOSTS
             or not matches(UUID, data["organization_id"]) or not matches(SLUG, data["organization_slug"])
-            or data["environment"] not in ("dev", "staging")
+            or data["environment"] not in ("dev", "staging", "prod")
             or not all(matches(SLUG, data[key]) for key in ("reader", "writer", "creator") if key in data)
             or any(not matches(FOLDER, path) or len(path) > 256 for path in paths)
             or len(set(paths)) != len(paths) or data.get("public_path") == "/"):
@@ -177,7 +197,7 @@ def reader_scopes(root):
     for name, binding in data.items():
         try:
             if name == ENROLLMENT:
-                validate_enrollment(binding)
+                (validate_connection if connection_only(binding) else validate_enrollment)(binding)
             elif matches(PROJECT, name):
                 validate_binding(binding)
                 if "project_id" not in binding:
@@ -186,13 +206,14 @@ def reader_scopes(root):
                 continue
         except (ValueError, TypeError, KeyError):
             continue
-        scopes.append(binding)
+        if same_connection(data.get(ENROLLMENT), binding):
+            scopes.append(binding)
     return scopes
 
 
 def resource_reader(root, resource, *, approved_scopes=None):
     scopes = [scope for scope in (reader_scopes(root) if approved_scopes is None else approved_scopes)
-              if scope["environment"] == resource["environment"]
+              if scope.get("environment") == resource["environment"]
               and resource["path"] in (scope.get(key) for key in PATH_FIELDS)
               and scope.get("project_id", resource["project_id"]) == resource["project_id"]]
     exact = [scope for scope in scopes if "project_id" in scope]
@@ -626,8 +647,9 @@ class InfisicalBindings:
         self.allow_missing = allow_missing
         self.use_projects = frozenset(project for project, ops in initial_grants.items() if USE in ops)
         self.bindings = self.read()
-        self.enrollment = (validate_enrollment(self.bindings.pop(ENROLLMENT))
-                           if ENROLLMENT in self.bindings else None)
+        self.enrollment = self.bindings.pop(ENROLLMENT, None)
+        if self.enrollment is not None:
+            (validate_connection if connection_only(self.enrollment) else validate_enrollment)(self.enrollment)
         self.project_enrollment = self.bindings.pop(PROJECT_ENROLLMENT, {})
         if (not isinstance(self.project_enrollment, dict)
                 or any(not PROJECT.fullmatch(alias) for alias in self.project_enrollment)):
@@ -657,7 +679,9 @@ class InfisicalBindings:
 
     def check_binding(self, project):
         binding = self.bindings.get(project)
-        if self.read().get(project) != binding:
+        live = self.read()
+        if (live.get(project) != binding or live.get(ENROLLMENT) != self.enrollment
+                or (binding is not None and not same_connection(self.enrollment, binding))):
             raise InfisicalError("INFISICAL_BINDING_CHANGED")
         if binding is not None and (self.entries is not None or "repository_id" in binding):
             entry = (self.entries or {}).get(project)
@@ -680,12 +704,31 @@ class InfisicalBindings:
     def connection(self, data, current, role):
         if role not in data:
             raise InfisicalError("INFISICAL_IDENTITY_NOT_ENROLLED")
-        return InfisicalClient(data, self.identities / (data[role] + ".json"), current, transport=self.transport)
+        if not same_connection(self.enrollment, data) or (connection_only(self.enrollment) and data[role] != self.enrollment["reader"]):
+            raise InfisicalError("INFISICAL_IDENTITY_CHANGED")
+        credential = self.identities / (data[role] + ".json")
+        try:
+            original = _private_bytes(credential, 8192)
+        except (OSError, ValueError):
+            raise InfisicalError("INFISICAL_CREDENTIAL_UNAVAILABLE") from None
+
+        def check():
+            current()
+            try:
+                observed = _private_bytes(credential, 8192)
+            except (OSError, ValueError):
+                raise InfisicalError("INFISICAL_CREDENTIAL_UNAVAILABLE") from None
+            if observed != original:
+                raise InfisicalError("INFISICAL_CREDENTIAL_CHANGED")
+
+        return InfisicalClient(data, credential, check, transport=self.transport)
 
     def enrollment_policy(self, project):
         if project not in self.project_enrollment:
-            return self.enrollment
+            return None if connection_only(self.enrollment) else self.enrollment
         policy = self.project_enrollment[project]
+        if not same_connection(self.enrollment, policy):
+            raise InfisicalError("INFISICAL_IDENTITY_CHANGED")
         if self.entries is not None:
             entry = self.entries.get(project)
             repo_id = policy.get("repository_id", self.bindings.get(project, {}).get("repository_id"))
@@ -722,8 +765,8 @@ class InfisicalBindings:
             check()
             live = self.read()
             scoped = live.get(PROJECT_ENROLLMENT, {})
-            if (not isinstance(scoped, dict) or scoped.get(project, live.get(ENROLLMENT)) != policy
-                    or project in live):
+            if (not isinstance(scoped, dict) or live.get(ENROLLMENT) != self.enrollment
+                    or scoped.get(project, live.get(ENROLLMENT)) != policy or project in live):
                 raise InfisicalError("INFISICAL_BINDING_CHANGED")
             if scope(eligible, verify=verify) != (repository_id, profiles):
                 raise InfisicalError("INFISICAL_AUTHORIZATION_REVOKED")

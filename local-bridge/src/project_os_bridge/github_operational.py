@@ -15,7 +15,6 @@ from .workos_auth import private_directory, private_file
 
 FLAG = "allow-github-context"
 PROJECT_CONFIG = ".project-os/config.json"
-CONFIG_DIR = "github-context-gh"
 AUDIT_NAME = "github-context-audit.jsonl"
 MAX_BINDING = 64 * 1024
 MAX_AUDIT = 1024 * 1024
@@ -159,7 +158,6 @@ class MultiProjectContext:
         self.verifier = verifier
         self.state = verifier.state_dir
         self.runtime = self.state.parent / "service" / "runtime.json"
-        self.config_dir = self.state.parent / CONFIG_DIR
         registry_entries(self.runtime)
         self.audit = GitHubContextAudit(self.state)
 
@@ -177,8 +175,6 @@ class MultiProjectContext:
             binding = (project, entry["repository"], entry["repository_id"])
             if read_project_binding(path) != binding:
                 raise PermissionError("DENIED")
-            private_directory(self.config_dir)
-            identity = self.config_dir.stat()
         except (OSError, ValueError, TypeError):
             raise PermissionError("DENIED") from None
 
@@ -186,17 +182,14 @@ class MultiProjectContext:
             if (principal, requested_project, repository) != (actor, project, binding[1]):
                 return False
             try:
-                private_directory(self.config_dir)
-                current = self.config_dir.stat()
                 return (self.verifier.enabled() and _private_bytes(self.state / FLAG, 0) == b""
-                        and (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino)
                         and registry_entries(self.runtime).get(project) == entry
                         and read_project_binding(path) == binding)
             except (OSError, ValueError, TypeError):
                 return False
 
         reader = GitHubReader(Policy([(actor, "github_read", project)]), {project: binding[1]},
-                              self.config_dir, repository_ids={project: binding[2]})
+                              repository_ids={project: binding[2]})
         return GitHubContext(reader, authorize, audit=self.audit), path
 
     def available(self, actor):
@@ -250,23 +243,16 @@ def load_operational_provider(verifier, *, supervised, project_config=None, mult
 
     project, repo, repo_id = read_binding()
     actor = verifier.subject
-    config_dir = state.parent / CONFIG_DIR
-    private_directory(config_dir)
-    initial_dir = config_dir.stat()
 
     def authorize(principal, requested_project, repository):
         if (principal, requested_project, repository) != (actor, project, repo):
             return False
         try:
-            private_directory(config_dir)
-            current_dir = config_dir.stat()
-            return (verifier.enabled() and (current_dir.st_dev, current_dir.st_ino) ==
-                    (initial_dir.st_dev, initial_dir.st_ino)
-                    and _private_bytes(flag, 0) == b""
+            return (verifier.enabled() and _private_bytes(flag, 0) == b""
                     and read_binding() == (project, repo, repo_id))
         except (OSError, ValueError):
             return False
 
     reader = GitHubReader(Policy([(actor, "github_read", project)]), {project: repo},
-                          config_dir, repository_ids={project: repo_id})
+                          repository_ids={project: repo_id})
     return GitHubContext(reader, authorize, audit=GitHubContextAudit(state))

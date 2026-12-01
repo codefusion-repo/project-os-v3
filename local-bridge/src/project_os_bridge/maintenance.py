@@ -71,10 +71,13 @@ PENDING_EFFECT = """j.workflow='remote_wsl_enrollment'
 # Host Python -I runs this installed script outside the venv interpreter.
 # Load only the fixed sibling stdlib module; do not change sys.path.
 if __package__:
-    from .github_transport import gh_request
+    from .github_transport import gh_request, native_account, native_session_stamp
 else:
     from runpy import run_path
-    gh_request = run_path(str(Path(__file__).with_name("github_transport.py")))["gh_request"]
+    transport = run_path(str(Path(__file__).with_name("github_transport.py")))
+    gh_request = transport["gh_request"]
+    native_account = transport["native_account"]
+    native_session_stamp = transport["native_session_stamp"]
 
 
 class CommandFailure(RuntimeError):
@@ -381,7 +384,9 @@ def approved_wheel(req, run, config_dir):
         raise ValueError("Unapproved wheel digest")
 
 
-def approved_main(req, config_dir):
+def approved_main(req, config_dir=None):
+    stamp = native_session_stamp() if config_dir is None else None
+    account = native_account() if config_dir is None else None
     sha = req["target_sha"]
     with diagnostic_step("github_run"):
         run = api("/actions/runs/" + str(req["ci_run_id"]), config_dir)
@@ -418,6 +423,8 @@ def approved_main(req, config_dir):
     with diagnostic_step("github_main"):
         if api("/git/ref/heads/main", config_dir)["object"]["sha"] != sha:
             raise ValueError("Target is not current main")
+    if config_dir is None and (native_account() != account or native_session_stamp() != stamp):
+        raise PermissionError("GH_SESSION_CHANGED")
 
 
 class Maintenance:
@@ -595,7 +602,7 @@ class Maintenance:
     def update_info(self):
         """Read canonical main and reuse the existing maintenance evidence gate."""
         current = receipt(self.venv)["sha"]
-        config = self.root / "github-context-gh"
+        config = None
         target = api("/git/ref/heads/main", config)["object"]["sha"]
         if not SHA.fullmatch(target):
             raise ValueError("Invalid main SHA")
@@ -710,7 +717,7 @@ class Maintenance:
                 raise ValueError("Fixture profile")
         target = req["target_sha"]
         if req["action"] == "update":
-            approved_main(req, self.root / "github-context-gh")
+            approved_main(req)
             with diagnostic_step("git_fetch"):
                 git(self.kit, "fetch", "--no-tags", "--no-recurse-submodules", ORIGIN, "refs/heads/main")
                 if git(self.kit, "rev-parse", "FETCH_HEAD") != target:

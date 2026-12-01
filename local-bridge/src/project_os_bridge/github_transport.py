@@ -4,6 +4,8 @@ import os
 import re
 import subprocess
 import threading
+import stat
+from pathlib import Path
 
 
 def _unique(pairs):
@@ -62,18 +64,57 @@ def _http_result(raw, exit_code, *, strict=False):
 
 
 
+def native_config_dir():
+    """Resolve the owner-local gh configuration, never a remote caller path."""
+    return Path(os.environ.get("GH_CONFIG_DIR") or
+                (Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "gh"))
+
+
+def native_session_stamp():
+    directory = native_config_dir()
+    if not directory.is_absolute() or directory.resolve(strict=True) != directory:
+        raise PermissionError("GH_CONFIG_UNAVAILABLE")
+    info = directory.stat()
+    hosts = (directory / "hosts.yml").lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+            or not stat.S_ISREG(hosts.st_mode) or hosts.st_uid != os.getuid()
+            or hosts.st_nlink != 1 or hosts.st_mode & 0o077):
+        raise PermissionError("GH_CONFIG_UNAVAILABLE")
+    return (directory, info.st_dev, info.st_ino, hosts.st_dev, hosts.st_ino,
+            hosts.st_size, hosts.st_mtime_ns, hosts.st_ctime_ns)
+
+
+def native_account():
+    """Confirm the active native account without extracting its token."""
+    result = gh_request(None, "user", strict=True)
+    data = result.get("data")
+    if (result.get("complete") is not True or not isinstance(data, dict)
+            or type(data.get("id")) is not int or data["id"] <= 0
+            or not isinstance(data.get("login"), str) or not data["login"]):
+        raise PermissionError("GH_AUTH_REQUIRED")
+    return data["id"], data["login"]
+
+
 def gh_request(config_dir, endpoint, *, strict=False):
-    # Same dedicated CLI profile for both context reads and canonical maintenance.
-    # Never inherit personal tokens, proxy/debug settings or Git configuration.
+    # None selects the same owner-local configuration as the native CLI.
+    # Explicit paths remain available to existing isolated test fixtures.
+    # Never inherit tokens, proxy/debug settings or Git configuration.
+    native = config_dir is None
+    try:
+        stamp = native_session_stamp() if native else None
+        if native:
+            config_dir = stamp[0]
+    except (OSError, ValueError):
+        return {"complete": False, "error": "GH_CONFIG_UNAVAILABLE"}
     try:
         if not config_dir.is_absolute() or config_dir.resolve(strict=True) != config_dir:
-            raise ValueError("Dedicated canonical gh config required")
+            raise ValueError("Canonical gh config required")
         info = config_dir.stat()
         if not config_dir.is_dir() or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise PermissionError("Private gh config required")
     except (OSError, ValueError):
         return {"complete": False, "error": "GH_CONFIG_UNAVAILABLE"}
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(config_dir),
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(Path.home() if native else config_dir),
            "GH_CONFIG_DIR": str(config_dir), "GH_PROMPT_DISABLED": "1",
            "GH_HOST": "github.com", "NO_COLOR": "1", "GH_NO_UPDATE_NOTIFIER": "1"}
     limit = 2 * 1024 * 1024 if strict else 1_048_576
@@ -95,6 +136,8 @@ def gh_request(config_dir, endpoint, *, strict=False):
                 exit_code = proc.wait()
             finally:
                 timer.cancel()
+        if native and native_session_stamp() != stamp:
+            return {"complete": False, "error": "GH_SESSION_CHANGED"}
         return _http_result(raw, exit_code, strict=strict)
     except (OSError, ValueError):
         return {"complete": False, "error": "GH_UNAVAILABLE_OR_INVALID_JSON"}

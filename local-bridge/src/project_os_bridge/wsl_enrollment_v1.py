@@ -13,7 +13,7 @@ import sys
 
 from .core import Policy
 from .github import GitHubReadError, GitHubReader
-from .github_operational import CONFIG_DIR, FLAG, read_project_binding, registry_entries
+from .github_operational import FLAG, read_project_binding, registry_entries
 from .infisical import ENROLL, ENROLLMENT, MAX_BINDINGS, PROJECT_ENROLLMENT, READ, InfisicalError
 from .lifecycle import exclusive_lifecycle
 from .maintenance import command, private_bytes, unique
@@ -89,8 +89,12 @@ def repository(admin, actor, project, plan, check):
         reader_check()
         result["github"]["authorized"] = True
         reader = GitHubReader(Policy([(actor, "github_read", project)]), {project: binding[1]},
-                              admin.policy.root.parent / CONFIG_DIR, repository_ids={project: binding[2]})
+                              repository_ids={project: binding[2]})
+        stamp, account = reader.session_stamp(), reader.account()
         reader._verify_identity(actor, project, reader_check)
+        if reader.account() != account or reader.session_stamp() != stamp:
+            raise PermissionError("GH_SESSION_CHANGED")
+        reader_check()
         result["github"].update(verified=True, authenticated="verified_for_repository")
     except PermissionError:
         check()

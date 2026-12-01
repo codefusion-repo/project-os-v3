@@ -123,7 +123,7 @@ def main():
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--prepare-service", action="store_true",
                          help="Prepare a new private HTTPS service for an existing instance")
-    actions.add_argument("--github-repository", help="Resolve exact repository ID using the dedicated credential")
+    actions.add_argument("--github-repository", help="Resolve exact repository ID using the native GitHub session")
     actions.add_argument("--github-project", type=Path, help="Enroll the explicitly selected private project configuration")
     actions.add_argument("--github-revoke", help="Revoke one locally authorized repository")
     actions.add_argument("--remote-wsl-enable", action="store_true", help="Opt in to installation-level WSL administration")
@@ -166,7 +166,7 @@ def main():
             print("No credential, service, or opt-in changed.")
             return
         except (OSError, ValueError, RuntimeError, EOFError, KeyboardInterrupt):
-            print("PROJECT_SETUP_BLOCKED; check the existing unit, dedicated credential, binding and first-profile migration requirements.", file=sys.stderr)
+            print("PROJECT_SETUP_BLOCKED; check the existing unit, native GitHub session, binding and first-profile migration requirements.", file=sys.stderr)
             raise SystemExit(1)
     if args.prepare_service:
         from .service_setup import interactive_prepare

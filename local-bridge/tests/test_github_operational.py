@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from project_os_bridge.github import _http_result
 from project_os_bridge.github_operational import (
-    AUDIT_NAME, CONFIG_DIR, FLAG, GitHubContextAudit, load_operational_provider,
+    AUDIT_NAME, FLAG, GitHubContextAudit, load_operational_provider,
 )
 
 
@@ -19,7 +19,9 @@ class OperationalGitHubTests(unittest.TestCase):
         self.root = Path(temp.name).resolve()
         self.state = self.root / "state"
         self.state.mkdir(mode=0o700)
-        (self.root / CONFIG_DIR).mkdir(mode=0o700)
+        # Fixture account and local session observations; no live gh calls.
+        self.enterContext(patch("project_os_bridge.github.native_session_stamp", return_value=("fixture",)))
+        self.enterContext(patch("project_os_bridge.github.native_account", return_value=(123, "fixture")))
         self.verifier = SimpleNamespace(state_dir=self.state, subject="user_fixture", enabled=lambda: True)
         self.config = {"version": 2, "name": "demo", "repositories": ["example/demo"],
                        "github_context": {"project": "demo", "repository": "example/demo", "repository_id": 123}}
@@ -312,3 +314,11 @@ class OperationalGitHubTests(unittest.TestCase):
                          {"complete": False, "error": "GH_HTTP_ERROR"})
         self.assertEqual(_http_result(b'HTTP/2.0 200 OK\r\nX-Test: private\r\n\r\n{"id": 1}', 0),
                          {"complete": True, "data": {"id": 1}})
+
+
+    def test_native_account_change_discards_read(self):
+        provider = self.provider()
+        with patch.object(provider.reader, "account", side_effect=[(1, "first"), (2, "second")]), \
+                patch.object(provider.reader, "_request", side_effect=self.response):
+            with self.assertRaisesRegex(PermissionError, "GH_SESSION_CHANGED"):
+                provider.read("user_fixture", "demo", [1])

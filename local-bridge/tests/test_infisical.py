@@ -13,7 +13,7 @@ from project_os_bridge.core import Jobs
 from project_os_bridge.execution import WorkspaceWSL
 from project_os_bridge.infisical import (
     BINDINGS, CREATE, ENROLL, ENROLLMENT, FOLDERS, PROJECTS, PUBLIC_MARKER, READ, USE, WRITE,
-    InfisicalBindings, InfisicalClient, InfisicalError, creation_description, profile_marker, reservation, validate_binding,
+    InfisicalBindings, InfisicalClient, InfisicalError, creation_description, profile_marker, reservation, validate_binding, validate_enrollment,
 )
 from project_os_bridge.worker import run_pending
 from project_os_bridge.workspace_jobs import (
@@ -458,7 +458,7 @@ class InfisicalTests(unittest.TestCase):
                              ("codex-implement", PUBLIC_KEY), ("expo-typecheck", PUBLIC_KEY)):
             with self.subTest(profile=profile), self.assertRaisesRegex(ValueError, "INFISICAL_BINDING_INVALID"):
                 validate_binding({**config(), "profiles": {profile: [key]}})
-        for change in ({"region": "https://other.invalid"}, {"environment": "prod"},
+        for change in ({"region": "https://other.invalid"}, {"environment": "invalid"},
                        {"public_path": "/test"}, {"private_path": "/../other"},
                        {"reader": "../other"}, {"public_keys": [PUBLIC_KEY, PRIVATE_KEY]}):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "INFISICAL_BINDING_INVALID"):
@@ -928,3 +928,48 @@ class InfisicalTests(unittest.TestCase):
         self.assertEqual(jobs.pending_effects(), [])
         with self.assertRaises(PermissionError):
             submit("after-revoke")
+
+
+class ConnectionOnlyTests(unittest.TestCase):
+    def test_connection_is_independent_of_resource_paths(self):
+        from project_os_bridge.infisical import CONNECTION_FIELDS, validate_connection, connection_only
+        data = {key: value for key, value in enrollment_policy().items() if key in CONNECTION_FIELDS}
+        self.assertTrue(connection_only(data))
+        self.assertEqual(validate_connection(data), data)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            write_private(root / BINDINGS, {ENROLLMENT: data})
+            bindings = InfisicalBindings(root, {})
+            self.assertIsNone(bindings.enrollment_policy("demo"))
+            self.assertEqual(bindings.enrollment, data)
+
+    def test_different_connection_does_not_reuse_binding(self):
+        from project_os_bridge.infisical import CONNECTION_FIELDS, PROJECT_ENROLLMENT
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            scope = enrollment_policy()
+            connection = {key: value for key, value in scope.items() if key in CONNECTION_FIELDS}
+            connection["reader"] = "different-identity"
+            scope["repository_id"] = 123
+            write_private(root / BINDINGS, {ENROLLMENT: connection, PROJECT_ENROLLMENT: {"demo": scope}})
+            bindings = InfisicalBindings(root, {})
+            with self.assertRaisesRegex(InfisicalError, "INFISICAL_IDENTITY_CHANGED"):
+                bindings.enrollment_policy("demo")
+
+
+class ProductionEnvironmentTests(unittest.TestCase):
+    def test_production_requires_the_same_resource_and_use_grants(self):
+        binding = {**config(), "environment": "prod"}
+        self.assertEqual(validate_binding(binding), binding)
+        self.assertEqual(validate_enrollment({**enrollment_policy(), "environment": "prod"})["environment"], "prod")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            enroll(root, binding)
+            dormant = InfisicalBindings(root, {"demo": [READ]})
+            with self.assertRaisesRegex(InfisicalError, "INFISICAL_DENIED"):
+                dormant.job_values("demo", "expo-test", lambda: True)
+            from project_os_bridge.infisical import resource_reader
+            target = {"project_id": binding["project_id"], "environment": "prod", "path": binding["private_path"]}
+            self.assertIsNone(resource_reader(root, target, approved_scopes=[]))
+            self.assertIsNone(resource_reader(root, target, approved_scopes=[{**binding, "environment": "dev"}]))
+            self.assertEqual(resource_reader(root, target, approved_scopes=[binding])["environment"], "prod")

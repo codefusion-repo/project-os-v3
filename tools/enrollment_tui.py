@@ -231,21 +231,23 @@ class Enrollment:
             self.ui.progress("Comprobando " + name + "…")
             state = self.providers.native_detect(config)
             if state == "Instalado" and "verify" in config:
-                ok = self.providers.probe(list(config["verify"]), cwd=self.root)[0] == 0
-                state = ("Identidad verificada" if name == "Git" else "Sesión verificada") if ok else ("Identidad pendiente" if name == "Git" else "Sesión no verificada")
-            if name == "Git SSH" and state == "Instalado":
-                state = ("Sesión verificada" if self.providers.git_ssh_verified(
-                    lambda args: self.providers.probe(args, cwd=self.root)) else "Sesión no verificada")
+                if name == "Git":
+                    identity = self.providers.git_identity(lambda args: self.providers.probe(args, cwd=self.root))
+                    state = "Identidad configurada" if (self.providers.valid_git_name(identity[0]) and
+                                                          self.providers.valid_git_email(identity[1])) else "Identidad pendiente"
+                else:
+                    state = "Sesión verificada" if self.providers.probe(list(config["verify"]), cwd=self.root)[0] == 0 else "Sesión no verificada"
             observed[name] = state
             self.native_observations[name] = state
         observed.update({
-            "github-reader": status.get("github_reader", "Sin configurar" if not status.get("unavailable") else "No verificado"),
             "Local Bridge": self.bridge_state(status),
             "Infisical": ("Configurado" if status.get("infisical", {}).get("reader_configured")
-                          else "Pendiente" if status.get("infisical", {}).get("policy") else "Sin configurar"),
-            "Resend": "Configurado" if status.get("resend", {}).get("configured") else "Sin configurar",
+                          else "Desconectado" if status.get("infisical", {}).get("policy") else "Sin configurar"),
+            "Resend": ("Configurado" if status.get("resend", {}).get("configured") else
+                       "Desconectado" if status.get("resend", {}).get("disconnected") else "Sin configurar"),
             "Google Drive": ("Configurado" if status.get("drive", {}).get("configured")
                              and status.get("drive", {}).get("credential_present") else
+                             "Desconectado" if status.get("drive", {}).get("configured") else
                              "Pendiente" if any(status.get("drive", {}).values()) else "Sin configurar"),
         })
         for name, key in (("Infisical", "infisical"), ("Resend", "resend"), ("Google Drive", "drive")):
@@ -353,19 +355,13 @@ class Enrollment:
                 continue
 
     def integrations(self, status):
-        native = self.providers.NATIVE
-        purposes = {"Codex": "Implementación local", "Supabase": "Backend y bases de datos",
-                    "Vercel": "Infraestructura web", "ADB": "Dispositivos Android",
-                    "Local Bridge": "Acceso remoto de agentes", "Infisical": "Secretos y variables",
-                    "Resend": "Notificaciones", "Google Drive": "Entrega privada de compilaciones"}
+        catalog = self.providers.PROVIDERS
         focus = None
         while True:
             status = self.status()
             states = self.integration_states(status)
-            options = [("git", "Git y GitHub — Identidad y acceso a repositorios")]
-            options += [(name, f"{name} · {states[name]} — {purposes[name]}")
-                        for name in (*native, *self.providers.BRIDGE_PROVIDERS)
-                        if name not in {"Git", "GitHub CLI", "Git SSH"}]
+            options = [(key, f"{model['name']} · {states[model['states'][-1]]} — {model['purpose']}")
+                       for key, model in catalog.items()]
             options += [("refresh", "Actualizar observaciones"), ("back", "Volver")]
             name = self.ui.menu("Integraciones", options, focus=focus)
             if name in (None, "back"):
@@ -377,8 +373,8 @@ class Enrollment:
             try:
                 if name == "git":
                     self.github_menu()
-                elif name in native:
-                    verified = self.providers.native_setup(name, native[name], self.ui, root=self.root)
+                elif name in self.providers.NATIVE:
+                    verified = self.native_provider(name)
                     if name == "Codex" and verified:
                         if self.status().get("prepared"):
                             self.action("Entorno de Codex para el Bridge", ["codex-toolchain"], [
@@ -393,107 +389,194 @@ class Enrollment:
                             "Reutiliza la sesión local existente; no concede permisos de proyectos."])
             except (OSError, ValueError, RuntimeError, EOFError, KeyboardInterrupt):
                 self.ui.show(name, ["Operación interrumpida o bloqueada. Puedes volver a seleccionarla."])
-            finally:
-                self.native_observations.pop(name, None)
 
-    def github_menu(self):
+    def provider_menu(self, name):
+        model = self.providers.PROVIDERS[name]
         focus = None
+        verified = False
         while True:
-            states = self.integration_states(self.status())
-            choice = self.ui.menu("Git y GitHub", [
-                ("Git", "Configurar identidad Git — Nombre y correo para commits"),
-                ("GitHub CLI", "Conectar GitHub local — Cuenta y CLI; HTTPS por defecto"),
-                ("Git SSH", "Configurar SSH (opcional) — Transporte Git alternativo"),
-                ("github-reader", "Acceso restringido del Bridge — Lectura e identidad de repositorios"),
-                ("back", "Volver")], descriptions=[state_row(name, states[name])
-                    for name in ("Git", "GitHub CLI", "Git SSH", "github-reader")], focus=focus)
+            status = self.status()
+            if model.get("requires_bridge") and not status.get("prepared"):
+                self.ui.show(model["name"], ["Prepara Local Bridge para usar esta integración."])
+                return False
+            states = self.integration_states(status)
+            state = states[model["states"][-1]]
+            configured = state in {"Sesión verificada", "Configurado", "Activo", "Detenido", "Error", "Instalado"}
+            if name == "Local Bridge":
+                configured = bool(status.get("prepared"))
+            extra = list(model.get("extra", ()))
+            if name == "Local Bridge":
+                extra = [(key, label) for key, label in extra if configured and
+                         (key != "complete" or not status.get("consent", {}).get("browser"))]
+            options = ([extra.pop(0)] if extra and extra[0][0] == "complete" else [])
+            options.append(("configure", "Editar configuración" if configured else "Configurar"))
+            if state not in {"Ausente", "Incompatible"}:
+                options.append(("verify", "Verificar conexión"))
+            # Una sesión no verificada puede conservar credenciales locales.
+            disconnectable = configured or (state == "Sesión no verificada" and
+                                            (name == "git" or name in self.providers.NATIVE))
+            if model["disconnect"] and disconnectable and (name != "Local Bridge" or state == "Activo"):
+                options.append(("disconnect", "Desconectar"))
+            options += extra + [("back", "Volver")]
+            choice = self.ui.menu(model["name"], options,
+                descriptions=[state_row(key, states[key]) for key in model["states"]], focus=focus)
             if choice in (None, "back"):
-                return
+                return verified
             focus = choice
             try:
-                if choice == "github-reader":
-                    self.configure_reader()
-                else:
-                    self.providers.native_setup(choice, self.providers.NATIVE[choice], self.ui, root=self.root)
+                result = getattr(self, model["handler"])(name, choice, status, configured)
+                if choice in {"configure", "verify"}:
+                    verified = bool(result)
+                elif choice == "disconnect":
+                    verified = False
             except (OSError, ValueError, RuntimeError, EOFError, KeyboardInterrupt):
-                self.ui.show("Git y GitHub", ["Operación pendiente. Se conserva la configuración existente."])
+                self.ui.show(model["name"], ["Operación interrumpida o bloqueada. Revisa la configuración."])
             finally:
-                self.native_observations.pop(choice, None)
+                for key in model["states"]:
+                    self.native_observations.pop(key, None)
+
+    def native_provider(self, name):
+        return self.provider_menu(name)
+
+    def github_menu(self):
+        return self.provider_menu("git")
 
     def bridge_provider(self, name, status):
         if name == "Local Bridge":
-            self.bridge_setup(status)
-        elif not status.get("prepared"):
-            self.ui.show(name, ["Prepara la instancia Local Bridge para usar esta integración."])
-        elif name == "Infisical":
-            self.action("Infisical · Universal Auth", ["infisical"],
-                ["Verifica identidades existentes, o configura política dev/QA e identidades privadas de la instalación."])
-        elif name == "Resend":
-            mode = self.ui.menu("Resend · notificaciones internas", [
-                ("configure", "Configurar Resend — Reutilizar o preparar remitente y credencial"),
-                ("enable", "Autorizar destinatario — Recibir resultados de mantenimiento"),
-                ("revoke", "Revocar destinatario — Retirar sus notificaciones de mantenimiento")],
-                descriptions=[f"Scopes de instalación: {status['resend']['installation_scope']}",
-                              "ACCEPTED indica aceptación del proveedor. La recepción se comprueba en la bandeja."])
-            if mode:
-                self.action("Configurar Resend", ["resend", "installation", mode],
-                    ["Ámbito: mantenimiento de esta instalación. Los proyectos autorizan sus propios destinatarios."])
-        else:
-            self.drive(status)
+            return self.bridge_setup(status)
+        return self.provider_menu(name)
 
-    def drive(self, status):
-        if status["drive"]["configured"]:
+    def native_operation(self, name, choice, status, configured):
+        provider = self.providers.NATIVE[name]
+        if choice == "configure":
+            return self.providers.native_setup(name, provider, self.ui, root=self.root, edit=configured)
+        if choice == "verify":
+            return self.providers.native_verify(name, provider, self.ui, root=self.root)
+        return self.providers.native_disconnect(name, provider, self.ui, root=self.root)
+
+    def github_operation(self, name, choice, status, configured):
+        native = self.providers.NATIVE
+        if choice == "configure":
+            reconnect = not configured
+            if configured:
+                session = self.ui.menu("Sesión GitHub", [
+                    ("keep", "Conservar sesión actual"), ("reconnect", "Reconectar o cambiar cuenta"),
+                    ("back", "Volver")])
+                if session in (None, "back"):
+                    return False
+                reconnect = session == "reconnect"
+            if self.providers.native_setup("GitHub CLI", native["GitHub CLI"], self.ui,
+                                           root=self.root, edit=configured, reconnect=reconnect):
+                return self.providers.native_setup("Git", native["Git"], self.ui, root=self.root, edit=True)
+            return False
+        if choice == "verify":
+            connected = self.providers.native_verify("GitHub CLI", native["GitHub CLI"], self.ui, root=self.root)
+            identity = self.providers.native_verify("Git", native["Git"], self.ui, root=self.root)
+            return connected and identity
+        return self.providers.native_disconnect("GitHub CLI", native["GitHub CLI"], self.ui, root=self.root)
+
+    def infisical_operation(self, name, choice, status, configured):
+        if choice == "configure":
+            return self.action("Infisical · Universal Auth", ["infisical"], [
+                "Client ID y Client Secret ocultos. Se valida la autenticación antes de guardar.",
+                "Roles, vigencia y rotación se administran en Infisical. No se conceden permisos."])
+        if choice == "disconnect":
+            return self.disconnect_provider("Infisical", "infisical")
+        observed = self.query("verify-infisical")
+        ok = bool(observed and observed.get("authenticated"))
+        self.ui.show(name, ["Autenticación verificada; el acceso depende del recurso." if ok else
+                            "No se confirmó autenticación. Revisa región, organización e identidad."])
+        return ok
+
+    def resend_operation(self, name, choice, status, configured):
+        if choice == "disconnect":
+            return self.disconnect_provider("Resend", "resend")
+        if choice == "verify":
+            self.ui.show(name, ["Configuración local válida; no se ha realizado un envío." if configured else
+                                "Configuración local pendiente o inválida."])
+            return configured
+        return self.action("Configurar Resend", ["resend", "installation", choice], [
+            "Remitente y API Key de envío se editan juntos.",
+            "Ámbito de destinatarios: mantenimiento de esta instalación.",
+            "Guardado no prueba envío. No se modifican permisos en Resend."])
+
+    def disconnect_provider(self, title, provider):
+        return self.action("Desconectar " + title, ["disconnect-provider", provider], [
+            "Retira la credencial de acceso local, conserva recursos, permisos y demás configuración.",
+            "Detén Local Bridge y reconcilia sus Jobs antes de desconectar.",
+            "La revocación de credenciales en el proveedor se administra por separado."])
+
+    def drive_operation(self, name, choice, status, configured):
+        if choice == "disconnect":
+            return self.disconnect_provider("Google Drive", "drive")
+        if choice == "verify":
             observed = self.query("verify-drive")
-            self.ui.show("Google Drive", ["✓ Cuenta y carpeta privada verificadas." if observed
-                         else "× No se confirmó la carpeta privada. Revisa la sesión y permisos de Drive."])
-            return
+            self.ui.show(name, ["✓ Cuenta y carpeta privada verificadas." if observed else
+                                "× No se confirmó la carpeta privada. Revisa sesión y permisos."])
+            return bool(observed)
+        state = status.get("drive", {})
+        self.ui.show("Cliente OAuth de Google Drive", [
+            "Google Cloud Console: habilita Google Drive API en tu proyecto.",
+            "Google Auth Platform → Clients: crea o reutiliza un cliente Desktop app y descarga su JSON.",
+            "Transfiere el JSON de forma privada a WSL, fuera de Git, con permisos 0600 y directorio privado.",
+            "No pegues el JSON en el chat. No se necesita habilitar automount ni interop.",
+            "Se solicitará consentimiento en el navegador; solo alcance drive.file.",
+            "Para reparar una carpeta existente, usa la misma cuenta y cliente OAuth."])
         args = ["--root", str(self.instance)]
-        if not status["drive"]["credential_present"]:
-            path = self.ui.entry("Ruta del JSON OAuth Desktop privado (vacío omite)")
+        if state.get("credential_present"):
+            choice = self.ui.menu("Cliente OAuth", [("reuse", "Reutilizar cliente guardado"),
+                ("replace", "Usar JSON Desktop"), ("back", "Volver")])
+            if choice in (None, "back"):
+                return False
+            args.append("--edit")
+        else:
+            choice = "replace"
+            if state.get("configured"):
+                args.append("--edit")
+        if choice == "replace":
+            path = self.ui.entry("Ruta privada del JSON OAuth Desktop (vacío cancela)")
             if not path:
-                return
+                return False
             args.extend(["--client-json", str(self.local.path(path))])
-        if self.ui.confirm("Enrolar Google Drive", ["OAuth drive.file y carpeta privada del propietario."]):
+        if self.ui.confirm("Configurar Google Drive", [
+                "OAuth drive.file. La cuenta y carpeta existentes se verifican antes de reemplazar credenciales.",
+                "No se elimina ni comparte ninguna carpeta."]):
             python = self.providers.bridge_runtime(self.root)
             if not python or self.providers.execute([str(python), "-I", "-m", "project_os_bridge.drive_enroll", *args]):
-                self.ui.show("Google Drive", ["Enrolamiento pendiente. Reutiliza la misma instancia para retomar."])
-
-    def configure_reader(self):
-        if not self.status().get("prepared"):
-            self.ui.show("GitHub · Lectura remota", ["Prepara primero Local Bridge."])
-            return False
-        if not self.providers.ensure_reader_cli(self.ui):
-            return False
-        return self.action("GitHub · Lectura remota", ["github-reader"], [
-            "Opcional: permite consultar repositorios privados autorizados desde Browser.",
-            "Usa una credencial de solo lectura limitada a esos repositorios; no reutiliza una sesión personal con escritura.",
-            "Si ya está configurada y válida, se conserva.",
-        ])
+                self.ui.show("Google Drive", ["Enrolamiento pendiente. Revisa JSON Desktop, cuenta y permisos.",
+                                             "Retoma con la misma instancia; no se reemplaza una credencial sin verificación."])
+            else:
+                self.ui.show("Google Drive", ["Cuenta y carpeta privada verificadas."])
+                return True
+        return False
 
     def bridge_setup(self, status):
         if not status.get("prepared") and not status.get("unavailable"):
             self.prepare_bridge(status)
             return
-        focus = None
-        while True:
-            status = self.status()
-            options = []
-            if status.get("prepared"):
-                if not status.get("consent", {}).get("browser"):
-                    options.append(("complete", "Completar configuración — Autorizar Browser"))
-                options.append(("consent", "Permisos de instalación — Autorizar o revocar funciones remotas"))
-            options += [("diagnose", "Diagnóstico — Consultar estado"), ("back", "Volver")]
-            choice = self.ui.menu("Local Bridge", options, descriptions=[
-                state_row("Local Bridge", self.bridge_state(status)), self.browser_row(status)], focus=focus)
-            if choice in (None, "back"):
-                return
-            focus = choice
-            if choice == "complete":
-                self.complete_browser()
-            elif choice == "consent":
-                self.consents(status)
-            elif choice == "diagnose":
-                self.diagnostics()
+        return self.provider_menu("Local Bridge")
+
+    def bridge_operation(self, name, choice, status, configured):
+        if choice == "complete":
+            return self.complete_browser()
+        if choice == "consent":
+            return self.consents(status)
+        if choice == "verify":
+            return self.diagnostics()
+        if choice == "disconnect":
+            return self.action("Desconectar Local Bridge", ["service", "stop"], [
+                "Detiene el servicio y túnel; protege Jobs activos y conserva la configuración.",
+                "Revoca el acceso Browser desde Permisos de instalación si quieres retirar su autorización."])
+        if not configured:
+            return self.prepare_bridge(status)
+        if status["service"]["active"] not in {"inactive", "failed"}:
+            self.ui.show("Editar Local Bridge", ["Detén el servicio desde el menú principal antes de editar."])
+            return False
+        return self.action("Editar Local Bridge", ["bridge-edit"], [
+            "Edita WorkOS, túnel, clave runtime y TLS local; no inicia el servicio.",
+            "Si cambia la identidad o el túnel, revoca primero los permisos de instalación.",
+            "Si cambia el sujeto o emisor, desvincula también proyectos y revoca sus permisos.",
+            "La configuración local no prueba conectividad remota."])
 
     def complete_browser(self, *, wait_seconds=30):
         deadline = time.monotonic() + wait_seconds
@@ -684,12 +767,8 @@ class Enrollment:
                 self.ui.show("Actualización", ["La consulta está completa. Inicia el Bridge solo si deseas aplicar la actualización."])
                 return False
             preview = self.query("update-info")
-            if not preview and status.get("github_reader", "Sin configurar") == "Sin configurar":
-                self.ui.show("Acceso restringido pendiente", ["La consulta pública terminó. Aplicar requiere una credencial de lectura dedicada; puedes omitir su configuración."])
-                if self.configure_reader():
-                    preview = self.query("update-info")
             if not preview:
-                self.ui.show("Actualización", ["No se confirmó la evidencia autenticada. Revisa el acceso restringido en Git y GitHub; no se aplicó la actualización."])
+                self.ui.show("Actualización", ["No se confirmó la evidencia autenticada. Revisa la sesión HTTPS en Git y GitHub; no se aplicó la actualización."])
                 return False
             if preview["state"] == "current":
                 self.ui.show("Actualización", ["La revisión instalada coincide con main."])
@@ -893,12 +972,8 @@ class Enrollment:
             return
         ident = self.query("identity", repository)
         if type(ident) is not int or ident <= 0:
-            self.ui.show("Identidad pendiente", ["Se necesita acceso restringido GitHub para verificar la identidad del repositorio."])
-            if self.configure_reader():
-                ident = self.query("identity", repository)
-        if type(ident) is not int or ident <= 0:
-            self.ui.show("Identidad pendiente", ["Verifica acceso de lectura al repositorio con la credencial dedicada del Bridge.",
-                "Consulta Integraciones → Git y GitHub → Acceso restringido del Bridge."])
+            self.ui.show("Identidad pendiente", ["Verifica el acceso al repositorio con la sesión HTTPS de GitHub CLI.",
+                "Consulta Integraciones → Git y GitHub. No se requiere otra credencial."])
             return
         conflicts = [name for name, entry in entries.items() if entry["repository_id"] == ident]
         if conflicts:

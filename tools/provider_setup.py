@@ -17,12 +17,21 @@ MODES = ("terminal", "chatgpt", "both")
 ORIGIN = "https://github.com/codefusion-repo/project-os-v3.git"
 
 
+def native_environment(args):
+    if Path(args[0]).name != "gh":
+        return None
+    # Native gh configuration, not inherited token overrides or debug output.
+    return {key: value for key, value in os.environ.items() if key not in {
+        "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+        "GH_HOST", "GH_DEBUG", "GH_PROMPT_DISABLED"}}
+
+
 def probe(args, timeout=10, *, cwd=None):
     """Return exit status and bounded-use output; never print raw tool output."""
     try:
         result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
-                                text=True, timeout=timeout, check=False, cwd=cwd)
-        return result.returncode, result.stdout + (result.stderr if args[0] == "ssh" else "")
+                                text=True, timeout=timeout, check=False, cwd=cwd, env=native_environment(args))
+        return result.returncode, result.stdout
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return 1, ""
 
@@ -49,7 +58,7 @@ def reviewed_checkout(root, sha, run=probe):
 
 def execute(args, *, cwd=None):
     # Interactive local process: no shell, no capture or persistence of credentials.
-    return subprocess.run(args, check=False, cwd=cwd).returncode
+    return subprocess.run(args, check=False, cwd=cwd, env=native_environment(args)).returncode
 
 
 def private_setup(root, sha, run, out, ask, launch):
@@ -254,20 +263,52 @@ NATIVE = {
     "Git": {"tool": "git", "verify": ("git", "var", "GIT_AUTHOR_IDENT"),
             "install": ("sudo", "apt-get", "install", "git")},
     "GitHub CLI": {"tool": "gh", "verify": ("gh", "auth", "status", "--hostname", "github.com"),
-                   "login": ("gh", "auth", "login", "--hostname", "github.com", "--web", "--git-protocol", "https", "--skip-ssh-key"),
+                   "login": ("gh", "auth", "login", "--hostname", "github.com", "--web", "--git-protocol", "https"),
+                   "logout": ("gh", "auth", "logout", "--hostname", "github.com"),
                    "install": ("sudo", "apt-get", "install", "gh")},
-    "Git SSH": {"tool": "ssh", "version": "-V", "install": ("sudo", "apt-get", "install", "openssh-client")},
     "Codex": {"tool": "codex", "verify": ("codex", "login", "status"),
-              "login": ("codex", "login"), "package": "@openai/codex@0.172.0", "node_min": 16},
+              "login": ("codex", "login"), "logout": ("codex", "logout"), "package": "@openai/codex@0.172.0", "node_min": 16},
     "Supabase": {"tool": "supabase", "release": "supabase", "verify": ("supabase", "projects", "list"),
-                 "login": ("supabase", "login")},
+                 "login": ("supabase", "login"), "logout": ("supabase", "logout")},
     "Vercel": {"tool": "vercel", "verify": ("vercel", "whoami"),
-               "login": ("vercel", "login"), "package": "vercel@68.0.0", "node_min": 20},
+               "login": ("vercel", "login"), "logout": ("vercel", "logout"), "package": "vercel@68.0.0", "node_min": 20},
     "ADB": {"tool": "adb", "install": ("sudo", "apt-get", "install", "adb"),
             "help": "Inicia únicamente el emulador autorizado en Windows y utiliza el transporte ya configurado. La detección no concede acceso."},
 }
 
-BRIDGE_PROVIDERS = ("Local Bridge", "Infisical", "Resend", "Google Drive")
+# Descripción declarativa: referencias a secretos, nunca sus valores.
+# Las sesiones CLI y archivos privados existentes siguen siendo sus propietarios.
+PROVIDERS = {
+    "git": {"name": "Git y GitHub", "purpose": "Identidad y acceso a repositorios",
+            "states": ("Git", "GitHub CLI"), "secrets": ("sesión nativa gh",),
+            "fields": ("user.name", "user.email"), "handler": "github_operation",
+            "disconnect": True},
+    **{name: {"name": name, "purpose": purpose, "states": (name,),
+              "secrets": ("sesión nativa " + NATIVE[name]["tool"],),
+              "fields": (), "handler": "native_operation", "disconnect": True}
+       for name, purpose in (("Codex", "Implementación local"), ("Supabase", "Backend y bases de datos"),
+                             ("Vercel", "Infraestructura web"))},
+    "ADB": {"name": "ADB", "purpose": "Dispositivos Android", "states": ("ADB",),
+            "secrets": (), "fields": ("transporte TCP",), "handler": "native_operation", "disconnect": True},
+    "Local Bridge": {"name": "Local Bridge", "purpose": "Acceso remoto de agentes",
+                     "states": ("Local Bridge",), "secrets": ("runtime-key", "server-key.pem"),
+                     "fields": ("issuer", "resource", "subject"), "handler": "bridge_operation",
+                     "disconnect": True, "extra": (("complete", "Completar configuración — Autorizar Browser"),
+                                                   ("consent", "Permisos de instalación"))},
+    "Infisical": {"name": "Infisical", "purpose": "Secretos y variables", "states": ("Infisical",),
+                  "secrets": ("clientId", "clientSecret"), "fields": ("region", "organization_slug", "organization_id"),
+                  "handler": "infisical_operation", "disconnect": True, "requires_bridge": True},
+    "Resend": {"name": "Resend", "purpose": "Notificaciones", "states": ("Resend",),
+               "secrets": ("api_key",), "fields": ("from",), "handler": "resend_operation", "disconnect": True,
+               "requires_bridge": True, "extra": (("enable", "Autorizar destinatario — Mantenimiento"),
+                                                 ("revoke", "Revocar destinatario — Mantenimiento"))},
+    "Google Drive": {"name": "Google Drive", "purpose": "Entrega privada de compilaciones",
+                     "states": ("Google Drive",), "secrets": ("client_secret", "refresh_token"),
+                     "fields": ("client_id",), "handler": "drive_operation", "disconnect": True,
+                     "requires_bridge": True},
+}
+BRIDGE_PROVIDERS = tuple(name for name, provider in PROVIDERS.items()
+                         if name == "Local Bridge" or provider.get("requires_bridge"))
 
 
 def native_detect(provider, *, run=probe, which=shutil.which):
@@ -302,7 +343,6 @@ RELEASES = {
         "aarch64": ("arm64", "35f211ede3b4b6ae479cb6aaf6f323dbf56f7268dab503cf4f549b2973580402"),
     },
 }
-SSH_FINGERPRINTS = "https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints"
 
 
 def owned_directory(path, *, create=False, private=False):
@@ -319,6 +359,55 @@ def owned_directory(path, *, create=False, private=False):
                 return False
         return not private or not (info.st_mode & 0o077)
     except OSError:
+        return False
+
+
+def prepare_native_gh(ui):
+    """Protege la configuración nativa sin leer ni copiar credenciales."""
+    home = Path.home()
+    directory = Path(os.environ.get("GH_CONFIG_DIR") or
+                     (Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config")) / "gh"))
+    try:
+        if not directory.is_absolute() or directory.resolve() != directory:
+            raise PermissionError()
+        inside = directory.is_relative_to(home) and directory != home
+        if not inside and not directory.exists():
+            raise PermissionError()
+        if not directory.exists():
+            if not ui.confirm("Preparar sesión GitHub", [
+                    "Crea el directorio de configuración nativo de gh con permisos privados (0700).",
+                    "No crea otra sesión ni almacén de tokens."]):
+                return False
+            if not owned_directory(directory, create=True, private=True):
+                raise PermissionError()
+        if inside and not owned_directory(directory):
+            raise PermissionError()
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise PermissionError()
+            if info.st_mode & 0o077:
+                if not inside or not ui.confirm("Proteger sesión GitHub", [
+                        "Restringe el directorio nativo de gh a su propietario (0700).",
+                        "No cambia credenciales, cuentas ni archivos de otros proveedores."]):
+                    return False
+                os.fchmod(fd, 0o700)
+            try:
+                hosts = os.stat("hosts.yml", dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return True  # gh lo creará al iniciar sesión.
+            if (not stat.S_ISREG(hosts.st_mode) or hosts.st_uid != os.getuid()
+                    or hosts.st_nlink != 1 or hosts.st_mode & 0o077):
+                raise PermissionError()
+            return True
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        ui.show("Git y GitHub", [
+            "Configuración nativa no privada o no verificable.",
+            "Revisa GH_CONFIG_DIR/XDG_CONFIG_HOME y permisos del directorio (0700) y hosts.yml (0600).",
+            "No se copiaron ni reemplazaron credenciales."])
         return False
 
 
@@ -496,77 +585,146 @@ def install_npm_provider(provider, ui, run, launch, which):
     return True
 
 
-def public_ssh_key(path):
-    if not path.is_relative_to(Path.home()) or not owned_directory(path.parent):
+def git_identity(run):
+    values = []
+    for key in ("user.name", "user.email"):
+        code, value = run(["git", "config", "--global", "--get", key])
+        values.append(value.strip() if code == 0 else "")
+    return tuple(values)
+
+
+def valid_git_name(value):
+    return bool(value and len(value) <= 200 and all(c.isprintable() and c not in "<>" for c in value))
+
+
+def valid_git_email(value):
+    return bool(len(value) <= 254 and re.fullmatch(
+        r"[^\s@<>]+@[^\s@<>.]+(?:\.[^\s@<>.]+)+", value))
+
+
+def edit_git_identity(ui, run, launch):
+    name, email = git_identity(run)
+    code, output = run(["gh", "api", "--hostname", "github.com", "--method", "GET", "user"])
+    if code == 0:
+        try:
+            account = json.loads(output)
+            if isinstance(account, dict):
+                if not valid_git_name(name):
+                    suggestion = account.get("name") or account.get("login")
+                    if isinstance(suggestion, str) and valid_git_name(suggestion):
+                        name = suggestion
+                if not valid_git_email(email):
+                    suggestion = account.get("email")
+                    if isinstance(suggestion, str) and valid_git_email(suggestion):
+                        email = suggestion
+        except (ValueError, TypeError):
+            pass
+    while True:
+        name = ui.entry("Nombre de tu cuenta de GitHub (autor Git; vacío cancela)", default=name)
+        if not name:
+            return False
+        if valid_git_name(name):
+            break
+        ui.show("Git y GitHub", ["Introduce un nombre válido, sin caracteres de control ni < >."])
+    while True:
+        email = ui.entry("Correo de tu cuenta de GitHub (también noreply; vacío cancela)", default=email)
+        if not email:
+            return False
+        if valid_git_email(email):
+            break
+        ui.show("Git y GitHub", ["Introduce un correo válido, por ejemplo usuario@dominio.com."])
+    if not ui.confirm("Guardar identidad Git", [
+            "Se modifica user.name y user.email globales del usuario WSL.",
+            "La identidad de autor no acredita por sí sola la titularidad de la cuenta."]):
         return False
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-                return False
-            data = stream.read(8193)
-        return len(data) <= 8192 and re.fullmatch(
-            rb"(?:ssh-[a-z0-9-]+|ecdsa-[a-z0-9-]+|sk-[a-z0-9-]+@openssh\.com) [A-Za-z0-9+/]+=*"
-            rb"(?: [^\r\n]*)?\r?\n?", data) is not None
-    except OSError:
+    previous_name, previous_email = git_identity(run)
+    if launch(["git", "config", "--global", "user.name", name]):
+        ui.show("Git y GitHub", ["No se confirmó el cambio de nombre. Revisa Git y vuelve a editar."])
         return False
+    if launch(["git", "config", "--global", "user.email", email]):
+        restore = ["git", "config", "--global", "user.name", previous_name] if previous_name else [
+            "git", "config", "--global", "--unset", "user.name"]
+        restored = launch(restore) == 0
+        ui.show("Git y GitHub", ["No se guardó el correo. " + (
+            "Se restauró el nombre anterior." if restored else "Revisa la identidad antes de reintentar.")])
+        return False
+    if git_identity(run) != (name, email):
+        ui.show("Git y GitHub", ["No se pudo confirmar la identidad guardada."])
+        return False
+    ui.show("Git y GitHub", ["Identidad Git configurada. No equivale a una cuenta autenticada."])
+    return True
 
 
-def git_ssh_verified(run):
-    batch = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "git@github.com"]
-    rc, output = run(batch)
-    return rc == 1 and re.search(r"(?m)^Hi [A-Za-z0-9-]+! You've successfully authenticated", output) is not None
+def native_verify(name, provider, ui, *, root, run=None):
+    run = run or (lambda args: probe(args, cwd=root))
+    if name == "Git":
+        name_value, email = git_identity(run)
+        ok = valid_git_name(name_value) and valid_git_email(email)
+        ui.show("Git y GitHub", ["Identidad Git configurada." if ok else "Identidad pendiente o inválida."])
+        return ok
+    if name == "ADB":
+        rc, output = run(["adb", "devices"])
+        states = [line.split()[1] for line in output.splitlines()[1:] if len(line.split()) >= 2]
+        ui.show(name, ["Dispositivos activos: " + str(states.count("device")),
+                       "Offline: " + str(states.count("offline")),
+                       "Sin autorización: " + str(states.count("unauthorized"))]
+                if not rc else ["Consulta ADB fallida."])
+        return rc == 0
+    ok = run(list(provider["verify"]))[0] == 0
+    ui.show(name, ["Autenticación verificada. El acceso depende del recurso nativo." if ok else
+                   "No se confirmó la sesión. Edita la configuración y revisa la conectividad."])
+    return ok
 
 
-def setup_git_ssh(ui, run, launch, which):
-    def verified():
-        return git_ssh_verified(run)
-
-    gh = which("gh") and run(["gh", "auth", "status", "--hostname", "github.com"])[0] == 0
-    if not verified():
-        if ui.confirm("Preparar clave SSH", ["Selecciona una clave pública o genera Ed25519 localmente.",
-                                             "GitHub recibirá únicamente la clave pública tras confirmación."]):
-            default = Path.home() / ".ssh/id_ed25519.pub"
-            selected = ui.entry("Ruta de la clave pública (.pub). Vacío cancela.", default=str(default))
-            if not selected:
-                return
-            public = Path(selected).expanduser()
-            if public.suffix != ".pub" or not public.is_absolute():
-                ui.show("Git SSH", ["Selecciona un archivo de clave pública con ruta absoluta."])
-                return
-            if public == default and not os.path.lexists(public) and not os.path.lexists(public.with_suffix("")):
-                if not owned_directory(public.parent, create=True, private=True):
-                    ui.show("Git SSH", ["El directorio .ssh debe pertenecer al usuario con permisos privados."])
-                    return
-                if launch(["ssh-keygen", "-t", "ed25519", "-f", str(public.with_suffix(""))]):
-                    return
-            if not (public_ssh_key(public) and run(["ssh-keygen", "-l", "-f", str(public)])[0] == 0):
-                ui.show("Git SSH", ["Selecciona una clave pública válida del usuario."])
-                return
-            uploaded = False
-            if gh and ui.confirm("Añadir clave pública a la cuenta GitHub activa", [str(public)]):
-                uploaded = launch(["env", "GH_HOST=github.com", "gh", "ssh-key", "add", str(public)]) == 0
-            if not uploaded:
-                ui.show("Git SSH", ["Si la clave aún no está registrada, añade solo el archivo .pub en GitHub.",
-                                    "https://github.com/settings/keys"])
-        if ui.confirm("Comprobar conexión SSH interactiva", [
-            "Solo acepta la clave de host si coincide con la huella oficial de GitHub.", SSH_FINGERPRINTS,
-        ]):
-            launch(["ssh", "-T", "-o", "StrictHostKeyChecking=ask", "git@github.com"])
-    if not verified():
-        ui.show("Git SSH", ["Conexión pendiente. Comprueba la cuenta, la clave y el agente SSH del usuario.",
-                            "Puedes añadir la clave pública en GitHub o usar la sesión de GitHub CLI."])
-        return
-    if gh and run(["gh", "config", "get", "git_protocol", "--host", "github.com"])[1].strip() != "ssh":
-        if ui.confirm("Usar SSH en GitHub CLI", ["Configura el protocolo para github.com. Los remotos Git existentes se conservan."]):
-            if launch(["gh", "config", "set", "git_protocol", "ssh", "--host", "github.com"]):
-                ui.show("Git SSH", ["Conexión verificada. La preferencia de GitHub CLI quedó pendiente."])
-                return
-    ui.show("Git SSH", ["Conexión SSH a github.com verificada. El acceso al repositorio se comprueba al seleccionarlo."])
+def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
+    run = run or (lambda args: probe(args, cwd=root))
+    launch = launch or (lambda args: execute(args, cwd=root))
+    if name == "ADB":
+        if not ui.confirm("Desconectar ADB", [
+                "Desconecta los transportes TCP del servidor ADB local.",
+                "No apaga emuladores, no desconecta USB y no revoca permisos de proyectos."]):
+            return False
+        if launch(["adb", "disconnect"]):
+            ui.show(name, ["Desconexión TCP no confirmada."])
+            return False
+        return native_verify(name, provider, ui, root=root, run=run)
+    command = provider.get("logout")
+    if not command:
+        return False
+    # Comprueba la capacidad de la versión instalada sin ejecutar la desconexión.
+    if run([*(command[:3] if name == "GitHub CLI" else command), "--help"])[0]:
+        ui.show(name, ["La versión instalada no confirma soporte para desconectar."])
+        return False
+    if not ui.confirm("Desconectar " + name, [
+            "Cierra la sesión nativa mediante el proveedor. Puede requerir iniciar sesión nuevamente.",
+            "No se eliminan proyectos ni se modifican permisos del Bridge."]):
+        return False
+    if launch(list(command)):
+        ui.show(name, ["Desconexión no confirmada. Comprueba el estado antes de reintentar."])
+        return False
+    if run(list(provider["verify"]))[0] == 0:
+        ui.show(name, ["No se confirmó la desconexión. Revisa el estado en la CLI oficial."])
+        return False
+    ui.show(name, ["Logout ejecutado; ya no se verifica una sesión nativa.",
+                   "La revocación en el proveedor se administra por separado."])
+    return True
 
 
-def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shutil.which):
+def github_https_ready(run, which):
+    rc, protocol = run(["gh", "config", "get", "git_protocol", "--host", "github.com"])
+    if rc or protocol.strip() != "https":
+        return False
+    rc, helpers = run(["git", "config", "--global", "--get-all", "credential.https://github.com.helper"])
+    executable = which("gh")
+    expected = {"!gh auth git-credential"}
+    if executable:
+        expected.add("!" + executable + " auth git-credential")
+    # El valor vacío restablece los helpers anteriores; no se aceptan otros.
+    values = helpers.splitlines()
+    return rc == 0 and len(values) == 2 and values[0] == "" and values[1] in expected
+
+
+def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shutil.which, edit=False, reconnect=True):
     if run is None:
         run = lambda args: probe(args, cwd=root)
     if launch is None:
@@ -591,64 +749,53 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
     elif status != "Instalado":
         ui.show(name, ["Repara la versión en el PATH antes de autenticar."])
         return
-    if name == "Git SSH":
-        setup_git_ssh(ui, run, launch, which)
-        return
     if name == "Git":
-        if run(list(provider["verify"]))[0] != 0:
-            identity = ui.entry("Nombre para commits Git (vacío omite)")
-            email = ui.entry("Correo para commits Git (vacío omite)") if identity else ""
-            if not identity or not email or not ui.confirm("Guardar identidad Git del usuario", ["git config --global user.name / user.email"]):
-                return
-            if any(launch(["git", "config", "--global", key, value])
-                   for key, value in (("user.name", identity), ("user.email", email))):
-                ui.show(name, ["Identidad incompleta. Verifica la configuración global."])
-        ui.show(name, ["Identidad verificada." if run(list(provider["verify"]))[0] == 0
-                       else "Identidad Git pendiente."])
-        return
+        current_name, current_email = git_identity(run)
+        if edit or not (valid_git_name(current_name) and valid_git_email(current_email)):
+            return edit_git_identity(ui, run, launch)
+        return native_verify(name, provider, ui, root=root, run=run)
     if name == "ADB":
-        if ui.confirm("Consultar dispositivos ADB", ["adb devices; puede iniciar el servidor ADB local.",
-                                                       provider["help"]]):
-            rc, output = run(["adb", "devices"])
-            states = [line.split()[1] for line in output.splitlines()[1:] if len(line.split()) >= 2]
-            ui.show(name, ["Dispositivos activos: " + str(states.count("device")),
-                           "Offline: " + str(states.count("offline")),
-                           "Sin autorización: " + str(states.count("unauthorized")),
-                           "Selecciona y verifica el emulador autorizado con el contrato Android QA."
-                           ] if not rc else ["Consulta ADB fallida."])
-        return
+        if ui.confirm("Consultar dispositivos ADB", ["adb devices; puede iniciar el servidor ADB local.", provider["help"]]):
+            return native_verify(name, provider, ui, root=root, run=run)
+        return False
     verify = list(provider["verify"])
-    if run(verify)[0] != 0:
-        if not ui.confirm("Autenticar " + name, [" ".join(provider["login"]),
-                                                   "Completa el consentimiento en la CLI o navegador oficial."]):
+    initially_authenticated = run(verify)[0] == 0
+    needs_login = (edit and reconnect) or not initially_authenticated
+    if needs_login:
+        if not ui.confirm("Editar configuración" if edit else "Autenticar " + name,
+                          ["Completa el consentimiento en la CLI o navegador oficial.",
+                           "La sesión nativa puede cambiar; el proveedor puede no conservarla si falla el proceso.",
+                           "No se garantiza rollback de la sesión nativa. Verifica el resultado antes de operar."]):
             return
+        if edit and run([*(provider["login"][:3] if name == "GitHub CLI" else provider["login"]), "--help"])[0]:
+            ui.show(name, ["La versión instalada no confirma el flujo de reconexión."])
+            return False
+        if name == "GitHub CLI" and not prepare_native_gh(ui):
+            return False
         if launch(list(provider["login"])):
             ui.show(name, ["Autenticación interrumpida o fallida."])
             return
-    if run(verify)[0] == 0:
-        ui.show(name, ["Autenticación verificada. Selecciona el recurso nativo al operar.",
-                       "GitHub Connector y el lector dedicado del Bridge se autorizan por separado."
-                       ] if name == "GitHub CLI" else ["Autenticación verificada. El acceso depende del recurso nativo."])
+    authenticated = run(verify)[0] == 0 if needs_login else initially_authenticated
+    if authenticated:
+        if name == "GitHub CLI" and not prepare_native_gh(ui):
+            return False
+        if name == "GitHub CLI" and (needs_login or not github_https_ready(run, which)):
+            if not needs_login and not ui.confirm("Configurar acceso Git HTTPS", [
+                    "Reutiliza la cuenta gh ya autenticada; configura su helper global para github.com.",
+                    "No vuelve a iniciar sesión, no cambia remotos ni autor Git."]):
+                return False
+            if launch(["gh", "config", "set", "git_protocol", "https", "--host", "github.com"]) or launch(
+                    ["gh", "auth", "setup-git", "--hostname", "github.com"]):
+                ui.show(name, ["Cuenta autenticada; configuración HTTPS de Git pendiente."])
+                return False
+        ui.show(name, ["Autenticación verificada. El acceso depende del recurso nativo."])
         return True
-    else:
-        ui.show(name, ["Autenticación o consulta fallida. Revisa la sesión y conectividad del proveedor."])
+    ui.show(name, ["Autenticación o consulta fallida. Revisa la sesión y conectividad del proveedor."])
+    return False
 
 
 def codex_session(root):
     return shutil.which("codex") is not None and probe(["codex", "login", "status"], cwd=root)[0] == 0
-
-
-def ensure_reader_cli(ui, *, run=probe, launch=execute):
-    """The reader requires the system CLI, not a personal CLI session."""
-    program = Path("/usr/bin/gh")
-    if program.is_file() and run([str(program), "--version"])[0] == 0:
-        return True
-    if not ubuntu() or not ui.confirm("Instalar GitHub CLI", ["sudo apt-get install gh; no inicia sesión personal."]):
-        return False
-    if launch(["sudo", "apt-get", "install", "gh"]) or not program.is_file() or run([str(program), "--version"])[0]:
-        ui.show("GitHub · Lectura remota", ["No se confirmó la instalación de GitHub CLI."])
-        return False
-    return True
 
 
 def installed_revision(root, *, run=probe):
