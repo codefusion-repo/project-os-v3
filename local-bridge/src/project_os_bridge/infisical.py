@@ -694,6 +694,7 @@ class InfisicalBindings:
         self.live_entry = live_entry
         self.allow_missing = allow_missing
         self.use_projects = frozenset(project for project, ops in initial_grants.items() if USE in ops)
+        self.write_projects = frozenset(project for project, ops in initial_grants.items() if WRITE in ops)
         self.bindings = self.read()
         self.enrollment = self.bindings.pop(ENROLLMENT, None)
         if self.enrollment is not None:
@@ -831,7 +832,7 @@ class InfisicalBindings:
             raise InfisicalError("INFISICAL_PROFILE_UNAVAILABLE")
         paths = {PROFILE_FOLDERS[profile] for profile in profiles}
         data = {key: value for key, value in policy.items() if key not in PATH_FIELDS or key in paths}
-        if "public_path" not in data:
+        if "public_path" not in data or project not in self.write_projects:
             data.pop("writer", None)
         data["profiles"] = {profile: [] for profile in sorted(profiles)}
         if previous_scope is not None:
