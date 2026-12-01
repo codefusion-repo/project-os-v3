@@ -110,13 +110,13 @@ def run_pending(jobs: Jobs, *, enabled=lambda: True, workspace_backend=None):
                         fixture_absent = (evidence.get("cleanup_verified") is True
                                           and evidence.get("effects_reconciled", True) is True)
                         if result.get("operation") == "codex":
-                            # Only the child-owner receipt releases the local
-                            # fence; the review of agent work belongs to Browser.
-                            fixture_absent = False
-                        if (result.get("operation") == "codex" and state in {"SUCCEEDED", "FAILED"}
-                                and evidence.get("local_execution_released") is True
-                                and evidence.get("execution_id") == row["workspace"]["execution_id"]):
-                            fixture_absent = True
+                            # No launched turn, or a durable child-owner release.
+                            # Neither outcome approves the requested work.
+                            fixture_absent = (
+                                evidence.get("execution_id") == row["workspace"]["execution_id"]
+                                and (evidence.get("started") is False
+                                     and evidence.get("cleanup_verified") is True
+                                     or evidence.get("local_execution_released") is True))
                 elif row["workflow"] == "fixture_package":
                     from .workspace_fixture import run_package
                     state, result = run_package(jobs, row)
