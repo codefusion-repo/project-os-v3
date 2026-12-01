@@ -34,6 +34,9 @@ class CodexProviderTests(unittest.TestCase):
 
     def test_task_is_bounded_and_no_sensitive_prompt(self):
         self.assertEqual(validate_task(self.task), self.task)
+        task = {**self.task, "branch": "main", "target_branch": "work/review"}
+        self.assertEqual(validate_task(task), task)
+        self.assertEqual(validate_task({**task, "target_base_sha": "a" * 40})["target_base_sha"], "a" * 40)
         for change in ({"branch": "main"}, {"branch": "work/../main"}, {"target_branch": "main"}, {"issue": True},
                        {"mode": "browser"}, {"prompt": "x" * 16385},
                        {"prompt": "password: synthetic-private-value"}):
@@ -263,9 +266,12 @@ class CodexProviderTests(unittest.TestCase):
             task = {**self.task, "branch": "work/entry", "target_branch": "work/next",
                     "target_base_sha": base}
             def execute(executable, root, env, task, sha, enabled):
-                self.assertEqual(task["branch"], "work/next")
-                self.assertEqual(sha, base)
-                self.assertEqual(git("rev-parse", "HEAD"), base)
+                self.assertEqual(task["branch"], "work/entry")
+                self.assertEqual(task["target_branch"], "work/next")
+                self.assertEqual(task["target_base_sha"], base)
+                self.assertEqual(sha, entry)
+                self.assertEqual(git("rev-parse", "HEAD"), entry)
+                git("switch", "-qc", task["target_branch"], task["target_base_sha"])
                 return {"started": True, "exit_code": 0, "cleanup_verified": True}
             with patch("project_os_bridge.codex_provider.shutil.which", return_value="codex"), \
                  patch("project_os_bridge.codex_provider.probe_capacity", return_value=("available", True)), \
@@ -276,6 +282,57 @@ class CodexProviderTests(unittest.TestCase):
             self.assertTrue(result["checkout_verified"])
             self.assertEqual(result["after"]["head"], base)
             self.assertEqual(git("rev-parse", "work/entry"), entry)
+
+    def test_main_entry_delegates_new_and_existing_targets_without_prechecking(self):
+        from project_os_bridge.methodology import git as bridge_git
+        for existing in (False, True):
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", folder, *args],
+                        stderr=subprocess.DEVNULL).decode().strip()
+                git("init", "-q")
+                git("config", "user.name", "Fixture")
+                git("config", "user.email", "fixture@example.invalid")
+                git("checkout", "-qb", "main")
+                git("commit", "--allow-empty", "-qm", "base")
+                base = git("rev-parse", "HEAD")
+                target = "work/review"
+                if existing:
+                    git("switch", "-qc", target)
+                    git("commit", "--allow-empty", "-qm", "prior work")
+                    git("switch", "-q", "main")
+                task = {**self.task, "branch": "main", "target_branch": target}
+                request = {**self.request, "expected_sha": base, "codex_task": task}
+                def execute(executable, root, env, dispatched, sha, enabled):
+                    self.assertEqual(dispatched, task)
+                    self.assertEqual(sha, base)
+                    self.assertEqual(git("branch", "--show-current"), "main")
+                    self.assertEqual(git("rev-parse", "HEAD"), base)
+                    if existing:
+                        git("switch", "-q", target)
+                    else:
+                        git("switch", "-qc", target)
+                    return {"started": True, "exit_code": 0, "cleanup_verified": True,
+                            "process_group_stopped": True, "descendants_stopped": True}
+                with patch("project_os_bridge.codex_provider.git", wraps=bridge_git) as calls, \
+                     patch("project_os_bridge.codex_provider.shutil.which", return_value="codex"), \
+                     patch("project_os_bridge.codex_provider.probe_capacity", return_value=("available", True)), \
+                     patch("project_os_bridge.codex_provider.execute_turn", side_effect=execute) as turn:
+                    (root / "untracked").write_text("preserve")
+                    blocked = run_codex(root, {"PATH": "/bin"}, request, enabled=lambda: True)
+                    self.assertEqual(blocked["reason"], "CODEX_ENTRY_DIRTY")
+                    turn.assert_not_called()
+                    (root / "untracked").unlink()
+                    result = run_codex(root, {"PATH": "/bin"}, request, enabled=lambda: True)
+                    turn.assert_called_once()
+                    self.assertTrue(result["checkout_verified"])
+                    self.assertTrue(result["local_execution_released"])
+                    self.assertEqual(git("rev-parse", "main"), base)
+                    self.assertEqual(result["after"]["branch"], target)
+                    self.assertEqual(result["after"]["head"] == base, not existing)
+                    self.assertFalse(any(call.args[1] in {"switch", "for-each-ref", "show-ref", "cat-file"}
+                                         for call in calls.call_args_list))
 
     def test_turn_prompt_delegates_policy_and_preserves_job_context(self):
         from project_os_bridge.codex_provider import execute_turn
@@ -301,7 +358,7 @@ class CodexProviderTests(unittest.TestCase):
                 self.assertEqual(result["exit_code"], 0)
                 self.assertEqual(
                     captured["prompt"],
-                    "Project OS implementation task. Follow repository AGENTS.md and the verified central "
+                    "Project OS task. Follow repository AGENTS.md and the verified central "
                     "PROJECT_OS.md and terminal-agent adapter identified by the applicable methodology. "
                     "Work only in this existing checkout, entering on branch " + self.task["branch"] +
                     " starting from " + self.request["expected_sha"] +
