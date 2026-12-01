@@ -724,7 +724,7 @@ def recover_codex_job(jobs, principal, job_id, *, expected_head, expected_status
     reconcile any authorized remote actions before requesting release.
     """
     from .worker import exclusive_worker
-    from .codex_provider import checkout_state
+    from .codex_provider import checkout_state, unchanged_clean_entry
     from .methodology import git
     from .core import now
     if (type(jobs.policy) is not SupervisedWorkspacePolicy
@@ -741,6 +741,9 @@ def recover_codex_job(jobs, principal, job_id, *, expected_head, expected_status
         execution = result.get("execution") or {}
         after = execution.get("after") or {}
         task = request.get("codex_task") or {}
+        unchanged_entry = (execution.get("reason") in {"CODEX_CHECKOUT_UNCERTAIN", "CODEX_TARGET_NOT_REACHED"}
+                           and unchanged_clean_entry(execution.get("before"), after, task,
+                                                     request["expected_sha"]))
         if (request["profile"] != CODEX_PROFILE or evidence["workflow"] != "workspace_execute"
                 or evidence["state"] not in {"BLOCKED", "FAILED"}
                 or result.get("operation") != "codex" or execution.get("executor") != "codex"
@@ -749,11 +752,12 @@ def recover_codex_job(jobs, principal, job_id, *, expected_head, expected_status
                 or execution.get("cleanup_verified") is not True
                 or execution.get("process_group_stopped") is not True
                 or execution.get("descendants_stopped") is not True
-                or execution.get("checkout_verified") is not True
+                or (execution.get("checkout_verified") is not True and not unchanged_entry)
                 or execution.get("effects_reconciled") is not False
                 or after.get("head") != expected_head
                 or after.get("status_sha256") != expected_status_sha256
-                or after.get("branch") != task.get("target_branch", task.get("branch"))):
+                or (after.get("branch") != task.get("target_branch", task.get("branch"))
+                    and not unchanged_entry)):
             raise ValueError("CODEX_RECOVERY_EVIDENCE_UNAVAILABLE")
         runtime = local_runtime(jobs.probe.root, jobs.policy)
         entry, root = project_checkout(runtime, jobs.policy, principal, request["project"], expected_head)
@@ -774,8 +778,9 @@ def recover_codex_job(jobs, principal, job_id, *, expected_head, expected_status
                 raise ValueError("CODEX_RECOVERY_BUSY")
             if checkout_state(root) != after:
                 raise ValueError("CODEX_RECOVERY_CHECKOUT_CHANGED")
-            git(root, "merge-base", "--is-ancestor",
-                task.get("target_base_sha", request["expected_sha"]), expected_head)
+            if not unchanged_entry:
+                git(root, "merge-base", "--is-ancestor",
+                    task.get("target_base_sha", request["expected_sha"]), expected_head)
             current_entry, current_root = project_checkout(runtime, jobs.policy, principal,
                                                           request["project"], expected_head)
             if binding_digest(current_entry, current_root) != request["binding"]:
