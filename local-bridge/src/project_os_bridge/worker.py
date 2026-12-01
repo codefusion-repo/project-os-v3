@@ -109,16 +109,13 @@ def run_pending(jobs: Jobs, *, enabled=lambda: True, workspace_backend=None):
                         evidence = result.get("execution", {})
                         fixture_absent = (evidence.get("cleanup_verified") is True
                                           and evidence.get("effects_reconciled", True) is True)
-                        if (result.get("operation") == "codex" and state == "FAILED"
+                        if result.get("operation") == "codex":
+                            # Only the child-owner receipt releases the local
+                            # fence; the review of agent work belongs to Browser.
+                            fixture_absent = False
+                        if (result.get("operation") == "codex" and state in {"SUCCEEDED", "FAILED"}
                                 and evidence.get("local_execution_released") is True
-                                and evidence.get("process_group_stopped") is True
-                                and evidence.get("descendants_stopped") is True
-                                and evidence.get("checkout_verified") is True
-                                and evidence.get("execution_id") == row["workspace"]["execution_id"]
-                                and evidence.get("cleanup_verified") is True):
-                            # Release the local fence atomically with the FAILED
-                            # result. Remote outcome review is still required by
-                            # Browser before retrying or transferring that task.
+                                and evidence.get("execution_id") == row["workspace"]["execution_id"]):
                             fixture_absent = True
                 elif row["workflow"] == "fixture_package":
                     from .workspace_fixture import run_package
