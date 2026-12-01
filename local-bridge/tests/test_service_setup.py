@@ -43,7 +43,10 @@ class ServiceSetupTests(unittest.TestCase):
                 service=prepare_service(root,tunnel,key)
             self.assertTrue(marker.exists())
             self.assertEqual(json.loads((root/"oauth.json").read_text()),config)
-            bridge,cmd,env,tenv,context,_=commands(root)
+            with patch.dict(os.environ, {"INVOCATION_ID": "a" * 32}):
+                bridge,cmd,env,tenv,context,_=commands(root)
+            self.assertEqual(env["INVOCATION_ID"], "a" * 32)
+            self.assertNotIn("INVOCATION_ID", tenv)
             self.assertNotIn(key," ".join(bridge+cmd))
             self.assertNotIn("CONTROL_PLANE_API_KEY",env)
             self.assertEqual(tenv["CONTROL_PLANE_API_KEY"],key)
