@@ -355,7 +355,7 @@ class ProductMenu(unittest.TestCase):
 
     def test_update_reuses_approved_preview_and_existing_runner(self):
         ui = RecordingUI()
-        ui.menu = Mock(return_value="search")
+        ui.menu = Mock(side_effect=["search", "back"])
         flow = tui.Enrollment(selector, setup, ui=ui)
         flow.status = Mock(return_value={"prepared": True, "revision": "a" * 40, "service": {"active": "active", "pending_job": False}})
         flow.query = Mock(return_value={"state": "available", "expected_sha": "a" * 40,
@@ -365,6 +365,7 @@ class ProductMenu(unittest.TestCase):
             self.assertTrue(flow.update())
         self.assertEqual(flow.action.call_args.args[1], ["update-apply", "a" * 40, "b" * 40, "c" * 64, "123"])
         flow.query.return_value = {"state": "ci_pending_or_unverified"}
+        ui.menu.side_effect = ["search", "back"]
         flow.action.reset_mock()
         with patch.object(local, "canonical_json", return_value={"object": {"sha": "b" * 40}}), patch.object(local, "bootstrap_wheel", return_value="c" * 64):
             self.assertFalse(flow.update())
@@ -372,7 +373,7 @@ class ProductMenu(unittest.TestCase):
 
     def test_update_does_not_apply_changed_evidence(self):
         ui = RecordingUI()
-        ui.menu = Mock(return_value="search")
+        ui.menu = Mock(side_effect=["search", "back"])
         flow = tui.Enrollment(selector, setup, ui=ui)
         flow.status = Mock(return_value={"prepared": True, "revision": "a" * 40,
                                          "service": {"active": "active", "pending_job": False}})
@@ -381,6 +382,23 @@ class ProductMenu(unittest.TestCase):
         flow.action = Mock()
         with patch.object(local, "canonical_json", return_value={"object": {"sha": "b" * 40}}), patch.object(local, "bootstrap_wheel", return_value="c" * 64):
             self.assertFalse(flow.update())
+        flow.action.assert_not_called()
+
+    def test_update_reader_cancellation_never_applies(self):
+        ui = RecordingUI()
+        ui.menu = Mock(side_effect=["search", "back"])
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        flow.status = Mock(return_value={"prepared": True, "revision": "a" * 40,
+                                         "github_reader": "Sin configurar",
+                                         "service": {"active": "active", "pending_job": False}})
+        flow.query = Mock(return_value=None)
+        flow.configure_reader = Mock(return_value=False)
+        flow.action = Mock()
+        with patch.object(local, "canonical_json", return_value={"object": {"sha": "b" * 40}}), patch.object(
+                local, "bootstrap_wheel", return_value="c" * 64):
+            self.assertFalse(flow.update())
+        flow.configure_reader.assert_called_once()
+        flow.query.assert_called_once_with("update-info")
         flow.action.assert_not_called()
 
     def test_browser_completion_waits_and_requires_consent(self):
@@ -400,7 +418,7 @@ class ProductMenu(unittest.TestCase):
 
     def test_update_current_without_bridge_or_reader(self):
         ui = RecordingUI()
-        ui.menu = Mock(return_value="search")
+        ui.menu = Mock(side_effect=["search", "back"])
         flow = tui.Enrollment(selector, setup, ui=ui)
         flow.status = Mock(return_value={"revision": "a" * 40})
         flow.query = Mock(side_effect=AssertionError("No authenticated request for current version"))

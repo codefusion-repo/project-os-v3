@@ -509,6 +509,123 @@ class AdministrationTerminal(unittest.TestCase):
                     proc.wait(timeout=8)
                 os.close(master)
 
+    def terminal_flow(self, kit, temp, dimensions, source, steps):
+        # Exercise real key bindings and windows. Only external services are fixtures.
+        script = ("import sys\nfrom pathlib import Path\nfrom types import SimpleNamespace\n"
+                  "sys.path.insert(0," + repr(str(kit / "tools")) + ")\n"
+                  "import enrollment_tui as tui, provider_setup as p, project_local as local\n"
+                  "s=SimpleNamespace(ROOT=Path(" + repr(str(kit)) + "), project_local=local)\n"
+                  "f=tui.Enrollment(s,p)\n" + source)
+        master, slave = pty.openpty()
+        termios.tcsetwinsize(slave, dimensions)
+        proc = subprocess.Popen([sys.executable, "-c", script], stdin=slave, stdout=slave,
+                                stderr=slave, env=dict(os.environ, TERM="xterm", HOME=temp))
+        os.close(slave)
+        pending = bytearray()
+        try:
+            for marker, keys in steps:
+                marker = marker.encode()
+                deadline = time.monotonic() + 10
+                while marker not in pending:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+                        self.fail(f"Missing {marker!r}: {pending[-2048:]!r}")
+                    try:
+                        pending.extend(os.read(master, 65536))
+                    except OSError as exc:
+                        self.fail(f"Missing {marker!r}: {exc}; {pending[-2048:]!r}")
+                del pending[:pending.index(marker) + len(marker)]
+                if keys:
+                    os.write(master, keys)
+            self.assertEqual(proc.wait(timeout=8), 0)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=8)
+            os.close(master)
+
+    def test_tui_discovery_empty_selection_stays_in_discovery(self):
+        for dimensions in ((12, 40), (28, 90)):
+            with self.subTest(dimensions=dimensions), tempfile.TemporaryDirectory() as temp:
+                kit = install(Path(temp) / "kit")
+                self.terminal_flow(kit, temp, dimensions,
+                    "f.status=lambda:{}\n"
+                    "local.discover_checkouts=lambda *a,**k:([Path('/fixture/demo')],False)\n"
+                    "f.project_label=lambda *a:'Demo'\n"
+                    "f.add_projects()\n"
+                    "assert not f.known\nprint('DISCOVERY_RETURNED')\n", [
+                    ("Descubrir repositorios Git", b"\x0e\r"),
+                    ("Sin repositorios", b"\r"),
+                    ("Descubrir repositorios Git", b"\r"),
+                    ("Carpeta de trabajo o checkout", b"\r"),
+                    ("Descubrir repositorios Git", b"\x0e\r"),
+                    ("Seleccionar checkouts", b"\r"),
+                    ("Selección vacía", b"\r"),
+                    ("Descubrir repositorios Git", b"\x1b"),
+                    ("DISCOVERY_RETURNED", b""),
+                ])
+
+    def test_tui_public_update_while_stopped_never_applies(self):
+        for dimensions in ((12, 40), (28, 90)):
+            with self.subTest(dimensions=dimensions), tempfile.TemporaryDirectory() as temp:
+                kit = install(Path(temp) / "kit")
+                self.terminal_flow(kit, temp, dimensions,
+                    "f.status=lambda:{'prepared':True,'revision':'a'*40,'service':{'active':'inactive','pending_job':False}}\n"
+                    "local.canonical_json=lambda *a:{'object':{'sha':'b'*40}}\n"
+                    "local.bootstrap_wheel=lambda *a:'c'*64\n"
+                    "def forbidden(*a): raise AssertionError('Unexpected authenticated operation')\n"
+                    "f.query=f.action=forbidden\n"
+                    "assert not f.update()\nprint('UPDATE_RETURNED')\n", [
+                    ("Buscar actualizaciones", b"\r"),
+                    ("Actualización disponible", b"\r"),
+                    ("La consulta", b"\r"),
+                    ("Buscar actualizaciones", b"\x1b"),
+                    ("UPDATE_RETURNED", b""),
+                ])
+
+    def test_tui_local_monitor_reads_without_browser_and_reports_denial(self):
+        for dimensions in ((12, 40), (28, 90)):
+            with self.subTest(dimensions=dimensions), tempfile.TemporaryDirectory() as temp:
+                kit = install(Path(temp) / "kit")
+                self.terminal_flow(kit, temp, dimensions,
+                    "f.status=lambda:{'prepared':True,'consent':{'browser':False}}\n"
+                    "calls=[]\n"
+                    "def query(*args):\n"
+                    "    calls.append(args)\n"
+                    "    if args[1:2]==('--job',): return {'state':'SUCCEEDED','events':[]}\n"
+                    "    if len(calls)>3: return None\n"
+                    "    return {'jobs':[{'id':'a'*32,'state':'SUCCEEDED','elapsed_seconds':2,'project':'demo','resource':'workspace','operation':'test'}]}\n"
+                    "f.query=query\n"
+                    "f.monitor()\n"
+                    "assert len(calls)==4\nprint('MONITOR_RETURNED')\n", [
+                    ("SUCCEEDED", b"\r"),
+                    ("Evidencia de Job", b"\r"),
+                    ("SUCCEEDED", b"\x0e\r"),
+                    ("No se pudo leer", b"\r"),
+                    ("MONITOR_RETURNED", b""),
+                ])
+
+    def test_tui_browser_consent_once_and_remote_not_confirmed(self):
+        for dimensions in ((12, 40), (28, 90)):
+            with self.subTest(dimensions=dimensions), tempfile.TemporaryDirectory() as temp:
+                kit = install(Path(temp) / "kit")
+                self.terminal_flow(kit, temp, dimensions,
+                    "state={'prepared':True,'service':{'active':'active','pending_job':False},'local_https':'Verificado','consent':{'browser':False}}\n"
+                    "f.status=lambda:state\np.bridge_runtime=lambda *a:sys.executable\n"
+                    "calls=[]\ndef consent(*args):\n"
+                    "    calls.append(args[-3:])\n"
+                    "    if input('CONFIRMACION LOCAL: ')!='si': return 2\n"
+                    "    state['consent']['browser']=True\n"
+                    "    return 0\n"
+                    "p.bridge_action=consent\n"
+                    "assert f.complete_browser()\n"
+                    "assert calls==[('installation','browser','enable')]\nprint('BROWSER_RETURNED')\n", [
+                    ("CONFIRMACION LOCAL:", b"si\r"),
+                    ("Operación confirmada", b"\r"),
+                    ("Acceso Browser autorizado", b"\r"),
+                    ("BROWSER_RETURNED", b""),
+                ])
+
     def test_tui_narrow_terminal_scrolls_to_selected_description(self):
         with tempfile.TemporaryDirectory() as temp:
             kit = install(Path(temp) / "kit")

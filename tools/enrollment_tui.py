@@ -461,10 +461,10 @@ class Enrollment:
     def configure_reader(self):
         if not self.status().get("prepared"):
             self.ui.show("GitHub · Lectura remota", ["Prepara primero Local Bridge."])
-            return
+            return False
         if not self.providers.ensure_reader_cli(self.ui):
-            return
-        self.action("GitHub · Lectura remota", ["github-reader"], [
+            return False
+        return self.action("GitHub · Lectura remota", ["github-reader"], [
             "Opcional: permite consultar repositorios privados autorizados desde Browser.",
             "Usa una credencial de solo lectura limitada a esos repositorios; no reutiliza una sesión personal con escritura.",
             "Si ya está configurada y válida, se conserva.",
@@ -647,18 +647,27 @@ class Enrollment:
                         self.ui.show("Recuperación", ["Instancia existente seleccionada para esta sesión; no se modifica su estado."])
 
     def update(self):
-        status = self.status()
-        revision = status.get("revision") or self.providers.installed_revision(self.root) or "no verificado"
-        choice = self.ui.menu("Actualización", [
-            ("search", "Buscar actualizaciones — Consultar la revisión central disponible"),
-            ("back", "Volver — Regresar al menú principal")],
-            descriptions=["Runtime instalado: " + revision, "Dependencia TUI: disponible"])
-        if choice != "search":
-            return False
+        while True:
+            status = self.status()
+            revision = status.get("revision") or self.providers.installed_revision(self.root) or "no verificado"
+            choice = self.ui.menu("Actualización", [
+                ("search", "Buscar actualizaciones — Consultar la revisión central disponible"),
+                ("back", "Volver — Regresar al menú principal")],
+                descriptions=["Runtime instalado: " + revision, "Dependencia TUI: disponible"])
+            if choice != "search":
+                return False
+            if self.search_update(status, revision):
+                return True
+
+    def search_update(self, status, revision):
         self.ui.progress("Consultando main canónico…")
         current = revision if re.fullmatch(r"[0-9a-f]{40}", revision) else self.providers.installed_revision(self.root)
-        target = self.local.canonical_json("git/ref/heads/main").get("object", {}).get("sha", "")
-        if not current or not re.fullmatch(r"[0-9a-f]{40}", target):
+        try:
+            target = self.local.canonical_json("git/ref/heads/main").get("object", {}).get("sha", "")
+        except (self.local.ProjectError, AttributeError):
+            self.ui.show("Actualización pendiente", ["No se pudo consultar main canónico. Revisa el acceso a GitHub y vuelve a buscar."])
+            return False
+        if not current or not isinstance(target, str) or not re.fullmatch(r"[0-9a-f]{40}", target):
             self.ui.show("Actualización", ["No se confirmó la revisión local o remota."])
             return False
         if current == target:
@@ -675,8 +684,12 @@ class Enrollment:
                 self.ui.show("Actualización", ["La consulta está completa. Inicia el Bridge solo si deseas aplicar la actualización."])
                 return False
             preview = self.query("update-info")
+            if not preview and status.get("github_reader", "Sin configurar") == "Sin configurar":
+                self.ui.show("Acceso restringido pendiente", ["La consulta pública terminó. Aplicar requiere una credencial de lectura dedicada; puedes omitir su configuración."])
+                if self.configure_reader():
+                    preview = self.query("update-info")
             if not preview:
-                self.ui.show("Actualización", ["La aplicación exige evidencia autenticada y acceso restringido GitHub. Configúralo en Git y GitHub si falta; no se modificó la instalación."])
+                self.ui.show("Actualización", ["No se confirmó la evidencia autenticada. Revisa el acceso restringido en Git y GitHub; no se aplicó la actualización."])
                 return False
             if preview["state"] == "current":
                 self.ui.show("Actualización", ["La revisión instalada coincide con main."])
@@ -771,6 +784,20 @@ class Enrollment:
                 if not found:
                     self.ui.show("Sin repositorios", ["No hay repositorios seleccionables. Elige otra carpeta; la instalación central se administra en Actualización."])
                     continue
+                status = self.status()
+                choices = self.ui.menu("Seleccionar checkouts", [(path, self.project_label(path, status))
+                                       for path in sorted(found)], multiple=True)
+                if choices is None:
+                    continue
+                if not choices:
+                    self.ui.show("Selección vacía", ["No se incorporó ningún repositorio. Puedes volver a buscar."])
+                    continue
+                known = [(path, self.local.github_origin(path)) for path in choices]
+                names = [repo.casefold() for _, repo in known if repo]
+                if len(names) != len(set(names)):
+                    self.ui.show("Repositorios ambiguos", ["Encontré varios checkouts del mismo remoto. Selecciona uno por identidad."])
+                    continue
+                self.known.update(choices)
                 break
             value = self.ui.entry("Carpeta de trabajo o checkout", paths=True, default=str(Path.cwd()))
             if not value:
@@ -786,18 +813,6 @@ class Enrollment:
                 self.ui.show("Sin repositorios", ["No se detectaron checkouts seleccionables. La instalación central se excluye deliberadamente."])
             if truncated:
                 self.ui.show("Búsqueda acotada", ["Para encontrar más repositorios, elige una subcarpeta más específica."])
-        status = self.status()
-        choices = self.ui.menu("Seleccionar checkouts", [(path, self.project_label(path, status))
-                               for path in sorted(found)], multiple=True)
-        if not choices:
-            self.ui.show("Selección vacía", ["No se incorporó ningún repositorio. Puedes volver a buscar."])
-            return
-        self.known.update(choices)
-        known = [(path, self.local.github_origin(path)) for path in choices]
-        names = [repo.casefold() for _, repo in known if repo]
-        if len(names) != len(set(names)):
-            self.ui.show("Repositorios ambiguos", ["Encontré varios checkouts del mismo remoto. Selecciona uno por identidad."])
-            return
         for path, repo in known:
             if repo and self.ui.confirm("Incorporar " + repo, ["Conservar preferencias y reglas técnicas.",
                                "Guardar contexto local y revisar adopción, permisos y recursos."]):
@@ -879,8 +894,8 @@ class Enrollment:
         ident = self.query("identity", repository)
         if type(ident) is not int or ident <= 0:
             self.ui.show("Identidad pendiente", ["Se necesita acceso restringido GitHub para verificar la identidad del repositorio."])
-            self.configure_reader()
-            ident = self.query("identity", repository)
+            if self.configure_reader():
+                ident = self.query("identity", repository)
         if type(ident) is not int or ident <= 0:
             self.ui.show("Identidad pendiente", ["Verifica acceso de lectura al repositorio con la credencial dedicada del Bridge.",
                 "Consulta Integraciones → Git y GitHub → Acceso restringido del Bridge."])
@@ -1054,15 +1069,10 @@ class Enrollment:
             if not status.get("prepared"):
                 self.ui.show("Job Monitor", ["Prepara Local Bridge para consultar su base de Jobs."])
                 return
-            if not status.get("consent", {}).get("browser"):
-                self.ui.show("Job Monitor", ["Jobs activos observados localmente: " + str(status.get("active_jobs", "no verificado")),
-                             "La evidencia por recurso está protegida hasta autorizar Browser. No se ha consultado la lista de Jobs.",
-                             "Puedes completar la autorización en Local Bridge; no es necesaria para este resumen local."])
-                return
             result = self.query("jobs", *args)
             if result is None:
                 self.ui.show("Job Monitor", ["No se pudo leer la evidencia autorizada.",
-                             "Verifica instancia, autorización Browser y base de Jobs existente."])
+                             "Verifica la instancia privada, la base de Jobs y los permisos del recurso. Una denegación no equivale a una lista vacía."])
                 return
             rows = [(job["id"], f'{job["state"]:<12} {job["elapsed_seconds"]:>5}s  '
                      f'{job["project"] or job["resource"]}  {job["operation"]}') for job in result["jobs"]]
@@ -1073,7 +1083,7 @@ class Enrollment:
             selection = self.ui.menu("Job Monitor · solo lectura", rows + controls,
                                      descriptions=["Duración desde la creación, incluida la espera.",
                                                    "Filtros: " + (", ".join(str(v) for v in options.values() if v) or "todos"),
-                                                   f"{len(rows)} Jobs autorizados en esta página."])
+                                                   f"{len(rows)} Jobs autorizados en esta página. Los recursos sin permiso no se muestran."])
             if selection in ("back", None):
                 return
             if selection == "next":

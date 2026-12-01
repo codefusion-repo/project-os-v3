@@ -562,10 +562,28 @@ def configure_infisical(root):
             return write_private(path, raw, data)
 
 
-def local_policy(root):
+def local_policy(root, *, owner_observation=False):
     from .github_operational import read_runtime
     state = root / "state"
     verifier = load_config(root / "oauth.json", state)
+    if owner_observation:
+        # This authority is constructed only for the owner-local, read-only
+        # monitor. It has no token verifier and is never used by MCP or workers.
+        from types import SimpleNamespace
+        identity = (verifier.issuer, verifier.resource, verifier.subject)
+
+        def local_enabled():
+            try:
+                prepared_unit(root)
+                current = load_config(root / "oauth.json", state)
+                return identity == (current.issuer, current.resource, current.subject)
+            except (OSError, ValueError, RuntimeError):
+                return False
+
+        if not local_enabled():
+            raise PermissionError("LOCAL_OBSERVATION_DENIED")
+        verifier = SimpleNamespace(state_dir=state, subject=verifier.subject,
+                                   enabled=local_enabled)
     grants = [(verifier.subject, "read", "disposable")]
     runtime = root / "service/runtime.json"
     if "github_projects" not in read_runtime(runtime):
@@ -577,14 +595,14 @@ def local_policy(root):
 
 def observe_jobs(root, *, job=None, filters=None):
     from .observability import job_access, redact_delivery
-    verifier, policy = local_policy(root)
+    verifier, policy = local_policy(root, owner_observation=True)
     actor = verifier.subject
     supervised = type(policy) is SupervisedWorkspacePolicy
     jobs = Jobs(verifier.state_dir, policy, read_only=True)
 
     def check():
         if not verifier.enabled():
-            raise PermissionError("BROWSER_OPT_IN_REQUIRED")
+            raise PermissionError("LOCAL_OBSERVATION_DENIED")
 
     def access(job_id):
         check()
@@ -627,6 +645,8 @@ def observe_jobs(root, *, job=None, filters=None):
     filters = dict(filters or {})
     if filters.get("project") and supervised:
         filters["project"] = policy.canonical_project(filters["project"])
+        if not policy.current().get(filters["project"]):
+            raise PermissionError("DENIED")
     return list_authorized(jobs, actor, access, check, **filters)
 
 
