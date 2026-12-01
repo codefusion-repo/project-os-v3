@@ -421,10 +421,16 @@ class Enrollment:
                             self.ui.show("Codex", ["Sesión local verificada. Prepara Local Bridge para usar Jobs."])
                 else:
                     self.bridge_provider(name, self.status())
-                    if (name == "Local Bridge" and not status.get("prepared")
-                            and self.status().get("prepared") and self.providers.codex_session(self.root)):
-                        self.action("Entorno de Codex para el Bridge", ["codex-toolchain"], [
-                            "Reutiliza la sesión local existente; no concede permisos de proyectos."])
+                    if name == "Local Bridge" and not status.get("prepared"):
+                        prepared = self.status()
+                        if prepared.get("prepared"):
+                            with self.providers.codex_environment(prepared.get("codex_home")):
+                                if (self.providers.codex_session(self.root)
+                                        and self.providers.native_setup("Codex", self.providers.NATIVE["Codex"],
+                                            self.ui, root=self.root, reconnect=False)):
+                                    self.action("Entorno de Codex para el Bridge", ["codex-toolchain"], [
+                                        "Reutiliza la sesión local existente; no concede permisos de proyectos."])
+                            self.native_observations.pop("Codex", None)
             except (OSError, ValueError, RuntimeError, EOFError, KeyboardInterrupt):
                 self.ui.show(name, ["Operación interrumpida o bloqueada. Puedes volver a seleccionarla."])
 

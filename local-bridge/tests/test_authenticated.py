@@ -2095,17 +2095,35 @@ class AuthTests(unittest.TestCase):
         grants.write_text(json.dumps({"demo": ops}))
         binding = state / SUPERVISED_EXECUTION
         binding.touch(mode=0o600)
-        binding.write_text(json.dumps({"demo": {profile: {
+        original_binding = {"demo": {profile: {
             "toolchain": {"PATH": str(bin_dir) + ":/usr/bin:/bin"}}
-            for profile in ("codex-implement", "expo-test")}}))
+            for profile in ("codex-implement", "expo-test")}}
+        binding.write_text(json.dumps(original_binding))
+        # Connect a provider with a different native home after project registration.
+        from contextlib import nullcontext
+        from project_os_bridge import local_enrollment
+        from unittest.mock import patch
+        selected_home = root / "native-codex"
+        selected_home.mkdir(mode=0o700)
+        with patch.object(local_enrollment, "local_change", return_value=nullcontext(state)):
+            with patch.dict(os.environ, {"CODEX_HOME": str(selected_home)}), patch.object(
+                    local_enrollment.shutil, "which", return_value=str(bin_dir / "codex")):
+                self.assertTrue(local_enrollment.configure_codex_toolchain(root))
+            with patch.dict(os.environ, {"CODEX_HOME": ""}), patch.object(
+                    local_enrollment.shutil, "which", return_value=str(bin_dir / "codex")):
+                self.assertFalse(local_enrollment.configure_codex_toolchain(root))
+        saved_binding = json.loads(binding.read_text())
+        self.assertEqual(saved_binding["demo"], original_binding["demo"])
+        self.assertEqual(saved_binding["$toolchains"]["codex-implement"]["CODEX_HOME"], str(selected_home))
         npm = bin_dir / "npm"
         npm.write_text("#!" + sys.executable + "\nimport sys\nsys.exit(0)\n")
         npm.chmod(0o700)
         # Synthetic CLI exercises the actual JSONL process boundary, not account access.
         executable = bin_dir / "codex"
         executable.write_text("#!" + sys.executable + "\n" + r'''
-import json, sys, subprocess
+import json, os, sys, subprocess
 from pathlib import Path
+assert os.environ.get("CODEX_HOME") == str(Path(__file__).resolve().parent.parent / "native-codex")
 def emit(value):
     print(json.dumps(value), flush=True)
 if sys.argv[1:] == ["app-server"]:
@@ -2164,6 +2182,9 @@ else:
         base = [(SUBJECT, op, "disposable") for op in ("submit", "read", "cancel")]
         policy = load_supervised_workspace_policy(verifier, base, supervised=True, multi=True)
         backend = load_supervised_workspace_backend(policy)
+        self.assertEqual(backend.toolchains["demo:codex-implement"]["CODEX_HOME"], str(selected_home))
+        self.assertEqual(backend.toolchains["demo:codex-implement"]["PATH"], str(bin_dir) + ":/usr/bin:/bin")
+        self.assertNotIn("CODEX_HOME", backend.toolchains["demo:expo-test"])
         jobs = Jobs(state, policy, workflows=("probe_check", "workspace_prepare", "workspace_execute"))
         app = build_http_app(verifier, jobs, workspace_candidate=True)
         headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + self.token()}

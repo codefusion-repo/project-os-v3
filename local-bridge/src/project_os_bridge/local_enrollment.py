@@ -317,6 +317,7 @@ def qa_metadata(checkout, profile):
 def configure_profiles(state, alias, repository_id, selected, checkout, *, preview=False):
     from .android_qa import AndroidQATools, QASignerBinding
     from .execution import _environment
+    from .workspace_jobs import project_toolchain
 
     profiles = set(selected) & {*PROFILES, CODEX_PROFILE}
     if not profiles:
@@ -330,7 +331,7 @@ def configure_profiles(state, alias, repository_id, selected, checkout, *, previ
         profile_requirements(checkout, profile)
         choices = [per_project[profile]["toolchain"] for key, per_project in data.items()
                    if key != "$toolchains" and "toolchain" in per_project.get(profile, {})]
-        known = existing.get("toolchain", data.get("$toolchains", {}).get(profile))
+        known = project_toolchain(data, profile, existing)
         if known is None and choices:
             if any(choice != choices[0] for choice in choices):
                 raise ValueError("TOOLCHAIN_AMBIGUOUS")
