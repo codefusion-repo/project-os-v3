@@ -62,30 +62,48 @@ def execute(args, *, cwd=None):
 
 
 def drive_import_directory(home=None):
-    """Prepare only the dedicated owner-local import directory."""
+    """Create the dedicated directory through owner-checked directory descriptors."""
     home = Path.home() if home is None else Path(home)
-    if home.resolve(strict=True) != home or home.stat().st_uid != os.getuid() or home.stat().st_mode & 0o022:
+    if not home.is_absolute() or home.resolve(strict=True) != home:
         raise PermissionError("DRIVE_IMPORT_HOME_UNSAFE")
-    directory = home
-    if any(os.path.lexists(parent / ".git") for parent in (home, *home.parents)):
-        raise PermissionError("DRIVE_IMPORT_DIRECTORY_UNSAFE")
-    for part in (".config", "project-os", "drive"):
-        directory = directory / part
-        directory.mkdir(mode=0o700, exist_ok=True)
-        info = directory.lstat()
-        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_mode & 0o022 or directory.resolve(strict=True) != directory
-                or os.path.lexists(directory / ".git")):
-            raise PermissionError("DRIVE_IMPORT_DIRECTORY_UNSAFE")
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    uid = os.getuid()
+    descriptors = [os.open(home.anchor, flags)]
+    parts = (*home.parts[1:], ".config", "project-os", "drive")
     try:
-        info = os.fstat(fd)
-        if info.st_uid != os.getuid() or (info.st_dev, info.st_ino) != (directory.stat().st_dev, directory.stat().st_ino):
-            raise PermissionError("DRIVE_IMPORT_DIRECTORY_CHANGED")
-        os.fchmod(fd, 0o700)
+        for index, part in enumerate(parts):
+            parent = descriptors[-1]
+            if index >= len(home.parts) - 1:
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=parent)
+                except FileExistsError:
+                    pass
+            fd = os.open(part, flags, dir_fd=parent)
+            descriptors.append(fd)
+            info = os.fstat(fd)
+            owned = index >= len(home.parts) - 2
+            sticky = info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
+            if ((owned and info.st_uid != uid)
+                    or (not owned and info.st_uid not in (0, uid))
+                    or (info.st_mode & 0o022 and (owned or not sticky))):
+                raise PermissionError("DRIVE_IMPORT_DIRECTORY_UNSAFE")
+            try:
+                os.stat(".git", dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise PermissionError("DRIVE_IMPORT_DIRECTORY_UNSAFE")
+        # Ensure the pathname still identifies the opened directory chain.
+        for index, part in enumerate(parts):
+            current = os.stat(part, dir_fd=descriptors[index], follow_symlinks=False)
+            opened = os.fstat(descriptors[index + 1])
+            if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+                raise PermissionError("DRIVE_IMPORT_DIRECTORY_CHANGED")
+        os.fchmod(descriptors[-1], 0o700)
     finally:
-        os.close(fd)
-    return directory
+        for fd in reversed(descriptors):
+            os.close(fd)
+    return home / ".config/project-os/drive"
 
 
 def drive_import_candidates(directory):
@@ -393,7 +411,7 @@ def owned_directory(path, *, create=False, private=False):
         return False
 
 
-def prepare_native_gh(ui):
+def prepare_native_gh(ui, *, verify_only=False, approved=False):
     """Protege la configuración nativa sin leer ni copiar credenciales."""
     home = Path.home()
     directory = Path(os.environ.get("GH_CONFIG_DIR") or
@@ -405,7 +423,9 @@ def prepare_native_gh(ui):
         if not inside and not directory.exists():
             raise PermissionError()
         if not directory.exists():
-            if not ui.confirm("Preparar sesión GitHub", [
+            if verify_only:
+                return False
+            if not approved and not ui.confirm("Preparar sesión GitHub", [
                     "Crea el directorio de configuración nativo de gh con permisos privados (0700).",
                     "No crea otra sesión ni almacén de tokens."]):
                 return False
@@ -419,15 +439,15 @@ def prepare_native_gh(ui):
             if info.st_uid != os.getuid() or info.st_mode & 0o022:
                 raise PermissionError()
             if info.st_mode & 0o077:
-                if not inside or not ui.confirm("Proteger sesión GitHub", [
+                if verify_only or not inside or (not approved and not ui.confirm("Proteger sesión GitHub", [
                         "Restringe el directorio nativo de gh a su propietario (0700).",
-                        "No cambia credenciales, cuentas ni archivos de otros proveedores."]):
+                        "No cambia credenciales, cuentas ni archivos de otros proveedores."])):
                     return False
                 os.fchmod(fd, 0o700)
             try:
                 hosts = os.stat("hosts.yml", dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError:
-                return True  # gh lo creará al iniciar sesión.
+                return not verify_only  # Before login, gh will create it.
             if (not stat.S_ISREG(hosts.st_mode) or hosts.st_uid != os.getuid()
                     or hosts.st_nlink != 1 or hosts.st_mode & 0o077):
                 raise PermissionError()
@@ -797,19 +817,19 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
                           ["Completa el consentimiento en la CLI o navegador oficial.",
                            "La sesión nativa puede cambiar; el proveedor puede no conservarla si falla el proceso.",
                            "No se garantiza rollback de la sesión nativa. Verifica el resultado antes de operar.",
-                           *(["Git HTTPS reutilizará esta misma sesión y configurará su helper global."] if name == "GitHub CLI" else [])]):
+                           *(["Git HTTPS reutilizará esta sesión y configurará su helper global; prepara o restringe el directorio gh del propietario a 0700 si hace falta."] if name == "GitHub CLI" else [])]):
             return
         if edit and run([*(provider["login"][:3] if name == "GitHub CLI" else provider["login"]), "--help"])[0]:
             ui.show(name, ["La versión instalada no confirma el flujo de reconexión."])
             return False
-        if name == "GitHub CLI" and not prepare_native_gh(ui):
+        if name == "GitHub CLI" and not prepare_native_gh(ui, approved=True):
             return False
         if launch(list(provider["login"])):
             ui.show(name, ["Autenticación interrumpida o fallida."])
             return
     authenticated = run(verify)[0] == 0 if needs_login else initially_authenticated
     if authenticated:
-        if name == "GitHub CLI" and not needs_login and not prepare_native_gh(ui):
+        if name == "GitHub CLI" and not prepare_native_gh(ui, verify_only=needs_login):
             return False
         if name == "GitHub CLI" and (needs_login or not github_https_ready(run, which)):
             if not needs_login and not ui.confirm("Configurar acceso Git HTTPS", [
