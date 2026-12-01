@@ -29,7 +29,9 @@ def clean(value):
 class Terminal:
     def menu(self, title, options, *, descriptions=(), multiple=False, selected=(), review_scope=False, dismiss=False, focus=None):
         options = list(options)
-        descriptions = [clean(line) for line in descriptions]
+        from textwrap import wrap
+        descriptions = [part for line in descriptions
+                        for part in (wrap(clean(line), width=max(10, self.terminal_columns() - 1)) or [""])]
         if not options:
             return [] if multiple else None
         # Negative indices focus informational rows, never an action. Review
@@ -135,7 +137,10 @@ class Terminal:
 
     def show(self, title, lines):
         lines = list(lines)
-        self.menu(title, [("back", "Volver")], descriptions=lines)
+        from textwrap import wrap
+        count = sum(max(1, len(wrap(clean(line), max(10, self.terminal_columns() - 1)))) for line in lines)
+        self.menu(title, [("back", "Volver")], descriptions=lines,
+                  review_scope=count + 2 > max(1, self.terminal_rows() - 7))
 
     def guide(self, title, lines):
         return self.menu(title, [("continue", "Continuar"), ("back", "Volver")],
@@ -145,6 +150,21 @@ class Terminal:
         # Solo la vista visible; no borrar scrollback, logs ni evidencia.
         if sys.stdout.isatty() and os.environ.get("TERM") not in (None, "", "dumb"):
             print("\x1b[2J\x1b[H", end="", flush=True)
+
+    def command_result(self, title, lines):
+        self.progress(title)
+        for line in lines:
+            self.progress(line)
+        keys = KeyBindings()
+
+        @keys.add("escape", eager=True)
+        def back(event):
+            event.app.exit(result="")
+
+        try:
+            prompt("Enter · Volver  ", key_bindings=keys)
+        except (EOFError, KeyboardInterrupt):
+            pass
 
     def entry(self, label, *, paths=False, default=""):
         keys = KeyBindings()
@@ -209,14 +229,15 @@ class Enrollment:
         for line in description:
             self.ui.progress(line)
         rc = self.providers.bridge_action(python, self.instance, *args)
+        result = getattr(self.ui, "command_result", self.ui.show)
         if rc == 2:
-            self.ui.show(title, ["Cancelado. No se aplicó la operación."])
+            result(title, ["Cancelado. No se aplicó la operación."])
             return False
         if rc:
-            self.ui.show(title, ["La operación no se confirmó. Consulta el código de error mostrado.",
-                                 "Los pasos independientes guardados se conservan."])
+            result(title, ["La operación no se confirmó. Consulta el código de error mostrado.",
+                           "Los pasos independientes guardados se conservan."])
             return False
-        self.ui.show(title, ["Operación confirmada por el ejecutor local. Consulta el estado actualizado."])
+        result(title, ["Operación confirmada por el ejecutor local. Consulta el estado actualizado."])
         return True
 
     def bridge_state(self, status):
@@ -287,8 +308,7 @@ class Enrollment:
     def bridge_actions(self, status):
         state = self.bridge_state(status)
         if state == "Activo":
-            pending = [("complete-bridge", "Completar configuración — Autorizar Browser")] if status.get("consent", {}).get("browser") is False else []
-            return pending + [("restart", "Reiniciar Local Bridge — Restablecer servicio y conexión"),
+            return [("restart", "Reiniciar Local Bridge — Restablecer servicio y conexión"),
                     ("stop", "Detener Local Bridge — Desconectar acceso remoto")]
         if state == "Detenido":
             return [("start", "Iniciar Local Bridge — Iniciar servicio y túnel")]
@@ -342,8 +362,6 @@ class Enrollment:
                                 ["service", action], ["Para iniciar o reiniciar, confirma que no hay otra instancia conectada al mismo túnel.",
                                 "El servicio protege Jobs activos antes de detenerse.",
                                 "El estado local no acredita conexión remota de Browser."])
-                    if accepted and action in {"start", "restart"} and self.status().get("consent", {}).get("browser") is False:
-                        self.complete_browser()
                 elif action == "complete-bridge":
                     self.complete_browser()
                 elif action == "configure-bridge":
@@ -436,7 +454,6 @@ class Enrollment:
                 return verified
             focus = choice
             try:
-                self.ui.clear()
                 result = getattr(self, model["handler"])(name, choice, status, configured)
                 if choice in {"configure", "verify"}:
                     verified = bool(result)
@@ -460,6 +477,7 @@ class Enrollment:
         return self.provider_menu(name)
 
     def native_operation(self, name, choice, status, configured):
+        self.ui.clear()
         provider = self.providers.NATIVE[name]
         if choice == "configure":
             return self.providers.native_setup(name, provider, self.ui, root=self.root, edit=configured)
@@ -468,6 +486,7 @@ class Enrollment:
         return self.providers.native_disconnect(name, provider, self.ui, root=self.root)
 
     def github_operation(self, name, choice, status, configured):
+        self.ui.clear()
         native = self.providers.NATIVE
         if choice == "configure":
             reconnect = not configured
@@ -480,7 +499,7 @@ class Enrollment:
                 reconnect = session == "reconnect"
             if self.providers.native_setup("GitHub CLI", native["GitHub CLI"], self.ui,
                                            root=self.root, edit=configured, reconnect=reconnect):
-                return self.providers.native_setup("Git", native["Git"], self.ui, root=self.root, edit=True)
+                return self.providers.native_setup("Git", native["Git"], self.ui, root=self.root, edit=False)
             return False
         if choice == "verify":
             connected = self.providers.native_verify("GitHub CLI", native["GitHub CLI"], self.ui, root=self.root)
@@ -539,9 +558,19 @@ class Enrollment:
             choice = "replace"
             if state.get("configured"):
                 args.append("--edit")
-        if choice == "replace":
-            directory = self.providers.drive_import_directory()
-            while True:
+        if not self.ui.confirm("Configurar Google Drive", [
+                "OAuth drive.file. La cuenta y carpeta existentes se verifican antes de reemplazar credenciales.",
+                "Si importas un JSON, se restringen sus permisos a 0600 antes de leerlo.",
+                "No se elimina ni comparte ninguna carpeta."]):
+            return False
+        python = self.providers.bridge_runtime(self.root)
+        if not python:
+            self.ui.show(name, ["Bridge revisado ausente."])
+            return False
+        directory = self.providers.drive_import_directory() if choice == "replace" else None
+        while True:
+            selected_args = list(args)
+            if directory is not None:
                 if not self.ui.guide("Cliente OAuth de Google Drive", [
                         "Google Cloud Console: habilita Google Drive API.",
                         "Google Auth Platform → Clients: descarga un cliente Desktop app.",
@@ -557,19 +586,19 @@ class Enrollment:
                     "Seleccionar cliente Desktop", [(p, p.name) for p in candidates] + [("back", "Volver")])
                 if path in (None, "back"):
                     return False
-                args.extend(["--client-json", str(path), "--import-client"])
-                break
-        if self.ui.confirm("Configurar Google Drive", [
-                "OAuth drive.file. La cuenta y carpeta existentes se verifican antes de reemplazar credenciales.",
-                "No se elimina ni comparte ninguna carpeta."]):
-            python = self.providers.bridge_runtime(self.root)
-            if not python or self.providers.execute([str(python), "-I", "-m", "project_os_bridge.drive_enroll", *args]):
-                self.ui.show("Google Drive", ["Enrolamiento pendiente. Revisa JSON Desktop, cuenta y permisos.",
-                                             "Retoma con la misma instancia; no se reemplaza una credencial sin verificación."])
-            else:
-                self.ui.show("Google Drive", ["Cuenta y carpeta privada verificadas."])
-                return True
-        return False
+                selected_args.extend(["--client-json", str(path), "--import-client"])
+            self.ui.clear()
+            rc = self.providers.execute([str(python), "-I", "-m", "project_os_bridge.drive_enroll", *selected_args])
+            result = getattr(self.ui, "command_result", self.ui.show)
+            if rc == 3 and directory is not None:
+                result(name, ["JSON rechazado antes de OAuth. Corrige o reemplaza el archivo y vuelve a seleccionar."])
+                continue
+            if rc:
+                result(name, ["Enrolamiento pendiente. Conserva la configuración anterior.",
+                              "Retoma solo la misma operación después de comprobar sus efectos."])
+                return False
+            result(name, ["Cuenta y carpeta privada verificadas."])
+            return True
 
     def bridge_setup(self, status):
         if not status.get("prepared") and not status.get("unavailable"):
@@ -599,32 +628,14 @@ class Enrollment:
             "Si cambia el sujeto o emisor, desvincula también proyectos y revoca sus permisos.",
             "La configuración local no prueba conectividad remota."])
 
-    def complete_browser(self, *, wait_seconds=30):
-        deadline = time.monotonic() + wait_seconds
-        self.ui.progress("Verificando HTTPS local… Ctrl+C permite continuar más tarde.")
-        try:
-            while True:
-                current = self.status()
-                if current.get("local_https") == "Verificado":
-                    break
-                if self.bridge_state(current) not in {"Activo", "En transición"} or time.monotonic() >= deadline:
-                    self.ui.show("Configuración pendiente", ["HTTPS aún no verificado. Conserva los pasos guardados y vuelve a Completar configuración."])
-                    return False
-                time.sleep(min(1, max(0, deadline - time.monotonic())))
-        except KeyboardInterrupt:
-            self.ui.show("Configuración pendiente", ["Continúa más tarde desde el menú del Bridge."])
+    def complete_browser(self, *, initial=False, start=False):
+        current = self.status()
+        if not current.get("prepared"):
             return False
-        if not current.get("consent", {}).get("browser"):
-            if not self.action("Autorizar Browser", ["installation", "browser", "enable"], [
-                    "Permite al sujeto WorkOS configurado acceder al Bridge. No concede permisos de proyectos ni otras capacidades.",
-                    "Puedes revocar este acceso desde Permisos de instalación."]):
-                return False
-        if not self.status().get("consent", {}).get("browser"):
-            self.ui.show("Configuración pendiente", ["La autorización Browser no está confirmada."])
-            return False
-        self.ui.show("Local Bridge", ["Acceso Browser autorizado localmente.",
-                                     "Verifica desde ChatGPT con health autenticado; la conexión remota aún no está comprobada."])
-        return True
+        accepted = self.consents(current, initial=initial, start=start)
+        if accepted:
+            self.ui.show("Local Bridge", [self.browser_row(self.status())])
+        return accepted
 
     def prepare_bridge(self, status):
         python = self.providers.bridge_runtime(self.root)
@@ -679,17 +690,12 @@ class Enrollment:
         if not current.get("prepared"):
             self.ui.show("Configuración pendiente", ["No se confirmó la preparación del servicio. Consulta Diagnóstico."])
             return
-        if current["service"]["active"] == "inactive" and self.action("Iniciar Local Bridge", ["service", "start"], [
-                "Verifica el entorno dedicado, credencial Read + Use, TLS/OAuth y ausencia de otra instancia o Jobs activos en el túnel.",
-                "Si aún no has comprobado el alcance y exclusividad (WSL-VALIDATION.md), omite el inicio.",
-                "Inicia el servicio local HTTPS y la conexión saliente; no concede permisos remotos."]):
-            current = self.status()
-        if self.bridge_state(current) in {"Activo", "En transición"}:
-            self.complete_browser()
+        if current["service"]["active"] in {"active", "inactive"}:
+            self.complete_browser(initial=True, start=current["service"]["active"] == "inactive")
         else:
-            self.ui.show("Local Bridge preparado", ["Inicia el servicio desde el menú principal cuando hayas verificado la exclusividad del túnel."])
+            self.ui.show("Local Bridge preparado", ["Consulta el estado del servicio antes de completar los permisos."])
 
-    def consents(self, status):
+    def consents(self, status, *, initial=False, start=False):
         capabilities = {
             "browser": "Acceso Browser al sujeto WorkOS configurado",
             "github": "Lectura GitHub de los repositorios registrados",
@@ -697,19 +703,27 @@ class Enrollment:
             "diagnostics": "Diagnóstico del host",
             "maintenance": "Mantenimiento remoto explícito · afecta la instalación",
         }
-        while status.get("prepared"):
-            observed = status["consent"]
-            key = self.ui.menu("Autoridad de instalación", [(key, ("✓ " if observed[key] else "● ") + value)
-                               for key, value in capabilities.items()],
-                               descriptions=["La escritura requiere además la autorización normal de la superficie.",
-                                             "Los grants del proyecto y los permisos del proveedor limitan cada operación."])
-            if not key:
-                return
-            mode = "revoke" if observed[key] else "enable"
-            self.action("Revocar" if observed[key] else "Autorizar", ["installation", key, mode],
-                        [capabilities[key], "El alcance se conserva hasta que lo revoques."])
-            status = self.status()
-        self.ui.show("Autoridad de instalación", ["Prepara primero la instancia HTTPS supervisada."])
+        if not status.get("prepared"):
+            self.ui.show("Autoridad de instalación", ["Prepara primero la instancia HTTPS supervisada."])
+            return False
+        observed = {key for key in capabilities if status["consent"].get(key)}
+        selected = self.ui.menu("Autoridad de instalación", list(capabilities.items()), multiple=True,
+            selected=set(capabilities) if initial else observed, descriptions=[
+                "Selecciona las capacidades de instalación. Puedes desmarcar cualquiera.",
+                "La escritura requiere además la autorización normal de la superficie.",
+                "Los grants del proyecto y los permisos del proveedor limitan cada operación."])
+        if selected is None:
+            return False
+        selected = set(selected)
+        if selected == observed and not start:
+            return True
+        return self.action("Aplicar permisos de instalación", ["installation-set",
+            "--selected", *sorted(selected), "--expected", *sorted(observed), *(["--start"] if start else [])],
+            ["Autorizar: " + (", ".join(capabilities[key] for key in capabilities if key in selected - observed) or "ninguna"),
+             "Revocar: " + (", ".join(capabilities[key] for key in capabilities if key in observed - selected) or "ninguna"),
+             "Iniciar servicio y túnel exclusivo: " + ("sí" if start else "no"),
+             "Verifica que no haya otra instancia conectada al túnel antes de iniciar.",
+             "Cada capacidad conserva sus controles TLS, identidad y permisos; no se conceden accesos upstream."])
 
     def diagnostics(self):
         while True:
@@ -914,10 +928,8 @@ class Enrollment:
             if truncated:
                 self.ui.show("Búsqueda acotada", ["Para encontrar más repositorios, elige una subcarpeta más específica."])
         for path, repo in known:
-            if repo and self.ui.confirm("Incorporar " + repo, ["Conservar preferencias y reglas técnicas.",
-                               "Guardar contexto local y revisar adopción, permisos y recursos."]):
-                self.local.save_workspace(path, [(path, repo)])
-                self.project_menu(path)
+            if repo:
+                self.enroll(path)
             elif repo is None and self.ui.confirm("Abrir " + path.name, [
                     "Checkout local sin origin GitHub verificable. El enrolamiento remoto requiere un origin verificable."]):
                 self.project_menu(path)
@@ -969,6 +981,8 @@ class Enrollment:
         if not revision:
             self.ui.show("Adopción", ["Falta una revisión central verificable."])
             return False
+        if not self.local.adopt_checkout(root, self.root, revision, preview=True):
+            return True
         if self.ui.confirm("Preparar adopción local", [revision, "Conserva reglas y prepara un diff de AGENTS.md y .gitignore."]):
             self.ui.progress("Comprobando objetos Git y referencia canónica…")
             changed = self.local.adopt_checkout(root, self.root, revision)
@@ -1002,8 +1016,7 @@ class Enrollment:
             return
         if not self.adopt(root):
             return
-        self.local.save_workspace(root, [(root, repository)])
-        config = self.local.read_config(root)
+        config = self.local.read_config(root) or {}
         existing = config.get("github_context")
         if existing and (existing["repository"].casefold() != repository.casefold() or existing["repository_id"] != ident):
             self.ui.show("Binding local inconsistente", ["La identidad guardada no coincide. Selecciona el checkout original."])
@@ -1014,11 +1027,8 @@ class Enrollment:
             if not self.valid_alias(alias, entries):
                 self.ui.show("Alias no disponible", ["Elige un alias válido y único para esta identidad."])
                 return
-        binding = {"project": alias, "repository": repository, "repository_id": ident}
-        if config.get("github_context") != binding:
-            self.local.save_config(root, {**config, "github_context": binding}, expected=config)
         self.choose_grants(alias, {"grants": [], "resend_scopes": 0},
-                           initial=(root, repository, status))
+                           initial=(root, repository, status, ident))
 
     @staticmethod
     def valid_alias(alias, entries):
@@ -1131,6 +1141,7 @@ class Enrollment:
                     (" · parcial" if key in partial else "") + " — " +
                     purposes.get(key, "Ejecutar este perfil registrado sobre el proyecto"))
                    for key in capabilities]
+        options.extend(("complete:" + key, "Completar explícitamente · " + labels.get(key, profiles.get(key, key))) for key in sorted(partial))
         options.append(("notifications", "Notificaciones — Recibir resultados internos de Jobs (" +
                         str(entry["resend_scopes"]) + " destinatarios autorizados)"))
         selected = self.ui.menu("Permisos de " + alias, options, multiple=True,
@@ -1142,38 +1153,34 @@ class Enrollment:
             return
         selected = set(selected)
         if initial:
-            root, repository, _ = initial
+            root, repository, _, ident = initial
             if self.action("Registrar y autorizar " + repository,
-                           ["register", str(root / ".project-os/config.json"), "--groups",
+                           ["register", str(root / ".project-os/config.json"), "--alias", alias,
+                            "--repository", repository, "--repository-id", str(ident), "--groups",
                             *sorted(selected - {"notifications"}), *(["--notifications"] if "notifications" in selected else [])],
                            [repository + " → " + alias, "Verifica ID y vincula este repositorio.",
                             "Autorizar: " + (", ".join(labels.get(k, profiles.get(k, k)) for k in sorted(selected)) or "ninguna capacidad adicional"),
                             "Los requisitos no verificados quedan pendientes; no se conceden permisos externos."]):
                 self.project_capabilities(alias)
             return
+        explicit_complete = {key for key in partial if "complete:" + key in selected and key in selected}
+        selected &= set(capabilities) | {"notifications"}
         remove = sorted((active - selected) - {"notifications"})
-        add = sorted(((selected - active) | (selected & partial)) - {"notifications"})
-        if remove:
-            retained = sorted((active & selected) - {"notifications"})
-            args = ["project", alias, "revoke", *remove, "--retain", *retained,
-                    "--expected", *sorted(granted)]
-            if not self.action("Revocar permisos", args, [
-                "Retirar: " + ", ".join(labels.get(key, key) for key in remove),
-                "Conservar: " + ", ".join(labels.get(key, key) for key in retained)]):
-                return
-        if add:
-            self.action("Autorizar permisos", ["project", alias, "enable", *add],
-                        ["Autorizar o completar: " + ", ".join(labels.get(key, profiles.get(key, key)) for key in add)])
-        if ("notifications" in active) != ("notifications" in selected):
-            if "notifications" in selected:
-                self.action("Notificaciones internas", ["resend", alias, "enable"],
-                            ["Autoriza un destinatario interno de este proyecto."])
-            else:
-                self.action("Revocar notificaciones", ["resend", alias, "revoke-all",
-                            "--expected-count", str(entry["resend_scopes"])],
-                            ["Retira todos los destinatarios de este proyecto; conserva los de otros proyectos."])
-        # Resources are verified on demand, without selecting one fixed environment.
-        self.ui.show("Permisos", ["Consulta el estado actualizado del proyecto; los requisitos pendientes permanecen bloqueados."])
+        add = sorted(((selected - active) | explicit_complete) - {"notifications"})
+        retained = sorted((active & selected) - {"notifications"})
+        notifications = ("enable" if "notifications" in selected else "revoke") if (
+            ("notifications" in active) != ("notifications" in selected)) else "keep"
+        if not (remove or add or notifications != "keep"):
+            return
+        self.action("Aplicar cambios de permisos", ["project-edit", alias,
+            "--add", *add, "--remove", *remove, "--retain", *retained,
+            "--expected", *sorted(granted), "--notifications", notifications,
+            "--expected-count", str(entry["resend_scopes"])],
+            ["Autorizar o completar: " + (", ".join(add) or "ninguna"),
+             "Retirar: " + (", ".join(remove) or "ninguna"),
+             "Conservar: " + (", ".join(retained) or "ninguna"),
+             "Notificaciones: " + notifications,
+             "Los requisitos no verificados permanecen pendientes."])
 
     def infisical_project(self, alias, entry):
         operations = [("back", "Volver")]
