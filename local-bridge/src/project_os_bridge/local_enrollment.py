@@ -677,10 +677,12 @@ def local_status(root):
     load_config(root / "oauth.json", state)
     result = {"prepared": False, "revision": installed_receipt()["sha"]}
     if not os.path.lexists(root / "service/runtime.json"):
+        if os.path.lexists(root / "service"):
+            raise ValueError("Incomplete existing service preparation; preserve for recovery")
         return result
     unit = prepared_unit(root)
     result.update(prepared=True, service=snapshot(unit))
-    result["local_https"] = "No verificado"
+    result["local_https"] = "No verificado" if result["service"]["active"] == "active" else "Pendiente"
     if result["service"]["active"] == "active":
         try:
             require_https(root, state)

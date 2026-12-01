@@ -168,6 +168,37 @@ class Providers(unittest.TestCase):
                 self.assertFalse(setup.install_release("supabase", ui, launch))
                 self.assertEqual(url.call_count, 2)
 
+    def test_tunnel_archive_digest_and_reuse(self):
+        import hashlib
+        import io
+        import zipfile
+        if os.geteuid() == 0:
+            self.skipTest("Provider install fixture requires an unprivileged user")
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("release/tunnel-client", b"synthetic executable")
+        payload = archive.getvalue()
+        digest = hashlib.sha256(payload).hexdigest()
+        ui = RecordingUI()
+        with (tempfile.TemporaryDirectory() as path,
+              patch.object(Path, "home", return_value=Path(path)),
+              patch.object(setup.platform, "machine", return_value="x86_64"),
+              patch.object(setup, "ubuntu", return_value=True),
+              patch.dict(setup.RELEASES, {"tunnel-client": {"x86_64": ("amd64", digest)}}),
+              patch.object(setup.urllib.request, "urlopen", side_effect=[io.BytesIO(b"corrupt"), io.BytesIO(payload)]) as url,
+              patch.dict(os.environ, {"PATH": "/usr/bin:/bin"})):
+            run = lambda _: (0, setup.TUNNEL_VERSION)
+            launch = Mock(side_effect=AssertionError("No external extraction"))
+            self.assertIsNone(setup.ensure_tunnel(ui, run=run, launch=launch))
+            binary = setup.ensure_tunnel(ui, run=run, launch=launch)
+            self.assertIsNotNone(binary)
+            self.assertEqual(binary.read_bytes(), b"synthetic executable")
+            self.assertEqual(setup.ensure_tunnel(ui, run=run, launch=launch), binary)
+            self.assertEqual(url.call_count, 2)
+            binary.write_bytes(b"changed")
+            self.assertIsNone(setup.installed_tunnel(run=run))
+            launch.assert_not_called()
+
     def test_git_ssh_reuses_verified_key_or_guides_native_enrollment(self):
         ui = RecordingUI()
         launched = []
@@ -238,6 +269,57 @@ class Providers(unittest.TestCase):
 
 
 class ProductMenu(unittest.TestCase):
+    def test_new_bridge_uses_direct_contextual_flow(self):
+        ui = RecordingUI()
+        ui.menu = Mock(side_effect=AssertionError("No administration menu on first setup"))
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        flow.prepare_bridge = Mock()
+        flow.bridge_setup({})
+        flow.prepare_bridge.assert_called_once_with({})
+
+    def test_installed_revision_checks_clean_origin_and_main(self):
+        sha = "a" * 40
+        def run(args):
+            cmd = args[3:]
+            values = {("rev-parse", "HEAD"): sha,
+                      ("rev-parse", "--show-toplevel"): str(ROOT),
+                      ("config", "--local", "--get", "remote.origin.url"): setup.ORIGIN,
+                      ("status", "--porcelain", "--untracked-files=normal"): "",
+                      ("symbolic-ref", "--quiet", "--short", "HEAD"): "main"}
+            return 0, values[tuple(cmd)]
+        self.assertEqual(setup.installed_revision(ROOT, run=run), sha)
+        self.assertIsNone(setup.installed_revision(ROOT, run=lambda _: (0, "invalid")))
+
+    def test_bootstrap_wheel_exact_integrated_ci(self):
+        sha = "a" * 40
+        wheel = "b" * 64
+        repository = {"id": 1456935737}
+        run = {"id": 123, "workflow_id": 417662346, "path": ".github/workflows/selector-ci.yml",
+               "event": "push", "head_branch": "main", "head_sha": sha, "repository": repository,
+               "head_repository": repository, "run_attempt": 2, "status": "completed", "conclusion": "success"}
+        jobs = [{"name": name, "head_sha": sha, "status": "completed", "conclusion": "success"}
+                for name in ("tests", "probe", "dependency-evidence", "build-backend-evidence")]
+        artifact = {"name": "maintenance-wheel-2-" + wheel, "expired": False,
+                    "workflow_run": {"id": 123, "repository_id": repository["id"], "head_repository_id": repository["id"],
+                                     "head_branch": "main", "head_sha": sha}}
+        responses = {
+            "actions/runs?head_sha=" + sha + "&event=push&branch=main&per_page=100": {"total_count": 1, "workflow_runs": [run]},
+            "actions/runs/123/attempts/2/jobs?per_page=100": {"total_count": 4, "jobs": jobs},
+            "actions/runs/123/artifacts?per_page=100": {"total_count": 1, "artifacts": [artifact]}}
+        self.assertEqual(local.bootstrap_wheel(sha, api=responses.__getitem__), wheel)
+        for obj, key, bad in ((run, "event", "pull_request"), (run, "conclusion", "failure"),
+                              (jobs[0], "head_sha", "f" * 40), (artifact, "expired", True),
+                              (artifact, "name", "maintenance-wheel-1-" + wheel)):
+            with self.subTest(key=key), patch.dict(obj, {key: bad}), self.assertRaises(local.ProjectError):
+                local.bootstrap_wheel(sha, api=responses.__getitem__)
+
+    def test_https_not_configured_is_not_error(self):
+        flow = tui.Enrollment(selector, setup, ui=RecordingUI())
+        row = next(r for r in flow.environment({}) if "HTTPS local" in r)
+        self.assertTrue(row.startswith("●"))
+        self.assertIn("Sin configurar", row)
+
+
     def test_project_menu_has_only_permissions_and_unlink(self):
         ui = RecordingUI()
         ui.menu = Mock(return_value="back")

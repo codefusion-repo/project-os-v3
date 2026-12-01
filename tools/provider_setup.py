@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+import zipfile
 from pathlib import Path
 
 MODES = ("terminal", "chatgpt", "both")
@@ -286,7 +287,12 @@ def ubuntu():
 # Official, versioned Linux archives. Pin the published digests before extracting.
 NODE_VERSION = "24.22.3"
 SUPABASE_VERSION = "3.4.0"
+TUNNEL_VERSION = "0.0.21"
 RELEASES = {
+    "tunnel-client": {
+        "x86_64": ("amd64", "9e91a539e3ae1c436d499f216a1d7514b3c86cc7779032f41b2a05821d74b03a"),
+        "aarch64": ("arm64", "78a5202e0737199208a0c3e8f7c123805634546b0a587b83303b973b7f56aca6"),
+    },
     "node": {
         "x86_64": ("x64", "4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb"),
         "aarch64": ("arm64", "6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c"),
@@ -332,15 +338,59 @@ def activate_native_paths():
     os.environ["PATH"] = os.pathsep.join(dict.fromkeys([*paths, *current]))
 
 
-def install_release(tool, ui, launch):
+def installed_tunnel(*, run=probe):
+    """Reuse the managed binary only if its verified release receipt matches."""
+    directory = provider_directory() / "tunnel-client"
+    binary = directory / "tunnel-client"
+    receipt = directory / "release.json"
+    try:
+        arch = RELEASES["tunnel-client"].get(platform.machine())
+        if not arch or not owned_directory(directory, private=True):
+            return None
+        for path in (binary, receipt):
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_nlink != 1):
+                return None
+        if receipt.stat().st_size > 1024 or binary.stat().st_size > 128 * 1024 * 1024:
+            return None
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+        if (data.get("version") != TUNNEL_VERSION or data.get("archive_sha256") != arch[1]
+                or data.get("binary_sha256") != hashlib.sha256(binary.read_bytes()).hexdigest()):
+            return None
+        rc, version = run([str(binary), "--version"])
+        if rc or not re.search(r"(?<![0-9.])" + re.escape(TUNNEL_VERSION) + r"(?![0-9.])", version):
+            return None
+        return binary
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
+def ensure_tunnel(ui, *, run=probe, launch=execute):
+    binary = installed_tunnel(run=run)
+    if binary:
+        return binary
+    if not install_release("tunnel-client", ui, launch, confirm=False, run=run):
+        return None
+    binary = installed_tunnel(run=run)
+    if not binary:
+        ui.show("Local Bridge", ["No se confirmó la versión del cliente del túnel. Se conserva la instalación."])
+    return binary
+
+
+def install_release(tool, ui, launch, *, confirm=True, run=probe):
     arch = RELEASES[tool].get(platform.machine())
-    if not arch or not ubuntu() or os.getuid() == 0 or not shutil.which("tar"):
+    if not arch or not ubuntu() or os.getuid() == 0 or (tool != "tunnel-client" and not shutil.which("tar")):
         ui.show(tool, ["Se requiere Ubuntu Linux x64/ARM64, tar y un usuario sin privilegios."])
         return False
     suffix, expected = arch
     if tool == "node":
         name = f"node-v{NODE_VERSION}-linux-{suffix}"
         url = f"https://nodejs.org/dist/v{NODE_VERSION}/{name}.tar.xz"
+    elif tool == "tunnel-client":
+        name = None
+        url = (f"https://github.com/openai/tunnel-client/releases/download/v{TUNNEL_VERSION}/"
+               f"tunnel-client-v{TUNNEL_VERSION}-linux-{suffix}.zip")
     else:
         name = None
         url = (f"https://github.com/supabase/cli/releases/download/v{SUPABASE_VERSION}/"
@@ -350,7 +400,7 @@ def install_release(tool, ui, launch):
     if os.path.lexists(destination):
         ui.show(tool, ["Conserva la instalación existente. Verifica su binario o repara el PATH."])
         return False
-    if not ui.confirm("Instalar " + tool, [url, "Descarga oficial con SHA-256 fijado en el prefijo privado del usuario."]):
+    if confirm and not ui.confirm("Instalar " + tool, [url, "Descarga oficial con SHA-256 fijado en el prefijo privado del usuario."]):
         return False
     try:
         if not owned_directory(root, create=True, private=True):
@@ -371,14 +421,39 @@ def install_release(tool, ui, launch):
                 raise ValueError("Release digest mismatch")
             content = stage / "content"
             content.mkdir(mode=0o700)
-            if launch(["tar", "-xf", str(archive), "-C", str(content), "--no-same-owner", "--no-same-permissions"]):
-                raise ValueError("Release extraction failed")
-            source = content / name if name else content
-            binary = source / ("bin/node" if name else "supabase")
+            if tool == "tunnel-client":
+                # Extract only the executable to a fixed path, never archive-controlled paths.
+                with zipfile.ZipFile(archive) as bundle:
+                    members = [item for item in bundle.infolist()
+                               if Path(item.filename).name == "tunnel-client" and not item.is_dir()]
+                    if len(members) != 1:
+                        raise ValueError("Unexpected tunnel-client archive")
+                    item = members[0]
+                    kind = stat.S_IFMT(item.external_attr >> 16)
+                    if kind not in (0, stat.S_IFREG) or not 0 < item.file_size <= 128 * 1024 * 1024:
+                        raise ValueError("Unsafe tunnel-client archive member")
+                    binary = content / "tunnel-client"
+                    with bundle.open(item) as src, binary.open("xb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    binary.chmod(0o700)
+                    rc, version = run([str(binary), "--version"])
+                    if rc or not re.search(r"(?<![0-9.])" + re.escape(TUNNEL_VERSION) + r"(?![0-9.])", version):
+                        raise ValueError("Release executable version mismatch")
+                    (content / "release.json").write_text(json.dumps({
+                        "version": TUNNEL_VERSION, "archive_sha256": expected,
+                        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest()
+                    }), encoding="utf-8")
+                    (content / "release.json").chmod(0o600)
+                source = content
+            else:
+                if launch(["tar", "-xf", str(archive), "-C", str(content), "--no-same-owner", "--no-same-permissions"]):
+                    raise ValueError("Release extraction failed")
+                source = content / name if name else content
+                binary = source / ("bin/node" if name else "supabase")
             if not binary.is_file() or not os.access(binary, os.X_OK) or os.path.lexists(destination):
                 raise ValueError("Release binary unavailable")
             source.rename(destination)
-    except (OSError, ValueError):
+    except (OSError, ValueError, zipfile.BadZipFile):
         ui.show(tool, ["Falló la descarga, verificación o instalación. Revisa la conectividad y vuelve a seleccionar."])
         return False
     activate_native_paths()
@@ -557,6 +632,30 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
 
 def codex_session(root):
     return shutil.which("codex") is not None and probe(["codex", "login", "status"], cwd=root)[0] == 0
+
+
+def ensure_reader_cli(ui, *, run=probe, launch=execute):
+    """The reader requires the system CLI, not a personal CLI session."""
+    program = Path("/usr/bin/gh")
+    if program.is_file() and run([str(program), "--version"])[0] == 0:
+        return True
+    if not ubuntu() or not ui.confirm("Instalar GitHub CLI", ["sudo apt-get install gh; no inicia sesión personal."]):
+        return False
+    if launch(["sudo", "apt-get", "install", "gh"]) or not program.is_file() or run([str(program), "--version"])[0]:
+        ui.show("GitHub · Lectura remota", ["No se confirmó la instalación de GitHub CLI."])
+        return False
+    return True
+
+
+def installed_revision(root, *, run=probe):
+    code, output = run(["git", "-C", str(root), "rev-parse", "HEAD"])
+    sha = output.strip()
+    if code or not reviewed_checkout(root, sha, run):
+        return None
+    code, branch = run(["git", "-C", str(root), "symbolic-ref", "--quiet", "--short", "HEAD"])
+    if code or branch.strip() != "main":
+        return None
+    return sha
 
 
 def bridge_runtime(root, *, run=probe):

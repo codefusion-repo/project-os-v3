@@ -4,6 +4,19 @@ set -eu
 umask 077
 case "$(uname -s)" in Linux) ;; *) printf '%s\n' 'Se requiere Linux o WSL.' >&2; exit 1;; esac
 command -v git >/dev/null 2>&1 || { printf '%s\n' 'Falta Git.' >&2; exit 1; }
+# Offer only missing Ubuntu prerequisites in an interactive first installation.
+# Maintenance and noninteractive execution never request sudo.
+if ! command -v python3 >/dev/null 2>&1 || ! python3 -I -c 'import venv, ensurepip' >/dev/null 2>&1; then
+    if [ "${1-}" != '--project-os-internal' ] && [ "${1-}" != '--prepare-current' ] &&
+       [ -t 0 ] && [ -t 1 ] && [ "$(id -u)" -ne 0 ] &&
+       grep -Eq '^ID="?ubuntu"?$' /etc/os-release && command -v sudo >/dev/null 2>&1; then
+        packages=python3-venv
+        command -v python3 >/dev/null 2>&1 || packages="python3 python3-venv"
+        printf 'Faltan prerrequisitos de Python. Instalar %s desde apt oficial con sudo? [s/N]: ' "$packages"
+        read -r answer
+        case "$answer" in s|S) sudo apt-get update && sudo apt-get install $packages ;; *) exit 1 ;; esac
+    fi
+fi
 command -v python3 >/dev/null 2>&1 || { printf '%s\n' 'Falta Python 3.9 o superior.' >&2; exit 1; }
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || { printf '%s\n' 'Se requiere Python 3.9 o superior.' >&2; exit 1; }
 KIT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
@@ -137,6 +150,7 @@ elif [ -e "$KIT_DIR/.venv" ]; then
         printf '%s\n' 'Entorno existente incompleto o incompatible; se conserva. Repara la instalación.' >&2; exit 1
     fi
 else
+    python3 -I -c 'import venv, ensurepip' >/dev/null 2>&1 || { printf '%s\\n' 'Falta soporte venv; instala python3-venv desde los paquetes oficiales de Ubuntu.' >&2; exit 1; }
     TEMP_VENV=$(mktemp -d "$KIT_DIR/.venv-install.XXXXXXXX")
     if python3 -m venv "$TEMP_VENV" && "$TEMP_VENV/bin/python" -I -m pip install 'prompt_toolkit==3.0.53' && "$TEMP_VENV/bin/python" -I -c 'import importlib.metadata as m; import prompt_toolkit; assert m.version("prompt_toolkit") == "3.0.53"'; then
         printf '%s\n' 'project-os-v3 isolated environment' > "$TEMP_VENV/.project-os-v3"

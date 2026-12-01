@@ -1,6 +1,6 @@
 # WorkOS Connect — requisitos externos y recuperación técnica
 
-El recorrido habitual utiliza Integraciones → Local Bridge en la TUI. Esta referencia explica los requisitos del proveedor OAuth y del túnel, y conserva el piloto staging histórico separado de la configuración supervisada. Keep identifiers local. No tokens, API keys, private signing keys or config in Git.
+El recorrido habitual utiliza Configurar Local Bridge o Integraciones → Local Bridge en la TUI. La revisión instalada y el ejecutable oficial del túnel se resuelven automáticamente. Introduce el dominio AuthKit (https://ejemplo.authkit.app, sin barra final), URL MCP exacta del complemento, ID de usuario WorkOS (user_…; no correo ni API key; entrada oculta para no mostrar una clave pegada por error) y clave runtime de OpenAI del túnel (Read + Use, entrada oculta). La API key administrativa de WorkOS no es necesaria. Esta referencia explica los requisitos del proveedor OAuth y del túnel, y conserva el piloto staging histórico separado de la configuración supervisada. Keep identifiers local. No tokens, API keys, private signing keys or config in Git.
 
 ## Configure
 
