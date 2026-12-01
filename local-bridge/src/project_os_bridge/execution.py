@@ -208,19 +208,34 @@ class WorkspaceWSL:
         return key
 
     def identities(self):
-        return dict(self._identities) if self.infisical is None else {
-            route: self.configuration(route, environment=env)[0]
-            for route in self.routes for env in [self.default_environment(route)]
-            if env is not False
-        }
+        if self.infisical is None:
+            return dict(self._identities)
+        result = {}
+        for route in sorted(self.routes):
+            environments = self.profile_environments(route)
+            if not environments:
+                result[route] = self.configuration(route)[0]
+            elif len(environments) == 1:
+                result[route] = self.configuration(route, environment=environments[0])[0]
+            else:
+                # Inventory only: never used as an execution binding.
+                result[route] = self._identity(route, self.toolchains[route],
+                    {env: self.configuration(route, environment=env)[0] for env in environments})
+        return result
+
+    def profile_environments(self, route):
+        if self.infisical is None:
+            return ()
+        project, profile = route.split(":", 1)
+        if not self.infisical.has_profile(project, profile):
+            return ()
+        from .infisical import environment_scopes
+        return tuple(sorted(env for env, scope in environment_scopes(self.infisical.bindings[project]).items()
+                            if profile in scope["profiles"]))
 
     def default_environment(self, route):
-        project, profile = route.split(":", 1)
-        if self.infisical is None or not self.infisical.has_profile(project, profile):
-            return None
-        from .infisical import environment_scopes
-        scopes = environment_scopes(self.infisical.bindings[project])
-        return next(iter(scopes)) if len(scopes) == 1 else False
+        environments = self.profile_environments(route)
+        return None if not environments else environments[0] if len(environments) == 1 else False
 
     def configuration(self, route, environment=None):
         project, profile = route.split(":", 1)
