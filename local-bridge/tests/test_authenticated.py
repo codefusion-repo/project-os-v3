@@ -1975,7 +1975,15 @@ class AuthTests(unittest.TestCase):
         verifier = Verifier(ISSUER, RESOURCE, SUBJECT, state, jwks=self.jwks)
         policy = SupervisedWorkspacePolicy(verifier, [])
         execution, infisical, grants = (state / name for name in (SUPERVISED_EXECUTION, BINDINGS, SUPERVISED_GRANTS))
-        env = {"PATH": "/usr/bin:/bin"}
+        toolchain = self.root / "toolchain"
+        (toolchain / "bin").mkdir(parents=True)
+        (toolchain / "sdk/platforms").mkdir(parents=True)
+        for name in ("node", "npm", "java"):
+            executable = toolchain / "bin" / name
+            executable.write_text("#!/bin/sh\nexit 0\n")
+            executable.chmod(0o700)
+        env = {"PATH": str(toolchain / "bin"), "JAVA_HOME": str(toolchain),
+               "ANDROID_SDK_ROOT": str(toolchain / "sdk")}
         qa = {"qa": {}, "qa_signing": {"package": "example.first.qa", "java_home": "/fixture/java",
                                         "build_tools": "/fixture/android"}, "repository_id": 41}
         private = {**config(), "repository_id": 41}
@@ -2039,8 +2047,7 @@ class AuthTests(unittest.TestCase):
             project_enrollment.update_runtime(self.root, config=Path(first["config"]))
             self.assertEqual(policy.current(), {})
             local_enrollment.project_change(self.root, "demo", ["infisical-read"], True)
-            with patch.object(local_enrollment.shutil, "which", return_value="/usr/bin/node"):
-                local_enrollment.project_change(self.root, "demo", ["expo-apk-qa", "expo-test"], True)
+            local_enrollment.project_change(self.root, "demo", ["expo-apk-qa", "expo-test"], True)
             self.assertTrue(policy.execution_available("demo", "expo-apk-qa"))
             policy.infisical.check_binding("demo")
             self.assertEqual({path: path.read_bytes() for path in original}, original)
