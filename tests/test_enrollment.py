@@ -75,12 +75,46 @@ class Providers(unittest.TestCase):
         for name in ("GitHub CLI", "Codex", "Supabase", "Vercel"):
             provider = setup.NATIVE[name]
             ui = RecordingUI()
-            with self.subTest(name=name), patch.object(setup, "prepare_native_gh", return_value=True):
+            with (self.subTest(name=name), patch.object(setup, "prepare_native_gh", return_value=True),
+                  patch.object(setup, "github_https_ready", return_value=True)):
                 setup.native_setup(name, provider, ui, root=ROOT, which=lambda _: "/usr/bin/tool",
                     run=lambda _: (0, "sensitive vendor output"),
                     launch=lambda _: self.fail("A working session must not be replaced."))
                 self.assertIn("Autenticación verificada", str(ui.shown))
                 self.assertNotIn("sensitive vendor output", str(ui.shown))
+
+    def test_reused_github_session_repairs_only_https_helper_with_consent(self):
+        provider = setup.NATIVE["GitHub CLI"]
+        calls = []
+        def run(args):
+            if args[:3] == ["gh", "config", "get"]:
+                return 0, "https"
+            if args[:3] == ["git", "config", "--global"]:
+                return 0, "other-helper\n"
+            return 0, ""
+        def launch(args):
+            calls.append(args)
+            return 0
+        with patch.object(setup, "prepare_native_gh", return_value=True):
+            self.assertFalse(setup.native_setup("GitHub CLI", provider, RecordingUI(False),
+                root=ROOT, run=run, launch=launch, which=lambda _: "/usr/bin/gh"))
+            self.assertEqual(calls, [])
+            self.assertTrue(setup.native_setup("GitHub CLI", provider, RecordingUI(),
+                root=ROOT, run=run, launch=launch, which=lambda _: "/usr/bin/gh"))
+        self.assertEqual(calls, [["gh", "config", "set", "git_protocol", "https", "--host", "github.com"],
+                                 ["gh", "auth", "setup-git", "--hostname", "github.com"]])
+        self.assertTrue(setup.github_https_ready(
+            lambda args: (0, "https" if args[0] == "gh" else "\n!/usr/bin/gh auth git-credential\n"),
+            lambda _: "/usr/bin/gh"))
+
+    def test_unverified_native_session_can_be_disconnected(self):
+        ui = RecordingUI()
+        ui.menu = Mock(return_value="back")
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        flow.status = Mock(return_value={})
+        flow.integration_states = Mock(return_value={"Vercel": "Sesión no verificada"})
+        flow.provider_menu("Vercel")
+        self.assertIn("disconnect", dict(ui.menu.call_args.args[1]))
 
     def test_native_disconnect_requires_consent_and_supported_command(self):
         for name in ("GitHub CLI", "Codex", "Supabase", "Vercel"):

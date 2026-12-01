@@ -710,6 +710,20 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
     return True
 
 
+def github_https_ready(run, which):
+    rc, protocol = run(["gh", "config", "get", "git_protocol", "--host", "github.com"])
+    if rc or protocol.strip() != "https":
+        return False
+    rc, helpers = run(["git", "config", "--global", "--get-all", "credential.https://github.com.helper"])
+    executable = which("gh")
+    expected = {"!gh auth git-credential"}
+    if executable:
+        expected.add("!" + executable + " auth git-credential")
+    # El valor vacío restablece los helpers anteriores; no se aceptan otros.
+    values = helpers.splitlines()
+    return rc == 0 and len(values) == 2 and values[0] == "" and values[1] in expected
+
+
 def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shutil.which, edit=False, reconnect=True):
     if run is None:
         run = lambda args: probe(args, cwd=root)
@@ -765,7 +779,11 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
     if authenticated:
         if name == "GitHub CLI" and not prepare_native_gh(ui):
             return False
-        if name == "GitHub CLI" and needs_login:
+        if name == "GitHub CLI" and (needs_login or not github_https_ready(run, which)):
+            if not needs_login and not ui.confirm("Configurar acceso Git HTTPS", [
+                    "Reutiliza la cuenta gh ya autenticada; configura su helper global para github.com.",
+                    "No vuelve a iniciar sesión, no cambia remotos ni autor Git."]):
+                return False
             if launch(["gh", "config", "set", "git_protocol", "https", "--host", "github.com"]) or launch(
                     ["gh", "auth", "setup-git", "--hostname", "github.com"]):
                 ui.show(name, ["Cuenta autenticada; configuración HTTPS de Git pendiente."])

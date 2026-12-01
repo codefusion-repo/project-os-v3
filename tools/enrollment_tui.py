@@ -412,7 +412,10 @@ class Enrollment:
             options.append(("configure", "Editar configuración" if configured else "Configurar"))
             if state not in {"Ausente", "Incompatible"}:
                 options.append(("verify", "Verificar conexión"))
-            if model["disconnect"] and configured and (name != "Local Bridge" or state == "Activo"):
+            # Una sesión no verificada puede conservar credenciales locales.
+            disconnectable = configured or (state == "Sesión no verificada" and
+                                            (name == "git" or name in self.providers.NATIVE))
+            if model["disconnect"] and disconnectable and (name != "Local Bridge" or state == "Activo"):
                 options.append(("disconnect", "Desconectar"))
             options += extra + [("back", "Volver")]
             choice = self.ui.menu(model["name"], options,
