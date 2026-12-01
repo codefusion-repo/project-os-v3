@@ -233,38 +233,20 @@ class Providers(unittest.TestCase):
             public.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic\n")
             self.assertFalse(setup.public_ssh_key(public))
 
-    def test_integrations_resume_codex_after_bridge_and_keep_independent_selections(self):
+    def test_integrations_dispatch_single_provider_and_return(self):
         ui = RecordingUI()
-        ui.menu = Mock(return_value=["Infisical", "Local Bridge", "Codex", "Vercel", "GitHub CLI", "Git SSH"])
-        enrollment = tui.Enrollment(selector, setup, ui=ui)
-        events = []
-        ready = False
-
-        def native(name, config, *_args, **_kwargs):
-            events.append(name)
-            if name == "GitHub CLI":
-                self.assertEqual(config["login"][-2:], ("--scopes", "write:public_key"))
-            if name == "Vercel":
-                raise OSError("synthetic installation failure")
-            return True
-
-        def bridge(name, status):
-            nonlocal ready
-            events.append(name)
-            if name == "Local Bridge":
-                ready = True
-            else:
-                self.assertTrue(status["prepared"])
-
-        enrollment.status = lambda: {"prepared": ready}
-        enrollment.bridge_provider = bridge
-        enrollment.action = Mock(side_effect=lambda *_: events.append("toolchain"))
-        with patch.object(setup, "native_detect", return_value="Ausente"), patch.object(setup, "native_setup", side_effect=native):
-            enrollment.integrations({})
-        self.assertEqual(events, ["GitHub CLI", "Git SSH", "Codex", "Vercel", "Local Bridge", "Infisical", "toolchain"])
-        self.assertEqual(ui.progress_events, ["Comprobando integraciones instaladas y sesiones…"])
-        enrollment.action.assert_called_once()
-        self.assertEqual(enrollment.action.call_args.args[1], ["codex-toolchain"])
+        ui.menu = Mock(side_effect=["Vercel", "Infisical", "back"])
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        flow.status = Mock(return_value={"prepared": True, "service": {"active": "active", "pending_job": False}})
+        flow.bridge_provider = Mock()
+        with patch.object(setup, "native_detect", return_value="Ausente"), patch.object(
+                setup, "native_setup", side_effect=OSError("synthetic")) as native:
+            flow.integrations({})
+        native.assert_called_once()
+        self.assertEqual(native.call_args.args[0], "Vercel")
+        flow.bridge_provider.assert_called_once()
+        self.assertEqual(flow.bridge_provider.call_args.args[0], "Infisical")
+        self.assertEqual(ui.menu.call_count, 3)
         self.assertIn("Operación interrumpida", str(ui.shown))
 
 
@@ -375,16 +357,43 @@ class ProductMenu(unittest.TestCase):
         ui = RecordingUI()
         ui.menu = Mock(return_value="search")
         flow = tui.Enrollment(selector, setup, ui=ui)
-        flow.status = Mock(return_value={"prepared": True, "service": {"active": "active", "pending_job": False}})
+        flow.status = Mock(return_value={"prepared": True, "revision": "a" * 40, "service": {"active": "active", "pending_job": False}})
         flow.query = Mock(return_value={"state": "available", "expected_sha": "a" * 40,
                                         "target_sha": "b" * 40, "wheel_sha256": "c" * 64, "ci_run_id": 123})
         flow.action = Mock(return_value=True)
-        self.assertTrue(flow.update())
+        with patch.object(local, "canonical_json", return_value={"object": {"sha": "b" * 40}}), patch.object(local, "bootstrap_wheel", return_value="c" * 64):
+            self.assertTrue(flow.update())
         self.assertEqual(flow.action.call_args.args[1], ["update-apply", "a" * 40, "b" * 40, "c" * 64, "123"])
         flow.query.return_value = {"state": "ci_pending_or_unverified"}
         flow.action.reset_mock()
-        self.assertFalse(flow.update())
+        with patch.object(local, "canonical_json", return_value={"object": {"sha": "b" * 40}}), patch.object(local, "bootstrap_wheel", return_value="c" * 64):
+            self.assertFalse(flow.update())
         flow.action.assert_not_called()
+
+    def test_browser_completion_waits_and_requires_consent(self):
+        flow = tui.Enrollment(selector, setup, ui=RecordingUI())
+        state = {"prepared": True, "service": {"active": "active", "pending_job": False},
+                 "consent": {"browser": False}}
+        flow.status = Mock(side_effect=[state, {**state, "local_https": "Verificado"},
+                                        {**state, "consent": {"browser": True}}])
+        flow.action = Mock(return_value=True)
+        with patch.object(tui.time, "sleep"):
+            self.assertTrue(flow.complete_browser())
+        self.assertEqual(flow.action.call_args.args[1], ["installation", "browser", "enable"])
+        flow.status = Mock(return_value=state)
+        flow.action.reset_mock()
+        self.assertFalse(flow.complete_browser(wait_seconds=0))
+        flow.action.assert_not_called()
+
+    def test_update_current_without_bridge_or_reader(self):
+        ui = RecordingUI()
+        ui.menu = Mock(return_value="search")
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        flow.status = Mock(return_value={"revision": "a" * 40})
+        flow.query = Mock(side_effect=AssertionError("No authenticated request for current version"))
+        with patch.object(local, "canonical_json", return_value={"object": {"sha": "a" * 40}}):
+            self.assertFalse(flow.update())
+        self.assertIn("coincide con main", str(ui.shown))
 
     def test_bridge_controls_follow_observed_state(self):
         flow = tui.Enrollment(selector, setup, ui=RecordingUI())

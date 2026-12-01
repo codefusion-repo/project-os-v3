@@ -397,8 +397,8 @@ class AdministrationTerminal(unittest.TestCase):
                 os.write(master, b'\x03')
                 # The unique final option must be rendered again on return.
                 until(b'Salir')
-                # Up from the first action wraps to Salir.
-                os.write(master, b'\x10\r')
+                # Focus is preserved on Proyectos; move upward twice to wrap to Salir.
+                os.write(master, b'\x10\x10\r')
                 deadline = time.monotonic() + 8
                 while process.poll() is None:
                     remaining = deadline - time.monotonic()
@@ -419,6 +419,48 @@ class AdministrationTerminal(unittest.TestCase):
                 if process.poll() is None:
                     process.terminate()
                     process.wait(timeout=8)
+                os.close(master)
+
+    def test_tui_integrations_enter_dispatches_and_escape_returns(self):
+        # Real Terminal, real Enrollment loop and keys. Only external provider
+        # boundary is synthetic; no credentials, installations or network.
+        with tempfile.TemporaryDirectory() as temp:
+            kit = install(Path(temp) / "kit")
+            script = ("import runpy, sys; from types import SimpleNamespace; "
+                      "sys.path.insert(0," + repr(str(kit / "tools")) + "); "
+                      "import enrollment_tui as tui, provider_setup as p; "
+                      "from pathlib import Path; "
+                      "s=SimpleNamespace(ROOT=Path(" + repr(str(kit)) + "), project_local=None); "
+                      "p.native_detect=lambda config:'Ausente'; "
+                      "f=tui.Enrollment(s,p); f.status=lambda:{}; "
+                      "f.integrations({}); print('INTEGRATIONS_RETURNED')")
+            master, slave = pty.openpty()
+            termios.tcsetwinsize(slave, (28, 90))
+            proc = subprocess.Popen([sys.executable, "-c", script], stdin=slave, stdout=slave,
+                                    stderr=slave, env=dict(os.environ, TERM="xterm", HOME=temp))
+            os.close(slave)
+            pending = bytearray()
+            def wait_for(marker):
+                deadline = time.monotonic() + 10
+                while marker not in pending:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+                        self.fail(f"Missing {marker!r}: {pending[-2048:]!r}")
+                    pending.extend(os.read(master, 65536))
+                del pending[:pending.index(marker) + len(marker)]
+            try:
+                wait_for(b"Actualizar observaciones")
+                os.write(master, b"\r")  # Git and GitHub, no Space
+                wait_for(b"Configurar SSH (opcional)")
+                os.write(master, b"\x03")  # cancel submenu
+                wait_for(b"Actualizar observaciones")
+                os.write(master, b"\x03")
+                wait_for(b"INTEGRATIONS_RETURNED")
+                self.assertEqual(proc.wait(timeout=8), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=8)
                 os.close(master)
 
     def test_tui_narrow_terminal_scrolls_to_selected_description(self):

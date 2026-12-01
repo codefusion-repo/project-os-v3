@@ -717,7 +717,16 @@ def local_status(root):
         _, drive = raw_config(state / "drive-delivery/binding.json", 16384, missing=True)
     except (OSError, ValueError):
         drive = {}
+    reader = root / "github-context-gh"
+    reader_state = "Sin configurar"
+    if os.path.lexists(reader):
+        try:
+            private_directory(reader)
+            reader_state = "Configurado"  # upstream session not asserted
+        except (OSError, ValueError):
+            reader_state = "No verificado"
     result.update(
+        github_reader=reader_state,
         consent={name: marker_present(state / filename) for name, filename in
                  {**INSTANCE_FLAGS, "github": FLAG, "admin": MANIFEST}.items()},
         infisical={"policy": bool(bindings and bindings.enrollment), "reader_configured": bool(reader_ok),
@@ -870,7 +879,7 @@ def main():
             return
         if not (sys.stdin.isatty() and sys.stdout.isatty()) or os.getuid() == 0:
             raise PermissionError("LOCAL_INTERACTIVE_OWNER_REQUIRED")
-        if input("Aplica únicamente el alcance mostrado en Project OS. Escribe sí para continuar: ").strip().casefold() not in {"sí", "si"}:
+        if input("Confirma la operación local solicitada (" + action + "). Escribe sí para continuar: ").strip().casefold() not in {"sí", "si"}:
             print("Cancelado.")
             raise SystemExit(2)
         enabled = getattr(args, "mode", "") == "enable"
