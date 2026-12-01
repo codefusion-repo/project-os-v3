@@ -8,6 +8,35 @@ from project_os_bridge.drive_delivery import SCOPE
 
 
 class DriveEnrollmentTests(unittest.TestCase):
+    def test_secure_import_normalizes_only_owned_regular_json(self):
+        import json
+        import os
+        import tempfile
+        from pathlib import Path
+        from project_os_bridge import drive_enroll as e
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            directory = home / ".config/project-os/drive"
+            directory.mkdir(parents=True, mode=0o700)
+            path = directory / "client.json"
+            path.write_text(json.dumps({"installed": {"client_id": "fixture", "client_secret": "fixture",
+                "token_uri": e.TOKEN, "auth_uri": e.AUTH}}))
+            path.chmod(0o644)
+            self.assertEqual(e.secure_import(path, home=home), {"client_id": "fixture", "client_secret": "fixture"})
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            link = directory / "link.json"
+            link.symlink_to(path)
+            with self.assertRaises(OSError):
+                e.secure_import(link, home=home)
+            link.unlink()
+            os.link(path, link)
+            with self.assertRaises(PermissionError):
+                e.secure_import(path, home=home)
+            link.unlink()
+            path.write_text("{}")
+            with self.assertRaisesRegex(ValueError, "DRIVE_DESKTOP_CLIENT_REQUIRED"):
+                e.secure_import(path, home=home)
+
     def test_pkce_offline_minimal_scope(self):
         verifier = "a" * 64
         url = authorization_url("client", "http://127.0.0.1:1234/callback", "state", verifier)

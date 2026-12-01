@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import secrets
+import stat
 import sys
 import tempfile
 import time
@@ -46,6 +47,35 @@ def desktop_client(path):
     if not all(isinstance(v, str) and 0 < len(v) <= 4096 for v in result.values()):
         raise ValueError("DRIVE_DESKTOP_CLIENT_INVALID")
     return result
+
+
+def secure_import(path, *, home=None):
+    """Harden the selected import, then reuse the strict Desktop validator."""
+    home = Path.home() if home is None else Path(home)
+    directory = home / ".config/project-os/drive"
+    if path.parent != directory or path.suffix.casefold() != ".json":
+        raise PermissionError("DRIVE_IMPORT_PATH_INVALID")
+    private_directory(directory)
+    if any(os.path.lexists(parent / ".git") for parent in (directory, *directory.parents)):
+        raise PermissionError("DRIVE_IMPORT_PATH_INVALID")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_size > 16384:
+            raise PermissionError("DRIVE_IMPORT_FILE_UNSAFE")
+        def same_file():
+            current = path.lstat()
+            return (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_nlink) == (
+                info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, 1)
+        if not same_file():
+            raise PermissionError("DRIVE_IMPORT_FILE_CHANGED")
+        os.fchmod(fd, 0o600)
+        result = desktop_client(path)
+        if not same_file():
+            raise PermissionError("DRIVE_IMPORT_FILE_CHANGED")
+        return result
+    finally:
+        os.close(fd)
 
 
 def authorization_url(client_id, redirect, state, verifier):
@@ -263,10 +293,18 @@ def main():
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--client-json", type=Path)
     parser.add_argument("--edit", action="store_true")
+    parser.add_argument("--import-client", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     if not sys.stdin.isatty():
         parser.exit(1, "DRIVE_LOCAL_INTERACTIVE_OWNER_REQUIRED\n")
+    if args.import_client:
+        try:
+            if args.client_json is None or os.getuid() == 0:
+                raise PermissionError("DRIVE_IMPORT_OWNER_REQUIRED")
+            secure_import(args.client_json)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+            parser.exit(1, "DRIVE_IMPORT_INVALID; revisa el JSON Desktop, propietario y carpeta privada.\n")
     try:
         enroll(args.root, args.client_json, edit=args.edit)
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, httpx.HTTPError, KeyboardInterrupt):

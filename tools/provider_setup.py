@@ -61,6 +61,37 @@ def execute(args, *, cwd=None):
     return subprocess.run(args, check=False, cwd=cwd, env=native_environment(args)).returncode
 
 
+def drive_import_directory(home=None):
+    """Prepare only the dedicated owner-local import directory."""
+    home = Path.home() if home is None else Path(home)
+    if home.resolve(strict=True) != home or home.stat().st_uid != os.getuid() or home.stat().st_mode & 0o022:
+        raise PermissionError("DRIVE_IMPORT_HOME_UNSAFE")
+    directory = home
+    if any(os.path.lexists(parent / ".git") for parent in (home, *home.parents)):
+        raise PermissionError("DRIVE_IMPORT_DIRECTORY_UNSAFE")
+    for part in (".config", "project-os", "drive"):
+        directory = directory / part
+        directory.mkdir(mode=0o700, exist_ok=True)
+        info = directory.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o022 or directory.resolve(strict=True) != directory
+                or os.path.lexists(directory / ".git")):
+            raise PermissionError("DRIVE_IMPORT_DIRECTORY_UNSAFE")
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or (info.st_dev, info.st_ino) != (directory.stat().st_dev, directory.stat().st_ino):
+            raise PermissionError("DRIVE_IMPORT_DIRECTORY_CHANGED")
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+    return directory
+
+
+def drive_import_candidates(directory):
+    return sorted(path for path in directory.iterdir() if path.suffix.casefold() == ".json")
+
+
 def private_setup(root, sha, run, out, ask, launch):
     """Delegate private configuration to the installed, reviewed Bridge."""
     if not approved("¿Inicializar una instancia privada nueva de WorkOS?", ask):

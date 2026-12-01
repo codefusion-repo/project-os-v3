@@ -750,7 +750,7 @@ class AdministrationTerminal(unittest.TestCase):
                 del data[:data.index(marker) + len(marker)]
             try:
                 wait_for(b"Scope 0")
-                # Enter on scope is navigation, not approval.
+                # Enter on instructions is inert, not navigation or approval.
                 os.write(master, b"\r")
                 os.write(master, b"\x1b[6~")
                 wait_for(b"Cancel")

@@ -16,7 +16,7 @@ from prompt_toolkit.styles import Style
 
 STYLE = Style.from_dict({
     "": "fg:#e3e5ed bg:#252830", "panel": "fg:#e3e5ed bg:#252830", "title": "bold #87adf0", "hint": "#a9aec3", "rule": "#555b70",
-    "active": "bold fg:#a6c8ff bg:#363f52", "detail-focus": "underline", "success": "#86c99a", "pending": "#d0bd85", "error": "#e89b91",
+    "active": "bold fg:#a6c8ff bg:#363f52", "success": "#86c99a", "pending": "#d0bd85", "error": "#e89b91",
 })
 TITLE = "PROJECT OS v3"
 SUBTITLE = "Agent Development Environment"
@@ -73,11 +73,8 @@ class Terminal:
         @keys.add("enter")
         def accept(event):
             nonlocal index
-            if index < 0 and not dismiss:
-                index += 1
-                return
-            if dismiss:
-                event.app.exit(result=options[0][0])
+            if index < 0:
+                # Las instrucciones son texto, incluso al desplazar su vista.
                 return
             result = ([key for key, _ in options if key in checked] if multiple else options[index][0])
             event.app.exit(result=result)
@@ -93,7 +90,9 @@ class Terminal:
                 style = {"✓": "success", "●": "pending", "×": "error"}.get(line[:1], "hint")
                 if row == index:
                     yield "[SetCursorPosition]", ""
-                yield "class:" + style + (" class:detail-focus" if row == index else ""), line + "\n"
+                yield "class:" + style, line + "\n"
+            if descriptions:
+                yield "class:rule", "─" * min(self.terminal_columns(), 36) + "\n"
             for row, (key, label) in enumerate(options):
                 prefix = "❯ " if index == row else "  "
                 if multiple:
@@ -136,7 +135,16 @@ class Terminal:
 
     def show(self, title, lines):
         lines = list(lines)
-        self.menu(title, [("back", "Volver")], descriptions=lines, review_scope=True, dismiss=True)
+        self.menu(title, [("back", "Volver")], descriptions=lines)
+
+    def guide(self, title, lines):
+        return self.menu(title, [("continue", "Continuar"), ("back", "Volver")],
+                         descriptions=lines, review_scope=True) == "continue"
+
+    def clear(self):
+        # Solo la vista visible; no borrar scrollback, logs ni evidencia.
+        if sys.stdout.isatty() and os.environ.get("TERM") not in (None, "", "dumb"):
+            print("\x1b[2J\x1b[H", end="", flush=True)
 
     def entry(self, label, *, paths=False, default=""):
         keys = KeyBindings()
@@ -196,6 +204,7 @@ class Enrollment:
             return False
         # The existing owner-local executor asks for explicit confirmation.
         # Show scope immediately before that confirmation; do not ask twice.
+        self.ui.clear()
         self.ui.progress(title)
         for line in description:
             self.ui.progress(line)
@@ -424,6 +433,7 @@ class Enrollment:
                 return verified
             focus = choice
             try:
+                self.ui.clear()
                 result = getattr(self, model["handler"])(name, choice, status, configured)
                 if choice in {"configure", "verify"}:
                     verified = bool(result)
@@ -515,13 +525,6 @@ class Enrollment:
                                 "× No se confirmó la carpeta privada. Revisa sesión y permisos."])
             return bool(observed)
         state = status.get("drive", {})
-        self.ui.show("Cliente OAuth de Google Drive", [
-            "Google Cloud Console: habilita Google Drive API en tu proyecto.",
-            "Google Auth Platform → Clients: crea o reutiliza un cliente Desktop app y descarga su JSON.",
-            "Transfiere el JSON de forma privada a WSL, fuera de Git, con permisos 0600 y directorio privado.",
-            "No pegues el JSON en el chat. No se necesita habilitar automount ni interop.",
-            "Se solicitará consentimiento en el navegador; solo alcance drive.file.",
-            "Para reparar una carpeta existente, usa la misma cuenta y cliente OAuth."])
         args = ["--root", str(self.instance)]
         if state.get("credential_present"):
             choice = self.ui.menu("Cliente OAuth", [("reuse", "Reutilizar cliente guardado"),
@@ -534,10 +537,25 @@ class Enrollment:
             if state.get("configured"):
                 args.append("--edit")
         if choice == "replace":
-            path = self.ui.entry("Ruta privada del JSON OAuth Desktop (vacío cancela)")
-            if not path:
-                return False
-            args.extend(["--client-json", str(self.local.path(path))])
+            directory = self.providers.drive_import_directory()
+            while True:
+                if not self.ui.guide("Cliente OAuth de Google Drive", [
+                        "Google Cloud Console: habilita Google Drive API.",
+                        "Google Auth Platform → Clients: descarga un cliente Desktop app.",
+                        "Copia el JSON de forma privada en " + str(directory),
+                        "La carpeta es privada; no necesitas chmod, automount ni interop.",
+                        "No pegues credenciales en el chat. Se usará OAuth drive.file."]):
+                    return False
+                candidates = self.providers.drive_import_candidates(directory)
+                if not candidates:
+                    self.ui.show(name, ["No se encontró un archivo JSON. Copia el cliente Desktop y reintenta."])
+                    continue
+                path = candidates[0] if len(candidates) == 1 else self.ui.menu(
+                    "Seleccionar cliente Desktop", [(p, p.name) for p in candidates] + [("back", "Volver")])
+                if path in (None, "back"):
+                    return False
+                args.extend(["--client-json", str(path), "--import-client"])
+                break
         if self.ui.confirm("Configurar Google Drive", [
                 "OAuth drive.file. La cuenta y carpeta existentes se verifican antes de reemplazar credenciales.",
                 "No se elimina ni comparte ninguna carpeta."]):

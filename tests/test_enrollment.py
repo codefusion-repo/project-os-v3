@@ -29,6 +29,9 @@ class RecordingUI:
         self.shown = []
         self.progress_events = []
 
+    def clear(self):
+        pass
+
     def progress(self, label):
         self.progress_events.append(label)
 
