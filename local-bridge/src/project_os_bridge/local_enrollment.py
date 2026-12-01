@@ -153,16 +153,20 @@ def installation_selection(root):
             if marker_present(root / "state" / filename)}
 
 
-def installation(root, capability, enabled):
+def installation(root, capability, enabled, *, expected=None):
+    def check():
+        if expected is not None and installation_selection(root) != set(expected):
+            raise PermissionError("INSTALLATION_PERMISSIONS_CHANGED")
     if capability == "admin" and enabled:
-        return enable_remote_wsl(root)
+        return enable_remote_wsl(root, check=check)
     with local_change(root) as state:
+        check()
         if enabled and capability in {"browser", "github", "maintenance", "diagnostics"}:
             require_https(root, state)
             if capability == "github":
                 registry_entries(root / "service/runtime.json")
-        return marker(state / (MANIFEST if capability == "admin" else (FLAG if capability == "github" else INSTANCE_FLAGS[capability])),
-                      enabled, manifest=capability == "admin")
+        check()
+        return marker(state / INSTALLATION_FLAGS[capability], enabled, manifest=capability == "admin")
 
 
 def apply_installation(root, selected, expected, *, start=False, wait_seconds=30):
@@ -193,7 +197,7 @@ def apply_installation(root, selected, expected, *, start=False, wait_seconds=30
         try:
             if name == "admin" and name in selected:
                 require_https(root, root / "state")
-            installation(root, name, name in selected)
+            installation(root, name, name in selected, expected=expected)
             expected.symmetric_difference_update({name})
             if installation_selection(root) != expected:
                 raise PermissionError("INSTALLATION_PERMISSIONS_CHANGED")
