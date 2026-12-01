@@ -168,6 +168,37 @@ class Providers(unittest.TestCase):
                 self.assertFalse(setup.install_release("supabase", ui, launch))
                 self.assertEqual(url.call_count, 2)
 
+    def test_tunnel_archive_digest_and_reuse(self):
+        import hashlib
+        import io
+        import zipfile
+        if os.geteuid() == 0:
+            self.skipTest("Provider install fixture requires an unprivileged user")
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("release/tunnel-client", b"synthetic executable")
+        payload = archive.getvalue()
+        digest = hashlib.sha256(payload).hexdigest()
+        ui = RecordingUI()
+        with (tempfile.TemporaryDirectory() as path,
+              patch.object(Path, "home", return_value=Path(path)),
+              patch.object(setup.platform, "machine", return_value="x86_64"),
+              patch.object(setup, "ubuntu", return_value=True),
+              patch.dict(setup.RELEASES, {"tunnel-client": {"x86_64": ("amd64", digest)}}),
+              patch.object(setup.urllib.request, "urlopen", side_effect=[io.BytesIO(b"corrupt"), io.BytesIO(payload)]) as url,
+              patch.dict(os.environ, {"PATH": "/usr/bin:/bin"})):
+            run = lambda _: (0, setup.TUNNEL_VERSION)
+            launch = Mock(side_effect=AssertionError("No external extraction"))
+            self.assertIsNone(setup.ensure_tunnel(ui, run=run, launch=launch))
+            binary = setup.ensure_tunnel(ui, run=run, launch=launch)
+            self.assertIsNotNone(binary)
+            self.assertEqual(binary.read_bytes(), b"synthetic executable")
+            self.assertEqual(setup.ensure_tunnel(ui, run=run, launch=launch), binary)
+            self.assertEqual(url.call_count, 2)
+            binary.write_bytes(b"changed")
+            self.assertIsNone(setup.installed_tunnel(run=run))
+            launch.assert_not_called()
+
     def test_git_ssh_reuses_verified_key_or_guides_native_enrollment(self):
         ui = RecordingUI()
         launched = []

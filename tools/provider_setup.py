@@ -631,6 +631,19 @@ def codex_session(root):
     return shutil.which("codex") is not None and probe(["codex", "login", "status"], cwd=root)[0] == 0
 
 
+def ensure_reader_cli(ui, *, run=probe, launch=execute):
+    """The reader requires the system CLI, not a personal CLI session."""
+    program = Path("/usr/bin/gh")
+    if program.is_file() and run([str(program), "--version"])[0] == 0:
+        return True
+    if not ubuntu() or not ui.confirm("Instalar GitHub CLI", ["sudo apt-get install gh; no inicia sesión personal."]):
+        return False
+    if launch(["sudo", "apt-get", "install", "gh"]) or not program.is_file() or run([str(program), "--version"])[0]:
+        ui.show("GitHub · Lectura remota", ["No se confirmó la instalación de GitHub CLI."])
+        return False
+    return True
+
+
 def installed_revision(root, *, run=probe):
     code, output = run(["git", "-C", str(root), "rev-parse", "HEAD"])
     sha = output.strip()

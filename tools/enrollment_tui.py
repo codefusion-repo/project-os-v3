@@ -207,7 +207,7 @@ class Enrollment:
         if status.get("unavailable"):
             return "No verificado"
         if not status.get("prepared"):
-            return "Sin configurar"
+            return "Pendiente" if status.get("revision") else "Sin configurar"
         service = status["service"]
         if service["pending_job"] or service["active"] in {"activating", "deactivating"}:
             return "En transición"
@@ -255,7 +255,7 @@ class Enrollment:
             return [("restart", "Reiniciar Local Bridge — Restablecer servicio y conexión"),
                     ("stop", "Detener Local Bridge — Desconectar acceso remoto")]
         if state == "Detenido":
-            return [("start", "Iniciar Local Bridge — Habilitar acceso remoto")]
+            return [("start", "Iniciar Local Bridge — Iniciar servicio y túnel")]
         if state == "Error":
             return [("restart", "Reiniciar Local Bridge — Intentar restablecer servicio"),
                     ("diagnose-bridge", "Diagnosticar Local Bridge — Consultar estado")]
@@ -301,7 +301,8 @@ class Enrollment:
             try:
                 if action in {"start", "stop", "restart"}:
                     self.action({"start": "Iniciar", "stop": "Detener", "restart": "Reiniciar"}[action] + " Local Bridge",
-                                ["service", action], ["El servicio protege Jobs activos antes de detenerse.",
+                                ["service", action], ["Para iniciar o reiniciar, confirma que no hay otra instancia conectada al mismo túnel.",
+                                "El servicio protege Jobs activos antes de detenerse.",
                                 "El estado local no acredita conexión remota de Browser."])
                 elif action == "configure-bridge":
                     self.bridge_setup(status)
@@ -409,9 +410,7 @@ class Enrollment:
         if not self.status().get("prepared"):
             self.ui.show("GitHub · Lectura remota", ["Prepara primero Local Bridge."])
             return
-        if not self.providers.native_setup("GitHub CLI", self.providers.NATIVE["GitHub CLI"],
-                                           self.ui, root=self.root):
-            self.ui.show("GitHub · Lectura remota", ["Se requiere GitHub CLI."])
+        if not self.providers.ensure_reader_cli(self.ui):
             return
         self.action("GitHub · Lectura remota", ["github-reader"], [
             "Opcional: permite consultar repositorios privados autorizados desde Browser.",
