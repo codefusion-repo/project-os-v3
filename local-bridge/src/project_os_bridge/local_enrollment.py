@@ -964,7 +964,7 @@ def local_status(root):
     from .methodology import installed_receipt
     state = root / "state"
     private_directory(state)
-    load_config(root / "oauth.json", state)
+    verifier = load_config(root / "oauth.json", state)
     result = {"prepared": False, "revision": installed_receipt()["sha"]}
     if not os.path.lexists(root / "service/runtime.json"):
         if os.path.lexists(root / "service"):
@@ -1029,6 +1029,9 @@ def local_status(root):
                           "resend_scopes": sum(alias in values for values in cfg["recipients"].values()) if cfg else 0}
                   for alias, entry in entries.items()},
     )
+    if result["consent"]["browser"] and result["service"]["active"] == "active":
+        from .observability import browser_connection
+        result["browser_connection"] = browser_connection(verifier)
     return result
 
 

@@ -248,13 +248,13 @@ class EnrollmentTests(unittest.TestCase):
                 raise ValueError("DRIVE_ENROLLMENT_PENDING")
             return True
         with patch.object(enrollment, "project_change", side_effect=apply), patch.object(
-                enrollment, "apply_infisical", side_effect=ValueError("INFISICAL_NOT_FOUND")) as infisical:
+                enrollment, "prepare_infisical_scope", side_effect=ValueError("INFISICAL_NOT_FOUND")) as infisical:
             results = enrollment.enable_selected(root, "a", ["drive-delivery", "infisical-enroll", "expo-test"])
         self.assertEqual(calls, ["expo-test", "drive-delivery", "infisical-enroll"])
         self.assertEqual(results["expo-test"], "guardado")
         self.assertIn("DRIVE_ENROLLMENT_PENDING", results["drive-delivery"])
         self.assertIn("grant guardado", results["infisical-enroll"])
-        infisical.assert_called_once_with(root, "a", create=False)
+        infisical.assert_called_once_with(root, "a")
 
     def test_read_only_handle_uses_real_rows_and_never_initializes_a_database(self):
         with tempfile.TemporaryDirectory() as path:

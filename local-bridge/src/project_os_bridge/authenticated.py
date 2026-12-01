@@ -187,7 +187,7 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                     raise PermissionError("DENIED")
                 routes = (backend.routes if backend is not None else ())
                 profiles = sorted(route.split(":", 1)[1] for route in routes
-                                  if USE in ops or not backend.configuration(route)[1])
+                                  if USE in ops or backend.default_environment(route) is None)
                 result["workspace_project"] = {"project": alias, "admitted_grants": effective,
                                                "execution_profiles": profiles}
             if delivery is not None:
@@ -221,6 +221,12 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                               repository_access_basis="local_grant_not_upstream_check")
             if methodology_registered:
                 result["methodology_context_registered"] = True
+            if supervised_workspace and principal() == actor:
+                from .observability import record_browser_connection
+                try:
+                    record_browser_connection(verifier)
+                except (OSError, ValueError, RuntimeError):
+                    pass  # Observation is not authority and cannot block health.
             return result
 
         return await asyncio.to_thread(collect)

@@ -278,6 +278,9 @@ class Enrollment:
         if status.get("unavailable"):
             return state_row("Acceso Browser", "No verificado")
         if status.get("consent", {}).get("browser"):
+            observed = status.get("browser_connection")
+            if observed:
+                return "✓ Conexión remota comprobada · última verificación: " + observed
             return "✓ Acceso Browser autorizado · conexión remota no comprobada"
         return "● Acceso Browser pendiente" if status.get("prepared") else "● Acceso Browser sin configurar"
 
@@ -1030,6 +1033,8 @@ class Enrollment:
             verified = self.query("verify-project", alias)
             choice = self.ui.menu("Proyecto: " + alias, [
                 ("permissions", "Administrar permisos — Consultar y modificar capacidades"),
+                *([("infisical", "Infisical — Preparar o verificar un entorno")]
+                  if set(entry["grants"]) & {"infisical_create", "infisical_enroll"} else []),
                 ("unregister", "Desvincular proyecto — Retirar acceso de agentes"),
                 ("back", "Volver")], descriptions=[
                     "✓ Identidad verificada" if verified and verified.get("identity") else "● Identidad no verificada",
@@ -1043,7 +1048,10 @@ class Enrollment:
                     "Revoca acceso de agentes; conserva archivos, firmas, credenciales e historial."]):
                     return
             elif verified and verified.get("identity") and entry.get("grants_readable", True):
-                self.choose_grants(alias, entry)
+                if choice == "infisical":
+                    self.infisical_project(alias, entry)
+                else:
+                    self.choose_grants(alias, entry)
             else:
                 self.ui.show("Permisos", ["Verifica identidad y configuración antes de cambiar permisos."])
 
@@ -1164,10 +1172,7 @@ class Enrollment:
                 self.action("Revocar notificaciones", ["resend", alias, "revoke-all",
                             "--expected-count", str(entry["resend_scopes"])],
                             ["Retira todos los destinatarios de este proyecto; conserva los de otros proyectos."])
-        fresh = self.status().get("projects", {}).get(alias, {})
-        if ("infisical-create" in selected or "infisical-enroll" in selected) and not fresh.get("infisical"):
-            if set(fresh.get("grants", [])) & {"infisical_create", "infisical_enroll"}:
-                self.infisical_project(alias, fresh)
+        # Resources are verified on demand, without selecting one fixed environment.
         self.ui.show("Permisos", ["Consulta el estado actualizado del proyecto; los requisitos pendientes permanecen bloqueados."])
 
     def infisical_project(self, alias, entry):
@@ -1181,7 +1186,13 @@ class Enrollment:
             "La identidad lectora requiere acceso efectivo a la reserva antes de activarla."
         ])
         if mode in ("create", "enroll"):
-            self.action("Infisical · " + mode, ["infisical-project", alias, mode], [
+            environments = ("dev", "staging") if mode == "create" else ("dev", "staging", "prod")
+            environment = self.ui.menu("Entorno de esta operación", [(env, env) for env in environments] + [("back", "Volver")],
+                                       descriptions=["El proyecto conserva un registro único. Solo se verifican permisos efectivos."])
+            if environment not in environments:
+                return
+            self.action("Infisical · " + mode, ["infisical-project", alias, mode, "--environment", environment], [
+                "Entorno: " + environment,
                 "Destino derivado de la identidad GitHub verificada de " + alias,
                 "Reutiliza la reserva, carpetas, política e identidades existentes.",
                 "Si el proveedor deniega acceso, revisa la membresía en Infisical."

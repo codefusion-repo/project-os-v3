@@ -754,8 +754,8 @@ class AdministrationTerminal(unittest.TestCase):
                 os.write(master, b"\r")
                 os.write(master, b"\x1b[6~")
                 wait_for(b"Cancel")
-                os.write(master, b"\x1b[5~")
-                wait_for(b"Scope 0")
+                os.write(master, b"\x1b[5~\r")
+                # Enter must remain inert after returning to instructions.
                 os.write(master, b"\x1b[6~\r")
                 wait_for(b"RESULT: False")
                 self.assertEqual(proc.wait(timeout=8), 0)
