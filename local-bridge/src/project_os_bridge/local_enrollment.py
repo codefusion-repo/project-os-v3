@@ -35,6 +35,8 @@ from .wsl_enrollment_v1 import raw_config
 BROWSER = "allow-authenticated-probe"
 DIAGNOSTICS = "allow-operational-diagnostics"
 INSTANCE_FLAGS = {"browser": BROWSER, "diagnostics": DIAGNOSTICS, "maintenance": MAINTENANCE}
+INSTALLATION_FLAGS = {"browser": BROWSER, "github": FLAG, "admin": MANIFEST,
+                      "diagnostics": DIAGNOSTICS, "maintenance": MAINTENANCE}
 EXECUTE = {"workspace_prepare", "workspace_materialize", "workspace_execute"}
 GROUPS = {
     "prepare": {"workspace_prepare", "workspace_context", "workspace_materialize"},
@@ -146,6 +148,11 @@ def marker(path, enabled, *, manifest=False):
     return True
 
 
+def installation_selection(root):
+    return {name for name, filename in INSTALLATION_FLAGS.items()
+            if marker_present(root / "state" / filename)}
+
+
 def installation(root, capability, enabled):
     if capability == "admin" and enabled:
         return enable_remote_wsl(root)
@@ -156,6 +163,51 @@ def installation(root, capability, enabled):
                 registry_entries(root / "service/runtime.json")
         return marker(state / (MANIFEST if capability == "admin" else (FLAG if capability == "github" else INSTANCE_FLAGS[capability])),
                       enabled, manifest=capability == "admin")
+
+
+def apply_installation(root, selected, expected, *, start=False, wait_seconds=30):
+    """One confirmed selection, with independent and verified outcomes."""
+    import time
+    selected, expected = set(selected), set(expected)
+    if not (selected | expected) <= INSTALLATION_FLAGS.keys():
+        raise ValueError("INVALID_INSTALLATION_SELECTION")
+    if installation_selection(root) != expected:
+        raise PermissionError("INSTALLATION_PERMISSIONS_CHANGED")
+    outcomes = {}
+    if start:
+        service_operation(root, "start")
+    if selected - expected:
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                require_https(root, root / "state")
+                break
+            except OPERATION_ERRORS:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(min(1, max(0, deadline - time.monotonic())))
+    for name in (*[n for n in reversed(INSTALLATION_FLAGS) if n in expected - selected],
+                 *[n for n in INSTALLATION_FLAGS if n in selected - expected]):
+        if installation_selection(root) != expected:
+            raise PermissionError("INSTALLATION_PERMISSIONS_CHANGED")
+        try:
+            if name == "admin" and name in selected:
+                require_https(root, root / "state")
+            installation(root, name, name in selected)
+            expected.symmetric_difference_update({name})
+            if installation_selection(root) != expected:
+                raise PermissionError("INSTALLATION_PERMISSIONS_CHANGED")
+            outcomes[name] = "guardado" if name in selected else "revocado"
+        except OPERATION_ERRORS as exc:
+            outcomes[name] = "pendiente · " + category(exc)
+            if installation_selection(root) != expected:
+                raise PermissionError("INSTALLATION_PERMISSIONS_CHANGED") from None
+    actual = installation_selection(root)
+    for name in INSTALLATION_FLAGS:
+        outcomes.setdefault(name, "autorizado" if name in actual else "omitido")
+        if (name in actual) != (name in selected):
+            outcomes[name] = "pendiente · " + outcomes[name]
+    return outcomes
 
 
 def change_grants(current, selected, enable):
@@ -349,16 +401,21 @@ def category(error):
     return message if re.fullmatch(r"[A-Z][A-Z0-9_]{2,79}", message) else "CONFIGURACION_O_AUTORIZACION_NO_VERIFICADA"
 
 
-def enable_selected(root, alias, selected):
+def enable_selected(root, alias, selected, *, expected=None):
     """Keep independent successes when an optional prerequisite is missing."""
     ordered = sorted(set(selected), key=lambda name: (
         name.startswith("infisical-") or name == "drive-delivery", name))
     outcomes = {}
     for group in ordered:
         try:
-            changed = project_change(root, alias, [group], True)
+            changed = (project_change(root, alias, [group], True) if expected is None else
+                       project_change(root, alias, [group], True, expected=expected))
+            if expected is not None:
+                expected = set(expected) | GROUPS[group]
             outcomes[group] = "guardado" if changed else "ya configurado"
         except OPERATION_ERRORS as exc:
+            if category(exc) == "PROJECT_PERMISSIONS_CHANGED":
+                raise
             outcomes[group] = "pendiente · " + category(exc)
     if "infisical-enroll" in outcomes and not outcomes["infisical-enroll"].startswith("pendiente"):
         try:
@@ -444,7 +501,7 @@ def hidden(prompt):
             raise PermissionError("PRIVATE_TERMINAL_REQUIRED") from None
 
 
-def configure_resend(root, project, enabled, *, configure_only=False, revoke_all=False, expected_count=None):
+def configure_resend(root, project, enabled, *, configure_only=False, revoke_all=False, expected_count=None, reuse_recipient=False):
     from .notifications import EMAIL, KEY
     with local_change(root) as state:
         if project != "installation" and project not in registry_entries(root / "service/runtime.json"):
@@ -489,13 +546,115 @@ def configure_resend(root, project, enabled, *, configure_only=False, revoke_all
             for address in recipients:
                 resend_scope(data, project, address, False, timestamp)
             return write_private(path, raw, validate_config(data, allow_disconnected=True), 16384)
-        address = input("Correo interno autorizado (vacío cancela): ").strip()
+        recipients = list(data["recipients"])
+        address = recipients[0] if enabled and reuse_recipient and len(recipients) == 1 else input(
+            "Correo interno autorizado (vacío cancela): ").strip()
         if not address:
             return False
         if len(address) > 254 or not EMAIL.fullmatch(address):
             raise ValueError("INVALID_INTERNAL_RECIPIENT")
         modified = resend_scope(data, project, address, enabled, timestamp)
         return write_private(path, raw, validate_config(modified, allow_disconnected=not enabled), 16384)
+
+
+def notification_count(root, alias):
+    cfg = resend_config(root / "state")
+    return sum(alias in values for values in cfg["recipients"].values()) if cfg else 0
+
+
+def enable_notifications(root, alias):
+    configure_resend(root, alias, True, reuse_recipient=True)
+    return "verificado" if notification_count(root, alias) else "pendiente · DESTINATARIO_NO_AUTORIZADO"
+
+
+def edit_project(root, alias, add, remove, retain, expected, *, notifications="keep", expected_count=0):
+    """Apply only the explicitly selected delta; retain partial grants as-is."""
+    expected = set(expected)
+    if set(add) & set(remove) or set(remove) & set(retain):
+        raise ValueError("INVALID_PERMISSION_SELECTION")
+    with local_change(root) as state:
+        entries = registry_entries(root / "service/runtime.json")
+        _, grants = raw_config(state / SUPERVISED_GRANTS, 65536, missing=True)
+        validate_grants(grants)
+        if alias not in entries or set(grants.get(alias, [])) != expected:
+            raise PermissionError("PROJECT_PERMISSIONS_CHANGED")
+    if notifications != "keep" and notification_count(root, alias) != expected_count:
+        raise PermissionError("NOTIFICATION_PERMISSIONS_CHANGED")
+    outcomes = {}
+    if remove:
+        project_change(root, alias, remove, False, retain=retain, expected=expected)
+        updated = change_grants(expected, remove, False)
+        if retain:
+            updated |= expected & set().union(*(GROUPS[name] for name in retain))
+        expected = updated
+        outcomes.update({group: "revocado" for group in remove})
+    if add:
+        outcomes.update(enable_selected(root, alias, add, expected=expected))
+    if notifications != "keep":
+        try:
+            if notification_count(root, alias) != expected_count:
+                raise PermissionError("NOTIFICATION_PERMISSIONS_CHANGED")
+            if notifications == "enable":
+                outcomes["notifications"] = enable_notifications(root, alias)
+            else:
+                configure_resend(root, alias, False, revoke_all=True, expected_count=expected_count)
+                outcomes["notifications"] = "revocado" if not notification_count(root, alias) else "pendiente"
+        except OPERATION_ERRORS as exc:
+            outcomes["notifications"] = "pendiente · " + category(exc)
+    return outcomes
+
+
+def prepare_project_config(root, config, alias, repository, repository_id):
+    """Write only the confirmed binding, preserving existing v2 preferences."""
+    from .github_context import PROJECT
+    from .github_operational import checked_project_config
+    from .methodology import checkout, git
+    from .project_enrollment import repository_identity
+    project = config.parent.parent
+    if (config != project / ".project-os/config.json" or not PROJECT.fullmatch(alias)
+            or alias.casefold() == "installation" or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+            or any(part in {".", ".."} for part in repository.split("/"))
+            or type(repository_id) is not int or not 0 < repository_id <= 2**63 - 1):
+        raise ValueError("INVALID_PROJECT_BINDING")
+    checkout(project, repository)
+    if repository_identity(root, repository) != repository_id:
+        raise PermissionError("GITHUB_REPOSITORY_ID_CHANGED")
+    with local_change(root):
+        entries = registry_entries(root / "service/runtime.json")
+        if any(name.casefold() == alias.casefold() or entry["repository_id"] == repository_id
+               for name, entry in entries.items()):
+            raise PermissionError("PROJECT_ALREADY_REGISTERED")
+        if git(project, "ls-files", "--", ".project-os/"):
+            raise PermissionError("PROJECT_CONFIG_TRACKED")
+        git(project, "check-ignore", "--", ".project-os/config.json")
+        git(project, "check-ignore", "--", ".project-os/.enrollment-probe")
+        config.parent.mkdir(mode=0o700, exist_ok=True)
+        checked_project_config(config)
+        raw, data = raw_config(config, 65536, missing=True)
+        if raw is None:
+            data = {"version": 2, "name": project.name, "repositories": [], "checkouts": {}}
+        if (type(data.get("version")) is not int or data["version"] != 2
+                or not set(data) <= {"version", "name", "repositories", "checkouts", "prompt_dir", "github_context"}
+                or not isinstance(data.get("repositories"), list)
+                or not all(isinstance(item, str) for item in data["repositories"])
+                or not isinstance(data.get("checkouts", {}), dict)):
+            raise ValueError("INVALID_PROJECT_CONFIG")
+        binding = {"project": alias, "repository": repository, "repository_id": repository_id}
+        if data.get("github_context", binding) != binding:
+            raise PermissionError("PROJECT_BINDING_MISMATCH")
+        repos = {item.casefold(): item for item in data["repositories"]}
+        if len(repos) != len(data["repositories"]):
+            raise ValueError("INVALID_PROJECT_CONFIG")
+        name = repos.setdefault(repository.casefold(), repository)
+        locations = data.get("checkouts", {})
+        if any(key.casefold() == name.casefold() and value != str(project)
+               for key, value in locations.items()):
+            raise PermissionError("PROJECT_BINDING_MISMATCH")
+        locations[name] = str(project)
+        data.update(repositories=list(repos.values()), checkouts=locations, github_context=binding)
+        write_private(config, raw, data)
+        if read_project_binding(config) != (alias, repository, repository_id):
+            raise PermissionError("PROJECT_BINDING_MISMATCH")
 
 
 def disconnect_provider(root, provider):
@@ -1116,8 +1275,15 @@ def main():
     install = commands.add_parser("installation")
     install.add_argument("capability", choices=(*INSTANCE_FLAGS, "admin", "github"))
     install.add_argument("mode", choices=("enable", "revoke"))
+    installation_set = commands.add_parser("installation-set")
+    installation_set.add_argument("--selected", nargs="*", choices=tuple(INSTALLATION_FLAGS), required=True)
+    installation_set.add_argument("--expected", nargs="*", choices=tuple(INSTALLATION_FLAGS), required=True)
+    installation_set.add_argument("--start", action="store_true")
     register = commands.add_parser("register")
     register.add_argument("config", type=Path)
+    register.add_argument("--alias")
+    register.add_argument("--repository")
+    register.add_argument("--repository-id", type=int)
     register.add_argument("--groups", nargs="*", choices=tuple(GROUPS), default=())
     register.add_argument("--notifications", action="store_true")
     revoke = commands.add_parser("unregister")
@@ -1128,6 +1294,13 @@ def main():
     grants.add_argument("groups", nargs="+", choices=tuple(GROUPS))
     grants.add_argument("--retain", nargs="*", choices=tuple(GROUPS), default=())
     grants.add_argument("--expected", nargs="*", choices=tuple(sorted(WORKSPACE_OPS)))
+    edit = commands.add_parser("project-edit")
+    edit.add_argument("alias")
+    for field in ("add", "remove", "retain"):
+        edit.add_argument("--" + field, nargs="*", choices=tuple(GROUPS), default=())
+    edit.add_argument("--expected", nargs="*", choices=tuple(sorted(WORKSPACE_OPS)), required=True)
+    edit.add_argument("--notifications", choices=("keep", "enable", "revoke"), default="keep")
+    edit.add_argument("--expected-count", type=int, default=0)
     mail = commands.add_parser("resend")
     mail.add_argument("project")
     mail.add_argument("mode", choices=("enable", "revoke", "configure", "revoke-all"))
@@ -1190,13 +1363,29 @@ def main():
             "infisical-project": "Preparar o verificar el recurso Infisical seleccionado",
             "service": "Cambiar el estado del servicio Local Bridge",
             "installation": "Cambiar la autorización de instalación seleccionada",
+            "installation-set": "Aplicar el alcance de instalación seleccionado",
+            "project-edit": "Aplicar los cambios de permisos seleccionados",
             "unregister": "Desvincular el repositorio seleccionado",
             "disconnect-provider": "Retirar la conexión local seleccionada",
             "bridge-edit": "Editar la configuración Local Bridge",
             "update-apply": "Aplicar la versión de mantenimiento revisada",
         }
+        if action == "installation-set":
+            print("Activar: " + (", ".join(sorted(set(args.selected) - set(args.expected))) or "ninguna"))
+            print("Revocar: " + (", ".join(sorted(set(args.expected) - set(args.selected))) or "ninguna"))
+            print("Iniciar servicio y túnel: " + ("sí" if args.start else "no"))
+        if action == "project-edit":
+            print("Proyecto: " + args.alias)
+            print("Autorizar: " + (", ".join(args.add) or "ninguna"))
+            print("Revocar: " + (", ".join(args.remove) or "ninguna"))
+            print("Notificaciones: " + args.notifications)
         if action == "register":
-            alias, repository, _ = read_project_binding(args.config)
+            if any(value is not None for value in (args.alias, args.repository, args.repository_id)):
+                if not args.alias or not args.repository or not args.repository_id:
+                    raise ValueError("INVALID_PROJECT_BINDING")
+                alias, repository = args.alias, args.repository
+            else:
+                alias, repository, _ = read_project_binding(args.config)
             print("Repositorio: " + repository + " → " + alias)
             print("Capacidades: " + (", ".join(args.groups) or "ninguna adicional"))
             if args.notifications:
@@ -1224,17 +1413,28 @@ def main():
             service_operation(root, args.operation)
             print("Estado del servicio verificado.")
             return
+        if action in {"installation-set", "project-edit"}:
+            outcomes = (apply_installation(root, args.selected, args.expected, start=args.start)
+                        if action == "installation-set" else
+                        edit_project(root, args.alias, args.add, args.remove, args.retain, args.expected,
+                                     notifications=args.notifications, expected_count=args.expected_count))
+            for name, outcome in outcomes.items():
+                print(f"{name}  {outcome}")
+            if any("pendiente" in outcome for outcome in outcomes.values()):
+                raise SystemExit(1)
+            return
         if action == "installation":
             changed = installation(root, args.capability, enabled)
         elif action == "register":
+            if args.alias is not None:
+                prepare_project_config(root, args.config, args.alias, args.repository, args.repository_id)
             alias, _, _ = read_project_binding(args.config)
             changed, _ = update_runtime(root, config=args.config)
             if changed:
                 outcomes = enable_selected(root, alias, args.groups)
                 if args.notifications:
                     try:
-                        configure_resend(root, alias, True)
-                        outcomes["notifications"] = "guardado"
+                        outcomes["notifications"] = enable_notifications(root, alias)
                     except OPERATION_ERRORS as exc:
                         outcomes["notifications"] = "pendiente · " + category(exc)
                 for name, outcome in outcomes.items():
