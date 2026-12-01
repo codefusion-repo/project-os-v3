@@ -550,6 +550,7 @@ class Enrollment:
             if status.get("prepared"):
                 if not status.get("consent", {}).get("browser"):
                     options.append(("complete", "Completar configuración — Autorizar Browser"))
+                options.append(("edit", "Editar configuración"))
                 options.append(("consent", "Permisos de instalación — Autorizar o revocar funciones remotas"))
             options += [("diagnose", "Diagnóstico — Consultar estado"), ("back", "Volver")]
             choice = self.ui.menu("Local Bridge", options, descriptions=[
@@ -559,6 +560,15 @@ class Enrollment:
             focus = choice
             if choice == "complete":
                 self.complete_browser()
+            elif choice == "edit":
+                if status["service"]["active"] not in {"inactive", "failed"}:
+                    self.ui.show("Editar Local Bridge", ["Detén el servicio desde el menú principal antes de editar."])
+                else:
+                    self.action("Editar Local Bridge", ["bridge-edit"], [
+                        "Edita WorkOS, túnel, clave runtime y TLS local; no inicia el servicio.",
+                        "Si cambia la identidad o el túnel, revoca primero los permisos de instalación.",
+                        "Si cambia el sujeto o emisor, desvincula también los proyectos y revoca sus permisos.",
+                        "La configuración local no prueba conectividad remota."])
             elif choice == "consent":
                 self.consents(status)
             elif choice == "diagnose":
@@ -958,12 +968,8 @@ class Enrollment:
             return
         ident = self.query("identity", repository)
         if type(ident) is not int or ident <= 0:
-            self.ui.show("Identidad pendiente", ["Se necesita acceso restringido GitHub para verificar la identidad del repositorio."])
-            if self.configure_reader():
-                ident = self.query("identity", repository)
-        if type(ident) is not int or ident <= 0:
-            self.ui.show("Identidad pendiente", ["Verifica acceso de lectura al repositorio con la credencial dedicada del Bridge.",
-                "Consulta Integraciones → Git y GitHub → Acceso restringido del Bridge."])
+            self.ui.show("Identidad pendiente", ["Verifica el acceso al repositorio con la sesión HTTPS de GitHub CLI.",
+                "Consulta Integraciones → Git y GitHub. No se requiere otra credencial."])
             return
         conflicts = [name for name, entry in entries.items() if entry["repository_id"] == ident]
         if conflicts:

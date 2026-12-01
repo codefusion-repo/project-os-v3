@@ -13,7 +13,7 @@ from project_os_bridge.core import Jobs
 from project_os_bridge.execution import WorkspaceWSL
 from project_os_bridge.infisical import (
     BINDINGS, CREATE, ENROLL, ENROLLMENT, FOLDERS, PROJECTS, PUBLIC_MARKER, READ, USE, WRITE,
-    InfisicalBindings, InfisicalClient, InfisicalError, creation_description, profile_marker, reservation, validate_binding,
+    InfisicalBindings, InfisicalClient, InfisicalError, creation_description, profile_marker, reservation, validate_binding, validate_enrollment,
 )
 from project_os_bridge.worker import run_pending
 from project_os_bridge.workspace_jobs import (

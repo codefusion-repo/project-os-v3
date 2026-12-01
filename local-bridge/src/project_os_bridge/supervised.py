@@ -57,6 +57,10 @@ def commands(root):
     context.load_verify_locations(cafile=str(ca))
     env = {"PATH":"/usr/bin:/bin", "HOME":str(Path.home()), "LC_ALL":"C",
            "XDG_RUNTIME_DIR":f"/run/user/{os.getuid()}"}
+    # Service and operator resolve the same owner-native gh configuration.
+    for name in ("GH_CONFIG_DIR", "XDG_CONFIG_HOME"):
+        if os.environ.get(name):
+            env[name] = os.environ[name]
     bridge = [sys.executable, "-I", "-m", "project_os_bridge.authenticated",
               "--config",str(root/"oauth.json"),"--state-dir",str(root/"state"),
               "--port","8765","--tls-cert",str(cert),"--tls-key",str(cert_key),

@@ -451,7 +451,7 @@ class AdministrationTerminal(unittest.TestCase):
             try:
                 wait_for(b"Actualizar observaciones")
                 os.write(master, b"\r")  # Git and GitHub, no Space
-                wait_for(b"Configurar SSH (opcional)")
+                wait_for(b"Verificar conexi")
                 os.write(master, b"\x03")  # cancel submenu
                 wait_for(b"Actualizar observaciones")
                 os.write(master, b"\x03")

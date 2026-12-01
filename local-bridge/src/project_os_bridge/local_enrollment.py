@@ -506,6 +506,100 @@ def infisical_field(label, valid, *, default="", secret=False):
         print("Valor inválido. Revisa " + label + ".")
 
 
+def edit_bridge(root):
+    """Edit the existing stopped service without granting a new principal access."""
+    from .maintenance import Maintenance
+    from .service_setup import generate_tls
+    from .setup_instance import validate_subject
+    from .workos_auth import validate_issuer, validate_resource, Verifier
+    from .supervised import commands
+    from .github_operational import read_runtime
+    unit = prepared_unit(root)
+    controller = Maintenance(root, Path(sys.executable).parents[3])
+    with exclusive_lifecycle(), controller.locked():
+        require_no_installation(Path(sys.executable))
+        status = snapshot(unit)
+        if status["active"] not in {"inactive", "failed"} or status["pending_job"]:
+            raise PermissionError("STOP_BRIDGE_FIRST")
+        record = controller.current()
+        if record and record["state"] not in {"SUCCEEDED", "BLOCKED"}:
+            raise PermissionError("BRIDGE_MAINTENANCE_BUSY")
+        state = root / "state"
+        if os.path.lexists(state / "jobs.sqlite3"):
+            controller.idle_jobs()
+        service = root / "service"
+        oauth_path, runtime_path = root / "oauth.json", service / "runtime.json"
+        old_oauth, oauth = raw_config(oauth_path, 16384)
+        old_runtime, runtime = raw_config(runtime_path, 65536)
+        read_runtime(runtime_path)
+        key_path = service / "runtime-key"
+        old_key = private_bytes(key_path, 4096)
+        def valid(validator, value):
+            try:
+                validator(value)
+                return True
+            except ValueError:
+                return False
+        updated = {
+            "issuer": infisical_field("Dominio AuthKit (WorkOS)", lambda v: valid(validate_issuer, v), default=oauth["issuer"]),
+            "resource": infisical_field("URL MCP del túnel", lambda v: valid(validate_resource, v), default=oauth["resource"]),
+            "subject": infisical_field("ID de usuario WorkOS", lambda v: valid(validate_subject, v),
+                                       default=oauth["subject"], secret=True),
+        }
+        Verifier(updated["issuer"], updated["resource"], updated["subject"], state)
+        if updated != oauth:
+            # A new principal or tunnel must not inherit old remote authority.
+            if any(os.path.lexists(state / name) for name in (*INSTANCE_FLAGS.values(), FLAG, MANIFEST)):
+                raise PermissionError("REVOKE_INSTALLATION_PERMISSIONS_FIRST")
+            if (updated["issuer"], updated["subject"]) != (oauth["issuer"], oauth["subject"]):
+                _, grants = raw_config(state / SUPERVISED_GRANTS, 65536, missing=True)
+                if grants or runtime.get("github_projects") or runtime.get("project_config"):
+                    raise PermissionError("REVOKE_PROJECT_PERMISSIONS_FIRST")
+        key = infisical_field("Clave runtime del túnel (Read + Use)", lambda v: bool(re.fullmatch(r"[!-~]{16,4096}", v)),
+                               default=old_key.decode("ascii") if updated["resource"] == oauth["resource"] else "",
+                               secret=True).encode("ascii")
+        renew = input("¿Renovar TLS local? (s/N; Ctrl+C cancela): ").strip().casefold() in {"s", "si", "sí"}
+        updated_runtime = {**runtime, "tunnel_id": updated["resource"].rsplit("/", 1)[-1]}
+        replacements = {}
+        if updated != oauth:
+            replacements[oauth_path] = (json.dumps(updated) + "\\n").encode()
+        if updated_runtime != runtime:
+            replacements[runtime_path] = (json.dumps(updated_runtime) + "\\n").encode()
+        if key != old_key:
+            replacements[key_path] = key
+        with tempfile.TemporaryDirectory(dir=service) as folder:
+            stage = Path(folder)
+            if renew:
+                generate_tls(stage)
+                for name in ("ca.pem", "server.pem", "server-key.pem"):
+                    replacements[service / name] = private_bytes(stage / name, 16384)
+            originals = {path: private_bytes(path, 65536) for path in replacements}
+            applied = []
+            def replace_bytes(path, value):
+                with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".bridge-edit-", delete=False) as stream:
+                    pending = Path(stream.name)
+                    try:
+                        stream.write(value)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                        os.replace(pending, path)
+                        sync_dir(path.parent)
+                    finally:
+                        pending.unlink(missing_ok=True)
+            try:
+                for path, value in replacements.items():
+                    if private_bytes(path, 65536) != originals[path]:
+                        raise PermissionError("CONFIG_CHANGED")
+                    applied.append(path)
+                    replace_bytes(path, value)
+                commands(root)  # Local format, owner, tunnel and TLS consistency only.
+            except BaseException:
+                for path in reversed(applied):
+                    replace_bytes(path, originals[path])
+                raise
+        return bool(replacements)
+
+
 def configure_infisical(root):
     from .infisical import binding_write_lock, validate_connection, SLUG, UUID, connection_only
     with local_change(root) as state:
@@ -896,6 +990,7 @@ def main():
     mail.add_argument("mode", choices=("enable", "revoke", "configure", "revoke-all"))
     mail.add_argument("--expected-count", type=int)
     commands.add_parser("infisical")
+    commands.add_parser("bridge-edit")
     commands.add_parser("codex-toolchain")
     infisical_project = commands.add_parser("infisical-project")
     infisical_project.add_argument("alias")
@@ -979,6 +1074,8 @@ def main():
         elif action == "resend":
             changed = configure_resend(root, args.project, enabled, configure_only=args.mode == "configure",
                                        revoke_all=args.mode == "revoke-all", expected_count=args.expected_count)
+        elif action == "bridge-edit":
+            changed = edit_bridge(root)
         elif action == "codex-toolchain":
             changed = configure_codex_toolchain(root)
         elif action == "infisical-project":
