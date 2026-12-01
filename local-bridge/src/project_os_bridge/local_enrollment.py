@@ -709,8 +709,8 @@ def configure_resend(root, project, enabled, *, configure_only=False, revoke_all
 def resend_recipients(root):
     """Owner-local projection: no sender key, secrets or mutation."""
     prepared_unit(root)
-    _, data = raw_config(root / "state/resend.json", 16384, missing=True)
-    if not data:
+    raw, data = raw_config(root / "state/resend.json", 16384, missing=True)
+    if raw is None:
         return {"recipients": [], "configured": False}
     data = validate_config(data, allow_disconnected=True)
     return {"recipients": [{"email": address, "scopes": sorted(scopes)}
