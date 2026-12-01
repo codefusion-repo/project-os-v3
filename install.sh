@@ -4,43 +4,22 @@ set -eu
 umask 077
 case "$(uname -s)" in Linux) ;; *) printf '%s\n' 'Se requiere Linux o WSL.' >&2; exit 1;; esac
 command -v git >/dev/null 2>&1 || { printf '%s\n' 'Falta Git.' >&2; exit 1; }
-# Interactive Ubuntu bootstrap only. System upgrade is optional; never run
-# APT during the internal re-exec, maintenance preparation or unattended CI.
-KIT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-if [ "${1-}" != '--project-os-internal' ] && [ "${1-}" != '--prepare-current' ] &&
-   [ -t 0 ] && [ -t 1 ] && [ "$(id -u)" -ne 0 ] &&
-   grep -Eq '^ID="?ubuntu"?$' /etc/os-release && command -v sudo >/dev/null 2>&1; then
-    packages=
-    if ! command -v python3 >/dev/null 2>&1 || ! python3 -I -c 'import venv, ensurepip' >/dev/null 2>&1; then
+# Offer only missing Ubuntu prerequisites in an interactive first installation.
+# Maintenance and noninteractive execution never request sudo.
+if ! command -v python3 >/dev/null 2>&1 || ! python3 -I -c 'import venv, ensurepip' >/dev/null 2>&1; then
+    if [ "${1-}" != '--project-os-internal' ] && [ "${1-}" != '--prepare-current' ] &&
+       [ -t 0 ] && [ -t 1 ] && [ "$(id -u)" -ne 0 ] &&
+       grep -Eq '^ID="?ubuntu"?$' /etc/os-release && command -v sudo >/dev/null 2>&1; then
         packages=python3-venv
         command -v python3 >/dev/null 2>&1 || packages="python3 python3-venv"
         printf 'Faltan prerrequisitos de Python. Instalar %s desde apt oficial con sudo? [s/N]: ' "$packages"
-        read -r answer || answer=
-        case "$answer" in s|S) ;; *) printf '%s\n' 'Prerrequisitos pendientes; instalación cancelada.' >&2; exit 1 ;; esac
-    fi
-    upgrade=no
-    launcher=${PROJECT_OS_BIN_DIR:-"${HOME:?}/.local/bin"}/project-os-v3
-    if [ ! -e "$KIT_DIR/.venv" ] && [ ! -L "$KIT_DIR/.venv" ] &&
-       [ ! -e "$KIT_DIR/local-bridge/.venv" ] && [ ! -L "$KIT_DIR/local-bridge/.venv" ] &&
-       [ ! -e "$launcher" ] && [ ! -L "$launcher" ]; then
-        printf '%s' 'Actualizar los paquetes del sistema Ubuntu (opcional, puede requerir reinicio)? [s/N]: '
-        read -r answer || answer=
-        case "$answer" in s|S) upgrade=yes ;; esac
-    fi
-    if [ -n "$packages" ] || [ "$upgrade" = yes ]; then
-        printf '%s\n' 'Actualizando índices APT…'
-        sudo apt-get update
-        if [ "$upgrade" = yes ]; then
-            printf '%s\n' 'Actualizando paquetes del sistema…'
-            sudo apt-get upgrade -y
-        fi
-        if [ -n "$packages" ]; then
-            sudo apt-get install $packages
-        fi
+        read -r answer
+        case "$answer" in s|S) sudo apt-get update && sudo apt-get install $packages ;; *) exit 1 ;; esac
     fi
 fi
 command -v python3 >/dev/null 2>&1 || { printf '%s\n' 'Falta Python 3.9 o superior.' >&2; exit 1; }
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || { printf '%s\n' 'Se requiere Python 3.9 o superior.' >&2; exit 1; }
+KIT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 if [ "${1-}" != '--project-os-internal' ]; then
     # Load the script before a fast-forward can replace this file on disk.
     exec sh -c "$(cat -- "$KIT_DIR/install.sh")" project-os-install --project-os-internal "$KIT_DIR" "$@"
