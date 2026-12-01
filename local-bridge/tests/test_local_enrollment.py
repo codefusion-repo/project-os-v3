@@ -400,6 +400,80 @@ class EnrollmentTests(unittest.TestCase):
             self.assertFalse((state / enrollment.BROWSER).exists())
             self.assertEqual(original, hashlib.sha256(writer.db.read_bytes()).hexdigest())
 
+    def test_owner_monitor_includes_maintenance_and_preserves_receipt_privacy(self):
+        from project_os_bridge.maintenance import request, save
+        from project_os_bridge.notifications import maintenance_event, receipt_key, NotificationSender
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            service = root / "service"
+            service.mkdir(mode=0o700)
+            history = service / "maintenance"
+            history.mkdir(mode=0o700)
+            actor = "user_TestSubject"
+            save(root / "oauth.json", {"issuer": "https://fixture.authkit.app",
+                 "resource": "https://api.openai.com/v1/mcp/fixture", "subject": actor})
+            save(service / "runtime.json", {"tunnel": "fixture", "tunnel_id": "fixture",
+                                            "image": None, "github_projects": {}})
+            writer = Jobs(state, Policy([(actor, "submit", "disposable"), (actor, "read", "disposable")]))
+            ident = writer.submit(actor, "disposable", "probe_check", "ordinary")
+            marker = state / enrollment.MAINTENANCE
+            marker.touch(mode=0o600)
+            def record(key, status, stamp):
+                return {"request": request("update", "a"*40, "b"*40, "c"*64, 123, key),
+                        "state": status, "stage": "complete", "flags": [],
+                        "previous": {"sha": "a"*40, "wheel_sha256": "d"*64},
+                        "updated_at": stamp}
+            recent = record("1"*64, "SUCCEEDED", "2099-01-01T00:00:00+00:00")
+            older = record("2"*64, "BLOCKED", "2020-01-01T00:00:00+00:00")
+            save(history / "active.json", recent)
+            save(history / ("2"*64 + ".json"), older)
+            cfg = {"from": "sender@example.test", "api_key": "re_fixture_key",
+                   "enabled_since": "2021-01-01T00:00:00+00:00",
+                   "recipients": {"recipient@example.test": ["installation", "demo"]}}
+            save(state / "resend.json", cfg)
+            sender = NotificationSender(writer, actor, lambda: True)
+            sender.schema()
+            with writer.transaction() as conn:
+                conn.execute("INSERT INTO notification_receipts VALUES(?,?, 'ACCEPTED',?,1,?,NULL,?,0)",
+                             (receipt_key(maintenance_event(recent)["identity"], "recipient@example.test"),
+                              "fixture", 1, 1, "fixture"))
+            with patch.object(enrollment, "prepared_unit"):
+                page = enrollment.observe_jobs(root, filters={"limit": 1})
+                self.assertEqual(page["jobs"][0]["id"], "1"*64)
+                self.assertIsNone(page["jobs"][0]["elapsed_seconds"])
+                next_page = enrollment.observe_jobs(root, filters={"cursor": page["next_cursor"], "limit": 2})
+                self.assertEqual([row["id"] for row in next_page["jobs"]], [ident, "2"*64])
+                self.assertIsNone(next_page["next_cursor"])
+                self.assertEqual(len(enrollment.observe_jobs(root, filters={"resource": "maintenance"})["jobs"]), 2)
+                self.assertEqual(len(enrollment.observe_jobs(root, filters={"project": "installation",
+                                  "state": "BLOCKED"})["jobs"]), 1)
+                self.assertEqual(enrollment.observe_jobs(root, job="1"*64)["resend_receipts"], ["accepted"])
+                self.assertEqual(enrollment.observe_jobs(root, job="2"*64)["resend_receipts"], ["absent"])
+                self.assertNotIn("recipient@example.test", str(enrollment.observe_jobs(root, job="1"*64)))
+                recipients = enrollment.resend_recipients(root)
+                self.assertEqual(recipients, {"configured": True, "recipients": [
+                    {"email": "recipient@example.test", "scopes": ["demo", "installation"]}]})
+                self.assertNotIn(cfg["api_key"], str(recipients))
+                # Refresh sees real state transitions and archive, not a cached list.
+                recent["state"] = "RUNNING"
+                save(history / "active.json", recent)
+                self.assertEqual(enrollment.observe_jobs(root, filters={"state": "RUNNING"})["jobs"][0]["id"], "1"*64)
+                marker.unlink()
+                self.assertEqual([row["id"] for row in enrollment.observe_jobs(root)["jobs"]], [ident])
+                with self.assertRaises(PermissionError):
+                    enrollment.observe_jobs(root, job="1"*64)
+                with self.assertRaises(PermissionError):
+                    enrollment.observe_jobs(root, filters={"resource": "maintenance"})
+                cfg["api_key"] = ""
+                save(state / "resend.json", cfg)
+                self.assertFalse(enrollment.resend_recipients(root)["configured"])
+                self.assertEqual(enrollment.resend_recipients(root)["recipients"], recipients["recipients"])
+                save(state / "resend.json", {})
+                with self.assertRaises(ValueError):
+                    enrollment.resend_recipients(root)
+
     def test_resend_configuration_edit_preserves_recipients_and_cutoff(self):
         from contextlib import nullcontext
         from unittest.mock import patch
