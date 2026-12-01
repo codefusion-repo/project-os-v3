@@ -58,7 +58,10 @@ class AuthTests(unittest.TestCase):
 
         git("init", "-q")
         git("remote", "add", "origin", "https://github.com/" + repository + ".git")
-        for name, data in ((".gitignore", ".project-os/\n"), ("package.json", "{}"), ("package-lock.json", "{}")):
+        for name, data in ((".gitignore", ".project-os/\n"),
+                           ("package.json", json.dumps({"dependencies": {"expo": "fixture"},
+                                                        "scripts": {"test": "fixture", "typecheck": "fixture"}})),
+                           ("package-lock.json", "{}")):
             (folder / name).write_text(data)
         git("add", ".")
         git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
