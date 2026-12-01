@@ -34,6 +34,53 @@ class EnrollmentTests(unittest.TestCase):
                     enrollment.edit_bridge(root)
                 prompt.assert_not_called()
 
+    def test_disconnect_resend_and_infisical_preserves_configuration(self):
+        from contextlib import nullcontext
+        from unittest.mock import Mock
+        from project_os_bridge import maintenance, infisical, notifications
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            identities = state / "infisical-identities"
+            identities.mkdir(mode=0o700)
+            policy = {"region": "us", "organization_slug": "fixture",
+                      "organization_id": "10000000-0000-4000-8000-000000000000",
+                      "reader": "machine-fixture"}
+            binding = {infisical.ENROLLMENT: policy}
+            credential = infisical.reader_credential(state, policy)
+            enrollment.write_private(credential, None, {"clientId": "fixture-id", "clientSecret": "fixture-secret"})
+            enrollment.write_private(state / infisical.BINDINGS, None, binding)
+            mail = {"from": "old@example.invalid", "api_key": "re_oldfixture123",
+                    "enabled_since": "2026-11-01T00:00:00+00:00",
+                    "recipients": {"recipient@example.invalid": ["installation"]}}
+            enrollment.write_private(state / "resend.json", None, mail)
+            controller = Mock()
+            controller.locked.return_value = nullcontext()
+            controller.current.return_value = None
+            with (patch.object(enrollment, "prepared_unit", return_value=root / "unit"),
+                  patch.object(enrollment, "exclusive_lifecycle", return_value=nullcontext()),
+                  patch.object(enrollment, "require_no_installation"),
+                  patch.object(maintenance, "Maintenance", return_value=controller),
+                  patch.object(enrollment, "snapshot", return_value={"active": "inactive", "pending_job": False})):
+                self.assertTrue(enrollment.disconnect_provider(root, "infisical"))
+                self.assertFalse(enrollment.disconnect_provider(root, "infisical"))
+                self.assertFalse(credential.exists())
+                self.assertEqual(infisical.read_bindings(state / infisical.BINDINGS), binding)
+                with self.assertRaises(infisical.InfisicalError):
+                    enrollment.verify_infisical(root)
+                self.assertTrue(enrollment.disconnect_provider(root, "resend"))
+                self.assertFalse(enrollment.disconnect_provider(root, "resend"))
+                _, saved = enrollment.raw_config(state / "resend.json", 16384)
+                self.assertEqual(saved, {**mail, "api_key": ""})
+                with self.assertRaisesRegex(ValueError, "INVALID_RESEND_CONFIG"):
+                    notifications.config(state)
+                with (patch.object(enrollment, "local_change", return_value=nullcontext(state)),
+                      patch("builtins.input", return_value=""),
+                      patch.object(enrollment, "hidden", return_value="re_newfixture123")):
+                    self.assertTrue(enrollment.configure_resend(root, "installation", False, configure_only=True))
+                self.assertEqual(notifications.config(state), {**mail, "api_key": "re_newfixture123"})
+
     def test_group_selection_is_idempotent_and_revocation_is_scoped(self):
         current = {"infisical_read"}
         selected = ["git-read", "codex-implement"]

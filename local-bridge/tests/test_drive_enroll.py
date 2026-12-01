@@ -55,3 +55,40 @@ class DriveEnrollmentTests(unittest.TestCase):
                 enrollment.reauthorize(path, plan)
                 self.assertEqual(json.loads(path.read_bytes()), new)
                 publisher.require_folder.assert_called_once()
+
+
+    def test_disconnect_denies_access_and_keeps_folder_client_for_reconnect(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock, patch
+        from project_os_bridge import drive_enroll as enrollment
+        from project_os_bridge.drive_delivery import DrivePublisher
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            directory = root / enrollment.DIRECTORY
+            directory.mkdir(mode=0o700)
+            credential = directory / "credentials.json"
+            binding = directory / "binding.json"
+            original = {"client_id": "fixture-client", "client_secret": "fixture-secret",
+                        "refresh_token": "fixture-refresh", "scope": SCOPE}
+            plan = {"folder_id": "folder", "owner_permission_id": "owner", "state": "READY"}
+            enrollment.save(credential, original)
+            enrollment.save(binding, plan)
+            self.assertTrue(enrollment.disconnect(root))
+            self.assertFalse(enrollment.disconnect(root))
+            self.assertEqual(enrollment.read_json(credential), {**original, "client_secret": "", "refresh_token": ""})
+            self.assertEqual(enrollment.read_json(binding), plan)
+            with self.assertRaisesRegex(ValueError, "DRIVE_CREDENTIAL_INVALID"):
+                DrivePublisher(credential, "folder", "owner")
+            with self.assertRaisesRegex(ValueError, "DRIVE_CLIENT_JSON_REQUIRED"):
+                enrollment.reauthorize(credential, plan)
+            publisher = Mock(owner="owner")
+            publisher._json.return_value = {"user": {"permissionId": "owner"}}
+            with patch.object(enrollment, "desktop_client", return_value={"client_id": "another", "client_secret": "fixture"}), patch.object(enrollment, "authorize") as auth:
+                with self.assertRaisesRegex(PermissionError, "DRIVE_EXISTING_CLIENT_REQUIRED"):
+                    enrollment.reauthorize(credential, plan, Path("fixture.json"))
+                auth.assert_not_called()
+            with patch.object(enrollment, "desktop_client", return_value={"client_id": original["client_id"], "client_secret": original["client_secret"]}), patch.object(enrollment, "authorize", return_value=original), patch.object(enrollment, "DrivePublisher", return_value=publisher):
+                enrollment.reauthorize(credential, plan, Path("fixture.json"))
+            self.assertEqual(enrollment.read_json(credential), original)
+            self.assertEqual(enrollment.read_json(binding), plan)

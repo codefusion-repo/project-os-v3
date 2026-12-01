@@ -451,7 +451,7 @@ class AdministrationTerminal(unittest.TestCase):
             try:
                 wait_for(b"Actualizar observaciones")
                 os.write(master, b"\r")  # Git and GitHub, no Space
-                wait_for(b"Verificar conexi")
+                wait_for(b"Configurar")
                 os.write(master, b"\x03")  # cancel submenu
                 wait_for(b"Actualizar observaciones")
                 os.write(master, b"\x03")
@@ -595,8 +595,9 @@ class AdministrationTerminal(unittest.TestCase):
             with self.subTest(dimensions=dimensions), tempfile.TemporaryDirectory() as temp:
                 kit = install(Path(temp) / "kit")
                 self.terminal_flow(kit, temp, dimensions,
-                    "state={'prepared':True,'infisical':{'reader_configured':True}}\n"
+                    "state={'prepared':True,'service':{'active':'inactive','pending_job':False},'infisical':{'reader_configured':True}}\n"
                     "f.status=lambda:state\np.bridge_runtime=lambda *a:sys.executable\n"
+                    "p.native_detect=lambda *a,**k:'Ausente'\n"
                     "calls=[]\ndef action(*args):\n"
                     "    calls.append(args[-1]); print('CONFIRMACION_LOCAL',flush=True)\n"
                     "    return 2 if input()!='si' else 0\n"

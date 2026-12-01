@@ -40,6 +40,37 @@ class RecordingUI:
 
 
 class Providers(unittest.TestCase):
+    def test_provider_catalog_declares_fields_secrets_and_common_handler(self):
+        self.assertEqual(setup.PROVIDERS.keys(), {"git", "Codex", "Supabase", "Vercel",
+            "ADB", "Local Bridge", "Infisical", "Resend", "Google Drive"})
+        for key, model in setup.PROVIDERS.items():
+            with self.subTest(provider=key):
+                self.assertTrue(model["disconnect"])
+                self.assertIsInstance(model["fields"], tuple)
+                self.assertIsInstance(model["secrets"], tuple)
+                self.assertTrue(callable(getattr(tui.Enrollment, model["handler"])))
+                self.assertEqual(bool(model["secrets"]), key != "ADB")
+
+    def test_common_provider_menu_dispatches_all_lifecycle_actions(self):
+        for key, model in setup.PROVIDERS.items():
+            with self.subTest(provider=key):
+                ui = RecordingUI()
+                ui.menu = Mock(side_effect=["configure", "verify", "disconnect", "back"])
+                flow = tui.Enrollment(selector, setup, ui=ui)
+                flow.status = Mock(return_value={"prepared": True,
+                    "service": {"active": "active", "pending_job": False}, "consent": {"browser": True}})
+                flow.integration_states = Mock(return_value=dict.fromkeys(
+                    model["states"], "Activo" if key == "Local Bridge" else "Configurado"))
+                with patch.object(flow, model["handler"], return_value=True) as handler:
+                    self.assertFalse(flow.provider_menu(key))
+                    self.assertEqual([call.args[1] for call in handler.call_args_list],
+                                     ["configure", "verify", "disconnect"])
+                    for call in ui.menu.call_args_list:
+                        options = dict(call.args[1])
+                        self.assertEqual(options["configure"], "Editar configuración")
+                        self.assertIn("verify", options)
+                        self.assertIn("disconnect", options)
+
     def test_existing_sessions_are_reused_in_common_flow(self):
         for name in ("GitHub CLI", "Codex", "Supabase", "Vercel"):
             provider = setup.NATIVE[name]
@@ -250,7 +281,7 @@ class Providers(unittest.TestCase):
 
     def test_integrations_dispatch_single_provider_and_return(self):
         ui = RecordingUI()
-        ui.menu = Mock(side_effect=["Vercel", "configure", "Infisical", "back"])
+        ui.menu = Mock(side_effect=["Vercel", "configure", "back", "Infisical", "back"])
         flow = tui.Enrollment(selector, setup, ui=ui)
         flow.status = Mock(return_value={"prepared": True, "service": {"active": "active", "pending_job": False}})
         flow.bridge_provider = Mock()
@@ -261,7 +292,7 @@ class Providers(unittest.TestCase):
         self.assertEqual(native.call_args.args[0], "Vercel")
         flow.bridge_provider.assert_called_once()
         self.assertEqual(flow.bridge_provider.call_args.args[0], "Infisical")
-        self.assertEqual(ui.menu.call_count, 4)
+        self.assertEqual(ui.menu.call_count, 5)
         self.assertIn("Operación interrumpida", str(ui.shown))
 
 

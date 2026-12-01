@@ -295,6 +295,14 @@ Use the operator's configured dedicated WSL environment for normal local executi
 
 Apply [resource reuse](../PROJECT_OS.md#simplicidad-y-proporcionalidad--evitar-sobreingeniería): work in branches of the existing checkout, without extra copies, clones, worktrees or unnecessary downloads. Reuse installed SDKs and caches. Preserve the existing job-owned snapshot, artifact and rollback mechanisms without duplicating them. The worker checks authorization and stop signals; reconcile before cleaning job-owned temporary outputs.
 
+### Administración común de proveedores
+
+El catálogo `PROVIDERS` declara el nombre, propósito, configuración, referencias a secretos y handler de cada integración. Bienvenida e Integraciones reutilizan `provider_menu` para configurar, editar, verificar y desconectar. Las sesiones nativas de GitHub CLI, Codex, Supabase y Vercel se gestionan mediante sus comandos oficiales; no se copian sus tokens. ADB no requiere secretos nuevos: desconectar retira los transportes TCP locales, no USB ni emuladores.
+
+Infisical, Resend y Google Drive reutilizan sus archivos privados existentes. Para desconectarlos, detén Local Bridge y reconcilia sus Jobs y efectos pendientes. Se retira la credencial local y se conservan las vinculaciones, destinatarios, recibos y recursos externos. La revocación en el proveedor se realiza por separado. Para reconectar, usa **Configurar** con credenciales válidas; no se conceden permisos nuevos. Drive requiere el mismo cliente OAuth y propietario de la carpeta conservada. Local Bridge se desconecta deteniendo su servicio y túnel; conserva configuración y permisos explícitos. La edición de identidad exige revisar y revocar la autoridad afectada.
+
+Los estados guardado, autenticado, autorizado y operativo no son equivalentes. Resend verifica configuración local sin enviar correos artificiales; la aceptación y recepción requieren evidencia de un envío real. Los entornos Infisical dev, staging y prod se seleccionan según los permisos concedidos.
+
 ### Infisical Cloud
 
 Enrola una vez el alias supervisado existente. En el panel Infisical utiliza un proyecto Secrets Management autorizado y una Machine Identity Universal Auth con el rol mínimo necesario. Una identidad puede servir a varios proyectos mediante membresías explícitas. En Free, considera cinco identidades totales (incluidas humanas), proyectos ilimitados y tres entornos por proyecto; confirma permisos y condiciones de la cuenta. El Bridge admite `dev`, `staging` y `prod` según los mismos permisos explícitos de Project OS, vinculaciones exactas y permisos Infisical. Seleccionar un entorno no concede acceso ni autoriza despliegues. [Precios](https://infisical.com/pricing) · [Universal Auth](https://infisical.com/docs/documentation/platform/identities/universal-auth) · [Roles integrados](https://infisical.com/docs/documentation/platform/access-controls/role-based-access-controls)
