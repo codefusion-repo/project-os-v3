@@ -28,7 +28,7 @@ from starlette.routing import Route
 from starlette.middleware.cors import CORSMiddleware
 from mcp.server.auth.routes import build_resource_metadata_url
 
-from .workos_auth import Verifier, SCOPE, load_config
+from .workos_auth import Verifier, SCOPE, load_config, auth_outcome, AuthOutcome
 from .core import Jobs, Policy
 from .worker import run_pending, WorkerBusy
 from .security import RequestGate, Audit
@@ -187,7 +187,7 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                     raise PermissionError("DENIED")
                 routes = (backend.routes if backend is not None else ())
                 profiles = sorted(route.split(":", 1)[1] for route in routes
-                                  if USE in ops or backend.default_environment(route) is None)
+                                  if not backend.profile_environments(route) or USE in effective)
                 result["workspace_project"] = {"project": alias, "admitted_grants": effective,
                                                "execution_profiles": profiles}
             if delivery is not None:
@@ -221,7 +221,10 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                               repository_access_basis="local_grant_not_upstream_check")
             if methodology_registered:
                 result["methodology_context_registered"] = True
-            if supervised_workspace and principal() == actor:
+            observation = auth_outcome.get()
+            if (supervised_workspace and fixture_reader is None and observation is not None
+                    and observation.outcome == AuthOutcome.TOKEN_ACCEPTED
+                    and result["status"] == "ready" and principal() == actor):
                 from .observability import record_browser_connection
                 try:
                     record_browser_connection(verifier)
