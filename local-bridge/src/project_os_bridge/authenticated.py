@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import fcntl
+import json
 import stat
 from contextlib import contextmanager
 from typing import Literal
@@ -914,9 +915,18 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
 
             def submit(actor, check, expires):
                 canonical = admin.resolve(actor, project)
-                request = admin.request(actor, canonical, request_key, continue_from, enroll_infisical=enroll_infisical, environment=environment)
+                with jobs.transaction() as conn:
+                    existing = conn.execute(
+                        "SELECT i.request FROM remote_wsl_inputs i JOIN jobs j ON j.id=i.job_id "
+                        "WHERE j.principal=? AND j.resource=? AND j.request_key=?",
+                        (actor, RESOURCE, request_key)).fetchone()
+                request = (json.loads(existing["request"]) if existing is not None else
+                           admin.request(actor, canonical, request_key, continue_from,
+                                         enroll_infisical=enroll_infisical, environment=environment))
                 if (script != SCRIPT or request["script_sha256"] != script_sha256
-                        or request["operation_sha256"] != operation_sha256):
+                        or request["operation_sha256"] != operation_sha256
+                        or request["project"] != canonical or request["enroll_infisical"] != enroll_infisical
+                        or request.get("continue_from") != continue_from or request.get("environment") != environment):
                     raise PermissionError("DENIED")
                 check()
                 ident = jobs.submit(actor, RESOURCE, WORKFLOW, request_key, admin=request, expires=expires)
