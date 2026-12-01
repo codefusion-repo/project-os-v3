@@ -505,7 +505,7 @@ class Providers(unittest.TestCase):
                 status = {"prepared": False}
                 flow.status = Mock(side_effect=lambda: dict(status))
                 flow.bridge_provider = Mock(side_effect=lambda *_: status.update(
-                    prepared=True, service={"active": "active"}))
+                    prepared=True, service={"active": "active", "pending_job": False}))
                 profile_config = {}
                 events = []
 
