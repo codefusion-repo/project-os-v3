@@ -104,6 +104,14 @@ def require_checkout(root, expected_sha, branch):
     return state
 
 
+def unchanged_clean_entry(before, after, task, expected_sha):
+    """A known local outcome, not proof that remote actions did not occur."""
+    return (isinstance(before, dict) and before == after
+            and before.get("dirty") is False
+            and before.get("head") == expected_sha
+            and before.get("branch") == task["branch"])
+
+
 class _Child:
     """Own one CLI invocation and its descendants through a short-lived subreaper."""
     def __init__(self, argv, cwd, env, *, stdin=subprocess.PIPE):
@@ -333,6 +341,7 @@ def execute_turn(executable, root, env, task, expected_sha, enabled):
     failed = False
     started = False
     message = None
+    provider_error = None
     command_results = []
     code = 125
     failure = None
@@ -374,6 +383,10 @@ def execute_turn(executable, root, env, task, expected_sha, enabled):
                     complete = True
                 elif kind in {"turn.failed", "error"}:
                     failed = True
+                    detail = event.get("error")
+                    if isinstance(detail, dict):
+                        detail = detail.get("message")
+                    provider_error = _summary(event.get("message") or detail)
                 elif kind == "item.completed":
                     item = event.get("item")
                     if isinstance(item, dict) and item.get("type") == "agent_message":
@@ -399,11 +412,12 @@ def execute_turn(executable, root, env, task, expected_sha, enabled):
     reason = None if verified else ("CODEX_EFFECT_UNCERTAIN" if not clean else
                                     failure or "CODEX_TURN_FAILED")
     return {"started": started, "exit_code": code if verified or code != 0 else 125,
+            "cli_exit_code": code if started else None,
             "cleanup_verified": clean, "effects_reconciled": verified,
             "process_group_stopped": clean, "descendants_stopped": clean,
             "turn_completed": complete, "reason": reason,
-            "agent_message": message if verified else None,
-            "command_exit_codes": command_results if verified else []}
+            "agent_message": message, "provider_error": provider_error,
+            "command_exit_codes": command_results}
 
 
 def run_codex(root, env, request, *, enabled):
@@ -432,8 +446,6 @@ def run_codex(root, env, request, *, enabled):
     except (OSError, ValueError):
         return {**result, "executor": "blocked", "effects_reconciled": False,
                 "reason": "CODEX_CHECKOUT_CHANGED"}
-    if not enabled():
-        return {**result, "executor": "blocked", "reason": "CODEX_AUTHORIZATION_REVOKED"}
     if selected != "codex":
         return {**result, "after": observed, "reason": "CODEX_NOT_SELECTED",
                 "handoff_verified": False}
@@ -444,32 +456,28 @@ def run_codex(root, env, request, *, enabled):
     # inspect its existence or switch branches before dispatch.
     if before["dirty"] and (before["branch"] == "main" or base != before["head"]):
         return {**result, "executor": "blocked", "reason": "CODEX_ENTRY_DIRTY"}
-    if not enabled():
-        return {**result, "executor": "blocked", "effects_reconciled": True,
-                "reason": "CODEX_AUTHORIZATION_REVOKED"}
     result["requested_model"] = task.get("model")
     result["effective_model"] = None
-    try:
-        if require_checkout(root, request["expected_sha"], task["branch"]) != before:
-            raise ValueError("CODEX_CHECKOUT_CHANGED")
-    except (OSError, ValueError):
-        return {**result, "executor": "blocked", "effects_reconciled": False,
-                "reason": "CODEX_CHECKOUT_CHANGED"}
+    # execute_turn checks revocation again immediately before spawning.
     result.update(execute_turn(executable, root, env, task, request["expected_sha"], enabled))
     result["effects_reconciled"] = result.get("effects_reconciled", result.get("cleanup_verified") is True and result.get("exit_code") == 0)
     result["checkout_verified"] = False
     try:
         after = checkout_state(root)
         result["after"] = after
-        if after["branch"] != task.get("target_branch", before["branch"]):
-            raise ValueError("CODEX_BRANCH_CHANGED")
-        git(root, "merge-base", "--is-ancestor", base, after["head"])
         if before["branch"] == "main" and git(root, "rev-parse", "--verify", "refs/heads/main").decode("ascii").strip() != before["head"]:
             raise ValueError("CODEX_ENTRY_BRANCH_CHANGED")
+        if after["branch"] == task.get("target_branch", before["branch"]):
+            git(root, "merge-base", "--is-ancestor", base, after["head"])
+        elif unchanged_clean_entry(before, after, task, request["expected_sha"]):
+            # The requested branch was not reached, but local ownership is
+            # known. Fail the task without stranding unrelated operations.
+            result.update(effects_reconciled=False, exit_code=125, reason="CODEX_TARGET_NOT_REACHED")
+        else:
+            raise ValueError("CODEX_BRANCH_CHANGED")
         result["checkout_verified"] = True
     except (OSError, ValueError):
-        result.update(effects_reconciled=False, exit_code=125, reason="CODEX_CHECKOUT_UNCERTAIN",
-                      agent_message=None)
+        result.update(effects_reconciled=False, exit_code=125, reason="CODEX_CHECKOUT_UNCERTAIN")
     # The durable worker fence represents local ownership, not success of an
     # arbitrary agent turn. Release it only when the child owner proved all
     # descendants gone and the expected checkout/ancestry was verified.
