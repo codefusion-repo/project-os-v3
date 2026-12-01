@@ -11,6 +11,7 @@ import json
 import os
 import secrets
 import sys
+import tempfile
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -116,7 +117,47 @@ def authorize(client):
     return {**client, "refresh_token": data["refresh_token"], "scope": SCOPE}
 
 
-def enroll(root, client_path=None):
+def reauthorize(credential, plan, client_path=None):
+    """Replace only after the same owner and existing folder are verified."""
+    previous = read_json(credential) if os.path.lexists(credential) else None
+    if client_path is None:
+        if previous is None:
+            raise ValueError("DRIVE_CLIENT_JSON_REQUIRED")
+        client = {key: previous[key] for key in ("client_id", "client_secret")}
+    else:
+        client = desktop_client(client_path)
+    # Existing delivery receipts include the OAuth client in their binding.
+    if plan is not None and previous is not None and client["client_id"] != previous["client_id"]:
+        raise PermissionError("DRIVE_EXISTING_CLIENT_REQUIRED")
+    candidate = authorize(client)
+    with tempfile.TemporaryDirectory(dir=credential.parent, prefix=".reauthorize-") as folder:
+        staged = Path(folder) / "credentials.json"
+        save(staged, candidate)
+        if plan is not None:
+            publisher = DrivePublisher(staged, plan["folder_id"], plan["owner_permission_id"])
+            try:
+                user = publisher._json("GET", API + "/about", params={"fields": "user(permissionId)"})
+                if user.get("user", {}).get("permissionId") != publisher.owner:
+                    raise PermissionError("DRIVE_OWNER_CHANGED")
+                try:
+                    publisher.require_folder()
+                except DriveDeliveryError as exc:
+                    if plan["state"] != "RESERVED" or str(exc) != "DRIVE_HTTP_404":
+                        raise
+            finally:
+                publisher.close()
+        else:
+            publisher = DrivePublisher(staged, "pending", "pending")
+            try:
+                user = publisher._json("GET", API + "/about", params={"fields": "user(permissionId)"})
+                drive_id(user.get("user", {}).get("permissionId"))
+            finally:
+                publisher.close()
+        # The lock covers all owner-local enrollment writers.
+        save(credential, candidate)
+
+
+def enroll(root, client_path=None, *, edit=False):
     if os.getuid() == 0:
         raise PermissionError("DRIVE_UNPRIVILEGED_OWNER_REQUIRED")
     private_directory(root)
@@ -138,17 +179,17 @@ def enroll(root, client_path=None):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         credential = directory / "credentials.json"
         binding = directory / "binding.json"
-        if not os.path.lexists(credential):
-            if client_path is None or os.path.lexists(binding):
-                raise ValueError("DRIVE_CLIENT_JSON_REQUIRED")
-            save(credential, authorize(desktop_client(client_path)))
-        # No implicit credential rotation; existing enrollment is reused.
+        plan = None
         if os.path.lexists(binding):
             plan = read_json(binding)
             if (set(plan) != {"folder_id", "owner_permission_id", "state"}
                     or plan["state"] not in {"RESERVED", "READY"}):
                 raise ValueError("DRIVE_ENROLLMENT_INVALID")
-        else:
+        if edit or not os.path.lexists(credential):
+            reauthorize(credential, plan, client_path)
+        elif client_path is not None:
+            raise ValueError("DRIVE_EDIT_REQUIRED")
+        if plan is None:
             p = DrivePublisher(credential, "pending", "pending")
             try:
                 user = p._json("GET", API + "/about", params={"fields": "user(permissionId)"})
@@ -195,12 +236,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--client-json", type=Path)
+    parser.add_argument("--edit", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     if not sys.stdin.isatty():
         parser.exit(1, "DRIVE_LOCAL_INTERACTIVE_OWNER_REQUIRED\n")
     try:
-        enroll(args.root, args.client_json)
+        enroll(args.root, args.client_json, edit=args.edit)
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, httpx.HTTPError, KeyboardInterrupt):
         parser.exit(1, "DRIVE_ENROLLMENT_BLOCKED; preserve local state and retry only the same enrollment\n")
     print("DRIVE_ENROLLMENT_READY; owner-private folder verified; no upload or grant activated.")

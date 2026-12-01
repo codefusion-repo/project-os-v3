@@ -26,3 +26,32 @@ class DriveEnrollmentTests(unittest.TestCase):
                     "/other?state=good&code=abc",
                     "http://other/callback?state=good&code=abc"):
             self.assertIsNone(callback_code(url, "good"))
+
+
+    def test_reauthorize_wrong_owner_preserves_existing_credentials(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock, patch
+        from project_os_bridge import drive_enroll as enrollment
+
+        old = {"client_id": "fixture-client", "client_secret": "fixture-secret",
+               "refresh_token": "old-fixture", "scope": SCOPE}
+        new = {**old, "refresh_token": "new-fixture"}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "credentials.json"
+            enrollment.save(path, old)
+            previous = path.read_bytes()
+            publisher = Mock(owner="owner")
+            publisher._json.return_value = {"user": {"permissionId": "other"}}
+            plan = {"folder_id": "folder", "owner_permission_id": "owner", "state": "READY"}
+            with patch.object(enrollment, "authorize", return_value=new), patch.object(
+                    enrollment, "DrivePublisher", return_value=publisher):
+                with self.assertRaisesRegex(PermissionError, "DRIVE_OWNER_CHANGED"):
+                    enrollment.reauthorize(path, plan)
+                self.assertEqual(path.read_bytes(), previous)
+                publisher.require_folder.assert_not_called()
+                publisher._json.return_value = {"user": {"permissionId": "owner"}}
+                enrollment.reauthorize(path, plan)
+                self.assertEqual(json.loads(path.read_bytes()), new)
+                publisher.require_folder.assert_called_once()

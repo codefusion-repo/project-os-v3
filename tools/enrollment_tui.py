@@ -471,21 +471,59 @@ class Enrollment:
             self.drive(status)
 
     def drive(self, status):
-        if status["drive"]["configured"]:
-            observed = self.query("verify-drive")
-            self.ui.show("Google Drive", ["✓ Cuenta y carpeta privada verificadas." if observed
-                         else "× No se confirmó la carpeta privada. Revisa la sesión y permisos de Drive."])
-            return
-        args = ["--root", str(self.instance)]
-        if not status["drive"]["credential_present"]:
-            path = self.ui.entry("Ruta del JSON OAuth Desktop privado (vacío omite)")
-            if not path:
+        focus = None
+        while True:
+            status = self.status()
+            if not status.get("prepared"):
+                self.ui.show("Google Drive", ["Prepara la instancia Local Bridge para usar esta integración."])
                 return
-            args.extend(["--client-json", str(self.local.path(path))])
-        if self.ui.confirm("Enrolar Google Drive", ["OAuth drive.file y carpeta privada del propietario."]):
-            python = self.providers.bridge_runtime(self.root)
-            if not python or self.providers.execute([str(python), "-I", "-m", "project_os_bridge.drive_enroll", *args]):
-                self.ui.show("Google Drive", ["Enrolamiento pendiente. Reutiliza la misma instancia para retomar."])
+            state = status.get("drive", {})
+            configured = state.get("configured") and state.get("credential_present")
+            choice = self.ui.menu("Google Drive", [
+                ("configure", "Editar configuración" if configured else "Configurar"),
+                ("verify", "Verificar conexión"), ("back", "Volver")],
+                descriptions=["OAuth Desktop · drive.file · carpeta privada del propietario."],
+                focus=focus)
+            if choice in (None, "back"):
+                return
+            focus = choice
+            if choice == "verify":
+                observed = self.query("verify-drive")
+                self.ui.show("Google Drive", ["✓ Cuenta y carpeta privada verificadas." if observed
+                             else "× No se confirmó la carpeta privada. Revisa la sesión y permisos de Drive."])
+                continue
+            self.ui.show("Cliente OAuth de Google Drive", [
+                "Google Cloud Console: habilita Google Drive API en tu proyecto.",
+                "Google Auth Platform → Clients: crea o reutiliza un cliente Desktop app y descarga su JSON.",
+                "Transfiere el JSON de forma privada a WSL, fuera de Git, con permisos 0600 y directorio privado.",
+                "No pegues el JSON en el chat. No se necesita habilitar automount ni interop.",
+                "Se solicitará consentimiento en el navegador; solo alcance drive.file.",
+                "Para reparar una carpeta existente, usa la misma cuenta y cliente OAuth."])
+            args = ["--root", str(self.instance)]
+            if state.get("credential_present"):
+                choice = self.ui.menu("Cliente OAuth", [("reuse", "Reutilizar cliente guardado"),
+                    ("replace", "Usar JSON Desktop"), ("back", "Volver")])
+                if choice in (None, "back"):
+                    continue
+                args.append("--edit")
+            else:
+                choice = "replace"
+                if state.get("configured"):
+                    args.append("--edit")
+            if choice == "replace":
+                path = self.ui.entry("Ruta privada del JSON OAuth Desktop (vacío cancela)")
+                if not path:
+                    continue
+                args.extend(["--client-json", str(self.local.path(path))])
+            if self.ui.confirm("Configurar Google Drive", [
+                    "OAuth drive.file. La cuenta y carpeta existentes se verifican antes de reemplazar credenciales.",
+                    "No se elimina ni comparte ninguna carpeta."]):
+                python = self.providers.bridge_runtime(self.root)
+                if not python or self.providers.execute([str(python), "-I", "-m", "project_os_bridge.drive_enroll", *args]):
+                    self.ui.show("Google Drive", ["Enrolamiento pendiente. Revisa JSON Desktop, cuenta y permisos.",
+                                                 "Retoma con la misma instancia; no se reemplaza una credencial sin verificación."])
+                else:
+                    self.ui.show("Google Drive", ["Cuenta y carpeta privada verificadas."])
 
     def configure_reader(self):
         if not self.status().get("prepared"):
