@@ -438,43 +438,6 @@ def hidden(prompt):
             raise PermissionError("PRIVATE_TERMINAL_REQUIRED") from None
 
 
-def configure_github_reader(root):
-    from .github_operational import CONFIG_DIR
-    with local_change(root):
-        directory = root / CONFIG_DIR
-        program = Path("/usr/bin/gh")
-        if not program.is_file():
-            raise ValueError("SYSTEM_GITHUB_CLI_REQUIRED")
-
-        def command(path, *args, input_data=None):
-            return subprocess.run([str(program), "auth", *args], input=input_data, text=True,
-                                  stdin=subprocess.DEVNULL if input_data is None else None,
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
-                                  env={"PATH": "/usr/bin:/bin", "HOME": str(path), "GH_CONFIG_DIR": str(path),
-                                       "GH_HOST": "github.com", "GH_PROMPT_DISABLED": "1"}).returncode
-
-        if os.path.lexists(directory):
-            private_directory(directory)
-            if command(directory, "status", "--hostname", "github.com"):
-                raise PermissionError("REVIEW_DEDICATED_GITHUB_CREDENTIAL")
-            return False
-        token = hidden("Credencial existente de lectura GitHub: ")
-        if not token or len(token) > 2048 or any(char.isspace() for char in token):
-            raise ValueError("INVALID_GITHUB_CREDENTIAL")
-        with tempfile.TemporaryDirectory(dir=root, prefix=".github-reader-") as stage:
-            staged = Path(stage)
-            if command(staged, "login", "--hostname", "github.com", "--with-token", "--insecure-storage", input_data=token + "\n"):
-                raise PermissionError("GITHUB_READ_CREDENTIAL_REJECTED")
-            if command(staged, "status", "--hostname", "github.com"):
-                raise PermissionError("GITHUB_READ_CREDENTIAL_UNCONFIRMED")
-            if os.path.lexists(directory):
-                raise PermissionError("GITHUB_READ_CONFIGURATION_CHANGED")
-            # Keep only the official CLI configuration in the existing private location.
-            os.rename(staged, directory)
-            sync_dir(root)
-        return True
-
-
 def configure_resend(root, project, enabled, *, configure_only=False, revoke_all=False, expected_count=None):
     from .notifications import EMAIL, KEY
     with local_change(root) as state:
@@ -755,16 +718,7 @@ def local_status(root):
         _, drive = raw_config(state / "drive-delivery/binding.json", 16384, missing=True)
     except (OSError, ValueError):
         drive = {}
-    reader = root / "github-context-gh"
-    reader_state = "Sin configurar"
-    if os.path.lexists(reader):
-        try:
-            private_directory(reader)
-            reader_state = "Configuración presente · sesión no verificada"
-        except (OSError, ValueError):
-            reader_state = "No verificado"
     result.update(
-        github_reader=reader_state,
         consent={name: marker_present(state / filename) for name, filename in
                  {**INSTANCE_FLAGS, "github": FLAG, "admin": MANIFEST}.items()},
         infisical={"policy": bool(bindings and bindings.enrollment), "reader_configured": bool(reader_ok),
@@ -878,7 +832,6 @@ def main():
     mail.add_argument("mode", choices=("enable", "revoke", "configure", "revoke-all"))
     mail.add_argument("--expected-count", type=int)
     commands.add_parser("infisical")
-    commands.add_parser("github-reader")
     commands.add_parser("codex-toolchain")
     infisical_project = commands.add_parser("infisical-project")
     infisical_project.add_argument("alias")
@@ -926,7 +879,7 @@ def main():
             controller = Maintenance(root, Path(sys.executable).parents[3])
             key = "tui-" + args.expected + "-" + args.target + "-" + str(args.run_id)
             req = request("update", args.expected, args.target, args.wheel, args.run_id, request_id(key))
-            approved_main(req, root / "github-context-gh")
+            approved_main(req)
             def authorize():
                 prepared_unit(root)
                 require_no_installation(Path(sys.executable))
@@ -961,8 +914,6 @@ def main():
                                        revoke_all=args.mode == "revoke-all", expected_count=args.expected_count)
         elif action == "codex-toolchain":
             changed = configure_codex_toolchain(root)
-        elif action == "github-reader":
-            changed = configure_github_reader(root)
         elif action == "infisical-project":
             apply_infisical(root, args.alias, create=args.operation == "create")
             return

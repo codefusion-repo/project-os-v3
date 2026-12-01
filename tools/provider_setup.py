@@ -17,11 +17,20 @@ MODES = ("terminal", "chatgpt", "both")
 ORIGIN = "https://github.com/codefusion-repo/project-os-v3.git"
 
 
+def native_environment(args):
+    if Path(args[0]).name != "gh":
+        return None
+    # Native gh configuration, not inherited token overrides or debug output.
+    return {key: value for key, value in os.environ.items() if key not in {
+        "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+        "GH_HOST", "GH_DEBUG", "GH_PROMPT_DISABLED"}}
+
+
 def probe(args, timeout=10, *, cwd=None):
     """Return exit status and bounded-use output; never print raw tool output."""
     try:
         result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
-                                text=True, timeout=timeout, check=False, cwd=cwd)
+                                text=True, timeout=timeout, check=False, cwd=cwd, env=native_environment(args))
         return result.returncode, result.stdout
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return 1, ""
@@ -49,7 +58,7 @@ def reviewed_checkout(root, sha, run=probe):
 
 def execute(args, *, cwd=None):
     # Interactive local process: no shell, no capture or persistence of credentials.
-    return subprocess.run(args, check=False, cwd=cwd).returncode
+    return subprocess.run(args, check=False, cwd=cwd, env=native_environment(args)).returncode
 
 
 def private_setup(root, sha, run, out, ask, launch):
@@ -642,19 +651,6 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
 
 def codex_session(root):
     return shutil.which("codex") is not None and probe(["codex", "login", "status"], cwd=root)[0] == 0
-
-
-def ensure_reader_cli(ui, *, run=probe, launch=execute):
-    """The reader requires the system CLI, not a personal CLI session."""
-    program = Path("/usr/bin/gh")
-    if program.is_file() and run([str(program), "--version"])[0] == 0:
-        return True
-    if not ubuntu() or not ui.confirm("Instalar GitHub CLI", ["sudo apt-get install gh; no inicia sesión personal."]):
-        return False
-    if launch(["sudo", "apt-get", "install", "gh"]) or not program.is_file() or run([str(program), "--version"])[0]:
-        ui.show("GitHub · Lectura remota", ["No se confirmó la instalación de GitHub CLI."])
-        return False
-    return True
 
 
 def installed_revision(root, *, run=probe):

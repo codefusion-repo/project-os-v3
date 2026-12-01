@@ -10,7 +10,7 @@ from .core import Policy
 from .github import GitHubReader
 from .github_context import PROJECT
 from .github_operational import (
-    CONFIG_DIR, FLAG, MAX_BINDING, _private_bytes, _unique_object,
+    FLAG, MAX_BINDING, _private_bytes, _unique_object,
     read_project_binding, read_runtime, validate_entries,
 )
 from .lifecycle import exclusive_lifecycle, prepared_unit, snapshot
@@ -23,22 +23,24 @@ PROFILE_RESTORE = "profile-restore.json"
 
 
 def repository_identity(root, repository):
-    # Local operator selection only; the reader never inherits personal credentials.
+    # Local operator selection only; reuse the native session without inherited tokens.
     if (not isinstance(repository, str)
             or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
             or any(part in {".", ".."} for part in repository.split("/"))):
         raise ValueError("Invalid repository")
     prepared_unit(root)
     require_no_installation(Path(sys.executable))
-    private_directory(root / CONFIG_DIR)
-    reader = GitHubReader(Policy([]), {}, root / CONFIG_DIR)
+    reader = GitHubReader(Policy([]), {})
+    stamp, account = reader.session_stamp(), reader.account()
     result = reader._request("repos/" + repository)
+    if reader.account() != account or reader.session_stamp() != stamp:
+        raise PermissionError("GH_SESSION_CHANGED")
     data = result.get("data")
     if (result.get("complete") is not True or not isinstance(data, dict)
             or type(data.get("id")) is not int or not 0 < data["id"] <= 2**63 - 1
             or not isinstance(data.get("full_name"), str)
             or data["full_name"].casefold() != repository.casefold()):
-        raise PermissionError("Dedicated GitHub credential or repository identity unavailable")
+        raise PermissionError("GitHub session or repository identity unavailable")
     return data["id"]
 
 

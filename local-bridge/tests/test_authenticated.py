@@ -767,12 +767,13 @@ class AuthTests(unittest.TestCase):
 
     def test_multirepo_http_overlap_and_revocation(self):
         from project_os_bridge.github_operational import (
-            CONFIG_DIR, FLAG, load_operational_provider, read_project_binding,
+            FLAG, load_operational_provider, read_project_binding,
         )
         state = self.root / "state"
         state.mkdir(mode=0o700)
         (state / "allow-authenticated-probe").touch(mode=0o600)
-        (self.root / CONFIG_DIR).mkdir(mode=0o700)
+        self.enterContext(patch("project_os_bridge.github.native_session_stamp", return_value=("fixture",)))
+        self.enterContext(patch("project_os_bridge.github.native_account", return_value=(123, "fixture")))
         service = self.root / "service"
         service.mkdir(mode=0o700)
         runtime = service / "runtime.json"

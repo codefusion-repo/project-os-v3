@@ -10,7 +10,7 @@ from types import MappingProxyType
 from concurrent.futures import ThreadPoolExecutor
 
 from .core import Policy
-from .github_transport import _http_result, gh_request
+from .github_transport import _http_result, gh_request, native_account, native_session_stamp
 
 
 class GitHubReadError(RuntimeError):
@@ -18,7 +18,7 @@ class GitHubReadError(RuntimeError):
 
 
 class GitHubReader:
-    def __init__(self, policy: Policy, repositories: dict, config_dir: Path, *, repository_ids=None):
+    def __init__(self, policy: Policy, repositories: dict, config_dir: Path | None = None, *, repository_ids=None):
         self.policy = policy
         self.repositories = MappingProxyType(dict(repositories))
         self.config_dir = config_dir
@@ -26,11 +26,18 @@ class GitHubReader:
         if repository_ids is not None and (set(ids) != set(repositories) or any(type(v) is not int or not 0 < v <= 2**63 - 1 for v in ids.values())):
             raise ValueError("Invalid repository identity binding")
         self.repository_ids = MappingProxyType(ids)
-        if not config_dir.is_absolute() or config_dir.resolve(strict=True) != config_dir:
-            raise ValueError("Dedicated canonical gh config required")
-        st = config_dir.stat()
-        if not config_dir.is_dir() or st.st_uid != os.getuid() or st.st_mode & 0o077:
-            raise PermissionError("Private gh config required")
+        if config_dir is not None:
+            if not config_dir.is_absolute() or config_dir.resolve(strict=True) != config_dir:
+                raise ValueError("Canonical gh config required")
+            st = config_dir.stat()
+            if not config_dir.is_dir() or st.st_uid != os.getuid() or st.st_mode & 0o077:
+                raise PermissionError("Private gh config required")
+
+    def session_stamp(self):
+        return native_session_stamp() if self.config_dir is None else None
+
+    def account(self):
+        return native_account() if self.config_dir is None else None
 
     def _repo(self, principal, project):
         self.policy.require(principal, "github_read", project)

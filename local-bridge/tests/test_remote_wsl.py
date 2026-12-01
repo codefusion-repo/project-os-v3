@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from project_os_bridge.core import Jobs, QueueLimitError, now
 from project_os_bridge.diagnostics import Diagnostics
-from project_os_bridge.github_operational import CONFIG_DIR, FLAG, registry_entries
+from project_os_bridge.github_operational import FLAG, registry_entries
 from project_os_bridge.maintenance import Maintenance
 from project_os_bridge.notifications import NotificationSender, config, receipt_key
 from project_os_bridge.observability import list_authorized
@@ -32,8 +32,7 @@ def write_private(path, data):
 def setup_policy(root, actor=ACTOR, verifier=None):
     state = root / "state"
     service = root / "service"
-    git_config = root / CONFIG_DIR
-    for directory in (state, service, git_config):
+    for directory in (state, service):
         directory.mkdir(mode=0o700, exist_ok=True)
     checkout = root / "checkout"
     checkout.mkdir()
@@ -81,6 +80,8 @@ class RemoteWSLTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.state, self.runtime, self.manifest, self.jobs = setup_policy(Path(tmp.name))
         self.admin = self.jobs.policy.admin
+        self.enterContext(patch("project_os_bridge.github.native_session_stamp", return_value=("fixture",)))
+        self.enterContext(patch("project_os_bridge.github.native_account", return_value=(123, "fixture")))
         git = Path("/usr/bin/git")
         # Some managed filesystems remap server-side UID 0. Run the real Git
         # command with the ownership observation expected on dedicated WSL.

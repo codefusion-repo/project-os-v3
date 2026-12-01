@@ -21,7 +21,7 @@ SENSITIVE = re.compile(
 ERRORS = frozenset({
     "RESPONSE_LIMIT", "GH_FAILED_OR_TIMEOUT", "GH_UNAVAILABLE_OR_INVALID_JSON",
     "INVALID_RESPONSE", "AGGREGATE_LIMIT", "PAGE_LIMIT", "RESOURCE_MISMATCH",
-    "GH_RATE_LIMIT", "GH_HTTP_ERROR",
+    "GH_RATE_LIMIT", "GH_HTTP_ERROR", "GH_SESSION_CHANGED", "GH_AUTH_REQUIRED", "GH_CONFIG_UNAVAILABLE",
 })
 
 
@@ -192,12 +192,16 @@ class GitHubContext:
                 or any(type(n) is not int or not 1 <= n <= 2_147_483_647 for n in numbers)):
             raise ValueError("Invalid issue selection")
 
+        stamp = self.reader.session_stamp()
+
         def check_access():
             if check_session is not None:
                 check_session()
-            if self.require(principal, project) != repo:
+            if self.require(principal, project) != repo or self.reader.session_stamp() != stamp:
                 raise PermissionError("DENIED")
 
+        check_access()
+        account = self.reader.account()
         check_access()
         try:
             raw = (self.reader.batch_issues(principal, project, numbers, check_access=check_access)
@@ -239,5 +243,8 @@ class GitHubContext:
                 response["complete"] = False
         if _size(response) > MAX_CONTEXT_BYTES:
             raise RuntimeError("CONTEXT_RESPONSE_LIMIT")
+        check_access()
+        if self.reader.account() != account:
+            raise PermissionError("GH_SESSION_CHANGED")
         check_access()
         return response

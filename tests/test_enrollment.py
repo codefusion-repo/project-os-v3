@@ -384,20 +384,17 @@ class ProductMenu(unittest.TestCase):
             self.assertFalse(flow.update())
         flow.action.assert_not_called()
 
-    def test_update_reader_cancellation_never_applies(self):
+    def test_update_missing_shared_session_never_applies(self):
         ui = RecordingUI()
         ui.menu = Mock(side_effect=["search", "back"])
         flow = tui.Enrollment(selector, setup, ui=ui)
         flow.status = Mock(return_value={"prepared": True, "revision": "a" * 40,
-                                         "github_reader": "Sin configurar",
                                          "service": {"active": "active", "pending_job": False}})
         flow.query = Mock(return_value=None)
-        flow.configure_reader = Mock(return_value=False)
         flow.action = Mock()
         with patch.object(local, "canonical_json", return_value={"object": {"sha": "b" * 40}}), patch.object(
                 local, "bootstrap_wheel", return_value="c" * 64):
             self.assertFalse(flow.update())
-        flow.configure_reader.assert_called_once()
         flow.query.assert_called_once_with("update-info")
         flow.action.assert_not_called()
 

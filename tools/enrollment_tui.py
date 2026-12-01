@@ -240,7 +240,6 @@ class Enrollment:
             observed[name] = state
             self.native_observations[name] = state
         observed.update({
-            "github-reader": status.get("github_reader", "Sin configurar" if not status.get("unavailable") else "No verificado"),
             "Local Bridge": self.bridge_state(status),
             "Infisical": ("Configurado" if status.get("infisical", {}).get("reader_configured")
                           else "Pendiente" if status.get("infisical", {}).get("policy") else "Sin configurar"),
@@ -427,16 +426,13 @@ class Enrollment:
             choice = self.ui.menu("Git y GitHub", [
                 ("configure", "Editar configuración" if states["GitHub CLI"] == "Sesión verificada" else "Configurar"),
                 ("verify", "Verificar conexión"),
-                ("github-reader", "Acceso restringido del Bridge — Lectura e identidad de repositorios"),
                 ("back", "Volver")], descriptions=[state_row(name, states[name])
-                    for name in ("Git", "GitHub CLI", "github-reader")], focus=focus)
+                    for name in ("Git", "GitHub CLI")], focus=focus)
             if choice in (None, "back"):
                 return
             focus = choice
             try:
-                if choice == "github-reader":
-                    self.configure_reader()
-                elif choice == "configure":
+                if choice == "configure":
                     if self.providers.native_setup("GitHub CLI", self.providers.NATIVE["GitHub CLI"], self.ui,
                                                    root=self.root, edit=states["GitHub CLI"] == "Sesión verificada"):
                         self.providers.native_setup("Git", self.providers.NATIVE["Git"], self.ui, root=self.root, edit=True)
@@ -524,18 +520,6 @@ class Enrollment:
                                                  "Retoma con la misma instancia; no se reemplaza una credencial sin verificación."])
                 else:
                     self.ui.show("Google Drive", ["Cuenta y carpeta privada verificadas."])
-
-    def configure_reader(self):
-        if not self.status().get("prepared"):
-            self.ui.show("GitHub · Lectura remota", ["Prepara primero Local Bridge."])
-            return False
-        if not self.providers.ensure_reader_cli(self.ui):
-            return False
-        return self.action("GitHub · Lectura remota", ["github-reader"], [
-            "Opcional: permite consultar repositorios privados autorizados desde Browser.",
-            "Usa una credencial de solo lectura limitada a esos repositorios; no reutiliza una sesión personal con escritura.",
-            "Si ya está configurada y válida, se conserva.",
-        ])
 
     def bridge_setup(self, status):
         if not status.get("prepared") and not status.get("unavailable"):
@@ -751,12 +735,8 @@ class Enrollment:
                 self.ui.show("Actualización", ["La consulta está completa. Inicia el Bridge solo si deseas aplicar la actualización."])
                 return False
             preview = self.query("update-info")
-            if not preview and status.get("github_reader", "Sin configurar") == "Sin configurar":
-                self.ui.show("Acceso restringido pendiente", ["La consulta pública terminó. Aplicar requiere una credencial de lectura dedicada; puedes omitir su configuración."])
-                if self.configure_reader():
-                    preview = self.query("update-info")
             if not preview:
-                self.ui.show("Actualización", ["No se confirmó la evidencia autenticada. Revisa el acceso restringido en Git y GitHub; no se aplicó la actualización."])
+                self.ui.show("Actualización", ["No se confirmó la evidencia autenticada. Revisa la sesión HTTPS en Git y GitHub; no se aplicó la actualización."])
                 return False
             if preview["state"] == "current":
                 self.ui.show("Actualización", ["La revisión instalada coincide con main."])
