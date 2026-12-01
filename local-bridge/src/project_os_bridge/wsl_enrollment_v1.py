@@ -301,6 +301,11 @@ def apply_enrollment(admin, actor, project, plan, check, steps, record, journal,
         for name in protected.keys() - journal.keys():
             record(name, live[name], "protected")
         journal = protected | journal
+
+        def track(name, value, state):
+            record(name, value, state)
+            journal[name] = {"digest": fingerprint([target, value]), "state": state}
+
         if not git_status()["verified"]:
             raise EnrollmentBlocked("GIT_UNAVAILABLE_OPERATOR_REQUIRED")
         steps["git"] = "verified"
@@ -322,10 +327,12 @@ def apply_enrollment(admin, actor, project, plan, check, steps, record, journal,
             if admin.require(actor, project, script=True, enroll_infisical="infisical" in plan,
                              environment=plan.get("infisical", {}).get("environment")) != plan:
                 raise PermissionError("DENIED")
+            for name, value in local_targets(admin, project, plan).items():
+                guard(name, value)
 
         current()
         steps["grants"] = "present"
         if "infisical" in plan:
-            steps["infisical"] = enroll_infisical(admin, actor, project, current, record,
+            steps["infisical"] = enroll_infisical(admin, actor, project, current, track,
                                                   environment=plan["infisical"].get("environment"))
         current()
