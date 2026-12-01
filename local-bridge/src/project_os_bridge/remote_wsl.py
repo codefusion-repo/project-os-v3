@@ -208,7 +208,15 @@ class RemoteWSL:
         if reader is None or not reader_available(root, reader):
             return result
         result["available"] = True
-        with InfisicalClient(reader, reader_credential(root, reader), current) as client:
+        credential = reader_credential(root, reader)
+        original = private_bytes(credential, 8192)
+
+        def credential_current():
+            current()
+            if private_bytes(credential, 8192) != original:
+                raise PermissionError("DENIED")
+
+        with InfisicalClient(reader, credential, credential_current) as client:
             try:
                 client.login()
                 result["authenticated"] = "verified"
@@ -233,7 +241,7 @@ class RemoteWSL:
                     result["authenticated"] = "unverified"
                 elif exc.code in {"INFISICAL_DENIED", "INFISICAL_AUTH_REQUIRED"}:
                     result["authorized"] = "denied"
-        current()
+        credential_current()
         return result
 
     def require(self, actor, project=None, *, script=False, enroll_infisical=False, diagnostic=False, environment=None):
