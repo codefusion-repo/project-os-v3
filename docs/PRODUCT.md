@@ -29,7 +29,7 @@ Auto prefiere Codex solo con permiso vigente, disponibilidad y capacidad/cuota c
 
 ## Experiencia de usuario
 
-[Decisión ratificada en #64](https://github.com/codefusion-repo/project-os-v3/issues/64#issuecomment-7281336992): Browser Chat es la interfaz habitual de ejecución. La TUI de `project-os-v3` reúne Proyectos, Integraciones, Entorno y diagnóstico, Job Monitor y Actualización. Guía primera configuración, selección de proveedores, adopción, enrolamiento, revocación y recuperación; no genera encargos interactivos ni sustituye al orquestador. El usuario solicita operaciones directamente a Browser, que recupera la metodología central y aplica sus controles. La CLI no interactiva sigue disponible para automatización, no como requisito del flujo habitual.
+[Decisión ratificada en #64](https://github.com/codefusion-repo/project-os-v3/issues/64#issuecomment-7281336992): Browser Chat es la interfaz habitual de ejecución. La TUI de `project-os-v3` reúne Proyectos, Integraciones, Entorno y diagnóstico, Job Monitor y Actualización. Job Monitor ofrece una única vista autorizada de Jobs operativos y mantenimiento, sin duplicar su almacenamiento; Resend permite consultar los destinatarios internos y ámbitos autorizados. Guía primera configuración, selección de proveedores, adopción, enrolamiento, revocación y recuperación; no genera encargos interactivos ni sustituye al orquestador. El usuario solicita operaciones directamente a Browser, que recupera la metodología central y aplica sus controles. La CLI no interactiva sigue disponible para automatización, no como requisito del flujo habitual.
 
 ## Instalación, proveedores y actualización
 
