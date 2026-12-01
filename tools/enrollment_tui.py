@@ -1014,10 +1014,8 @@ class Enrollment:
         binding = {"project": alias, "repository": repository, "repository_id": ident}
         if config.get("github_context") != binding:
             self.local.save_config(root, {**config, "github_context": binding}, expected=config)
-        if self.action("Registrar " + repository, ["register", str(root / ".project-os/config.json")],
-                       [repository + " → " + alias, "Verifica ID y vincula la lectura GitHub de este recurso.",
-                        "La autorización global de lectura se administra en Local Bridge."]):
-            self.project_capabilities(alias)
+        self.choose_grants(alias, {"grants": [], "resend_scopes": 0},
+                           initial=(root, repository, status))
 
     @staticmethod
     def valid_alias(alias, entries):
@@ -1049,7 +1047,47 @@ class Enrollment:
             else:
                 self.ui.show("Permisos", ["Verifica identidad y configuración antes de cambiar permisos."])
 
-    def choose_grants(self, alias, entry):
+    @staticmethod
+    def initial_groups(root, status, capabilities):
+        from shutil import which
+        selected = {"prepare", "git-read", "git-fetch", "dirty", "changes"} & capabilities.keys()
+        if which("codex"):
+            selected.add("codex-implement")
+        flutter = (root / "pubspec.yaml").is_file() and (root / "pubspec.lock").is_file()
+        expo = False
+        try:
+            import json
+            package = root / "package.json"
+            if package.is_file() and package.stat().st_size <= 1024 * 1024:
+                manifest = json.loads(package.read_text())
+                expo = (root / "package-lock.json").is_file() and any(
+                    "expo" in manifest.get(key, {}) for key in ("dependencies", "devDependencies"))
+        except (OSError, ValueError, TypeError):
+            pass
+        android = bool(os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME"))
+        if flutter and which("flutter"):
+            selected.update({"flutter-analyze", "flutter-test"})
+            if android:
+                selected.update({"flutter-apk-debug", "flutter-apk-qa"})
+        if expo and which("node") and which("npm"):
+            selected.update({"expo-typecheck", "expo-test"})
+            if android:
+                selected.update({"expo-apk-debug", "expo-apk-qa"})
+        if status.get("infisical", {}).get("reader_configured"):
+            selected.add("infisical-read")
+            if selected & {"flutter-test", "expo-test", "flutter-apk-debug", "expo-apk-debug",
+                           "flutter-apk-qa", "expo-apk-qa"}:
+                selected.update({"infisical-enroll", "infisical-create"})
+            if selected & {"flutter-test", "flutter-apk-debug", "expo-apk-debug", "flutter-apk-qa", "expo-apk-qa"}:
+                selected.add("infisical-write")
+        if status.get("drive", {}).get("credential_present") and selected & {"flutter-apk-qa", "expo-apk-qa"}:
+            selected.add("drive-delivery")
+        selected &= capabilities.keys()
+        if status.get("resend", {}).get("configured"):
+            selected.add("notifications")
+        return selected
+
+    def choose_grants(self, alias, entry, *, initial=None):
         capabilities = self.query("capabilities")
         if not isinstance(capabilities, dict):
             self.ui.show("Permisos", ["Catálogo no verificable."])
@@ -1087,13 +1125,24 @@ class Enrollment:
                    for key in capabilities]
         options.append(("notifications", "Notificaciones — Recibir resultados internos de Jobs (" +
                         str(entry["resend_scopes"]) + " destinatarios autorizados)"))
-        selected = self.ui.menu("Permisos de " + alias, options, multiple=True, selected=active,
+        selected = self.ui.menu("Permisos de " + alias, options, multiple=True,
+                                selected=self.initial_groups(initial[0], initial[2], capabilities) if initial else active,
                                 descriptions=["Espacio marca; Enter revisa los cambios. Las capacidades parciales se pueden retirar o completar.",
                                               "Las dependencias compartidas se conservan cuando otra capacidad las necesita.",
                                               "No se modifican permisos de otros proyectos."])
         if selected is None:
             return
         selected = set(selected)
+        if initial:
+            root, repository, _ = initial
+            if self.action("Registrar y autorizar " + repository,
+                           ["register", str(root / ".project-os/config.json"), "--groups",
+                            *sorted(selected - {"notifications"}), *(["--notifications"] if "notifications" in selected else [])],
+                           [repository + " → " + alias, "Verifica ID y vincula este repositorio.",
+                            "Autorizar: " + (", ".join(labels.get(k, profiles.get(k, k)) for k in sorted(selected)) or "ninguna capacidad adicional"),
+                            "Los requisitos no verificados quedan pendientes; no se conceden permisos externos."]):
+                self.project_capabilities(alias)
+            return
         remove = sorted((active - selected) - {"notifications"})
         add = sorted(((selected - active) | (selected & partial)) - {"notifications"})
         if remove:

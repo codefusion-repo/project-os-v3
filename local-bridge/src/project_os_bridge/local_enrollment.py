@@ -1104,6 +1104,8 @@ def main():
     install.add_argument("mode", choices=("enable", "revoke"))
     register = commands.add_parser("register")
     register.add_argument("config", type=Path)
+    register.add_argument("--groups", nargs="*", choices=tuple(GROUPS), default=())
+    register.add_argument("--notifications", action="store_true")
     revoke = commands.add_parser("unregister")
     revoke.add_argument("alias")
     grants = commands.add_parser("project")
@@ -1161,7 +1163,30 @@ def main():
             return
         if not (sys.stdin.isatty() and sys.stdout.isatty()) or os.getuid() == 0:
             raise PermissionError("LOCAL_INTERACTIVE_OWNER_REQUIRED")
-        if input("Confirma la operación local solicitada (" + action + "). Escribe sí para continuar: ").strip().casefold() not in {"sí", "si"}:
+        # The local executor owns the one confirmation for each actual effect.
+        # Provider forms gather/validate their own values; the prompt describes
+        # the destination instead of exposing internal action names.
+        descriptions = {
+            "register": "Registrar el repositorio y aplicar las capacidades seleccionadas",
+            "project": "Modificar los permisos seleccionados de " + str(getattr(args, "alias", "")),
+            "infisical": "Configurar la identidad Infisical",
+            "resend": "Aplicar la configuración o alcance Resend seleccionado",
+            "codex-toolchain": "Vincular la CLI Codex ya autenticada al Bridge",
+            "infisical-project": "Preparar o verificar el recurso Infisical seleccionado",
+            "service": "Cambiar el estado del servicio Local Bridge",
+            "installation": "Cambiar la autorización de instalación seleccionada",
+            "unregister": "Desvincular el repositorio seleccionado",
+            "disconnect-provider": "Retirar la conexión local seleccionada",
+            "bridge-edit": "Editar la configuración Local Bridge",
+            "update-apply": "Aplicar la versión de mantenimiento revisada",
+        }
+        if action == "register":
+            alias, repository, _ = read_project_binding(args.config)
+            print("Repositorio: " + repository + " → " + alias)
+            print("Capacidades: " + (", ".join(args.groups) or "ninguna adicional"))
+            if args.notifications:
+                print("Notificaciones: autorizar destinatario interno.")
+        if input(descriptions.get(action, "Aplicar el cambio seleccionado") + " [sí/N]: ").strip().casefold() not in {"sí", "si"}:
             print("Cancelado.")
             raise SystemExit(2)
         enabled = getattr(args, "mode", "") == "enable"
@@ -1187,7 +1212,22 @@ def main():
         if action == "installation":
             changed = installation(root, args.capability, enabled)
         elif action == "register":
+            alias, _, _ = read_project_binding(args.config)
             changed, _ = update_runtime(root, config=args.config)
+            if changed:
+                outcomes = enable_selected(root, alias, args.groups)
+                if args.notifications:
+                    try:
+                        configure_resend(root, alias, True)
+                        outcomes["notifications"] = "guardado"
+                    except OPERATION_ERRORS as exc:
+                        outcomes["notifications"] = "pendiente · " + category(exc)
+                for name, outcome in outcomes.items():
+                    print(f"{name}  {outcome}")
+                if any("pendiente" in outcome for outcome in outcomes.values()):
+                    raise SystemExit(1)
+            elif args.groups or args.notifications:
+                raise PermissionError("REGISTERED_PROJECT_USE_PERMISSIONS")
         elif action == "unregister":
             changed, _ = update_runtime(root, revoke=args.alias)
         elif action == "project":

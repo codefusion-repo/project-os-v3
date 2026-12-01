@@ -429,6 +429,19 @@ class ProductMenu(unittest.TestCase):
         self.assertEqual(flow.bridge_state({"unavailable": True}), "No verificado")
         self.assertEqual(flow.bridge_actions({"unavailable": True})[0][0], "diagnose-bridge")
 
+    def test_initial_permissions_select_compatible_profiles_without_granting(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "package.json").write_text('{"dependencies":{"expo":"fixture"}}')
+            (root / "package-lock.json").touch()
+            caps = {k: [] for k in ("prepare", "changes", "expo-test", "expo-typecheck",
+                                     "flutter-test", "infisical-enroll", "infisical-create")}
+            with patch("shutil.which", return_value="/usr/bin/fixture"):
+                selected = tui.Enrollment.initial_groups(root, {"infisical": {"reader_configured": True}}, caps)
+            self.assertEqual(selected, {"prepare", "changes", "expo-test", "expo-typecheck",
+                                        "infisical-enroll", "infisical-create"})
+
     def test_permission_revocation_retains_explicit_shared_groups(self):
         ui = RecordingUI()
         ui.menu = Mock(return_value=["prepare"])
