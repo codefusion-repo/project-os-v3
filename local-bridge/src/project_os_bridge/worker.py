@@ -53,7 +53,7 @@ def run_pending(jobs: Jobs, *, enabled=lambda: True, workspace_backend=None):
                 finalize_pending_locked(jobs, backend, enabled=enabled)
                 if not enabled() or jobs.pending_effects():
                     return
-            workspace_contexts = backend.identities() if backend is not None else None
+            workspace_contexts = backend.dispatch_contexts() if backend is not None else None
             row = jobs.claim(workspace_contexts=workspace_contexts)
             if row is None:
                 return
