@@ -10,7 +10,7 @@ Project OS v3 es un entorno de desarrollo con agentes de IA, pensado para operar
 
 Requisitos: Ubuntu dedicado en WSL2, usuario no root, systemd, Git, Python 3.9+ y soporte venv. Usa una distribución dedicada con `automount.enabled=false`, `interop.enabled=false` y `appendWindowsPath=false` en `/etc/wsl.conf`; aplica los cambios reiniciando solo esa distribución. Esta separación no es un sandbox frente a código hostil. Consulta los [requisitos y recuperación avanzada](docs/PRODUCT.md#instalación-proveedores-y-actualización).
 
-Git es el único requisito de descarga del checkout; instálalo desde APT solo si falta. El instalador ofrece Python/venv faltantes y, en una primera instalación interactiva de Ubuntu, una actualización opcional del sistema (`s/N`, No por defecto). Actualiza índices APT solo si se acepta alguna operación; no actualiza el sistema durante mantenimiento ni CI. Para una primera instalación:
+Desde Ubuntu, Git debe estar disponible para clonar. El instalador detecta Python/venv faltantes y ofrece instalarlos desde apt oficial en Ubuntu interactivo (sudo explícito); en modo no interactivo informa el requisito. Para una primera instalación:
 
 ```bash
 command -v git >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install git)

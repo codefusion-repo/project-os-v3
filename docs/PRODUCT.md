@@ -41,7 +41,7 @@ Requisitos de instalación: Linux/WSL, Git y Python 3.9+. [Inicio rápido](../RE
 
 ### Instalación revisada y recuperación avanzada
 
-**WSL dedicado:** desde Windows comprueba `wsl --status` y crea una distribución Ubuntu dedicada con nombre elegido por el operador. En Ubuntu configura `/etc/wsl.conf` con `[boot] systemd=true`, `[automount] enabled=false` y `[interop] enabled=false`, `appendWindowsPath=false`. Reinicia solo esa distribución, comprueba `uname -r`, `id -u` (no root), systemd y ausencia de montajes Windows no autorizados. Instala Git desde repositorios oficiales solo si falta para clonar; el instalador ofrece Python/venv faltantes y actualización general opcional del sistema (`s/N`, No por defecto) en la primera instalación interactiva de Ubuntu. Reutiliza un solo `apt-get update` por ejecución del instalador cuando alguna operación APT se acepta; mantenimiento y modo no interactivo no ejecutan APT. No modifica otras distros.
+**WSL dedicado:** desde Windows comprueba `wsl --status` y crea una distribución Ubuntu dedicada con nombre elegido por el operador. En Ubuntu configura `/etc/wsl.conf` con `[boot] systemd=true`, `[automount] enabled=false` y `[interop] enabled=false`, `appendWindowsPath=false`. Reinicia solo esa distribución, comprueba `uname -r`, `id -u` (no root), systemd y ausencia de montajes Windows no autorizados. Instala Git, Python y python3-venv desde repositorios oficiales con sudo puntual si faltan. No modifica otras distros.
 
 **Instalación de la TUI:** usa el instalador revisado del checkout central.
 
