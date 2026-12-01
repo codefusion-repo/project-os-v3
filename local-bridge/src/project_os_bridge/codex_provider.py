@@ -83,7 +83,7 @@ def capacity_from_response(result):
 
 def checkout_state(root):
     head = git(root, "rev-parse", "--verify", "HEAD").decode("ascii").strip()
-    branch = git(root, "symbolic-ref", "--short", "HEAD").decode("utf-8").strip()
+    branch = git(root, "rev-parse", "--abbrev-ref", "HEAD").decode("utf-8").strip()
     if not SHA.fullmatch(head):
         raise ValueError("CODEX_HEAD_UNAVAILABLE")
     status = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
@@ -460,7 +460,9 @@ def run_codex(root, env, request, *, enabled):
     result["effective_model"] = None
     # execute_turn checks revocation again immediately before spawning.
     result.update(execute_turn(executable, root, env, task, request["expected_sha"], enabled))
-    result["effects_reconciled"] = result.get("effects_reconciled", result.get("cleanup_verified") is True and result.get("exit_code") == 0)
+    # Completion of a CLI turn proves neither implementation acceptance nor
+    # reconciliation of possible external effects. Browser owns that review.
+    result["effects_reconciled"] = result.get("started") is False and result.get("cleanup_verified") is True
     result["checkout_verified"] = False
     try:
         result["after"] = checkout_state(root)
