@@ -706,6 +706,18 @@ def configure_resend(root, project, enabled, *, configure_only=False, revoke_all
         return write_private(path, raw, validate_config(modified, allow_disconnected=not enabled), 16384)
 
 
+def resend_recipients(root):
+    """Owner-local projection: no sender key, secrets or mutation."""
+    prepared_unit(root)
+    raw, data = raw_config(root / "state/resend.json", 16384, missing=True)
+    if raw is None:
+        return {"recipients": [], "configured": False}
+    data = validate_config(data, allow_disconnected=True)
+    return {"recipients": [{"email": address, "scopes": sorted(scopes)}
+                           for address, scopes in sorted(data["recipients"].items(), key=lambda item: item[0].casefold())],
+            "configured": bool(data["api_key"])}
+
+
 def notification_count(root, alias):
     cfg = resend_config(root / "state")
     return sum(alias in values for values in cfg["recipients"].values()) if cfg else 0
@@ -1134,6 +1146,8 @@ def local_policy(root, *, owner_observation=False):
 
 def observe_jobs(root, *, job=None, filters=None):
     from .observability import job_access, redact_delivery
+    from .maintenance import Maintenance
+    from .notifications import TERMINAL_MAINTENANCE, maintenance_receipt_states
     verifier, policy = local_policy(root, owner_observation=True)
     actor = verifier.subject
     supervised = type(policy) is SupervisedWorkspacePolicy
@@ -1143,12 +1157,42 @@ def observe_jobs(root, *, job=None, filters=None):
         if not verifier.enabled():
             raise PermissionError("LOCAL_OBSERVATION_DENIED")
 
+    maintenance = Maintenance(root, Path(sys.executable).parents[3])
+
+    def maintenance_check():
+        check()
+        if not marker_present(verifier.state_dir / MAINTENANCE):
+            raise PermissionError("DENIED")
+
     def access(job_id):
         check()
         return job_access(jobs, actor, job_id, workspace=supervised,
                           allow_execute=supervised)
 
     if job is not None:
+        if re.fullmatch(r"[0-9a-f]{64}", job):
+            maintenance_check()
+            record = maintenance.lookup(job)
+            if record is None:
+                raise PermissionError("DENIED")
+            details = maintenance.public_status(record)
+            details["workflow"] = "maintenance_" + record["request"]["action"]
+            if record["state"] in TERMINAL_MAINTENANCE:
+                try:
+                    cfg = resend_config(verifier.state_dir)
+                    receipts = maintenance_receipt_states(jobs, record, cfg)
+                    if cfg != resend_config(verifier.state_dir):
+                        raise PermissionError("DENIED")
+                    details["resend_receipts"] = receipts or ["no_authorized_recipient"]
+                    details["inbox_receipt"] = "not_observed"
+                except FileNotFoundError:
+                    details["resend_receipts"] = ["not_configured"]
+                except (OSError, ValueError, TypeError):
+                    details["resend_receipts"] = ["unavailable"]
+            maintenance_check()
+            if maintenance.lookup(job) != record:
+                raise PermissionError("DENIED")
+            return details
         if not re.fullmatch(r"[0-9a-f]{32}", job):
             raise ValueError("INVALID_JOB_ID")
         request = access(job)
@@ -1182,13 +1226,16 @@ def observe_jobs(root, *, job=None, filters=None):
         access(job)
         return details
     filters = dict(filters or {})
-    if filters.get("resource") is not None:
+    if filters.get("resource") == "maintenance" or filters.get("project") == "installation":
+        maintenance_check()
+    if filters.get("resource") not in (None, "maintenance"):
         policy.require(actor, "read", filters["resource"])
-    if filters.get("project") and supervised:
+    if filters.get("project") not in (None, "installation") and supervised:
         filters["project"] = policy.canonical_project(filters["project"])
         if not policy.current().get(filters["project"]):
             raise PermissionError("DENIED")
-    return list_authorized(jobs, actor, access, check, **filters)
+    return list_authorized(jobs, actor, access, check, maintenance=maintenance,
+                           maintenance_check=maintenance_check, **filters)
 
 
 def rebind_infisical(state, project, bindings, check, scope):
@@ -1463,6 +1510,7 @@ def main():
     monitor.add_argument("--limit", type=int, default=20)
     verify = commands.add_parser("verify-project")
     verify.add_argument("alias")
+    commands.add_parser("resend-recipients")
     commands.add_parser("verify-drive")
     commands.add_parser("verify-infisical")
     commands.add_parser("update-info")
@@ -1535,6 +1583,9 @@ def main():
             prepared_unit(root)
             print(json.dumps(eligible_project_groups(root, args.checkout, args.alias,
                                                      args.repository, args.repository_id)))
+            return
+        if action == "resend-recipients":
+            print(json.dumps(resend_recipients(root)))
             return
         if action == "jobs":
             fields = {field: getattr(args, field) for field in ("project", "resource", "state", "since", "cursor", "limit")}

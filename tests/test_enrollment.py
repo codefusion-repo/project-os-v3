@@ -43,6 +43,35 @@ class RecordingUI:
 
 
 class Providers(unittest.TestCase):
+    def test_resend_authorized_recipient_list_is_read_only(self):
+        ui = RecordingUI()
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        flow.query = Mock(return_value={"configured": True, "recipients": [
+            {"email": "recipient@example.test", "scopes": ["demo", "installation"]}]})
+        flow.action = Mock()
+        self.assertTrue(flow.resend_operation("Resend", "recipients", {}, True))
+        flow.query.assert_called_once_with("resend-recipients")
+        flow.action.assert_not_called()
+        self.assertIn("recipient@example.test — demo, Mantenimiento", str(ui.shown))
+        flow.query.return_value = None
+        self.assertFalse(flow.resend_operation("Resend", "recipients", {}, True))
+
+    def test_monitor_refreshes_maintenance_and_opens_evidence(self):
+        ui = RecordingUI()
+        ident = "1" * 64
+        ui.menu = Mock(side_effect=["refresh", ident, "back"])
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        flow.status = Mock(return_value={"prepared": True})
+        row = {"id": ident, "state": "SUCCEEDED", "elapsed_seconds": None,
+               "project": "installation", "resource": "maintenance", "operation": "maintenance-update"}
+        page = {"jobs": [row], "next_cursor": None}
+        flow.query = Mock(side_effect=[{"jobs": [], "next_cursor": None}, page,
+                                       {"id": ident, "state": "SUCCEEDED", "resend_receipts": ["accepted"]}, page])
+        flow.monitor()
+        self.assertEqual(flow.query.call_args_list[2].args, ("jobs", "--job", ident))
+        self.assertIn("accepted", str(ui.shown))
+        self.assertIn("maintenance-update", str(ui.menu.call_args_list[1].args))
+
     def test_drive_import_retry_only_before_oauth_and_one_confirmation(self):
         for codes, expected in (([3, 0], True), ([1], False)):
             with self.subTest(codes=codes):

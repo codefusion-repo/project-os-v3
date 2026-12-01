@@ -522,6 +522,21 @@ class Enrollment:
         return ok
 
     def resend_operation(self, name, choice, status, configured):
+        if choice == "recipients":
+            observed = self.query("resend-recipients")
+            if observed is None:
+                self.ui.show("Destinatarios autorizados", ["No se pudo consultar la configuración privada."])
+                return False
+            lines = ["Remitente y destinatarios son distintos. Ámbitos autorizados:"]
+            for item in observed["recipients"]:
+                lines.append(item["email"] + " — " + ", ".join(
+                    "Mantenimiento" if scope == "installation" else scope for scope in item["scopes"]))
+            if not observed["recipients"]:
+                lines.append("No hay destinatarios autorizados.")
+            if not observed["configured"]:
+                lines.append("Resend no está conectado; no se realizan envíos.")
+            self.ui.show("Destinatarios autorizados", lines)
+            return True
         if choice == "disconnect":
             return self.disconnect_provider("Resend", "resend")
         if choice == "verify":
@@ -1208,14 +1223,16 @@ class Enrollment:
                 self.ui.show("Job Monitor", ["No se pudo leer la evidencia autorizada.",
                              "Verifica la instancia privada, la base de Jobs y los permisos del recurso. Una denegación no equivale a una lista vacía."])
                 return
-            rows = [(job["id"], f'{job["state"]:<12} {job["elapsed_seconds"]:>5}s  '
-                     f'{job["project"] or job["resource"]}  {job["operation"]}') for job in result["jobs"]]
+            rows = [(job["id"], f'{job["state"]:<12} '
+                     + (f'{job["elapsed_seconds"]:>5}s' if job["elapsed_seconds"] is not None else "     —")
+                     + f'  {job["project"] or job["resource"]}  {job["operation"]}') for job in result["jobs"]]
             controls = [("refresh", "Actualizar — Consultar estados recientes"),
                         ("filter", "Filtros — Acotar la lista de Jobs"), ("back", "Volver — Regresar al menú principal")]
             if result.get("next_cursor"):
                 controls.insert(0, ("next", "Página siguiente — Consultar más Jobs"))
             selection = self.ui.menu("Job Monitor · solo lectura", rows + controls,
                                      descriptions=["Duración desde la creación, incluida la espera.",
+                                                   "Mantenimiento: orden por última actualización; duración no registrada.",
                                                    "Filtros: " + (", ".join(str(v) for v in options.values() if v) or "todos"),
                                                    f"{len(rows)} Jobs autorizados en esta página. Los recursos sin permiso no se muestran."])
             if selection in ("back", None):
@@ -1233,7 +1250,8 @@ class Enrollment:
                 self.ui.show("Evidencia de Job", lines)
 
     def monitor_filters(self, options):
-        statuses = ["QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "BLOCKED", "INTERRUPTED", "CANCELLED"]
+        statuses = ["QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "BLOCKED", "INTERRUPTED", "CANCELLED",
+                    "ACCEPTED", "LOCAL_RECOVERY_REQUIRED"]
         while True:
             field = self.ui.menu("Filtros de Jobs", [
                 ("project", "Proyecto — Elegir repositorio"),
@@ -1243,8 +1261,8 @@ class Enrollment:
                 ("back", "Aplicar filtros — Regresar a la lista")])
             if field in (None, "back"):
                 return options
-            values = {"project": list(self.status().get("projects", {})),
-                      "resource": ["workspace", "remote-wsl", "disposable"], "state": statuses,
+            values = {"project": [*self.status().get("projects", {}), "installation"],
+                      "resource": ["workspace", "remote-wsl", "disposable", "maintenance"], "state": statuses,
                       "since": ["Última hora", "Últimas 24 horas", "Últimos 7 días"]}[field]
             selected = self.ui.menu("Filtrar " + field, [("all", "Todos")] + [(value, value) for value in values])
             if selected == "all":

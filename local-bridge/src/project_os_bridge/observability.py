@@ -22,28 +22,65 @@ def utc_stamp(value):
 
 
 def list_authorized(jobs, actor, access, check, *, project=None, resource=None,
-                    state=None, since=None, cursor=None, limit=20):
+                    state=None, since=None, cursor=None, limit=20,
+                    maintenance=None, maintenance_check=None):
     if type(limit) is not int or not 1 <= limit <= 50:
         raise ValueError("INVALID_JOB_LIMIT")
     if project is not None and (not isinstance(project, str) or
                                 not PROJECT.fullmatch(project)):
         raise ValueError("INVALID_JOB_PROJECT")
+    if resource == "maintenance" and maintenance is None:
+        raise ValueError("INVALID_JOB_FILTER")
+    maintenance_states = {"ACCEPTED", "LOCAL_RECOVERY_REQUIRED"}
+    if state in maintenance_states and maintenance is None:
+        raise ValueError("INVALID_JOB_FILTER")
+    if resource not in (None, "disposable", "workspace", "remote-wsl", "maintenance"):
+        raise ValueError("INVALID_JOB_FILTER")
+    if state not in {None, "QUEUED", "RUNNING", *TERMINAL, *maintenance_states}:
+        raise ValueError("INVALID_JOB_FILTER")
     if cursor is not None:
-        if not isinstance(cursor, str) or len(cursor) > 80:
+        if not isinstance(cursor, str) or len(cursor) > (105 if maintenance is not None else 80):
             raise ValueError("INVALID_JOB_CURSOR")
         stamp, sep, ident = cursor.partition("|")
-        if not sep or not re.fullmatch(r"[0-9a-f]{32}", ident):
+        if not sep or not re.fullmatch(r"[0-9a-f]{32}|[0-9a-f]{64}" if maintenance is not None
+                                       else r"[0-9a-f]{32}", ident):
             raise ValueError("INVALID_JOB_CURSOR")
         before = (utc_stamp(stamp), ident)
     else:
         before = None
     check()
-    rows = jobs.list_candidates(actor, resource=resource, state=state,
-                               since=utc_stamp(since) if since is not None else None,
-                               before=before)
+    since = utc_stamp(since) if since is not None else None
+    rows = ([] if resource == "maintenance" or state in maintenance_states or project == "installation" else
+            jobs.list_candidates(actor, resource=resource, state=state, since=since, before=before))
+    if maintenance is not None and resource in (None, "maintenance") and project in (None, "installation"):
+        from .maintenance import maintenance_records
+        try:
+            maintenance_check()
+        except PermissionError:
+            if resource == "maintenance" or project == "installation":
+                raise
+        else:
+            for record in maintenance_records(maintenance.store):
+                req = record["request"]
+                stamp = utc_stamp(record["updated_at"])
+                if ((state is not None and record["state"] != state)
+                        or (since is not None and stamp < since)
+                        or (before is not None and (stamp, req["id"]) >= before)):
+                    continue
+                rows.append({"id": req["id"], "resource": "maintenance",
+                             "workflow": "maintenance_" + req["action"], "state": record["state"],
+                             "created": None, "updated": stamp, "project": "installation",
+                             "operation": "maintenance-" + req["action"], "elapsed_seconds": None})
+            rows.sort(key=lambda row: (row["created"] or row["updated"], row["id"]), reverse=True)
     visible = []
     for row in rows:
         check()
+        if row["resource"] == "maintenance":
+            maintenance_check()
+            visible.append(row)
+            if len(visible) > limit:
+                break
+            continue
         # Internal capability/fetch records lack the workspace reader contract.
         if row["workflow"] not in {"probe_check", "fixture_package",
                                     "workspace_prepare", "workspace_execute", "remote_wsl_enrollment"}:
@@ -69,6 +106,13 @@ def list_authorized(jobs, actor, access, check, *, project=None, resource=None,
     # abort the page rather than expose stale authorization or a hidden cursor.
     for row in page:
         check()
+        if row["resource"] == "maintenance":
+            maintenance_check()
+            record = maintenance.lookup(row["id"])
+            if record is None or "maintenance-" + record["request"]["action"] != row["operation"]:
+                raise PermissionError("DENIED")
+            maintenance_check()
+            continue
         jobs.policy.require(actor, "read", row["resource"])
         request = access(row["id"])
         alias = request.get("project") if isinstance(request, dict) else None
@@ -76,7 +120,7 @@ def list_authorized(jobs, actor, access, check, *, project=None, resource=None,
         if alias != row["project"] or operation != row["operation"]:
             raise PermissionError("DENIED")
     check()
-    return {"jobs": page, "next_cursor": (page[-1]["created"] + "|" + page[-1]["id"]
+    return {"jobs": page, "next_cursor": ((page[-1]["created"] or page[-1]["updated"]) + "|" + page[-1]["id"]
                                          if more else None), "snapshot": "observed"}
 
 
