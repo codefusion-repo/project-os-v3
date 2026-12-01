@@ -630,6 +630,15 @@ def native_verify(name, provider, ui, *, root, run=None):
 def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
     run = run or (lambda args: probe(args, cwd=root))
     launch = launch or (lambda args: execute(args, cwd=root))
+    if name == "ADB":
+        if not ui.confirm("Desconectar ADB", [
+                "Desconecta los transportes TCP del servidor ADB local.",
+                "No apaga emuladores, no desconecta USB y no revoca permisos de proyectos."]):
+            return False
+        if launch(["adb", "disconnect"]):
+            ui.show(name, ["Desconexión TCP no confirmada."])
+            return False
+        return native_verify(name, provider, ui, root=root, run=run)
     command = provider.get("logout")
     if not command:
         return False

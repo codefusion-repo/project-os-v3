@@ -50,10 +50,11 @@ def config(root):
     return validate_config(read_json(root / "resend.json", 16384))
 
 
-def validate_config(data):
+def validate_config(data, *, allow_disconnected=False):
     required = {"api_key", "from", "recipients", "enabled_since"}
     if (not isinstance(data, dict) or not required <= set(data) <= required | {"scope_since"}
-            or not isinstance(data["api_key"], str) or not KEY.fullmatch(data["api_key"])
+            or not isinstance(data["api_key"], str)
+            or not (KEY.fullmatch(data["api_key"]) or (allow_disconnected and data["api_key"] == ""))
             or not isinstance(data["from"], str) or len(data["from"]) > 254
             or not EMAIL.fullmatch(data["from"])):
         raise ValueError("INVALID_RESEND_CONFIG")

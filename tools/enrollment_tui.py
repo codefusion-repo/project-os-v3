@@ -242,10 +242,12 @@ class Enrollment:
         observed.update({
             "Local Bridge": self.bridge_state(status),
             "Infisical": ("Configurado" if status.get("infisical", {}).get("reader_configured")
-                          else "Pendiente" if status.get("infisical", {}).get("policy") else "Sin configurar"),
-            "Resend": "Configurado" if status.get("resend", {}).get("configured") else "Sin configurar",
+                          else "Desconectado" if status.get("infisical", {}).get("policy") else "Sin configurar"),
+            "Resend": ("Configurado" if status.get("resend", {}).get("configured") else
+                       "Desconectado" if status.get("resend", {}).get("disconnected") else "Sin configurar"),
             "Google Drive": ("Configurado" if status.get("drive", {}).get("configured")
                              and status.get("drive", {}).get("credential_present") else
+                             "Desconectado" if status.get("drive", {}).get("configured") else
                              "Pendiente" if any(status.get("drive", {}).values()) else "Sin configurar"),
         })
         for name, key in (("Infisical", "infisical"), ("Resend", "resend"), ("Google Drive", "drive")):
@@ -410,7 +412,7 @@ class Enrollment:
             options.append(("configure", "Editar configuración" if configured else "Configurar"))
             if state not in {"Ausente", "Incompatible"}:
                 options.append(("verify", "Verificar conexión"))
-            if model["disconnect"] and configured:
+            if model["disconnect"] and configured and (name != "Local Bridge" or state == "Activo"):
                 options.append(("disconnect", "Desconectar"))
             options += extra + [("back", "Volver")]
             choice = self.ui.menu(model["name"], options,
@@ -542,6 +544,7 @@ class Enrollment:
                                              "Retoma con la misma instancia; no se reemplaza una credencial sin verificación."])
             else:
                 self.ui.show("Google Drive", ["Cuenta y carpeta privada verificadas."])
+                return True
         return False
 
     def bridge_setup(self, status):

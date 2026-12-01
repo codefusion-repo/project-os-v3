@@ -424,7 +424,7 @@ def remove_dormant_authority(state, alias):
     path = state / "resend.json"
     raw, data = raw_config(path, 16384, missing=True)
     if raw is not None:
-        normalized = validate_config(data)
+        normalized = validate_config(data, allow_disconnected=True)
         recipients = [recipient for recipient, aliases in normalized["recipients"].items() if alias in aliases]
         for recipient in recipients:
             resend_scope(normalized, alias, recipient, False, now())
@@ -456,8 +456,8 @@ def configure_resend(root, project, enabled, *, configure_only=False, revoke_all
                 return False
             data = {"from": "", "api_key": "", "enabled_since": timestamp, "recipients": {}}
         else:
-            data = validate_config(data)
-        if raw is None or configure_only:
+            data = validate_config(data, allow_disconnected=True)
+        if raw is None or configure_only or (enabled and not data["api_key"]):
             while True:
                 sender = input("Remitente verificado en Resend" + (
                     " [" + data["from"] + "] (Enter conserva): " if data["from"] else " (vacío cancela): ")).strip()
@@ -485,14 +485,63 @@ def configure_resend(root, project, enabled, *, configure_only=False, revoke_all
                 raise PermissionError("NOTIFICATION_PERMISSIONS_CHANGED")
             for address in recipients:
                 resend_scope(data, project, address, False, timestamp)
-            return write_private(path, raw, validate_config(data), 16384)
+            return write_private(path, raw, validate_config(data, allow_disconnected=True), 16384)
         address = input("Correo interno autorizado (vacío cancela): ").strip()
         if not address:
             return False
         if len(address) > 254 or not EMAIL.fullmatch(address):
             raise ValueError("INVALID_INTERNAL_RECIPIENT")
         modified = resend_scope(data, project, address, enabled, timestamp)
-        return write_private(path, raw, validate_config(modified), 16384)
+        return write_private(path, raw, validate_config(modified, allow_disconnected=not enabled), 16384)
+
+
+def disconnect_provider(root, provider):
+    """Retira acceso local; conserva recursos, vínculos y autorizaciones."""
+    from .maintenance import Maintenance
+    from .infisical import binding_write_lock, connection_only, validate_connection
+    unit = prepared_unit(root)
+    controller = Maintenance(root, Path(sys.executable).parents[3])
+    with exclusive_lifecycle(), controller.locked():
+        require_no_installation(Path(sys.executable))
+        service = snapshot(unit)
+        if service["active"] not in {"inactive", "failed"} or service["pending_job"]:
+            raise PermissionError("STOP_BRIDGE_FIRST")
+        record = controller.current()
+        if record and record["state"] not in {"SUCCEEDED", "BLOCKED"}:
+            raise PermissionError("BRIDGE_MAINTENANCE_BUSY")
+        state = root / "state"
+        private_directory(state)
+        if os.path.lexists(state / "jobs.sqlite3"):
+            controller.idle_jobs()
+        if provider == "resend":
+            path = state / "resend.json"
+            raw, data = raw_config(path, 16384, missing=True)
+            if raw is None:
+                return False
+            data = validate_config(data, allow_disconnected=True)
+            data["api_key"] = ""
+            return write_private(path, raw, data, 16384)
+        if provider == "infisical":
+            with binding_write_lock(state):
+                _, data = raw_config(state / BINDINGS, 65536, missing=True)
+                connection = data.get(ENROLLMENT)
+                if connection is None:
+                    return False
+                if not connection_only(connection):
+                    raise PermissionError("INFISICAL_NATIVE_CONNECTION_REQUIRED")
+                validate_connection(connection)
+                path = reader_credential(state, connection)
+                if not os.path.lexists(path):
+                    return False
+                private_directory(path.parent)
+                private_file(path)
+                path.unlink()
+                sync_dir(path.parent)
+                return True
+        if provider == "drive":
+            from .drive_enroll import disconnect
+            return disconnect(state)
+        raise ValueError("UNKNOWN_PROVIDER")
 
 
 def infisical_field(label, valid, *, default="", secret=False):
@@ -863,7 +912,8 @@ def local_status(root):
     except (OSError, ValueError, TypeError):
         grants, grants_readable = {}, False
     try:
-        cfg = resend_config(state)
+        _, cfg = raw_config(state / "resend.json", 16384, missing=True)
+        cfg = validate_config(cfg, allow_disconnected=True) if cfg else None
     except (OSError, ValueError):
         cfg = None
     try:
@@ -875,15 +925,20 @@ def local_status(root):
         _, drive = raw_config(state / "drive-delivery/binding.json", 16384, missing=True)
     except (OSError, ValueError):
         drive = {}
+    try:
+        _, drive_credential = raw_config(state / "drive-delivery/credentials.json", 16384, missing=True)
+        drive_connected = bool(drive_credential.get("refresh_token") and drive_credential.get("client_secret"))
+    except (OSError, ValueError):
+        drive_connected = False
     result.update(
         consent={name: marker_present(state / filename) for name, filename in
                  {**INSTANCE_FLAGS, "github": FLAG, "admin": MANIFEST}.items()},
         infisical={"policy": bool(bindings and bindings.enrollment), "reader_configured": bool(reader_ok),
                    "unverified": bindings is None and os.path.lexists(state / BINDINGS)},
-        resend={"configured": cfg is not None, "unverified": cfg is None and os.path.lexists(state / "resend.json"),
+        resend={"configured": bool(cfg and cfg["api_key"]), "disconnected": bool(cfg and not cfg["api_key"]), "unverified": cfg is None and os.path.lexists(state / "resend.json"),
                 "installation_scope": sum("installation" in values for values in cfg["recipients"].values()) if cfg else 0},
         drive={"configured": drive.get("state") == "READY",
-               "credential_present": (state / "drive-delivery/credentials.json").is_file(),
+               "credential_present": drive_connected,
                "unverified": not drive and os.path.lexists(state / "drive-delivery/binding.json")},
         projects={alias: {"repository": entry["repository"], "repository_id": entry["repository_id"],
                           "config": entry["config"], "grants": grants.get(alias, []),
@@ -991,6 +1046,8 @@ def main():
     mail.add_argument("--expected-count", type=int)
     commands.add_parser("infisical")
     commands.add_parser("bridge-edit")
+    disconnect = commands.add_parser("disconnect-provider")
+    disconnect.add_argument("provider", choices=("infisical", "resend", "drive"))
     commands.add_parser("codex-toolchain")
     infisical_project = commands.add_parser("infisical-project")
     infisical_project.add_argument("alias")
@@ -1074,6 +1131,8 @@ def main():
         elif action == "resend":
             changed = configure_resend(root, args.project, enabled, configure_only=args.mode == "configure",
                                        revoke_all=args.mode == "revoke-all", expected_count=args.expected_count)
+        elif action == "disconnect-provider":
+            changed = disconnect_provider(root, args.provider)
         elif action == "bridge-edit":
             changed = edit_bridge(root)
         elif action == "codex-toolchain":

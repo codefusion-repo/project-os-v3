@@ -121,7 +121,7 @@ def reauthorize(credential, plan, client_path=None):
     """Replace only after the same owner and existing folder are verified."""
     previous = read_json(credential) if os.path.lexists(credential) else None
     if client_path is None:
-        if previous is None:
+        if previous is None or not previous.get("client_secret"):
             raise ValueError("DRIVE_CLIENT_JSON_REQUIRED")
         client = {key: previous[key] for key in ("client_id", "client_secret")}
     else:
@@ -157,6 +157,32 @@ def reauthorize(credential, plan, client_path=None):
         save(credential, candidate)
 
 
+def disconnect(state):
+    """Elimina credenciales OAuth locales sin cambiar el cliente ni la carpeta."""
+    directory = state / DIRECTORY
+    if not os.path.lexists(directory):
+        return False
+    private_directory(directory)
+    fd = os.open(directory / "enroll.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        private_file(directory / "enroll.lock")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        credential = directory / "credentials.json"
+        if not os.path.lexists(credential):
+            return False
+        data = read_json(credential)
+        if (set(data) != {"client_id", "client_secret", "refresh_token", "scope"}
+                or data["scope"] != SCOPE or not isinstance(data["client_id"], str)
+                or not data["client_id"]):
+            raise ValueError("DRIVE_CREDENTIAL_INVALID")
+        if not data["client_secret"] and not data["refresh_token"]:
+            return False
+        save(credential, {**data, "client_secret": "", "refresh_token": ""})
+        return True
+    finally:
+        os.close(fd)
+
+
 def enroll(root, client_path=None, *, edit=False):
     if os.getuid() == 0:
         raise PermissionError("DRIVE_UNPRIVILEGED_OWNER_REQUIRED")
@@ -185,7 +211,7 @@ def enroll(root, client_path=None, *, edit=False):
             if (set(plan) != {"folder_id", "owner_permission_id", "state"}
                     or plan["state"] not in {"RESERVED", "READY"}):
                 raise ValueError("DRIVE_ENROLLMENT_INVALID")
-        if edit or not os.path.lexists(credential):
+        if edit or not os.path.lexists(credential) or not read_json(credential).get("refresh_token"):
             reauthorize(credential, plan, client_path)
         elif client_path is not None:
             raise ValueError("DRIVE_EDIT_REQUIRED")
