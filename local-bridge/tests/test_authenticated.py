@@ -2121,6 +2121,14 @@ if sys.argv[1:] == ["app-server"]:
 elif sys.argv[1:] in (["--ask-for-approval", "never", "exec", "--json", "-"],
                      ["--ask-for-approval", "never", "exec", "--json", "--model", "fixture-model", "--config", 'model_reasoning_effort="high"', "-"]):
     prompt = sys.stdin.read()
+    if "Fixture review from main" in prompt:
+        assert "entering on branch main" in prompt
+        assert "based on commit " + subprocess.check_output(["git", "rev-parse", "HEAD"]).decode().strip() in prompt
+        assert subprocess.check_output(["git", "branch", "--show-current"]).decode().strip() == "main"
+        subprocess.run(["git", "switch", "-c", "work/review"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        emit({"type": "item.completed", "item": {"type": "agent_message", "text": "Fixture reviewed."}})
+        emit({"type": "turn.completed", "usage": {}})
+        sys.exit(0)
     assert "Fixture implementation" in prompt
     if "Fixture recoverable failure" in prompt:
         Path("partial.txt").write_text("partial\n")
@@ -2212,6 +2220,23 @@ else:
             capabilities = payload("codex_capabilities", project="DEMO", expected_sha=sha)
             self.assertEqual(capabilities["models"][0]["model"], "fixture-model")
             self.assertEqual(capabilities["capacity"], "available")
+            git("switch", "-c", "main")
+            review_args = {**args, "branch": "main", "target_branch": "work/review",
+                           "request_key": "main-review", "prompt": "Fixture review from main"}
+            review = payload("submit_codex_job", **review_args, mode="codex")
+            run_pending(jobs, workspace_backend=backend, enabled=verifier.enabled)
+            reviewed = payload("get_job_evidence", job_id=review["job_id"])
+            self.assertEqual(reviewed["state"], "SUCCEEDED")
+            execution = reviewed["result"]["execution"]
+            self.assertEqual(execution["before"]["branch"], "main")
+            self.assertEqual(execution["after"]["branch"], "work/review")
+            self.assertEqual(execution["after"]["head"], sha)
+            self.assertFalse(execution["after"]["dirty"])
+            self.assertTrue(execution["checkout_verified"])
+            self.assertEqual(execution["agent_message"], "Fixture reviewed.")
+            self.assertEqual(git("rev-parse", "main"), sha)
+            self.assertEqual(jobs.pending_effects(), [])
+            git("switch", "work/18-codex")
             direct = payload("submit_codex_job", **{**args, "project": "DEMO"}, mode="browser")
             self.assertEqual(direct["executor"], "browser")
             self.assertFalse(direct["lease_held"])
