@@ -94,8 +94,9 @@ class RemoteWSLTests(unittest.TestCase):
             override.start()
             self.addCleanup(override.stop)
 
-    def submit(self, key="case-1", *, continue_from=None, enroll_infisical=False):
-        request = self.admin.request(ACTOR, PROJECT, key, continue_from, enroll_infisical=enroll_infisical)
+    def submit(self, key="case-1", *, continue_from=None, enroll_infisical=False, environment=None):
+        request = self.admin.request(ACTOR, PROJECT, key, continue_from, enroll_infisical=enroll_infisical,
+                                     environment=environment)
         return self.jobs.submit(ACTOR, RESOURCE, WORKFLOW, key, admin=request, expires=time.time() + 300)
 
     def reconcile(self, job_id):
@@ -520,11 +521,45 @@ class RemoteWSLTests(unittest.TestCase):
         self.assertFalse(any(call[0] == "POST" for call in cloud.folder_requests))
         self.assertFalse(any(call[:2] == ("POST", "/api/v1/projects") for call in cloud.calls))
         self.assertNotIn(BOOTSTRAP, json.dumps(result))
+        modern = {key: value for key, value in template.items() if key != "environment"}
+        prepared = {**persistent, PROJECT_ENROLLMENT: {PROJECT: modern}}
+        write_private(self.state / BINDINGS, prepared)
+        staging = next(item for item in source["environments"] if item["slug"] == "staging")
+        parent = source["root"]
+        for index, path in enumerate(("/build", "/build/public"), start=3):
+            identity = "50000000-0000-4000-8000-" + str(index).zfill(12)
+            cloud.folders[source["id"], "staging", path] = {
+                "id": identity, "name": path.rsplit("/", 1)[1],
+                "envId": staging["id"], "parentId": parent, "isReserved": False}
+            parent = identity
+        stale = self.admin.request(ACTOR, PROJECT, "stale-binding", enroll_infisical=True,
+                                   environment="staging")
+        write_private(self.state / BINDINGS, {**prepared, PROJECT: {**prepared[PROJECT],
+                                                                "public_path": "/changed"}})
+        with self.assertRaises(PermissionError):
+            self.jobs.submit(ACTOR, RESOURCE, WORKFLOW, "stale-binding", admin=stale,
+                             expires=time.time() + 300)
+        write_private(self.state / BINDINGS, prepared)
+        staged = self.submit("staging", enroll_infisical=True, environment="staging")
+        with patch.object(InfisicalBindings, "activate", autospec=True, side_effect=lose_confirmation):
+            self.run_worker()
+        blocked = self.jobs.get(ACTOR, staged)
+        self.assertEqual((blocked["state"], blocked["result"]["effects"]), ("BLOCKED", "uncertain"))
+        extended = json.loads((self.state / BINDINGS).read_text())
+        self.assertEqual(set(extended[PROJECT]["environments"]), {"dev", "staging"})
+        self.assertEqual(extended[PROJECT]["project_id"], source["id"])
+        self.assertEqual(self.reconcile(staged)["targets"]["infisical_binding"], "matches")
+        resumed = self.submit("finish-staging", continue_from=staged, enroll_infisical=True,
+                              environment="staging")
+        self.run_worker()
+        self.assertEqual(self.jobs.get(ACTOR, resumed)["state"], "SUCCEEDED")
+        self.assertEqual(json.loads((self.state / BINDINGS).read_text()), extended)
+        self.assertFalse(any(call[0] == "POST" for call in cloud.folder_requests))
         # Revocation is not repaired by a new request after a process restart.
-        write_private(self.state / BINDINGS, {PROJECT_ENROLLMENT: {PROJECT: template}})
+        write_private(self.state / BINDINGS, {PROJECT_ENROLLMENT: {PROJECT: modern}})
         self.restart_policy()
         with self.assertRaisesRegex(ValueError, "CONTINUATION_REQUIRED"):
-            self.submit("revoked-binding", enroll_infisical=True)
+            self.submit("revoked-binding", enroll_infisical=True, environment="staging")
 
     def test_compilation_signing_delivery_receipts_are_distinct_and_read_only(self):
         job_id = "d" * 32
