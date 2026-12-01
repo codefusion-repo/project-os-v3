@@ -371,14 +371,14 @@ def project_change(root, alias, selected, enabled, *, retain=(), expected=None):
                 bindings = InfisicalBindings(state, data, entries=entries)
                 bindings.check_binding(alias)
                 policy = bindings.enrollment_policy(alias)
-                from .infisical import connection_only, environment_scopes
+                from .infisical import connection_only, environment_scopes, PUBLIC_PROFILES
                 connected = connection_only(bindings.enrollment)
                 if alias not in bindings.bindings and policy is None and not connected:
                     raise ValueError("INFISICAL_POLICY_REQUIRED")
                 if "infisical-write" in selected and not (
                         "writer" in (policy or {}) or (alias in bindings.bindings and any(
                             "writer" in item for item in environment_scopes(bindings.bindings[alias]).values()))
-                        or (connected and alias not in bindings.bindings)):
+                        or (connected and updated & PUBLIC_PROFILES)):
                     raise PermissionError("INFISICAL_WRITER_REQUIRED")
             if "drive-delivery" in selected:
                 verify_drive(state)
@@ -876,45 +876,63 @@ def verify_infisical(root):
     return {"authenticated": True}
 
 
-def select_infisical_scope(state, project, repository_id, profiles):
-    """Prepare a repository reservation, independent of the operation environment."""
-    from .infisical import PROJECT_ENROLLMENT, PROFILE_FOLDERS, connection_only, validate_enrollment, binding_write_lock
+def select_infisical_scope(state, project, repository_id, profiles, *, environment=None, allow_write=False):
+    """Extend an explicitly selected reservation without replacing prior scopes."""
+    from .infisical import (PROJECT_ENROLLMENT, PROFILE_FOLDERS, connection_only,
+                            validate_enrollment, binding_write_lock, same_connection, environment_scopes)
     path = state / BINDINGS
     raw, data = raw_config(path, 65536)
     connection = data.get(ENROLLMENT)
     if not connection_only(connection):
-        return
+        return False  # Legacy global authority is not silently widened.
     scoped = data.get(PROJECT_ENROLLMENT, {})
     existing = scoped.get(project)
+    binding = data.get(project)
+    if binding is not None and (binding.get("repository_id") != repository_id
+                                or not same_connection(connection, binding)):
+        raise PermissionError("INFISICAL_BINDING_CHANGED")
     if existing is not None:
         if existing.get("repository_id") != repository_id:
             raise PermissionError("INFISICAL_BINDING_CHANGED")
-        if not all(existing.get(key) == value for key, value in connection.items()):
+        if not same_connection(connection, existing):
             raise PermissionError("INFISICAL_IDENTITY_CHANGED")
-        # Retain previously approved scope, including any legacy environment.
-        return
     paths = {PROFILE_FOLDERS[profile] for profile in profiles if profile in PROFILE_FOLDERS}
     if not paths:
         raise ValueError("INFISICAL_PROFILE_REQUIRED")
     defaults = {"public_path": "/build-public", "private_path": "/integration-tests"}
-    policy = {**connection, "creator": connection["reader"], "repository_id": repository_id,
-              **{key: defaults[key] for key in paths}}
-    if "public_path" in policy:
-        policy["writer"] = connection["reader"]
+    policy = dict(existing or {**connection, "creator": connection["reader"], "repository_id": repository_id})
+    if binding is not None:
+        scopes = environment_scopes(binding)
+        # A singular historical scope stays singular until an explicit
+        # selection of another environment. Its original paths are retained.
+        if existing is None and "environments" not in binding:
+            policy["environment"] = binding["environment"]
+        previous = scopes.get(policy.get("environment"), scopes.get(environment))
+        if previous is not None:
+            for key in (*defaults, "writer"):
+                if key in previous:
+                    policy.setdefault(key, previous[key])
+    for key in paths:
+        policy.setdefault(key, defaults[key])
+    if allow_write and "public_path" in paths:
+        policy.setdefault("writer", connection["reader"])
+    if environment is not None and policy.get("environment", environment) != environment:
+        policy.pop("environment")
     validate_enrollment(policy, scoped=True)
     with binding_write_lock(state):
         data[PROJECT_ENROLLMENT] = {**scoped, project: policy}
-        write_private(path, raw, data)
+        return write_private(path, raw, data)
 
 
 def prepare_infisical_scope(root, alias):
-    from .infisical import ENROLL, PROFILE_FOLDERS
+    from .infisical import ENROLL, PROFILE_FOLDERS, WRITE
     with local_change(root) as state:
         verifier, policy = local_policy(root)
         project = policy.canonical_project(alias)
         policy.require(verifier.subject, ENROLL, project)
         repository_id, profiles = policy.enrollment_scope(verifier.subject, project, set(PROFILE_FOLDERS), verify=True)
-        select_infisical_scope(state, project, repository_id, profiles)
+        select_infisical_scope(state, project, repository_id, profiles,
+                               allow_write=WRITE in policy.current().get(project, ()))
 
 
 def local_policy(root, *, owner_observation=False):
@@ -1102,10 +1120,6 @@ def apply_infisical(root, project, *, create, environment=None):
 
             check()
             from .infisical import PROFILE_FOLDERS, connection_only
-            if connection_only(bindings.enrollment) and project not in bindings.bindings:
-                repo_id, profiles = scope(set(PROFILE_FOLDERS), verify=True)
-                select_infisical_scope(verifier.state_dir, project, repo_id, profiles)
-                bindings = policy.infisical
             if not create and project in bindings.bindings:
                 from .infisical import same_connection
                 if not same_connection(bindings.enrollment, bindings.bindings[project]):
@@ -1114,6 +1128,13 @@ def apply_infisical(root, project, *, create, environment=None):
                         raise SystemExit(2)
                     rebind_infisical(verifier.state_dir, project, bindings, check, scope)
                     bindings = policy.infisical
+            if connection_only(bindings.enrollment):
+                repo_id, profiles = scope(set(PROFILE_FOLDERS), verify=True)
+                if create and environment == "prod":
+                    raise PermissionError("INFISICAL_PRODUCTION_CREATE_DENIED")
+                select_infisical_scope(verifier.state_dir, project, repo_id, profiles, environment=environment,
+                                       allow_write="infisical_public_write" in policy.current().get(project, ()))
+                bindings = policy.infisical
             handler = bindings.create if create else bindings.enroll
             result = handler(project, check, scope=scope, environment=environment)
             check()
@@ -1177,12 +1198,12 @@ def local_status(root):
     except (OSError, ValueError):
         drive_connected = False
     result.update(
-        consent={name: marker_present(state / filename) for name, filename in
-                 {**INSTANCE_FLAGS, "github": FLAG, "admin": MANIFEST}.items()},
+        consent={name: marker_present(state / filename) for name, filename in INSTALLATION_FLAGS.items()},
         infisical={"policy": bool(bindings and bindings.enrollment), "reader_configured": bool(reader_ok),
                    "unverified": bindings is None and os.path.lexists(state / BINDINGS)},
         resend={"configured": bool(cfg and cfg["api_key"]), "disconnected": bool(cfg and not cfg["api_key"]), "unverified": cfg is None and os.path.lexists(state / "resend.json"),
-                "installation_scope": sum("installation" in values for values in cfg["recipients"].values()) if cfg else 0},
+                "installation_scope": sum("installation" in values for values in cfg["recipients"].values()) if cfg else 0,
+                "authorized_recipients": len(cfg["recipients"]) if cfg else 0},
         drive={"configured": drive.get("state") == "READY",
                "credential_present": drive_connected,
                "unverified": not drive and os.path.lexists(state / "drive-delivery/binding.json")},
