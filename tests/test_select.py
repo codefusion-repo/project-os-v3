@@ -562,11 +562,51 @@ class AdministrationTerminal(unittest.TestCase):
                     ("Seleccionar herramientas", b"\r"),
                     ("Git y GitHub", b"\r"),
                     ("Editar configuraci", b"\r"),
+                    ("Conservar sesi", b"\r"),
                     ("PROVIDER_SELECTED", b""),
                     ("Editar configuraci", b"\x1b"),
                     ("Git y GitHub", b"\x1b"),
                     ("Configurar Local Bridge", b"\x1b"),
                     ("WELCOME_RETURNED", b""),
+                ])
+
+    def test_tui_native_verify_disconnect_and_return(self):
+        for dimensions in ((12, 40), (28, 90)):
+            with self.subTest(dimensions=dimensions), tempfile.TemporaryDirectory() as temp:
+                kit = install(Path(temp) / "kit")
+                self.terminal_flow(kit, temp, dimensions,
+                    "f.status=lambda:{}\n"
+                    "f.integration_states=lambda *a,**k:{'Vercel':'Sesión verificada'}\n"
+                    "calls=[]\n"
+                    "def verify(*a,**k):\n    calls.append('verify'); print('VERIFIED_FIXTURE',flush=True); return True\n"
+                    "def disconnect(*a,**k):\n    calls.append('disconnect'); print('DISCONNECTED_FIXTURE',flush=True); return True\n"
+                    "p.native_verify=verify\np.native_disconnect=disconnect\n"
+                    "f.native_provider('Vercel')\nassert calls==['verify','disconnect']\nprint('NATIVE_RETURNED')\n", [
+                    ("Editar configuraci", b"\x0e\r"),
+                    ("VERIFIED_FIXTURE", b""),
+                    ("Verificar conexi", b"\x0e\r"),
+                    ("DISCONNECTED_FIXTURE", b""),
+                    ("Desconectar", b"\x1b"),
+                    ("NATIVE_RETURNED", b""),
+                ])
+
+    def test_tui_infisical_cancel_edit_returns_to_provider(self):
+        for dimensions in ((12, 40), (28, 90)):
+            with self.subTest(dimensions=dimensions), tempfile.TemporaryDirectory() as temp:
+                kit = install(Path(temp) / "kit")
+                self.terminal_flow(kit, temp, dimensions,
+                    "state={'prepared':True,'infisical':{'reader_configured':True}}\n"
+                    "f.status=lambda:state\np.bridge_runtime=lambda *a:sys.executable\n"
+                    "calls=[]\ndef action(*args):\n"
+                    "    calls.append(args[-1]); print('CONFIRMACION_LOCAL',flush=True)\n"
+                    "    return 2 if input()!='si' else 0\n"
+                    "p.bridge_action=action\n"
+                    "f.bridge_provider('Infisical',state)\nassert calls==['infisical']\nprint('INFISICAL_RETURNED')\n", [
+                    ("Editar configuraci", b"\r"),
+                    ("CONFIRMACION_LOCAL", b"no\r"),
+                    ("Cancelado", b"\r"),
+                    ("Editar configuraci", b"\x1b"),
+                    ("INFISICAL_RETURNED", b""),
                 ])
 
     def test_tui_discovery_empty_selection_stays_in_discovery(self):

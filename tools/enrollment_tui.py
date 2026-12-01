@@ -441,9 +441,15 @@ class Enrollment:
                 if choice == "configure":
                     # La identidad de autor puede editarse sin volver a autenticar.
                     connected = states["GitHub CLI"] == "Sesión verificada"
-                    reconnect = not connected or self.ui.confirm("Sesión GitHub", [
-                        "Continuar para reconectar o cambiar cuenta; Omitir conserva la sesión actual.",
-                        "La edición del autor Git continúa con la sesión existente."])
+                    reconnect = not connected
+                    if connected:
+                        session = self.ui.menu("Sesión GitHub", [
+                            ("keep", "Conservar sesión actual"),
+                            ("reconnect", "Reconectar o cambiar cuenta"),
+                            ("back", "Volver")])
+                        if session in (None, "back"):
+                            continue
+                        reconnect = session == "reconnect"
                     if self.providers.native_setup("GitHub CLI", self.providers.NATIVE["GitHub CLI"], self.ui,
                                                    root=self.root, edit=connected, reconnect=reconnect):
                         self.providers.native_setup("Git", self.providers.NATIVE["Git"], self.ui, root=self.root, edit=True)
@@ -485,15 +491,28 @@ class Enrollment:
                                  if observed and observed.get("authenticated") else
                                  "No se confirmó autenticación. Revisa región, organización e identidad."])
         elif name == "Resend":
-            mode = self.ui.menu("Resend · notificaciones internas", [
-                ("configure", "Editar configuración — Remitente y API Key" if status["resend"]["configured"] else "Configurar — Remitente y API Key"),
-                ("enable", "Autorizar destinatario — Recibir resultados de mantenimiento"),
-                ("revoke", "Revocar destinatario — Retirar sus notificaciones de mantenimiento")],
-                descriptions=[f"Scopes de instalación: {status['resend']['installation_scope']}",
-                              "ACCEPTED indica aceptación del proveedor. La recepción se comprueba en la bandeja."])
-            if mode:
-                self.action("Configurar Resend", ["resend", "installation", mode],
-                    ["Ámbito: mantenimiento de esta instalación. Los proyectos autorizan sus propios destinatarios."])
+            focus = None
+            while True:
+                state = self.status().get("resend", {})
+                mode = self.ui.menu("Resend · notificaciones internas", [
+                    ("configure", "Editar configuración" if state.get("configured") else "Configurar"),
+                    ("verify", "Verificar configuración local"),
+                    ("enable", "Autorizar destinatario — Recibir resultados de mantenimiento"),
+                    ("revoke", "Revocar destinatario — Retirar notificaciones de mantenimiento"),
+                    ("back", "Volver")],
+                    descriptions=[f"Destinatarios de instalación: {state.get('installation_scope', 0)}",
+                                  "Remitente y API Key de envío se editan juntos.",
+                                  "Guardado no prueba envío; ACCEPTED indica aceptación por Resend."], focus=focus)
+                if mode in (None, "back"):
+                    return
+                focus = mode
+                if mode == "verify":
+                    self.ui.show("Resend", ["Configuración local válida; no se ha realizado un envío."
+                                 if state.get("configured") else "Configuración local pendiente o inválida."])
+                else:
+                    self.action("Configurar Resend", ["resend", "installation", mode],
+                        ["Ámbito: mantenimiento de esta instalación. Los proyectos autorizan sus destinatarios.",
+                         "No se envía un correo de prueba ni se modifican permisos en Resend."])
         else:
             self.drive(status)
 
