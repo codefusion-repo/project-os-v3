@@ -90,8 +90,15 @@ class GitHubReader:
         repo = self._repo(principal, project)
         if repo.casefold() != "codefusion-repo/project-os-v3" or project not in self.repository_ids:
             raise PermissionError("DENIED")
-        self._verify_identity(principal, project, check_access)
-        result = self._authorized_request(principal, project, f"repos/{repo}/git/ref/heads/main", check_access)
+        stamp, account = self.session_stamp(), self.account()
+        def current():
+            if check_access is not None:
+                check_access()
+            if self.session_stamp() != stamp:
+                raise PermissionError("GH_SESSION_CHANGED")
+        current()
+        self._verify_identity(principal, project, current)
+        result = self._authorized_request(principal, project, f"repos/{repo}/git/ref/heads/main", current)
         data = result.get("data")
         obj = data.get("object") if isinstance(data, dict) else None
         sha = obj.get("sha") if isinstance(obj, dict) else None
@@ -100,6 +107,9 @@ class GitHubReader:
                 or obj.get("type") != "commit" or not isinstance(sha, str)
                 or not re.fullmatch(r"[0-9a-f]{40}", sha)):
             raise GitHubReadError("CANONICAL_MAIN_UNVERIFIED")
+        if self.account() != account:
+            raise PermissionError("GH_SESSION_CHANGED")
+        current()
         return sha
 
     def agents_document(self, principal, project, revision, *, check_access=None):

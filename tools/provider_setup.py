@@ -362,6 +362,55 @@ def owned_directory(path, *, create=False, private=False):
         return False
 
 
+def prepare_native_gh(ui):
+    """Protege la configuración nativa sin leer ni copiar credenciales."""
+    home = Path.home()
+    directory = Path(os.environ.get("GH_CONFIG_DIR") or
+                     (Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config")) / "gh"))
+    try:
+        if not directory.is_absolute() or directory.resolve() != directory:
+            raise PermissionError()
+        inside = directory.is_relative_to(home) and directory != home
+        if not inside and not directory.exists():
+            raise PermissionError()
+        if not directory.exists():
+            if not ui.confirm("Preparar sesión GitHub", [
+                    "Crea el directorio de configuración nativo de gh con permisos privados (0700).",
+                    "No crea otra sesión ni almacén de tokens."]):
+                return False
+            if not owned_directory(directory, create=True, private=True):
+                raise PermissionError()
+        if inside and not owned_directory(directory):
+            raise PermissionError()
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise PermissionError()
+            if info.st_mode & 0o077:
+                if not inside or not ui.confirm("Proteger sesión GitHub", [
+                        "Restringe el directorio nativo de gh a su propietario (0700).",
+                        "No cambia credenciales, cuentas ni archivos de otros proveedores."]):
+                    return False
+                os.fchmod(fd, 0o700)
+            try:
+                hosts = os.stat("hosts.yml", dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return True  # gh lo creará al iniciar sesión.
+            if (not stat.S_ISREG(hosts.st_mode) or hosts.st_uid != os.getuid()
+                    or hosts.st_nlink != 1 or hosts.st_mode & 0o077):
+                raise PermissionError()
+            return True
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        ui.show("Git y GitHub", [
+            "Configuración nativa no privada o no verificable.",
+            "Revisa GH_CONFIG_DIR/XDG_CONFIG_HOME y permisos del directorio (0700) y hosts.yml (0600).",
+            "No se copiaron ni reemplazaron credenciales."])
+        return False
+
+
 def provider_directory():
     return Path.home() / ".local/share/project-os-v3/providers"
 
@@ -653,7 +702,12 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
     if launch(list(command)):
         ui.show(name, ["Desconexión no confirmada. Comprueba el estado antes de reintentar."])
         return False
-    ui.show(name, ["El comando de desconexión terminó. Verifica la sesión antes de operar."])
+    if run(list(provider["verify"]))[0] == 0:
+        ui.show(name, ["El logout terminó, pero todavía hay una sesión nativa disponible.",
+                       "Puede haber otra cuenta o una credencial externa. Revisa la CLI oficial."])
+        return False
+    ui.show(name, ["Logout ejecutado; ya no se verifica una sesión nativa.",
+                   "La revocación en el proveedor se administra por separado."])
     return True
 
 
@@ -692,7 +746,8 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
             return native_verify(name, provider, ui, root=root, run=run)
         return False
     verify = list(provider["verify"])
-    needs_login = (edit and reconnect) or run(verify)[0] != 0
+    initially_authenticated = run(verify)[0] == 0
+    needs_login = (edit and reconnect) or not initially_authenticated
     if needs_login:
         if not ui.confirm("Editar configuración" if edit else "Autenticar " + name,
                           ["Completa el consentimiento en la CLI o navegador oficial.",
@@ -702,10 +757,15 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
         if edit and run([*(provider["login"][:3] if name == "GitHub CLI" else provider["login"]), "--help"])[0]:
             ui.show(name, ["La versión instalada no confirma el flujo de reconexión."])
             return False
+        if name == "GitHub CLI" and not prepare_native_gh(ui):
+            return False
         if launch(list(provider["login"])):
             ui.show(name, ["Autenticación interrumpida o fallida."])
             return
-    if run(verify)[0] == 0:
+    authenticated = run(verify)[0] == 0 if needs_login else initially_authenticated
+    if authenticated:
+        if name == "GitHub CLI" and not prepare_native_gh(ui):
+            return False
         if name == "GitHub CLI" and needs_login:
             if launch(["gh", "config", "set", "git_protocol", "https", "--host", "github.com"]) or launch(
                     ["gh", "auth", "setup-git", "--hostname", "github.com"]):

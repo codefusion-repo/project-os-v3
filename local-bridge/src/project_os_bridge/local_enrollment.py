@@ -680,8 +680,16 @@ def configure_infisical(root):
         with tempfile.TemporaryDirectory(dir=identities) as stage:
             candidate = Path(stage) / "identity.json"
             write_private(candidate, None, value, 8192)
-            with InfisicalClient(policy, candidate, lambda: None) as client:
-                client.login()
+            from .infisical import InfisicalError
+            try:
+                with InfisicalClient(policy, candidate, lambda: None) as client:
+                    client.login()
+            except InfisicalError as exc:
+                if exc.code in {"INFISICAL_REJECTED", "INFISICAL_AUTH_REQUIRED", "INFISICAL_DENIED"}:
+                    print("Revisa región, slug de organización, Client ID y Client Secret en Infisical; no se guardó el cambio.")
+                elif exc.code == "INFISICAL_RATE_LIMIT":
+                    print("Infisical limitó los intentos. Revisa la vigencia de la credencial antes de reintentar.")
+                raise
             with binding_write_lock(state):
                 before, _ = raw_config(credential, 8192, missing=True)
                 if raw_config(path, 65536, missing=True)[0] != raw:

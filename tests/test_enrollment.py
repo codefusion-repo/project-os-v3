@@ -75,7 +75,7 @@ class Providers(unittest.TestCase):
         for name in ("GitHub CLI", "Codex", "Supabase", "Vercel"):
             provider = setup.NATIVE[name]
             ui = RecordingUI()
-            with self.subTest(name=name):
+            with self.subTest(name=name), patch.object(setup, "prepare_native_gh", return_value=True):
                 setup.native_setup(name, provider, ui, root=ROOT, which=lambda _: "/usr/bin/tool",
                     run=lambda _: (0, "sensitive vendor output"),
                     launch=lambda _: self.fail("A working session must not be replaced."))
@@ -93,7 +93,7 @@ class Providers(unittest.TestCase):
                     run=lambda _: (1, ""), launch=launch))
                 launch.assert_not_called()
                 self.assertTrue(setup.native_disconnect(name, provider, RecordingUI(), root=ROOT,
-                    run=lambda _: (0, ""), launch=launch))
+                    run=lambda args: (0 if args[-1] == "--help" else 1, ""), launch=launch))
                 launch.assert_called_once_with(list(provider["logout"]))
         self.assertNotIn("logout", setup.NATIVE["ADB"])
 
@@ -259,9 +259,39 @@ class Providers(unittest.TestCase):
             calls.append(args)
             authenticated = True
             return 0
-        self.assertTrue(setup.native_setup("GitHub CLI", provider, RecordingUI(), root=ROOT,
-                        run=run, launch=launch, which=lambda _: "/usr/bin/gh"))
+        with patch.object(setup, "prepare_native_gh", return_value=True):
+            self.assertTrue(setup.native_setup("GitHub CLI", provider, RecordingUI(), root=ROOT,
+                            run=run, launch=launch, which=lambda _: "/usr/bin/gh"))
         self.assertEqual(calls[-1], ["gh", "auth", "setup-git", "--hostname", "github.com"])
+
+    def test_native_gh_directory_is_private_and_reuses_existing_session(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            directory = home / ".config" / "gh"
+            with patch.object(Path, "home", return_value=home), patch.dict(os.environ, {
+                    "GH_CONFIG_DIR": str(directory)}):
+                self.assertFalse(setup.prepare_native_gh(RecordingUI(False)))
+                self.assertFalse(directory.exists())
+                self.assertTrue(setup.prepare_native_gh(RecordingUI()))
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+                hosts = directory / "hosts.yml"
+                hosts.touch(mode=0o600)
+                hosts.write_text("fixture")
+                directory.chmod(0o751)
+                self.assertFalse(setup.prepare_native_gh(RecordingUI(False)))
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o751)
+                self.assertTrue(setup.prepare_native_gh(RecordingUI()))
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(hosts.read_text(), "fixture")
+                hosts.chmod(0o644)
+                self.assertFalse(setup.prepare_native_gh(RecordingUI()))
+                self.assertEqual(hosts.stat().st_mode & 0o777, 0o644)
+
+    def test_logout_does_not_claim_disconnect_if_another_session_remains(self):
+        ui = RecordingUI()
+        self.assertFalse(setup.native_disconnect("GitHub CLI", setup.NATIVE["GitHub CLI"], ui,
+                         root=ROOT, run=lambda _: (0, ""), launch=lambda _: 0))
+        self.assertIn("todavía hay una sesión", str(ui.shown))
 
     def test_git_identity_edit_retries_invalid_email_and_preserves_on_cancel(self):
         ui = RecordingUI()
