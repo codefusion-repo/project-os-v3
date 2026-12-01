@@ -43,6 +43,48 @@ class RecordingUI:
 
 
 class Providers(unittest.TestCase):
+    def test_drive_import_retry_only_before_oauth_and_one_confirmation(self):
+        for codes, expected in (([3, 0], True), ([1], False)):
+            with self.subTest(codes=codes):
+                ui = RecordingUI()
+                ui.confirm = Mock(return_value=True)
+                ui.guide = Mock(return_value=True)
+                flow = tui.Enrollment(selector, setup, ui=ui)
+                directory = ROOT / "fixture-import"
+                candidate = directory / "client.json"
+                with (patch.object(setup, "bridge_runtime", return_value=Path("/fixture/python")),
+                      patch.object(setup, "drive_import_directory", return_value=directory),
+                      patch.object(setup, "drive_import_candidates", return_value=[candidate]),
+                      patch.object(setup, "execute", side_effect=codes) as run):
+                    self.assertEqual(flow.drive_operation("Google Drive", "configure", {}, False), expected)
+                ui.confirm.assert_called_once()
+                self.assertEqual(run.call_count, len(codes))
+                self.assertEqual(ui.guide.call_count, len(codes))
+                for call in run.call_args_list:
+                    self.assertEqual(call.args[0].count("--client-json"), 1)
+                    self.assertEqual(call.args[0][-3:], ["--client-json", str(candidate), "--import-client"])
+        ui = RecordingUI(consent=False)
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        with patch.object(setup, "execute") as run, patch.object(setup, "drive_import_directory") as directory:
+            self.assertFalse(flow.drive_operation("Google Drive", "configure", {}, False))
+            run.assert_not_called()
+            directory.assert_not_called()
+
+    def test_drive_import_directory_rejects_unsafe_ancestors(self):
+        with tempfile.TemporaryDirectory() as path:
+            home = Path(path)
+            destination = setup.drive_import_directory(home)
+            self.assertEqual(destination, home / ".config/project-os/drive")
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(setup.drive_import_directory(home), destination)
+            (home / ".config").chmod(0o777)
+            with self.assertRaises(PermissionError):
+                setup.drive_import_directory(home)
+            (home / ".config").chmod(0o700)
+            (home / ".config/.git").mkdir()
+            with self.assertRaises(PermissionError):
+                setup.drive_import_directory(home)
+
     def test_provider_catalog_declares_fields_secrets_and_common_handler(self):
         self.assertEqual(setup.PROVIDERS.keys(), {"git", "Codex", "Supabase", "Vercel",
             "ADB", "Local Bridge", "Infisical", "Resend", "Google Drive"})
