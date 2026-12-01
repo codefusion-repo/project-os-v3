@@ -71,7 +71,7 @@ def initialize_guided(root, issuer, resource, subject):
             stage.rename(root)
 
 
-def enable_remote_wsl(root):
+def enable_remote_wsl(root, *, check=None):
     """Record only installation opt-in; preserve existing credentials and grants."""
     from .diagnostics import bounded_text
     from .github_operational import registry_entries
@@ -88,6 +88,8 @@ def enable_remote_wsl(root):
     unit = prepared_unit(root)
     with exclusive_lifecycle():
         require_no_installation(Path(sys.executable))
+        if check is not None:
+            check()
         status = snapshot(unit)
         if not status["linked"] or status["pending_job"] or status["active"] not in {"active", "inactive"}:
             raise RuntimeError("Stable prepared service required")
