@@ -430,17 +430,20 @@ class ProductMenu(unittest.TestCase):
         self.assertEqual(flow.bridge_actions({"unavailable": True})[0][0], "diagnose-bridge")
 
     def test_initial_permissions_select_compatible_profiles_without_granting(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            (root / "package.json").write_text('{"dependencies":{"expo":"fixture"}}')
-            (root / "package-lock.json").touch()
-            caps = {k: [] for k in ("prepare", "changes", "expo-test", "expo-typecheck",
-                                     "flutter-test", "infisical-enroll", "infisical-create")}
-            with patch("shutil.which", return_value="/usr/bin/fixture"):
-                selected = tui.Enrollment.initial_groups(root, {"infisical": {"reader_configured": True}}, caps)
-            self.assertEqual(selected, {"prepare", "changes", "expo-test", "expo-typecheck",
-                                        "infisical-enroll", "infisical-create"})
+        ui = RecordingUI()
+        ui.menu = Mock(return_value=None)
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        catalog = {key: ["fixture-" + key] for key in
+                   ("prepare", "changes", "expo-test", "expo-typecheck", "flutter-test")}
+        proposed = ["prepare", "changes", "expo-test", "expo-typecheck"]
+        flow.query = Mock(side_effect=[catalog, proposed])
+        flow.action = Mock()
+        flow.choose_grants("demo", {"grants": [], "resend_scopes": 0},
+                           initial=(ROOT, "owner/demo", {}, 7))
+        self.assertEqual(ui.menu.call_args.kwargs["selected"], set(proposed))
+        self.assertEqual(set(dict(ui.menu.call_args.args[1])), set(proposed))
+        self.assertEqual(flow.query.call_args.args, ("eligible-project", str(ROOT), "demo", "owner/demo", "7"))
+        flow.action.assert_not_called()
 
     def test_permission_revocation_retains_explicit_shared_groups(self):
         ui = RecordingUI()
@@ -453,9 +456,10 @@ class ProductMenu(unittest.TestCase):
         entry = {"grants": ["workspace_prepare", "workspace_context", "workspace_dirty_context"],
                  "resend_scopes": 0}
         flow.choose_grants("demo", entry)
-        self.assertEqual(flow.action.call_args.args[1], ["project", "demo", "revoke", "dirty",
-                         "--retain", "prepare", "--expected", "workspace_context",
-                         "workspace_dirty_context", "workspace_prepare"])
+        self.assertEqual(flow.action.call_args.args[1], ["project-edit", "demo", "--add",
+                         "--remove", "dirty", "--retain", "prepare", "--expected", "workspace_context",
+                         "workspace_dirty_context", "workspace_prepare", "--notifications", "keep",
+                         "--expected-count", "0"])
 
     def test_partial_grant_is_visible_and_removable(self):
         ui = RecordingUI()
@@ -467,7 +471,14 @@ class ProductMenu(unittest.TestCase):
         flow.choose_grants("demo", {"grants": ["workspace_dirty_context"], "resend_scopes": 0})
         self.assertIn("dirty", ui.menu.call_args.kwargs["selected"])
         self.assertIn("parcial", ui.menu.call_args.args[1][0][1])
-        self.assertEqual(flow.action.call_args.args[1][:4], ["project", "demo", "revoke", "dirty"])
+        self.assertEqual(flow.action.call_args.args[1][:5], ["project-edit", "demo", "--add", "--remove", "dirty"])
+        ui.menu.return_value = ["dirty"]
+        flow.action.reset_mock()
+        flow.choose_grants("demo", {"grants": ["workspace_dirty_context"], "resend_scopes": 0})
+        flow.action.assert_not_called()
+        ui.menu.return_value = ["dirty", "complete:dirty"]
+        flow.choose_grants("demo", {"grants": ["workspace_dirty_context"], "resend_scopes": 0})
+        self.assertEqual(flow.action.call_args.args[1][:4], ["project-edit", "demo", "--add", "dirty"])
 
     def test_unchecking_notifications_revokes_project_scope(self):
         ui = RecordingUI()
@@ -477,7 +488,8 @@ class ProductMenu(unittest.TestCase):
         flow.status = Mock(return_value={})
         flow.action = Mock(return_value=True)
         flow.choose_grants("demo", {"grants": [], "resend_scopes": 2})
-        self.assertEqual(flow.action.call_args.args[1], ["resend", "demo", "revoke-all", "--expected-count", "2"])
+        self.assertEqual(flow.action.call_args.args[1], ["project-edit", "demo", "--add", "--remove",
+                         "--retain", "--expected", "--notifications", "revoke", "--expected-count", "2"])
 
     def test_update_reuses_approved_preview_and_existing_runner(self):
         ui = RecordingUI()
@@ -524,19 +536,27 @@ class ProductMenu(unittest.TestCase):
         flow.query.assert_called_once_with("update-info")
         flow.action.assert_not_called()
 
-    def test_browser_completion_waits_and_requires_consent(self):
-        flow = tui.Enrollment(selector, setup, ui=RecordingUI())
+    def test_browser_completion_groups_all_five_and_preserves_revocations(self):
+        ui = RecordingUI()
+        ui.menu = Mock()
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        capabilities = {"admin", "browser", "diagnostics", "github", "maintenance"}
         state = {"prepared": True, "service": {"active": "active", "pending_job": False},
-                 "consent": {"browser": False}}
-        flow.status = Mock(side_effect=[state, {**state, "local_https": "Verificado"},
-                                        {**state, "consent": {"browser": True}}])
-        flow.action = Mock(return_value=True)
-        with patch.object(tui.time, "sleep"):
-            self.assertTrue(flow.complete_browser())
-        self.assertEqual(flow.action.call_args.args[1], ["installation", "browser", "enable"])
+                 "consent": dict.fromkeys(capabilities, False)}
         flow.status = Mock(return_value=state)
+        flow.action = Mock(return_value=True)
+        ui.menu.return_value = sorted(capabilities)
+        self.assertTrue(flow.complete_browser(initial=True))
+        self.assertEqual(ui.menu.call_args.kwargs["selected"], capabilities)
+        self.assertEqual(flow.action.call_args.args[1], ["installation-set", "--selected",
+                         *sorted(capabilities), "--expected"])
         flow.action.reset_mock()
-        self.assertFalse(flow.complete_browser(wait_seconds=0))
+        ui.menu.return_value = []
+        self.assertTrue(flow.complete_browser())
+        self.assertEqual(ui.menu.call_args.kwargs["selected"], set())
+        flow.action.assert_not_called()
+        ui.menu.return_value = None
+        self.assertFalse(flow.complete_browser())
         flow.action.assert_not_called()
 
     def test_update_current_without_bridge_or_reader(self):
