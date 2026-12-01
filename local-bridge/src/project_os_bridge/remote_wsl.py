@@ -236,9 +236,10 @@ class RemoteWSL:
         current()
         return result
 
-    def require(self, actor, project=None, *, script=False, enroll_infisical=False, diagnostic=False):
+    def require(self, actor, project=None, *, script=False, enroll_infisical=False, diagnostic=False, environment=None):
         if (actor != self.policy.verifier.subject or not self.policy.verifier.enabled()
-                or (diagnostic and (script or enroll_infisical))):
+                or (diagnostic and (script or enroll_infisical))
+                or (environment is not None and (not enroll_infisical or environment not in ("dev", "staging", "prod")))):
             raise PermissionError("DENIED")
         try:
             current = read_manifest(self.path)
@@ -276,12 +277,20 @@ class RemoteWSL:
                 default = live.get(ENROLLMENT)
                 if live.get(PROJECT_ENROLLMENT, {}).get(project, None if connection_only(default) else default) != scope:
                     raise PermissionError("DENIED")
+                from .infisical import select_environment
                 if scope is not None:
+                    if scope.get("environment") is None and environment is None:
+                        raise PermissionError("INFISICAL_ENVIRONMENT_REQUIRED")
+                    if environment is not None and scope.get("environment", environment) != environment:
+                        raise PermissionError("DENIED")
                     plan["infisical"] = {"policy_sha256": fingerprint(scope)}
                 elif binding is not None:
+                    select_environment(binding, environment)
                     plan["infisical"] = {"binding_sha256": fingerprint(binding)}
                 else:
                     raise PermissionError("DENIED")
+                if environment is not None:
+                    plan["infisical"]["environment"] = environment
             return plan
         except (OSError, ValueError, KeyError, TypeError, RecursionError, InfisicalError):
             raise PermissionError("DENIED") from None
@@ -292,13 +301,15 @@ class RemoteWSL:
         self.require(actor, canonical_project)
         return canonical_project
 
-    def request(self, actor, project, request_key, continue_from=None, *, enroll_infisical=False):
+    def request(self, actor, project, request_key, continue_from=None, *, enroll_infisical=False, environment=None):
         if (not isinstance(request_key, str) or not REQUEST_KEY.fullmatch(request_key)
                 or type(enroll_infisical) is not bool):
             raise ValueError("INVALID_REMOTE_WSL_REQUEST")
-        plan = self.require(actor, project, script=True, enroll_infisical=enroll_infisical)
+        plan = self.require(actor, project, script=True, enroll_infisical=enroll_infisical, environment=environment)
         request = {"project": project, "script": SCRIPT, "script_sha256": self.script_sha256,
                    "target_sha256": fingerprint(plan), "enroll_infisical": enroll_infisical}
+        if environment is not None:
+            request["environment"] = environment
         if continue_from is not None:
             if not isinstance(continue_from, str) or not JOB_ID.fullmatch(continue_from):
                 raise ValueError("INVALID_REMOTE_WSL_REQUEST")
@@ -309,14 +320,14 @@ class RemoteWSL:
     def authorize(self, actor, request, key):
         try:
             if request != self.request(actor, request["project"], key, request.get("continue_from"),
-                                       enroll_infisical=request["enroll_infisical"]):
+                                       enroll_infisical=request["enroll_infisical"], environment=request.get("environment")):
                 raise PermissionError("DENIED")
         except (ValueError, KeyError, TypeError):
             raise PermissionError("DENIED") from None
 
-    def preview(self, actor, project, request_key, continue_from=None, *, enroll_infisical=False):
+    def preview(self, actor, project, request_key, continue_from=None, *, enroll_infisical=False, environment=None):
         project = self.resolve(actor, project)
-        request = self.request(actor, project, request_key, continue_from, enroll_infisical=enroll_infisical)
+        request = self.request(actor, project, request_key, continue_from, enroll_infisical=enroll_infisical, environment=environment)
         effects = ["verify-git", "verify-repository", "verify-profiles", "verify-existing-grants"]
         if enroll_infisical:
             effects.append("verify-and-enroll-existing-infisical-project")
@@ -380,6 +391,7 @@ class RemoteWSL:
             raise PermissionError("DENIED")
         request = json.loads(row["request"])
         if (type(request.get("enroll_infisical")) is not bool
+                or ("environment" in request and (not request["enroll_infisical"] or request["environment"] not in ("dev", "staging", "prod")))
                 or not PROJECT.fullmatch(request.get("project", ""))
                 or not DIGEST.fullmatch(request.get("target_sha256", ""))
                 or row["authority"] != request["target_sha256"]):
@@ -388,7 +400,7 @@ class RemoteWSL:
 
     def access_job(self, jobs, actor, job_id):
         request = self._job_request(jobs, actor, job_id)
-        plan = self.require(actor, request["project"], enroll_infisical=request["enroll_infisical"])
+        plan = self.require(actor, request["project"], enroll_infisical=request["enroll_infisical"], environment=request.get("environment"))
         if request["target_sha256"] != fingerprint(plan):
             raise PermissionError("DENIED")
         return request
@@ -406,6 +418,8 @@ class RemoteWSL:
 
         result = {key: request[key] for key in ("project", "script", "script_sha256", "operation_sha256")}
         steps = result["steps"] = {}
+        if "environment" in request:
+            result["environment"] = request["environment"]
         if "continue_from" in request:
             result["continue_from"] = request["continue_from"]
 
@@ -424,7 +438,7 @@ class RemoteWSL:
                 journal = read_journal(conn, row["id"])
             if journal is None:
                 raise PermissionError("DENIED")
-            plan = self.require(actor, project, script=True, enroll_infisical=request["enroll_infisical"])
+            plan = self.require(actor, project, script=True, enroll_infisical=request["enroll_infisical"], environment=request.get("environment"))
             apply_enrollment(self, actor, project, plan, check, steps, record, journal, request["target_sha256"])
             check()
         except PermissionError:
@@ -484,7 +498,7 @@ class RemoteWSL:
             check()
             self.require(actor)
             try:
-                current = self.require(actor, project, enroll_infisical=request["enroll_infisical"])
+                current = self.require(actor, project, enroll_infisical=request["enroll_infisical"], environment=request.get("environment"))
                 return fingerprint(current) == target
             except PermissionError:
                 return False

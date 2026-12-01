@@ -36,7 +36,10 @@ def read_json(path):
 
 
 def desktop_client(path):
-    raw = read_json(path)
+    return validate_desktop_client(read_json(path))
+
+
+def validate_desktop_client(raw):
     installed = raw.get("installed") if isinstance(raw, dict) else None
     if not isinstance(installed, dict):
         raise ValueError("DRIVE_DESKTOP_CLIENT_REQUIRED")
@@ -70,7 +73,11 @@ def secure_import(path, *, home=None):
         if not same_file():
             raise PermissionError("DRIVE_IMPORT_FILE_CHANGED")
         os.fchmod(fd, 0o600)
-        result = desktop_client(path)
+        with os.fdopen(os.dup(fd), "rb") as stream:
+            payload = stream.read(16385)
+        if len(payload) > 16384:
+            raise PermissionError("DRIVE_IMPORT_FILE_UNSAFE")
+        result = validate_desktop_client(json.loads(payload, object_pairs_hook=_unique_object))
         if not same_file():
             raise PermissionError("DRIVE_IMPORT_FILE_CHANGED")
         return result
@@ -147,10 +154,12 @@ def authorize(client):
     return {**client, "refresh_token": data["refresh_token"], "scope": SCOPE}
 
 
-def reauthorize(credential, plan, client_path=None):
+def reauthorize(credential, plan, client_path=None, *, imported_client=None):
     """Replace only after the same owner and existing folder are verified."""
     previous = read_json(credential) if os.path.lexists(credential) else None
-    if client_path is None:
+    if imported_client is not None:
+        client = imported_client
+    elif client_path is None:
         if previous is None or not previous.get("client_secret"):
             raise ValueError("DRIVE_CLIENT_JSON_REQUIRED")
         client = {key: previous[key] for key in ("client_id", "client_secret")}
@@ -213,7 +222,7 @@ def disconnect(state):
         os.close(fd)
 
 
-def enroll(root, client_path=None, *, edit=False):
+def enroll(root, client_path=None, *, edit=False, import_client=False):
     if os.getuid() == 0:
         raise PermissionError("DRIVE_UNPRIVILEGED_OWNER_REQUIRED")
     private_directory(root)
@@ -242,7 +251,10 @@ def enroll(root, client_path=None, *, edit=False):
                     or plan["state"] not in {"RESERVED", "READY"}):
                 raise ValueError("DRIVE_ENROLLMENT_INVALID")
         if edit or not os.path.lexists(credential) or not read_json(credential).get("refresh_token"):
-            reauthorize(credential, plan, client_path)
+            if import_client:
+                reauthorize(credential, plan, imported_client=secure_import(client_path))
+            else:
+                reauthorize(credential, plan, client_path)
         elif client_path is not None:
             raise ValueError("DRIVE_EDIT_REQUIRED")
         if plan is None:
@@ -298,15 +310,10 @@ def main():
     os.umask(0o077)
     if not sys.stdin.isatty():
         parser.exit(1, "DRIVE_LOCAL_INTERACTIVE_OWNER_REQUIRED\n")
-    if args.import_client:
-        try:
-            if args.client_json is None or os.getuid() == 0:
-                raise PermissionError("DRIVE_IMPORT_OWNER_REQUIRED")
-            secure_import(args.client_json)
-        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
-            parser.exit(1, "DRIVE_IMPORT_INVALID; revisa el JSON Desktop, propietario y carpeta privada.\n")
+    if args.import_client and args.client_json is None:
+        parser.exit(1, "DRIVE_IMPORT_FILE_REQUIRED\n")
     try:
-        enroll(args.root, args.client_json, edit=args.edit)
+        enroll(args.root, args.client_json, edit=args.edit, import_client=args.import_client)
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, httpx.HTTPError, KeyboardInterrupt):
         parser.exit(1, "DRIVE_ENROLLMENT_BLOCKED; preserve local state and retry only the same enrollment\n")
     print("DRIVE_ENROLLMENT_READY; owner-private folder verified; no upload or grant activated.")

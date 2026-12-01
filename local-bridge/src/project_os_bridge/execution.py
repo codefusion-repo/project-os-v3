@@ -224,6 +224,8 @@ class WorkspaceWSL:
 
     def configuration(self, route, environment=None):
         project, profile = route.split(":", 1)
+        if environment is not None and self.infisical is None:
+            raise ValueError("INFISICAL_PROFILE_UNAVAILABLE")
         digest = self.infisical.profile_digest(project, profile, environment) if self.infisical is not None else None
         if digest is not None:
             return self._identity(route, self.toolchains[route], digest), True

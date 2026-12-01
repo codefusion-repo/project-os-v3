@@ -882,10 +882,11 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
         @mcp.tool(annotations=read)
         async def preview_remote_wsl(project: StrictStr, request_key: StrictStr,
                                      continue_from: StrictStr | None = None,
-                                     enroll_infisical: StrictBool = False) -> dict:
+                                     enroll_infisical: StrictBool = False,
+                                     environment: Literal["dev", "staging", "prod"] | None = None) -> dict:
             """Derive a preview from existing authority. No local plan or Job is created."""
             return await admin_call(lambda actor, _, __: admin.preview(
-                actor, project, request_key, continue_from, enroll_infisical=enroll_infisical))
+                actor, project, request_key, continue_from, enroll_infisical=enroll_infisical, environment=environment))
 
         @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
                                             idempotent_hint=True, open_world_hint=True))
@@ -893,7 +894,8 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                                     script_sha256: StrictStr, operation_sha256: StrictStr,
                                     request_key: StrictStr, ctx: Context,
                                     continue_from: StrictStr | None = None,
-                                    enroll_infisical: StrictBool = False) -> dict:
+                                    enroll_infisical: StrictBool = False,
+                                     environment: Literal["dev", "staging", "prod"] | None = None) -> dict:
             """Queue one authorized operation within existing grants. Same key returns the original Job."""
             params = ctx.request_context.params or {}
             arguments = params.get("arguments", {})
@@ -902,12 +904,14 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                 expected.add("continue_from")
             if "enroll_infisical" in arguments:
                 expected.add("enroll_infisical")
+            if environment is not None:
+                expected.add("environment")
             if set(arguments) != expected:
                 raise ToolError("INVALID_REMOTE_WSL_ARGUMENTS")
 
             def submit(actor, check, expires):
                 canonical = admin.resolve(actor, project)
-                request = admin.request(actor, canonical, request_key, continue_from, enroll_infisical=enroll_infisical)
+                request = admin.request(actor, canonical, request_key, continue_from, enroll_infisical=enroll_infisical, environment=environment)
                 if (script != SCRIPT or request["script_sha256"] != script_sha256
                         or request["operation_sha256"] != operation_sha256):
                     raise PermissionError("DENIED")

@@ -155,7 +155,7 @@ class Jobs:
                 raise PermissionError("DENIED")
             self.policy.admin.authorize(principal, admin, request_key)
             project = admin["project"]
-            plan = self.policy.admin.require(principal, project, enroll_infisical=admin["enroll_infisical"])
+            plan = self.policy.admin.require(principal, project, enroll_infisical=admin["enroll_infisical"], environment=admin.get("environment"))
             admin_json = json.dumps(admin, sort_keys=True, separators=(",", ":"))
         elif admin is not None or expires is not None:
             raise ValueError("Unexpected administration parameters")

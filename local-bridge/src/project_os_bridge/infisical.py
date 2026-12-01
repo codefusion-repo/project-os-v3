@@ -129,7 +129,7 @@ def environment_scopes(binding):
 
 def select_environment(binding, environment=None):
     scopes = environment_scopes(binding)
-    if environment is None and len(scopes) == 1:
+    if environment is None and len(scopes) == 1 and "environments" not in binding:
         return next(iter(scopes.values()))
     if environment not in scopes:
         raise InfisicalError("INFISICAL_ENVIRONMENT_REQUIRED" if environment is None
