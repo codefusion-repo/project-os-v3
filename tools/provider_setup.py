@@ -276,7 +276,39 @@ NATIVE = {
             "help": "Inicia únicamente el emulador autorizado en Windows y utiliza el transporte ya configurado. La detección no concede acceso."},
 }
 
-BRIDGE_PROVIDERS = ("Local Bridge", "Infisical", "Resend", "Google Drive")
+# Descripción declarativa: referencias a secretos, nunca sus valores.
+# Las sesiones CLI y archivos privados existentes siguen siendo sus propietarios.
+PROVIDERS = {
+    "git": {"name": "Git y GitHub", "purpose": "Identidad y acceso a repositorios",
+            "states": ("Git", "GitHub CLI"), "secrets": ("sesión nativa gh",),
+            "fields": ("user.name", "user.email"), "handler": "github_operation",
+            "disconnect": True},
+    **{name: {"name": name, "purpose": purpose, "states": (name,),
+              "secrets": ("sesión nativa " + NATIVE[name]["tool"],),
+              "fields": (), "handler": "native_operation", "disconnect": True}
+       for name, purpose in (("Codex", "Implementación local"), ("Supabase", "Backend y bases de datos"),
+                             ("Vercel", "Infraestructura web"))},
+    "ADB": {"name": "ADB", "purpose": "Dispositivos Android", "states": ("ADB",),
+            "secrets": (), "fields": ("transporte TCP",), "handler": "native_operation", "disconnect": True},
+    "Local Bridge": {"name": "Local Bridge", "purpose": "Acceso remoto de agentes",
+                     "states": ("Local Bridge",), "secrets": ("runtime-key", "server-key.pem"),
+                     "fields": ("issuer", "resource", "subject"), "handler": "bridge_operation",
+                     "disconnect": True, "extra": (("complete", "Completar configuración — Autorizar Browser"),
+                                                   ("consent", "Permisos de instalación"))},
+    "Infisical": {"name": "Infisical", "purpose": "Secretos y variables", "states": ("Infisical",),
+                  "secrets": ("clientId", "clientSecret"), "fields": ("region", "organization_slug", "organization_id"),
+                  "handler": "infisical_operation", "disconnect": True, "requires_bridge": True},
+    "Resend": {"name": "Resend", "purpose": "Notificaciones", "states": ("Resend",),
+               "secrets": ("api_key",), "fields": ("from",), "handler": "resend_operation", "disconnect": True,
+               "requires_bridge": True, "extra": (("enable", "Autorizar destinatario — Mantenimiento"),
+                                                 ("revoke", "Revocar destinatario — Mantenimiento"))},
+    "Google Drive": {"name": "Google Drive", "purpose": "Entrega privada de compilaciones",
+                     "states": ("Google Drive",), "secrets": ("client_secret", "refresh_token"),
+                     "fields": ("client_id",), "handler": "drive_operation", "disconnect": True,
+                     "requires_bridge": True},
+}
+BRIDGE_PROVIDERS = tuple(name for name, provider in PROVIDERS.items()
+                         if name == "Local Bridge" or provider.get("requires_bridge"))
 
 
 def native_detect(provider, *, run=probe, which=shutil.which):
