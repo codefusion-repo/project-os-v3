@@ -287,11 +287,11 @@ class Providers(unittest.TestCase):
                 self.assertFalse(setup.prepare_native_gh(RecordingUI()))
                 self.assertEqual(hosts.stat().st_mode & 0o777, 0o644)
 
-    def test_logout_does_not_claim_disconnect_if_another_session_remains(self):
+    def test_logout_requires_verification(self):
         ui = RecordingUI()
         self.assertFalse(setup.native_disconnect("GitHub CLI", setup.NATIVE["GitHub CLI"], ui,
                          root=ROOT, run=lambda _: (0, ""), launch=lambda _: 0))
-        self.assertIn("todavía hay una sesión", str(ui.shown))
+        self.assertIn("No se confirmó la desconexión", str(ui.shown))
 
     def test_git_identity_edit_retries_invalid_email_and_preserves_on_cancel(self):
         ui = RecordingUI()

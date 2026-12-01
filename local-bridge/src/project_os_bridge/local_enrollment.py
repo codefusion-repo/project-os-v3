@@ -840,6 +840,62 @@ def observe_jobs(root, *, job=None, filters=None):
     return list_authorized(jobs, actor, access, check, **filters)
 
 
+def rebind_infisical(state, project, bindings, check, scope):
+    """Verifica la identidad nueva sobre el mismo recurso; no amplía grants."""
+    from .infisical import (InfisicalError, PATH_FIELDS, PROJECT_ENROLLMENT,
+                            binding_write_lock, connection_only, same_connection, validate_binding)
+    previous = bindings.bindings[project]
+    connection = bindings.enrollment
+    if not connection_only(connection) or same_connection(connection, previous):
+        return False
+    if ("project_id" not in previous or previous["region"] != connection["region"]
+            or previous["organization_id"] != connection["organization_id"]):
+        raise InfisicalError("INFISICAL_RESOURCE_REQUIRES_EXPLICIT_ENROLLMENT")
+    check()
+    repository_id, profiles = scope(set(previous["profiles"]), verify=True)
+    if repository_id != previous.get("repository_id") or not profiles:
+        raise InfisicalError("INFISICAL_BINDING_CHANGED")
+    path = state / BINDINGS
+    raw, data = raw_config(path, 65536)
+    if data.get(project) != previous or data.get(ENROLLMENT) != connection:
+        raise InfisicalError("INFISICAL_BINDING_CHANGED")
+    updated = {**previous, **connection}
+    if "writer" in previous:
+        updated["writer"] = connection["reader"]
+    validate_binding(updated)
+    credential = reader_credential(state, connection)
+    original = private_bytes(credential, 8192)
+
+    def current():
+        check()
+        if (raw_config(path, 65536)[0] != raw or private_bytes(credential, 8192) != original
+                or scope(set(previous["profiles"]), verify=False) != (repository_id, profiles)):
+            raise InfisicalError("INFISICAL_BINDING_CHANGED")
+
+    with InfisicalClient(updated, credential, current) as client:
+        details = client.project_details()
+        client.verify_folders(details)
+        for key in PATH_FIELDS:
+            if key in updated:
+                client.secrets(details[0], updated[key])
+        if client.project_details() != details:
+            raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
+    with binding_write_lock(state):
+        current()
+        if scope(set(previous["profiles"]), verify=True) != (repository_id, profiles):
+            raise InfisicalError("INFISICAL_AUTHORIZATION_REVOKED")
+        current()
+        data[project] = updated
+        scoped = data.get(PROJECT_ENROLLMENT, {})
+        if project in scoped:
+            policy = scoped[project]
+            if policy.get("repository_id") == repository_id and policy.get("organization_id") == connection["organization_id"]:
+                scoped[project] = {**policy, **connection, "creator": connection["reader"]}
+                if "writer" in policy:
+                    scoped[project]["writer"] = connection["reader"]
+        return write_private(path, raw, data)
+
+
 def apply_infisical(root, project, *, create):
     """Reuse the existing reserved-resource reconciler and live local grants."""
     from .infisical import CREATE, ENROLL
@@ -876,6 +932,14 @@ def apply_infisical(root, project, *, create):
                 repo_id, profiles = scope(set(PROFILE_FOLDERS), verify=True)
                 select_infisical_scope(verifier.state_dir, project, repo_id, profiles)
                 bindings = policy.infisical
+            if not create and project in bindings.bindings:
+                from .infisical import same_connection
+                if not same_connection(bindings.enrollment, bindings.bindings[project]):
+                    if input("Verificar y actualizar la identidad del mismo recurso Infisical (sí/N): ").strip().casefold() not in {"sí", "si"}:
+                        print("Cancelado.")
+                        raise SystemExit(2)
+                    rebind_infisical(verifier.state_dir, project, bindings, check, scope)
+                    bindings = policy.infisical
             handler = bindings.create if create else bindings.enroll
             result = handler(project, check, scope=scope)
             check()

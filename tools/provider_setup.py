@@ -703,8 +703,7 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
         ui.show(name, ["Desconexión no confirmada. Comprueba el estado antes de reintentar."])
         return False
     if run(list(provider["verify"]))[0] == 0:
-        ui.show(name, ["El logout terminó, pero todavía hay una sesión nativa disponible.",
-                       "Puede haber otra cuenta o una credencial externa. Revisa la CLI oficial."])
+        ui.show(name, ["No se confirmó la desconexión. Revisa el estado en la CLI oficial."])
         return False
     ui.show(name, ["Logout ejecutado; ya no se verifica una sesión nativa.",
                    "La revocación en el proveedor se administra por separado."])

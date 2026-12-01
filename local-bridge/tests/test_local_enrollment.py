@@ -34,6 +34,83 @@ class EnrollmentTests(unittest.TestCase):
                     enrollment.edit_bridge(root)
                 prompt.assert_not_called()
 
+    def test_bridge_edit_preserves_config_on_failure_and_cancel(self):
+        from contextlib import nullcontext
+        from unittest.mock import Mock
+        from project_os_bridge import maintenance, supervised
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            state, service = root / "state", root / "service"
+            state.mkdir(mode=0o700)
+            service.mkdir(mode=0o700)
+            oauth = {"issuer": "https://fixture.authkit.app",
+                     "resource": "https://api.openai.com/v1/mcp/fixture", "subject": "user_fixture"}
+            runtime = {"tunnel": "/usr/bin/fixture", "tunnel_id": "fixture", "image": None}
+            enrollment.write_private(root / "oauth.json", None, oauth)
+            enrollment.write_private(service / "runtime.json", None, runtime)
+            key = service / "runtime-key"
+            key.touch(mode=0o600)
+            key.write_text("old-fixture-key-123")
+            original = key.read_bytes()
+            controller = Mock()
+            controller.locked.return_value = nullcontext()
+            controller.current.return_value = None
+            with (patch.object(enrollment, "prepared_unit", return_value=root / "unit"),
+                  patch.object(enrollment, "exclusive_lifecycle", return_value=nullcontext()),
+                  patch.object(enrollment, "require_no_installation"),
+                  patch.object(maintenance, "Maintenance", return_value=controller),
+                  patch.object(enrollment, "snapshot", return_value={"active": "inactive", "pending_job": False}),
+                  patch.object(supervised, "commands") as commands):
+                values = [oauth["issuer"], oauth["resource"], oauth["subject"], "new-fixture-key-123"]
+                with patch.object(enrollment, "infisical_field", side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        enrollment.edit_bridge(root)
+                self.assertEqual(key.read_bytes(), original)
+                commands.side_effect = ValueError("INVALID_RUNTIME")
+                with patch.object(enrollment, "infisical_field", side_effect=values), patch("builtins.input", return_value="n"):
+                    with self.assertRaisesRegex(ValueError, "INVALID_RUNTIME"):
+                        enrollment.edit_bridge(root)
+                self.assertEqual(key.read_bytes(), original)
+                commands.side_effect = None
+                with patch.object(enrollment, "infisical_field", side_effect=values), patch("builtins.input", return_value="n"):
+                    self.assertTrue(enrollment.edit_bridge(root))
+                self.assertEqual(key.read_text(), "new-fixture-key-123")
+                self.assertEqual(enrollment.raw_config(root / "oauth.json", 16384)[1], oauth)
+                self.assertEqual(enrollment.raw_config(service / "runtime.json", 65536)[1], runtime)
+
+    def test_rebind_infisical_checks_same_resource_and_preserves_binding_on_denial(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from project_os_bridge import infisical
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            identities = state / "infisical-identities"
+            identities.mkdir(mode=0o700)
+            old = {"region": "us", "organization_slug": "fixture",
+                   "organization_id": "10000000-0000-4000-8000-000000000000", "reader": "old"}
+            new = {**old, "reader": "new"}
+            binding = {**old, "environment": "prod",
+                       "project_id": "20000000-0000-4000-8000-000000000000", "repository_id": 42,
+                       "private_path": "/test", "profiles": {"expo-test": []}}
+            data = {infisical.ENROLLMENT: new, "demo": binding}
+            path = state / infisical.BINDINGS
+            enrollment.write_private(path, None, data)
+            enrollment.write_private(infisical.reader_credential(state, new), None,
+                                     {"clientId": "fixture", "clientSecret": "fixture-secret"})
+            bindings = SimpleNamespace(enrollment=new, bindings={"demo": binding})
+            scope = lambda *a, **k: (42, {"expo-test"})
+            client = MagicMock()
+            client.__enter__.return_value = client
+            client.project_details.return_value = (binding["project_id"], "environment-fixture")
+            with patch.object(enrollment, "InfisicalClient", return_value=client):
+                client.secrets.side_effect = infisical.InfisicalError("INFISICAL_DENIED")
+                with self.assertRaisesRegex(infisical.InfisicalError, "INFISICAL_DENIED"):
+                    enrollment.rebind_infisical(state, "demo", bindings, lambda: None, scope)
+                self.assertEqual(infisical.read_bindings(path), data)
+                client.secrets.side_effect = None
+                self.assertTrue(enrollment.rebind_infisical(state, "demo", bindings, lambda: None, scope))
+            self.assertEqual(infisical.read_bindings(path), {**data, "demo": {**binding, **new}})
+
     def test_disconnect_resend_and_infisical_preserves_configuration(self):
         from contextlib import nullcontext
         from unittest.mock import Mock
