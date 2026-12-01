@@ -35,6 +35,8 @@ from .wsl_enrollment_v1 import raw_config
 BROWSER = "allow-authenticated-probe"
 DIAGNOSTICS = "allow-operational-diagnostics"
 INSTANCE_FLAGS = {"browser": BROWSER, "diagnostics": DIAGNOSTICS, "maintenance": MAINTENANCE}
+INSTALLATION_FLAGS = {"browser": BROWSER, "github": FLAG, "admin": MANIFEST,
+                      "diagnostics": DIAGNOSTICS, "maintenance": MAINTENANCE}
 EXECUTE = {"workspace_prepare", "workspace_materialize", "workspace_execute"}
 GROUPS = {
     "prepare": {"workspace_prepare", "workspace_context", "workspace_materialize"},
@@ -146,16 +148,70 @@ def marker(path, enabled, *, manifest=False):
     return True
 
 
-def installation(root, capability, enabled):
+def installation_selection(root):
+    return {name for name, filename in INSTALLATION_FLAGS.items()
+            if marker_present(root / "state" / filename)}
+
+
+def installation(root, capability, enabled, *, expected=None):
+    def check():
+        if expected is not None and installation_selection(root) != set(expected):
+            raise PermissionError("INSTALLATION_PERMISSIONS_CHANGED")
     if capability == "admin" and enabled:
-        return enable_remote_wsl(root)
+        return enable_remote_wsl(root, check=check)
     with local_change(root) as state:
+        check()
         if enabled and capability in {"browser", "github", "maintenance", "diagnostics"}:
             require_https(root, state)
             if capability == "github":
                 registry_entries(root / "service/runtime.json")
-        return marker(state / (MANIFEST if capability == "admin" else (FLAG if capability == "github" else INSTANCE_FLAGS[capability])),
-                      enabled, manifest=capability == "admin")
+        check()
+        return marker(state / INSTALLATION_FLAGS[capability], enabled, manifest=capability == "admin")
+
+
+def apply_installation(root, selected, expected, *, start=False, wait_seconds=30):
+    """One confirmed selection, with independent and verified outcomes."""
+    import time
+    selected, expected = set(selected), set(expected)
+    if not (selected | expected) <= INSTALLATION_FLAGS.keys():
+        raise ValueError("INVALID_INSTALLATION_SELECTION")
+    if installation_selection(root) != expected:
+        raise PermissionError("INSTALLATION_PERMISSIONS_CHANGED")
+    outcomes = {}
+    if start:
+        service_operation(root, "start")
+    if selected - expected:
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                require_https(root, root / "state")
+                break
+            except OPERATION_ERRORS:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(min(1, max(0, deadline - time.monotonic())))
+    for name in (*[n for n in reversed(INSTALLATION_FLAGS) if n in expected - selected],
+                 *[n for n in INSTALLATION_FLAGS if n in selected - expected]):
+        if installation_selection(root) != expected:
+            raise PermissionError("INSTALLATION_PERMISSIONS_CHANGED")
+        try:
+            if name == "admin" and name in selected:
+                require_https(root, root / "state")
+            installation(root, name, name in selected, expected=expected)
+            expected.symmetric_difference_update({name})
+            if installation_selection(root) != expected:
+                raise PermissionError("INSTALLATION_PERMISSIONS_CHANGED")
+            outcomes[name] = "guardado" if name in selected else "revocado"
+        except OPERATION_ERRORS as exc:
+            outcomes[name] = "pendiente · " + category(exc)
+            if installation_selection(root) != expected:
+                raise PermissionError("INSTALLATION_PERMISSIONS_CHANGED") from None
+    actual = installation_selection(root)
+    for name in INSTALLATION_FLAGS:
+        outcomes.setdefault(name, "autorizado" if name in actual else "omitido")
+        if (name in actual) != (name in selected):
+            outcomes[name] = "pendiente · " + outcomes[name]
+    return outcomes
 
 
 def change_grants(current, selected, enable):
@@ -175,7 +231,90 @@ def change_grants(current, selected, enable):
     return remaining
 
 
-def configure_profiles(state, alias, repository_id, selected, checkout):
+def project_file(checkout, relative, *, limit=1024 * 1024):
+    """Bounded static project metadata; never execute config or follow links."""
+    file = checkout / relative
+    if file.resolve(strict=True) != file:
+        raise PermissionError("PROJECT_METADATA_UNSAFE")
+    fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        import stat
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError("PROJECT_METADATA_UNAVAILABLE")
+        with os.fdopen(os.dup(fd), "rb") as stream:
+            data = stream.read(limit + 1)
+        if len(data) > limit or len(data) != info.st_size:
+            raise ValueError("PROJECT_METADATA_CHANGED")
+        after = os.fstat(fd)
+        current = file.lstat()
+        stamp = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        if stamp(info) != stamp(after) or stamp(after) != stamp(current):
+            raise ValueError("PROJECT_METADATA_CHANGED")
+        return data.decode("utf-8")
+    finally:
+        os.close(fd)
+
+
+def expo_manifest(checkout):
+    manifest = json.loads(project_file(checkout, "package.json"))
+    if not isinstance(manifest, dict) or not any(
+            isinstance(manifest.get(key), dict) and "expo" in manifest[key]
+            for key in ("dependencies", "devDependencies")):
+        raise ValueError("EXPO_PROJECT_REQUIRED")
+    return manifest
+
+
+def profile_requirements(checkout, profile):
+    from .workspace_profiles import profile_for
+    for name in profile_for(profile).required:
+        file = checkout / name
+        if not file.is_file() or file.resolve(strict=True) != file:
+            raise ValueError("PROFILE_INPUT_MISSING")
+    if profile.startswith("flutter-"):
+        if not re.search(r"(?m)^\s*sdk:\s*flutter\s*(?:#.*)?$", project_file(checkout, "pubspec.yaml")):
+            raise ValueError("FLUTTER_PROJECT_REQUIRED")
+    if profile.startswith("expo-"):
+        manifest = expo_manifest(checkout)
+        script = {"expo-test": "test", "expo-typecheck": "typecheck"}.get(profile)
+        scripts = manifest.get("scripts", {})
+        if script and (not isinstance(scripts, dict) or not isinstance(scripts.get(script), str)
+                       or not scripts[script].strip()):
+            raise ValueError("EXPO_SCRIPT_REQUIRED")
+        if profile == "expo-apk-debug" and not (checkout / "android/gradlew").is_file():
+            raise ValueError("EXPO_NATIVE_WRAPPER_REQUIRED")
+
+
+def qa_metadata(checkout, profile):
+    package = None
+    native = "native"
+    if profile == "expo-apk-qa":
+        manifest = expo_manifest(checkout)
+        try:
+            app = json.loads(project_file(checkout, "app.json"))
+            package = app.get("expo", {}).get("android", {}).get("package")
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        if not (checkout / "android/gradlew").is_file():
+            scripts = manifest.get("scripts", {})
+            native = "managed-script" if isinstance(scripts, dict) and scripts.get("prebuild") else "managed-expo"
+    packages = set()
+    for name in ("android/app/build.gradle", "android/app/build.gradle.kts"):
+        try:
+            content = project_file(checkout, name)
+        except FileNotFoundError:
+            continue
+        packages.update(re.findall(r"""(?m)^\s*applicationId\s*(?:=\s*)?["']([A-Za-z0-9_.]+)["']\s*$""", content))
+    if package:
+        packages.add(package)
+    if len(packages) != 1:
+        package = None
+    else:
+        package = next(iter(packages))
+    return package, native
+
+
+def configure_profiles(state, alias, repository_id, selected, checkout, *, preview=False):
     from .android_qa import AndroidQATools, QASignerBinding
     from .execution import _environment
 
@@ -188,6 +327,7 @@ def configure_profiles(state, alias, repository_id, selected, checkout):
         existing = data.get(alias, {}).get(profile, {})
         if profile in QA_PROFILES and existing and existing.get("repository_id") != repository_id:
             raise PermissionError("QA_REPOSITORY_BINDING_REQUIRED")
+        profile_requirements(checkout, profile)
         choices = [per_project[profile]["toolchain"] for key, per_project in data.items()
                    if key != "$toolchains" and "toolchain" in per_project.get(profile, {})]
         known = existing.get("toolchain", data.get("$toolchains", {}).get(profile))
@@ -199,8 +339,21 @@ def configure_profiles(state, alias, repository_id, selected, checkout):
             ("flutter",) if profile.startswith("flutter-") else ("node", "npm"))
         environment = known or discover_toolchain(required, checkout, android=profile in QA_PROFILES or "apk" in profile)
         _environment(environment)
-        if not all(shutil.which(tool, path=environment["PATH"]) for tool in required):
-            raise ValueError("TOOLCHAIN_MISSING")
+        for tool in required:
+            executable = shutil.which(tool, path=environment["PATH"])
+            if not executable or Path(executable).resolve(strict=True).is_relative_to(checkout):
+                raise ValueError("TOOLCHAIN_MISSING")
+        if "apk" in profile:
+            java = environment.get("JAVA_HOME")
+            sdk = environment.get("ANDROID_SDK_ROOT", environment.get("ANDROID_HOME"))
+            if not java or not sdk or not (Path(java) / "bin/java").is_file() or not (Path(sdk) / "platforms").is_dir():
+                raise ValueError("ANDROID_SDK_OR_JAVA_MISSING")
+        if preview and profile == CODEX_PROFILE:
+            result = subprocess.run([shutil.which("codex", path=environment["PATH"]), "login", "status"],
+                env=_environment(environment), cwd=state, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False)
+            if result.returncode:
+                raise ValueError("CODEX_SESSION_UNVERIFIED")
         if known is None:
             data.setdefault("$toolchains", {})[profile] = environment
         if profile in QA_PROFILES and not {"qa", "qa_signing"} <= set(existing):
@@ -210,19 +363,21 @@ def configure_profiles(state, alias, repository_id, selected, checkout):
             if not java or not tools:
                 raise ValueError("ANDROID_SIGNING_TOOLS_MISSING")
             AndroidQATools(java, tools)
-            package = input("Identificador Android de la app QA: ").strip()
-            native = "native"
-            if profile == "expo-apk-qa" and not (checkout / "android/gradlew").is_file():
-                native = input("Modo Expo (managed-expo / managed-script): ").strip()
-                if native not in {"managed-expo", "managed-script"}:
-                    raise ValueError("EXPO_NATIVE_MODE_REQUIRED")
+            package, native = qa_metadata(checkout, profile)
+            if not package:
+                if preview:
+                    raise ValueError("QA_PACKAGE_METADATA_REQUIRED")
+                package = input("Identificador Android de la app QA: ").strip()
             qa = {"native": native} if profile == "expo-apk-qa" else {}
             signer = {"package": package, "java_home": java, "build_tools": str(tools)}
             QASignerBinding(signer)
             qa_plan(profile, qa)
             data.setdefault(alias, {})[profile] = {**existing, "qa": qa, "qa_signing": signer,
                                                             "repository_id": repository_id}
-    return write_private(path, raw, data)
+        elif profile in QA_PROFILES:
+            QASignerBinding(existing["qa_signing"])
+            qa_plan(profile, existing["qa"])
+    return False if preview else write_private(path, raw, data)
 
 
 def sdk_build_tools(sdk):
@@ -258,6 +413,44 @@ def discover_toolchain(required, checkout, *, android):
                 raise PermissionError("TOOLCHAIN_INSIDE_PROJECT")
             environment[key] = str(path)
     return environment
+
+
+def eligible_project_groups(root, checkout, alias, repository, repository_id):
+    from .methodology import checkout as verify_checkout
+    from .project_enrollment import repository_identity
+    from .infisical import PROFILE_FOLDERS, PUBLIC_PROFILES
+    verify_checkout(checkout, repository)
+    if repository_identity(root, repository) != repository_id:
+        raise PermissionError("GITHUB_REPOSITORY_ID_CHANGED")
+    status = local_status(root)
+    state = root / "state"
+    selected = {"prepare", "git-read", "git-fetch", "dirty", "changes"}
+    for profile in (*PROFILES, CODEX_PROFILE):
+        try:
+            configure_profiles(state, alias, repository_id, [profile], checkout, preview=True)
+        except OPERATION_ERRORS:
+            continue
+        selected.add(profile)
+    if status.get("infisical", {}).get("reader_configured"):
+        try:
+            if verify_infisical(root)["authenticated"]:
+                selected.add("infisical-read")
+                if selected & PROFILE_FOLDERS.keys():
+                    selected.update({"infisical-enroll", "infisical-create"})
+                if selected & PUBLIC_PROFILES:
+                    selected.add("infisical-write")
+        except OPERATION_ERRORS:
+            pass
+    if status.get("drive", {}).get("credential_present") and selected & QA_PROFILES:
+        try:
+            verify_drive(state)
+            selected.add("drive-delivery")
+        except OPERATION_ERRORS:
+            pass
+    resend = status.get("resend", {})
+    if resend.get("configured") and resend.get("authorized_recipients") == 1:
+        selected.add("notifications")
+    return sorted(selected)
 
 
 def configure_codex_toolchain(root):
@@ -315,11 +508,14 @@ def project_change(root, alias, selected, enabled, *, retain=(), expected=None):
                 bindings = InfisicalBindings(state, data, entries=entries)
                 bindings.check_binding(alias)
                 policy = bindings.enrollment_policy(alias)
-                from .infisical import connection_only
+                from .infisical import connection_only, environment_scopes, PUBLIC_PROFILES
                 connected = connection_only(bindings.enrollment)
                 if alias not in bindings.bindings and policy is None and not connected:
                     raise ValueError("INFISICAL_POLICY_REQUIRED")
-                if "infisical-write" in selected and "writer" not in bindings.bindings.get(alias, policy or {}) and not (connected and alias not in bindings.bindings):
+                if "infisical-write" in selected and not (
+                        "writer" in (policy or {}) or (alias in bindings.bindings and any(
+                            "writer" in item for item in environment_scopes(bindings.bindings[alias]).values()))
+                        or (connected and updated & PUBLIC_PROFILES)):
                     raise PermissionError("INFISICAL_WRITER_REQUIRED")
             if "drive-delivery" in selected:
                 verify_drive(state)
@@ -346,21 +542,32 @@ def category(error):
     return message if re.fullmatch(r"[A-Z][A-Z0-9_]{2,79}", message) else "CONFIGURACION_O_AUTORIZACION_NO_VERIFICADA"
 
 
-def enable_selected(root, alias, selected):
+def enable_selected(root, alias, selected, *, expected=None):
     """Keep independent successes when an optional prerequisite is missing."""
     ordered = sorted(set(selected), key=lambda name: (
         name.startswith("infisical-") or name == "drive-delivery", name))
     outcomes = {}
     for group in ordered:
         try:
-            changed = project_change(root, alias, [group], True)
+            changed = (project_change(root, alias, [group], True) if expected is None else
+                       project_change(root, alias, [group], True, expected=expected))
+            if expected is not None:
+                expected = set(expected) | GROUPS[group]
             outcomes[group] = "guardado" if changed else "ya configurado"
         except OPERATION_ERRORS as exc:
+            if category(exc) == "PROJECT_PERMISSIONS_CHANGED":
+                raise
             outcomes[group] = "pendiente · " + category(exc)
-    if "infisical-enroll" in outcomes and not outcomes["infisical-enroll"].startswith("pendiente"):
+    from .infisical import ENROLL, PROFILE_FOLDERS
+    completed = {group for group, outcome in outcomes.items() if not outcome.startswith("pendiente")}
+    refresh = "infisical-enroll" in completed
+    if not refresh and completed & (set(PROFILE_FOLDERS) | {"infisical-write"}):
+        _, live = raw_config(root / "state" / SUPERVISED_GRANTS, 65536, missing=True)
+        refresh = ENROLL in live.get(alias, [])
+    if refresh:
         try:
-            apply_infisical(root, alias, create=False)
-            outcomes["infisical-enroll"] = "binding verificado"
+            prepare_infisical_scope(root, alias)
+            outcomes["infisical-enroll"] = "reserva local guardada · verifica entornos al operar"
         except OPERATION_ERRORS as exc:
             outcomes["infisical-enroll"] = "grant guardado · binding pendiente · " + category(exc)
     return outcomes
@@ -441,7 +648,7 @@ def hidden(prompt):
             raise PermissionError("PRIVATE_TERMINAL_REQUIRED") from None
 
 
-def configure_resend(root, project, enabled, *, configure_only=False, revoke_all=False, expected_count=None):
+def configure_resend(root, project, enabled, *, configure_only=False, revoke_all=False, expected_count=None, reuse_recipient=False):
     from .notifications import EMAIL, KEY
     with local_change(root) as state:
         if project != "installation" and project not in registry_entries(root / "service/runtime.json"):
@@ -477,6 +684,8 @@ def configure_resend(root, project, enabled, *, configure_only=False, revoke_all
             data.update({"from": sender, "api_key": key})
         if configure_only:
             return write_private(path, raw, validate_config(data), 16384)
+        if expected_count is not None and sum(project in aliases for aliases in data["recipients"].values()) != expected_count:
+            raise PermissionError("NOTIFICATION_PERMISSIONS_CHANGED")
         if revoke_all:
             if project == "installation" or enabled:
                 raise ValueError("INVALID_NOTIFICATION_SCOPE")
@@ -486,13 +695,115 @@ def configure_resend(root, project, enabled, *, configure_only=False, revoke_all
             for address in recipients:
                 resend_scope(data, project, address, False, timestamp)
             return write_private(path, raw, validate_config(data, allow_disconnected=True), 16384)
-        address = input("Correo interno autorizado (vacío cancela): ").strip()
+        recipients = list(data["recipients"])
+        address = recipients[0] if enabled and reuse_recipient and len(recipients) == 1 else input(
+            "Correo interno autorizado (vacío cancela): ").strip()
         if not address:
             return False
         if len(address) > 254 or not EMAIL.fullmatch(address):
             raise ValueError("INVALID_INTERNAL_RECIPIENT")
         modified = resend_scope(data, project, address, enabled, timestamp)
         return write_private(path, raw, validate_config(modified, allow_disconnected=not enabled), 16384)
+
+
+def notification_count(root, alias):
+    cfg = resend_config(root / "state")
+    return sum(alias in values for values in cfg["recipients"].values()) if cfg else 0
+
+
+def enable_notifications(root, alias, *, expected_count=None):
+    configure_resend(root, alias, True, reuse_recipient=True, expected_count=expected_count)
+    return "verificado" if notification_count(root, alias) else "pendiente · DESTINATARIO_NO_AUTORIZADO"
+
+
+def edit_project(root, alias, add, remove, retain, expected, *, notifications="keep", expected_count=0):
+    """Apply only the explicitly selected delta; retain partial grants as-is."""
+    expected = set(expected)
+    if set(add) & set(remove) or set(remove) & set(retain):
+        raise ValueError("INVALID_PERMISSION_SELECTION")
+    with local_change(root) as state:
+        entries = registry_entries(root / "service/runtime.json")
+        _, grants = raw_config(state / SUPERVISED_GRANTS, 65536, missing=True)
+        validate_grants(grants)
+        if alias not in entries or set(grants.get(alias, [])) != expected:
+            raise PermissionError("PROJECT_PERMISSIONS_CHANGED")
+    if notifications != "keep" and notification_count(root, alias) != expected_count:
+        raise PermissionError("NOTIFICATION_PERMISSIONS_CHANGED")
+    outcomes = {}
+    if remove:
+        project_change(root, alias, remove, False, retain=retain, expected=expected)
+        updated = change_grants(expected, remove, False)
+        if retain:
+            updated |= expected & set().union(*(GROUPS[name] for name in retain))
+        expected = updated
+        outcomes.update({group: "revocado" for group in remove})
+    if add:
+        outcomes.update(enable_selected(root, alias, add, expected=expected))
+    if notifications != "keep":
+        try:
+            if notification_count(root, alias) != expected_count:
+                raise PermissionError("NOTIFICATION_PERMISSIONS_CHANGED")
+            if notifications == "enable":
+                outcomes["notifications"] = enable_notifications(root, alias, expected_count=expected_count)
+            else:
+                configure_resend(root, alias, False, revoke_all=True, expected_count=expected_count)
+                outcomes["notifications"] = "revocado" if not notification_count(root, alias) else "pendiente"
+        except OPERATION_ERRORS as exc:
+            outcomes["notifications"] = "pendiente · " + category(exc)
+    return outcomes
+
+
+def prepare_project_config(root, config, alias, repository, repository_id):
+    """Write only the confirmed binding, preserving existing v2 preferences."""
+    from .github_context import PROJECT
+    from .github_operational import checked_project_config
+    from .methodology import checkout, git
+    from .project_enrollment import repository_identity
+    project = config.parent.parent
+    if (config != project / ".project-os/config.json" or not PROJECT.fullmatch(alias)
+            or alias.casefold() == "installation" or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+            or any(part in {".", ".."} for part in repository.split("/"))
+            or type(repository_id) is not int or not 0 < repository_id <= 2**63 - 1):
+        raise ValueError("INVALID_PROJECT_BINDING")
+    checkout(project, repository)
+    if repository_identity(root, repository) != repository_id:
+        raise PermissionError("GITHUB_REPOSITORY_ID_CHANGED")
+    with local_change(root):
+        entries = registry_entries(root / "service/runtime.json")
+        if any(name.casefold() == alias.casefold() or entry["repository_id"] == repository_id
+               for name, entry in entries.items()):
+            raise PermissionError("PROJECT_ALREADY_REGISTERED")
+        if git(project, "ls-files", "--", ".project-os/"):
+            raise PermissionError("PROJECT_CONFIG_TRACKED")
+        git(project, "check-ignore", "--", ".project-os/config.json")
+        git(project, "check-ignore", "--", ".project-os/.enrollment-probe")
+        config.parent.mkdir(mode=0o700, exist_ok=True)
+        checked_project_config(config)
+        raw, data = raw_config(config, 65536, missing=True)
+        if raw is None:
+            data = {"version": 2, "name": project.name, "repositories": [], "checkouts": {}}
+        if (type(data.get("version")) is not int or data["version"] != 2
+                or not set(data) <= {"version", "name", "repositories", "checkouts", "prompt_dir", "github_context"}
+                or not isinstance(data.get("repositories"), list)
+                or not all(isinstance(item, str) for item in data["repositories"])
+                or not isinstance(data.get("checkouts", {}), dict)):
+            raise ValueError("INVALID_PROJECT_CONFIG")
+        binding = {"project": alias, "repository": repository, "repository_id": repository_id}
+        if data.get("github_context", binding) != binding:
+            raise PermissionError("PROJECT_BINDING_MISMATCH")
+        repos = {item.casefold(): item for item in data["repositories"]}
+        if len(repos) != len(data["repositories"]):
+            raise ValueError("INVALID_PROJECT_CONFIG")
+        name = repos.setdefault(repository.casefold(), repository)
+        locations = data.get("checkouts", {})
+        if any(key.casefold() == name.casefold() and value != str(project)
+               for key, value in locations.items()):
+            raise PermissionError("PROJECT_BINDING_MISMATCH")
+        locations[name] = str(project)
+        data.update(repositories=list(repos.values()), checkouts=locations, github_context=binding)
+        write_private(config, raw, data)
+        if read_project_binding(config) != (alias, repository, repository_id):
+            raise PermissionError("PROJECT_BINDING_MISMATCH")
 
 
 def disconnect_provider(root, provider):
@@ -710,44 +1021,84 @@ def verify_infisical(root):
     return {"authenticated": True}
 
 
-def select_infisical_scope(state, project, repository_id, profiles):
-    """Configure only the paths needed by already selected project profiles."""
-    from .infisical import PROJECT_ENROLLMENT, PROFILE_FOLDERS, FOLDER, connection_only, validate_enrollment, binding_write_lock
+def select_infisical_scope(state, project, repository_id, profiles, *, environment=None, allow_write=False):
+    """Extend an explicitly selected reservation without replacing prior scopes."""
+    from .infisical import (PROJECT_ENROLLMENT, PROFILE_FOLDERS, connection_only,
+                            validate_enrollment, binding_write_lock, same_connection, environment_scopes,
+                            CONNECTION_FIELDS)
     path = state / BINDINGS
     raw, data = raw_config(path, 65536)
     connection = data.get(ENROLLMENT)
-    if not connection_only(connection):
-        return
-    if project in data:
-        return  # Existing bindings are verified, never implicitly replaced.
     scoped = data.get(PROJECT_ENROLLMENT, {})
-    existing = scoped.get(project, {})
+    existing = scoped.get(project)
+    binding = data.get(project)
+    legacy = not connection_only(connection)
+    if legacy:
+        # A technical legacy policy can be reused only for an explicitly
+        # selected environment of an already bound, identical native resource.
+        if environment is None or binding is None or existing is None and connection is None:
+            return False
+        authority = existing or connection
+        validate_enrollment(authority, scoped=existing is not None)
+        connection = {key: authority[key] for key in CONNECTION_FIELDS}
+        if existing is None:
+            existing = {**authority, "repository_id": repository_id}
+    if binding is not None and (binding.get("repository_id") != repository_id
+                                or not same_connection(connection, binding)):
+        raise PermissionError("INFISICAL_BINDING_CHANGED")
+    if existing is not None:
+        if existing.get("repository_id") != repository_id:
+            raise PermissionError("INFISICAL_BINDING_CHANGED")
+        if not same_connection(connection, existing):
+            raise PermissionError("INFISICAL_IDENTITY_CHANGED")
     paths = {PROFILE_FOLDERS[profile] for profile in profiles if profile in PROFILE_FOLDERS}
     if not paths:
         raise ValueError("INFISICAL_PROFILE_REQUIRED")
-    if (existing.get("repository_id") == repository_id and paths <= set(existing)
-            and all(existing.get(key) == value for key, value in connection.items())):
-        return
-    print("Infisical: dev, staging o prod según los permisos concedidos en Infisical y Project OS.")
-    environment = infisical_field("Entorno dev/staging/prod", lambda v: v in {"dev", "staging", "prod"},
-                                      default=existing.get("environment", ""))
-    policy = {**connection, "environment": environment, "creator": connection["reader"],
-              "repository_id": repository_id}
-    for key in sorted(paths):
-        other = next((policy[k] for k in ("public_path", "private_path") if k in policy), None)
-        def valid(value):
-            if not FOLDER.fullmatch(value) or len(value) > 256 or value == "/":
-                return False
-            return not other or not ((value.casefold() + "/").startswith(other.casefold() + "/")
-                                     or (other.casefold() + "/").startswith(value.casefold() + "/"))
-        policy[key] = infisical_field("Carpeta " + ("pública" if key == "public_path" else "privada") +
-                                      " del entorno (ruta no raíz, sin solapamiento)", valid, default=existing.get(key, ""))
-    if "public_path" in policy:
-        policy["writer"] = connection["reader"]
+    defaults = {"public_path": "/build-public", "private_path": "/integration-tests"}
+    policy = dict(existing or {**connection, "creator": connection["reader"], "repository_id": repository_id})
+    if binding is not None:
+        scopes = environment_scopes(binding)
+        # A singular historical scope stays singular until an explicit
+        # selection of another environment. Its original paths are retained.
+        if existing is None and "environments" not in binding:
+            policy["environment"] = binding["environment"]
+        previous = scopes.get(policy.get("environment"), scopes.get(environment))
+        if previous is not None:
+            for key in (*defaults, "writer"):
+                if key in previous:
+                    policy.setdefault(key, previous[key])
+    for key in paths:
+        policy.setdefault(key, defaults[key])
+    if allow_write and not legacy and "public_path" in paths:
+        policy.setdefault("writer", connection["reader"])
+    if environment is not None and policy.get("environment", environment) != environment:
+        policy.pop("environment")
     validate_enrollment(policy, scoped=True)
     with binding_write_lock(state):
         data[PROJECT_ENROLLMENT] = {**scoped, project: policy}
-        write_private(path, raw, data)
+        return write_private(path, raw, data)
+
+
+def prepare_infisical_scope(root, alias):
+    from .infisical import ENROLL, PROFILE_FOLDERS, WRITE
+    from .remote_wsl import PENDING_EFFECT
+    from .worker import exclusive_worker
+    with local_change(root) as state:
+        verifier, policy = local_policy(root)
+        project = policy.canonical_project(alias)
+        policy.require(verifier.subject, ENROLL, project)
+        jobs = Jobs(state, policy, read_only=True)
+        with exclusive_worker(jobs):
+            with jobs.transaction() as conn:
+                table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                     "AND name='remote_wsl_inputs'").fetchone()
+                if table and conn.execute("SELECT 1 FROM remote_wsl_inputs i JOIN jobs j ON j.id=i.job_id "
+                                          "WHERE i.project=? AND (j.state='RUNNING' OR (" + PENDING_EFFECT
+                                          + ")) LIMIT 1", (project,)).fetchone():
+                    raise PermissionError("RECONCILE_EXISTING_ENROLLMENT_JOB")
+            repository_id, profiles = policy.enrollment_scope(verifier.subject, project, set(PROFILE_FOLDERS), verify=True)
+            select_infisical_scope(state, project, repository_id, profiles,
+                                   allow_write=WRITE in policy.current().get(project, ()))
 
 
 def local_policy(root, *, owner_observation=False):
@@ -844,7 +1195,10 @@ def rebind_infisical(state, project, bindings, check, scope):
     """Verifica la identidad nueva sobre el mismo recurso; no amplía grants."""
     from .infisical import (InfisicalError, PATH_FIELDS, PROJECT_ENROLLMENT,
                             binding_write_lock, connection_only, same_connection, validate_binding)
+    from .infisical import environment_scopes
     previous = bindings.bindings[project]
+    previous_scopes = environment_scopes(previous)
+    eligible = set().union(*(set(item["profiles"]) for item in previous_scopes.values()))
     connection = bindings.enrollment
     if not connection_only(connection) or same_connection(connection, previous):
         return False
@@ -852,7 +1206,7 @@ def rebind_infisical(state, project, bindings, check, scope):
             or previous["organization_id"] != connection["organization_id"]):
         raise InfisicalError("INFISICAL_RESOURCE_REQUIRES_EXPLICIT_ENROLLMENT")
     check()
-    repository_id, profiles = scope(set(previous["profiles"]), verify=True)
+    repository_id, profiles = scope(eligible, verify=True)
     if repository_id != previous.get("repository_id") or not profiles:
         raise InfisicalError("INFISICAL_BINDING_CHANGED")
     path = state / BINDINGS
@@ -862,6 +1216,9 @@ def rebind_infisical(state, project, bindings, check, scope):
     updated = {**previous, **connection}
     if "writer" in previous:
         updated["writer"] = connection["reader"]
+    if "environments" in updated:
+        updated["environments"] = {env: {**item, **({"writer": connection["reader"]} if "writer" in item else {})}
+                                   for env, item in previous["environments"].items()}
     validate_binding(updated)
     credential = reader_credential(state, connection)
     original = private_bytes(credential, 8192)
@@ -869,20 +1226,21 @@ def rebind_infisical(state, project, bindings, check, scope):
     def current():
         check()
         if (raw_config(path, 65536)[0] != raw or private_bytes(credential, 8192) != original
-                or scope(set(previous["profiles"]), verify=False) != (repository_id, profiles)):
+                or scope(eligible, verify=False) != (repository_id, profiles)):
             raise InfisicalError("INFISICAL_BINDING_CHANGED")
 
-    with InfisicalClient(updated, credential, current) as client:
-        details = client.project_details()
-        client.verify_folders(details)
-        for key in PATH_FIELDS:
-            if key in updated:
-                client.secrets(details[0], updated[key])
-        if client.project_details() != details:
-            raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
+    for item in environment_scopes(updated).values():
+        with InfisicalClient(item, credential, current) as client:
+            details = client.project_details()
+            client.verify_folders(details)
+            for key in PATH_FIELDS:
+                if key in item:
+                    client.secrets(details[0], item[key])
+            if client.project_details() != details:
+                raise InfisicalError("INFISICAL_PROJECT_MISMATCH")
     with binding_write_lock(state):
         current()
-        if scope(set(previous["profiles"]), verify=True) != (repository_id, profiles):
+        if scope(eligible, verify=True) != (repository_id, profiles):
             raise InfisicalError("INFISICAL_AUTHORIZATION_REVOKED")
         current()
         data[project] = updated
@@ -896,7 +1254,7 @@ def rebind_infisical(state, project, bindings, check, scope):
         return write_private(path, raw, data)
 
 
-def apply_infisical(root, project, *, create):
+def apply_infisical(root, project, *, create, environment=None):
     """Reuse the existing reserved-resource reconciler and live local grants."""
     from .infisical import CREATE, ENROLL
     from .remote_wsl import PENDING_EFFECT
@@ -919,19 +1277,19 @@ def apply_infisical(root, project, *, create):
                                           + ")) LIMIT 1", (project,)).fetchone():
                     raise PermissionError("RECONCILE_EXISTING_ENROLLMENT_JOB")
 
+            grants = policy.current().get(project)
+
             def check():
                 policy.canonical_project(project)
                 policy.require(actor, operation, project)
+                if policy.current().get(project) != grants:
+                    raise PermissionError("PROJECT_PERMISSIONS_CHANGED")
 
             def scope(eligible, *, verify):
                 return policy.enrollment_scope(actor, project, eligible, verify=verify)
 
             check()
             from .infisical import PROFILE_FOLDERS, connection_only
-            if connection_only(bindings.enrollment) and project not in bindings.bindings:
-                repo_id, profiles = scope(set(PROFILE_FOLDERS), verify=True)
-                select_infisical_scope(verifier.state_dir, project, repo_id, profiles)
-                bindings = policy.infisical
             if not create and project in bindings.bindings:
                 from .infisical import same_connection
                 if not same_connection(bindings.enrollment, bindings.bindings[project]):
@@ -940,8 +1298,16 @@ def apply_infisical(root, project, *, create):
                         raise SystemExit(2)
                     rebind_infisical(verifier.state_dir, project, bindings, check, scope)
                     bindings = policy.infisical
+            if connection_only(bindings.enrollment) or (
+                    environment is not None and project in bindings.bindings):
+                repo_id, profiles = scope(set(PROFILE_FOLDERS), verify=True)
+                if create and environment == "prod":
+                    raise PermissionError("INFISICAL_PRODUCTION_CREATE_DENIED")
+                select_infisical_scope(verifier.state_dir, project, repo_id, profiles, environment=environment,
+                                       allow_write="infisical_public_write" in policy.current().get(project, ()))
+                bindings = policy.infisical
             handler = bindings.create if create else bindings.enroll
-            result = handler(project, check, scope=scope)
+            result = handler(project, check, scope=scope, environment=environment)
             check()
             print("Infisical: " + result["status"])
 
@@ -953,7 +1319,7 @@ def local_status(root):
     from .methodology import installed_receipt
     state = root / "state"
     private_directory(state)
-    load_config(root / "oauth.json", state)
+    verifier = load_config(root / "oauth.json", state)
     result = {"prepared": False, "revision": installed_receipt()["sha"]}
     if not os.path.lexists(root / "service/runtime.json"):
         if os.path.lexists(root / "service"):
@@ -1003,12 +1369,12 @@ def local_status(root):
     except (OSError, ValueError):
         drive_connected = False
     result.update(
-        consent={name: marker_present(state / filename) for name, filename in
-                 {**INSTANCE_FLAGS, "github": FLAG, "admin": MANIFEST}.items()},
+        consent={name: marker_present(state / filename) for name, filename in INSTALLATION_FLAGS.items()},
         infisical={"policy": bool(bindings and bindings.enrollment), "reader_configured": bool(reader_ok),
                    "unverified": bindings is None and os.path.lexists(state / BINDINGS)},
         resend={"configured": bool(cfg and cfg["api_key"]), "disconnected": bool(cfg and not cfg["api_key"]), "unverified": cfg is None and os.path.lexists(state / "resend.json"),
-                "installation_scope": sum("installation" in values for values in cfg["recipients"].values()) if cfg else 0},
+                "installation_scope": sum("installation" in values for values in cfg["recipients"].values()) if cfg else 0,
+                "authorized_recipients": len(cfg["recipients"]) if cfg else 0},
         drive={"configured": drive.get("state") == "READY",
                "credential_present": drive_connected,
                "unverified": not drive and os.path.lexists(state / "drive-delivery/binding.json")},
@@ -1018,6 +1384,9 @@ def local_status(root):
                           "resend_scopes": sum(alias in values for values in cfg["recipients"].values()) if cfg else 0}
                   for alias, entry in entries.items()},
     )
+    if result["consent"]["browser"] and result["service"]["active"] == "active":
+        from .observability import browser_connection
+        result["browser_connection"] = browser_connection(verifier)
     return result
 
 
@@ -1083,6 +1452,11 @@ def main():
     commands.add_parser("capabilities")
     identity = commands.add_parser("identity")
     identity.add_argument("repository")
+    eligible = commands.add_parser("eligible-project")
+    eligible.add_argument("checkout", type=Path)
+    eligible.add_argument("alias")
+    eligible.add_argument("repository")
+    eligible.add_argument("repository_id", type=int)
     monitor = commands.add_parser("jobs")
     for field in ("project", "resource", "state", "since", "cursor", "job"):
         monitor.add_argument("--" + field)
@@ -1102,8 +1476,17 @@ def main():
     install = commands.add_parser("installation")
     install.add_argument("capability", choices=(*INSTANCE_FLAGS, "admin", "github"))
     install.add_argument("mode", choices=("enable", "revoke"))
+    installation_set = commands.add_parser("installation-set")
+    installation_set.add_argument("--selected", nargs="*", choices=tuple(INSTALLATION_FLAGS), required=True)
+    installation_set.add_argument("--expected", nargs="*", choices=tuple(INSTALLATION_FLAGS), required=True)
+    installation_set.add_argument("--start", action="store_true")
     register = commands.add_parser("register")
     register.add_argument("config", type=Path)
+    register.add_argument("--alias")
+    register.add_argument("--repository")
+    register.add_argument("--repository-id", type=int)
+    register.add_argument("--groups", nargs="*", choices=tuple(GROUPS), default=())
+    register.add_argument("--notifications", action="store_true")
     revoke = commands.add_parser("unregister")
     revoke.add_argument("alias")
     grants = commands.add_parser("project")
@@ -1112,6 +1495,13 @@ def main():
     grants.add_argument("groups", nargs="+", choices=tuple(GROUPS))
     grants.add_argument("--retain", nargs="*", choices=tuple(GROUPS), default=())
     grants.add_argument("--expected", nargs="*", choices=tuple(sorted(WORKSPACE_OPS)))
+    edit = commands.add_parser("project-edit")
+    edit.add_argument("alias")
+    for field in ("add", "remove", "retain"):
+        edit.add_argument("--" + field, nargs="*", choices=tuple(GROUPS), default=())
+    edit.add_argument("--expected", nargs="*", choices=tuple(sorted(WORKSPACE_OPS)), required=True)
+    edit.add_argument("--notifications", choices=("keep", "enable", "revoke"), default="keep")
+    edit.add_argument("--expected-count", type=int, default=0)
     mail = commands.add_parser("resend")
     mail.add_argument("project")
     mail.add_argument("mode", choices=("enable", "revoke", "configure", "revoke-all"))
@@ -1124,6 +1514,7 @@ def main():
     infisical_project = commands.add_parser("infisical-project")
     infisical_project.add_argument("alias")
     infisical_project.add_argument("operation", choices=("create", "enroll"))
+    infisical_project.add_argument("--environment", choices=("dev", "staging", "prod"))
     args = parser.parse_args()
     os.umask(0o077)
     root, action = args.root, args.command
@@ -1139,6 +1530,11 @@ def main():
             return
         if action == "identity":
             print(json.dumps(repository_identity(root, args.repository)))
+            return
+        if action == "eligible-project":
+            prepared_unit(root)
+            print(json.dumps(eligible_project_groups(root, args.checkout, args.alias,
+                                                     args.repository, args.repository_id)))
             return
         if action == "jobs":
             fields = {field: getattr(args, field) for field in ("project", "resource", "state", "since", "cursor", "limit")}
@@ -1161,7 +1557,46 @@ def main():
             return
         if not (sys.stdin.isatty() and sys.stdout.isatty()) or os.getuid() == 0:
             raise PermissionError("LOCAL_INTERACTIVE_OWNER_REQUIRED")
-        if input("Confirma la operación local solicitada (" + action + "). Escribe sí para continuar: ").strip().casefold() not in {"sí", "si"}:
+        # The local executor owns the one confirmation for each actual effect.
+        # Provider forms gather/validate their own values; the prompt describes
+        # the destination instead of exposing internal action names.
+        descriptions = {
+            "register": "Registrar el repositorio y aplicar las capacidades seleccionadas",
+            "project": "Modificar los permisos seleccionados de " + str(getattr(args, "alias", "")),
+            "infisical": "Configurar la identidad Infisical",
+            "resend": "Aplicar la configuración o alcance Resend seleccionado",
+            "codex-toolchain": "Vincular la CLI Codex ya autenticada al Bridge",
+            "infisical-project": "Preparar o verificar el recurso Infisical seleccionado",
+            "service": "Cambiar el estado del servicio Local Bridge",
+            "installation": "Cambiar la autorización de instalación seleccionada",
+            "installation-set": "Aplicar el alcance de instalación seleccionado",
+            "project-edit": "Aplicar los cambios de permisos seleccionados",
+            "unregister": "Desvincular el repositorio seleccionado",
+            "disconnect-provider": "Retirar la conexión local seleccionada",
+            "bridge-edit": "Editar la configuración Local Bridge",
+            "update-apply": "Aplicar la versión de mantenimiento revisada",
+        }
+        if action == "installation-set":
+            print("Activar: " + (", ".join(sorted(set(args.selected) - set(args.expected))) or "ninguna"))
+            print("Revocar: " + (", ".join(sorted(set(args.expected) - set(args.selected))) or "ninguna"))
+            print("Iniciar servicio y túnel: " + ("sí" if args.start else "no"))
+        if action == "project-edit":
+            print("Proyecto: " + args.alias)
+            print("Autorizar: " + (", ".join(args.add) or "ninguna"))
+            print("Revocar: " + (", ".join(args.remove) or "ninguna"))
+            print("Notificaciones: " + args.notifications)
+        if action == "register":
+            if any(value is not None for value in (args.alias, args.repository, args.repository_id)):
+                if not args.alias or not args.repository or not args.repository_id:
+                    raise ValueError("INVALID_PROJECT_BINDING")
+                alias, repository = args.alias, args.repository
+            else:
+                alias, repository, _ = read_project_binding(args.config)
+            print("Repositorio: " + repository + " → " + alias)
+            print("Capacidades: " + (", ".join(args.groups) or "ninguna adicional"))
+            if args.notifications:
+                print("Notificaciones: autorizar destinatario interno.")
+        if input(descriptions.get(action, "Aplicar el cambio seleccionado") + " [sí/N]: ").strip().casefold() not in {"sí", "si"}:
             print("Cancelado.")
             raise SystemExit(2)
         enabled = getattr(args, "mode", "") == "enable"
@@ -1184,10 +1619,36 @@ def main():
             service_operation(root, args.operation)
             print("Estado del servicio verificado.")
             return
+        if action in {"installation-set", "project-edit"}:
+            outcomes = (apply_installation(root, args.selected, args.expected, start=args.start)
+                        if action == "installation-set" else
+                        edit_project(root, args.alias, args.add, args.remove, args.retain, args.expected,
+                                     notifications=args.notifications, expected_count=args.expected_count))
+            for name, outcome in outcomes.items():
+                print(f"{name}  {outcome}")
+            if any("pendiente" in outcome for outcome in outcomes.values()):
+                raise SystemExit(1)
+            return
         if action == "installation":
             changed = installation(root, args.capability, enabled)
         elif action == "register":
+            if args.alias is not None:
+                prepare_project_config(root, args.config, args.alias, args.repository, args.repository_id)
+            alias, _, _ = read_project_binding(args.config)
             changed, _ = update_runtime(root, config=args.config)
+            if changed:
+                outcomes = enable_selected(root, alias, args.groups)
+                if args.notifications:
+                    try:
+                        outcomes["notifications"] = enable_notifications(root, alias)
+                    except OPERATION_ERRORS as exc:
+                        outcomes["notifications"] = "pendiente · " + category(exc)
+                for name, outcome in outcomes.items():
+                    print(f"{name}  {outcome}")
+                if any("pendiente" in outcome for outcome in outcomes.values()):
+                    raise SystemExit(1)
+            elif args.groups or args.notifications:
+                raise PermissionError("REGISTERED_PROJECT_USE_PERMISSIONS")
         elif action == "unregister":
             changed, _ = update_runtime(root, revoke=args.alias)
         elif action == "project":
@@ -1210,7 +1671,7 @@ def main():
         elif action == "codex-toolchain":
             changed = configure_codex_toolchain(root)
         elif action == "infisical-project":
-            apply_infisical(root, args.alias, create=args.operation == "create")
+            apply_infisical(root, args.alias, create=args.operation == "create", environment=args.environment)
             return
         else:
             changed = configure_infisical(root)

@@ -179,7 +179,8 @@ class EnrollmentCloud(Cloud):
 
         project = {"id": id_for("project"), "orgId": ORG, "type": "secret-manager",
                    "slug": new["slug"], "name": new["name"], "description": creation_description(new),
-                   "environments": [{"slug": "dev", "id": id_for("dev")}], "root": id_for("root")}
+                   "environments": [{"slug": env, "id": id_for(env)} for env in ("dev", "staging", "prod")],
+                   "root": id_for("root")}
         self.projects[new["slug"]] = project
         return project
 
@@ -219,24 +220,29 @@ class EnrollmentCloud(Cloud):
             self.calls.append((method, path, params, None))
             scope = params if method == "GET" else payload
             project = projects_by_id[scope["projectId"]]
-            assert scope["environment"] == "dev"
+            environment = scope["environment"]
+            env_id = next(env["id"] for env in project["environments"] if env["slug"] == environment)
+            def folder_key(path):
+                return (project["id"], path) if environment == "dev" else (project["id"], environment, path)
             parent = scope["path"]
             assert method in ("GET", "POST")
             self.folder_requests.append((method, project["id"], parent, scope.get("name")))
             if method == "GET":
                 assert set(params) == {"projectId", "environment", "path", "recursive"}
                 assert params["recursive"] == "false"
-                return httpx.Response(200, json={"folders": [entry for (pid, path), entry in self.folders.items()
-                    if pid == project["id"] and path.rsplit("/", 1)[0] == parent.rstrip("/")]})
+                return httpx.Response(200, json={"folders": [entry for key, entry in self.folders.items()
+                    if key[0] == project["id"] and (len(key) == 2 and environment == "dev" or
+                        len(key) == 3 and key[1] == environment)
+                    and key[-1].rsplit("/", 1)[0] == parent.rstrip("/")]})
             assert set(payload) == {"projectId", "environment", "path", "name"}
             target = parent.rstrip("/") + "/" + payload["name"]
             if target == self.denied_folder:
                 return httpx.Response(403, json={"message": PRIVATE})
-            key = project["id"], target
+            key = folder_key(target)
             assert key not in self.folders
-            parent_id = project["root"] if parent == "/" else self.folders[project["id"], parent]["id"]
-            folder = {"id": str(uuid.uuid5(uuid.UUID(project["id"]), target)), "name": payload["name"],
-                      "envId": project["environments"][0]["id"], "parentId": parent_id, "isReserved": False}
+            parent_id = project["root"] if parent == "/" else self.folders[folder_key(parent)]["id"]
+            folder = {"id": str(uuid.uuid5(uuid.UUID(project["id"]), environment + target)), "name": payload["name"],
+                      "envId": env_id, "parentId": parent_id, "isReserved": False}
             self.folders[key] = folder
             if target == self.lost_folder_reply:
                 self.lost_folder_reply = None
@@ -335,6 +341,50 @@ class InfisicalTests(unittest.TestCase):
         self.assertTrue(all(params["viewSecretValue"] == "false" for method, path, params, _ in self.cloud.calls
                             if method == "GET" and path == "/api/v4/secrets"))
         self.assertEqual(bindings.job_values("beta", "expo-test", lambda: True), {})
+
+    def test_explicit_multi_environment_and_same_scope_expansion(self):
+        from project_os_bridge.infisical import PROJECT_ENROLLMENT, environment_scopes
+        original, load = self.enrollment_bindings()
+        scope = self.scope(17, "flutter-test")
+        legacy = load()
+        legacy.create("alpha", lambda: None, scope=scope)
+        legacy.enroll("alpha", lambda: None, scope=scope)
+        old = legacy.read()["alpha"]
+        self.assertEqual(old["environment"], "dev")
+        # Explicit owner-local policy extension; never migrate another binding.
+        policy = {**enrollment_policy(), "repository_id": 17}
+        policy.pop("environment")
+        write_private(self.root / BINDINGS, {**legacy.read(), PROJECT_ENROLLMENT: {"alpha": policy}})
+        bindings = load()
+        both = self.scope(17, "flutter-test", "expo-test")
+        bindings.create("alpha", lambda: None, scope=both, environment="dev")
+        bindings.enroll("alpha", lambda: None, scope=both, environment="dev")
+        dev = bindings.read()["alpha"]
+        self.assertEqual(dev["profiles"], {"flutter-test": [], "expo-test": []})
+        self.assertEqual(dev["public_path"], old["public_path"])
+        bindings.create("alpha", lambda: None, scope=scope, environment="staging")
+        bindings.enroll("alpha", lambda: None, scope=scope, environment="staging")
+        saved = bindings.read()["alpha"]
+        self.assertEqual(set(saved["environments"]), {"dev", "staging"})
+        self.assertEqual(environment_scopes(saved)["dev"], dev)
+        self.assertEqual(saved["project_id"], old["project_id"])
+        self.assertEqual(bindings.read()["demo"], original["demo"])
+        self.assertEqual(bindings.job_values("alpha", "flutter-test", lambda: True, environment="staging"), {})
+        with self.assertRaisesRegex(InfisicalError, "ENVIRONMENT_REQUIRED"):
+            bindings.inspect("alpha", lambda: None)
+        with self.assertRaisesRegex(InfisicalError, "PROFILE_UNAVAILABLE"):
+            bindings.job_values("alpha", "expo-test", lambda: True, environment="staging")
+        with self.assertRaisesRegex(InfisicalError, "PRODUCTION_CREATE_DENIED"):
+            bindings.create("alpha", lambda: None, scope=scope, environment="prod")
+        self.assertEqual(self.cloud.methods("POST", PROJECTS), 1)
+        backend = WorkspaceWSL({"alpha:flutter-test": {"PATH": "/usr/bin:/bin"},
+                                "alpha:expo-test": {"PATH": "/usr/bin:/bin"}}, infisical=bindings)
+        contexts = backend.dispatch_contexts()
+        self.assertEqual(set(contexts), {"alpha:flutter-test:dev", "alpha:flutter-test:staging", "alpha:expo-test:dev"})
+        self.assertNotEqual(contexts["alpha:flutter-test:dev"], contexts["alpha:flutter-test:staging"])
+        prior = backend.binding("flutter-test", "alpha", "dev")
+        write_private(self.root / "infisical-identities/reader.json", {"clientId": "reader", "clientSecret": "fixture-rotated"})
+        self.assertNotEqual(prior, backend.binding("flutter-test", "alpha", "dev"))
 
     def test_declined_folder_and_reader_resume_without_activating_or_duplicating(self):
         original, load = self.enrollment_bindings()

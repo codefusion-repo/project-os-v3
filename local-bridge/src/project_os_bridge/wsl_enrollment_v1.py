@@ -167,8 +167,20 @@ def infisical_status(admin, actor, project, check):
             admin.policy.require(actor, READ, project)
 
         try:
-            bindings.inspect(project, reader_check, names=False)
-            result["verified"] = True
+            from .infisical import environment_scopes
+            scopes = environment_scopes(data[project])
+            if "environments" not in data[project]:
+                bindings.inspect(project, reader_check, names=False)
+                result["verified"] = True
+            else:
+                result["environments"] = {}
+                for environment in sorted(scopes):
+                    try:
+                        bindings.inspect(project, reader_check, names=False, environment=environment)
+                        result["environments"][environment] = "verified"
+                    except InfisicalError as exc:
+                        result["environments"][environment] = exc.code
+                result["verified"] = all(value == "verified" for value in result["environments"].values())
         except PermissionError:
             check()
             result["reason"] = "INFISICAL_READ_DENIED"
@@ -248,7 +260,7 @@ def local_targets(admin, project, plan, *, required=None):
     return result
 
 
-def enroll_infisical(admin, actor, project, check, record):
+def enroll_infisical(admin, actor, project, check, record, *, environment=None):
     bindings = admin.policy.infisical
     if bindings is None:
         raise EnrollmentBlocked("INFISICAL_CONFIG_UNAVAILABLE")
@@ -261,7 +273,7 @@ def enroll_infisical(admin, actor, project, check, record):
         return admin.policy.enrollment_scope(actor, project, eligible, verify=verify)
 
     try:
-        bindings.enroll(project, enroll_check, scope=scope,
+        bindings.enroll(project, enroll_check, scope=scope, environment=environment,
                         mark=lambda binding, state: record("infisical_binding", binding, state))
     except InfisicalError as exc:
         raise EnrollmentBlocked(exc.code) from None
@@ -289,6 +301,11 @@ def apply_enrollment(admin, actor, project, plan, check, steps, record, journal,
         for name in protected.keys() - journal.keys():
             record(name, live[name], "protected")
         journal = protected | journal
+
+        def track(name, value, state):
+            record(name, value, state)
+            journal[name] = {"digest": fingerprint([target, value]), "state": state}
+
         if not git_status()["verified"]:
             raise EnrollmentBlocked("GIT_UNAVAILABLE_OPERATOR_REQUIRED")
         steps["git"] = "verified"
@@ -307,11 +324,15 @@ def apply_enrollment(admin, actor, project, plan, check, steps, record, journal,
 
         def current():
             check()
-            if admin.require(actor, project, script=True, enroll_infisical="infisical" in plan) != plan:
+            if admin.require(actor, project, script=True, enroll_infisical="infisical" in plan,
+                             environment=plan.get("infisical", {}).get("environment")) != plan:
                 raise PermissionError("DENIED")
+            for name, value in local_targets(admin, project, plan).items():
+                guard(name, value)
 
         current()
         steps["grants"] = "present"
         if "infisical" in plan:
-            steps["infisical"] = enroll_infisical(admin, actor, project, current, record)
+            steps["infisical"] = enroll_infisical(admin, actor, project, current, track,
+                                                  environment=plan["infisical"].get("environment"))
         current()

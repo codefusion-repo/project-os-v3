@@ -143,3 +143,56 @@ def redact_delivery(result):
             if key in payload:
                 payload[key] = {"state": payload[key].get("state")}
     return result
+
+
+def browser_authority(verifier):
+    """Observation only: tie a receipt to the current local authorization marker."""
+    import hashlib
+    import json
+    from .workos_auth import private_file
+    from .github_operational import read_runtime
+    if not verifier.enabled():
+        raise PermissionError("BROWSER_NOT_AUTHORIZED")
+    marker = private_file(verifier.state_dir / "allow-authenticated-probe")
+    runtime = read_runtime(verifier.state_dir.parent / "service/runtime.json")
+    instance = hashlib.sha256(json.dumps(
+        [verifier.issuer, verifier.resource, verifier.subject, verifier.client_id,
+         runtime["tunnel"], runtime["tunnel_id"]], sort_keys=True,
+        separators=(",", ":")).encode()).hexdigest()
+    return [marker.st_dev, marker.st_ino, marker.st_ctime_ns, instance]
+
+
+def record_browser_connection(verifier):
+    import os
+    from .maintenance import save
+    invocation = os.environ.get("INVOCATION_ID", "")
+    if not re.fullmatch(r"[0-9a-f]{32}", invocation):
+        return
+    authority = browser_authority(verifier)
+    if authority != browser_authority(verifier):
+        return
+    save(verifier.state_dir / "browser-observation.json", {
+        "invocation": invocation, "authority": authority,
+        "at": datetime.now(timezone.utc).isoformat()})
+
+
+def browser_connection(verifier):
+    import json
+    from .maintenance import private_bytes
+    from .lifecycle import systemctl, UNIT
+    try:
+        authority = browser_authority(verifier)
+        data = json.loads(private_bytes(verifier.state_dir / "browser-observation.json", 1024))
+        active = systemctl("show", "--property=ActiveState", "--value", UNIT, timeout=5)
+        observed = systemctl("show", "--property=InvocationID", "--value", UNIT, timeout=5)
+        if (active.returncode or active.stdout.strip() != "active"
+                or observed.returncode or not re.fullmatch(r"[0-9a-f]{32}", observed.stdout.strip())
+                or data["invocation"] != observed.stdout.strip() or data["authority"] != authority
+                or authority != browser_authority(verifier)):
+            return None
+        stamp = utc_stamp(data["at"])
+        if datetime.fromisoformat(stamp) > datetime.now(timezone.utc):
+            return None
+        return stamp
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return None

@@ -531,7 +531,7 @@ Aplica la metodología y el workflow pertinentes junto con las reglas técnicas 
 """
 
 
-def adopt_checkout(root, central, revision):
+def adopt_checkout(root, central, revision, *, preview=False):
     """Prepare a minimal reviewable local diff, preserving the repo's own rules."""
     import tempfile
 
@@ -567,6 +567,8 @@ def adopt_checkout(root, central, revision):
                 continue
             updated = content.rstrip("\n") + ("\n" if content else "") + "/.project-os/\n"
         changes.append((target, original, mode, updated))
+    if preview:
+        return [target.name for target, _, _, _ in changes]
     for target, original, mode, updated in changes:
         with tempfile.NamedTemporaryFile(dir=root, prefix=".project-os-adopt-", delete=False) as stream:
             pending = Path(stream.name)

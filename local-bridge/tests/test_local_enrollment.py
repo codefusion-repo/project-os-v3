@@ -14,6 +14,74 @@ from project_os_bridge.notifications import validate_config
 
 
 class EnrollmentTests(unittest.TestCase):
+    def test_grouped_installation_preserves_explicit_omissions_and_independent_success(self):
+        from unittest.mock import Mock
+        selected = set(enrollment.INSTALLATION_FLAGS)
+        actual = set()
+        def apply(root, name, enabled, *, expected):
+            self.assertEqual(set(expected), actual)
+            if name == "admin":
+                raise PermissionError("WSL_UNAVAILABLE")
+            if enabled:
+                actual.add(name)
+            else:
+                actual.remove(name)
+        with patch.object(enrollment, "installation_selection", side_effect=lambda root: set(actual)), \
+             patch.object(enrollment, "installation", side_effect=apply) as write, \
+             patch.object(enrollment, "require_https"), \
+             patch.object(enrollment, "service_operation") as service:
+            outcomes = enrollment.apply_installation(Path("/fixture"), selected, set(), start=True)
+            service.assert_called_once_with(Path("/fixture"), "start")
+            self.assertEqual(actual, selected - {"admin"})
+            self.assertIn("pendiente", outcomes["admin"])
+            write.reset_mock()
+            enrollment.apply_installation(Path("/fixture"), actual, actual)
+            write.assert_not_called()
+            enrollment.apply_installation(Path("/fixture"), actual - {"github"}, actual)
+            self.assertNotIn("github", actual)
+            with self.assertRaisesRegex(PermissionError, "INSTALLATION_PERMISSIONS_CHANGED"):
+                enrollment.apply_installation(Path("/fixture"), selected, selected)
+
+    def test_static_project_profiles_do_not_execute_manifest_code(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "package.json").write_text(json.dumps({"dependencies": {"expo": "fixture"},
+                                                         "scripts": {"test": "fixture"}}))
+            (root / "package-lock.json").touch()
+            enrollment.profile_requirements(root, "expo-test")
+            with self.assertRaisesRegex(ValueError, "EXPO_SCRIPT_REQUIRED"):
+                enrollment.profile_requirements(root, "expo-typecheck")
+            with self.assertRaisesRegex(ValueError, "PROFILE_INPUT_MISSING"):
+                enrollment.profile_requirements(root, "flutter-test")
+            (root / "pubspec.yaml").write_text("dependencies:\n  flutter:\n    sdk: flutter\n")
+            (root / "pubspec.lock").touch()
+            enrollment.profile_requirements(root, "flutter-test")
+            (root / "app.json").write_text(json.dumps({"expo": {"android": {"package": "org.example.qa"}}}))
+            self.assertEqual(enrollment.qa_metadata(root, "expo-apk-qa"), ("org.example.qa", "managed-expo"))
+
+    def test_explicit_infisical_extension_keeps_previous_binding_and_paths(self):
+        from project_os_bridge.infisical import BINDINGS, ENROLLMENT, PROJECT_ENROLLMENT, CONNECTION_FIELDS
+        from test_infisical import config, write_private
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            prior = {**config(), "repository_id": 17, "writer": "reader"}
+            connection = {key: prior[key] for key in CONNECTION_FIELDS}
+            write_private(state / BINDINGS, {ENROLLMENT: connection, "alpha": prior})
+            enrollment.select_infisical_scope(state, "alpha", 17, {"expo-test"})
+            data = json.loads((state / BINDINGS).read_text())
+            policy = data[PROJECT_ENROLLMENT]["alpha"]
+            self.assertEqual(policy["environment"], "dev")
+            self.assertEqual(policy["private_path"], "/test")
+            self.assertEqual(data["alpha"], prior)
+            enrollment.select_infisical_scope(state, "alpha", 17, {"expo-test", "flutter-test"},
+                                               environment="staging", allow_write=True)
+            data = json.loads((state / BINDINGS).read_text())
+            self.assertNotIn("environment", data[PROJECT_ENROLLMENT]["alpha"])
+            self.assertEqual(data[PROJECT_ENROLLMENT]["alpha"]["public_path"], "/public")
+            self.assertEqual(data["alpha"], prior)
+            with self.assertRaises(PermissionError):
+                enrollment.select_infisical_scope(state, "alpha", 19, {"expo-test"}, environment="prod")
+
     def test_bridge_edit_refuses_active_service_before_prompt(self):
         from project_os_bridge import maintenance
         from unittest.mock import Mock
@@ -248,13 +316,13 @@ class EnrollmentTests(unittest.TestCase):
                 raise ValueError("DRIVE_ENROLLMENT_PENDING")
             return True
         with patch.object(enrollment, "project_change", side_effect=apply), patch.object(
-                enrollment, "apply_infisical", side_effect=ValueError("INFISICAL_NOT_FOUND")) as infisical:
+                enrollment, "prepare_infisical_scope", side_effect=ValueError("INFISICAL_NOT_FOUND")) as infisical:
             results = enrollment.enable_selected(root, "a", ["drive-delivery", "infisical-enroll", "expo-test"])
         self.assertEqual(calls, ["expo-test", "drive-delivery", "infisical-enroll"])
         self.assertEqual(results["expo-test"], "guardado")
         self.assertIn("DRIVE_ENROLLMENT_PENDING", results["drive-delivery"])
         self.assertIn("grant guardado", results["infisical-enroll"])
-        infisical.assert_called_once_with(root, "a", create=False)
+        infisical.assert_called_once_with(root, "a")
 
     def test_read_only_handle_uses_real_rows_and_never_initializes_a_database(self):
         with tempfile.TemporaryDirectory() as path:

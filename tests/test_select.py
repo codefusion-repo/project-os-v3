@@ -496,6 +496,8 @@ class AdministrationTerminal(unittest.TestCase):
             try:
                 wait_for(b"Completar")
                 os.write(master, b"\r")
+                wait_for(b"Autoridad de")
+                os.write(master, b" \r")
                 wait_for(b"EXECUTOR_BROWSER")
                 wait_for(b"Cancelado.")
                 os.write(master, b"\r")
@@ -643,8 +645,8 @@ class AdministrationTerminal(unittest.TestCase):
                     "f.query=f.action=forbidden\n"
                     "assert not f.update()\nprint('UPDATE_RETURNED')\n", [
                     ("Buscar actualizaciones", b"\r"),
-                    ("Actualización disponible", b"\r"),
-                    ("La consulta", b"\r"),
+                    ("Actualización disponible", b"\x1b[6~\r"),
+                    ("La consulta", b"\x1b[6~\r"),
                     ("Buscar actualizaciones", b"\x1b"),
                     ("UPDATE_RETURNED", b""),
                 ])
@@ -667,7 +669,7 @@ class AdministrationTerminal(unittest.TestCase):
                     ("SUCCEEDED", b"\r"),
                     ("Evidencia de Job", b"\r"),
                     ("SUCCEEDED", b"\x0e\r"),
-                    ("No se pudo leer", b"\r"),
+                    ("No se pudo leer", b"\x1b[6~\r"),
                     ("MONITOR_RETURNED", b""),
                 ])
 
@@ -679,16 +681,17 @@ class AdministrationTerminal(unittest.TestCase):
                     "state={'prepared':True,'service':{'active':'active','pending_job':False},'local_https':'Verificado','consent':{'browser':False}}\n"
                     "f.status=lambda:state\np.bridge_runtime=lambda *a:sys.executable\n"
                     "calls=[]\ndef consent(*args):\n"
-                    "    calls.append(args[-3:])\n"
+                    "    calls.append(args[2:])\n"
                     "    if input('CONFIRMACION LOCAL: ')!='si': return 2\n"
-                    "    state['consent']['browser']=True\n"
+                    "    state['consent'].update(dict.fromkeys(('admin','browser','diagnostics','github','maintenance'),True))\n"
                     "    return 0\n"
                     "p.bridge_action=consent\n"
-                    "assert f.complete_browser()\n"
-                    "assert calls==[('installation','browser','enable')]\nprint('BROWSER_RETURNED')\n", [
+                    "assert f.complete_browser(initial=True)\n"
+                    "assert calls==[('installation-set','--selected','admin','browser','diagnostics','github','maintenance','--expected')]\nprint('BROWSER_RETURNED')\n", [
+                    ("Autoridad de", b"\r"),
                     ("CONFIRMACION LOCAL:", b"si\r"),
                     ("Operación confirmada", b"\r"),
-                    ("Acceso Browser autorizado", b"\r"),
+                    ("Acceso Browser autorizado", b"\x1b[6~\r"),
                     ("BROWSER_RETURNED", b""),
                 ])
 
@@ -750,12 +753,12 @@ class AdministrationTerminal(unittest.TestCase):
                 del data[:data.index(marker) + len(marker)]
             try:
                 wait_for(b"Scope 0")
-                # Enter on scope is navigation, not approval.
+                # Enter on instructions is inert, not navigation or approval.
                 os.write(master, b"\r")
                 os.write(master, b"\x1b[6~")
                 wait_for(b"Cancel")
-                os.write(master, b"\x1b[5~")
-                wait_for(b"Scope 0")
+                os.write(master, b"\x1b[5~\r")
+                # Enter must remain inert after returning to instructions.
                 os.write(master, b"\x1b[6~\r")
                 wait_for(b"RESULT: False")
                 self.assertEqual(proc.wait(timeout=8), 0)

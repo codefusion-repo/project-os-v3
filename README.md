@@ -32,7 +32,7 @@ La TUI guía la configuración inicial y la administración posterior. Elige ún
 
 ## Integraciones
 
-Git y GitHub (CLI y SSH), Codex, Local Bridge, Infisical, Resend, Google Drive, Supabase, Vercel y ADB. La TUI guía la configuración y el enrolamiento de las integraciones elegidas. En ChatGPT utiliza el conector **GitHub** para operar el repositorio, **Project OS Local Bridge OAuth** para contexto y operaciones locales tipadas, e **Infisical Skills** cuando trabajes con Infisical. Los conectores no transfieren permisos entre sí. La disponibilidad depende de configuración, autenticación y permisos efectivos; algunas capacidades tienen aceptación operativa pendiente.
+Git y GitHub (sesión CLI HTTPS compartida con Bridge), Codex, Local Bridge, Infisical, Resend, Google Drive, Supabase, Vercel y ADB. La TUI guía la configuración y el enrolamiento de las integraciones elegidas. El alta inicial propone las cinco capacidades de instalación y las capacidades aplicables al proyecto en selecciones agrupadas; el operador puede desmarcarlas antes de confirmar. La edición posterior conserva la selección vigente, incluidas las revocaciones. Las capacidades propuestas no acreditan autorización del proveedor. En ChatGPT utiliza el conector **GitHub** para operar el repositorio, **Project OS Local Bridge OAuth** para contexto y operaciones locales tipadas, e **Infisical Skills** cuando trabajes con Infisical. Los conectores no transfieren permisos entre sí. La disponibilidad depende de configuración, autenticación y permisos efectivos; algunas capacidades tienen aceptación operativa pendiente.
 
 ## Roadmap
 

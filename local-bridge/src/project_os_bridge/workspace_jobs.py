@@ -272,7 +272,7 @@ def load_supervised_workspace_backend(policy, *, project=None, profile=None):
             entry = data.get(alias, {}).get(name, {})
             if name in QA_PROFILES and entry.get("repository_id") != resource["repository_id"]:
                 continue
-            if bindings is not None and bindings.profile_digest(alias, name) is not None:
+            if bindings is not None and bindings.has_profile(alias, name):
                 try:
                     bindings.check_binding(alias)
                 except (ValueError, PermissionError):
@@ -308,7 +308,7 @@ def execution_snapshot(policy, project, profile):
 
 def require_execution_binding(backend, request):
     route = backend.route(request["profile"], request["project"])
-    identity, enrolled = backend.configuration(route)
+    identity, enrolled = backend.configuration(route, request.get("environment"))
     plan = backend.qa_plans.get(route)
     signer = backend.qa_signers.get(route)
     if (request.get("execution_id") != identity or request.get("context_id") != identity
@@ -364,6 +364,7 @@ def direct_operation(policy, principal, request, request_key):
                  "cwd": relative} for argv, relative in steps]
     return {"operation_sha256": digest, "project": project, "expected_sha": request["expected_sha"],
             "profile": profile, "request_key": request_key, "commands": commands,
+            **({"environment": request["environment"]} if "environment" in request else {}),
             "configuration_bound": plan is not None or enrolled,
             **({"infisical_at_execution": True} if enrolled else {}),
             "saved_changes": "changes" in request,
@@ -383,6 +384,10 @@ def authorize_request(policy, principal, request, *, execute=False, request_key=
             fields.add("qa_plan_sha256")
             if "qa_signer_sha256" in request or type(policy) is SupervisedWorkspacePolicy:
                 fields.add("qa_signer_sha256")
+    if isinstance(request, dict) and "environment" in request:
+        if not execute or request["environment"] not in ("dev", "staging", "prod"):
+            raise ValueError("INVALID_INFISICAL_ENVIRONMENT")
+        fields.add("environment")
     if isinstance(request, dict) and "operation_sha256" in request:
         fields.add("operation_sha256")
     if isinstance(request, dict) and "codex_task" in request:
@@ -442,6 +447,8 @@ def authorize_request(policy, principal, request, *, execute=False, request_key=
         policy.require(principal, "workspace_execute", project)
         if type(policy) is SupervisedWorkspacePolicy:
             _, enrolled = require_execution_binding(execution_snapshot(policy, project, request["profile"]), request)
+            if "environment" in request and not enrolled:
+                raise PermissionError("INFISICAL_PROFILE_UNAVAILABLE")
             if enrolled and require_operation:
                 policy.require(principal, INFISICAL_USE, project)
     for op in ("workspace_prepare", "workspace_materialize", request["profile"]):
@@ -614,7 +621,7 @@ def workspace_git_fetch(jobs, principal, project, expected_sha, *, authorize=lam
                 "sha_present": after_present, "repository_id": entry["repository_id"]}
 
 
-def submit_workspace(jobs, principal, project, expected_sha, profile, request_key, *, authorize=lambda: None, backend=None, changes=None, delivery_target=None, codex_task=None, preview=False, operation_sha256=None):
+def submit_workspace(jobs, principal, project, expected_sha, profile, request_key, *, authorize=lambda: None, backend=None, changes=None, delivery_target=None, codex_task=None, preview=False, operation_sha256=None, environment=None):
     if type(jobs.policy) is SupervisedWorkspacePolicy:
         project = jobs.policy.canonical_project(project)
     if (profile == CODEX_PROFILE) != (codex_task is not None):
@@ -629,7 +636,7 @@ def submit_workspace(jobs, principal, project, expected_sha, profile, request_ke
         from .execution import WorkspaceWSL
         if type(backend) is not WorkspaceWSL:
             raise ValueError("DIRECT_WSL_BACKEND_REQUIRED")
-        execution_id, context_id = backend.binding(profile, project)
+        execution_id, context_id = backend.binding(profile, project, environment)
     else:
         context_id = None
     args = (runtime, jobs.policy, principal, project, expected_sha, profile)
@@ -642,6 +649,10 @@ def submit_workspace(jobs, principal, project, expected_sha, profile, request_ke
         jobs.policy.require(principal, "workspace_change", project)
         request["changes"] = normalize_changes(changes)
     execute = execution_id is not None
+    if environment is not None:
+        if not execute or backend.infisical is None:
+            raise ValueError("INFISICAL_PROFILE_UNAVAILABLE")
+        request["environment"] = environment
     if execute:
         request["execution_id"] = execution_id
         request["context_id"] = context_id

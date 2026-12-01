@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import fcntl
+import json
 import stat
 from contextlib import contextmanager
 from typing import Literal
@@ -28,7 +29,7 @@ from starlette.routing import Route
 from starlette.middleware.cors import CORSMiddleware
 from mcp.server.auth.routes import build_resource_metadata_url
 
-from .workos_auth import Verifier, SCOPE, load_config
+from .workos_auth import Verifier, SCOPE, load_config, auth_outcome, AuthOutcome
 from .core import Jobs, Policy
 from .worker import run_pending, WorkerBusy
 from .security import RequestGate, Audit
@@ -186,8 +187,11 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                 if principal() != actor or jobs.policy.current().get(alias) != ops:
                     raise PermissionError("DENIED")
                 routes = (backend.routes if backend is not None else ())
+                contexts = backend.dispatch_contexts() if backend is not None else {}
                 profiles = sorted(route.split(":", 1)[1] for route in routes
-                                  if USE in ops or not backend.configuration(route)[1])
+                                  if (not backend.profile_environments(route) and route in contexts)
+                                  or (USE in effective and any(
+                                      route + ":" + env in contexts for env in backend.profile_environments(route))))
                 result["workspace_project"] = {"project": alias, "admitted_grants": effective,
                                                "execution_profiles": profiles}
             if delivery is not None:
@@ -221,6 +225,15 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                               repository_access_basis="local_grant_not_upstream_check")
             if methodology_registered:
                 result["methodology_context_registered"] = True
+            observation = auth_outcome.get()
+            if (supervised_workspace and fixture_reader is None and observation is not None
+                    and observation.outcome == AuthOutcome.TOKEN_ACCEPTED
+                    and result["status"] == "ready" and principal() == actor):
+                from .observability import record_browser_connection
+                try:
+                    record_browser_connection(verifier)
+                except (OSError, ValueError, RuntimeError):
+                    pass  # Observation is not authority and cannot block health.
             return result
 
         return await asyncio.to_thread(collect)
@@ -289,7 +302,7 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                                       workspace_changes as read_workspace_changes,
                                       workspace_context as read_workspace_context)
 
-        async def submit_workspace_request(project, expected_sha, profile, request_key, *, execute, changes=None, pr=None, preview=False, operation_sha256=None):
+        async def submit_workspace_request(project, expected_sha, profile, request_key, *, execute, changes=None, pr=None, preview=False, operation_sha256=None, environment=None):
             actor = principal()
             token = get_access_token()
             canonical = None
@@ -320,7 +333,7 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                     job = submit_workspace(jobs, actor, canonical, expected_sha, profile,
                                            request_key, authorize=check,
                                            backend=backend if execute else None, changes=changes,
-                                           delivery_target=target, preview=preview, operation_sha256=operation_sha256)
+                                           delivery_target=target, preview=preview, operation_sha256=operation_sha256, environment=environment)
                     if preview:
                         check()
                         return job
@@ -350,12 +363,13 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                                                profile: StrictStr, request_key: StrictStr,
                                                changes: list[dict[str, StrictStr | None]] | None = None,
                                                pr: StrictInt | None = None,
-                                               operation_sha256: StrictStr | None = None) -> dict:
+                                               operation_sha256: StrictStr | None = None,
+                                               environment: Literal["dev", "staging", "prod"] | None = None) -> dict:
                 """Queue a registered profile. Operational APK QA requires the producing private PR;
                 successful build and signature automatically queue Drive delivery. No arbitrary commands."""
                 return await submit_workspace_request(project, expected_sha, profile, request_key,
                                                       execute=True, changes=changes, pr=pr,
-                                                      operation_sha256=operation_sha256)
+                                                      operation_sha256=operation_sha256, environment=environment)
 
         if supervised_workspace:
             from .infisical import CREATE, ENROLL, PUBLIC_PROFILES, READ, WRITE, InfisicalError
@@ -377,6 +391,8 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                         raise PermissionError("DENIED")
                     check_alias()
                     jobs.policy.require(actor, operation, canonical)
+                    if operation in {CREATE, ENROLL} and jobs.policy.current().get(canonical) != grants:
+                        raise PermissionError("DENIED")
                     if profile in PUBLIC_PROFILES:
                         jobs.policy.require(actor, profile, canonical)
                     if operation in {CREATE, ENROLL, WRITE}:
@@ -391,8 +407,9 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
 
                 def invoke():
                     try:
-                        nonlocal canonical, check_alias
+                        nonlocal canonical, check_alias, grants
                         canonical, check_alias = workspace_alias(project)
+                        grants = jobs.policy.current().get(canonical)
                         check()
                         bindings = jobs.policy.infisical
                         if bindings is None:
@@ -411,32 +428,35 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                         return denied
 
                 canonical = None
+                grants = None
                 check_alias = lambda: None
                 return await asyncio.to_thread(invoke)
 
             @mcp.tool(annotations=cloud_read)
-            async def infisical_context(project: StrictStr) -> dict:
+            async def infisical_context(project: StrictStr, environment: Literal["dev", "staging", "prod"] | None = None) -> dict:
                 """Verify the bound dev/QA project and environment and list variable names only."""
                 return await infisical_request(project, READ,
-                    lambda bindings, canonical, check, _: bindings.inspect(canonical, check))
+                    lambda bindings, canonical, check, _: bindings.inspect(canonical, check, environment=environment))
 
             @mcp.tool(annotations=cloud_write)
-            async def infisical_project(project: StrictStr, action: Literal["enroll", "create"]) -> dict:
+            async def infisical_project(project: StrictStr, action: Literal["enroll", "create"],
+                                        environment: Literal["dev", "staging", "prod"] | None = None) -> dict:
                 """Prepare a reserved dev/QA project and folders, or verify reader access and enroll it."""
                 operation = CREATE if action == "create" else ENROLL
 
                 def perform(bindings, canonical, check, scope):
                     request = bindings.create if action == "create" else bindings.enroll
-                    return request(canonical, check, scope=scope)
+                    return request(canonical, check, scope=scope, environment=environment)
 
                 return await infisical_request(project, operation, perform)
 
             @mcp.tool(annotations=cloud_write)
             async def infisical_set_public(project: StrictStr, name: StrictStr, value: StrictStr,
-                                           profile: StrictStr | None = None) -> dict:
+                                           profile: StrictStr | None = None,
+                                           environment: Literal["dev", "staging", "prod"] | None = None) -> dict:
                 """Set a legacy public variable, or create a new public name for an enrolled build profile."""
                 return await infisical_request(
-                    project, WRITE, lambda bindings, canonical, check, _: bindings.write_public(canonical, name, value, check, profile=profile),
+                    project, WRITE, lambda bindings, canonical, check, _: bindings.write_public(canonical, name, value, check, profile=profile, environment=environment),
                     profile=profile)
 
         if supervised_workspace:
@@ -547,10 +567,11 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
             async def preview_workspace_execute(project: StrictStr, expected_sha: StrictStr,
                                                 profile: StrictStr, request_key: StrictStr,
                                                 changes: list[dict[str, StrictStr | None]] | None = None,
-                                                pr: StrictInt | None = None) -> dict:
+                                                pr: StrictInt | None = None,
+                                                environment: Literal["dev", "staging", "prod"] | None = None) -> dict:
                 """Present exact registered command plan, impact and evidence; no Job or execution."""
                 return await submit_workspace_request(project, expected_sha, profile, request_key,
-                                                      execute=True, changes=changes, pr=pr, preview=True)
+                                                      execute=True, changes=changes, pr=pr, preview=True, environment=environment)
 
             @mcp.tool(annotations=write)
             async def submit_codex_job(project: StrictStr, expected_sha: StrictStr,
@@ -872,10 +893,11 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
         @mcp.tool(annotations=read)
         async def preview_remote_wsl(project: StrictStr, request_key: StrictStr,
                                      continue_from: StrictStr | None = None,
-                                     enroll_infisical: StrictBool = False) -> dict:
+                                     enroll_infisical: StrictBool = False,
+                                     environment: Literal["dev", "staging", "prod"] | None = None) -> dict:
             """Derive a preview from existing authority. No local plan or Job is created."""
             return await admin_call(lambda actor, _, __: admin.preview(
-                actor, project, request_key, continue_from, enroll_infisical=enroll_infisical))
+                actor, project, request_key, continue_from, enroll_infisical=enroll_infisical, environment=environment))
 
         @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
                                             idempotent_hint=True, open_world_hint=True))
@@ -883,7 +905,8 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                                     script_sha256: StrictStr, operation_sha256: StrictStr,
                                     request_key: StrictStr, ctx: Context,
                                     continue_from: StrictStr | None = None,
-                                    enroll_infisical: StrictBool = False) -> dict:
+                                    enroll_infisical: StrictBool = False,
+                                     environment: Literal["dev", "staging", "prod"] | None = None) -> dict:
             """Queue one authorized operation within existing grants. Same key returns the original Job."""
             params = ctx.request_context.params or {}
             arguments = params.get("arguments", {})
@@ -892,14 +915,25 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                 expected.add("continue_from")
             if "enroll_infisical" in arguments:
                 expected.add("enroll_infisical")
+            if environment is not None:
+                expected.add("environment")
             if set(arguments) != expected:
                 raise ToolError("INVALID_REMOTE_WSL_ARGUMENTS")
 
             def submit(actor, check, expires):
                 canonical = admin.resolve(actor, project)
-                request = admin.request(actor, canonical, request_key, continue_from, enroll_infisical=enroll_infisical)
+                with jobs.transaction() as conn:
+                    existing = conn.execute(
+                        "SELECT i.request FROM remote_wsl_inputs i JOIN jobs j ON j.id=i.job_id "
+                        "WHERE j.principal=? AND j.resource=? AND j.request_key=?",
+                        (actor, RESOURCE, request_key)).fetchone()
+                request = (json.loads(existing["request"]) if existing is not None else
+                           admin.request(actor, canonical, request_key, continue_from,
+                                         enroll_infisical=enroll_infisical, environment=environment))
                 if (script != SCRIPT or request["script_sha256"] != script_sha256
-                        or request["operation_sha256"] != operation_sha256):
+                        or request["operation_sha256"] != operation_sha256
+                        or request["project"] != canonical or request["enroll_infisical"] != enroll_infisical
+                        or request.get("continue_from") != continue_from or request.get("environment") != environment):
                     raise PermissionError("DENIED")
                 check()
                 ident = jobs.submit(actor, RESOURCE, WORKFLOW, request_key, admin=request, expires=expires)
