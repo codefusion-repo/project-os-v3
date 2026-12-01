@@ -643,6 +643,8 @@ def observe_jobs(root, *, job=None, filters=None):
         access(job)
         return details
     filters = dict(filters or {})
+    if filters.get("resource") is not None:
+        policy.require(actor, "read", filters["resource"])
     if filters.get("project") and supervised:
         filters["project"] = policy.canonical_project(filters["project"])
         if not policy.current().get(filters["project"]):

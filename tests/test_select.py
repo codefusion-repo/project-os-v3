@@ -544,6 +544,33 @@ class AdministrationTerminal(unittest.TestCase):
                 proc.wait(timeout=8)
             os.close(master)
 
+    def test_tui_welcome_opens_individual_provider_and_returns(self):
+        for dimensions in ((12, 40), (28, 90)):
+            with self.subTest(dimensions=dimensions), tempfile.TemporaryDirectory() as temp:
+                kit = install(Path(temp) / "kit")
+                self.terminal_flow(kit, temp, dimensions,
+                    "f.status=lambda:{}\nlocal.discover_projects=lambda *a,**k:[]\n"
+                    "p.activate_native_paths=lambda:None\np.native_detect=lambda *a,**k:'Instalado'\n"
+                    "p.probe=lambda *a,**k:(0,'fixture')\n"
+                    "calls=[]\nsetup=p.native_setup\n"
+                    "def provider(name,*a,**k):\n"
+                    "    calls.append(name)\n"
+                    "    print('PROVIDER_SELECTED',flush=True)\n"
+                    "    return setup(name,*a,**k)\n"
+                    "p.native_setup=provider\n"
+                    "assert f.run()==0\nassert calls==['Git']\nprint('WELCOME_RETURNED')\n", [
+                    ("Seleccionar herramientas", b"\r"),
+                    ("Git y GitHub", b"\r"),
+                    ("Configurar identidad Git", b"\r"),
+                    ("PROVIDER_SELECTED", b""),
+                    ("Instalado", b"\r"),
+                    ("Identidad verificada.", b"\r"),
+                    ("Configurar identidad Git", b"\x1b"),
+                    ("Git y GitHub", b"\x1b"),
+                    ("Configurar Local Bridge", b"\x1b"),
+                    ("WELCOME_RETURNED", b""),
+                ])
+
     def test_tui_discovery_empty_selection_stays_in_discovery(self):
         for dimensions in ((12, 40), (28, 90)):
             with self.subTest(dimensions=dimensions), tempfile.TemporaryDirectory() as temp:
