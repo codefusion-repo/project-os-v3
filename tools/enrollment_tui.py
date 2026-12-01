@@ -406,6 +406,8 @@ class Enrollment:
             options = [("configure", "Editar configuración" if configured else "Configurar")]
             if state not in {"Ausente", "Incompatible"}:
                 options.append(("verify", "Verificar conexión" if name != "ADB" else "Verificar dispositivos"))
+            if configured and provider.get("logout"):
+                options.append(("disconnect", "Desconectar"))
             options.append(("back", "Volver"))
             choice = self.ui.menu(name, options, descriptions=[state_row(name, state)], focus=focus)
             if choice in (None, "back"):
@@ -416,6 +418,9 @@ class Enrollment:
                     verified = bool(self.providers.native_setup(name, provider, self.ui, root=self.root, edit=configured))
                 elif choice == "verify":
                     verified = self.providers.native_verify(name, provider, self.ui, root=self.root)
+                elif choice == "disconnect":
+                    self.providers.native_disconnect(name, provider, self.ui, root=self.root)
+                    verified = False
             finally:
                 self.native_observations.pop(name, None)
 
@@ -426,6 +431,7 @@ class Enrollment:
             choice = self.ui.menu("Git y GitHub", [
                 ("configure", "Editar configuración" if states["GitHub CLI"] == "Sesión verificada" else "Configurar"),
                 ("verify", "Verificar conexión"),
+                *([("disconnect", "Desconectar")] if states["GitHub CLI"] == "Sesión verificada" else []),
                 ("back", "Volver")], descriptions=[state_row(name, states[name])
                     for name in ("Git", "GitHub CLI")], focus=focus)
             if choice in (None, "back"):
@@ -433,12 +439,19 @@ class Enrollment:
             focus = choice
             try:
                 if choice == "configure":
+                    # La identidad de autor puede editarse sin volver a autenticar.
+                    connected = states["GitHub CLI"] == "Sesión verificada"
+                    reconnect = not connected or self.ui.confirm("Sesión GitHub", [
+                        "Continuar para reconectar o cambiar cuenta; Omitir conserva la sesión actual.",
+                        "La edición del autor Git continúa con la sesión existente."])
                     if self.providers.native_setup("GitHub CLI", self.providers.NATIVE["GitHub CLI"], self.ui,
-                                                   root=self.root, edit=states["GitHub CLI"] == "Sesión verificada"):
+                                                   root=self.root, edit=connected, reconnect=reconnect):
                         self.providers.native_setup("Git", self.providers.NATIVE["Git"], self.ui, root=self.root, edit=True)
                 elif choice == "verify":
                     self.providers.native_verify("GitHub CLI", self.providers.NATIVE["GitHub CLI"], self.ui, root=self.root)
                     self.providers.native_verify("Git", self.providers.NATIVE["Git"], self.ui, root=self.root)
+                elif choice == "disconnect":
+                    self.providers.native_disconnect("GitHub CLI", self.providers.NATIVE["GitHub CLI"], self.ui, root=self.root)
             except (OSError, ValueError, RuntimeError, EOFError, KeyboardInterrupt):
                 self.ui.show("Git y GitHub", ["Operación pendiente. Revisa la sesión o la identidad y vuelve a editar."])
             finally:

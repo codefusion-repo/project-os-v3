@@ -14,6 +14,26 @@ from project_os_bridge.notifications import validate_config
 
 
 class EnrollmentTests(unittest.TestCase):
+    def test_bridge_edit_refuses_active_service_before_prompt(self):
+        from project_os_bridge import maintenance
+        from unittest.mock import Mock
+        @contextmanager
+        def lock(*_):
+            yield
+        controller = Mock()
+        controller.locked.side_effect = lock
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with (patch.object(enrollment, "prepared_unit", return_value=root / "unit"),
+                  patch.object(enrollment, "exclusive_lifecycle", lock),
+                  patch.object(enrollment, "require_no_installation"),
+                  patch.object(maintenance, "Maintenance", return_value=controller),
+                  patch.object(enrollment, "snapshot", return_value={"active": "active", "pending_job": False}),
+                  patch.object(enrollment, "infisical_field") as prompt):
+                with self.assertRaisesRegex(PermissionError, "STOP_BRIDGE_FIRST"):
+                    enrollment.edit_bridge(root)
+                prompt.assert_not_called()
+
     def test_group_selection_is_idempotent_and_revocation_is_scoped(self):
         current = {"infisical_read"}
         selected = ["git-read", "codex-implement"]

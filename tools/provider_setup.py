@@ -264,13 +264,14 @@ NATIVE = {
             "install": ("sudo", "apt-get", "install", "git")},
     "GitHub CLI": {"tool": "gh", "verify": ("gh", "auth", "status", "--hostname", "github.com"),
                    "login": ("gh", "auth", "login", "--hostname", "github.com", "--web", "--git-protocol", "https"),
+                   "logout": ("gh", "auth", "logout", "--hostname", "github.com"),
                    "install": ("sudo", "apt-get", "install", "gh")},
     "Codex": {"tool": "codex", "verify": ("codex", "login", "status"),
-              "login": ("codex", "login"), "package": "@openai/codex@0.172.0", "node_min": 16},
+              "login": ("codex", "login"), "logout": ("codex", "logout"), "package": "@openai/codex@0.172.0", "node_min": 16},
     "Supabase": {"tool": "supabase", "release": "supabase", "verify": ("supabase", "projects", "list"),
-                 "login": ("supabase", "login")},
+                 "login": ("supabase", "login"), "logout": ("supabase", "logout")},
     "Vercel": {"tool": "vercel", "verify": ("vercel", "whoami"),
-               "login": ("vercel", "login"), "package": "vercel@68.0.0", "node_min": 20},
+               "login": ("vercel", "login"), "logout": ("vercel", "logout"), "package": "vercel@68.0.0", "node_min": 20},
     "ADB": {"tool": "adb", "install": ("sudo", "apt-get", "install", "adb"),
             "help": "Inicia únicamente el emulador autorizado en Windows y utiliza el transporte ya configurado. La detección no concede acceso."},
 }
@@ -594,7 +595,28 @@ def native_verify(name, provider, ui, *, root, run=None):
     return ok
 
 
-def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shutil.which, edit=False):
+def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
+    run = run or (lambda args: probe(args, cwd=root))
+    launch = launch or (lambda args: execute(args, cwd=root))
+    command = provider.get("logout")
+    if not command:
+        return False
+    # Comprueba la capacidad de la versión instalada sin ejecutar la desconexión.
+    if run([*(command[:3] if name == "GitHub CLI" else command), "--help"])[0]:
+        ui.show(name, ["La versión instalada no confirma soporte para desconectar."])
+        return False
+    if not ui.confirm("Desconectar " + name, [
+            "Cierra la sesión nativa mediante el proveedor. Puede requerir iniciar sesión nuevamente.",
+            "No se eliminan proyectos ni se modifican permisos del Bridge."]):
+        return False
+    if launch(list(command)):
+        ui.show(name, ["Desconexión no confirmada. Comprueba el estado antes de reintentar."])
+        return False
+    ui.show(name, ["El comando de desconexión terminó. Verifica la sesión antes de operar."])
+    return True
+
+
+def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shutil.which, edit=False, reconnect=True):
     if run is None:
         run = lambda args: probe(args, cwd=root)
     if launch is None:
@@ -620,7 +642,8 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
         ui.show(name, ["Repara la versión en el PATH antes de autenticar."])
         return
     if name == "Git":
-        if edit or not all((valid_git_name(git_identity(run)[0]), valid_git_email(git_identity(run)[1]))):
+        current_name, current_email = git_identity(run)
+        if edit or not (valid_git_name(current_name) and valid_git_email(current_email)):
             return edit_git_identity(ui, run, launch)
         return native_verify(name, provider, ui, root=root, run=run)
     if name == "ADB":
@@ -628,12 +651,16 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
             return native_verify(name, provider, ui, root=root, run=run)
         return False
     verify = list(provider["verify"])
-    needs_login = edit or run(verify)[0] != 0
+    needs_login = (edit and reconnect) or run(verify)[0] != 0
     if needs_login:
         if not ui.confirm("Editar configuración" if edit else "Autenticar " + name,
                           ["Completa el consentimiento en la CLI o navegador oficial.",
-                           "La sesión nativa puede cambiar; verifica el resultado antes de operar."]):
+                           "La sesión nativa puede cambiar; el proveedor puede no conservarla si falla el proceso.",
+                           "No se garantiza rollback de la sesión nativa. Verifica el resultado antes de operar."]):
             return
+        if edit and run([*(provider["login"][:3] if name == "GitHub CLI" else provider["login"]), "--help"])[0]:
+            ui.show(name, ["La versión instalada no confirma el flujo de reconexión."])
+            return False
         if launch(list(provider["login"])):
             ui.show(name, ["Autenticación interrumpida o fallida."])
             return

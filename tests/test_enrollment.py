@@ -51,6 +51,21 @@ class Providers(unittest.TestCase):
                 self.assertIn("Autenticación verificada", str(ui.shown))
                 self.assertNotIn("sensitive vendor output", str(ui.shown))
 
+    def test_native_disconnect_requires_consent_and_supported_command(self):
+        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel"):
+            provider = setup.NATIVE[name]
+            launch = Mock(return_value=0)
+            with self.subTest(name=name):
+                self.assertFalse(setup.native_disconnect(name, provider, RecordingUI(False), root=ROOT,
+                    run=lambda _: (0, ""), launch=launch))
+                self.assertFalse(setup.native_disconnect(name, provider, RecordingUI(), root=ROOT,
+                    run=lambda _: (1, ""), launch=launch))
+                launch.assert_not_called()
+                self.assertTrue(setup.native_disconnect(name, provider, RecordingUI(), root=ROOT,
+                    run=lambda _: (0, ""), launch=launch))
+                launch.assert_called_once_with(list(provider["logout"]))
+        self.assertNotIn("logout", setup.NATIVE["ADB"])
+
     def test_native_auth_failure_is_reported_and_does_not_fabricate_verification(self):
         ui = RecordingUI()
         calls = []
