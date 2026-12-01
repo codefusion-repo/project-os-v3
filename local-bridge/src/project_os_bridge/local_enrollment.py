@@ -462,13 +462,19 @@ def configure_codex_toolchain(root):
         raw, data = raw_config(path, 65536, missing=True)
         current = default_toolchain(data, CODEX_PROFILE)
         if current is not None:
-            if shutil.which("codex", path=_environment(current)["PATH"]):
-                return False
-            raise ValueError("CONFIGURED_CODEX_TOOLCHAIN_UNAVAILABLE")
-        configured = any(CODEX_PROFILE in profiles for alias, profiles in data.items() if alias != "$toolchains")
-        if configured:
-            raise ValueError("CODEX_TOOLCHAIN_AMBIGUOUS")
-        toolchain = discover_toolchain(("codex",), root, android=False)
+            if not shutil.which("codex", path=_environment(current)["PATH"]):
+                raise ValueError("CONFIGURED_CODEX_TOOLCHAIN_UNAVAILABLE")
+            toolchain = dict(current)
+        else:
+            configured = any(CODEX_PROFILE in profiles for alias, profiles in data.items() if alias != "$toolchains")
+            if configured:
+                raise ValueError("CODEX_TOOLCHAIN_AMBIGUOUS")
+            toolchain = discover_toolchain(("codex",), root, android=False)
+        # Match the native CLI config/auth home selected by the operator.
+        if os.environ.get("CODEX_HOME"):
+            toolchain["CODEX_HOME"] = str(Path(os.environ["CODEX_HOME"]).expanduser().resolve())
+        else:
+            toolchain.pop("CODEX_HOME", None)
         _environment(toolchain)
         data.setdefault("$toolchains", {})[CODEX_PROFILE] = toolchain
         return write_private(path, raw, data)

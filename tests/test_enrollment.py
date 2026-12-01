@@ -150,12 +150,42 @@ class Providers(unittest.TestCase):
             provider = setup.NATIVE[name]
             ui = RecordingUI()
             with (self.subTest(name=name), patch.object(setup, "prepare_native_gh", return_value=True),
-                  patch.object(setup, "github_https_ready", return_value=True)):
+                  patch.object(setup, "github_https_ready", return_value=True),
+                  patch.object(setup, "configure_codex_permissions", return_value=False) as permissions):
                 setup.native_setup(name, provider, ui, root=ROOT, which=lambda _: "/usr/bin/tool",
                     run=lambda _: (0, "sensitive vendor output"),
                     launch=lambda _: self.fail("A working session must not be replaced."))
                 self.assertIn("Autenticación verificada", str(ui.shown))
                 self.assertNotIn("sensitive vendor output", str(ui.shown))
+                self.assertEqual(permissions.call_count, int(name == "Codex"))
+
+    def test_codex_permissions_native_batch_is_scoped_and_idempotent(self):
+        import copy
+        config = {"model": "custom-model", "default_permissions": "personal",
+                  "projects": {"/fixture/project": {"trust_level": "trusted"}},
+                  "permissions": {"personal": {"extends": ":workspace"}}}
+        before = copy.deepcopy(config)
+        calls = []
+        def rpc(method, params):
+            calls.append((method, params))
+            if method == "config/read":
+                return {"layers": [{"name": {"type": "user"}, "version": "v1",
+                                    "config": copy.deepcopy(config)}]}
+            self.assertEqual(method, "config/batchWrite")
+            self.assertEqual(params["expectedVersion"], "v1")
+            for edit in params["edits"]:
+                self.assertEqual(edit["mergeStrategy"], "replace")
+                name = edit["keyPath"].removeprefix("permissions.")
+                config["permissions"][name] = copy.deepcopy(edit["value"])
+            return {"status": "ok"}
+        self.assertTrue(setup.reconcile_codex_permissions(rpc))
+        self.assertFalse(setup.reconcile_codex_permissions(rpc))
+        self.assertEqual([m for m, _ in calls], ["config/read", "config/batchWrite", "config/read"])
+        for name, profile in setup.CODEX_PERMISSIONS.items():
+            self.assertTrue(config["permissions"][name]["network"]["enabled"])
+            self.assertTrue(profile["network"]["allow_local_binding"])
+            del config["permissions"][name]
+        self.assertEqual(config, before)
 
     def test_reused_github_session_repairs_only_https_helper_with_consent(self):
         provider = setup.NATIVE["GitHub CLI"]
@@ -255,7 +285,8 @@ class Providers(unittest.TestCase):
                 return 0
 
             with (patch.object(setup, "install_release", side_effect=release) as install,
-                  patch.dict(os.environ, {"PATH": "/usr/bin:/bin"})):
+                  patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}),
+                  patch.object(setup, "configure_codex_permissions", return_value=False)):
                 provider = setup.NATIVE["Codex"]
                 self.assertTrue(setup.native_setup("Codex", provider, ui, root=ROOT,
                                                  run=run, launch=launch, which=which))

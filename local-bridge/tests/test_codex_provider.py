@@ -367,10 +367,32 @@ class CodexProviderTests(unittest.TestCase):
                     ". GitHub issue #" + str(self.task["issue"]) +
                     ". Stay on the entry branch.\n\n" + self.task["prompt"],
                 )
-                expected = ["/fixture/codex", "--ask-for-approval", "never", "exec", "--json"]
+                expected = ["/fixture/codex", "--ask-for-approval", "never", "exec", "--json",
+                            "--config", 'default_permissions="project-os-implement"']
                 if selection:
                     expected += ["--model", "model-a", "--config", 'model_reasoning_effort="high"']
                 self.assertEqual(captured["argv"], expected + ["-"])
+
+    def test_review_selects_native_profile_without_branch_preparation(self):
+        from project_os_bridge.codex_provider import execute_turn
+        task = {**self.task, "operation": "review", "branch": "main"}
+        self.assertEqual(validate_task(task), task)
+        for change in ({"target_branch": "work/other"}, {"operation": "unknown"}):
+            with self.assertRaises(ValueError):
+                validate_task({**task, **change})
+        with patch("project_os_bridge.codex_provider._Child") as cls:
+            child = cls.return_value
+            child.event.side_effect = [{"type": "turn.completed"}, None]
+            child.process.wait.return_value = 0
+            child.stop.return_value = True
+            def capture(argv, root, env, *, stdin):
+                self.assertIn('default_permissions="project-os-review"', argv)
+                self.assertIn("Review only: preserve the checkout", stdin.read().decode())
+                return child
+            cls.side_effect = capture
+            result = execute_turn("codex", Path("/fixture"), {}, task,
+                                  self.request["expected_sha"], lambda: True)
+        self.assertEqual(result["exit_code"], 0)
 
     def test_completed_turn_on_unexpected_branch_releases_local_execution(self):
         task = {**self.task, "target_branch": "work/target"}

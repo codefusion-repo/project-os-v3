@@ -33,7 +33,7 @@ from .workos_auth import private_directory
 
 _TOOLCHAIN = frozenset({"PATH", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT",
                         "ANDROID_USER_HOME", "GRADLE_USER_HOME", "PUB_CACHE",
-                        "FLUTTER_ROOT", "npm_config_cache"})
+                        "FLUTTER_ROOT", "npm_config_cache", "CODEX_HOME"})
 
 
 def _environment(config):

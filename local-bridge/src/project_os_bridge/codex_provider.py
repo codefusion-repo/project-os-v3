@@ -19,6 +19,7 @@ from .github_context import SENSITIVE, _text
 from .methodology import git, SHA
 
 MODES = frozenset({"auto", "browser", "codex"})
+PERMISSION_PROFILES = {"implement": "project-os-implement", "review": "project-os-review"}
 CAPACITIES = frozenset({"available", "exhausted", "denied", "unknown", "unavailable"})
 LIMIT_TYPES = frozenset({"rate_limit_reached", "workspace_owner_credits_depleted",
                          "workspace_member_credits_depleted", "workspace_owner_usage_limit_reached",
@@ -37,13 +38,15 @@ def valid_branch(branch):
 
 def validate_task(task):
     if (not isinstance(task, dict) or not {"mode", "issue", "pr", "branch", "prompt"} <= set(task)
-            or set(task) - {"mode", "issue", "pr", "branch", "prompt", "target_branch", "target_base_sha", "model", "reasoning_effort"}
+            or set(task) - {"mode", "issue", "pr", "branch", "prompt", "target_branch", "target_base_sha", "model", "reasoning_effort", "operation"}
+            or task.get("operation", "implement") not in ("implement", "review")
+            or (task.get("operation") == "review" and ("target_branch" in task or "target_base_sha" in task))
             or task["mode"] not in {"auto", "codex"}
             or type(task["issue"]) is not int or not 0 < task["issue"] <= 2147483647
             or (task["pr"] is not None and
                 (type(task["pr"]) is not int or not 0 < task["pr"] <= 2147483647))
             or (not valid_branch(task["branch"])
-                and not (task["branch"] == "main" and valid_branch(task.get("target_branch"))))
+                and not (task["branch"] == "main" and (task.get("operation") == "review" or valid_branch(task.get("target_branch")))))
             or ("target_branch" in task and not valid_branch(task["target_branch"]))
             or ("target_base_sha" in task and ("target_branch" not in task
                 or task["target_branch"] == task["branch"]
@@ -351,7 +354,9 @@ def execute_turn(executable, root, env, task, expected_sha, enabled):
         "Work only in this existing checkout, entering on branch " + task["branch"] +
         " starting from " + expected_sha + ". GitHub issue #" + str(task["issue"]) +
         ("; PR #" + str(task["pr"]) if task["pr"] is not None else "") +
-        (". Prepare and finish on the explicitly authorized branch " + task["target_branch"] +
+        (". Review only: preserve the checkout, branch and remote state; use temporary files for tests, remove only your own temporaries and report findings"
+         if task.get("operation") == "review" else
+         ". Prepare and finish on the explicitly authorized branch " + task["target_branch"] +
          " based on commit " + task.get("target_base_sha", expected_sha) +
          ". Inspect Git state and create or reuse a compatible target yourself. "
          "Preserve existing work; never reset or overwrite a branch. "
@@ -366,7 +371,9 @@ def execute_turn(executable, root, env, task, expected_sha, enabled):
         with tempfile.TemporaryFile(mode="w+b") as prompt:
             prompt.write(task_text.encode("utf-8"))
             prompt.seek(0)
-            argv = [executable, "--ask-for-approval", "never", "exec", "--json"]
+            permission_profile = PERMISSION_PROFILES[task.get("operation", "implement")]
+            argv = [executable, "--ask-for-approval", "never", "exec", "--json",
+                    "--config", "default_permissions=" + json.dumps(permission_profile)]
             if task.get("model"):
                 argv += ["--model", task["model"]]
             if task.get("reasoning_effort"):
@@ -454,8 +461,10 @@ def run_codex(root, env, request, *, enabled):
     base = task.get("target_base_sha", before["head"])
     # The agent prepares the explicitly authorized target. The Bridge does not
     # inspect its existence or switch branches before dispatch.
-    if before["dirty"] and (before["branch"] == "main" or base != before["head"]):
+    if task.get("operation", "implement") == "implement" and before["dirty"] and (before["branch"] == "main" or base != before["head"]):
         return {**result, "executor": "blocked", "reason": "CODEX_ENTRY_DIRTY"}
+    result["operation"] = task.get("operation", "implement")
+    result["requested_permission_profile"] = PERMISSION_PROFILES[result["operation"]]
     result["requested_model"] = task.get("model")
     result["effective_model"] = None
     # execute_turn checks revocation again immediately before spawning.

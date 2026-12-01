@@ -4,11 +4,13 @@ import json
 import os
 import platform
 import re
+import selectors
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -776,6 +778,93 @@ def github_https_ready(run, which):
     return rc == 0 and len(values) == 2 and values[0] == "" and values[1] in expected
 
 
+# Native permission profiles, independent of project registration or trust.
+CODEX_PERMISSIONS = {
+    "project-os-implement": {
+        "extends": ":workspace",
+        "filesystem": {":workspace_roots": {
+            ".": "write", ".git": "write", ".git/hooks": "read",
+            ".git/config": "read", ".git/config.worktree": "read", ".codex": "read"}},
+        "network": {"enabled": True, "allow_local_binding": True},
+    },
+    "project-os-review": {
+        "extends": ":read-only",
+        "filesystem": {":tmpdir": "write", ":slash_tmp": "write"},
+        "network": {"enabled": True, "allow_local_binding": True},
+    },
+}
+
+
+def reconcile_codex_permissions(rpc):
+    """Use Codex's native config editor; do not parse or rewrite its TOML."""
+    config = rpc("config/read", {"includeLayers": True})
+    user = next(layer for layer in config["layers"] if layer["name"]["type"] == "user")
+    current = user["config"].get("permissions", {})
+    edits = [{"keyPath": "permissions." + name, "value": value, "mergeStrategy": "replace"}
+             for name, value in CODEX_PERMISSIONS.items() if current.get(name) != value]
+    if not edits:
+        return False
+    result = rpc("config/batchWrite", {"edits": edits, "expectedVersion": user["version"]})
+    if result["status"] != "ok":
+        raise ValueError("CODEX_PERMISSION_CONFIGURATION_NOT_APPLIED")
+    return True
+
+
+def configure_codex_permissions(root):
+    """Short-lived local JSON-RPC session, not another provider or login."""
+    with subprocess.Popen(["codex", "app-server"], cwd=root, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        pending = b""
+        request_id = 0
+
+        def send(message):
+            process.stdin.write(json.dumps(message).encode() + b"\n")
+            process.stdin.flush()
+
+        def rpc(method, params):
+            nonlocal pending, request_id
+            request_id += 1
+            send({"id": request_id, "method": method, "params": params})
+            deadline = time.monotonic() + 15
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while time.monotonic() < deadline:
+                    if b"\n" in pending:
+                        raw, pending = pending.split(b"\n", 1)
+                        message = json.loads(raw)
+                        if message.get("id") == request_id:
+                            if "error" in message or not isinstance(message.get("result"), dict):
+                                raise ValueError("CODEX_CONFIG_RPC_FAILED")
+                            return message["result"]
+                        continue
+                    if not selector.select(max(0, deadline - time.monotonic())):
+                        break
+                    chunk = os.read(process.stdout.fileno(), 65536)
+                    if not chunk:
+                        break
+                    pending += chunk
+                    if len(pending) > 8 * 1024 * 1024:
+                        raise ValueError("CODEX_CONFIG_RESPONSE_TOO_LARGE")
+            raise ValueError("CODEX_CONFIG_RPC_INCOMPLETE")
+
+        try:
+            rpc("initialize", {"clientInfo": {"name": "project-os", "version": "3"},
+                               "capabilities": {"experimentalApi": True}})
+            send({"method": "initialized"})
+            return reconcile_codex_permissions(rpc)
+        finally:
+            process.stdin.close()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
 def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shutil.which, edit=False, reconnect=True):
     if run is None:
         run = lambda args: probe(args, cwd=root)
@@ -841,6 +930,13 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
                     ["gh", "auth", "setup-git", "--hostname", "github.com"]):
                 ui.show(name, ["Cuenta autenticada; configuración HTTPS de Git pendiente."])
                 return False
+        if name == "Codex":
+            try:
+                configure_codex_permissions(root)
+            except (OSError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError):
+                ui.show(name, ["Sesión verificada; configuración de perfiles Codex pendiente. Revisa la configuración nativa."])
+                return False
+            ui.show(name, ["Perfiles nativos de implementación y review configurados."])
         ui.show(name, ["Autenticación verificada. El acceso depende del recurso nativo."])
         return True
     ui.show(name, ["Autenticación o consulta fallida. Revisa la sesión y conectividad del proveedor."])

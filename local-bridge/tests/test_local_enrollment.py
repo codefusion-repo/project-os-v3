@@ -300,7 +300,8 @@ class EnrollmentTests(unittest.TestCase):
             with (patch.object(enrollment, "local_change", state),
                   patch.object(enrollment, "registry_entries", side_effect=AssertionError("No registry")),
                   patch.object(enrollment, "discover_toolchain", return_value=environment),
-                  patch.object(enrollment.shutil, "which", return_value="/usr/bin/codex")):
+                  patch.object(enrollment.shutil, "which", return_value="/usr/bin/codex"),
+                  patch.dict(os.environ, {"CODEX_HOME": ""})):
                 self.assertTrue(enrollment.configure_codex_toolchain(root))
                 self.assertFalse(enrollment.configure_codex_toolchain(root))
             _, config = enrollment.raw_config(root / enrollment.SUPERVISED_EXECUTION, 65536)
