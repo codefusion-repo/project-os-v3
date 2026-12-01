@@ -169,7 +169,7 @@ def infisical_status(admin, actor, project, check):
         try:
             from .infisical import environment_scopes
             scopes = environment_scopes(data[project])
-            if len(scopes) == 1:
+            if "environments" not in data[project]:
                 bindings.inspect(project, reader_check, names=False)
                 result["verified"] = True
             else:
