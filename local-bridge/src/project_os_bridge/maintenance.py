@@ -276,6 +276,29 @@ def validate_record(record):
     return record
 
 
+def maintenance_records(directory):
+    """Read the existing private history; never create, migrate or replay records."""
+    try:
+        private_dir(directory)
+    except FileNotFoundError:
+        return
+    seen = set()
+    for path in sorted(directory.iterdir()):
+        if path.name != "active.json" and not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
+            continue
+        try:
+            record = validate_record(read_json(path))
+        except FileNotFoundError:
+            # A concurrent archival can move active.json. Refresh observes it.
+            continue
+        ident = record["request"]["id"]
+        if path.name not in {"active.json", ident + ".json"}:
+            raise ValueError("Invalid historical request")
+        if ident not in seen:
+            seen.add(ident)
+            yield record
+
+
 def public(record):
     # No raw exception messages, command arguments, paths, markers or secrets.
     result = {**record["request"], "state": record["state"], "stage": record["stage"],
