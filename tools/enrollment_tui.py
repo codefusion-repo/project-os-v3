@@ -437,7 +437,8 @@ class Enrollment:
             extra = list(model.get("extra", ()))
             if name == "Local Bridge":
                 extra = [(key, label) for key, label in extra if configured and
-                         (key != "complete" or not status.get("consent", {}).get("browser"))]
+                         (key != "complete" or not all(status.get("consent", {}).get(name, False)
+                             for name in ("browser", "github", "admin", "diagnostics", "maintenance")))]
             options = ([extra.pop(0)] if extra and extra[0][0] == "complete" else [])
             options.append(("configure", "Editar configuración" if configured else "Configurar"))
             if state not in {"Ausente", "Incompatible"}:
@@ -691,7 +692,7 @@ class Enrollment:
             self.ui.show("Configuración pendiente", ["No se confirmó la preparación del servicio. Consulta Diagnóstico."])
             return
         if current["service"]["active"] in {"active", "inactive"}:
-            self.complete_browser(initial=True, start=current["service"]["active"] == "inactive")
+            self.complete_browser(initial=not status.get("prepared"), start=current["service"]["active"] == "inactive")
         else:
             self.ui.show("Local Bridge preparado", ["Consulta el estado del servicio antes de completar los permisos."])
 
@@ -1065,46 +1066,6 @@ class Enrollment:
             else:
                 self.ui.show("Permisos", ["Verifica identidad y configuración antes de cambiar permisos."])
 
-    @staticmethod
-    def initial_groups(root, status, capabilities):
-        from shutil import which
-        selected = {"prepare", "git-read", "git-fetch", "dirty", "changes"} & capabilities.keys()
-        if which("codex"):
-            selected.add("codex-implement")
-        flutter = (root / "pubspec.yaml").is_file() and (root / "pubspec.lock").is_file()
-        expo = False
-        try:
-            import json
-            package = root / "package.json"
-            if package.is_file() and package.stat().st_size <= 1024 * 1024:
-                manifest = json.loads(package.read_text())
-                expo = (root / "package-lock.json").is_file() and any(
-                    "expo" in manifest.get(key, {}) for key in ("dependencies", "devDependencies"))
-        except (OSError, ValueError, TypeError):
-            pass
-        android = bool(os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME"))
-        if flutter and which("flutter"):
-            selected.update({"flutter-analyze", "flutter-test"})
-            if android:
-                selected.update({"flutter-apk-debug", "flutter-apk-qa"})
-        if expo and which("node") and which("npm"):
-            selected.update({"expo-typecheck", "expo-test"})
-            if android:
-                selected.update({"expo-apk-debug", "expo-apk-qa"})
-        if status.get("infisical", {}).get("reader_configured"):
-            selected.add("infisical-read")
-            if selected & {"flutter-test", "expo-test", "flutter-apk-debug", "expo-apk-debug",
-                           "flutter-apk-qa", "expo-apk-qa"}:
-                selected.update({"infisical-enroll", "infisical-create"})
-            if selected & {"flutter-test", "flutter-apk-debug", "expo-apk-debug", "flutter-apk-qa", "expo-apk-qa"}:
-                selected.add("infisical-write")
-        if status.get("drive", {}).get("credential_present") and selected & {"flutter-apk-qa", "expo-apk-qa"}:
-            selected.add("drive-delivery")
-        selected &= capabilities.keys()
-        if status.get("resend", {}).get("configured"):
-            selected.add("notifications")
-        return selected
-
     def choose_grants(self, alias, entry, *, initial=None):
         capabilities = self.query("capabilities")
         if not isinstance(capabilities, dict):
@@ -1137,18 +1098,31 @@ class Enrollment:
                     "expo-typecheck": "Testing · Expo typecheck", "expo-test": "Testing · Expo test",
                     "flutter-apk-debug": "Compilar APK debug Flutter", "expo-apk-debug": "Compilar APK debug Expo",
                     "flutter-apk-qa": "Compilación QA · Flutter", "expo-apk-qa": "Compilación QA · Expo"}
+        available = set(capabilities) | {"notifications"}
+        unavailable = []
+        if initial:
+            root, repository, _, ident = initial
+            proposed = self.query("eligible-project", str(root), alias, repository, str(ident))
+            if (not isinstance(proposed, list) or not all(isinstance(key, str) for key in proposed)
+                    or not set(proposed) <= available):
+                self.ui.show("Permisos", ["No se verificaron las capacidades aplicables. Conserva el proyecto sin registrar."])
+                return
+            available = set(proposed)
+            unavailable = sorted((set(capabilities) | {"notifications"}) - available)
         options = [(key, labels.get(key, profiles.get(key, key)) +
                     (" · parcial" if key in partial else "") + " — " +
                     purposes.get(key, "Ejecutar este perfil registrado sobre el proyecto"))
-                   for key in capabilities]
+                   for key in capabilities if key in available]
         options.extend(("complete:" + key, "Completar explícitamente · " + labels.get(key, profiles.get(key, key))) for key in sorted(partial))
-        options.append(("notifications", "Notificaciones — Recibir resultados internos de Jobs (" +
-                        str(entry["resend_scopes"]) + " destinatarios autorizados)"))
+        if "notifications" in available:
+            options.append(("notifications", "Notificaciones — Recibir resultados internos de Jobs (" +
+                            str(entry["resend_scopes"]) + " destinatarios autorizados)"))
         selected = self.ui.menu("Permisos de " + alias, options, multiple=True,
-                                selected=self.initial_groups(initial[0], initial[2], capabilities) if initial else active,
+                                selected=available if initial else active,
                                 descriptions=["Espacio marca; Enter revisa los cambios. Las capacidades parciales se pueden retirar o completar.",
                                               "Las dependencias compartidas se conservan cuando otra capacidad las necesita.",
-                                              "No se modifican permisos de otros proyectos."])
+                                              "No se modifican permisos de otros proyectos.",
+                                              *(["No aplicables o requisitos pendientes: " + ", ".join(unavailable)] if unavailable else [])])
         if selected is None:
             return
         selected = set(selected)
