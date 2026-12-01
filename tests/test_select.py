@@ -552,20 +552,18 @@ class AdministrationTerminal(unittest.TestCase):
                     "f.status=lambda:{}\nlocal.discover_projects=lambda *a,**k:[]\n"
                     "p.activate_native_paths=lambda:None\np.native_detect=lambda *a,**k:'Instalado'\n"
                     "p.probe=lambda *a,**k:(0,'fixture')\n"
-                    "calls=[]\nsetup=p.native_setup\n"
+                    "calls=[]\n"
                     "def provider(name,*a,**k):\n"
                     "    calls.append(name)\n"
                     "    print('PROVIDER_SELECTED',flush=True)\n"
-                    "    return setup(name,*a,**k)\n"
+                    "    return False\n"
                     "p.native_setup=provider\n"
-                    "assert f.run()==0\nassert calls==['Git']\nprint('WELCOME_RETURNED')\n", [
+                    "assert f.run()==0\nassert calls==['GitHub CLI']\nprint('WELCOME_RETURNED')\n", [
                     ("Seleccionar herramientas", b"\r"),
                     ("Git y GitHub", b"\r"),
-                    ("Configurar identidad Git", b"\r"),
+                    ("Editar configuraci", b"\r"),
                     ("PROVIDER_SELECTED", b""),
-                    ("Instalado", b"\r"),
-                    ("Identidad verificada.", b"\r"),
-                    ("Configurar identidad Git", b"\x1b"),
+                    ("Editar configuraci", b"\x1b"),
                     ("Git y GitHub", b"\x1b"),
                     ("Configurar Local Bridge", b"\x1b"),
                     ("WELCOME_RETURNED", b""),

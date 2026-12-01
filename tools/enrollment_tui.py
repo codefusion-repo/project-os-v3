@@ -231,11 +231,12 @@ class Enrollment:
             self.ui.progress("Comprobando " + name + "…")
             state = self.providers.native_detect(config)
             if state == "Instalado" and "verify" in config:
-                ok = self.providers.probe(list(config["verify"]), cwd=self.root)[0] == 0
-                state = ("Identidad verificada" if name == "Git" else "Sesión verificada") if ok else ("Identidad pendiente" if name == "Git" else "Sesión no verificada")
-            if name == "Git SSH" and state == "Instalado":
-                state = ("Sesión verificada" if self.providers.git_ssh_verified(
-                    lambda args: self.providers.probe(args, cwd=self.root)) else "Sesión no verificada")
+                if name == "Git":
+                    identity = self.providers.git_identity(lambda args: self.providers.probe(args, cwd=self.root))
+                    state = "Identidad configurada" if (self.providers.valid_git_name(identity[0]) and
+                                                          self.providers.valid_git_email(identity[1])) else "Identidad pendiente"
+                else:
+                    state = "Sesión verificada" if self.providers.probe(list(config["verify"]), cwd=self.root)[0] == 0 else "Sesión no verificada"
             observed[name] = state
             self.native_observations[name] = state
         observed.update({
@@ -365,7 +366,7 @@ class Enrollment:
             options = [("git", "Git y GitHub — Identidad y acceso a repositorios")]
             options += [(name, f"{name} · {states[name]} — {purposes[name]}")
                         for name in (*native, *self.providers.BRIDGE_PROVIDERS)
-                        if name not in {"Git", "GitHub CLI", "Git SSH"}]
+                        if name not in {"Git", "GitHub CLI"}]
             options += [("refresh", "Actualizar observaciones"), ("back", "Volver")]
             name = self.ui.menu("Integraciones", options, focus=focus)
             if name in (None, "back"):
@@ -378,7 +379,7 @@ class Enrollment:
                 if name == "git":
                     self.github_menu()
                 elif name in native:
-                    verified = self.providers.native_setup(name, native[name], self.ui, root=self.root)
+                    verified = self.native_provider(name)
                     if name == "Codex" and verified:
                         if self.status().get("prepared"):
                             self.action("Entorno de Codex para el Bridge", ["codex-toolchain"], [
@@ -396,29 +397,57 @@ class Enrollment:
             finally:
                 self.native_observations.pop(name, None)
 
+    def native_provider(self, name):
+        provider = self.providers.NATIVE[name]
+        focus = None
+        verified = False
+        while True:
+            state = self.integration_states(self.status())[name]
+            configured = state == "Sesión verificada"
+            options = [("configure", "Editar configuración" if configured else "Configurar")]
+            if state not in {"Ausente", "Incompatible"}:
+                options.append(("verify", "Verificar conexión" if name != "ADB" else "Verificar dispositivos"))
+            options.append(("back", "Volver"))
+            choice = self.ui.menu(name, options, descriptions=[state_row(name, state)], focus=focus)
+            if choice in (None, "back"):
+                return verified
+            focus = choice
+            try:
+                if choice == "configure":
+                    verified = bool(self.providers.native_setup(name, provider, self.ui, root=self.root, edit=configured))
+                elif choice == "verify":
+                    verified = self.providers.native_verify(name, provider, self.ui, root=self.root)
+            finally:
+                self.native_observations.pop(name, None)
+
     def github_menu(self):
         focus = None
         while True:
             states = self.integration_states(self.status())
             choice = self.ui.menu("Git y GitHub", [
-                ("Git", "Configurar identidad Git — Nombre y correo para commits"),
-                ("GitHub CLI", "Conectar GitHub local — Cuenta y CLI; HTTPS por defecto"),
-                ("Git SSH", "Configurar SSH (opcional) — Transporte Git alternativo"),
+                ("configure", "Editar configuración" if states["GitHub CLI"] == "Sesión verificada" else "Configurar"),
+                ("verify", "Verificar conexión"),
                 ("github-reader", "Acceso restringido del Bridge — Lectura e identidad de repositorios"),
                 ("back", "Volver")], descriptions=[state_row(name, states[name])
-                    for name in ("Git", "GitHub CLI", "Git SSH", "github-reader")], focus=focus)
+                    for name in ("Git", "GitHub CLI", "github-reader")], focus=focus)
             if choice in (None, "back"):
                 return
             focus = choice
             try:
                 if choice == "github-reader":
                     self.configure_reader()
-                else:
-                    self.providers.native_setup(choice, self.providers.NATIVE[choice], self.ui, root=self.root)
+                elif choice == "configure":
+                    if self.providers.native_setup("GitHub CLI", self.providers.NATIVE["GitHub CLI"], self.ui,
+                                                   root=self.root, edit=states["GitHub CLI"] == "Sesión verificada"):
+                        self.providers.native_setup("Git", self.providers.NATIVE["Git"], self.ui, root=self.root, edit=True)
+                elif choice == "verify":
+                    self.providers.native_verify("GitHub CLI", self.providers.NATIVE["GitHub CLI"], self.ui, root=self.root)
+                    self.providers.native_verify("Git", self.providers.NATIVE["Git"], self.ui, root=self.root)
             except (OSError, ValueError, RuntimeError, EOFError, KeyboardInterrupt):
-                self.ui.show("Git y GitHub", ["Operación pendiente. Se conserva la configuración existente."])
+                self.ui.show("Git y GitHub", ["Operación pendiente. Revisa la sesión o la identidad y vuelve a editar."])
             finally:
-                self.native_observations.pop(choice, None)
+                for key in ("Git", "GitHub CLI"):
+                    self.native_observations.pop(key, None)
 
     def bridge_provider(self, name, status):
         if name == "Local Bridge":
@@ -430,7 +459,7 @@ class Enrollment:
                 ["Verifica identidades existentes, o configura política dev/QA e identidades privadas de la instalación."])
         elif name == "Resend":
             mode = self.ui.menu("Resend · notificaciones internas", [
-                ("configure", "Configurar Resend — Reutilizar o preparar remitente y credencial"),
+                ("configure", "Editar configuración — Remitente y API Key" if status["resend"]["configured"] else "Configurar — Remitente y API Key"),
                 ("enable", "Autorizar destinatario — Recibir resultados de mantenimiento"),
                 ("revoke", "Revocar destinatario — Retirar sus notificaciones de mantenimiento")],
                 descriptions=[f"Scopes de instalación: {status['resend']['installation_scope']}",

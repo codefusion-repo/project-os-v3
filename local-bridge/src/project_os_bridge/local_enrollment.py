@@ -476,7 +476,7 @@ def configure_github_reader(root):
 
 
 def configure_resend(root, project, enabled, *, configure_only=False, revoke_all=False, expected_count=None):
-    from .notifications import EMAIL
+    from .notifications import EMAIL, KEY
     with local_change(root) as state:
         if project != "installation" and project not in registry_entries(root / "service/runtime.json"):
             raise PermissionError("REGISTER_PROJECT_FIRST")
@@ -488,11 +488,27 @@ def configure_resend(root, project, enabled, *, configure_only=False, revoke_all
                 raise PermissionError("NOTIFICATION_PERMISSIONS_CHANGED")
             if not enabled and not configure_only:
                 return False
-            sender = input("Remitente verificado en Resend: ").strip()
-            key = hidden("Credencial Resend de solo envío: ")
-            data = {"from": sender, "api_key": key, "enabled_since": timestamp, "recipients": {}}
+            data = {"from": "", "api_key": "", "enabled_since": timestamp, "recipients": {}}
         else:
             data = validate_config(data)
+        if raw is None or configure_only:
+            while True:
+                sender = input("Remitente verificado en Resend" + (
+                    " [" + data["from"] + "] (Enter conserva): " if data["from"] else " (vacío cancela): ")).strip()
+                sender = sender or data["from"]
+                if not sender:
+                    return False
+                if len(sender) <= 254 and EMAIL.fullmatch(sender):
+                    break
+                print("Introduce el correo del remitente autorizado en Resend.")
+            while True:
+                key = hidden("API Key de envío de Resend (Enter conserva la existente): ") or data["api_key"]
+                if not key:
+                    return False
+                if KEY.fullmatch(key):
+                    break
+                print("API Key inválida. Usa una clave de envío de Resend; no se mostrará.")
+            data.update({"from": sender, "api_key": key})
         if configure_only:
             return write_private(path, raw, validate_config(data), 16384)
         if revoke_all:

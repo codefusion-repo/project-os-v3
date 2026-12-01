@@ -22,7 +22,7 @@ def probe(args, timeout=10, *, cwd=None):
     try:
         result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
                                 text=True, timeout=timeout, check=False, cwd=cwd)
-        return result.returncode, result.stdout + (result.stderr if args[0] == "ssh" else "")
+        return result.returncode, result.stdout
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return 1, ""
 
@@ -254,9 +254,8 @@ NATIVE = {
     "Git": {"tool": "git", "verify": ("git", "var", "GIT_AUTHOR_IDENT"),
             "install": ("sudo", "apt-get", "install", "git")},
     "GitHub CLI": {"tool": "gh", "verify": ("gh", "auth", "status", "--hostname", "github.com"),
-                   "login": ("gh", "auth", "login", "--hostname", "github.com", "--web", "--git-protocol", "https", "--skip-ssh-key"),
+                   "login": ("gh", "auth", "login", "--hostname", "github.com", "--web", "--git-protocol", "https"),
                    "install": ("sudo", "apt-get", "install", "gh")},
-    "Git SSH": {"tool": "ssh", "version": "-V", "install": ("sudo", "apt-get", "install", "openssh-client")},
     "Codex": {"tool": "codex", "verify": ("codex", "login", "status"),
               "login": ("codex", "login"), "package": "@openai/codex@0.172.0", "node_min": 16},
     "Supabase": {"tool": "supabase", "release": "supabase", "verify": ("supabase", "projects", "list"),
@@ -302,7 +301,6 @@ RELEASES = {
         "aarch64": ("arm64", "35f211ede3b4b6ae479cb6aaf6f323dbf56f7268dab503cf4f549b2973580402"),
     },
 }
-SSH_FINGERPRINTS = "https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints"
 
 
 def owned_directory(path, *, create=False, private=False):
@@ -496,77 +494,98 @@ def install_npm_provider(provider, ui, run, launch, which):
     return True
 
 
-def public_ssh_key(path):
-    if not path.is_relative_to(Path.home()) or not owned_directory(path.parent):
+def git_identity(run):
+    values = []
+    for key in ("user.name", "user.email"):
+        code, value = run(["git", "config", "--global", "--get", key])
+        values.append(value.strip() if code == 0 else "")
+    return tuple(values)
+
+
+def valid_git_name(value):
+    return bool(value and len(value) <= 200 and all(c.isprintable() and c not in "<>" for c in value))
+
+
+def valid_git_email(value):
+    return bool(len(value) <= 254 and re.fullmatch(
+        r"[^\s@<>]+@[^\s@<>.]+(?:\.[^\s@<>.]+)+", value))
+
+
+def edit_git_identity(ui, run, launch):
+    name, email = git_identity(run)
+    code, output = run(["gh", "api", "--hostname", "github.com", "--method", "GET", "user"])
+    if code == 0:
+        try:
+            account = json.loads(output)
+            if isinstance(account, dict):
+                if not valid_git_name(name):
+                    suggestion = account.get("name") or account.get("login")
+                    if isinstance(suggestion, str) and valid_git_name(suggestion):
+                        name = suggestion
+                if not valid_git_email(email):
+                    suggestion = account.get("email")
+                    if isinstance(suggestion, str) and valid_git_email(suggestion):
+                        email = suggestion
+        except (ValueError, TypeError):
+            pass
+    while True:
+        name = ui.entry("Nombre de tu cuenta de GitHub (autor Git; vacío cancela)", default=name)
+        if not name:
+            return False
+        if valid_git_name(name):
+            break
+        ui.show("Git y GitHub", ["Introduce un nombre válido, sin caracteres de control ni < >."])
+    while True:
+        email = ui.entry("Correo de tu cuenta de GitHub (también noreply; vacío cancela)", default=email)
+        if not email:
+            return False
+        if valid_git_email(email):
+            break
+        ui.show("Git y GitHub", ["Introduce un correo válido, por ejemplo usuario@dominio.com."])
+    if not ui.confirm("Guardar identidad Git", [
+            "Se modifica user.name y user.email globales del usuario WSL.",
+            "La identidad de autor no acredita por sí sola la titularidad de la cuenta."]):
         return False
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-                return False
-            data = stream.read(8193)
-        return len(data) <= 8192 and re.fullmatch(
-            rb"(?:ssh-[a-z0-9-]+|ecdsa-[a-z0-9-]+|sk-[a-z0-9-]+@openssh\.com) [A-Za-z0-9+/]+=*"
-            rb"(?: [^\r\n]*)?\r?\n?", data) is not None
-    except OSError:
+    previous_name, previous_email = git_identity(run)
+    if launch(["git", "config", "--global", "user.name", name]):
+        ui.show("Git y GitHub", ["No se confirmó el cambio de nombre. Revisa Git y vuelve a editar."])
         return False
+    if launch(["git", "config", "--global", "user.email", email]):
+        restore = ["git", "config", "--global", "user.name", previous_name] if previous_name else [
+            "git", "config", "--global", "--unset", "user.name"]
+        restored = launch(restore) == 0
+        ui.show("Git y GitHub", ["No se guardó el correo. " + (
+            "Se restauró el nombre anterior." if restored else "Revisa la identidad antes de reintentar.")])
+        return False
+    if git_identity(run) != (name, email):
+        ui.show("Git y GitHub", ["No se pudo confirmar la identidad guardada."])
+        return False
+    ui.show("Git y GitHub", ["Identidad Git configurada. No equivale a una cuenta autenticada."])
+    return True
 
 
-def git_ssh_verified(run):
-    batch = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "git@github.com"]
-    rc, output = run(batch)
-    return rc == 1 and re.search(r"(?m)^Hi [A-Za-z0-9-]+! You've successfully authenticated", output) is not None
+def native_verify(name, provider, ui, *, root, run=None):
+    run = run or (lambda args: probe(args, cwd=root))
+    if name == "Git":
+        name_value, email = git_identity(run)
+        ok = valid_git_name(name_value) and valid_git_email(email)
+        ui.show("Git y GitHub", ["Identidad Git configurada." if ok else "Identidad pendiente o inválida."])
+        return ok
+    if name == "ADB":
+        rc, output = run(["adb", "devices"])
+        states = [line.split()[1] for line in output.splitlines()[1:] if len(line.split()) >= 2]
+        ui.show(name, ["Dispositivos activos: " + str(states.count("device")),
+                       "Offline: " + str(states.count("offline")),
+                       "Sin autorización: " + str(states.count("unauthorized"))]
+                if not rc else ["Consulta ADB fallida."])
+        return rc == 0
+    ok = run(list(provider["verify"]))[0] == 0
+    ui.show(name, ["Autenticación verificada. El acceso depende del recurso nativo." if ok else
+                   "No se confirmó la sesión. Edita la configuración y revisa la conectividad."])
+    return ok
 
 
-def setup_git_ssh(ui, run, launch, which):
-    def verified():
-        return git_ssh_verified(run)
-
-    gh = which("gh") and run(["gh", "auth", "status", "--hostname", "github.com"])[0] == 0
-    if not verified():
-        if ui.confirm("Preparar clave SSH", ["Selecciona una clave pública o genera Ed25519 localmente.",
-                                             "GitHub recibirá únicamente la clave pública tras confirmación."]):
-            default = Path.home() / ".ssh/id_ed25519.pub"
-            selected = ui.entry("Ruta de la clave pública (.pub). Vacío cancela.", default=str(default))
-            if not selected:
-                return
-            public = Path(selected).expanduser()
-            if public.suffix != ".pub" or not public.is_absolute():
-                ui.show("Git SSH", ["Selecciona un archivo de clave pública con ruta absoluta."])
-                return
-            if public == default and not os.path.lexists(public) and not os.path.lexists(public.with_suffix("")):
-                if not owned_directory(public.parent, create=True, private=True):
-                    ui.show("Git SSH", ["El directorio .ssh debe pertenecer al usuario con permisos privados."])
-                    return
-                if launch(["ssh-keygen", "-t", "ed25519", "-f", str(public.with_suffix(""))]):
-                    return
-            if not (public_ssh_key(public) and run(["ssh-keygen", "-l", "-f", str(public)])[0] == 0):
-                ui.show("Git SSH", ["Selecciona una clave pública válida del usuario."])
-                return
-            uploaded = False
-            if gh and ui.confirm("Añadir clave pública a la cuenta GitHub activa", [str(public)]):
-                uploaded = launch(["env", "GH_HOST=github.com", "gh", "ssh-key", "add", str(public)]) == 0
-            if not uploaded:
-                ui.show("Git SSH", ["Si la clave aún no está registrada, añade solo el archivo .pub en GitHub.",
-                                    "https://github.com/settings/keys"])
-        if ui.confirm("Comprobar conexión SSH interactiva", [
-            "Solo acepta la clave de host si coincide con la huella oficial de GitHub.", SSH_FINGERPRINTS,
-        ]):
-            launch(["ssh", "-T", "-o", "StrictHostKeyChecking=ask", "git@github.com"])
-    if not verified():
-        ui.show("Git SSH", ["Conexión pendiente. Comprueba la cuenta, la clave y el agente SSH del usuario.",
-                            "Puedes añadir la clave pública en GitHub o usar la sesión de GitHub CLI."])
-        return
-    if gh and run(["gh", "config", "get", "git_protocol", "--host", "github.com"])[1].strip() != "ssh":
-        if ui.confirm("Usar SSH en GitHub CLI", ["Configura el protocolo para github.com. Los remotos Git existentes se conservan."]):
-            if launch(["gh", "config", "set", "git_protocol", "ssh", "--host", "github.com"]):
-                ui.show("Git SSH", ["Conexión verificada. La preferencia de GitHub CLI quedó pendiente."])
-                return
-    ui.show("Git SSH", ["Conexión SSH a github.com verificada. El acceso al repositorio se comprueba al seleccionarlo."])
-
-
-def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shutil.which):
+def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shutil.which, edit=False):
     if run is None:
         run = lambda args: probe(args, cwd=root)
     if launch is None:
@@ -591,47 +610,34 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
     elif status != "Instalado":
         ui.show(name, ["Repara la versión en el PATH antes de autenticar."])
         return
-    if name == "Git SSH":
-        setup_git_ssh(ui, run, launch, which)
-        return
     if name == "Git":
-        if run(list(provider["verify"]))[0] != 0:
-            identity = ui.entry("Nombre para commits Git (vacío omite)")
-            email = ui.entry("Correo para commits Git (vacío omite)") if identity else ""
-            if not identity or not email or not ui.confirm("Guardar identidad Git del usuario", ["git config --global user.name / user.email"]):
-                return
-            if any(launch(["git", "config", "--global", key, value])
-                   for key, value in (("user.name", identity), ("user.email", email))):
-                ui.show(name, ["Identidad incompleta. Verifica la configuración global."])
-        ui.show(name, ["Identidad verificada." if run(list(provider["verify"]))[0] == 0
-                       else "Identidad Git pendiente."])
-        return
+        if edit or not all((valid_git_name(git_identity(run)[0]), valid_git_email(git_identity(run)[1]))):
+            return edit_git_identity(ui, run, launch)
+        return native_verify(name, provider, ui, root=root, run=run)
     if name == "ADB":
-        if ui.confirm("Consultar dispositivos ADB", ["adb devices; puede iniciar el servidor ADB local.",
-                                                       provider["help"]]):
-            rc, output = run(["adb", "devices"])
-            states = [line.split()[1] for line in output.splitlines()[1:] if len(line.split()) >= 2]
-            ui.show(name, ["Dispositivos activos: " + str(states.count("device")),
-                           "Offline: " + str(states.count("offline")),
-                           "Sin autorización: " + str(states.count("unauthorized")),
-                           "Selecciona y verifica el emulador autorizado con el contrato Android QA."
-                           ] if not rc else ["Consulta ADB fallida."])
-        return
+        if ui.confirm("Consultar dispositivos ADB", ["adb devices; puede iniciar el servidor ADB local.", provider["help"]]):
+            return native_verify(name, provider, ui, root=root, run=run)
+        return False
     verify = list(provider["verify"])
-    if run(verify)[0] != 0:
-        if not ui.confirm("Autenticar " + name, [" ".join(provider["login"]),
-                                                   "Completa el consentimiento en la CLI o navegador oficial."]):
+    needs_login = edit or run(verify)[0] != 0
+    if needs_login:
+        if not ui.confirm("Editar configuración" if edit else "Autenticar " + name,
+                          ["Completa el consentimiento en la CLI o navegador oficial.",
+                           "La sesión nativa puede cambiar; verifica el resultado antes de operar."]):
             return
         if launch(list(provider["login"])):
             ui.show(name, ["Autenticación interrumpida o fallida."])
             return
     if run(verify)[0] == 0:
-        ui.show(name, ["Autenticación verificada. Selecciona el recurso nativo al operar.",
-                       "GitHub Connector y el lector dedicado del Bridge se autorizan por separado."
-                       ] if name == "GitHub CLI" else ["Autenticación verificada. El acceso depende del recurso nativo."])
+        if name == "GitHub CLI" and needs_login:
+            if launch(["gh", "config", "set", "git_protocol", "https", "--host", "github.com"]) or launch(
+                    ["gh", "auth", "setup-git", "--hostname", "github.com"]):
+                ui.show(name, ["Cuenta autenticada; configuración HTTPS de Git pendiente."])
+                return False
+        ui.show(name, ["Autenticación verificada. El acceso depende del recurso nativo."])
         return True
-    else:
-        ui.show(name, ["Autenticación o consulta fallida. Revisa la sesión y conectividad del proveedor."])
+    ui.show(name, ["Autenticación o consulta fallida. Revisa la sesión y conectividad del proveedor."])
+    return False
 
 
 def codex_session(root):

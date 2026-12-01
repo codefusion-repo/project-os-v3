@@ -199,43 +199,43 @@ class Providers(unittest.TestCase):
             self.assertIsNone(setup.installed_tunnel(run=run))
             launch.assert_not_called()
 
-    def test_git_ssh_reuses_verified_key_or_guides_native_enrollment(self):
+    def test_github_https_login_compatible_and_no_ssh_provider(self):
+        self.assertNotIn("Git SSH", setup.NATIVE)
+        provider = setup.NATIVE["GitHub CLI"]
+        self.assertNotIn("--skip-ssh-key", provider["login"])
+        self.assertIn("https", provider["login"])
+        calls = []
+        authenticated = False
+        def run(args):
+            return (0, "") if args[-1] == "--version" or authenticated else (1, "")
+        def launch(args):
+            nonlocal authenticated
+            calls.append(args)
+            authenticated = True
+            return 0
+        self.assertTrue(setup.native_setup("GitHub CLI", provider, RecordingUI(), root=ROOT,
+                        run=run, launch=launch, which=lambda _: "/usr/bin/gh"))
+        self.assertEqual(calls[-1], ["gh", "auth", "setup-git", "--hostname", "github.com"])
+
+    def test_git_identity_edit_retries_invalid_email_and_preserves_on_cancel(self):
         ui = RecordingUI()
-        launched = []
-        with tempfile.TemporaryDirectory() as path, patch.object(Path, "home", return_value=Path(path)):
-            public = Path(path) / ".ssh/id_ed25519.pub"
-            ui.entry = Mock(return_value=str(public))
-            verified = False
-
-            def run(args):
-                if args[0] == "ssh":
-                    return (1, "Hi fixture! You've successfully authenticated, but GitHub does not provide shell access."
-                            ) if verified else (255, "Host key verification failed.")
-                return (0, "ssh" if len(launched) > 3 else "https") if args[:3] == ["gh", "config", "get"] else (0, "")
-
-            def launch(args):
-                nonlocal verified
-                launched.append(args)
-                if args[0] == "ssh-keygen":
-                    public.write_text("ssh-ed25519 Zml4dHVyZQ== fixture\n")
-                if args[:2] == ["ssh", "-T"]:
-                    verified = True
-                    return 1
-                return 0
-
-            setup.setup_git_ssh(ui, run, launch, lambda _: "/usr/bin/gh")
-            self.assertEqual([args[0] for args in launched], ["ssh-keygen", "env", "ssh", "gh"])
-            self.assertEqual(launched[1], ["env", "GH_HOST=github.com", "gh", "ssh-key", "add", str(public)])
-            self.assertEqual(launched[3], ["gh", "config", "set", "git_protocol", "ssh", "--host", "github.com"])
-            self.assertIn("verificada", str(ui.shown))
-            setup.setup_git_ssh(ui, run, launch, lambda _: "/usr/bin/gh")
-            self.assertEqual(len(launched), 4)
-            public.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic\n")
-            self.assertFalse(setup.public_ssh_key(public))
+        values = {"user.name": "Old Name", "user.email": "old@example.invalid"}
+        def run(args):
+            return (0, values[args[-1]]) if args[:4] == ["git", "config", "--global", "--get"] else (1, "")
+        def launch(args):
+            values[args[-2]] = args[-1]
+            return 0
+        ui.entry = Mock(side_effect=["New Name", "invalid", "new@example.invalid"])
+        self.assertTrue(setup.edit_git_identity(ui, run, launch))
+        self.assertEqual(values, {"user.name": "New Name", "user.email": "new@example.invalid"})
+        self.assertEqual(ui.entry.call_count, 3)
+        ui.entry = Mock(return_value="")
+        self.assertFalse(setup.edit_git_identity(ui, run, lambda _: self.fail("cancel must not write")))
+        self.assertFalse(setup.valid_git_email("invalid"))
 
     def test_integrations_dispatch_single_provider_and_return(self):
         ui = RecordingUI()
-        ui.menu = Mock(side_effect=["Vercel", "Infisical", "back"])
+        ui.menu = Mock(side_effect=["Vercel", "configure", "Infisical", "back"])
         flow = tui.Enrollment(selector, setup, ui=ui)
         flow.status = Mock(return_value={"prepared": True, "service": {"active": "active", "pending_job": False}})
         flow.bridge_provider = Mock()
@@ -246,7 +246,7 @@ class Providers(unittest.TestCase):
         self.assertEqual(native.call_args.args[0], "Vercel")
         flow.bridge_provider.assert_called_once()
         self.assertEqual(flow.bridge_provider.call_args.args[0], "Infisical")
-        self.assertEqual(ui.menu.call_count, 3)
+        self.assertEqual(ui.menu.call_count, 4)
         self.assertIn("Operación interrumpida", str(ui.shown))
 
 

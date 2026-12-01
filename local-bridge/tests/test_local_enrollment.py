@@ -188,6 +188,26 @@ class EnrollmentTests(unittest.TestCase):
             self.assertFalse((state / enrollment.BROWSER).exists())
             self.assertEqual(original, hashlib.sha256(writer.db.read_bytes()).hexdigest())
 
+    def test_resend_configuration_edit_preserves_recipients_and_cutoff(self):
+        from contextlib import nullcontext
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "resend.json"
+            original = {"from": "old@example.invalid", "api_key": "re_oldfixture123",
+                        "enabled_since": "2026-11-01T00:00:00+00:00",
+                        "recipients": {"recipient@example.invalid": ["installation"]}}
+            enrollment.write_private(path, None, original, 16384)
+            with patch.object(enrollment, "local_change", return_value=nullcontext(root)), patch(
+                    "builtins.input", side_effect=["invalid", "new@example.invalid"]), patch.object(
+                    enrollment, "hidden", side_effect=["invalid", "re_newfixture123"]):
+                self.assertTrue(enrollment.configure_resend(root, "installation", False, configure_only=True))
+            _, actual = enrollment.raw_config(path, 16384)
+            self.assertEqual(actual["from"], "new@example.invalid")
+            self.assertEqual(actual["api_key"], "re_newfixture123")
+            self.assertEqual(actual["recipients"], original["recipients"])
+            self.assertEqual(actual["enabled_since"], original["enabled_since"])
+
     def test_resend_scopes_keep_cutoffs_and_revoke_last_recipient_without_losing_key(self):
         start = "2026-11-08T00:30:00+00:00"
         later = "2026-11-08T00:31:00+00:00"
