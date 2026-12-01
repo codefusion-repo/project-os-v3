@@ -42,7 +42,8 @@ def validate_task(task):
             or type(task["issue"]) is not int or not 0 < task["issue"] <= 2147483647
             or (task["pr"] is not None and
                 (type(task["pr"]) is not int or not 0 < task["pr"] <= 2147483647))
-            or not valid_branch(task["branch"])
+            or (not valid_branch(task["branch"])
+                and not (task["branch"] == "main" and valid_branch(task.get("target_branch"))))
             or ("target_branch" in task and not valid_branch(task["target_branch"]))
             or ("target_base_sha" in task and ("target_branch" not in task
                 or task["target_branch"] == task["branch"]
@@ -336,15 +337,17 @@ def execute_turn(executable, root, env, task, expected_sha, enabled):
     code = 125
     failure = None
     task_text = (
-        "Project OS implementation task. Follow repository AGENTS.md and the verified central "
+        "Project OS task. Follow repository AGENTS.md and the verified central "
         "PROJECT_OS.md and terminal-agent adapter identified by the applicable methodology. "
         "Work only in this existing checkout, entering on branch " + task["branch"] +
         " starting from " + expected_sha + ". GitHub issue #" + str(task["issue"]) +
         ("; PR #" + str(task["pr"]) if task["pr"] is not None else "") +
-        (". Prepare and finish on the explicitly authorized branch " + task["target_branch"]
+        (". Prepare and finish on the explicitly authorized branch " + task["target_branch"] +
+         " based on commit " + task.get("target_base_sha", expected_sha) +
+         ". Inspect Git state and create or reuse a compatible target yourself. "
+         "Preserve existing work; never reset or overwrite a branch. "
+         "Switch to the target before making changes; report incompatible state without overwriting it"
          if task.get("target_branch") else ". Stay on the entry branch") +
-        (". Start that branch at the explicitly authorized commit " + task["target_base_sha"]
-         if task.get("target_base_sha") else "") +
         ".\n\n" + task["prompt"]
     )
     try:
@@ -437,60 +440,22 @@ def run_codex(root, env, request, *, enabled):
     if catalog is not None and not selection_valid(task, catalog["models"]):
         return {**result, "executor": "blocked", "reason": "CODEX_SELECTION_UNAVAILABLE"}
     base = task.get("target_base_sha", before["head"])
-    dispatch_task = task
-    dispatch_sha = request["expected_sha"]
-    if "target_base_sha" in task:
-        target = task["target_branch"]
-        try:
-            if before["dirty"] or git(root, "cat-file", "-t", base).strip() != b"commit":
-                raise ValueError("unsafe base")
-            existing = git(root, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/" + target).decode().splitlines()
-            exact = [row.split(" ", 1)[0] for row in existing if row.endswith(" refs/heads/" + target)]
-            if exact and exact != [base]:
-                raise ValueError("target exists at different revision")
-        except (OSError, ValueError):
-            return {**result, "executor": "blocked", "reason": "CODEX_TARGET_BASE_UNAVAILABLE"}
-        if not enabled():
-            return {**result, "executor": "blocked", "reason": "CODEX_AUTHORIZATION_REVOKED"}
-        try:
-            if require_checkout(root, request["expected_sha"], task["branch"]) != before:
-                raise ValueError("changed")
-            if exact:
-                git(root, "switch", "--no-guess", target)
-            else:
-                git(root, "switch", "--no-guess", "-c", target, base)
-            prepared = require_checkout(root, base, target)
-            if prepared["dirty"]:
-                raise ValueError("unexpected changes")
-        except (OSError, ValueError):
-            return {**result, "executor": "blocked", "effects_reconciled": False,
-                    "reason": "CODEX_BRANCH_PREPARATION_UNCERTAIN"}
-        result["prepared"] = prepared
-        dispatch_task = {k: v for k, v in task.items() if k not in {"target_branch", "target_base_sha"}}
-        dispatch_task["branch"] = target
-        dispatch_sha = base
+    # The agent prepares the explicitly authorized target. The Bridge does not
+    # inspect its existence or switch branches before dispatch.
+    if before["dirty"] and (before["branch"] == "main" or base != before["head"]):
+        return {**result, "executor": "blocked", "reason": "CODEX_ENTRY_DIRTY"}
     if not enabled():
-        # No implementation was dispatched. A verified branch preparation
-        # is not an uncertain external effect and must not strand the worker.
-        if "prepared" in result:
-            try:
-                if checkout_state(root) != result["prepared"]:
-                    raise ValueError("CODEX_CHECKOUT_CHANGED")
-            except (OSError, ValueError):
-                return {**result, "executor": "blocked", "effects_reconciled": False,
-                        "reason": "CODEX_CHECKOUT_CHANGED"}
-            result["after"] = result["prepared"]
-            result["checkout_verified"] = True
         return {**result, "executor": "blocked", "effects_reconciled": True,
                 "reason": "CODEX_AUTHORIZATION_REVOKED"}
     result["requested_model"] = task.get("model")
     result["effective_model"] = None
     try:
-        require_checkout(root, dispatch_sha, dispatch_task["branch"])
+        if require_checkout(root, request["expected_sha"], task["branch"]) != before:
+            raise ValueError("CODEX_CHECKOUT_CHANGED")
     except (OSError, ValueError):
         return {**result, "executor": "blocked", "effects_reconciled": False,
                 "reason": "CODEX_CHECKOUT_CHANGED"}
-    result.update(execute_turn(executable, root, env, dispatch_task, dispatch_sha, enabled))
+    result.update(execute_turn(executable, root, env, task, request["expected_sha"], enabled))
     result["effects_reconciled"] = result.get("effects_reconciled", result.get("cleanup_verified") is True and result.get("exit_code") == 0)
     result["checkout_verified"] = False
     try:
@@ -499,6 +464,8 @@ def run_codex(root, env, request, *, enabled):
         if after["branch"] != task.get("target_branch", before["branch"]):
             raise ValueError("CODEX_BRANCH_CHANGED")
         git(root, "merge-base", "--is-ancestor", base, after["head"])
+        if before["branch"] == "main" and git(root, "rev-parse", "--verify", "refs/heads/main").decode("ascii").strip() != before["head"]:
+            raise ValueError("CODEX_ENTRY_BRANCH_CHANGED")
         result["checkout_verified"] = True
     except (OSError, ValueError):
         result.update(effects_reconciled=False, exit_code=125, reason="CODEX_CHECKOUT_UNCERTAIN",
