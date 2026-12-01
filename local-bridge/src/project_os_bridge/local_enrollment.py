@@ -231,7 +231,90 @@ def change_grants(current, selected, enable):
     return remaining
 
 
-def configure_profiles(state, alias, repository_id, selected, checkout):
+def project_file(checkout, relative, *, limit=1024 * 1024):
+    """Bounded static project metadata; never execute config or follow links."""
+    file = checkout / relative
+    if file.resolve(strict=True) != file:
+        raise PermissionError("PROJECT_METADATA_UNSAFE")
+    fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        import stat
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError("PROJECT_METADATA_UNAVAILABLE")
+        with os.fdopen(os.dup(fd), "rb") as stream:
+            data = stream.read(limit + 1)
+        if len(data) > limit or len(data) != info.st_size:
+            raise ValueError("PROJECT_METADATA_CHANGED")
+        after = os.fstat(fd)
+        current = file.lstat()
+        stamp = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        if stamp(info) != stamp(after) or stamp(after) != stamp(current):
+            raise ValueError("PROJECT_METADATA_CHANGED")
+        return data.decode("utf-8")
+    finally:
+        os.close(fd)
+
+
+def expo_manifest(checkout):
+    manifest = json.loads(project_file(checkout, "package.json"))
+    if not isinstance(manifest, dict) or not any(
+            isinstance(manifest.get(key), dict) and "expo" in manifest[key]
+            for key in ("dependencies", "devDependencies")):
+        raise ValueError("EXPO_PROJECT_REQUIRED")
+    return manifest
+
+
+def profile_requirements(checkout, profile):
+    from .workspace_profiles import profile_for
+    for name in profile_for(profile).required:
+        file = checkout / name
+        if not file.is_file() or file.resolve(strict=True) != file:
+            raise ValueError("PROFILE_INPUT_MISSING")
+    if profile.startswith("flutter-"):
+        if not re.search(r"(?m)^\s*sdk:\s*flutter\s*(?:#.*)?$", project_file(checkout, "pubspec.yaml")):
+            raise ValueError("FLUTTER_PROJECT_REQUIRED")
+    if profile.startswith("expo-"):
+        manifest = expo_manifest(checkout)
+        script = {"expo-test": "test", "expo-typecheck": "typecheck"}.get(profile)
+        scripts = manifest.get("scripts", {})
+        if script and (not isinstance(scripts, dict) or not isinstance(scripts.get(script), str)
+                       or not scripts[script].strip()):
+            raise ValueError("EXPO_SCRIPT_REQUIRED")
+        if profile == "expo-apk-debug" and not (checkout / "android/gradlew").is_file():
+            raise ValueError("EXPO_NATIVE_WRAPPER_REQUIRED")
+
+
+def qa_metadata(checkout, profile):
+    package = None
+    native = "native"
+    if profile == "expo-apk-qa":
+        manifest = expo_manifest(checkout)
+        try:
+            app = json.loads(project_file(checkout, "app.json"))
+            package = app.get("expo", {}).get("android", {}).get("package")
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        if not (checkout / "android/gradlew").is_file():
+            scripts = manifest.get("scripts", {})
+            native = "managed-script" if isinstance(scripts, dict) and scripts.get("prebuild") else "managed-expo"
+    packages = set()
+    for name in ("android/app/build.gradle", "android/app/build.gradle.kts"):
+        try:
+            content = project_file(checkout, name)
+        except FileNotFoundError:
+            continue
+        packages.update(re.findall(r"""(?m)^\s*applicationId\s*(?:=\s*)?["']([A-Za-z0-9_.]+)["']\s*$""", content))
+    if package:
+        packages.add(package)
+    if len(packages) != 1:
+        package = None
+    else:
+        package = next(iter(packages))
+    return package, native
+
+
+def configure_profiles(state, alias, repository_id, selected, checkout, *, preview=False):
     from .android_qa import AndroidQATools, QASignerBinding
     from .execution import _environment
 
@@ -242,6 +325,7 @@ def configure_profiles(state, alias, repository_id, selected, checkout):
     raw, data = raw_config(path, 65536, missing=True)
     for profile in sorted(profiles):
         existing = data.get(alias, {}).get(profile, {})
+        profile_requirements(checkout, profile)
         if profile in QA_PROFILES and existing and existing.get("repository_id") != repository_id:
             raise PermissionError("QA_REPOSITORY_BINDING_REQUIRED")
         choices = [per_project[profile]["toolchain"] for key, per_project in data.items()
@@ -255,8 +339,21 @@ def configure_profiles(state, alias, repository_id, selected, checkout):
             ("flutter",) if profile.startswith("flutter-") else ("node", "npm"))
         environment = known or discover_toolchain(required, checkout, android=profile in QA_PROFILES or "apk" in profile)
         _environment(environment)
-        if not all(shutil.which(tool, path=environment["PATH"]) for tool in required):
-            raise ValueError("TOOLCHAIN_MISSING")
+        for tool in required:
+            executable = shutil.which(tool, path=environment["PATH"])
+            if not executable or Path(executable).resolve(strict=True).is_relative_to(checkout):
+                raise ValueError("TOOLCHAIN_MISSING")
+        if "apk" in profile:
+            java = environment.get("JAVA_HOME")
+            sdk = environment.get("ANDROID_SDK_ROOT", environment.get("ANDROID_HOME"))
+            if not java or not sdk or not (Path(java) / "bin/java").is_file() or not (Path(sdk) / "platforms").is_dir():
+                raise ValueError("ANDROID_SDK_OR_JAVA_MISSING")
+        if preview and profile == CODEX_PROFILE:
+            result = subprocess.run([shutil.which("codex", path=environment["PATH"]), "login", "status"],
+                env=_environment(environment), cwd=state, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False)
+            if result.returncode:
+                raise ValueError("CODEX_SESSION_UNVERIFIED")
         if known is None:
             data.setdefault("$toolchains", {})[profile] = environment
         if profile in QA_PROFILES and not {"qa", "qa_signing"} <= set(existing):
@@ -266,19 +363,21 @@ def configure_profiles(state, alias, repository_id, selected, checkout):
             if not java or not tools:
                 raise ValueError("ANDROID_SIGNING_TOOLS_MISSING")
             AndroidQATools(java, tools)
-            package = input("Identificador Android de la app QA: ").strip()
-            native = "native"
-            if profile == "expo-apk-qa" and not (checkout / "android/gradlew").is_file():
-                native = input("Modo Expo (managed-expo / managed-script): ").strip()
-                if native not in {"managed-expo", "managed-script"}:
-                    raise ValueError("EXPO_NATIVE_MODE_REQUIRED")
+            package, native = qa_metadata(checkout, profile)
+            if not package:
+                if preview:
+                    raise ValueError("QA_PACKAGE_METADATA_REQUIRED")
+                package = input("Identificador Android de la app QA: ").strip()
             qa = {"native": native} if profile == "expo-apk-qa" else {}
             signer = {"package": package, "java_home": java, "build_tools": str(tools)}
             QASignerBinding(signer)
             qa_plan(profile, qa)
             data.setdefault(alias, {})[profile] = {**existing, "qa": qa, "qa_signing": signer,
                                                             "repository_id": repository_id}
-    return write_private(path, raw, data)
+        elif profile in QA_PROFILES:
+            QASignerBinding(existing["qa_signing"])
+            qa_plan(profile, existing["qa"])
+    return False if preview else write_private(path, raw, data)
 
 
 def sdk_build_tools(sdk):
@@ -314,6 +413,44 @@ def discover_toolchain(required, checkout, *, android):
                 raise PermissionError("TOOLCHAIN_INSIDE_PROJECT")
             environment[key] = str(path)
     return environment
+
+
+def eligible_project_groups(root, checkout, alias, repository, repository_id):
+    from .methodology import checkout as verify_checkout
+    from .project_enrollment import repository_identity
+    from .infisical import PROFILE_FOLDERS, PUBLIC_PROFILES
+    verify_checkout(checkout, repository)
+    if repository_identity(root, repository) != repository_id:
+        raise PermissionError("GITHUB_REPOSITORY_ID_CHANGED")
+    status = local_status(root)
+    state = root / "state"
+    selected = {"prepare", "git-read", "git-fetch", "dirty", "changes"}
+    for profile in (*PROFILES, CODEX_PROFILE):
+        try:
+            configure_profiles(state, alias, repository_id, [profile], checkout, preview=True)
+        except OPERATION_ERRORS:
+            continue
+        selected.add(profile)
+    if status.get("infisical", {}).get("reader_configured"):
+        try:
+            if verify_infisical(root)["authenticated"]:
+                selected.add("infisical-read")
+                if selected & PROFILE_FOLDERS.keys():
+                    selected.update({"infisical-enroll", "infisical-create"})
+                if selected & PUBLIC_PROFILES:
+                    selected.add("infisical-write")
+        except OPERATION_ERRORS:
+            pass
+    if status.get("drive", {}).get("credential_present") and selected & QA_PROFILES:
+        try:
+            verify_drive(state)
+            selected.add("drive-delivery")
+        except OPERATION_ERRORS:
+            pass
+    resend = status.get("resend", {})
+    if resend.get("configured") and resend.get("authorized_recipients") == 1:
+        selected.add("notifications")
+    return sorted(selected)
 
 
 def configure_codex_toolchain(root):
@@ -1281,6 +1418,11 @@ def main():
     commands.add_parser("capabilities")
     identity = commands.add_parser("identity")
     identity.add_argument("repository")
+    eligible = commands.add_parser("eligible-project")
+    eligible.add_argument("checkout", type=Path)
+    eligible.add_argument("alias")
+    eligible.add_argument("repository")
+    eligible.add_argument("repository_id", type=int)
     monitor = commands.add_parser("jobs")
     for field in ("project", "resource", "state", "since", "cursor", "job"):
         monitor.add_argument("--" + field)
@@ -1354,6 +1496,11 @@ def main():
             return
         if action == "identity":
             print(json.dumps(repository_identity(root, args.repository)))
+            return
+        if action == "eligible-project":
+            prepared_unit(root)
+            print(json.dumps(eligible_project_groups(root, args.checkout, args.alias,
+                                                     args.repository, args.repository_id)))
             return
         if action == "jobs":
             fields = {field: getattr(args, field) for field in ("project", "resource", "state", "since", "cursor", "limit")}
