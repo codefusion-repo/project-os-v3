@@ -928,3 +928,30 @@ class InfisicalTests(unittest.TestCase):
         self.assertEqual(jobs.pending_effects(), [])
         with self.assertRaises(PermissionError):
             submit("after-revoke")
+
+
+class ConnectionOnlyTests(unittest.TestCase):
+    def test_connection_is_independent_of_resource_paths(self):
+        from project_os_bridge.infisical import CONNECTION_FIELDS, validate_connection, connection_only
+        data = {key: value for key, value in enrollment_policy().items() if key in CONNECTION_FIELDS}
+        self.assertTrue(connection_only(data))
+        self.assertEqual(validate_connection(data), data)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            write_private(root / BINDINGS, {ENROLLMENT: data})
+            bindings = InfisicalBindings(root, {})
+            self.assertIsNone(bindings.enrollment_policy("demo"))
+            self.assertEqual(bindings.enrollment, data)
+
+    def test_different_connection_does_not_reuse_binding(self):
+        from project_os_bridge.infisical import CONNECTION_FIELDS, PROJECT_ENROLLMENT
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            scope = enrollment_policy()
+            connection = {key: value for key, value in scope.items() if key in CONNECTION_FIELDS}
+            connection["reader"] = "different-identity"
+            scope["repository_id"] = 123
+            write_private(root / BINDINGS, {ENROLLMENT: connection, PROJECT_ENROLLMENT: {"demo": scope}})
+            bindings = InfisicalBindings(root, {})
+            with self.assertRaisesRegex(InfisicalError, "INFISICAL_IDENTITY_CHANGED"):
+                bindings.enrollment_policy("demo")

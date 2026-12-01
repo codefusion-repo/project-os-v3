@@ -451,8 +451,26 @@ class Enrollment:
         elif not status.get("prepared"):
             self.ui.show(name, ["Prepara la instancia Local Bridge para usar esta integración."])
         elif name == "Infisical":
-            self.action("Infisical · Universal Auth", ["infisical"],
-                ["Verifica identidades existentes, o configura política dev/QA e identidades privadas de la instalación."])
+            focus = None
+            while True:
+                configured = self.status().get("infisical", {}).get("reader_configured")
+                choice = self.ui.menu("Infisical", [
+                    ("configure", "Editar configuración" if configured else "Configurar"),
+                    ("verify", "Verificar conexión"), ("back", "Volver")],
+                    descriptions=["Una Machine Identity · Universal Auth. Roles y expiración se administran en Infisical.",
+                                  "El entorno y las carpetas se seleccionan al enrolar cada proyecto."], focus=focus)
+                if choice in (None, "back"):
+                    return
+                focus = choice
+                if choice == "configure":
+                    self.action("Infisical · Universal Auth", ["infisical"],
+                        ["Client ID y Client Secret ocultos. Se valida la autenticación antes de guardar.",
+                         "No se conceden permisos ni se crean recursos."])
+                else:
+                    observed = self.query("verify-infisical")
+                    self.ui.show("Infisical", ["Autenticación verificada; el acceso depende del recurso."
+                                 if observed and observed.get("authenticated") else
+                                 "No se confirmó autenticación. Revisa región, organización e identidad."])
         elif name == "Resend":
             mode = self.ui.menu("Resend · notificaciones internas", [
                 ("configure", "Editar configuración — Remitente y API Key" if status["resend"]["configured"] else "Configurar — Remitente y API Key"),

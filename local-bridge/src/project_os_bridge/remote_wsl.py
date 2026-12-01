@@ -7,7 +7,7 @@ import time
 
 from .github_context import PROJECT
 from .github_operational import FLAG, registry_entries
-from .infisical import (ENROLLMENT, PROJECT_ENROLLMENT, FOLDER, UUID, READ, ENROLL, SCOPE_FIELDS, InfisicalClient, InfisicalError, matches,
+from .infisical import (ENROLLMENT, PROJECT_ENROLLMENT, connection_only, FOLDER, UUID, READ, ENROLL, SCOPE_FIELDS, InfisicalClient, InfisicalError, matches,
                         reader_available, reader_credential, reader_scopes, resource_reader)
 from .maintenance import private_bytes, unique
 from .notifications import canonical, config as resend_config
@@ -273,7 +273,8 @@ class RemoteWSL:
                 binding = bindings.bindings.get(project)
                 bindings.check_binding(project)
                 scope = bindings.enrollment_policy(project)
-                if live.get(PROJECT_ENROLLMENT, {}).get(project, live.get(ENROLLMENT)) != scope:
+                default = live.get(ENROLLMENT)
+                if live.get(PROJECT_ENROLLMENT, {}).get(project, None if connection_only(default) else default) != scope:
                     raise PermissionError("DENIED")
                 if scope is not None:
                     plan["infisical"] = {"policy_sha256": fingerprint(scope)}

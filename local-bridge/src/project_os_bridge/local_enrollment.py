@@ -1,5 +1,6 @@
 """Owner-local enrollment for the existing supervised Bridge instance."""
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -314,9 +315,11 @@ def project_change(root, alias, selected, enabled, *, retain=(), expected=None):
                 bindings = InfisicalBindings(state, data, entries=entries)
                 bindings.check_binding(alias)
                 policy = bindings.enrollment_policy(alias)
-                if alias not in bindings.bindings and policy is None:
+                from .infisical import connection_only
+                connected = connection_only(bindings.enrollment)
+                if alias not in bindings.bindings and policy is None and not connected:
                     raise ValueError("INFISICAL_POLICY_REQUIRED")
-                if "infisical-write" in selected and "writer" not in bindings.bindings.get(alias, policy or {}):
+                if "infisical-write" in selected and "writer" not in bindings.bindings.get(alias, policy or {}) and not (connected and alias not in bindings.bindings):
                     raise PermissionError("INFISICAL_WRITER_REQUIRED")
             if "drive-delivery" in selected:
                 verify_drive(state)
@@ -492,53 +495,108 @@ def configure_resend(root, project, enabled, *, configure_only=False, revoke_all
         return write_private(path, raw, validate_config(modified), 16384)
 
 
+def infisical_field(label, valid, *, default="", secret=False):
+    while True:
+        value = (hidden(label + " (Enter conserva; Ctrl+C cancela): ") if secret else
+                 input(label + (" [" + default + "] (Enter conserva; Ctrl+C cancela): " if default
+                                else " (Ctrl+C cancela): ")).strip())
+        value = value or default
+        if valid(value):
+            return value
+        print("Valor inválido. Revisa " + label + ".")
+
+
 def configure_infisical(root):
-    from .infisical import binding_write_lock, validate_enrollment, SLUG
+    from .infisical import binding_write_lock, validate_connection, SLUG, UUID, connection_only
     with local_change(root) as state:
         path = state / BINDINGS
         raw, data = raw_config(path, 65536, missing=True)
-        policy = data.get(ENROLLMENT)
-        if policy is None:
-            policy = {
-                "region": input("Región Infisical (us/eu): ").strip(),
-                "organization_slug": input("Slug de organización: ").strip(),
-                "organization_id": input("ID de organización (UUID): ").strip(),
-                "environment": input("Entorno (dev/staging): ").strip(),
-                "reader": input("Etiqueta privada de la identidad lectora: ").strip(),
-                "creator": input("Etiqueta privada de la identidad de creación: ").strip(),
-            }
-            for kind in ("public", "private"):
-                value = input("Carpeta " + kind + " autorizada (vacío omite): ").strip()
-                if value:
-                    policy[kind + "_path"] = value
-            validate_enrollment(policy)
+        previous = data.get(ENROLLMENT) or {}
+        region = infisical_field("Región Infisical (us/eu)", lambda v: v in {"us", "eu"},
+                                 default=previous.get("region", ""))
+        slug = infisical_field("Slug de organización (Settings de Infisical)", lambda v: SLUG.fullmatch(v),
+                               default=previous.get("organization_slug", ""))
+        org = infisical_field("ID de organización UUID (Settings de Infisical)", lambda v: UUID.fullmatch(v),
+                              default=previous.get("organization_id", "") if slug == previous.get("organization_slug") else "")
         identities = state / "infisical-identities"
         identities.mkdir(mode=0o700, exist_ok=True)
         private_directory(identities)
-        for role in ("reader", "creator"):
-            label = policy[role]
-            if not SLUG.fullmatch(label):
-                raise ValueError("INVALID_INFISICAL_IDENTITY")
-            credential = identities / (label + ".json")
-            previous, _ = raw_config(credential, 8192, missing=True)
-            if previous is None:
-                value = {"clientId": hidden("Universal Auth client ID (" + role + "): "),
-                         "clientSecret": hidden("Universal Auth client secret (" + role + "): ")}
-                if not all(0 < len(item) <= 2048 and item.isascii() and item.isprintable()
-                           and not any(char.isspace() for char in item) for item in value.values()):
-                    raise ValueError("INVALID_INFISICAL_IDENTITY")
-                with tempfile.TemporaryDirectory(dir=identities) as stage:
-                    candidate = Path(stage) / "identity.json"
-                    write_private(candidate, None, value, 8192)
-                    with InfisicalClient(policy, candidate, lambda: None) as client:
-                        client.login()
-                    write_private(credential, previous, value, 8192)
-            else:
-                with InfisicalClient(policy, credential, lambda: None) as client:
-                    client.login()
-        data[ENROLLMENT] = policy
-        with binding_write_lock(state):
-            return write_private(path, raw, data)
+        old = {}
+        if connection_only(previous):
+            _, old = raw_config(reader_credential(state, previous), 8192, missing=True)
+        valid = lambda value: 0 < len(value) <= 2048 and value.isascii() and all(32 < ord(ch) < 127 for ch in value)
+        client_id = infisical_field("Universal Auth Client ID (Machine Identities)", valid,
+                                    default=old.get("clientId", ""), secret=True)
+        secret = infisical_field("Universal Auth Client Secret", valid,
+                                 default=old.get("clientSecret", "") if client_id == old.get("clientId") else "", secret=True)
+        label = "machine-" + hashlib.sha256((region + ":" + org + ":" + client_id).encode()).hexdigest()[:48]
+        policy = validate_connection({"region": region, "organization_slug": slug, "organization_id": org,
+                                      "reader": label})
+        credential = reader_credential(state, policy)
+        value = {"clientId": client_id, "clientSecret": secret}
+        with tempfile.TemporaryDirectory(dir=identities) as stage:
+            candidate = Path(stage) / "identity.json"
+            write_private(candidate, None, value, 8192)
+            with InfisicalClient(policy, candidate, lambda: None) as client:
+                client.login()
+            with binding_write_lock(state):
+                before, _ = raw_config(credential, 8192, missing=True)
+                if raw_config(path, 65536, missing=True)[0] != raw:
+                    raise PermissionError("CONFIG_CHANGED")
+                changed = write_private(credential, before, value, 8192)
+                data[ENROLLMENT] = policy
+                return write_private(path, raw, data) or changed
+
+
+def verify_infisical(root):
+    from .infisical import read_bindings
+    state = root / "state"
+    policy = read_bindings(state / BINDINGS).get(ENROLLMENT)
+    if not policy:
+        raise ValueError("INFISICAL_CONNECTION_REQUIRED")
+    with InfisicalClient(policy, reader_credential(state, policy), lambda: None) as client:
+        client.login()
+    return {"authenticated": True}
+
+
+def select_infisical_scope(state, project, repository_id, profiles):
+    """Configure only the paths needed by already selected project profiles."""
+    from .infisical import PROJECT_ENROLLMENT, PROFILE_FOLDERS, FOLDER, connection_only, validate_enrollment, binding_write_lock
+    path = state / BINDINGS
+    raw, data = raw_config(path, 65536)
+    connection = data.get(ENROLLMENT)
+    if not connection_only(connection):
+        return
+    if project in data:
+        return  # Existing bindings are verified, never implicitly replaced.
+    scoped = data.get(PROJECT_ENROLLMENT, {})
+    existing = scoped.get(project, {})
+    paths = {PROFILE_FOLDERS[profile] for profile in profiles if profile in PROFILE_FOLDERS}
+    if not paths:
+        raise ValueError("INFISICAL_PROFILE_REQUIRED")
+    if (existing.get("repository_id") == repository_id and paths <= set(existing)
+            and all(existing.get(key) == value for key, value in connection.items())):
+        return
+    print("Infisical: solo dev/staging para desarrollo y QA; permisos se administran en Infisical.")
+    environment = infisical_field("Entorno dev/staging", lambda v: v in {"dev", "staging"},
+                                      default=existing.get("environment", ""))
+    policy = {**connection, "environment": environment, "creator": connection["reader"],
+              "repository_id": repository_id}
+    for key in sorted(paths):
+        other = next((policy[k] for k in ("public_path", "private_path") if k in policy), None)
+        def valid(value):
+            if not FOLDER.fullmatch(value) or len(value) > 256 or value == "/":
+                return False
+            return not other or not ((value.casefold() + "/").startswith(other.casefold() + "/")
+                                     or (other.casefold() + "/").startswith(value.casefold() + "/"))
+        policy[key] = infisical_field("Carpeta " + ("pública" if key == "public_path" else "privada") +
+                                      " del entorno (ruta no raíz, sin solapamiento)", valid, default=existing.get(key, ""))
+    if "public_path" in policy:
+        policy["writer"] = connection["reader"]
+    validate_enrollment(policy, scoped=True)
+    with binding_write_lock(state):
+        data[PROJECT_ENROLLMENT] = {**scoped, project: policy}
+        write_private(path, raw, data)
 
 
 def local_policy(root, *, owner_observation=False):
@@ -662,6 +720,11 @@ def apply_infisical(root, project, *, create):
                 return policy.enrollment_scope(actor, project, eligible, verify=verify)
 
             check()
+            from .infisical import PROFILE_FOLDERS, connection_only
+            if connection_only(bindings.enrollment) and project not in bindings.bindings:
+                repo_id, profiles = scope(set(PROFILE_FOLDERS), verify=True)
+                select_infisical_scope(verifier.state_dir, project, repo_id, profiles)
+                bindings = policy.infisical
             handler = bindings.create if create else bindings.enroll
             result = handler(project, check, scope=scope)
             check()
@@ -806,6 +869,7 @@ def main():
     verify = commands.add_parser("verify-project")
     verify.add_argument("alias")
     commands.add_parser("verify-drive")
+    commands.add_parser("verify-infisical")
     commands.add_parser("update-info")
     update = commands.add_parser("update-apply")
     update.add_argument("expected")
@@ -840,7 +904,7 @@ def main():
     os.umask(0o077)
     root, action = args.root, args.command
     try:
-        prepared = {"identity", "jobs", "verify-project", "verify-drive", "update-info", "update-apply"}
+        prepared = {"identity", "jobs", "verify-project", "verify-drive", "verify-infisical", "update-info", "update-apply"}
         if action in prepared:
             prepared_unit(root)
         if action == "capabilities":
@@ -867,6 +931,9 @@ def main():
         if action == "verify-drive":
             verify_drive(root / "state")
             print(json.dumps({"verified": True}))
+            return
+        if action == "verify-infisical":
+            print(json.dumps(verify_infisical(root)))
             return
         if not (sys.stdin.isatty() and sys.stdout.isatty()) or os.getuid() == 0:
             raise PermissionError("LOCAL_INTERACTIVE_OWNER_REQUIRED")
