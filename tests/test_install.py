@@ -3,6 +3,7 @@ import csv
 import hashlib
 import io
 import os
+import pty
 import shlex
 import shutil
 import subprocess
@@ -54,6 +55,87 @@ def install_fixture(root):
 def transport(root):
     return {'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': f'url.{(root / "remote.git").as_uri()}.insteadOf',
             'GIT_CONFIG_VALUE_0': 'https://github.com/codefusion-repo/project-os-v3.git'}
+
+
+class UbuntuBootstrap(unittest.TestCase):
+    def run_bootstrap(self, answers, *, missing=False, args=(), interactive=True,
+                      existing=False, fail_update=False):
+        # Real installer entry point and TTY; never invoke real sudo/APT.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            kit = install_fixture(root)
+            bin_dir = root / "fake-bin"
+            bin_dir.mkdir()
+            log = root / "apt.log"
+            if existing:
+                (kit / ".venv").mkdir()
+            def stub(name, content):
+                path = bin_dir / name
+                path.write_text("#!/bin/sh\n" + content + "\n")
+                path.chmod(0o700)
+            stub("id", 'if [ "$1" = -u ]; then echo 1000; else exec /usr/bin/id "$@"; fi')
+            stub("grep", 'if [ "${3-}" = /etc/os-release ]; then exit 0; fi; exec /usr/bin/grep "$@"')
+            stub("python3", 'if [ "$1" = -I ]; then [ "$MISSING" = no ]; else exit 1; fi')
+            stub("sudo", 'printf "%s\\n" "$*" >> "$APT_LOG"; '
+                 'if [ "$FAIL_UPDATE" = yes ] && [ "$2" = update ]; then exit 17; fi')
+            env = dict(os.environ, HOME=str(root), PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
+                       APT_LOG=str(log), MISSING="yes" if missing else "no",
+                       FAIL_UPDATE="yes" if fail_update else "no")
+            command = [str(kit / "install.sh"), *args]
+            if interactive:
+                master, slave = pty.openpty()
+                try:
+                    os.write(master, answers.encode())
+                    result = subprocess.run(command, stdin=slave, stdout=slave, stderr=subprocess.PIPE,
+                                            env=env, timeout=10)
+                    os.set_blocking(master, False)
+                    output = bytearray()
+                    while True:
+                        try:
+                            data = os.read(master, 65536)
+                            if not data:
+                                break
+                            output.extend(data)
+                        except BlockingIOError:
+                            break
+                    visible = output.decode(errors="replace")
+                finally:
+                    os.close(slave)
+                    os.close(master)
+            else:
+                result = subprocess.run(command, input=answers.encode(), capture_output=True, env=env, timeout=10)
+                visible = result.stdout.decode(errors="replace")
+            # Stubbed Python intentionally stops after bootstrap; the existing
+            # installer suite exercises actual launcher and venv preparation.
+            self.assertNotEqual(result.returncode, 0)
+            return log.read_text().splitlines() if log.exists() else [], visible, result.returncode
+
+    def test_optional_upgrade_and_default_no(self):
+        calls, visible, _ = self.run_bootstrap("\n")
+        self.assertEqual(calls, [])
+        self.assertIn("Actualizar los paquetes del sistema", visible)
+        calls, _, _ = self.run_bootstrap("s\n")
+        self.assertEqual(calls, ["apt-get update", "apt-get upgrade -y"])
+
+    def test_required_packages_and_upgrade_share_index_refresh(self):
+        calls, _, _ = self.run_bootstrap("s\ns\n", missing=True)
+        self.assertEqual(calls, ["apt-get update", "apt-get upgrade -y", "apt-get install python3-venv"])
+        calls, _, _ = self.run_bootstrap("s\n\n", missing=True)
+        self.assertEqual(calls, ["apt-get update", "apt-get install python3-venv"])
+        calls, _, _ = self.run_bootstrap("\n", missing=True)
+        self.assertEqual(calls, [])
+
+    def test_maintenance_unattended_existing_and_failed_refresh(self):
+        for kwargs in ({"args": ("--prepare-current", "a"*40)},
+                       {"args": ("--project-os-internal", "/fixture")},
+                       {"interactive": False}, {"existing": True}):
+            with self.subTest(kwargs=kwargs):
+                calls, visible, _ = self.run_bootstrap("s\n", **kwargs)
+                self.assertEqual(calls, [])
+                self.assertNotIn("Actualizar los paquetes del sistema", visible)
+        calls, _, code = self.run_bootstrap("s\ns\n", missing=True, fail_update=True)
+        self.assertEqual(calls, ["apt-get update"])
+        self.assertEqual(code, 17)
 
 
 class Installer(unittest.TestCase):
