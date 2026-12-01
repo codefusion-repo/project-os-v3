@@ -324,7 +324,7 @@ PROVIDERS = {
     "Local Bridge": {"name": "Local Bridge", "purpose": "Acceso remoto de agentes",
                      "states": ("Local Bridge",), "secrets": ("runtime-key", "server-key.pem"),
                      "fields": ("issuer", "resource", "subject"), "handler": "bridge_operation",
-                     "disconnect": True, "extra": (("complete", "Completar configuración — Autorizar Browser"),
+                     "disconnect": True, "extra": (("complete", "Completar configuración — Revisar permisos"),
                                                    ("consent", "Permisos de instalación"))},
     "Infisical": {"name": "Infisical", "purpose": "Secretos y variables", "states": ("Infisical",),
                   "secrets": ("clientId", "clientSecret"), "fields": ("region", "organization_slug", "organization_id"),
@@ -796,7 +796,8 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
         if not ui.confirm("Editar configuración" if edit else "Autenticar " + name,
                           ["Completa el consentimiento en la CLI o navegador oficial.",
                            "La sesión nativa puede cambiar; el proveedor puede no conservarla si falla el proceso.",
-                           "No se garantiza rollback de la sesión nativa. Verifica el resultado antes de operar."]):
+                           "No se garantiza rollback de la sesión nativa. Verifica el resultado antes de operar.",
+                           *(["Git HTTPS reutilizará esta misma sesión y configurará su helper global."] if name == "GitHub CLI" else [])]):
             return
         if edit and run([*(provider["login"][:3] if name == "GitHub CLI" else provider["login"]), "--help"])[0]:
             ui.show(name, ["La versión instalada no confirma el flujo de reconexión."])
@@ -808,7 +809,7 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
             return
     authenticated = run(verify)[0] == 0 if needs_login else initially_authenticated
     if authenticated:
-        if name == "GitHub CLI" and not prepare_native_gh(ui):
+        if name == "GitHub CLI" and not needs_login and not prepare_native_gh(ui):
             return False
         if name == "GitHub CLI" and (needs_login or not github_https_ready(run, which)):
             if not needs_login and not ui.confirm("Configurar acceso Git HTTPS", [
