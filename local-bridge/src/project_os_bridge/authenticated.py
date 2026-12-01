@@ -839,7 +839,7 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
 
         @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
         async def infisical_resource_status(project_id: StrictStr | None = None,
-                                             environment: Literal["dev", "staging"] | None = None,
+                                             environment: Literal["dev", "staging", "prod"] | None = None,
                                              path: StrictStr | None = None,
                                              project_name: StrictStr | None = None) -> dict:
             """Verify a native project ID or discover one exact name/slug; optional authorized folder probe."""

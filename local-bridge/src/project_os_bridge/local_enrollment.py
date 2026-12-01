@@ -577,8 +577,8 @@ def select_infisical_scope(state, project, repository_id, profiles):
     if (existing.get("repository_id") == repository_id and paths <= set(existing)
             and all(existing.get(key) == value for key, value in connection.items())):
         return
-    print("Infisical: solo dev/staging para desarrollo y QA; permisos se administran en Infisical.")
-    environment = infisical_field("Entorno dev/staging", lambda v: v in {"dev", "staging"},
+    print("Infisical: dev, staging o prod según los permisos concedidos en Infisical y Project OS.")
+    environment = infisical_field("Entorno dev/staging/prod", lambda v: v in {"dev", "staging", "prod"},
                                       default=existing.get("environment", ""))
     policy = {**connection, "environment": environment, "creator": connection["reader"],
               "repository_id": repository_id}

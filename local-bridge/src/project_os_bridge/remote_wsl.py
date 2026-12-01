@@ -159,7 +159,7 @@ class RemoteWSL:
                 raise PermissionError("DENIED")
         elif (not matches(UUID, target.get("project_id")) or (not metadata_only and (
                 set(target) != {"project_id", "environment", "path"}
-                or target["environment"] not in ("dev", "staging")
+                or target["environment"] not in ("dev", "staging", "prod")
                 or not matches(FOLDER, target["path"]) or target["path"] == "/" or len(target["path"]) > 256))):
             raise PermissionError("DENIED")
         resolved = None

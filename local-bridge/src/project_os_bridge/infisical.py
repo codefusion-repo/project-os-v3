@@ -108,7 +108,7 @@ def validate_scope(data):
     paths = [data[key] for key in PATH_FIELDS if key in data]
     if (not isinstance(data["region"], str) or data["region"] not in HOSTS
             or not matches(UUID, data["organization_id"]) or not matches(SLUG, data["organization_slug"])
-            or data["environment"] not in ("dev", "staging")
+            or data["environment"] not in ("dev", "staging", "prod")
             or not all(matches(SLUG, data[key]) for key in ("reader", "writer", "creator") if key in data)
             or any(not matches(FOLDER, path) or len(path) > 256 for path in paths)
             or len(set(paths)) != len(paths) or data.get("public_path") == "/"):
