@@ -707,11 +707,18 @@ class InfisicalBindings:
         if not same_connection(self.enrollment, data) or (connection_only(self.enrollment) and data[role] != self.enrollment["reader"]):
             raise InfisicalError("INFISICAL_IDENTITY_CHANGED")
         credential = self.identities / (data[role] + ".json")
-        original = _private_bytes(credential, 8192)
+        try:
+            original = _private_bytes(credential, 8192)
+        except (OSError, ValueError):
+            raise InfisicalError("INFISICAL_CREDENTIAL_UNAVAILABLE") from None
 
         def check():
             current()
-            if _private_bytes(credential, 8192) != original:
+            try:
+                observed = _private_bytes(credential, 8192)
+            except (OSError, ValueError):
+                raise InfisicalError("INFISICAL_CREDENTIAL_UNAVAILABLE") from None
+            if observed != original:
                 raise InfisicalError("INFISICAL_CREDENTIAL_CHANGED")
 
         return InfisicalClient(data, credential, check, transport=self.transport)
