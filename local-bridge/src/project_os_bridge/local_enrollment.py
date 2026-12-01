@@ -562,9 +562,9 @@ def edit_bridge(root):
         updated_runtime = {**runtime, "tunnel_id": updated["resource"].rsplit("/", 1)[-1]}
         replacements = {}
         if updated != oauth:
-            replacements[oauth_path] = (json.dumps(updated) + "\\n").encode()
+            replacements[oauth_path] = (json.dumps(updated) + "\n").encode()
         if updated_runtime != runtime:
-            replacements[runtime_path] = (json.dumps(updated_runtime) + "\\n").encode()
+            replacements[runtime_path] = (json.dumps(updated_runtime) + "\n").encode()
         if key != old_key:
             replacements[key_path] = key
         with tempfile.TemporaryDirectory(dir=service) as folder:
