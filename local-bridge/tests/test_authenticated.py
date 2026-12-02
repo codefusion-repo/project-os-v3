@@ -1340,6 +1340,86 @@ class AuthTests(unittest.TestCase):
             self.assertEqual(payload(tool("get_job_evidence", job_id=revoked))["state"], "BLOCKED")
             self.assertEqual((source / "note.txt").read_text(), "dirty\n")
 
+    def test_list_jobs_http_filters_projects_and_preserves_isolation(self):
+        from project_os_bridge.workspace_jobs import SUPERVISED_GRANTS, load_supervised_workspace_policy
+        from test_infisical import write_private
+
+        state, service = (self.root / name for name in ("state", "service"))
+        for directory in (state, service):
+            directory.mkdir(mode=0o700)
+        (state / self.flag.name).touch(mode=0o600)
+        alpha_entry, alpha_sha = self.checkout_fixture("alpha", 101)
+        beta_entry, beta_sha = self.checkout_fixture("beta", 202)
+        runtime = service / "runtime.json"
+        registry = {"tunnel": "fixture", "tunnel_id": "fixture", "image": None,
+                    "github_projects": {"alpha": alpha_entry, "beta": beta_entry}}
+        write_private(runtime, registry)
+        grants = state / SUPERVISED_GRANTS
+        ops = ["workspace_prepare", "workspace_materialize", "expo-test"]
+        write_private(grants, {"alpha": ops, "beta": ops})
+        verifier = Verifier(ISSUER, RESOURCE, SUBJECT, state, jwks=self.jwks)
+        policy = load_supervised_workspace_policy(verifier, [], supervised=True, multi=True)
+        jobs = Jobs(state, policy, workflows=("probe_check", "workspace_prepare", "workspace_execute"))
+        app = build_http_app(verifier, jobs, workspace_candidate=True)
+        headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + self.token()}
+
+        with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+            def call(method, params):
+                response = client.post("/mcp", headers=headers,
+                    json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+                self.assertEqual(response.status_code, 200)
+                return response.json()["result"]
+
+            init = call("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                       "clientInfo": {"name": "test", "version": "1"}})
+            headers["MCP-Protocol-Version"] = init["protocolVersion"]
+
+            def tool(name, *, denied=False, **args):
+                result = call("tools/call", {"name": name, "arguments": args})
+                self.assertEqual(bool(result.get("isError")), denied, result)
+                if not denied:
+                    return json.loads(result["content"][0]["text"])
+
+            def enqueue(project, sha, day):
+                with patch("project_os_bridge.core.now", return_value=f"2026-01-0{day}T00:00:00+00:00"):
+                    return tool("submit_workspace_job", project=project, expected_sha=sha,
+                                profile="expo-test", request_key=f"fixture-{day}")["job_id"]
+
+            def listed(page):
+                return [(row["id"], row["project"]) for row in page["jobs"]]
+
+            alpha_old = (enqueue("alpha", alpha_sha, 1), "alpha")
+            beta = (enqueue("beta", beta_sha, 2), "beta")
+            alpha_new = (enqueue("alpha", alpha_sha, 3), "alpha")
+
+            # The other project's Job falls between the two filtered pages.
+            first = tool("list_jobs", project="alpha", resource="workspace", limit=1)
+            self.assertEqual(listed(first), [alpha_new])
+            folded = tool("list_jobs", project="AlPhA", resource="workspace", limit=1)
+            self.assertEqual(listed(folded), [alpha_new])
+            self.assertEqual(folded["next_cursor"], first["next_cursor"])
+            self.assertTrue(first["next_cursor"])
+            second = tool("list_jobs", project="alpha", resource="workspace", limit=1,
+                          cursor=first["next_cursor"])
+            self.assertEqual(listed(second), [alpha_old])
+            self.assertIsNone(second["next_cursor"])
+            beta_page = tool("list_jobs", project="beta", resource="workspace", limit=1)
+            self.assertEqual(listed(beta_page), [beta])
+            folded = tool("list_jobs", project="BETA", resource="workspace", limit=1)
+            self.assertEqual(listed(folded), [beta])
+            self.assertIsNone(folded["next_cursor"])
+            self.assertIsNone(beta_page["next_cursor"])
+            self.assertEqual(listed(tool("list_jobs")), [alpha_new, beta, alpha_old])
+            tool("list_jobs", project="unknown", resource="workspace", denied=True)
+
+            # A registered alias can lose its grant while its Jobs still exist.
+            write_private(grants, {"alpha": ops})
+            self.assertEqual(listed(tool("list_jobs", project="BETA")), [])
+            self.assertEqual(listed(tool("list_jobs")), [alpha_new, alpha_old])
+            write_private(runtime, {**registry, "github_projects": {"alpha": alpha_entry}})
+            tool("list_jobs", project="beta", resource="workspace", denied=True)
+            self.assertEqual(listed(tool("list_jobs")), [alpha_new, alpha_old])
+
     def test_remote_wsl_uses_oauth_exact_plan_and_no_replay(self):
         from project_os_bridge.diagnostics import Diagnostics
         from project_os_bridge.github_operational import MultiProjectContext
