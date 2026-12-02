@@ -51,14 +51,19 @@ def commands(root):
     # Trust only this private CA for the readiness probe.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.load_verify_locations(cafile=str(ca))
-    env = {"PATH":"/usr/bin:/bin", "HOME":str(Path.home()), "LC_ALL":"C",
-           "XDG_RUNTIME_DIR":f"/run/user/{os.getuid()}"}
-    # The service uses the agent's native tool paths and session locations.
     home = Path.home()
     providers = home / ".local/share/project-os-v3/providers"
-    env["PATH"] = ":".join(map(str, (home / ".local/bin", providers / "npm/bin",
-                                  providers / "node/bin", providers / "supabase",
-                                  Path("/usr/local/bin"), Path("/usr/bin"), Path("/bin"))))
+    managed = (providers / "node/bin", providers / "npm/bin", providers / "supabase")
+    # User systemd supplies the installation's native PATH. Relative entries
+    # would resolve differently in each Job's working directory.
+    native = [Path(entry) for entry in os.get_exec_path() if os.path.isabs(entry)]
+    fallback = (home / ".local/bin", Path("/usr/local/bin"), Path("/usr/bin"), Path("/bin"))
+    # The installed clients live here. Keep native Python first and preserve
+    # the venv path even when sys.executable is a symlink to host Python.
+    venv_bin = Path(sys.prefix) / "bin"
+    paths = [path for path in (*managed, *native, *fallback) if path != venv_bin]
+    env = {"PATH": os.pathsep.join(map(str, dict.fromkeys((*paths, venv_bin)))),
+           "HOME": str(home), "LC_ALL": "C", "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"}
     for name in ("GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
                  "CODEX_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME"):
         if os.environ.get(name):

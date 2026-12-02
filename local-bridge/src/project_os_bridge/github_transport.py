@@ -96,7 +96,7 @@ def native_account():
     return data["id"], data["login"]
 
 
-def gh_request(config_dir, endpoint, *, strict=False):
+def gh_request(config_dir, endpoint, *, strict=False, use_native_path=False):
     # None selects the same owner-local configuration as the native CLI.
     # Explicit paths remain available to existing isolated test fixtures.
     # Never inherit tokens, proxy/debug settings or Git configuration.
@@ -115,7 +115,9 @@ def gh_request(config_dir, endpoint, *, strict=False):
             raise PermissionError("Private gh config required")
     except (OSError, ValueError):
         return {"complete": False, "error": "GH_CONFIG_UNAVAILABLE"}
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(Path.home() if native else config_dir),
+    # Maintenance keeps the fixed system PATH for integrity checks.
+    path = os.pathsep.join(entry for entry in os.get_exec_path() if os.path.isabs(entry)) if use_native_path else ""
+    env = {"PATH": path or "/usr/bin:/bin", "HOME": str(Path.home() if native else config_dir),
            "GH_CONFIG_DIR": str(config_dir), "GH_PROMPT_DISABLED": "1",
            "GH_HOST": "github.com", "NO_COLOR": "1", "GH_NO_UPDATE_NOTIFIER": "1"}
     limit = 2 * 1024 * 1024 if strict else 1_048_576

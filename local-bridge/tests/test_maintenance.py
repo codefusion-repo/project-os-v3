@@ -461,13 +461,20 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_fixed_transient_service_command(self):
         # Inspect the real launch argv without calling the host's service manager.
-        with patch.object(m, "command") as cmd:
+        with patch.object(m, "command") as cmd, patch.dict(os.environ, {
+                "PATH": "/fixture/bin", "GH_CONFIG_DIR": "/fixture/native $gh",
+                "XDG_CONFIG_HOME": "/fixture/config", "GH_TOKEN": "fixture-only"}, clear=True):
             m.Maintenance.launch(self.service, m.request_id("request-1"))
         args = cmd.call_args.args
         self.assertEqual(args[:5], ("/usr/bin/systemd-run", "--user", "--collect",
                                     "--no-block", "--unit=" + m.UNIT))
         self.assertIn("--property=Type=exec", args)
         self.assertIn("/usr/bin/python3", args)
+        self.assertIn("PATH=/usr/bin:/bin", args)
+        self.assertIn("GH_CONFIG_DIR=/fixture/native $$gh", args)
+        self.assertIn("XDG_CONFIG_HOME=/fixture/config", args)
+        self.assertNotIn("PATH=/fixture/bin", args)
+        self.assertNotIn("GH_TOKEN=fixture-only", args)
         self.assertNotIn("--scope", args)
         self.assertNotIn("request-1", args)
 
@@ -628,12 +635,13 @@ class TransportTests(unittest.TestCase):
             context = Mock()
             context.__enter__ = Mock(return_value=proc)
             context.__exit__ = Mock(return_value=False)
-            with patch.dict(os.environ, {"GH_TOKEN": "secret", "GH_DEBUG": "api"}), \
+            with patch.dict(os.environ, {"GH_TOKEN": "secret", "GH_DEBUG": "api", "PATH": "/fixture/bin"}), \
                     patch.object(transport.subprocess, "Popen", return_value=context) as launch:
                 self.assertEqual(transport.gh_request(config, "repos/" + m.REPO + "/actions/runs/123",
                                                      strict=True), {"complete": True, "data": {"id": 1}})
             self.assertEqual(launch.call_args.kwargs["env"]["GH_CONFIG_DIR"], str(config))
             self.assertEqual(launch.call_args.kwargs["env"]["HOME"], str(config))
+            self.assertEqual(launch.call_args.kwargs["env"]["PATH"], "/usr/bin:/bin")
             self.assertNotIn("GH_TOKEN", launch.call_args.kwargs["env"])
             self.assertNotIn("GH_DEBUG", launch.call_args.kwargs["env"])
             self.assertIn("GET", launch.call_args.args[0])

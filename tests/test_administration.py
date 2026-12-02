@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -146,8 +147,6 @@ class Providers(unittest.TestCase):
             def run(args):
                 if args == ["node", "--version"]:
                     return 0, "v24.22.3"
-                if args == ["npm", "prefix", "-g"]:
-                    return 0, "/usr"
                 return 0, ""
 
             def release(tool, _, launch):
@@ -173,6 +172,50 @@ class Providers(unittest.TestCase):
                 str(setup.provider_directory() / "npm"), "--engine-strict",
                 "--registry", "https://registry.npmjs.org", setup.NATIVE["Codex"]["package"]]])
             self.assertEqual(setup.provider_directory().stat().st_mode & 0o777, 0o700)
+
+    def test_native_node_in_user_service_path_installs_to_existing_managed_prefix(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            native = home / "installed tools" / "node/bin"
+            native.mkdir(parents=True)
+            shell_only = home / "shell-only/bin"
+            shell_only.mkdir(parents=True)
+            node = native / "node"
+            node.write_text('''#!/bin/sh
+case "$1" in
+    --version) printf 'v24.1.0\\n' ;;
+    */npm) exec /bin/sh "$@" ;;
+    */codex) printf 'codex via native Node\\n' ;;
+esac
+''')
+            npm = native / "npm"
+            npm.write_text('''#!/usr/bin/env node
+if [ "$1" = --version ]; then printf '11.0.0\\n'; exit; fi
+test "$1 $2 $3" = 'install --global --prefix' || exit 1
+printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
+/bin/chmod 700 "$4/bin/codex"
+''')
+            for tool in (node, npm):
+                tool.chmod(0o700)
+            gh_config = home / "native GitHub session"
+            manager = Mock(return_value=(0, json.dumps({"type": "as", "data": [
+                f"PATH=.:{native}::/usr/bin:/bin", f"GH_CONFIG_DIR={gh_config}", "GH_TOKEN=fixture-only"]})))
+            with (patch.dict(os.environ, {"HOME": str(home), "PATH": str(shell_only),
+                                          "GH_CONFIG_DIR": str(home / "shell-only-gh")}, clear=True),
+                  patch.object(setup, "install_release") as release):
+                setup.use_service_environment(run=manager)
+                setup.activate_native_paths()
+                self.assertEqual(os.environ["GH_CONFIG_DIR"], str(gh_config))
+                self.assertNotIn("GH_TOKEN", os.environ)
+                self.assertNotIn(str(shell_only), os.get_exec_path())
+                self.assertTrue(all(os.path.isabs(p) for p in os.get_exec_path()))
+                self.assertEqual(shutil.which("npm"), str(npm))
+                self.assertTrue(setup.install_npm_provider(setup.NATIVE["Codex"], RecordingUI(), setup.probe,
+                                                          lambda cmd: setup.probe(cmd)[0], shutil.which))
+                self.assertEqual(shutil.which("codex"), str(setup.provider_directory() / "npm/bin/codex"))
+                self.assertEqual(setup.probe(["codex", "--version"]), (0, "codex via native Node\n"))
+                release.assert_not_called()
+            self.assertEqual(manager.call_args.args[0][-1], "Environment")
 
     def test_incompatible_node_cancel_stops_only_selected_provider_and_supabase_uses_release(self):
         ui = RecordingUI(consent=False)
@@ -412,6 +455,24 @@ class LocalProjects(unittest.TestCase):
             self.assertEqual(local.git(repo, "check-ignore", ".project-os/config.json").returncode, 0)
 
 class ProductionAdministration(unittest.TestCase):
+    def test_sdk_diagnostics_reports_missing_tools_and_native_preparation(self):
+        ui = Mock()
+        ui.menu.side_effect = ["sdk", "back"]
+        admin = tui.Administration(selector, setup, ui=ui)
+        with (patch.object(admin, "status", return_value={}), patch.object(admin, "query") as query,
+              patch.object(tui.shutil, "which", side_effect=lambda name: "/usr/bin/" + name
+                           if name in {"node", "npm", "java"} else None)):
+            admin.diagnostics()
+        self.assertIn(("sdk", "SDKs y herramientas de build"), ui.menu.call_args.args[1])
+        title, lines = ui.show.call_args.args
+        self.assertEqual(title, "SDKs y herramientas de build")
+        self.assertIn("node · en PATH", lines)
+        for tool in ("flutter", "javac", "sdkmanager", "gradle"):
+            self.assertIn(tool + " · fuera de PATH", lines)
+        for guide in ("flutter doctor", "JAVA_HOME", "ANDROID_HOME", "./gradlew", "Expo / React Native"):
+            self.assertIn(guide, "\n".join(lines))
+        query.assert_not_called()
+
     def test_catalog_and_native_sessions(self):
         self.assertEqual(set(setup.INTEGRATIONS), {"Git y GitHub", "Codex", "Local Bridge",
             "Infisical", "Resend", "Google Drive", "Supabase", "Vercel", "ADB"})

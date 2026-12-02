@@ -258,16 +258,43 @@ def provider_directory():
     return Path.home() / ".local/share/project-os-v3/providers"
 
 
+def use_service_environment(*, run=probe):
+    """Use the user manager's tool paths and native session locations in the TUI."""
+    if sys.platform != "linux":
+        return
+    manager = "org.freedesktop.systemd1"
+    code, output = run(["/usr/bin/busctl", f"--address=unix:path=/run/user/{os.getuid()}/bus",
+                        "--json=short", "get-property", manager, "/org/freedesktop/systemd1",
+                        manager + ".Manager", "Environment"])
+    if code:
+        return
+    try:
+        result = json.loads(output)
+        if result["type"] != "as" or not isinstance(result["data"], list):
+            return
+        values = dict(entry.split("=", 1) for entry in result["data"])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return
+    # Keep only the variables used by the Bridge. Never forward manager tokens
+    # or evaluate its values as shell input.
+    for name in ("PATH", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                 "CODEX_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME"):
+        if values.get(name):
+            os.environ[name] = values[name]
+        else:
+            os.environ.pop(name, None)
+
+
 def activate_native_paths():
     if sys.platform != "linux":
         return
     root = provider_directory()
-    if not owned_directory(root, private=True):
-        return
-    paths = [str(path) for path in (root / "node/bin", root / "npm/bin", root / "supabase")
-             if owned_directory(path)]
-    current = os.environ.get("PATH", os.defpath).split(os.pathsep)
-    os.environ["PATH"] = os.pathsep.join(dict.fromkeys([*paths, *current]))
+    managed = (root / "node/bin", root / "npm/bin", root / "supabase")
+    paths = ([str(path) for path in managed if owned_directory(path)]
+             if owned_directory(root, private=True) else [])
+    native = [entry for entry in os.get_exec_path() if os.path.isabs(entry)]
+    fallback = (str(Path.home() / ".local/bin"), "/usr/local/bin", "/usr/bin", "/bin")
+    os.environ["PATH"] = os.pathsep.join(dict.fromkeys([*paths, *native, *fallback]))
 
 
 def installed_tunnel(*, run=probe):
@@ -408,20 +435,15 @@ def install_npm_provider(provider, ui, run, launch, which):
         return False
     if platform.system() != "Linux" or os.getuid() == 0:
         return False
-    rc, output = run(["npm", "prefix", "-g"])
-    prefix = Path(output.strip())
-    if (rc or not prefix.is_relative_to(Path.home()) or not owned_directory(prefix / "bin")
-            or str(prefix / "bin") not in os.environ.get("PATH", "").split(os.pathsep)):
-        prefix = provider_directory() / "npm"
+    prefix = provider_directory() / "npm"
     registry = "https://registry.npmjs.org"
     command = ["npm", "install", "--global", "--prefix", str(prefix), "--engine-strict",
                "--registry", registry, provider["package"]]
     if not ui.confirm("Instalar " + provider["tool"], [" ".join(command)]):
         return False
-    if prefix == provider_directory() / "npm":
-        if not (owned_directory(prefix.parent, create=True, private=True)
-                and owned_directory(prefix / "bin", create=True, private=True)):
-            raise PermissionError("Unsafe npm prefix")
+    if not (owned_directory(prefix.parent, create=True, private=True)
+            and owned_directory(prefix / "bin", create=True, private=True)):
+        raise PermissionError("Unsafe npm prefix")
     if launch(command):
         return False
     activate_native_paths()

@@ -222,6 +222,7 @@ class Administration:
         return rc == 0
 
     def run(self):
+        self.providers.use_service_environment()
         self.providers.activate_native_paths()
         actions = {"projects": self.projects, "integrations": self.integrations,
                    "diagnostics": self.diagnostics, "jobs": self.monitor, "update": self.update}
@@ -402,17 +403,26 @@ class Administration:
 
     def diagnostics(self):
         status = self.status()
-        options = [(key, key) for key in ("host", "security", "runtime", "service", "network", "jobs", "audit")]
+        options = [("sdk", "SDKs y herramientas de build")]
+        options += [(key, key) for key in ("host", "security", "runtime", "service", "network", "jobs", "audit")]
         summary = [platform.release(), "Python " + platform.python_version(), self.connection(status)]
-        for tool in ("node", "npm", "flutter", "dart", "java", "adb", "sdkmanager", "gradle"):
-            if shutil.which(tool):
-                summary.append(tool + " disponible")
         while True:
             choice = self.ui.menu("Entorno y diagnóstico", options + [("back", "Volver")], descriptions=summary)
             if choice in (None, "back"):
                 return
-            result = self.query("diagnostics", choice)
-            self.ui.show(choice, self.evidence(result))
+            if choice == "sdk":
+                tools = ("node", "npm", "npx", "flutter", "dart", "java", "javac", "adb", "sdkmanager", "gradle")
+                lines = [tool + (" · en PATH" if shutil.which(tool) else " · fuera de PATH") for tool in tools]
+                self.ui.show("SDKs y herramientas de build", [*lines, "",
+                    "Flutter/Dart · usa el SDK Flutter, añade su bin al PATH y ejecuta flutter doctor.",
+                    "Android · usa el JDK y SDK requeridos por el proyecto. Revisa JAVA_HOME y ANDROID_HOME. "
+                    "Usa el gestor nativo del SDK para preparar plataformas y build-tools.",
+                    "Gradle · usa ./gradlew si el proyecto lo incluye, aunque gradle no figure en PATH.",
+                    "Expo / React Native · usa Node y las dependencias y CLI locales del proyecto.",
+                    "Consulta local-bridge/WSL-VALIDATION.md para preparar las rutas del servicio y verificar desde un Job."])
+            else:
+                result = self.query("diagnostics", choice)
+                self.ui.show(choice, self.evidence(result))
 
     @staticmethod
     def evidence(result):

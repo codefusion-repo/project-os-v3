@@ -566,6 +566,12 @@ class Maintenance:
             if not PATH.fullmatch(str(path)) or path.resolve(strict=True) != path:
                 raise ValueError("Invalid maintenance installation path")
         env = clean_env()
+        # Keep the native gh session selected for preflight across the hop to
+        # the transient unit. Its executable and all other subprocess inputs
+        # still come from the fixed maintenance environment.
+        for name in ("GH_CONFIG_DIR", "XDG_CONFIG_HOME"):
+            if os.environ.get(name):
+                env[name] = os.environ[name].replace("$", "$$")  # systemd command-line expansion
         command("/usr/bin/systemd-run", "--user", "--collect", "--no-block",
                 "--unit=" + UNIT, "--property=Type=exec", "--property=UMask=0077",
                 "--property=WorkingDirectory=/", "--property=StandardOutput=null",
