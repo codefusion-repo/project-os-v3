@@ -33,7 +33,11 @@ class NativePermissions(unittest.TestCase):
                 for key in ("OPENAI_API_KEY", "CODEX_API_KEY"):
                     env.pop(key, None)
                 with patch.dict(os.environ, env, clear=True):
+                    before = config.read_bytes() if config.exists() else None
                     self.assertFalse(setup.codex_permissions_ready(root))
+                    with self.assertRaisesRegex(PermissionError, "CODEX_PROFILE_CONFIGURATION_CANCELLED"):
+                        setup.configure_codex_permissions(root, confirm=lambda: False)
+                    self.assertEqual(config.read_bytes() if config.exists() else None, before)
                     self.assertTrue(setup.configure_codex_permissions(root))
                     saved = config.read_bytes()
                     current = tomllib.loads(saved.decode())

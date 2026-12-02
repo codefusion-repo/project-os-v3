@@ -819,7 +819,7 @@ CODEX_PERMISSIONS = {
 }
 
 
-def reconcile_codex_permissions(rpc, *, verify_only=False, confirm=None):
+def reconcile_codex_permissions(rpc, *, verify_only=False, confirm=None, temporary_selector=False):
     """Use Codex's native config editor; do not parse or rewrite its TOML."""
     config = rpc("config/read", {"includeLayers": True})
     user = next(layer for layer in config["layers"] if layer["name"]["type"] == "user")
@@ -828,9 +828,13 @@ def reconcile_codex_permissions(rpc, *, verify_only=False, confirm=None):
              for name, value in CODEX_PERMISSIONS.items() if current.get(name) != value]
     # Named profiles require a native selector. Keep an explicit default
     # or legacy sandbox selection; otherwise use the native workspace default.
-    effective = config.get("config", {})
+    sources = (user["config"], config.get("config", {}))
+    if temporary_selector:
+        # Exclude the retry's session flag while preserving selectors from active layers.
+        sources = (layer["config"] for layer in config["layers"]
+                   if layer["name"]["type"] != "sessionFlags" and not layer.get("disabledReason"))
     if not any(source.get(key) is not None
-               for source in (user["config"], effective)
+               for source in sources
                for key in ("default_permissions", "sandbox_mode")):
         edits.append({"keyPath": "default_permissions", "value": ":workspace",
                       "mergeStrategy": "replace"})
@@ -846,9 +850,27 @@ def reconcile_codex_permissions(rpc, *, verify_only=False, confirm=None):
     return True
 
 
+class _CodexMissingPermissionSelector(ValueError):
+    pass
+
+
 def configure_codex_permissions(root, *, verify_only=False, confirm=None):
+    try:
+        return _codex_permissions_session(root, verify_only=verify_only, confirm=confirm)
+    except _CodexMissingPermissionSelector:
+        # Verification can report the missing selector without starting another session.
+        if verify_only:
+            return False
+        return _codex_permissions_session(root, verify_only=False, confirm=confirm,
+                                          temporary_selector=True)
+
+
+def _codex_permissions_session(root, *, verify_only, confirm, temporary_selector=False):
     """Short-lived local JSON-RPC session, not another provider or login."""
-    with subprocess.Popen(["codex", "app-server"], cwd=root, stdin=subprocess.PIPE,
+    command = ["codex", "app-server"]
+    if temporary_selector:
+        command.extend(["--config", 'default_permissions=":workspace"'])
+    with subprocess.Popen(command, cwd=root, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         pending = b""
         request_id = 0
@@ -869,6 +891,13 @@ def configure_codex_permissions(root, *, verify_only=False, confirm=None):
                         raw, pending = pending.split(b"\n", 1)
                         message = json.loads(raw)
                         if message.get("id") == request_id:
+                            error = message.get("error")
+                            if (method == "config/read" and isinstance(error, dict)
+                                    and error.get("code") == -32603
+                                    and error.get("message") == (
+                                        "failed to resolve feature override precedence: config defines "
+                                        "`[permissions]` profiles but does not set `default_permissions`")):
+                                raise _CodexMissingPermissionSelector("CODEX_CONFIG_RPC_FAILED")
                             if "error" in message or not isinstance(message.get("result"), dict):
                                 raise ValueError("CODEX_CONFIG_RPC_FAILED")
                             return message["result"]
@@ -887,7 +916,8 @@ def configure_codex_permissions(root, *, verify_only=False, confirm=None):
             rpc("initialize", {"clientInfo": {"name": "project-os", "version": "3"},
                                "capabilities": {"experimentalApi": True}})
             send({"method": "initialized"})
-            return reconcile_codex_permissions(rpc, verify_only=verify_only, confirm=confirm)
+            return reconcile_codex_permissions(rpc, verify_only=verify_only, confirm=confirm,
+                                               temporary_selector=temporary_selector)
         finally:
             process.stdin.close()
             try:
