@@ -106,13 +106,14 @@ def service_operation(root, action):
         record = maintenance.current()
         if record and record["state"] not in {"SUCCEEDED", "BLOCKED"}:
             raise RuntimeError("BRIDGE_MAINTENANCE_BUSY")
-        if action in {"stop", "restart"} and before["active"] == "active":
+        if action == "restart" or (action == "stop" and before["active"] == "active"):
             jobs = Jobs(root / "state", Policy([]), read_only=True)
             # Prevent claims and new durable submissions between idle check and stop.
             with exclusive_worker(jobs), closing(sqlite3.connect(jobs.db, timeout=1)) as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                maintenance.idle_jobs()
-                operate(unit, "stop")
+                maintenance.idle_jobs(allow_unresolved_effects=action == "stop")
+                if before["active"] == "active":
+                    operate(unit, "stop")
         if action in {"start", "restart"}:
             current = snapshot(unit)
             if not current["linked"]:

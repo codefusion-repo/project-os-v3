@@ -246,7 +246,7 @@ class EnrollmentTests(unittest.TestCase):
             root = Path(folder)
             state = root / "state"
             state.mkdir(mode=0o700)
-            jobs = Jobs(state, Policy([]))
+            Jobs(state, Policy([]))
             @contextmanager
             def lock(*_):
                 yield
@@ -266,6 +266,90 @@ class EnrollmentTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "Pending jobs"):
                         enrollment.service_operation(root, action)
                 operate.assert_not_called()
+
+    def test_terminal_effect_allows_stop_then_offline_reconcile_and_start(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from project_os_bridge import lifecycle, maintenance
+        from project_os_bridge.authenticated import exclusive_http_service
+        from project_os_bridge.reconcile import reconcile
+        from project_os_bridge.worker import WorkerBusy, exclusive_worker, run_pending
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            (root / "service").mkdir(mode=0o700)
+            jobs = Jobs(state, Policy([]), workflows=("workspace_execute",))
+            ident, token, context = "a" * 32, "b" * 32, "c" * 64
+            with jobs.transaction() as conn:
+                conn.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)",
+                             (ident, "owner", "workspace", "workspace_execute", "prior",
+                              "FAILED", '{"reason":"cleanup_unconfirmed"}', "created", "updated"))
+                jobs.event(conn, ident, "FAILED")
+                conn.execute("INSERT INTO fixture_effects(job_id,token,context_id) VALUES(?,?,?)",
+                             (ident, token, context))
+            before = jobs.pending_effects()
+            calls = []
+            service = {"linked": True, "active": "active", "pending_job": False}
+
+            def operate(_, action):
+                calls.append(action)
+                service["active"] = "active" if action == "start" else "inactive"
+                if action == "stop":
+                    with self.assertRaises(sqlite3.OperationalError):
+                        with sqlite3.connect(jobs.db, timeout=0) as competing:
+                            competing.execute("BEGIN IMMEDIATE")
+                return service.copy()
+
+            with (patch.object(enrollment, "prepared_unit", return_value=root / "unit"),
+                  patch.object(enrollment, "exclusive_lifecycle", nullcontext),
+                  patch.object(enrollment, "snapshot", side_effect=lambda _: service.copy()),
+                  patch.object(enrollment, "require_no_installation"),
+                  patch.object(lifecycle, "operate", side_effect=operate)):
+                with exclusive_worker(jobs), self.assertRaises(WorkerBusy):
+                    enrollment.service_operation(root, "stop")
+                record = {"state": "RUNNING"}
+                with patch.object(maintenance.Maintenance, "current", return_value=record):
+                    with self.assertRaisesRegex(RuntimeError, "MAINTENANCE_BUSY"):
+                        enrollment.service_operation(root, "stop")
+                for job_state, result, reason in (
+                        ("RUNNING", None, "Pending jobs"),
+                        ("SUCCEEDED", {"qa_delivery_request": {"state": "QUEUED"}}, "Pending QA delivery"),
+                        ("SUCCEEDED", {}, "Pending QA finalization")):
+                    with jobs.transaction() as conn:
+                        conn.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)",
+                                     ("qa", "owner", "workspace", "workspace_execute", "qa", job_state,
+                                      json.dumps(result), "created", "updated"))
+                        conn.execute("INSERT INTO workspace_inputs VALUES(?,?)",
+                                     ("qa", json.dumps({"qa_signer_sha256": "d" * 64})))
+                    with self.assertRaisesRegex(RuntimeError, reason):
+                        enrollment.service_operation(root, "stop")
+                    with jobs.transaction() as conn:
+                        conn.execute("DELETE FROM workspace_inputs WHERE job_id='qa'")
+                        conn.execute("DELETE FROM jobs WHERE id='qa'")
+                with self.assertRaisesRegex(RuntimeError, "Unresolved effects"):
+                    enrollment.service_operation(root, "restart")
+                with exclusive_http_service(state):
+                    self.assertEqual(enrollment.service_operation(root, "stop")["active"], "inactive")
+                    self.assertEqual(jobs.pending_effects(), before)
+                    with self.assertRaises(BlockingIOError):
+                        with exclusive_http_service(state):
+                            reconcile(jobs, ident, quiescent=True)
+                with self.assertRaisesRegex(RuntimeError, "Unresolved effects"):
+                    maintenance.Maintenance.idle_jobs(SimpleNamespace(state=state))
+                with self.assertRaisesRegex(RuntimeError, "Unresolved effects"):
+                    enrollment.service_operation(root, "restart")
+                with exclusive_http_service(state):
+                    reconcile(jobs, ident, quiescent=True)
+                self.assertEqual(enrollment.service_operation(root, "start")["active"], "active")
+                run_pending(jobs)
+            self.assertEqual(calls, ["stop", "start"])
+            self.assertEqual(jobs.pending_effects(), [])
+            with jobs.transaction() as conn:
+                row = conn.execute("SELECT state,result FROM jobs WHERE id=?", (ident,)).fetchone()
+                self.assertEqual(tuple(row), ("FAILED", '{"reason":"cleanup_unconfirmed"}'))
+                self.assertEqual([row[0] for row in conn.execute("SELECT state FROM events")], ["FAILED"])
 
     def test_revoke_all_notifications_preserves_other_scopes_and_secret(self):
         with tempfile.TemporaryDirectory() as folder:

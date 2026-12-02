@@ -530,7 +530,7 @@ class Enrollment:
                 reconnect = session == "reconnect"
             if self.providers.native_setup("GitHub CLI", native["GitHub CLI"], self.ui,
                                            root=self.root, edit=configured, reconnect=reconnect):
-                return self.providers.native_setup("Git", native["Git"], self.ui, root=self.root, edit=False)
+                return self.providers.native_setup("Git", native["Git"], self.ui, root=self.root, edit=configured)
             return False
         if choice == "verify":
             connected = self.providers.native_verify("GitHub CLI", native["GitHub CLI"], self.ui, root=self.root)

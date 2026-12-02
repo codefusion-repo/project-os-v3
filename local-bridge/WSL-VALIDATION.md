@@ -174,14 +174,15 @@ For the authorized operational diagnostic capability, follow the README section:
 ## 5. Separate fixture and production gates
 
 
-## 6. Local reconciliation after uncertain fixture effects
+## 6. Local reconciliation after uncertain effects
 
-An unresolved effect fences later jobs. Stop the existing service, verify the exact job's processes/effects are quiescent locally, then use the existing reconciliation command. No automatic replay or removal of unrelated resources.
+An unresolved workspace effect fences later Jobs. A revoked workspace grant can leave a Job queued behind that fence. Using the original Job ID, its authenticated owner can call `cancel_job(job_id)` to cancel that queued Job. This writes only its cancellation and discloses only whether cancellation occurred. Verify the Job with the unresolved effect separately.
 
-Stop the existing service and verify the exact job's processes are quiescent locally before acknowledging.
+Use **Detener Local Bridge** in the TUI or the guarded command below. Stop holds the worker and maintenance locks and closes the window for new Job admission during shutdown. Queued or running work, pending QA signing or delivery, and active maintenance still block it. Terminal uncertainty stays in the database and keeps dispatch fenced until reconciliation.
 
 ```bash
 # Only on the explicitly reviewed independent installation, as its service user.
+local-bridge/.venv/bin/python -I -m project_os_bridge.local_enrollment --root "$ROOT" service stop
 local-bridge/.venv/bin/python -I -m project_os_bridge.reconcile --state-dir "$ROOT/state" --list
 ```
 
@@ -194,7 +195,7 @@ read -rp 'Exact pending job ID: ' JOB_ID
 local-bridge/.venv/bin/python -I -m project_os_bridge.reconcile --state-dir "$ROOT/state" --confirm-absent "$JOB_ID" --confirm-quiescent
 ```
 
-Confirm only the exact job after local verification of quiescence. Preserve unresolved historical effects.
+Confirm only the exact Job after local verification of quiescence. When verified, use **Iniciar Local Bridge** or `local_enrollment --root "$ROOT" service start` with the same reviewed interpreter. Check authenticated health and the original Job. Its terminal state and evidence remain available within existing read permissions. For Infisical administration Jobs, use the [enrollment recovery procedure](REMOTE-WSL.md#recover-a-historical-enrollment).
 
 Historical execution evidence remains in Git.
 

@@ -677,7 +677,8 @@ def valid_git_email(value):
 
 def edit_git_identity(ui, run, launch):
     name, email = git_identity(run)
-    code, output = run(["gh", "api", "--hostname", "github.com", "--method", "GET", "user"])
+    code, output = (1, "") if valid_git_name(name) and valid_git_email(email) else run(
+        ["gh", "api", "--hostname", "github.com", "--method", "GET", "user"])
     if code == 0:
         try:
             account = json.loads(output)
@@ -710,25 +711,27 @@ def edit_git_identity(ui, run, launch):
             "Se modifica user.name y user.email globales del usuario WSL.",
             "La identidad de autor no acredita por sí sola la titularidad de la cuenta."]):
         return False
-    previous_name, previous_email = git_identity(run)
-    if launch(["git", "config", "--global", "user.name", name]):
-        ui.show("Git y GitHub", ["No se confirmó el cambio de nombre. Revisa Git y vuelve a editar."])
-        return False
-    if launch(["git", "config", "--global", "user.email", email]):
-        restore = ["git", "config", "--global", "user.name", previous_name] if previous_name else [
-            "git", "config", "--global", "--unset", "user.name"]
-        restored = launch(restore) == 0
-        ui.show("Git y GitHub", ["No se guardó el correo. " + (
-            "Se restauró el nombre anterior." if restored else "Revisa la identidad antes de reintentar.")])
-        return False
-    if git_identity(run) != (name, email):
-        ui.show("Git y GitHub", ["No se pudo confirmar la identidad guardada."])
+    previous = git_identity(run)
+    try:
+        saved_name = launch(["git", "config", "--global", "user.name", name]) == 0
+        saved_email = saved_name and launch(["git", "config", "--global", "user.email", email]) == 0
+        saved = saved_email and git_identity(run) == (name, email)
+    except (OSError, KeyboardInterrupt, subprocess.SubprocessError):
+        saved = False
+    if not saved:
+        for key, old, observed in zip(("user.name", "user.email"), previous, git_identity(run)):
+            if old != observed:
+                args = [key, old] if old else ["--unset", key]
+                launch(["git", "config", "--global", *args])
+        ui.show("Git y GitHub", ["No se confirmó la identidad nueva. " + (
+            "Se conservaron los valores anteriores." if git_identity(run) == previous else
+            "Revisa la identidad antes de reintentar.")])
         return False
     ui.show("Git y GitHub", ["Identidad Git configurada. No equivale a una cuenta autenticada."])
     return True
 
 
-def native_verify(name, provider, ui, *, root, run=None):
+def native_verify(name, provider, ui, *, root, run=None, which=None):
     run = run or (lambda args: probe(args, cwd=root))
     if name == "Git":
         name_value, email = git_identity(run)
@@ -736,6 +739,12 @@ def native_verify(name, provider, ui, *, root, run=None):
         ui.show("Git y GitHub", ["Identidad Git configurada." if ok else "Identidad pendiente o inválida."])
         return ok
     if name == "ADB":
+        if not (which or shutil.which)("adb"):
+            ui.show(name, ["ADB no está disponible en el PATH."])
+            return False
+        if not ui.confirm("Consultar dispositivos ADB", [
+                "adb devices puede iniciar el servidor ADB local.", provider["help"]]):
+            return False
         rc, output = run(["adb", "devices"])
         states = [line.split()[1] for line in output.splitlines()[1:] if len(line.split()) >= 2]
         ui.show(name, ["Dispositivos activos: " + str(states.count("device")),
@@ -765,7 +774,8 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
         if launch(["adb", "disconnect"]):
             ui.show(name, ["Desconexión TCP no confirmada."])
             return False
-        return native_verify(name, provider, ui, root=root, run=run)
+        ui.show(name, ["ADB confirmó la desconexión TCP."])
+        return True
     command = provider.get("logout")
     if not command:
         return False
@@ -1057,9 +1067,7 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
             return edit_git_identity(ui, run, launch)
         return native_verify(name, provider, ui, root=root, run=run)
     if name == "ADB":
-        if ui.confirm("Consultar dispositivos ADB", ["adb devices; puede iniciar el servidor ADB local.", provider["help"]]):
-            return native_verify(name, provider, ui, root=root, run=run)
-        return False
+        return native_verify(name, provider, ui, root=root, run=run, which=which)
     # Repair incomplete native configuration before login/status: those
     # operations themselves require a usable config.toml.
     if name == "Codex":

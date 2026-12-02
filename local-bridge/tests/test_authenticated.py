@@ -1184,6 +1184,7 @@ class AuthTests(unittest.TestCase):
             self.assertTrue(tool(client, "cancel_job", job_id=ids[0]).get("isError", False))
 
     def test_supervised_preparation_grants_and_legacy_resource_isolation(self):
+        from project_os_bridge.core import now
         from project_os_bridge.workspace_jobs import (SUPERVISED_GRANTS, load_supervised_workspace_policy)
         from project_os_bridge.worker import run_pending
         instance = self.root / "instance"
@@ -1288,6 +1289,46 @@ class AuthTests(unittest.TestCase):
             self.assertTrue(tool("workspace_context", **args, paths=["note.txt"]).get("isError", False))
             self.assertTrue(tool("get_job_evidence", job_id=job).get("isError", False))
             runtime.write_text(original_runtime)
+            # A is running when B is admitted. A's terminal uncertain effect
+            # fences dispatch before the worker can notice revocation of B.
+            active = payload(tool("submit_workspace_job", **args, request_key="uncertain-a"))["job_id"]
+            claimed = jobs.claim()
+            self.assertEqual(claimed["id"], active)
+            self.assertEqual(payload(tool("cancel_job", job_id=active)), {"cancelled": False})
+            context_id = "c" * 64
+            with jobs.transaction() as conn:
+                conn.execute("UPDATE jobs SET workflow='workspace_execute' WHERE id=?", (active,))
+                conn.execute("INSERT INTO fixture_effects(job_id,token,context_id) VALUES(?,?,?)",
+                             (active, "frozen-token", context_id))
+                stamp = now()
+            waiting = payload(tool("submit_workspace_job", **args, request_key="fenced-b"))["job_id"]
+            with jobs.transaction() as conn:
+                other = "8" * 32
+                conn.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)",
+                             (other, "different-owner", "workspace", "workspace_prepare", "other",
+                              "QUEUED", None, stamp, stamp))
+            flag.unlink()
+            self.assertTrue(tool("cancel_job", job_id=active).get("isError", False))
+            jobs.finish(active, "FAILED", {"reason": "cleanup_unconfirmed"})
+            self.assertIsNone(jobs.claim())
+            self.assertTrue(tool("get_job_evidence", job_id=waiting).get("isError", False))
+            self.assertTrue(tool("cancel_job", job_id=other).get("isError", False))
+            self.assertTrue(tool("cancel_job", job_id=active).get("isError", False))
+            self.assertEqual(payload(tool("cancel_job", job_id=waiting)), {"cancelled": True})
+            self.assertEqual(payload(tool("cancel_job", job_id=waiting)), {"cancelled": False})
+            self.assertTrue(tool("get_job_status", job_id=waiting).get("isError", False))
+            self.assertFalse(flag.exists())
+            self.assertEqual([row["job_id"] for row in jobs.pending_effects()], [active])
+            self.assertIsNone(jobs.claim())
+            from project_os_bridge.reconcile import reconcile
+            reconcile(jobs, active, quiescent=True)
+            run_pending(jobs)
+            with jobs.transaction() as conn:
+                events = [row[0] for row in conn.execute(
+                    "SELECT state FROM events WHERE job_id=? ORDER BY id", (waiting,))]
+                self.assertEqual(events, ["QUEUED", "CANCELLED"])
+            flag.touch(mode=0o600)
+            flag.write_text(json.dumps({"demo": original}))
             revoked = payload(tool("submit_workspace_job", **args, request_key="revoked"))["job_id"]
             flag.unlink()
             run_pending(jobs)

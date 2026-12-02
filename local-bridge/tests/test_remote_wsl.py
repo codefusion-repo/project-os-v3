@@ -509,6 +509,18 @@ class RemoteWSLTests(unittest.TestCase):
 
         write_private(self.state / BINDINGS, before)
         second = self.submit("finish", continue_from=job_id, enroll_infisical=True)
+        def try_replacing_reconciled_binding(_bindings, _project, _check, *, scope, mark, environment):
+            mark({**before[PROJECT], "public_path": "/out-of-scope"}, "pending")
+            self.fail("the original write must remain protected before any replacement")
+
+        with patch.object(InfisicalBindings, "enroll", autospec=True, side_effect=try_replacing_reconciled_binding):
+            self.run_worker()
+        denied = self.jobs.get(ACTOR, second)
+        self.assertEqual((denied["state"], denied["result"]["reason"]),
+                         ("BLOCKED", "AUTHORIZATION_OR_TARGET_CHANGED"))
+        self.assertEqual(json.loads((self.state / BINDINGS).read_text()), before)
+        self.assertTrue(self.reconcile(second)["continuation_available"])
+        second = self.submit("verify", continue_from=second, enroll_infisical=True)
         self.run_worker()
         result = self.jobs.get(ACTOR, second)
         self.assertEqual(result["state"], "SUCCEEDED", result)
@@ -548,13 +560,104 @@ class RemoteWSLTests(unittest.TestCase):
         extended = json.loads((self.state / BINDINGS).read_text())
         self.assertEqual(set(extended[PROJECT]["environments"]), {"dev", "staging"})
         self.assertEqual(extended[PROJECT]["project_id"], source["id"])
-        self.assertEqual(self.reconcile(staged)["targets"]["infisical_binding"], "matches")
+        displaced = identities.with_name("fixture-identities-displaced")
+        identities.rename(displaced)
+        unavailable = self.reconcile(staged)
+        self.assertEqual(unavailable["targets"]["infisical_binding"], "matches")
+        self.assertFalse(unavailable["continuation_available"])
+        # Older runs persisted the observed lack of authority in the result.
+        with self.jobs.transaction() as conn:
+            conn.execute("UPDATE jobs SET result=json_set(result,'$.continuation_available',json('false')) "
+                         "WHERE id=?", (staged,))
+        with self.assertRaises(PermissionError):
+            self.submit("missing-credential", continue_from=staged, enroll_infisical=True, environment="staging")
+        identities.mkdir(mode=0o700)
+        rotated = identities / "reader.json"
+        write_private(rotated, {"clientId": "rotated-reader", "clientSecret": BOOTSTRAP})
+        self.assertFalse(self.reconcile(staged)["continuation_available"])
+        with self.assertRaises(PermissionError):
+            self.submit("rotated-credential", continue_from=staged, enroll_infisical=True, environment="staging")
+        rotated.unlink()
+        identities.rmdir()
+        displaced.rename(identities)
+        self.assertTrue(self.reconcile(staged)["continuation_available"])
+        with patch.object(self.admin, "script_sha256", "f" * 64):
+            self.assertFalse(self.reconcile(staged)["continuation_available"])
+            with self.assertRaises(PermissionError):
+                self.submit("changed-script", continue_from=staged, enroll_infisical=True, environment="staging")
+        with self.assertRaises(PermissionError):
+            self.submit("different-environment", continue_from=staged, enroll_infisical=True, environment="dev")
+        with self.assertRaises(PermissionError):
+            self.submit("different-operation", continue_from=staged)
         resumed = self.submit("finish-staging", continue_from=staged, enroll_infisical=True,
                               environment="staging")
-        self.run_worker()
+        self.assertEqual(resumed, self.submit("finish-staging", continue_from=staged, enroll_infisical=True,
+                                             environment="staging"))
+        with patch.object(InfisicalBindings, "activate", autospec=True) as rewrite:
+            self.run_worker()
+            rewrite.assert_not_called()
         self.assertEqual(self.jobs.get(ACTOR, resumed)["state"], "SUCCEEDED")
+        with self.assertRaisesRegex(ValueError, "CONTINUATION_ALREADY_USED"):
+            self.submit("second-slot", continue_from=staged, enroll_infisical=True, environment="staging")
         self.assertEqual(json.loads((self.state / BINDINGS).read_text()), extended)
         self.assertFalse(any(call[0] == "POST" for call in cloud.folder_requests))
+        # A missing journal may only be reconstructed offline from retained
+        # matching evidence. An observed binding alone is insufficient.
+        historical = self.submit("historical", enroll_infisical=True, environment="staging")
+        self.assertEqual(self.jobs.claim()["id"], historical)
+        with self.jobs.transaction() as conn:
+            conn.execute("DELETE FROM remote_wsl_effects WHERE job_id=?", (historical,))
+        with exclusive_worker(self.jobs):
+            self.assertEqual(self.jobs.recover_interrupted(), 1)
+        with self.assertRaisesRegex(ValueError, "OPERATOR_RECONCILIATION_REQUIRED"):
+            self.reconcile(historical)
+        with self.assertRaises(QueueLimitError):
+            self.submit("unreconciled", continue_from=historical, enroll_infisical=True, environment="staging")
+
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from project_os_bridge import reconcile as offline
+        from project_os_bridge.authenticated import exclusive_http_service
+        output = StringIO()
+        args = ["reconcile", "--state-dir", str(self.state), "--reconcile-remote-wsl", historical,
+                "--confirm-quiescent"]
+        with (patch("sys.argv", args),
+              patch.object(offline, "load_config", return_value=policy.verifier),
+              patch("project_os_bridge.workspace_jobs.load_supervised_workspace_policy", return_value=policy),
+              patch("project_os_bridge.lifecycle.exclusive_lifecycle", nullcontext),
+              patch("project_os_bridge.maintenance_guard.require_no_installation"),
+              redirect_stdout(output), redirect_stderr(StringIO())):
+            with exclusive_http_service(self.state), self.assertRaises(SystemExit) as live:
+                offline.main()
+            self.assertEqual(live.exception.code, 1)
+            changed = {**extended, PROJECT: {**extended[PROJECT],
+                       "environments": {key: value for key, value in extended[PROJECT]["environments"].items()
+                                        if key != "staging"}}}
+            write_private(self.state / BINDINGS, changed)
+            self.restart_policy()
+            with patch("project_os_bridge.workspace_jobs.load_supervised_workspace_policy",
+                       return_value=self.jobs.policy), self.assertRaises(SystemExit) as unproven:
+                offline.main()
+            self.assertEqual(unproven.exception.code, 1)
+            with self.jobs.transaction() as conn:
+                self.assertIsNone(conn.execute("SELECT 1 FROM remote_wsl_effects WHERE job_id=?",
+                                               (historical,)).fetchone())
+            self.assertEqual(Diagnostics(policy.verifier, self.state.parent).jobs()[
+                "unresolved_administration_effects"], 1)
+            write_private(self.state / BINDINGS, extended)
+            offline.main()
+        recovered = json.loads(output.getvalue())
+        self.assertTrue(recovered["targets"]["binding_precondition_verified"])
+        self.assertTrue(recovered["continuation_available"])
+        self.assertEqual(recovered["state"], "INTERRUPTED")
+        recovered_child = self.submit("verify-historical", continue_from=historical,
+                                      enroll_infisical=True, environment="staging")
+        with patch.object(InfisicalBindings, "activate", autospec=True) as rewrite:
+            self.run_worker()
+            rewrite.assert_not_called()
+        self.assertEqual(self.jobs.get(ACTOR, recovered_child)["state"], "SUCCEEDED")
+        self.assertEqual(self.jobs.get(ACTOR, historical)["state"], "INTERRUPTED")
+        self.assertEqual(json.loads((self.state / BINDINGS).read_text()), extended)
         # Revocation is not repaired by a new request after a process restart.
         write_private(self.state / BINDINGS, {PROJECT_ENROLLMENT: {PROJECT: modern}})
         self.restart_policy()

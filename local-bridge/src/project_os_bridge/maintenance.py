@@ -694,7 +694,7 @@ class Maintenance:
     def rollback_tx(self):
         return read_json(self.venv.parent / ".venv-install.rollback/transaction.json")
 
-    def idle_jobs(self):
+    def idle_jobs(self, *, allow_unresolved_effects=False):
         # Early read-only check to avoid a predictable service outage. The
         # existing coordinator repeats the authoritative check after stop.
         db = self.state / "jobs.sqlite3"
@@ -718,6 +718,10 @@ class Maintenance:
                                 "AND json_extract(workspace_inputs.request,'$.qa_signer_sha256') IS NOT NULL "
                                 "AND json_extract(jobs.result,'$.qa_finalization') IS NULL LIMIT 1").fetchone():
                     raise RuntimeError("Pending QA finalization")
+            # A plain stop can leave terminal effects fenced for offline
+            # reconciliation. Upgrade and restart require a reconciled state.
+            if allow_unresolved_effects:
+                return
             if conn.execute("SELECT 1 FROM fixture_effects WHERE resolved_at IS NULL LIMIT 1").fetchone():
                 raise RuntimeError("Unresolved effects")
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_wsl_inputs'").fetchone() and conn.execute(
