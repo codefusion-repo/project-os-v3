@@ -947,7 +947,7 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
         """List authorized Jobs with bounded metadata, filters and keyset pagination."""
         actor = principal()
         check_session = live_reader(actor)
-        project, check_alias = (None, lambda: None)
+        check_alias = lambda: None
         if project is not None:
             project, check_alias = await asyncio.to_thread(workspace_alias, project)
 
