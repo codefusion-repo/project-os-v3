@@ -1012,10 +1012,16 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
 
     @mcp.tool(annotations=write)
     def cancel_job(job_id: str) -> dict:
-        """Cancel the caller's queued disposable job; running jobs are not cancellable."""
+        """Cancel a caller-owned queued Job, including a workspace Job after resource revocation."""
         actor = principal()
-        workspace_access(actor, job_id)
-        return {"cancelled":jobs.cancel(actor,job_id)}
+        try:
+            workspace_access(actor, job_id)
+            return {"cancelled": jobs.cancel(actor, job_id)}
+        except PermissionError:
+            # This path only changes a queued row owned by the authenticated
+            # caller. It gives no read access or authority over a running Job.
+            live_reader(actor)()
+            return {"cancelled": jobs.cancel(actor, job_id, queued_workspace_only=True)}
 
     if fixture_reader is not None:
         @mcp.tool(annotations=read)

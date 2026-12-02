@@ -25,7 +25,7 @@ La propuesta de valor incluye continuidad entre conversaciones independientes: d
 
 Decisión LB-ARCH-20261124-29, [#8](https://github.com/codefusion-repo/project-os-v3/issues/8), [#18](https://github.com/codefusion-repo/project-os-v3/issues/18), [aclaración -45](https://github.com/codefusion-repo/project-os-v3/pull/20#issuecomment-7149970678): PM → Browser Chat (orquestador) → router pequeño → Codex o Browser Chat directo → estado/evidencia → Browser Chat review y closeout autorizado. Existen dos implementadores: Codex, que se ejecuta en el terminal, y ChatGPT Browser, que utiliza herramientas autorizadas de Project OS v3. Local Bridge y terminal no son implementadores. Browser define tarea, alcance y restricciones y revisa el resultado; Codex razona, prepara ramas, implementa, prueba y resuelve problemas. El Bridge transporta la tarea, ejecuta al agente, conserva evidencia y gestiona el ciclo de vida del Job. Un turno CLI completado no acredita cumplimiento; la rama final observada se evalúa en review, no mediante un segundo evaluador determinista del Bridge.
 
-Auto prefiere Codex solo con permiso vigente, disponibilidad y capacidad/cuota confirmadas; si no está disponible o agota cuota confirmada, browser directo continúa mediante GitHub Connector y Bridge según permisos. Browser explícito no deriva a Codex; codex explícito no tiene fallback implícito. La TUI administrativa no es un segundo motor de ejecución. Cambio de ejecutor exige reconciliar HEAD, rama, diff, jobs, tests y efectos inciertos, confirmar que el anterior terminó y mantener exclusividad por worktree; no replay incierto ni credenciales transferidas. El handoff conserva identidad del trabajo, estado SQLite cuando corresponda y evidencias compartidas sin recaptura manual por el PM; GitHub/Git y estado durable local son fuentes complementarias. Browser conserva contexto, planificación, coordinación y verificación de permisos y realiza review basada en evidencia, separada de la ejecución, no autoevaluación del ejecutor ni aprobación humana ficticia. El contrato está aprobado; el provider/router de LB-09 es candidato versionado, pendiente de CI, integración y activación real. Browser directo y terminal directo permanecen disponibles. Metodología y templates invariantes entre proveedores ([ratificación -44](https://github.com/codefusion-repo/project-os-v3/pull/20#issuecomment-7149887145)).
+Auto prefiere Codex solo con permiso vigente, disponibilidad y capacidad/cuota confirmadas; si no está disponible o agota cuota confirmada, browser directo continúa mediante GitHub Connector y Bridge según permisos. Browser explícito no deriva a Codex; codex explícito no tiene fallback implícito. La TUI administrativa no es un segundo motor de ejecución. Cambio de ejecutor exige reconciliar HEAD, rama, diff, jobs, tests y efectos inciertos, confirmar que el anterior terminó y mantener exclusividad por worktree; no replay incierto ni credenciales transferidas. El handoff conserva identidad del trabajo, estado SQLite cuando corresponda y evidencias compartidas sin recaptura manual por el PM; GitHub/Git y estado durable local son fuentes complementarias. Browser conserva contexto, planificación, coordinación y verificación de permisos y realiza review basada en evidencia, separada de la ejecución, no autoevaluación del ejecutor ni aprobación humana ficticia. LB-09 está integrado. El recorrido supervisado de implementación y review tiene [evidencia operativa en #64](https://github.com/codefusion-repo/project-os-v3/issues/64#issuecomment-7333289708). Browser directo y terminal directo permanecen disponibles. Metodología y templates invariantes entre proveedores ([ratificación -44](https://github.com/codefusion-repo/project-os-v3/pull/20#issuecomment-7149887145)).
 
 ## Experiencia de usuario
 
@@ -219,23 +219,24 @@ Aceptación: identidad autorizada y boot completo, QA real y negativos, APK liga
 | operational_diagnostics | Implementada, con grant separado |
 | get_job_status | Implementada |
 | get_job_evidence | Implementada |
-| cancel_job | Implementada para trabajos en cola |
+| cancel_job | Cancela Jobs propios en cola, incluso Jobs de workspace cuyo acceso al recurso se revocó |
 | Recuperación e idempotencia | Implementadas para el alcance actual |
 
 Reutilizar jobs autenticados, estado durable, ownership, grants, idempotencia, exclusividad, status/evidence/cancel y reconciliación para builds, tests y Android QA; no crear otro motor de ejecución ni registro paralelo. Los trabajos largos devuelven identidad durable; evidencia vincula revisión, perfil, resultado y digest de artefacto, con logs acotados/saneados y fallos explícitos. La cancelación de trabajos activos requiere semántica segura propia; no se presume implementada.
 
+La TUI puede detener un Bridge sin trabajo activo ni pendiente aunque un Job terminal conserve efectos inciertos. La detención conserva la evidencia y el fence. El reinicio combinado y la actualización exigen además reconciliar los efectos. Para una cola bloqueada tras la revocación, el titular puede cancelar su Job de workspace encolado por ID y luego seguir el procedimiento del Job que conserva el fence. [Recuperación local](../local-bridge/WSL-VALIDATION.md#6-local-reconciliation-after-uncertain-effects).
+
 #### E. Integración opcional de Codex — LB-09 (#18)
 
-| Interfaz o capacidad candidata | Responsabilidad |
+| Interfaz vigente | Responsabilidad |
 |---|---|
-| codex_status | Consultar disponibilidad efectiva y señales soportadas de cuota |
-| codex_execute | Ejecutar implementación autorizada mediante Codex en terminal |
-| codex_execution_status | Consultar progreso y resultado |
-| Handoff | Reconciliar estado y continuar en Browser sin transferencia manual de prompts |
+| `codex_capabilities` | Consultar el catálogo autorizado, disponibilidad y señales soportadas de cuota |
+| `submit_codex_job` | Solicitar implementación o review mediante Codex, con la cola y el worker existentes |
+| `list_jobs`, `wait_job`, `get_job_status`, `get_job_evidence` | Consultar el trabajo durable y su evidencia dentro de la autorización vigente |
 
 Router pequeño auto/browser/codex, no otro motor. Browser sigue siendo implementador directo; Codex es opcional. Aplicar la arquitectura adaptativa anterior, autorización, exclusividad, disponibilidad/cuota verificadas y reconciliación antes de transferir trabajo. Aceptación: fallback browser directo cuando proceda, handoff con evidencia compartida, sin doble ejecución ni efectos inciertos. [#18](https://github.com/codefusion-repo/project-os-v3/issues/18).
 
-**Contrato de interfaces:** los nombres anteriores son candidatos derivados del producto, no APIs congeladas ni capacidades ya implementadas. Elegir el mínimo contrato tipado por entregable; pueden agruparse operaciones y compartir handlers. No introducir herramientas genéricas por anticipación.
+El contrato de uso, parámetros y grants está en el [runbook de Codex](../local-bridge/README.md#codex-local--lb-09).
 
 #### Recorrido de aceptación de extremo a extremo
 
@@ -355,7 +356,7 @@ QA: conservar APK release único arm64-v8a+x86_64, firma persistente por proyect
 
 ### Continuidad LB-09
 
-[Decisión PM](https://github.com/codefusion-repo/project-os-v3/issues/8#issuecomment-7236764316): LB-05 y LB-07 cerrados en su alcance vigente; prioridad #18 → #60 → #17. Codex CLI local reutiliza el entorno local configurado, el checkout, las credenciales locales existentes y Jobs. El provider candidato requiere enrolamiento explícito del perfil `codex-implement`; no implica activación. No se agregan contenedores, credenciales, daemon permanente ni motor paralelo. La capacidad se consulta mediante el protocolo oficial de Codex cuando esté soportado, sin deducir cuota del texto. Validación real pendiente.
+[Decisión PM](https://github.com/codefusion-repo/project-os-v3/issues/8#issuecomment-7236764316): LB-05 y LB-07 cerrados en su alcance vigente; prioridad #18 → #60 → #17. Codex CLI local reutiliza el entorno local configurado, el checkout, las credenciales locales existentes y Jobs. El proveedor requiere enrolamiento explícito del perfil `codex-implement`. No se agregan contenedores, credenciales, daemon permanente ni motor paralelo. La capacidad se consulta mediante el protocolo oficial de Codex cuando esté soportado, sin deducir cuota del texto.
 
 La [decisión vigente del PM](https://github.com/codefusion-repo/project-os-v3/issues/8#issuecomment-7240221947) prioriza #62 antes de #17. Infisical Cloud Free es opcional y reutiliza el Bridge supervisado, los grants por proyecto y los Jobs del entorno local. La configuración pública se consume en perfiles registrados y las credenciales privadas se limitan al paso de prueba autorizado. Los proyectos productivos y Doppler quedan fuera del enrolamiento. La aceptación de permisos y revocación reales corresponde al dogfood autorizado. Consulta el [contrato de enrolamiento](../local-bridge/README.md#infisical-cloud).
 
@@ -370,3 +371,5 @@ El candidato de #62 añade una política privada reutilizable para reservar proy
 La TUI administra entorno, integraciones y proyectos; Browser Chat dirige el desarrollo con la metodología central. Descubrimiento acotado por carpeta, adopción local revisable, asociación multirrepositorio y enlaces del Bridge reutilizan las preferencias privadas y la identidad GitHub verificada. Los perfiles sugeridos por manifiestos requieren selección explícita. La autoridad de instalación, el estado del proveedor y el acceso a un recurso se observan por separado.
 
 El menú de recursos deriva los grants de las operaciones seleccionadas y usa el registro, los perfiles, el binding Infisical, el enrolamiento Drive y los scopes de Resend existentes. La autorización de lectura del monitor se comprueba en el momento de consultar. Ver [recorrido supervisado](../local-bridge/README.md#enrolamiento-desde-project-os-v3) y [aceptación WSL](../local-bridge/WSL-VALIDATION.md#aceptación-operativa-del-enrolamiento-unificado). El attach operativo de dispositivos y la distribución con testers dependen de [#17](https://github.com/codefusion-repo/project-os-v3/issues/17) y [#72](https://github.com/codefusion-repo/project-os-v3/issues/72). La entrega privada existente continúa usando la carpeta Drive del propietario.
+
+En Infisical, la reconciliación conserva la observación histórica del journal. La admisión de una continuación revalida la autoridad exacta, el entorno, el script y el binding. La recuperación sin journal exige evidencia durable verificable por el propietario local. [Contrato de recuperación WSL](../local-bridge/REMOTE-WSL.md#recover-a-historical-enrollment).

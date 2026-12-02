@@ -155,7 +155,6 @@ class Jobs:
                 raise PermissionError("DENIED")
             self.policy.admin.authorize(principal, admin, request_key)
             project = admin["project"]
-            plan = self.policy.admin.require(principal, project, enroll_infisical=admin["enroll_infisical"], environment=admin.get("environment"))
             admin_json = json.dumps(admin, sort_keys=True, separators=(",", ":"))
         elif admin is not None or expires is not None:
             raise ValueError("Unexpected administration parameters")
@@ -182,7 +181,7 @@ class Jobs:
                         raise ValueError("Idempotency conflict")
                 return row["id"]
             if workflow == "remote_wsl_enrollment":
-                approval, journal = self.policy.admin.admit(c, principal, admin, plan)
+                approval, journal = self.policy.admin.admit(c, principal, admin)
             # An active workspace execution owns a journaled effect until cleanup.
             # Admit other workspace jobs to the queue only; claim still fences all
             # unresolved effects and the exclusive worker remains unchanged.
@@ -380,12 +379,17 @@ class Jobs:
                 c.execute("UPDATE fixture_effects SET resolved_at=? WHERE job_id=? AND context_id=? AND resolved_at IS NULL",
                           (now(),job_id,fixture_context))
 
-    def cancel(self,principal,job_id):
+    def cancel(self, principal, job_id, *, queued_workspace_only=False):
         with self.transaction() as c:
-            row = c.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            row = c.execute("SELECT principal,resource,workflow,state FROM jobs WHERE id=?", (job_id,)).fetchone()
             if not row or row["principal"] != principal:
                 raise PermissionError("DENIED")
-            self.policy.require(principal,"cancel",row["resource"])
+            if queued_workspace_only:
+                if (row["resource"] != "workspace" or row["workflow"] not in {"workspace_prepare", "workspace_execute"}
+                        or row["state"] not in {"QUEUED", "CANCELLED"}):
+                    raise PermissionError("DENIED")
+            else:
+                self.policy.require(principal, "cancel", row["resource"])
             if row["state"] != "QUEUED":
                 return False
             self.transition(c,job_id,"QUEUED","CANCELLED")

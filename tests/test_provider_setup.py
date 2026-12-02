@@ -1,7 +1,8 @@
+import os
 import subprocess
 import importlib.util
 import tempfile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import sys
 import unittest
 from pathlib import Path
@@ -48,6 +49,94 @@ class GuidedActionsTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("provider_setup", ROOT / "tools/provider_setup.py")
         self.module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.module)
+
+    def test_adb_verification_and_setup_share_consent_and_device_states(self):
+        provider = self.module.NATIVE["ADB"]
+        run = Mock(return_value=(0, "List of devices attached\none\tdevice\ntwo\toffline\nthree\tunauthorized\n"))
+        ui = Mock()
+        ui.confirm.return_value = False
+        which = Mock(return_value=None)
+        with patch.object(self.module.shutil, "which", which):
+            self.assertFalse(self.module.native_verify("ADB", provider, ui, root=ROOT, run=run))
+        run.assert_not_called()
+        ui.confirm.assert_not_called()
+
+        which.return_value = "/fixture/adb"
+        with patch.object(self.module.shutil, "which", which):
+            self.assertFalse(self.module.native_verify("ADB", provider, ui, root=ROOT, run=run))
+        ui.confirm.assert_called_once()
+        self.assertNotIn(["adb", "devices"], [call.args[0] for call in run.call_args_list])
+
+        # Simulate a stopped server: only the devices command starts it.
+        running = False
+
+        def adb(args):
+            nonlocal running
+            if args == ["adb", "devices"]:
+                running = True
+                return (0, "List of devices attached\none\tdevice\ntwo\toffline\nthree\tunauthorized\n")
+            return (0, "fixture version")
+
+        run.side_effect = adb
+        ui.reset_mock()
+        run.reset_mock()
+        ui.confirm.side_effect = lambda *_: self.assertFalse(running) or True
+        self.assertTrue(self.module.native_setup("ADB", provider, ui, root=ROOT, run=run, which=which))
+        self.assertTrue(running)
+        ui.confirm.assert_called_once()
+        self.assertEqual([call.args[0] for call in run.call_args_list].count(["adb", "devices"]), 1)
+        ui.show.assert_called_with("ADB", ["Dispositivos activos: 1", "Offline: 1", "Sin autorización: 1"])
+
+    def test_explicit_git_author_edit_preserves_gh_session_and_previous_values(self):
+        spec = importlib.util.spec_from_file_location("enrollment_tui", ROOT / "tools/enrollment_tui.py")
+        tui = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tui)
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+                os.environ, {"GIT_CONFIG_GLOBAL": str(Path(folder) / "gitconfig")}):
+            original = ("Previous Author", "previous@example.invalid")
+            wanted = ("Edited Author", "edited@example.invalid")
+            for key, value in zip(("user.name", "user.email"), original):
+                subprocess.run(["git", "config", "--global", key, value], check=True)
+            ui = Mock()
+            ui.menu.return_value = "keep"
+            ui.confirm.return_value = True
+            verify = Mock(return_value=True)
+            real_setup = self.module.native_setup
+
+            def setup(name, provider, ui, **kwargs):
+                if name == "GitHub CLI":
+                    return verify(**kwargs)
+                return real_setup(name, provider, ui, run=run, launch=launch, **kwargs)
+
+            def run(args):
+                if args[0] == "gh":
+                    self.assertEqual(args[-1], "user")
+                    return 0, "{}"
+                return self.module.probe(args)
+
+            def launch(args):
+                self.assertEqual(args[0], "git")
+                if args[-2:] == ["user.email", wanted[1]] and reject_email:
+                    return 1
+                return self.module.execute(args)
+
+            reject_email = False
+            with patch.object(self.module, "native_setup", side_effect=setup):
+                admin = Mock(root=ROOT, ui=ui, providers=self.module)
+                ui.entry.side_effect = ["", ""]
+                self.assertFalse(tui.Enrollment.github_operation(admin, "git", "configure", {}, True))
+                self.assertEqual(self.module.git_identity(run), original)
+                ui.entry.side_effect = wanted
+                reject_email = True
+                self.assertFalse(tui.Enrollment.github_operation(admin, "git", "configure", {}, True))
+                self.assertEqual(self.module.git_identity(run), original)
+                ui.entry.side_effect = wanted
+                reject_email = False
+                self.assertTrue(tui.Enrollment.github_operation(admin, "git", "configure", {}, True))
+                self.assertEqual(self.module.git_identity(run), wanted)
+            self.assertEqual(verify.call_count, 3)
+            self.assertTrue(all(call.kwargs["reconnect"] is False for call in verify.call_args_list))
 
     def test_noninteractive_never_launches(self):
         def forbidden(*args):

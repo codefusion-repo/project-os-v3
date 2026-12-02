@@ -6,7 +6,7 @@ from pathlib import Path
 from .authenticated import exclusive_http_service
 from .core import Jobs, Policy
 from .worker import exclusive_worker
-from .workos_auth import private_directory, private_file
+from .workos_auth import load_config, private_directory, private_file
 
 
 def reconcile(jobs, job_id, *, quiescent=False):
@@ -34,30 +34,44 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--list", action="store_true")
     mode.add_argument("--confirm-absent", metavar="JOB_ID")
+    mode.add_argument("--reconcile-remote-wsl", metavar="JOB_ID",
+                      help="Verify historical enrollment evidence with the service stopped")
     parser.add_argument("--confirm-quiescent", action="store_true",
                         help="Operator verified all processes and effects of this job have stopped")
     args = parser.parse_args()
-    if args.confirm_quiescent != bool(args.confirm_absent):
-        parser.error("Explicit local quiescence required only with --confirm-absent")
+    if args.confirm_quiescent != (args.confirm_absent is not None or args.reconcile_remote_wsl is not None):
+        parser.error("Explicit local quiescence required when reconciling a job")
     if os.getuid() == 0:
         parser.error("Run as the unprivileged service account")
     os.umask(0o077)
     private_directory(args.state_dir)
     for name in ("jobs.sqlite3", "probe.sqlite3"):
         private_file(args.state_dir / name)
-    with exclusive_http_service(args.state_dir):
-        jobs = Jobs(args.state_dir, Policy([]))
-        if args.list:
-            with exclusive_worker(jobs):
-                jobs.recover_interrupted()
-                print(json.dumps([{"job_id": row["job_id"], "context_known": row["context_id"] is not None}
-                                  for row in jobs.pending_effects()]))
-        else:
-            try:
+    try:
+        with exclusive_http_service(args.state_dir):
+            if args.reconcile_remote_wsl is not None:
+                from .workspace_jobs import load_supervised_workspace_policy
+
+                verifier = load_config(args.state_dir.parent / "oauth.json", args.state_dir)
+                policy = load_supervised_workspace_policy(verifier, [], supervised=True, multi=True)
+                if policy.admin is None:
+                    raise PermissionError("DENIED")
+                jobs = Jobs(args.state_dir, policy)
+                observed = policy.admin.reconcile(jobs, verifier.subject, args.reconcile_remote_wsl,
+                                                  lambda: None, owner_local=True)
+                print(json.dumps(observed))
+            else:
+                jobs = Jobs(args.state_dir, Policy([]))
+                if args.list:
+                    with exclusive_worker(jobs):
+                        jobs.recover_interrupted()
+                        print(json.dumps([{"job_id": row["job_id"], "context_known": row["context_id"] is not None}
+                                          for row in jobs.pending_effects()]))
+                    return
                 reconcile(jobs, args.confirm_absent, quiescent=args.confirm_quiescent)
-            except (OSError, ValueError, KeyError, TypeError):
-                parser.exit(1, "RECONCILIATION_BLOCKED; preserve state\n")
-            print("RECONCILED_OPERATOR_CONFIRMED_QUIESCENCE; no job retried")
+                print("RECONCILED_OPERATOR_CONFIRMED_QUIESCENCE; no job retried")
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        parser.exit(1, "RECONCILIATION_BLOCKED; preserve state\n")
 
 
 if __name__ == "__main__":
