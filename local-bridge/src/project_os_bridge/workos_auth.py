@@ -155,6 +155,9 @@ class JWKS:
             return keys[kid]
 
 
+BROWSER_ACCESS = "allow-browser"
+
+
 class Verifier:
     def __init__(self, issuer, resource, subject, state_dir: Path, *, jwks=None):
         self.issuer = validate_issuer(issuer)
@@ -170,7 +173,7 @@ class Verifier:
     def enabled(self):
         try:
             private_directory(self.state_dir)
-            return private_file(self.state_dir / "allow-authenticated-probe").st_size == 0
+            return private_file(self.state_dir / BROWSER_ACCESS).st_size == 0
         except (OSError,ValueError):
             return False
 

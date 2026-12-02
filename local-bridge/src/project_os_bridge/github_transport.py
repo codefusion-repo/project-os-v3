@@ -35,8 +35,7 @@ def _http_result(raw, exit_code, *, strict=False):
         headers.setdefault(key.lower(), []).append(value.strip())
     def error(category):
         result = {"complete": False, "error": category}
-        if strict:
-            result["http_status"] = code
+        result["http_status"] = code
         return result
 
     if code == 429 or (code == 403 and (
@@ -52,7 +51,9 @@ def _http_result(raw, exit_code, *, strict=False):
         except (ValueError, UnicodeError):
             pass
     if code != 200:
-        return error("GH_AUTH_REQUIRED" if strict and code == 401 else "GH_HTTP_ERROR")
+        return error({401: "GH_AUTH_REQUIRED", 403: "GH_FORBIDDEN",
+                      404: "GH_NOT_FOUND_OR_INACCESSIBLE"}.get(code, "GH_HTTP_ERROR")
+                     if not strict else ("GH_AUTH_REQUIRED" if code == 401 else "GH_HTTP_ERROR"))
     if exit_code:
         return error("GH_FAILED_OR_TIMEOUT")
     if strict and b"link" in headers:

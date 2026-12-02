@@ -3,11 +3,10 @@ import threading
 import tempfile
 from pathlib import Path
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 from project_os_bridge.authenticated import serve_with_worker, exclusive_http_service
-from project_os_bridge.core import Jobs, Policy
-from project_os_bridge.worker import WorkerBusy, run_pending
+from project_os_bridge.core import Jobs
 
 
 class FakeServer:
@@ -34,8 +33,8 @@ class WorkerLifecycleTests(unittest.TestCase):
         verifier = Mock()
         verifier.enabled.return_value = True
         with patch("project_os_bridge.authenticated.run_pending", side_effect=OSError("private fixture path")):
-            with self.assertRaisesRegex(RuntimeError, "^DISPOSABLE_WORKER_FAILED$"):
-                serve_with_worker(server, Mock(**{"pending_effects.return_value": []}), verifier)
+            with self.assertRaisesRegex(RuntimeError, "^BRIDGE_OR_WORKER_UNAVAILABLE$"):
+                serve_with_worker(server, Mock(), verifier, readiness=lambda: None)
         self.assertTrue(server.should_exit)
 
     def test_normal_shutdown_waits_for_inflight_cleanup(self):
@@ -55,38 +54,19 @@ class WorkerLifecycleTests(unittest.TestCase):
             release.set()
         server.run.side_effect = serve
         with patch("project_os_bridge.authenticated.run_pending", side_effect=drain):
-            serve_with_worker(server, Mock(**{"pending_effects.return_value": []}), verifier)
+            serve_with_worker(server, Mock(), verifier, readiness=lambda: None)
         self.assertTrue(cleaned.is_set())
 
-    def test_lock_contention_is_not_fatal(self):
-        verifier = Mock()
-        verifier.enabled.return_value = True
-        server = FakeServer()
-        def drain(*args, **kwargs):
-            if not server.entered.wait(3):
-                raise AssertionError("server not started")
-            server.should_exit = True
-            raise WorkerBusy()
-        with patch("project_os_bridge.authenticated.run_pending", side_effect=drain):
-            serve_with_worker(server, Mock(**{"pending_effects.return_value": []}), verifier)
-        self.assertTrue(server.should_exit)
 
     def test_startup_failure_never_dispatches(self):
         server = Mock(started=False, should_exit=False)
         verifier = Mock()
         verifier.enabled.return_value = True
         with patch("project_os_bridge.authenticated.run_pending") as drain:
-            with self.assertRaisesRegex(RuntimeError, "HTTP_STARTUP_FAILED"):
-                serve_with_worker(server, Mock(**{"pending_effects.return_value": []}), verifier)
+            with self.assertRaisesRegex(RuntimeError, "BRIDGE_OR_WORKER_UNAVAILABLE"):
+                serve_with_worker(server, Mock(), verifier, readiness=lambda: None)
             drain.assert_not_called()
 
-    def test_other_blocking_io_failure_is_fatal(self):
-        server = FakeServer()
-        verifier = Mock()
-        verifier.enabled.return_value = True
-        with patch("project_os_bridge.authenticated.run_pending", side_effect=BlockingIOError()):
-            with self.assertRaisesRegex(RuntimeError, "DISPOSABLE_WORKER_FAILED"):
-                serve_with_worker(server, Mock(**{"pending_effects.return_value": []}), verifier)
 
     def test_exclusive_http_lock_released_on_exit(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -113,11 +93,10 @@ class WorkerLifecycleTests(unittest.TestCase):
         import socket
         import uvicorn
         from starlette.applications import Starlette
-        from project_os_bridge.core import Jobs, Policy
         with tempfile.TemporaryDirectory() as folder, socket.socket() as listener:
             root = Path(folder).resolve()
-            jobs = Jobs(root, Policy(("test", op, "disposable") for op in ("submit", "read")))
-            job = jobs.submit("test", "disposable", "probe_check", "port-conflict")
+            jobs = Jobs(root)
+            job = jobs.submit("test", ["true"], str(root), "port-conflict")["job_id"]
             listener.bind(("127.0.0.1", 0))
             listener.listen()
             server = uvicorn.Server(uvicorn.Config(Starlette(), host="127.0.0.1",
@@ -126,7 +105,7 @@ class WorkerLifecycleTests(unittest.TestCase):
             verifier.enabled.return_value = True
             with patch("project_os_bridge.authenticated.run_pending") as drain:
                 with self.assertRaises((SystemExit, RuntimeError)):
-                    serve_with_worker(server, jobs, verifier)
+                    serve_with_worker(server, jobs, verifier, readiness=lambda: None)
                 drain.assert_not_called()
             self.assertFalse(server.started)
             self.assertEqual(jobs.get("test", job)["state"], "QUEUED")
@@ -144,26 +123,11 @@ class WorkerLifecycleTests(unittest.TestCase):
         try:
             with patch("project_os_bridge.authenticated.run_pending",
                        side_effect=OSError("synthetic failure")) as drain:
-                with self.assertRaisesRegex(RuntimeError, "DISPOSABLE_WORKER_FAILED"):
-                    serve_with_worker(server, Mock(**{"pending_effects.return_value": []}), verifier)
+                with self.assertRaisesRegex(RuntimeError, "BRIDGE_OR_WORKER_UNAVAILABLE"):
+                    serve_with_worker(server, Mock(), verifier, readiness=lambda: None)
                 drain.assert_called_once()
             self.assertTrue(server.started)
             self.assertTrue(server.should_exit)
         finally:
             watchdog.cancel()
             watchdog.join()
-
-    def test_uncertain_effect_keeps_http_available(self):
-        server = FakeServer()
-        verifier = Mock()
-        verifier.enabled.return_value = True
-        jobs = Mock()
-        jobs.pending_effects.return_value = [{"job_id":"synthetic","token":"synthetic"}]
-        calls = []
-        def drain(*args, **kwargs):
-            calls.append(server.should_exit)
-            if len(calls) == 2:
-                server.should_exit = True
-        with patch("project_os_bridge.authenticated.run_pending", side_effect=drain):
-            serve_with_worker(server, jobs, verifier)
-        self.assertEqual(calls, [False, False])

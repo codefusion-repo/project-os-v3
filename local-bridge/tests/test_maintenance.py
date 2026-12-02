@@ -34,8 +34,9 @@ class MaintenanceTests(unittest.TestCase):
                      self.kit / "local-bridge", self.service.venv):
             path.mkdir(mode=0o700)
         m.save(self.service.venv / m.RECEIPT, PREVIOUS)
-        for name in (m.FLAG, m.FLAGS[0], m.FLAGS[2]):
+        for name in (m.FLAG, m.FLAGS[0]):
             (self.service.state / name).touch(mode=0o600)
+        self.enterContext(patch("runpy.run_path", return_value={"require_production_revision": Mock()}))
         self.enterContext(patch.object(m, "native_session_stamp", return_value=("fixture",)))
         self.enterContext(patch.object(m, "native_account", return_value=(123, "fixture")))
         self.authorize = Mock()
@@ -100,9 +101,9 @@ class MaintenanceTests(unittest.TestCase):
         # doubled. A syntactically valid but different digest must not cause
         # service, checkout, fence, rollback, or opt-in changes.
         result = self.submit(wheel="5" * 64)
-        m.save(self.root / "service/runtime.json", {"image": None})
+        m.save(self.root / "service/runtime.json", {"tunnel": "fixture", "tunnel_id": "fixture"})
         markers = {name: (self.service.state / name).read_bytes()
-                   for name in (m.FLAG, m.FLAGS[0], m.FLAGS[2])}
+                   for name in (m.FLAG, m.FLAGS[0])}
         evidence = approval_evidence()
         with patch.object(self.service, "lifecycle") as lifecycle, \
                 patch.object(self.service, "idle_jobs"), \
@@ -120,13 +121,12 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(m.receipt(self.service.venv), PREVIOUS)
         for name, before in markers.items():
             self.assertEqual((self.service.state / name).read_bytes(), before)
-        self.assertFalse((self.service.state / m.FLAGS[1]).exists())
         self.assertFalse((self.service.venv.parent / ".venv-install.rollback").exists())
         self.assertFalse((self.service.venv.parent / ".venv-install.guard").exists())
 
     def test_rate_limit_blocks_before_quiescence_with_durable_diagnostic(self):
         result = self.submit()
-        m.save(self.root / "service/runtime.json", {"image": None})
+        m.save(self.root / "service/runtime.json", {"tunnel": "fixture", "tunnel_id": "fixture"})
         with patch.object(self.service, "lifecycle") as lifecycle, \
                 patch.object(self.service, "idle_jobs"), \
                 patch.object(self.service, "checkout", return_value=(OLD, "main")), \
@@ -143,7 +143,7 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_update_preflight_reuses_identical_ancestry_check(self):
         self.submit()
-        m.save(self.root / "service/runtime.json", {"image": None})
+        m.save(self.root / "service/runtime.json", {"tunnel": "fixture", "tunnel_id": "fixture"})
         for head in (OLD, "6" * 40):
             with self.subTest(head=head), patch.object(self.service, "lifecycle"), \
                     patch.object(self.service, "idle_jobs"), \
@@ -167,66 +167,25 @@ class MaintenanceTests(unittest.TestCase):
                 self.submit()
             marker.unlink()
         marker.touch(mode=0o600)
-        (self.service.state / "fixture-image").touch(mode=0o600)
-        self.assertFalse(self.service.enabled())
-        self.launch.assert_not_called()
-
-    def test_enrolled_workspace_does_not_disable_maintenance(self):
-        for name in ("workspace-grants.json", "workspace-execution.json"):
-            m.save(self.service.state / name, {"demo": {"fixture": True}})
         self.assertTrue(self.service.enabled())
-        self.assertEqual(self.submit()["state"], "ACCEPTED")
-        (self.service.state / m.FLAG).unlink()
-        self.assertFalse(self.service.enabled())
-
-    def test_pending_qa_signature_blocks_maintenance(self):
-        db = self.service.state / "jobs.sqlite3"
-        db.touch(mode=0o600)
-        with sqlite3.connect(db) as conn:
-            conn.executescript("CREATE TABLE jobs(id TEXT, workflow TEXT, state TEXT, result TEXT);"
-                               "CREATE TABLE workspace_inputs(job_id TEXT, request TEXT);"
-                               "CREATE TABLE fixture_effects(resolved_at TEXT);")
-            conn.execute("INSERT INTO jobs VALUES('job','workspace_execute','SUCCEEDED','{}')")
-            conn.execute("INSERT INTO workspace_inputs VALUES('job',?)",
-                         (json.dumps({"qa_signer_sha256": "a" * 64}),))
-        before = db.read_bytes()
-        with self.assertRaisesRegex(RuntimeError, "Pending QA finalization"):
-            self.service.idle_jobs()
-        self.assertEqual(db.read_bytes(), before)
-        with sqlite3.connect(db) as conn:
-            conn.execute("UPDATE jobs SET result=?", (json.dumps({"qa_finalization": {"state": "SUCCEEDED"}}),))
-        self.service.idle_jobs()
+        self.launch.assert_not_called()
 
     def test_jobs_preflight_no_mutation(self):
         db = self.service.state / "jobs.sqlite3"
         db.touch(mode=0o600)
         with sqlite3.connect(db) as conn:
-            conn.execute("CREATE TABLE jobs (state TEXT, result TEXT)")
-            conn.execute("CREATE TABLE fixture_effects (resolved_at TEXT)")
-            conn.execute("INSERT INTO jobs(state) VALUES ('QUEUED')")
+            conn.execute("CREATE TABLE jobs (state TEXT, cleanup TEXT)")
+            conn.execute("INSERT INTO jobs VALUES ('QUEUED', 'not_started')")
         before = db.read_bytes()
         with self.assertRaises(RuntimeError):
             self.service.idle_jobs()
         self.assertEqual(db.read_bytes(), before)
         with sqlite3.connect(db) as conn:
-            conn.execute("UPDATE jobs SET state='SUCCEEDED'")
-            conn.execute("INSERT INTO fixture_effects VALUES (NULL)")
+            conn.execute("UPDATE jobs SET state='INTERRUPTED', cleanup='unconfirmed'")
         with self.assertRaises(RuntimeError):
             self.service.idle_jobs()
         with sqlite3.connect(db) as conn:
-            conn.execute("UPDATE fixture_effects SET resolved_at='fixture'")
-        self.service.idle_jobs()
-        for delivery_state in ("QUEUED", "RUNNING"):
-            with sqlite3.connect(db) as conn:
-                conn.execute("UPDATE jobs SET result=?", (json.dumps({"qa_delivery_request":
-                    {"state": delivery_state}}),))
-            before = db.read_bytes()
-            with self.assertRaises(RuntimeError):
-                self.service.idle_jobs()
-            self.assertEqual(before, db.read_bytes())
-        with sqlite3.connect(db) as conn:
-            conn.execute("UPDATE jobs SET result=?", (json.dumps({"qa_delivery_request":
-                {"state": "INTERRUPTED"}}),))
+            conn.execute("UPDATE jobs SET cleanup='confirmed'")
         self.service.idle_jobs()
 
     def run_fixture(self, *, rollback=False, fail=None, revoke=False, recovery=None, revoke_during=None):
@@ -245,7 +204,7 @@ class MaintenanceTests(unittest.TestCase):
             path = service.state / name
             m.save(path, {"demo": {"fixture": True}})
             bindings[path] = (path.read_bytes(), path.stat().st_ino, path.stat().st_mode)
-        flags = [m.FLAGS[0], m.FLAGS[2]]
+        flags = [m.FLAGS[0]]
         stamps = {name: (service.state / name).stat().st_ino for name in flags}
         head_now = [head]
         token = ("maintenance:" + result["id"] + "\n").encode("ascii")
@@ -382,7 +341,6 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(m.receipt(service.venv), PREVIOUS if rollback else TARGET)
             for name in flags:
                 self.assertEqual(m.private_bytes(service.state / name, 0), b"")
-            self.assertFalse((service.state / m.FLAGS[1]).exists())
             if rollback:
                 self.assertFalse(oauth.exists())
                 self.assertEqual((service.store / ("oauth-" + result["id"] + ".jsonl")).read_bytes(), audit)
@@ -490,7 +448,7 @@ class MaintenanceTests(unittest.TestCase):
         self.run_fixture(fail="upgrade", recovery="ready", revoke_during=("upgrade", m.FLAG))
 
     def test_recovery_rechecks_revoked_opt_in_after_release(self):
-        self.run_fixture(fail="upgrade", recovery="ready", revoke_during=("recover-release", m.FLAGS[2]))
+        self.run_fixture(fail="upgrade", recovery="ready", revoke_during=("recover-release", m.FLAGS[0]))
 
     def test_recovery_never_recreates_opt_in_revoked_during_readiness(self):
         self.run_fixture(fail="upgrade", recovery="ready", revoke_during=("readiness", m.FLAGS[0]))
@@ -604,23 +562,6 @@ class TransportTests(unittest.TestCase):
                                 stderr=subprocess.PIPE, timeout=15, check=False)
         self.assertEqual(result.returncode, 0)
         self.assertIn(b"--run", result.stdout)
-
-    def test_standalone_runner_checks_remote_wsl_effects_without_runtime_imports(self):
-        from runpy import run_path
-
-        runner = run_path(str(Path(m.__file__).resolve()))["Maintenance"]
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            (root / "state").mkdir(mode=0o700)
-            db = root / "state/jobs.sqlite3"
-            db.touch(mode=0o600)
-            with sqlite3.connect(db) as conn:
-                conn.executescript("CREATE TABLE jobs(workflow TEXT, state TEXT, result TEXT);"
-                                   "CREATE TABLE remote_wsl_inputs(job_id TEXT);"
-                                   "CREATE TABLE fixture_effects(resolved_at TEXT);"
-                                   "INSERT INTO jobs VALUES('remote_wsl_enrollment','FAILED','{}');")
-            with self.assertRaisesRegex(RuntimeError, "Unresolved remote administration effects"):
-                runner(root, root / "kit").idle_jobs()
 
     def test_coordinator_diagnostic_is_allowlisted_and_bounded(self):
         valid = b"BRIDGE_DIAGNOSTIC installer_wheel_verify COMMAND_FAILED 47 restored\n"

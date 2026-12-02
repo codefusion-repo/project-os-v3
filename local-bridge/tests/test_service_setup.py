@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import json
 import os
 import ssl
@@ -27,19 +28,20 @@ class ServiceSetupTests(unittest.TestCase):
 
     @unittest.skipIf(os.getuid()==0,"Requires unprivileged user")
     def test_prepare_preserves_state_and_separates_key(self):
-        with tempfile.TemporaryDirectory() as d:
+        from test_setup_instance import outside_git_tempdir
+        with outside_git_tempdir() as d, patch("project_os_bridge.lifecycle.exclusive_lifecycle", side_effect=nullcontext):
             root=Path(d).resolve()
             state=root/"state"
             state.mkdir(mode=0o700)
             config={"issuer":"https://fixture.authkit.app","resource":"https://api.openai.com/v1/mcp/tunnel_fixture","subject":"user_fixture"}
             write_new(root/"oauth.json",json.dumps(config).encode())
-            write_new(state/"allow-authenticated-probe",b"")
-            marker=state/"allow-authenticated-probe"
+            write_new(state/"allow-browser",b"")
+            marker=state/"allow-browser"
             key="synthetic-test-runtime-key"
             tunnel=root/"tunnel-client"
             write_new(tunnel,b"#!/bin/sh\nexit 0\n")
             tunnel.chmod(0o700)
-            with patch("project_os_bridge.service_setup.os.path.lexists",return_value=False), patch.object(sys,"base_prefix","/synthetic-base"):
+            with patch.object(sys,"base_prefix","/synthetic-base"):
                 service=prepare_service(root,tunnel,key)
             self.assertTrue(marker.exists())
             self.assertEqual(json.loads((root/"oauth.json").read_text()),config)
@@ -55,38 +57,19 @@ class ServiceSetupTests(unittest.TestCase):
             self.assertEqual(context.verify_mode,ssl.CERT_REQUIRED)
             self.assertTrue(context.check_hostname)
             self.assertEqual((service/"runtime-key").stat().st_mode&0o777,0o600)
-            self.assertNotIn("--project-config", bridge)
-            self.assertIn("--github-projects", bridge)
-            project = root / "project" / ".project-os"
-            project.mkdir(parents=True, mode=0o700)
-            locator = project / "config.json"
-            write_new(locator, b"{}")
-            runtime_path = service / "runtime.json"
-            runtime = json.loads(runtime_path.read_text())
-            self.assertEqual(runtime["github_projects"], {})
-            legacy = {name: value for name, value in runtime.items() if name != "github_projects"}
-            runtime_path.write_text(json.dumps({**legacy, "project_config": str(locator)}))
-            bridge, cmd, env, tenv, context, _ = commands(root)
-            self.assertEqual(bridge[bridge.index("--project-config") + 1], str(locator))
-            self.assertNotIn("--github-projects", bridge)
-            self.assertNotIn(str(locator), cmd)
-            self.assertNotIn(key, " ".join(bridge + cmd))
-            runtime_path.write_text(json.dumps({**legacy, "project_config": "relative/config.json"}))
-            with self.assertRaises(ValueError):
-                commands(root)
-            runtime_path.write_text(json.dumps(runtime))
-            with self.assertRaises(FileExistsError):
-                with patch("project_os_bridge.service_setup.os.path.lexists",return_value=False), patch.object(sys,"base_prefix","/synthetic-base"):
-                    prepare_service(root,tunnel,key)
+            runtime = json.loads((service / "runtime.json").read_text())
+            self.assertEqual(runtime, {"tunnel": str(tunnel), "tunnel_id": "tunnel_fixture"})
+            with self.assertRaises(FileExistsError), patch.object(sys, "base_prefix", "/synthetic-base"):
+                prepare_service(root, tunnel, key)
             (service/"runtime-key").chmod(0o644)
             with self.assertRaises(PermissionError):
                 commands(root)
 
     @unittest.skipIf(os.getuid() == 0, "Requires unprivileged user")
     def test_guided_service_failure_can_retry_without_touching_existing_instance(self):
-        import contextlib
         from project_os_bridge.setup_instance import initialize
-        with tempfile.TemporaryDirectory() as folder, patch("project_os_bridge.lifecycle.exclusive_lifecycle", side_effect=contextlib.nullcontext):
+        from test_setup_instance import outside_git_tempdir
+        with outside_git_tempdir() as folder, patch("project_os_bridge.lifecycle.exclusive_lifecycle", side_effect=nullcontext):
             root = Path(folder).resolve() / "instance"
             initialize(root, "https://fixture.authkit.app", "https://api.openai.com/v1/mcp/tunnel_fixture", "user_fixture")
             before = (root / "oauth.json").read_bytes()
@@ -96,12 +79,12 @@ class ServiceSetupTests(unittest.TestCase):
             with patch.object(sys, "base_prefix", "/synthetic-base"):
                 with patch("project_os_bridge.service_setup.generate_tls", side_effect=OSError("synthetic interruption")):
                     with self.assertRaises(OSError):
-                        prepare_service(root, tunnel, "synthetic-only-runtime-key", staged=True)
+                        prepare_service(root, tunnel, "synthetic-only-runtime-key")
                 self.assertFalse((root / "service").exists())
-                prepared = prepare_service(root, tunnel, "synthetic-only-runtime-key", staged=True)
+                prepared = prepare_service(root, tunnel, "synthetic-only-runtime-key")
                 unit = (prepared / "project-os-bridge.service").read_bytes()
                 with self.assertRaises(FileExistsError):
-                    prepare_service(root, tunnel, "different-synthetic-key", staged=True)
+                    prepare_service(root, tunnel, "different-synthetic-key")
                 self.assertEqual((prepared / "project-os-bridge.service").read_bytes(), unit)
                 self.assertEqual((root / "oauth.json").read_bytes(), before)
 

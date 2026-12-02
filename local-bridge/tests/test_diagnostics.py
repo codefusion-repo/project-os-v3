@@ -8,10 +8,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from project_os_bridge.diagnostics import (
-    Diagnostics, FLAG, bounded_text, listener_counts, mount_counts, process_observations,
+    Diagnostics, bounded_text, listener_counts, mount_counts, process_observations,
     codex_process_observations, supervisor_observations,
 )
-from project_os_bridge.core import Jobs, Policy
+from project_os_bridge.core import Jobs
 
 
 class DiagnosticsTests(unittest.TestCase):
@@ -23,23 +23,6 @@ class DiagnosticsTests(unittest.TestCase):
         self.state.mkdir(mode=0o700)
         self.verifier = SimpleNamespace(state_dir=self.state, subject="user_fixture")
         self.diagnostics = Diagnostics(self.verifier, self.root)
-
-    def test_marker_denies_missing_unsafe_and_fixture(self):
-        flag = self.state / FLAG
-        self.assertFalse(self.diagnostics.enabled())
-        flag.symlink_to(self.root / "missing")
-        self.assertFalse(self.diagnostics.enabled())
-        flag.unlink()
-        flag.touch(mode=0o600)
-        self.assertTrue(self.diagnostics.enabled())
-        flag.chmod(0o644)
-        self.assertFalse(self.diagnostics.enabled())
-        flag.chmod(0o600)
-        flag.write_text("not empty")
-        self.assertFalse(self.diagnostics.enabled())
-        flag.write_text("")
-        (self.state / "fixture-image").touch(mode=0o600)
-        self.assertFalse(self.diagnostics.enabled())
 
     def test_private_read_limits_and_no_follow(self):
         path = self.state / "data"
@@ -136,45 +119,13 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(listener_counts(ipv6, ipv6=True), (0, 1))
 
     def test_jobs_read_only_and_caller_scoped(self):
-        self.assertEqual(self.diagnostics.jobs(), {"database": "not_created"})
-        self.assertFalse((self.state / "jobs.sqlite3").exists())
-        jobs = Jobs(self.state, Policy((actor, "submit", "disposable")
-                    for actor in ("user_fixture", "user_other")))
-        first = jobs.submit("user_fixture", "disposable", "probe_check", "private-key-one")
-        second = jobs.submit("user_other", "disposable", "probe_check", "private-key-two")
+        jobs = Jobs(self.root / "state")
+        jobs.submit(self.verifier.subject, ["true"], str(self.root), "one")
+        jobs.submit("user_another", ["false"], str(self.root), "one")
         before = jobs.db.read_bytes()
         result = self.diagnostics.jobs()
         self.assertEqual(result["counts"]["QUEUED"], 1)
-        self.assertEqual(result["unresolved_effects"], 0)
         self.assertEqual(jobs.db.read_bytes(), before)
-        for secret in (first, second, "private-key", "user_fixture", "user_other"):
-            self.assertNotIn(secret, json.dumps(result))
-        jobs.db.unlink()
-        jobs.db.symlink_to(self.root / "missing")
-        self.assertEqual(self.diagnostics.collect("jobs")["status"], "unavailable")
-
-    def test_jobs_include_workspace_without_other_caller_data(self):
-        jobs = Jobs(self.state, Policy([("user_fixture", "submit", "disposable")]))
-        own = jobs.submit("user_fixture", "disposable", "probe_check", "probe")
-        with jobs.transaction() as conn:
-            for job_id, actor, resource, workflow in (
-                    ("workspace-own", "user_fixture", "workspace", "workspace_execute"),
-                    ("workspace-other", "user_other", "workspace", "workspace_execute"),
-                    ("catalog-own", "user_fixture", "remote-wsl", "codex_capabilities"),
-                    ("catalog-other", "user_other", "remote-wsl", "codex_capabilities")):
-                conn.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)",
-                             (job_id, actor, resource, workflow, job_id,
-                              "RUNNING", None, "stamp", "stamp"))
-                conn.execute("INSERT INTO fixture_effects(job_id,token,context_id) VALUES(?,?,?)",
-                             (job_id, "token", "context"))
-        before = jobs.db.read_bytes()
-        result = self.diagnostics.jobs()
-        self.assertEqual(result["counts"]["QUEUED"], 1)
-        self.assertEqual(result["counts"]["RUNNING"], 2)
-        self.assertEqual(result["unresolved_effects"], 2)
-        self.assertEqual(jobs.db.read_bytes(), before)
-        for private in (own, "workspace-own", "workspace-other", "catalog-own", "catalog-other", "user_fixture", "user_other"):
-            self.assertNotIn(private, json.dumps(result))
 
     def test_audit_aggregates_without_raw_records(self):
         path = self.state / "security-audit.jsonl"

@@ -225,10 +225,6 @@ def project_preferences(project):
     if data is None:
         return None
     check_sensitive(data)
-    if data['version'] == 1:
-        previous = data
-        data = project_local.migrate_v1(data)
-        data['_migration_source'] = previous
     for repo in data['repositories']:
         repo_value(repo)
     for repo, checkout in data.get('checkouts', {}).items():
@@ -246,7 +242,6 @@ def preference_folder(project, config):
 
 def save_project_preferences(project, config, repositories, folder):
     preferences = dict(config or {'version': 2, 'name': project.name, 'repositories': list(repositories)})
-    previous = preferences.pop('_migration_source', None)
     if not preferences.get('repositories'):
         raise InputError('La configuración necesita al menos un repositorio.')
     try:
@@ -254,7 +249,7 @@ def save_project_preferences(project, config, repositories, folder):
     except ValueError:
         preferences['prompt_dir'] = str(folder)
     check_sensitive(preferences)
-    print(project_local.save_config(project, preferences, expected=previous if previous is not None else config))
+    print(project_local.save_config(project, preferences, expected=config))
     return preferences
 
 
@@ -745,10 +740,6 @@ def interactive(operations, skills, templates, folder, repositories, project=Non
                     print('No se pudo proteger la configuración local; solo se permite guardar en un destino externo protegido.', file=sys.stderr)
                     config = {'_blocked': True}
                     protection_checked = True
-            elif project is not None and config and config.get('_migration_source'):
-                config = save_project_preferences(project, config, values['repositories'], preference_folder(project, config))
-                protection_checked = True
-                print('Configuración local migrada a la versión 2.')
             elif project is not None and not protection_checked and not (config or {}).get('_blocked'):
                 try:
                     print(project_local.preflight(project / '.project-os', prepare=True))
@@ -902,34 +893,6 @@ def configure_project(project, config, args):
     if project is None or (config or {}).get('_blocked'):
         raise InputError('Selecciona un proyecto local sin archivos privados bajo seguimiento Git.')
     data = dict(config or {'version': 2, 'name': project.name, 'repositories': []})
-    previous = data.pop('_migration_source', None)
-    if args.migrate_legacy:
-        try:
-            directory = project_local.open_directory(ROOT / '.project-os')
-            try:
-                fd = os.open('config.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-                with os.fdopen(fd, encoding='utf-8') as stream:
-                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                        raise InputError('La configuración antigua no es un archivo regular.')
-                    legacy = json.load(stream)
-            finally:
-                os.close(directory)
-        except (OSError, ValueError):
-            raise InputError('La configuración antigua no es válida; se conserva.')
-        if not isinstance(legacy, dict) or set(legacy) - {'repo', 'output_dir'} or not all(isinstance(x, str) for x in legacy.values()):
-            raise InputError('La configuración antigua no es reconocida; se conserva.')
-        check_sensitive(legacy)
-        if not args.repo or legacy.get('repo', '').casefold() not in {repo.casefold() for repo in repo_list(args.repo)}:
-            raise InputError('Indica --repo con el repositorio antiguo para asociarlo explícitamente al proyecto.')
-        if config is not None:
-            raise InputError('Ya existe una configuración del proyecto; no se reemplazará mediante migración.')
-        if legacy.get('output_dir') and not args.output_dir:
-            previous_folder = project_local.path(legacy['output_dir'])
-            try:
-                data['prompt_dir'] = previous_folder.relative_to(project).as_posix()
-            except ValueError:
-                print('El destino antiguo no pertenece al proyecto; se conserva sin reutilizar para evitar mezclar proyectos.')
-        print('Se conservarán la configuración y prompts anteriores. El destino central no se comparte con el proyecto.')
     if args.repo is not None:
         requested = repo_list(args.repo)
         data['repositories'] = repo_list([*data.get('repositories', []), *requested])
@@ -942,10 +905,8 @@ def configure_project(project, config, args):
             if not separator:
                 raise InputError('Usa --checkout owner/repo=/ruta/local.')
             name, location = repo_value(name), str(project_local.path(location))
-            for existing, existing_location in paths.items():
+            for existing in paths:
                 if existing.casefold() == name.casefold():
-                    if previous and (existing != name or existing_location != location):
-                        raise InputError('Checkout ambiguo durante la migración; conserva y revisa la configuración.')
                     name = existing
                     break
             paths[name] = location
@@ -959,7 +920,7 @@ def configure_project(project, config, args):
     else:
         data.setdefault('prompt_dir', '.project-os/prompts')
     check_sensitive(data)
-    print(project_local.save_config(project, data, expected=previous if previous is not None else config))
+    print(project_local.save_config(project, data, expected=config))
     print('Configuración local guardada en el proyecto; las instrucciones versionadas no se han modificado.')
 
 
@@ -970,7 +931,6 @@ def main(argv=None):
     parser.add_argument('--adopt', action='store_true', help='preparar encargo de adaptación')
     parser.add_argument('--target-version', help='Comprobación opcional del SHA de la instalación central (solo --adopt)')
     parser.add_argument('--configure', action='store_true', help='guardar preferencias locales explícitamente')
-    parser.add_argument('--migrate-legacy', action='store_true', help='migrar preferencias centrales antiguas al proyecto elegido')
     parser.add_argument('--name', help='nombre local del proyecto (con --configure)')
     parser.add_argument('--checkout', action='append', help='checkout local owner/repo=/ruta (con --configure)')
     parser.add_argument('--repo', action='append', help='repositorio owner/repo; repetir para varios (alcance temporal, o agregar con --configure)')
@@ -982,26 +942,16 @@ def main(argv=None):
     parser.add_argument('--question', help='pregunta del PM')
     parser.add_argument('--output-dir', help='carpeta de salida explícita')
     parser.add_argument('--prototype', action='store_true', help='implement + rapid-prototype')
-    parser.add_argument('--bridge-setup', help='preparar servicio HTTPS privado existente; no inicia ni habilita servicios')
     parser.add_argument('--providers', choices=('terminal', 'chatgpt', 'both'), help='guía de configuración y comprobación de proveedores con consentimiento')
     args = parser.parse_args(argv)
     try:
         if args.providers:
-            if any(value for key, value in vars(args).items() if key not in ('providers', 'project')) or (args.project and args.providers == 'terminal'):
-                parser.error('--providers solo admite --project para chatgpt o both')
+            if any(value for key, value in vars(args).items() if key != 'providers'):
+                parser.error('--providers se ejecuta sin otras opciones')
             spec = importlib.util.spec_from_file_location('provider_setup', ROOT / 'tools/provider_setup.py')
             provider_setup = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(provider_setup)
-            return provider_setup.guide(args.providers, ROOT, interactive=sys.stdin.isatty() and sys.stdout.isatty(),
-                                        project=args.project, local=project_local)
-        if args.bridge_setup:
-            if any(value for key, value in vars(args).items() if key != 'bridge_setup'):
-                parser.error('--bridge-setup no se combina con otras opciones')
-            import subprocess
-            python = ROOT / 'local-bridge/.venv/bin/python'
-            if not python.is_file() or (ROOT / 'local-bridge/.venv').is_symlink():
-                parser.error('Instala primero el Local Bridge en su entorno dedicado.')
-            return subprocess.run([str(python), '-I', '-m', 'project_os_bridge.setup_instance', '--root', args.bridge_setup, '--prepare-service']).returncode
+            return provider_setup.guide(args.providers)
         check_sensitive(args.project, args.repo, args.workflow, *args.skill, args.locator, args.objective, args.feedback, args.question, args.output_dir, args.name, args.checkout, args.target_version)
         if args.list:
             operations, skills, templates = discover()
@@ -1019,8 +969,6 @@ def main(argv=None):
             parser.error('--target-version requiere --adopt')
         if (args.name or args.checkout) and not args.configure:
             parser.error('--name y --checkout requieren --configure')
-        if args.migrate_legacy and not args.configure:
-            parser.error('--migrate-legacy requiere --configure')
         if args.configure and (args.adopt or args.workflow or args.skill or args.locator or args.objective or args.feedback or args.question or args.prototype):
             parser.error('--configure no se combina con generación de prompts')
         cli = bool(args.repo or args.workflow or args.skill or args.locator or args.objective or args.feedback or args.question or args.prototype or args.adopt or args.configure)
@@ -1033,9 +981,8 @@ def main(argv=None):
                 module = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(module)
                 return module
-            return load('enrollment_tui').Enrollment(
-                sys.modules[__name__], load('provider_setup'), project=args.project,
-                output_dir=args.output_dir).run()
+            return load('administration_tui').Administration(
+                sys.modules[__name__], load('provider_setup')).run()
         project, config, remote = select_project(args.project, not cli)
         if args.configure:
             configure_project(project, config, args)

@@ -1,4 +1,4 @@
-"""Local-only preparation of a disposable supervised HTTPS instance."""
+"""Local-only preparation of a private supervised HTTPS instance."""
 import getpass
 import json
 import os
@@ -69,7 +69,7 @@ def generate_tls(directory):
 
 def render_unit(root, python):
     return f"""[Unit]
-Description=Project OS disposable authenticated bridge
+Description=Project OS Local Bridge
 After=network-online.target
 StartLimitIntervalSec=300
 StartLimitBurst=3
@@ -81,7 +81,8 @@ UMask=0077
 KillMode=mixed
 TimeoutStopSec=120
 Restart=no
-Delegate=yes
+NoNewPrivileges=yes
+TasksMax=1024
 
 [Install]
 WantedBy=default.target
@@ -89,13 +90,8 @@ WantedBy=default.target
 
 
 @contextmanager
-def new_service_directory(root, *, staged):
+def new_service_directory(root):
     service = root / "service"
-    if not staged:
-        # Keep the explicit technical CLI's historical recovery semantics.
-        service.mkdir(mode=0o700)
-        yield service
-        return
     from .lifecycle import exclusive_lifecycle
     with exclusive_lifecycle():
         if os.path.lexists(service):
@@ -109,7 +105,7 @@ def new_service_directory(root, *, staged):
             stage.rename(service)
 
 
-def prepare_service(root, tunnel, runtime_key, *, staged=False):
+def prepare_service(root, tunnel, runtime_key):
     if os.getuid() == 0:
         raise PermissionError("Unprivileged account required")
     checked_path(root)
@@ -131,10 +127,9 @@ def prepare_service(root, tunnel, runtime_key, *, staged=False):
     service = root / "service"
     # Guided setup publishes the completed service as one directory; interruption
     # before publication leaves the saved OAuth instance available for retry.
-    with new_service_directory(root, staged=staged) as target:
+    with new_service_directory(root) as target:
         generate_tls(target)
-        runtime = {"tunnel": str(tunnel), "tunnel_id": verifier.resource.rsplit("/", 1)[-1],
-                   "image": None, "github_projects": {}}
+        runtime = {"tunnel": str(tunnel), "tunnel_id": verifier.resource.rsplit("/", 1)[-1]}
         write_new(target / "runtime.json", json.dumps(runtime).encode())
         write_new(target / "tunnel.yaml", b"{}\n")
         unit = render_unit(root, python)
@@ -157,6 +152,6 @@ def interactive_prepare(root, *, tunnel=None, guided=False):
             if not guided or re.fullmatch(r"[!-~]{16,4096}", key):
                 break
             print("Formato inválido. Usa la clave runtime del túnel; Ctrl+C cancela.", file=sys.stderr)
-    prepare_service(root, tunnel, key, staged=guided)
+    prepare_service(root, tunnel, key)
     print("Servicio privado preparado; todavía no vinculado, iniciado ni autorizado." if guided else
           "Private service prepared; not linked, enabled, started or authorized.")

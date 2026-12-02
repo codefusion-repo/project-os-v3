@@ -30,7 +30,7 @@ WORKFLOW_ID = 417662346
 WORKFLOW_PATH = ".github/workflows/selector-ci.yml"
 APP_ID = 15368
 FLAG = "allow-remote-maintenance"
-FLAGS = ("allow-authenticated-probe", "allow-operational-diagnostics", "allow-github-context")
+FLAGS = ("allow-browser",)
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
@@ -58,16 +58,6 @@ DIAGNOSTIC_STEPS = COORDINATOR_STEPS | frozenset({
 }) | STAGES
 DIAGNOSTIC_CODES = frozenset(["INSTANCE_INSIDE_GIT", "CHECK_FAILED","PERMISSION_DENIED","COMMAND_FAILED","COMMAND_TIMEOUT","COMMAND_UNAVAILABLE","GITHUB_HTTP_ERROR","GITHUB_RATE_LIMIT","GITHUB_AUTH_REQUIRED","GITHUB_CONFIG_UNAVAILABLE","GITHUB_EVIDENCE_INVALID","GITHUB_TRANSPORT_FAILED","INTERNAL_ERROR","IO_ERROR","INVALID_DATA"])
 LOG = logging.getLogger("project_os.maintenance")
-# Match remote_wsl.PENDING_EFFECT and the offline coordinator. The standalone
-# host runner has no package context or venv dependencies.
-PENDING_EFFECT = """j.workflow='remote_wsl_enrollment'
-    AND j.state IN ('BLOCKED','FAILED','INTERRUPTED')
-    AND json_extract(j.result,'$.reconciliation') IS NULL
-    AND (json_extract(j.result,'$.effects') = 'uncertain'
-         OR (json_extract(j.result,'$.effects') IS NULL
-             AND (j.state IN ('FAILED','INTERRUPTED')
-                  OR json_extract(j.result,'$.steps.profiles') IS NOT NULL)))"""
-
 # Host Python -I runs this installed script outside the venv interpreter.
 # Load only the fixed sibling stdlib module; do not change sys.path.
 if __package__:
@@ -471,10 +461,7 @@ class Maintenance:
         try:
             private_dir(self.root)
             private_dir(self.state)
-            return (all(private_bytes(self.state / name, 0) == b""
-                        for name in (FLAG, FLAGS[0]))
-                    and not any(os.path.lexists(self.state / name)
-                                for name in ("fixture-image", "local-fixture-mode")))
+            return all(private_bytes(self.state / name, 0) == b"" for name in (FLAG, FLAGS[0]))
         except (OSError, ValueError):
             return False
 
@@ -694,7 +681,7 @@ class Maintenance:
     def rollback_tx(self):
         return read_json(self.venv.parent / ".venv-install.rollback/transaction.json")
 
-    def idle_jobs(self, *, allow_unresolved_effects=False):
+    def idle_jobs(self):
         # Early read-only check to avoid a predictable service outage. The
         # existing coordinator repeats the authoritative check after stop.
         db = self.state / "jobs.sqlite3"
@@ -705,35 +692,16 @@ class Maintenance:
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
             conn.execute("PRAGMA query_only=ON")
             conn.execute("BEGIN")
-            if conn.execute("SELECT 1 FROM jobs WHERE state IS NULL OR state NOT IN "
-                            "('SUCCEEDED','FAILED','BLOCKED','CANCELLED','INTERRUPTED') LIMIT 1").fetchone():
-                raise RuntimeError("Pending jobs")
-            if conn.execute("SELECT 1 FROM jobs WHERE json_extract(result,'$.qa_delivery_request.state') IN ('QUEUED','RUNNING') LIMIT 1").fetchone():
-                raise RuntimeError("Pending QA delivery")
-            # A successful build can still be awaiting signature finalization.
-            # Historical or non-QA jobs without a frozen signer are unaffected.
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_inputs'").fetchone():
-                if conn.execute("SELECT 1 FROM jobs JOIN workspace_inputs ON jobs.id=workspace_inputs.job_id "
-                                "WHERE jobs.workflow='workspace_execute' AND jobs.state='SUCCEEDED' "
-                                "AND json_extract(workspace_inputs.request,'$.qa_signer_sha256') IS NOT NULL "
-                                "AND json_extract(jobs.result,'$.qa_finalization') IS NULL LIMIT 1").fetchone():
-                    raise RuntimeError("Pending QA finalization")
-            # A plain stop can leave terminal effects fenced for offline
-            # reconciliation. Upgrade and restart require a reconciled state.
-            if allow_unresolved_effects:
-                return
-            if conn.execute("SELECT 1 FROM fixture_effects WHERE resolved_at IS NULL LIMIT 1").fetchone():
-                raise RuntimeError("Unresolved effects")
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_wsl_inputs'").fetchone() and conn.execute(
-                    "SELECT 1 FROM jobs j WHERE " + PENDING_EFFECT + " LIMIT 1").fetchone():
-                raise RuntimeError("Unresolved remote administration effects")
+            if conn.execute("SELECT 1 FROM jobs WHERE state IN ('QUEUED','RUNNING') "
+                            "OR cleanup='unconfirmed' LIMIT 1").fetchone():
+                raise RuntimeError("Pending local process or unconfirmed cleanup")
 
     def preflight(self, record):
         req = record["request"]
         with diagnostic_step("admission"):
             if not self.enabled() or receipt(self.venv) != record["previous"]:
                 raise PermissionError("Maintenance admission changed")
-            # Only the exact running, linked, disabled non-fixture instance.
+            # Only the exact running, linked, disabled instance.
         with diagnostic_step("lifecycle"):
             # Same conservative boundary as lifecycle; report the cause without a path.
             if any(os.path.lexists(path / ".git") for path in (self.root, *self.root.parents)):
@@ -748,8 +716,8 @@ class Maintenance:
                 raise RuntimeError("Unresolved install")
         with diagnostic_step("runtime_profile"):
             profile = read_json(self.root / "service/runtime.json", 65536)
-            if profile.get("image", "invalid") is not None or "podman_context" in profile:
-                raise ValueError("Fixture profile")
+            if set(profile) != {"tunnel", "tunnel_id"}:
+                raise ValueError("Unexpected service configuration")
         target = req["target_sha"]
         if req["action"] == "update":
             approved_main(req)
@@ -758,6 +726,9 @@ class Maintenance:
                 if git(self.kit, "rev-parse", "FETCH_HEAD") != target:
                     raise ValueError("Main moved")
             with diagnostic_step("git_ancestry"):
+                from runpy import run_path
+                coordinator = run_path(str(self.kit / "local-bridge/scripts/upgrade.py"))
+                coordinator["require_production_revision"](self.kit, target)
                 git(self.kit, "merge-base", "--is-ancestor", head, target)
                 if head != req["expected_sha"]:
                     git(self.kit, "merge-base", "--is-ancestor", req["expected_sha"], target)
@@ -773,7 +744,6 @@ class Maintenance:
                 tx = self.rollback_tx()
                 if (head != req["expected_sha"] or tx["sha"] != head or tx["phase"] != "installed"
                         or tx["root"] != str(self.root) or tx["wheel"] != record["previous"]["wheel_sha256"]
-                        or tx["prior"]["eligible"] is not True
                         or tx["prior"]["reviewed"] != {"sha": target, "wheel_sha256": req["wheel_sha256"]}):
                     raise ValueError("Rollback identity mismatch")
                 # A rollback that removes the remote maintenance API needs local
@@ -783,7 +753,7 @@ class Maintenance:
                 # stopped-unit restore. Reject incompatibility before quiescing.
                 from runpy import run_path
                 guard = run_path(str(self.kit / "local-bridge/scripts/upgrade.py"))
-                guard["require_compatible_resource_rollback"](self.kit, self.root, target)
+                guard["require_production_revision"](self.kit, target)
         with diagnostic_step("opt_ins"):
             flags = [name for name in FLAGS if os.path.lexists(self.state / name)]
             for name in flags:
@@ -848,9 +818,6 @@ class Maintenance:
 
     def check_opt_ins(self, stamps, suspended, token):
         private_dir(self.state)
-        if any(os.path.lexists(self.state / name) for name in
-               ("fixture-image", "local-fixture-mode", *(name for name in FLAGS if name not in stamps))):
-            raise PermissionError("Maintenance admission changed")
         for name, stamp in stamps.items():
             marker_stamp(self.state / name, token if name in suspended else b"", stamp=stamp)
 
@@ -964,10 +931,10 @@ class Maintenance:
                     self.transition(record, "RUNNING", "restoring")
                 # Preserve active audit bytes before invoking the existing restore.
                 primary = self.state / "security-audit.jsonl"
-                before = private_bytes(primary, 4 * 1024 * 1024)
+                before = private_bytes(primary, 4 * 1024 * 1024) if primary.exists() else None
                 self.archive_oauth(ident)
                 self.coordinator(head, "restore", *request_arg)
-                if private_bytes(primary, 4 * 1024 * 1024) != before:
+                if (private_bytes(primary, 4 * 1024 * 1024) if primary.exists() else None) != before:
                     raise RuntimeError("Primary audit changed during restore")
             if receipt(self.venv) != {"sha": req["target_sha"], "wheel_sha256": req["wheel_sha256"]}:
                 raise RuntimeError("Installation receipt mismatch")
