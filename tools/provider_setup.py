@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -850,7 +851,47 @@ def reconcile_codex_permissions(rpc, *, verify_only=False, confirm=None, tempora
     return True
 
 
-class _CodexMissingPermissionSelector(ValueError):
+_CODEX_DIAGNOSTIC_LIMIT = 4096
+_CODEX_PRIVATE_DIAGNOSTIC = re.compile(
+    r"-----BEGIN [^\n]{0,80}PRIVATE KEY-----|"
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|"
+    r"sk-[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|"
+    r"xox[baprs]-[A-Za-z0-9-]{15,}|AIza[A-Za-z0-9_-]{30,})\b|"
+    r"\bBearer\s+\S+|(?<![A-Za-z0-9])(?:password|passwd|secret|credential|token|authorization|"
+    r"api[_ -]?key|access[_ -]?token|client[_ -]?secret|private[_ -]?key)\b[\"']?\s*[:=]|"
+    r"\b[a-z][a-z0-9+.-]*://[^/\s@]+:[^/\s@]+@|(?:/home/|/mnt/|/root/|[A-Za-z]:\\)|"
+    r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}",
+    re.IGNORECASE,
+)
+
+
+def _codex_config_diagnostic(value):
+    if not isinstance(value, str):
+        return ""
+    if (len(value) > _CODEX_DIAGNOSTIC_LIMIT
+            or len(value.encode("utf-8", errors="surrogatepass")) > _CODEX_DIAGNOSTIC_LIMIT):
+        return "[OMITTED: TEXT_LIMIT]"
+    if (_CODEX_PRIVATE_DIAGNOSTIC.search(value)
+            or any(c not in "\n\t" and unicodedata.category(c) in {"Cc", "Cf", "Cs"} for c in value)):
+        return "[OMITTED: PRIVATE_OR_UNBOUNDED]"
+    return " ".join(value.split())
+
+
+class _CodexConfigError(ValueError):
+    def __init__(self, method, reason, error=None):
+        self.stderr = ""
+        code = error.get("code") if isinstance(error, dict) else None
+        status = f"{method}: {reason}"
+        if type(code) is int and -(2**31) <= code < 2**31:
+            status += f" ({code})"
+        message = _codex_config_diagnostic(error.get("message")) if isinstance(error, dict) else ""
+        super().__init__(status + (f" — {message}" if message else ""))
+
+    def __str__(self):
+        return super().__str__() + (f" | stderr: {self.stderr}" if self.stderr else "")
+
+
+class _CodexMissingPermissionSelector(_CodexConfigError):
     pass
 
 
@@ -871,64 +912,111 @@ def _codex_permissions_session(root, *, verify_only, confirm, temporary_selector
     if temporary_selector:
         command.extend(["--config", 'default_permissions=":workspace"'])
     with subprocess.Popen(command, cwd=root, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process, \
+            selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ, "stdout")
+        selector.register(process.stderr, selectors.EVENT_READ, "stderr")
         pending = b""
+        stderr = bytearray()
+        stderr_truncated = False
         request_id = 0
 
-        def send(message):
-            process.stdin.write(json.dumps(message).encode() + b"\n")
-            process.stdin.flush()
+        def send(method, message):
+            try:
+                process.stdin.write(json.dumps(message).encode() + b"\n")
+                process.stdin.flush()
+            except OSError:
+                raise _CodexConfigError(method, "CODEX_CONFIG_RPC_INCOMPLETE") from None
+
+        def read_ready(timeout, *, closing=False):
+            nonlocal pending, stderr_truncated
+            for key, _ in selector.select(timeout):
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                elif key.data == "stderr":
+                    room = _CODEX_DIAGNOSTIC_LIMIT - len(stderr)
+                    stderr.extend(chunk[:room])
+                    stderr_truncated |= len(chunk) > room
+                elif not closing:
+                    pending += chunk
+
+        def wait_for_exit(timeout):
+            deadline = time.monotonic() + timeout
+            while selector.get_map() and process.poll() is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                read_ready(min(0.1, remaining), closing=True)
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+            # The child can exit before the last bytes become visible to the loop.
+            read_ready(0, closing=True)
 
         def rpc(method, params):
             nonlocal pending, request_id
             request_id += 1
-            send({"id": request_id, "method": method, "params": params})
+            send(method, {"id": request_id, "method": method, "params": params})
             deadline = time.monotonic() + 15
-            with selectors.DefaultSelector() as selector:
-                selector.register(process.stdout, selectors.EVENT_READ)
-                while time.monotonic() < deadline:
-                    if b"\n" in pending:
-                        raw, pending = pending.split(b"\n", 1)
+            while time.monotonic() < deadline:
+                if b"\n" in pending:
+                    raw, pending = pending.split(b"\n", 1)
+                    try:
                         message = json.loads(raw)
-                        if message.get("id") == request_id:
-                            error = message.get("error")
-                            if (method == "config/read" and isinstance(error, dict)
-                                    and error.get("code") == -32603
-                                    and error.get("message") == (
-                                        "failed to resolve feature override precedence: config defines "
-                                        "`[permissions]` profiles but does not set `default_permissions`")):
-                                raise _CodexMissingPermissionSelector("CODEX_CONFIG_RPC_FAILED")
-                            if "error" in message or not isinstance(message.get("result"), dict):
-                                raise ValueError("CODEX_CONFIG_RPC_FAILED")
-                            return message["result"]
+                    except (ValueError, RecursionError):
+                        raise _CodexConfigError(method, "CODEX_CONFIG_RPC_INVALID") from None
+                    if not isinstance(message, dict):
+                        raise _CodexConfigError(method, "CODEX_CONFIG_RPC_INVALID")
+                    if type(message.get("id")) is not int or message["id"] != request_id:
                         continue
-                    if not selector.select(max(0, deadline - time.monotonic())):
-                        break
-                    chunk = os.read(process.stdout.fileno(), 65536)
-                    if not chunk:
-                        break
-                    pending += chunk
-                    if len(pending) > 8 * 1024 * 1024:
-                        raise ValueError("CODEX_CONFIG_RESPONSE_TOO_LARGE")
-            raise ValueError("CODEX_CONFIG_RPC_INCOMPLETE")
+                    error = message.get("error")
+                    if (method == "config/read" and isinstance(error, dict)
+                            and type(error.get("code")) is int
+                            and error.get("code") == -32603
+                            and error.get("message") == (
+                                "failed to resolve feature override precedence: config defines "
+                                "`[permissions]` profiles but does not set `default_permissions`")):
+                        raise _CodexMissingPermissionSelector(method, "CODEX_CONFIG_RPC_FAILED", error)
+                    if "error" in message or not isinstance(message.get("result"), dict):
+                        raise _CodexConfigError(method, "CODEX_CONFIG_RPC_FAILED", error)
+                    return message["result"]
+                if process.stdout not in selector.get_map():
+                    break
+                try:
+                    read_ready(max(0, deadline - time.monotonic()))
+                except OSError:
+                    raise _CodexConfigError(method, "CODEX_CONFIG_RPC_INCOMPLETE") from None
+                if len(pending) > 8 * 1024 * 1024:
+                    raise _CodexConfigError(method, "CODEX_CONFIG_RESPONSE_TOO_LARGE")
+            raise _CodexConfigError(method, "CODEX_CONFIG_RPC_INCOMPLETE")
 
+        failure = None
         try:
             rpc("initialize", {"clientInfo": {"name": "project-os", "version": "3"},
                                "capabilities": {"experimentalApi": True}})
-            send({"method": "initialized"})
+            send("initialize", {"method": "initialized"})
             return reconcile_codex_permissions(rpc, verify_only=verify_only, confirm=confirm,
                                                temporary_selector=temporary_selector)
+        except _CodexConfigError as error:
+            failure = error
+            raise
         finally:
-            process.stdin.close()
             try:
-                process.wait(timeout=5)
+                process.stdin.close()
+            except BrokenPipeError:
+                pass
+            try:
+                wait_for_exit(5)
             except subprocess.TimeoutExpired:
                 process.terminate()
                 try:
-                    process.wait(timeout=5)
+                    wait_for_exit(5)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+                    read_ready(0, closing=True)
+            if failure is not None:
+                failure.stderr = ("[OMITTED: STDERR_LIMIT]" if stderr_truncated else
+                                  _codex_config_diagnostic(stderr.decode("utf-8", errors="replace")))
 
 
 def codex_permissions_ready(root):
@@ -981,6 +1069,10 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
                     "Crea o actualiza project-os-implement y project-os-review en config.toml.",
                     "Si no existe una selección nativa, usa :workspace como default_permissions.",
                     "Conserva la sesión, selectores existentes, otras preferencias y confianza de proyectos; ambos perfiles tienen red."]))
+        except _CodexConfigError as error:
+            ui.show(name, ["Configuración de perfiles Codex pendiente. Revisa la configuración nativa.",
+                           str(error)])
+            return False
         except (OSError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError):
             ui.show(name, ["Configuración de perfiles Codex pendiente. Revisa la configuración nativa."])
             return False

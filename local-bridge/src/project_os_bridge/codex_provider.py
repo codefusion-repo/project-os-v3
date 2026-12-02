@@ -151,6 +151,11 @@ class _Child:
             return None
         return _summary(self.stderr_bytes.decode("utf-8", errors="replace").strip())
 
+    def _capture_stderr(self, chunk):
+        room = MAX_DIAGNOSTIC - len(self.stderr_bytes)
+        self.stderr_bytes.extend(chunk[:room])
+        self.stderr_truncated |= len(chunk) > room
+
     def send(self, value):
         data = json.dumps(value, separators=(",", ":")).encode() + b"\n"
         self.process.stdin.write(data)
@@ -188,9 +193,7 @@ class _Child:
                             self.stderr_eof = True
                             selector.unregister(key.fileobj)
                         else:
-                            room = MAX_DIAGNOSTIC - len(self.stderr_bytes)
-                            self.stderr_bytes.extend(chunk[:room])
-                            self.stderr_truncated |= len(chunk) > room
+                            self._capture_stderr(chunk)
                         continue
                     if not chunk:
                         self.eof = True
@@ -237,7 +240,21 @@ class _Child:
         finally:
             os.close(self.status)
             process.stdout.close()
-            process.stderr.close()
+            try:
+                # A malformed event or cancellation can end event() before
+                # stderr is read. Collect buffered bytes without waiting for EOF.
+                if not self.stderr_eof and not self.stderr_truncated:
+                    fd = process.stderr.fileno()
+                    os.set_blocking(fd, False)
+                    while not self.stderr_truncated:
+                        chunk = os.read(fd, MAX_DIAGNOSTIC - len(self.stderr_bytes) + 1)
+                        if not chunk:
+                            break
+                        self._capture_stderr(chunk)
+            except OSError:
+                pass  # A diagnostic read cannot replace the owner's cleanup result.
+            finally:
+                process.stderr.close()
 
 
 def probe_capacity(executable, root, env, enabled):
@@ -361,6 +378,13 @@ def _summary(value):
     return clean
 
 
+def _useful_error(summary):
+    return (isinstance(summary, str) and not summary.startswith("[OMITTED:")
+            and summary.strip().rstrip(".!").casefold() not in {
+                "", "error", "internal error", "unknown error", "turn failed", "something went wrong",
+            })
+
+
 def execute_turn(executable, root, env, task, expected_sha, enabled):
     child = None
     clean = False
@@ -417,7 +441,13 @@ def execute_turn(executable, root, env, task, expected_sha, enabled):
                     detail = event.get("error")
                     if isinstance(detail, dict):
                         detail = detail.get("message")
-                    provider_error = _summary(event.get("message") or detail)
+                    summary = _summary(event.get("message") or detail)
+                    if not _useful_error(summary) and detail:
+                        nested = _summary(detail)
+                        if _useful_error(nested):
+                            summary = nested
+                    if _useful_error(summary) or not provider_error:
+                        provider_error = summary
                 elif kind == "item.completed":
                     item = event.get("item")
                     if isinstance(item, dict) and item.get("type") == "agent_message":
@@ -430,7 +460,7 @@ def execute_turn(executable, root, env, task, expected_sha, enabled):
     except TimeoutError:
         failed = True
         failure = "CODEX_STOPPED"
-    except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, TypeError, RecursionError, subprocess.TimeoutExpired):
         failed = True
         failure = "CODEX_PROTOCOL_OR_PROCESS_FAILED"
     finally:
@@ -442,9 +472,9 @@ def execute_turn(executable, root, env, task, expected_sha, enabled):
     verified = started and clean and complete and not failed and code == 0
     reason = None if verified else ("CODEX_EFFECT_UNCERTAIN" if not clean else
                                     failure or "CODEX_TURN_FAILED")
-    if not verified and child is not None and provider_error is None:
+    if not verified and child is not None and not _useful_error(provider_error):
         diagnostic = child.stderr_summary()
-        if isinstance(diagnostic, str):
+        if _useful_error(diagnostic) or (not provider_error and isinstance(diagnostic, str)):
             provider_error = diagnostic
     return {"started": started, "exit_code": code if verified or code != 0 else 125,
             "cli_exit_code": code if started else None,
