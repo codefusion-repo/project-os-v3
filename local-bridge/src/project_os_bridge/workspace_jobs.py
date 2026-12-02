@@ -225,6 +225,19 @@ def default_toolchain(data, profile):
     return None
 
 
+def project_toolchain(data, profile, entry):
+    """Resolve the project toolchain using the selected native Codex home."""
+    config = entry.get("toolchain", default_toolchain(data, profile))
+    shared = data.get("$toolchains", {}).get(profile)
+    if profile == CODEX_PROFILE and config is not None and shared is not None:
+        # The selected provider owns its auth/config home, not the project.
+        # Keep the project's executable PATH and other environment settings.
+        config = {key: value for key, value in config.items() if key != "CODEX_HOME"}
+        if "CODEX_HOME" in shared:
+            config["CODEX_HOME"] = shared["CODEX_HOME"]
+    return config
+
+
 def load_supervised_workspace_backend(policy, *, project=None, profile=None):
     """Build a validated, immutable route snapshot for admission or dispatch."""
     from .execution import WorkspaceWSL, _environment
@@ -277,7 +290,7 @@ def load_supervised_workspace_backend(policy, *, project=None, profile=None):
                     bindings.check_binding(alias)
                 except (ValueError, PermissionError):
                     continue
-            config = entry.get("toolchain", default_toolchain(data, name))
+            config = project_toolchain(data, name, entry)
             if config is None:
                 continue
             route = execution_route(name, alias)

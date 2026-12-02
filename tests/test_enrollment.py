@@ -150,12 +150,89 @@ class Providers(unittest.TestCase):
             provider = setup.NATIVE[name]
             ui = RecordingUI()
             with (self.subTest(name=name), patch.object(setup, "prepare_native_gh", return_value=True),
-                  patch.object(setup, "github_https_ready", return_value=True)):
+                  patch.object(setup, "github_https_ready", return_value=True),
+                  patch.object(setup, "configure_codex_permissions", return_value=False) as permissions):
                 setup.native_setup(name, provider, ui, root=ROOT, which=lambda _: "/usr/bin/tool",
                     run=lambda _: (0, "sensitive vendor output"),
                     launch=lambda _: self.fail("A working session must not be replaced."))
                 self.assertIn("Autenticación verificada", str(ui.shown))
                 self.assertNotIn("sensitive vendor output", str(ui.shown))
+                self.assertEqual(permissions.call_count, int(name == "Codex"))
+
+    def test_codex_permissions_native_batch_is_scoped_and_idempotent(self):
+        import copy
+        config = {"model": "custom-model", "default_permissions": "personal",
+                  "projects": {"/fixture/project": {"trust_level": "trusted"}},
+                  "permissions": {"personal": {"extends": ":workspace"}}}
+        before = copy.deepcopy(config)
+        calls = []
+        def rpc(method, params):
+            calls.append((method, params))
+            if method == "config/read":
+                return {"layers": [{"name": {"type": "user"}, "version": "v1",
+                                    "config": copy.deepcopy(config)}]}
+            self.assertEqual(method, "config/batchWrite")
+            self.assertEqual(params["expectedVersion"], "v1")
+            for edit in params["edits"]:
+                self.assertEqual(edit["mergeStrategy"], "replace")
+                name = edit["keyPath"].removeprefix("permissions.")
+                config["permissions"][name] = copy.deepcopy(edit["value"])
+            return {"status": "ok"}
+        self.assertFalse(setup.reconcile_codex_permissions(rpc, verify_only=True))
+        with self.assertRaises(PermissionError):
+            setup.reconcile_codex_permissions(rpc, confirm=lambda: False)
+        self.assertEqual(config, before)
+        self.assertTrue(setup.reconcile_codex_permissions(rpc))
+        self.assertTrue(setup.reconcile_codex_permissions(rpc, verify_only=True))
+        self.assertFalse(setup.reconcile_codex_permissions(rpc))
+        self.assertEqual([m for m, _ in calls], ["config/read", "config/read", "config/read",
+            "config/batchWrite", "config/read", "config/read"])
+        for name, profile in setup.CODEX_PERMISSIONS.items():
+            self.assertTrue(config["permissions"][name]["network"]["enabled"])
+            self.assertTrue(profile["network"]["allow_local_binding"])
+            del config["permissions"][name]
+        self.assertEqual(config, before)
+
+    def test_codex_edit_reuses_session_and_verification_distinguishes_profiles(self):
+        provider = setup.NATIVE["Codex"]
+        ui = RecordingUI()
+        launch = Mock(return_value=0)
+        with patch.object(setup, "configure_codex_permissions", return_value=False) as configure:
+            self.assertTrue(setup.native_setup("Codex", provider, ui, root=ROOT, edit=True,
+                run=lambda _: (0, ""), launch=launch, which=lambda _: "/usr/bin/codex"))
+            launch.assert_not_called()
+            configure.assert_called_once()
+            self.assertTrue(setup.native_setup("Codex", provider, ui, root=ROOT, edit=True,
+                reconnect=True, run=lambda _: (0, ""), launch=launch, which=lambda _: "/usr/bin/codex"))
+            launch.assert_called_once_with(["codex", "login"])
+        with patch.object(setup, "codex_permissions_ready", return_value=False):
+            self.assertFalse(setup.native_verify("Codex", provider, ui, root=ROOT, run=lambda _: (0, "")))
+            self.assertIn("perfiles pendientes", str(ui.shown))
+        with patch.object(setup, "codex_permissions_ready", return_value=True):
+            self.assertTrue(setup.native_verify("Codex", provider, ui, root=ROOT, run=lambda _: (0, "")))
+
+    def test_codex_saved_home_and_pending_state_are_reused_without_mutation(self):
+        ui = RecordingUI()
+        flow = tui.Enrollment(selector, setup, ui=ui)
+        status = {"codex_home": "/fixture/custom-codex"}
+        with patch.dict(os.environ, {"CODEX_HOME": ""}), patch.object(
+                setup, "native_detect", side_effect=lambda p: "Instalado" if p["tool"] == "codex" else "Ausente"), patch.object(
+                setup, "probe", return_value=(0, "")), patch.object(setup, "codex_permissions_ready") as ready:
+            def check(_):
+                self.assertEqual(os.environ["CODEX_HOME"], status["codex_home"])
+                return False
+            ready.side_effect = check
+            states = flow.integration_states(status)
+            self.assertEqual(states["Codex"], "Sesión verificada; perfiles pendientes")
+            self.assertEqual(os.environ["CODEX_HOME"], "")
+            ui.menu = Mock(return_value="keep")
+            with patch.object(setup, "native_setup", return_value=True) as native:
+                self.assertTrue(flow.native_operation("Codex", "configure", status, True))
+                self.assertFalse(native.call_args.kwargs["reconnect"])
+            self.assertEqual(os.environ["CODEX_HOME"], "")
+        with patch.dict(os.environ, {"CODEX_HOME": "/fixture/explicit"}):
+            with setup.codex_environment(status["codex_home"]):
+                self.assertEqual(os.environ["CODEX_HOME"], "/fixture/explicit")
 
     def test_reused_github_session_repairs_only_https_helper_with_consent(self):
         provider = setup.NATIVE["GitHub CLI"]
@@ -255,7 +332,8 @@ class Providers(unittest.TestCase):
                 return 0
 
             with (patch.object(setup, "install_release", side_effect=release) as install,
-                  patch.dict(os.environ, {"PATH": "/usr/bin:/bin"})):
+                  patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}),
+                  patch.object(setup, "configure_codex_permissions", return_value=False)):
                 provider = setup.NATIVE["Codex"]
                 self.assertTrue(setup.native_setup("Codex", provider, ui, root=ROOT,
                                                  run=run, launch=launch, which=which))
@@ -416,6 +494,56 @@ class Providers(unittest.TestCase):
         ui.entry = Mock(return_value="")
         self.assertFalse(setup.edit_git_identity(ui, run, lambda _: self.fail("cancel must not write")))
         self.assertFalse(setup.valid_git_email("invalid"))
+
+    def test_preparing_bridge_reconciles_existing_codex_session_before_binding(self):
+        from copy import deepcopy
+        for consent in (True, False):
+            with self.subTest(consent=consent):
+                ui = RecordingUI(consent)
+                ui.menu = Mock(side_effect=["Local Bridge", "back"])
+                flow = tui.Enrollment(selector, setup, ui=ui)
+                status = {"prepared": False}
+                flow.status = Mock(side_effect=lambda: dict(status))
+                flow.bridge_provider = Mock(side_effect=lambda *_: status.update(
+                    prepared=True, service={"active": "active", "pending_job": False}))
+                profile_config = {}
+                events = []
+
+                def rpc(method, params):
+                    events.append(method)
+                    if method == "config/read":
+                        return {"layers": [{"name": {"type": "user"}, "version": "v1",
+                                            "config": deepcopy(profile_config)}]}
+                    self.assertTrue(consent)
+                    profile_config["permissions"] = {
+                        edit["keyPath"].removeprefix("permissions."): deepcopy(edit["value"])
+                        for edit in params["edits"]}
+                    return {"status": "ok"}
+
+                def configure(_, **kwargs):
+                    return setup.reconcile_codex_permissions(rpc, **kwargs)
+
+                def bind(*args):
+                    self.assertEqual(args[1], ["codex-toolchain"])
+                    self.assertEqual(profile_config["permissions"], setup.CODEX_PERMISSIONS)
+                    events.append("bind")
+                    return True
+
+                flow.action = Mock(side_effect=bind)
+                with (patch.object(setup.shutil, "which", return_value="/usr/bin/codex"),
+                      patch.object(setup, "native_detect", side_effect=lambda p, **_: "Instalado"
+                          if p["tool"] == "codex" else "Ausente"),
+                      patch.object(setup, "probe", return_value=(0, "")),
+                      patch.object(setup, "execute", side_effect=AssertionError("Must reuse session")),
+                      patch.object(setup, "configure_codex_permissions", side_effect=configure)):
+                    flow.integrations({})
+                self.assertEqual(flow.action.call_count, int(consent))
+                self.assertIn("config/read", events)
+                if consent:
+                    self.assertLess(events.index("config/batchWrite"), events.index("bind"))
+                else:
+                    self.assertNotIn("config/batchWrite", events)
+                    self.assertEqual(profile_config, {})
 
     def test_integrations_dispatch_single_provider_and_return(self):
         ui = RecordingUI()

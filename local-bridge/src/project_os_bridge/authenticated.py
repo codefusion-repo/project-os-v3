@@ -573,8 +573,10 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                                        target_branch: StrictStr | None = None,
                                        model: StrictStr | None = None,
                                        reasoning_effort: StrictStr | None = None,
-                                       target_base_sha: StrictStr | None = None) -> dict:
-                """Route an authorized implementation task to Codex on its existing checkout.
+                                       target_base_sha: StrictStr | None = None,
+                                       operation: StrictStr = "implement") -> dict:
+                """Route an authorized implementation or read-only review task to Codex on its existing checkout.
+                Select operation implement or review; both reuse the existing Codex authorization.
                 An explicit reasoning effort for Codex requires an explicit model.
                 Browser mode does not queue anything. No caller executable, environment or shell."""
                 from .codex_provider import validate_task, MODES
@@ -594,6 +596,7 @@ def build_server(verifier, jobs, fixture_reader=None, *, diagnostics=None, githu
                             "handoff_verified": False}
                 task = validate_task({"mode": "codex" if mode == "browser" else mode,
                                       "issue": issue, "pr": pr, "branch": branch, "prompt": prompt,
+                                      **({"operation": operation} if operation != "implement" else {}),
                                       **({"target_branch": target_branch} if target_branch is not None else {}),
                                       **({"target_base_sha": target_base_sha} if target_base_sha is not None else {}),
                                       **({"model": model} if model is not None else {}),

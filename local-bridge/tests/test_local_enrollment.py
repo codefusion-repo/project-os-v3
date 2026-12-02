@@ -300,11 +300,21 @@ class EnrollmentTests(unittest.TestCase):
             with (patch.object(enrollment, "local_change", state),
                   patch.object(enrollment, "registry_entries", side_effect=AssertionError("No registry")),
                   patch.object(enrollment, "discover_toolchain", return_value=environment),
-                  patch.object(enrollment.shutil, "which", return_value="/usr/bin/codex")):
+                  patch.object(enrollment.shutil, "which", return_value="/usr/bin/codex"),
+                  patch.dict(os.environ, {"CODEX_HOME": ""})):
                 self.assertTrue(enrollment.configure_codex_toolchain(root))
                 self.assertFalse(enrollment.configure_codex_toolchain(root))
             _, config = enrollment.raw_config(root / enrollment.SUPERVISED_EXECUTION, 65536)
             self.assertEqual(config, {"$toolchains": {"codex-implement": environment}})
+            custom = str(root / "custom-codex")
+            with (patch.object(enrollment, "local_change", state),
+                  patch.object(enrollment.shutil, "which", return_value="/usr/bin/codex")):
+                with patch.dict(os.environ, {"CODEX_HOME": custom}):
+                    self.assertTrue(enrollment.configure_codex_toolchain(root))
+                with patch.dict(os.environ, {"CODEX_HOME": ""}):
+                    self.assertFalse(enrollment.configure_codex_toolchain(root))
+            _, config = enrollment.raw_config(root / enrollment.SUPERVISED_EXECUTION, 65536)
+            self.assertEqual(config["$toolchains"]["codex-implement"], {**environment, "CODEX_HOME": custom})
 
     def test_optional_provider_failure_keeps_independent_profile_and_bindings(self):
         root = Path("/fixture")

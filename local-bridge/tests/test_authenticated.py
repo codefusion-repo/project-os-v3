@@ -2095,17 +2095,35 @@ class AuthTests(unittest.TestCase):
         grants.write_text(json.dumps({"demo": ops}))
         binding = state / SUPERVISED_EXECUTION
         binding.touch(mode=0o600)
-        binding.write_text(json.dumps({"demo": {profile: {
+        original_binding = {"demo": {profile: {
             "toolchain": {"PATH": str(bin_dir) + ":/usr/bin:/bin"}}
-            for profile in ("codex-implement", "expo-test")}}))
+            for profile in ("codex-implement", "expo-test")}}
+        binding.write_text(json.dumps(original_binding))
+        # Connect a provider with a different native home after project registration.
+        from contextlib import nullcontext
+        from project_os_bridge import local_enrollment
+        from unittest.mock import patch
+        selected_home = root / "native-codex"
+        selected_home.mkdir(mode=0o700)
+        with patch.object(local_enrollment, "local_change", return_value=nullcontext(state)):
+            with patch.dict(os.environ, {"CODEX_HOME": str(selected_home)}), patch.object(
+                    local_enrollment.shutil, "which", return_value=str(bin_dir / "codex")):
+                self.assertTrue(local_enrollment.configure_codex_toolchain(root))
+            with patch.dict(os.environ, {"CODEX_HOME": ""}), patch.object(
+                    local_enrollment.shutil, "which", return_value=str(bin_dir / "codex")):
+                self.assertFalse(local_enrollment.configure_codex_toolchain(root))
+        saved_binding = json.loads(binding.read_text())
+        self.assertEqual(saved_binding["demo"], original_binding["demo"])
+        self.assertEqual(saved_binding["$toolchains"]["codex-implement"]["CODEX_HOME"], str(selected_home))
         npm = bin_dir / "npm"
         npm.write_text("#!" + sys.executable + "\nimport sys\nsys.exit(0)\n")
         npm.chmod(0o700)
         # Synthetic CLI exercises the actual JSONL process boundary, not account access.
         executable = bin_dir / "codex"
         executable.write_text("#!" + sys.executable + "\n" + r'''
-import json, sys, subprocess
+import json, os, sys, subprocess
 from pathlib import Path
+assert os.environ.get("CODEX_HOME") == str(Path(__file__).resolve().parent.parent / "native-codex")
 def emit(value):
     print(json.dumps(value), flush=True)
 if sys.argv[1:] == ["app-server"]:
@@ -2118,8 +2136,14 @@ if sys.argv[1:] == ["app-server"]:
         elif data.get("method") == "model/list":
             emit({"id": data["id"], "result": {"data": [{"model": "fixture-model", "hidden": False,
                 "isDefault": True, "supportedReasoningEfforts": [{"reasoningEffort": "high"}]}], "nextCursor": None}})
-elif sys.argv[1:] in (["--ask-for-approval", "never", "exec", "--json", "-"],
-                     ["--ask-for-approval", "never", "exec", "--json", "--model", "fixture-model", "--config", 'model_reasoning_effort="high"', "-"]):
+elif sys.argv[1:] == ["--ask-for-approval", "never", "exec", "--json", "--config", 'default_permissions="project-os-review"', "-"]:
+    prompt = sys.stdin.read()
+    assert "Review only: preserve the checkout" in prompt
+    assert "entering on branch main" in prompt
+    emit({"type": "item.completed", "item": {"type": "agent_message", "text": "Fixture read-only review."}})
+    emit({"type": "turn.completed", "usage": {}})
+elif sys.argv[1:] in (["--ask-for-approval", "never", "exec", "--json", "--config", 'default_permissions="project-os-implement"', "-"],
+                     ["--ask-for-approval", "never", "exec", "--json", "--config", 'default_permissions="project-os-implement"', "--model", "fixture-model", "--config", 'model_reasoning_effort="high"', "-"]):
     prompt = sys.stdin.read()
     if "Fixture no branch change" in prompt:
         emit({"type": "item.completed", "item": {"type": "agent_message", "text": "Fixture remained on main."}})
@@ -2158,6 +2182,9 @@ else:
         base = [(SUBJECT, op, "disposable") for op in ("submit", "read", "cancel")]
         policy = load_supervised_workspace_policy(verifier, base, supervised=True, multi=True)
         backend = load_supervised_workspace_backend(policy)
+        self.assertEqual(backend.toolchains["demo:codex-implement"]["CODEX_HOME"], str(selected_home))
+        self.assertEqual(backend.toolchains["demo:codex-implement"]["PATH"], str(bin_dir) + ":/usr/bin:/bin")
+        self.assertNotIn("CODEX_HOME", backend.toolchains["demo:expo-test"])
         jobs = Jobs(state, policy, workflows=("probe_check", "workspace_prepare", "workspace_execute"))
         app = build_http_app(verifier, jobs, workspace_candidate=True)
         headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + self.token()}
@@ -2230,6 +2257,17 @@ else:
             self.assertEqual(capabilities["models"][0]["model"], "fixture-model")
             self.assertEqual(capabilities["capacity"], "available")
             git("switch", "-c", "main")
+            read_review = payload("submit_codex_job", **{**args, "branch": "main",
+                "request_key": "native-read-review", "prompt": "Fixture read-only review",
+                "operation": "review"}, mode="codex")
+            run_pending(jobs, workspace_backend=backend, enabled=verifier.enabled)
+            receipt = payload("get_job_evidence", job_id=read_review["job_id"])
+            self.assertEqual(receipt["state"], "SUCCEEDED")
+            execution = receipt["result"]["execution"]
+            self.assertEqual(execution["requested_permission_profile"], "project-os-review")
+            self.assertEqual(execution["before"], execution["after"])
+            self.assertEqual(execution["agent_message"], "Fixture read-only review.")
+            self.assertEqual(jobs.pending_effects(), [])
             review_args = {**args, "branch": "main", "target_branch": "work/review",
                            "request_key": "main-review", "prompt": "Fixture review from main"}
             no_change = {**review_args, "request_key": "main-no-change", "prompt": "Fixture no branch change"}

@@ -20,6 +20,13 @@ jobs:
           python3 -m venv /tmp/project-os-ci-venv
           /tmp/project-os-ci-venv/bin/python -m pip install 'prompt_toolkit==3.0.53'
           /tmp/project-os-ci-venv/bin/python -m unittest discover -s tests -v
+      - name: Verify native Codex profiles and sandbox with pinned CLI
+        run: |
+          package=$(python3 -c 'import runpy; print(runpy.run_path("tools/provider_setup.py")["NATIVE"]["Codex"]["package"])')
+          npm install --prefix "$RUNNER_TEMP/project-os-codex" --no-audit --no-fund --registry https://registry.npmjs.org "$package"
+          export PATH="$RUNNER_TEMP/project-os-codex/node_modules/.bin:$PATH"
+          codex --version
+          /tmp/project-os-ci-venv/bin/python tests/native_codex_permissions.py
 
   probe:
     runs-on: ubuntu-24.04

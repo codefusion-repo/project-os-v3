@@ -317,6 +317,7 @@ def qa_metadata(checkout, profile):
 def configure_profiles(state, alias, repository_id, selected, checkout, *, preview=False):
     from .android_qa import AndroidQATools, QASignerBinding
     from .execution import _environment
+    from .workspace_jobs import project_toolchain
 
     profiles = set(selected) & {*PROFILES, CODEX_PROFILE}
     if not profiles:
@@ -330,7 +331,7 @@ def configure_profiles(state, alias, repository_id, selected, checkout, *, previ
         profile_requirements(checkout, profile)
         choices = [per_project[profile]["toolchain"] for key, per_project in data.items()
                    if key != "$toolchains" and "toolchain" in per_project.get(profile, {})]
-        known = existing.get("toolchain", data.get("$toolchains", {}).get(profile))
+        known = project_toolchain(data, profile, existing)
         if known is None and choices:
             if any(choice != choices[0] for choice in choices):
                 raise ValueError("TOOLCHAIN_AMBIGUOUS")
@@ -462,13 +463,17 @@ def configure_codex_toolchain(root):
         raw, data = raw_config(path, 65536, missing=True)
         current = default_toolchain(data, CODEX_PROFILE)
         if current is not None:
-            if shutil.which("codex", path=_environment(current)["PATH"]):
-                return False
-            raise ValueError("CONFIGURED_CODEX_TOOLCHAIN_UNAVAILABLE")
-        configured = any(CODEX_PROFILE in profiles for alias, profiles in data.items() if alias != "$toolchains")
-        if configured:
-            raise ValueError("CODEX_TOOLCHAIN_AMBIGUOUS")
-        toolchain = discover_toolchain(("codex",), root, android=False)
+            if not shutil.which("codex", path=_environment(current)["PATH"]):
+                raise ValueError("CONFIGURED_CODEX_TOOLCHAIN_UNAVAILABLE")
+            toolchain = dict(current)
+        else:
+            configured = any(CODEX_PROFILE in profiles for alias, profiles in data.items() if alias != "$toolchains")
+            if configured:
+                raise ValueError("CODEX_TOOLCHAIN_AMBIGUOUS")
+            toolchain = discover_toolchain(("codex",), root, android=False)
+        # Match the native CLI config/auth home selected by the operator.
+        if os.environ.get("CODEX_HOME"):
+            toolchain["CODEX_HOME"] = str(Path(os.environ["CODEX_HOME"]).expanduser().resolve())
         _environment(toolchain)
         data.setdefault("$toolchains", {})[CODEX_PROFILE] = toolchain
         return write_private(path, raw, data)
@@ -1388,6 +1393,16 @@ def local_status(root):
                 "SELECT count(*) FROM jobs WHERE state IN ('QUEUED','RUNNING')").fetchone()[0]
     except (OSError, ValueError, sqlite3.Error):
         result["active_jobs"] = "no verificado"
+    # Owner-local TUI only: reuse the selected Codex home for native session and profiles.
+    from .workspace_jobs import default_toolchain
+    from .execution import _environment
+    try:
+        _, execution = raw_config(state / SUPERVISED_EXECUTION, 65536, missing=True)
+        codex = default_toolchain(execution, CODEX_PROFILE)
+        if codex and "CODEX_HOME" in codex:
+            result["codex_home"] = _environment(codex)["CODEX_HOME"]
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
     runtime = root / "service/runtime.json"
     entries = registry_entries(runtime) if "github_projects" in read_runtime(runtime) else {}
     try:
