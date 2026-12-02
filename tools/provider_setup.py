@@ -819,13 +819,25 @@ CODEX_PERMISSIONS = {
 }
 
 
-def reconcile_codex_permissions(rpc, *, verify_only=False, confirm=None):
+def reconcile_codex_permissions(rpc, *, verify_only=False, confirm=None, temporary_selector=False):
     """Use Codex's native config editor; do not parse or rewrite its TOML."""
     config = rpc("config/read", {"includeLayers": True})
     user = next(layer for layer in config["layers"] if layer["name"]["type"] == "user")
     current = user["config"].get("permissions", {})
     edits = [{"keyPath": "permissions." + name, "value": value, "mergeStrategy": "replace"}
              for name, value in CODEX_PERMISSIONS.items() if current.get(name) != value]
+    # Named profiles require a native selector. Keep an explicit default
+    # or legacy sandbox selection; otherwise use the native workspace default.
+    sources = (user["config"], config.get("config", {}))
+    if temporary_selector:
+        # Exclude the retry's session flag while preserving selectors from active layers.
+        sources = (layer["config"] for layer in config["layers"]
+                   if layer["name"]["type"] != "sessionFlags" and not layer.get("disabledReason"))
+    if not any(source.get(key) is not None
+               for source in sources
+               for key in ("default_permissions", "sandbox_mode")):
+        edits.append({"keyPath": "default_permissions", "value": ":workspace",
+                      "mergeStrategy": "replace"})
     if verify_only:
         return not edits
     if not edits:
@@ -838,9 +850,27 @@ def reconcile_codex_permissions(rpc, *, verify_only=False, confirm=None):
     return True
 
 
+class _CodexMissingPermissionSelector(ValueError):
+    pass
+
+
 def configure_codex_permissions(root, *, verify_only=False, confirm=None):
+    try:
+        return _codex_permissions_session(root, verify_only=verify_only, confirm=confirm)
+    except _CodexMissingPermissionSelector:
+        # Verification can report the missing selector without starting another session.
+        if verify_only:
+            return False
+        return _codex_permissions_session(root, verify_only=False, confirm=confirm,
+                                          temporary_selector=True)
+
+
+def _codex_permissions_session(root, *, verify_only, confirm, temporary_selector=False):
     """Short-lived local JSON-RPC session, not another provider or login."""
-    with subprocess.Popen(["codex", "app-server"], cwd=root, stdin=subprocess.PIPE,
+    command = ["codex", "app-server"]
+    if temporary_selector:
+        command.extend(["--config", 'default_permissions=":workspace"'])
+    with subprocess.Popen(command, cwd=root, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         pending = b""
         request_id = 0
@@ -861,6 +891,13 @@ def configure_codex_permissions(root, *, verify_only=False, confirm=None):
                         raw, pending = pending.split(b"\n", 1)
                         message = json.loads(raw)
                         if message.get("id") == request_id:
+                            error = message.get("error")
+                            if (method == "config/read" and isinstance(error, dict)
+                                    and error.get("code") == -32603
+                                    and error.get("message") == (
+                                        "failed to resolve feature override precedence: config defines "
+                                        "`[permissions]` profiles but does not set `default_permissions`")):
+                                raise _CodexMissingPermissionSelector("CODEX_CONFIG_RPC_FAILED")
                             if "error" in message or not isinstance(message.get("result"), dict):
                                 raise ValueError("CODEX_CONFIG_RPC_FAILED")
                             return message["result"]
@@ -879,7 +916,8 @@ def configure_codex_permissions(root, *, verify_only=False, confirm=None):
             rpc("initialize", {"clientInfo": {"name": "project-os", "version": "3"},
                                "capabilities": {"experimentalApi": True}})
             send({"method": "initialized"})
-            return reconcile_codex_permissions(rpc, verify_only=verify_only, confirm=confirm)
+            return reconcile_codex_permissions(rpc, verify_only=verify_only, confirm=confirm,
+                                               temporary_selector=temporary_selector)
         finally:
             process.stdin.close()
             try:
@@ -934,6 +972,19 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
         if ui.confirm("Consultar dispositivos ADB", ["adb devices; puede iniciar el servidor ADB local.", provider["help"]]):
             return native_verify(name, provider, ui, root=root, run=run)
         return False
+    # Repair incomplete native configuration before login/status: those
+    # operations themselves require a usable config.toml.
+    if name == "Codex":
+        try:
+            configure_codex_permissions(root, confirm=lambda: ui.confirm(
+                "Configurar perfiles Codex", [
+                    "Crea o actualiza project-os-implement y project-os-review en config.toml.",
+                    "Si no existe una selección nativa, usa :workspace como default_permissions.",
+                    "Conserva la sesión, selectores existentes, otras preferencias y confianza de proyectos; ambos perfiles tienen red."]))
+        except (OSError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError):
+            ui.show(name, ["Configuración de perfiles Codex pendiente. Revisa la configuración nativa."])
+            return False
+        ui.show(name, ["Perfiles nativos de implementación y review configurados."])
     verify = list(provider["verify"])
     initially_authenticated = run(verify)[0] == 0
     if reconnect is None:
@@ -967,16 +1018,6 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
                     ["gh", "auth", "setup-git", "--hostname", "github.com"]):
                 ui.show(name, ["Cuenta autenticada; configuración HTTPS de Git pendiente."])
                 return False
-        if name == "Codex":
-            try:
-                configure_codex_permissions(root, confirm=lambda: ui.confirm(
-                    "Configurar perfiles Codex", [
-                        "Crea o actualiza solo project-os-implement y project-os-review en config.toml.",
-                        "Conserva la sesión, otras preferencias y la confianza de proyectos; ambos perfiles tienen red."]))
-            except (OSError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError):
-                ui.show(name, ["Sesión verificada; configuración de perfiles Codex pendiente. Revisa la configuración nativa."])
-                return False
-            ui.show(name, ["Perfiles nativos de implementación y review configurados."])
         ui.show(name, ["Autenticación verificada. El acceso depende del recurso nativo."])
         return True
     ui.show(name, ["Autenticación o consulta fallida. Revisa la sesión y conectividad del proveedor."])

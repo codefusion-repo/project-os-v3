@@ -193,6 +193,35 @@ class Providers(unittest.TestCase):
             del config["permissions"][name]
         self.assertEqual(config, before)
 
+    def test_codex_initial_selector_and_existing_legacy_selection(self):
+        import copy
+        for initial in ({}, {"sandbox_mode": "workspace-write"},
+                        {"permissions": copy.deepcopy(setup.CODEX_PERMISSIONS)}):
+            with self.subTest(initial=initial):
+                config = copy.deepcopy(initial)
+                def rpc(method, params):
+                    if method == "config/read":
+                        return {"layers": [{"name": {"type": "user"}, "version": "v1",
+                                            "config": copy.deepcopy(config)}]}
+                    for edit in params["edits"]:
+                        key = edit["keyPath"]
+                        if key.startswith("permissions."):
+                            config.setdefault("permissions", {})[key.split(".", 1)[1]] = edit["value"]
+                        else:
+                            self.assertEqual(key, "default_permissions")
+                            config[key] = edit["value"]
+                    return {"status": "ok"}
+                self.assertFalse(setup.reconcile_codex_permissions(rpc, verify_only=True))
+                self.assertTrue(setup.reconcile_codex_permissions(rpc))
+                self.assertTrue(setup.reconcile_codex_permissions(rpc, verify_only=True))
+                self.assertFalse(setup.reconcile_codex_permissions(rpc))
+                self.assertEqual(config["permissions"], setup.CODEX_PERMISSIONS)
+                if "sandbox_mode" in initial:
+                    self.assertEqual(config["sandbox_mode"], initial["sandbox_mode"])
+                    self.assertNotIn("default_permissions", config)
+                else:
+                    self.assertEqual(config["default_permissions"], ":workspace")
+
     def test_codex_edit_reuses_session_and_verification_distinguishes_profiles(self):
         provider = setup.NATIVE["Codex"]
         ui = RecordingUI()
@@ -290,8 +319,9 @@ class Providers(unittest.TestCase):
         def launch(args):
             calls.append(args)
             return 1
-        setup.native_setup("Codex", setup.NATIVE["Codex"], ui, root=ROOT, run=run,
-                           which=lambda _: "/usr/bin/codex", launch=launch)
+        with patch.object(setup, "configure_codex_permissions", return_value=False):
+            setup.native_setup("Codex", setup.NATIVE["Codex"], ui, root=ROOT, run=run,
+                               which=lambda _: "/usr/bin/codex", launch=launch)
         self.assertEqual(calls, [["codex", "login"]])
         self.assertNotIn("verificada", str(ui.shown))
 
@@ -515,9 +545,13 @@ class Providers(unittest.TestCase):
                         return {"layers": [{"name": {"type": "user"}, "version": "v1",
                                             "config": deepcopy(profile_config)}]}
                     self.assertTrue(consent)
-                    profile_config["permissions"] = {
-                        edit["keyPath"].removeprefix("permissions."): deepcopy(edit["value"])
-                        for edit in params["edits"]}
+                    for edit in params["edits"]:
+                        key = edit["keyPath"]
+                        if key.startswith("permissions."):
+                            profile_config.setdefault("permissions", {})[key.split(".", 1)[1]] = deepcopy(edit["value"])
+                        else:
+                            self.assertEqual(key, "default_permissions")
+                            profile_config[key] = edit["value"]
                     return {"status": "ok"}
 
                 def configure(_, **kwargs):
@@ -526,6 +560,7 @@ class Providers(unittest.TestCase):
                 def bind(*args):
                     self.assertEqual(args[1], ["codex-toolchain"])
                     self.assertEqual(profile_config["permissions"], setup.CODEX_PERMISSIONS)
+                    self.assertEqual(profile_config["default_permissions"], ":workspace")
                     events.append("bind")
                     return True
 
