@@ -381,7 +381,8 @@ def _summary(value):
 def _useful_error(summary):
     return (isinstance(summary, str) and not summary.startswith("[OMITTED:")
             and summary.strip().rstrip(".!").casefold() not in {
-                "", "error", "internal error", "unknown error", "turn failed", "something went wrong",
+                "", "error", "internal error", "unknown error", "turn failed", "startup failed",
+                "something went wrong",
             })
 
 

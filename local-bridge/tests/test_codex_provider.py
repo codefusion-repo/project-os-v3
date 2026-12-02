@@ -445,9 +445,14 @@ class CodexProviderTests(unittest.TestCase):
     def test_turn_error_prefers_useful_diagnostics(self):
         from project_os_bridge.codex_provider import execute_turn
         generic = {"type": "error", "message": "Something went wrong."}
+        startup = {"type": "error", "message": "startup failed"}
+        startup_diagnostic = "Error: default_permissions requires a `[permissions]` table"
         specific = {"type": "turn.failed", "message": "Turn failed",
                     "error": {"message": "Native permission profile unavailable"}}
         cases = (
+            ([startup], startup_diagnostic, startup_diagnostic),
+            ([specific, startup], startup_diagnostic, "Native permission profile unavailable"),
+            ([startup], "api_key=fixture-stderr-value", startup["message"]),
             ([generic], "Could not load native configuration", "Could not load native configuration"),
             ([specific, generic], "Internal error", "Native permission profile unavailable"),
             ([{"type": "error", "message": "Bearer fixture-json-value"}],
@@ -478,9 +483,13 @@ class CodexProviderTests(unittest.TestCase):
             (False, "Native configuration rejected", "Native configuration rejected"),
             (False, "Bearer fixture-private-value", "[OMITTED: PRIVATE_OR_UNBOUNDED]"),
             (False, "x" * 4097, "[OMITTED: STDERR_LIMIT]"),
+            (False, "x" * 131072, "[OMITTED: STDERR_LIMIT]"),
             (True, "Codex stopped while loading configuration", "Codex stopped while loading configuration"),
         ):
-            with self.subTest(cancelled=cancelled, expected=expected), tempfile.TemporaryDirectory() as folder:
+            with (
+                self.subTest(cancelled=cancelled, stderr_size=len(stderr), expected=expected),
+                tempfile.TemporaryDirectory() as folder,
+            ):
                 root = Path(folder)
                 cli = root / "codex"
                 cli.write_text("#!" + sys.executable + "\n" + f"""
@@ -490,6 +499,7 @@ import signal
 import time
 
 def stop(*_):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     os.write(2, {stderr.encode()!r})
     raise SystemExit(1)
 
