@@ -85,7 +85,7 @@ with upgrade.checkout_guard(kit) as (guard, fd):
     assert not (guard.parent / upgrade.BACKUP).is_symlink()
 print("PUBLIC_INSTALL_TRANSACTION_PASS", "interpreter_sha256=" + host["sha256"])
 PY
-for cli in project-os-bridge project-os-bridge-fixture project-os-bridge-init; do
+for cli in project-os-bridge-http project-os-bridge-init project-os-bridge-admin project-os-drive project-os-resend; do
   "$venv/bin/$cli" --help >/dev/null
 done
 "$venv/bin/python" -I - <<'PY'
@@ -105,7 +105,9 @@ assert all(actual[name]==version for name,version in expected.items()), 'Install
 print('INSTALLED LOCK CLOSURE PASS')
 PY
 before="$(sha256sum "$venv/pyvenv.cfg")"
-expect_block 'Existing bridge environment preserved.' "$GITHUB_SHA"
+bash "$install" "$GITHUB_SHA"
+wrong_wheel=$(printf '0%.0s' {1..64})
+expect_block 'Existing bridge environment preserved.' "$GITHUB_SHA" "$wrong_wheel"
 [ "$before" = "$(sha256sum "$venv/pyvenv.cfg")" ]
 "$venv/bin/python" -I - "$GITHUB_SHA" <<'PY'
 import json, re, sys

@@ -1,49 +1,29 @@
 # Project OS v3
 
-Project OS v3 es un entorno de desarrollo con agentes de IA, pensado para operar proyectos reales desde ChatGPT Browser Chat sin depender de una conversación específica. La metodología central verificable, GitHub (issues, PRs, commits y checks) y la evidencia durable de Jobs permiten retomar trabajo desde una conversación independiente sin reconstruir manualmente su historial.
-
-- **Entorno guiado:** prepara WSL2, adopta proyectos y configura herramientas y proveedores reales con una TUI administrativa.
-- **Ejecución híbrida:** Browser implementa directamente mediante conectores y Local Bridge, o delega a Codex local cuando está autorizado y disponible. Usar Browser para tareas adecuadas puede reducir el consumo de cuota Codex; no implica cuota ilimitada de ChatGPT ni un ahorro medido.
-- **Operación remota:** consulta contexto, aplica cambios autorizados, ejecuta testing y compilaciones mediante perfiles registrados y recupera evidencia verificable. Incluye builds Android QA y entrega privada; la disponibilidad depende de los permisos, herramientas y recursos efectivos.
+Metodología común y entorno de desarrollo para agentes. Browser puede trabajar remotamente mediante GitHub Connector o usar el terminal general del Bridge en WSL. Codex CLI es opcional. La interfaz administrativa configura herramientas y observa Jobs.
 
 ## Instalar y actualizar
 
-Requisitos: Ubuntu dedicado en WSL2, usuario no root, systemd, Git, Python 3.9+ y soporte venv. Usa una distribución dedicada con `automount.enabled=false`, `interop.enabled=false` y `appendWindowsPath=false` en `/etc/wsl.conf`; aplica los cambios reiniciando solo esa distribución. Esta separación no es un sandbox frente a código hostil. Consulta los [requisitos y recuperación avanzada](docs/PRODUCT.md#instalación-proveedores-y-actualización).
+Usa un Ubuntu WSL2 dedicado con systemd, Git, Python 3.12 con venv y un usuario no privilegiado. Inspecciona el instalador de la revisión integrada y verificada antes de ejecutarlo. Obtén el SHA completo autorizado de main y sitúa el checkout en esa revisión.
 
-Desde Ubuntu, Git debe estar disponible para clonar. El instalador detecta Python/venv faltantes y ofrece instalarlos desde apt oficial en Ubuntu interactivo (sudo explícito); en modo no interactivo informa el requisito. Para una primera instalación:
-
-```bash
-command -v git >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install git)
-git clone --branch main https://github.com/codefusion-repo/project-os-v3.git "$HOME/project-os-v3-central"
-cd "$HOME/project-os-v3-central"
-git rev-parse HEAD
-cat install.sh
-```
-
-Tras verificar el código y la revisión integrada:
-
-```bash
-./install.sh
-export PATH="$HOME/.local/bin:$PATH"
+```sh
+./install.sh "$REVIEWED_SHA"
 project-os-v3
 ```
 
-La TUI guía la configuración inicial y la administración posterior. Elige únicamente las integraciones que necesites; reutiliza tu instalación existente. Para actualizar, usa **Actualización** en la TUI o el [mantenimiento autorizado del Bridge](local-bridge/README.md#single-installation-maintenance) según corresponda. No reinstales un entorno funcional.
+En Integraciones configura las herramientas necesarias. Si quieres acceso local desde Browser, prepara Local Bridge, vincula el conector WorkOS y verifica health autenticado desde Browser. La lista de proyectos puede quedar vacía. La sección Actualización consulta main integrado y reutiliza el coordinador de mantenimiento si Bridge está instalado. [Instalación Bridge](local-bridge/README.md) · [WorkOS](local-bridge/WORKOS.md) · [Validación WSL](local-bridge/WSL-VALIDATION.md)
 
-## Integraciones
+## Usar la metodología
 
-Git y GitHub (sesión CLI HTTPS compartida con Bridge), Codex, Local Bridge, Infisical, Resend, Google Drive, Supabase, Vercel y ADB. La TUI guía la configuración y el enrolamiento de las integraciones elegidas. El alta inicial propone las cinco capacidades de instalación y las capacidades aplicables al proyecto en selecciones agrupadas; el operador puede desmarcarlas antes de confirmar. La edición posterior conserva la selección vigente, incluidas las revocaciones. Las capacidades propuestas no acreditan autorización del proveedor. En ChatGPT utiliza el conector **GitHub** para operar el repositorio, **Project OS Local Bridge OAuth** para contexto y operaciones locales tipadas, e **Infisical Skills** cuando trabajes con Infisical. Los conectores no transfieren permisos entre sí. La disponibilidad depende de configuración, autenticación y permisos efectivos; algunas capacidades tienen aceptación operativa pendiente.
+Lee [PROJECT_OS.md](PROJECT_OS.md) y [AGENTS.md](AGENTS.md). En repositorios adoptados conserva las reglas técnicas y referencia la instalación central vigente. Browser puede recuperar la metodología mediante `methodology_context` cuando Bridge está disponible. También puedes leer Markdown directamente o preparar un prompt privado con la CLI.
 
-## Roadmap
+```sh
+project-os-v3 --list
+project-os-v3 --repo owner/repo --workflow implement --locator 42
+```
 
-Los despliegues web multiproveedor ([#80](https://github.com/codefusion-repo/project-os-v3/issues/80)) y la publicación en Google Play ([#81](https://github.com/codefusion-repo/project-os-v3/issues/81)) son funcionalidades futuras. La configuración actual de CLI y conectores, los builds QA y su entrega no equivalen a despliegue o publicación productiva automatizada.
+La intención y la autorización de la superficie delimitan efectos. Para trabajo versionado conserva issue, rama, PR, revisión y evidencia según el workflow. Un prototipo local descartable puede trabajarse y entregarse sin repositorio.
 
-## Usar diariamente
+## Desarrollo del kit
 
-Configura tu proyecto de ChatGPT con el [adapter Browser Chat](adapters/browser-chat.md) de la revisión central instalada y conecta las herramientas autorizadas. Pide directamente una operación indicando el repositorio y, cuando corresponda, el issue o PR. Por ejemplo: «Implementa el issue 64 de owner/repo y prepara el PR para revisión».
-
-Browser recupera el contexto y la [metodología central](PROJECT_OS.md), selecciona el ejecutor autorizado y verifica los resultados. Usa `project-os-v3` cuando necesites administrar proyectos, proveedores, permisos, Jobs, diagnóstico o mantenimiento; no es necesario generar prompts en la terminal.
-
-## Referencias
-
-[Producto y arquitectura](docs/PRODUCT.md) · [Local Bridge](local-bridge/README.md) · [Seguridad](local-bridge/SECURITY.md) · [CLI no interactiva](docs/PRODUCT.md#uso-no-interactivo)
+Usa la revisión central integrada, el workflow y las reglas del checkout. La aceptación operativa de producción se registra en GitHub. La configuración local y las credenciales permanecen privadas. [Producto](docs/PRODUCT.md) · [Contrato Bridge](local-bridge/README.md) · [Seguridad](local-bridge/SECURITY.md)

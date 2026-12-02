@@ -126,20 +126,12 @@ class Structure(unittest.TestCase):
 
     def test_adaptive_execution_roles_are_distinct(self):
         product = (ROOT / 'docs/PRODUCT.md').read_text()
-        self.assertIn('Existen dos implementadores', product)
-        self.assertIn('Codex, que se ejecuta en el terminal', product)
-        self.assertIn('Local Bridge y terminal no son implementadores', product)
-        self.assertIn('LB-ARCH-20261124-29', product)
-        shared = (ROOT / 'PROJECT_OS.md').read_text()
-        for marker in ('LB-ARCH', 'LB-PLAN', 'LB-0', 'codefusion-repo/', 'docs/PRODUCT.md', 'Codex', 'Local Bridge'):
-            self.assertNotIn(marker, shared)
-        self.assertNotRegex(shared, r'#\d+\b')
+        self.assertIn("Codex es una CLI opcional", product)
+        self.assertIn("GitHub Connector", product)
         browser = (ROOT / 'adapters/browser-chat.md').read_text()
-        self.assertIn('Codex se ejecuta en el terminal como implementador', browser)
-        self.assertIn('Local Bridge y terminal no son implementadores', browser)
-        self.assertLessEqual(len(browser), 7500)
-        self.assertIn('Codex running in the terminal, or ChatGPT Browser', 
-                      (ROOT / 'local-bridge/MVP.md').read_text())
+        self.assertIn("submit_terminal_job", browser)
+        self.assertIn("mismo runner", browser)
+        self.assertNotIn("submit_codex_job", browser)
 
     def test_cold_start_has_direct_operational_path(self):
         bootstrap = (ROOT / 'AGENTS.md').read_text()

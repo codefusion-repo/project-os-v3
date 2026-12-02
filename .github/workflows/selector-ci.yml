@@ -20,13 +20,6 @@ jobs:
           python3 -m venv /tmp/project-os-ci-venv
           /tmp/project-os-ci-venv/bin/python -m pip install 'prompt_toolkit==3.0.53'
           /tmp/project-os-ci-venv/bin/python -m unittest discover -s tests -v
-      - name: Verify native Codex profiles and sandbox with pinned CLI
-        run: |
-          package=$(python3 -c 'import runpy; print(runpy.run_path("tools/provider_setup.py")["NATIVE"]["Codex"]["package"])')
-          npm install --prefix "$RUNNER_TEMP/project-os-codex" --no-audit --no-fund --registry https://registry.npmjs.org "$package"
-          export PATH="$RUNNER_TEMP/project-os-codex/node_modules/.bin:$PATH"
-          codex --version
-          /tmp/project-os-ci-venv/bin/python tests/native_codex_permissions.py
 
   probe:
     runs-on: ubuntu-24.04
@@ -66,14 +59,6 @@ jobs:
         run: env -u LD_LIBRARY_PATH -u PYTHONHOME -u PYTHONPATH PATH=/usr/bin:/bin /bin/bash local-bridge/scripts/ci-install.sh
       - name: Run full Bridge regressions against the installed wheel
         run: local-bridge/.venv/bin/python -I -B -m unittest discover -s local-bridge/tests -v
-      - name: Verify real Android QA signing and exact delivery input
-        env:
-          PYTHONPATH: local-bridge/tests
-        run: |
-          # Fresh disposable GitHub-hosted VM only, never the PM host.
-          test ! -e /project-os-qa-ci && test ! -L /project-os-qa-ci
-          sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /project-os-qa-ci
-          local-bridge/.venv/bin/python local-bridge/scripts/ci-android-qa-signing.py
       - name: Record verified wheel receipt for maintenance preflight
         id: wheel-receipt
         run: |

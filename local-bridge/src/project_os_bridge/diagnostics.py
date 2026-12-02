@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+import shutil
 import ssl
 import stat
 import subprocess
@@ -21,12 +22,11 @@ from .lifecycle import UNIT, prepared_unit, snapshot, systemctl
 from .readiness import read_metadata, verify_metadata
 from .workos_auth import load_config, private_directory, private_file
 from .security import MAX_AUDIT_BYTES
+from .core import STATES
 
 Section = Literal["host", "security", "runtime", "service", "network", "jobs", "audit"]
 SECTIONS = get_args(Section)
-FLAG = "allow-operational-diagnostics"
 HOST_TYPES = {"9p", "drvfs", "virtiofs", "cifs", "smb3"}
-STATES = ("QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "BLOCKED", "CANCELLED", "INTERRUPTED")
 MAX_PROC = 1024 * 1024
 MAX_DB = 128 * 1024 * 1024
 
@@ -202,15 +202,6 @@ class Diagnostics:
         self.state = verifier.state_dir
         self.context = tls_context
 
-    def enabled(self):
-        try:
-            private_directory(self.root)
-            private_directory(self.state)
-            return (not os.path.lexists(self.state / "fixture-image")
-                    and private_file(self.state / FLAG).st_size == 0)
-        except (OSError, ValueError):
-            return False
-
     def host(self):
         kernel = bounded_text(Path("/proc/sys/kernel/osrelease"), 4096).lower()
         return {"platform": "linux", "wsl": "microsoft" in kernel or "wsl" in kernel,
@@ -263,6 +254,10 @@ class Diagnostics:
                 "mcp_version": numeric_version(version("mcp")),
                 "sqlite_version": numeric_version(sqlite3.sqlite_version),
                 "dedicated_venv": sys.prefix != sys.base_prefix,
+                "native_tools_available": {name: shutil.which(name) is not None for name in
+                                           ("git", "gh", "codex", "infisical", "supabase", "vercel", "adb",
+                                            "node", "npm", "flutter", "dart", "java", "javac", "sdkmanager", "gradle",
+                                            "project-os-drive", "project-os-resend")},
                 "artifact_provenance": "requires_reviewed_install_evidence"}
 
     def service(self):
@@ -295,38 +290,25 @@ class Diagnostics:
         return result
 
     def jobs(self):
-        from .remote_wsl import PENDING_EFFECT
-
         private_directory(self.state)
         db = self.state / "jobs.sqlite3"
         if not os.path.lexists(db):
             return {"database": "not_created"}
-        if private_file(db).st_size > MAX_DB:
-            raise ValueError("Database exceeds inventory limit")
+        size = private_file(db).st_size
         counts = dict.fromkeys(STATES, 0)
-        deadline = time.monotonic() + 2
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
             conn.execute("PRAGMA query_only=ON")
+            deadline = time.monotonic() + 2
             conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-            conn.execute("BEGIN")
-            unknown = 0
-            actor = self.verifier.subject
-            for state, count in conn.execute(
-                    "SELECT state,count(*) FROM jobs WHERE principal=? "
-                    "AND resource IN ('disposable','workspace','remote-wsl') GROUP BY state", (actor,)):
-                if state in counts:
-                    counts[state] = count
-                else:
-                    unknown += count
-            unresolved = conn.execute(
-                "SELECT count(*) FROM fixture_effects e JOIN jobs j ON e.job_id=j.id WHERE e.resolved_at IS NULL AND j.principal=? AND j.resource IN ('disposable','workspace','remote-wsl')",
-                (actor,)).fetchone()[0]
-            admin_pending = conn.execute(
-                "SELECT count(*) FROM jobs j WHERE j.principal=? AND j.resource='remote-wsl' AND "
-                + PENDING_EFFECT, (actor,)).fetchone()[0]
-        return {"database": "observed", "counts": counts, "unknown_states": unknown,
-                "unresolved_effects": unresolved + admin_pending,
-                "unresolved_administration_effects": admin_pending, "scope": "current_instance_caller_only"}
+            for state, count in conn.execute("SELECT state,count(*) FROM jobs WHERE principal=? GROUP BY state",
+                                             (self.verifier.subject,)):
+                counts[state] = count
+            unconfirmed = conn.execute("SELECT count(*) FROM jobs WHERE principal=? AND cleanup='unconfirmed'",
+                                       (self.verifier.subject,)).fetchone()[0]
+        volume = os.statvfs(self.state)
+        return {"database": "observed", "database_bytes": size,
+                "available_bytes": volume.f_bavail * volume.f_frsize,
+                "counts": counts, "unconfirmed_process_trees": unconfirmed}
 
     def audit(self):
         private_directory(self.state)

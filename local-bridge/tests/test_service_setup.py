@@ -1,5 +1,7 @@
+from contextlib import nullcontext
 import json
 import os
+import shutil
 import ssl
 import sys
 import tempfile
@@ -9,9 +11,121 @@ from unittest.mock import patch
 
 from project_os_bridge.service_setup import prepare_service, generate_tls, write_new
 from project_os_bridge.supervised import commands, stop_child
+from project_os_bridge.core import Jobs
+from project_os_bridge.github_context import read_context
+from project_os_bridge.worker import run_pending
 
 
 class ServiceSetupTests(unittest.TestCase):
+    def service_fixture(self):
+        from project_os_bridge.setup_instance import initialize
+        from test_setup_instance import outside_git_tempdir
+
+        root = Path(self.enterContext(outside_git_tempdir())).resolve() / "instance"
+        initialize(root, "https://fixture.authkit.app", "https://api.openai.com/v1/mcp/tunnel_fixture", "user_fixture")
+        tunnel = root / "tunnel-client"
+        write_new(tunnel, b"#!/bin/sh\nexit 0\n")
+        tunnel.chmod(0o700)
+        with patch("project_os_bridge.lifecycle.exclusive_lifecycle", side_effect=nullcontext), \
+                patch.object(sys, "base_prefix", "/synthetic-base"):
+            prepare_service(root, tunnel, "synthetic-test-runtime-key")
+        return root
+
+    @staticmethod
+    def executable(path, body):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+        path.chmod(0o700)
+
+    @unittest.skipIf(os.getuid() == 0, "Requires unprivileged user")
+    def test_service_uses_native_and_managed_paths_for_jobs_and_context(self):
+        root = self.service_fixture()
+        home = root / "home"
+        native = home / ".nvm/versions/node/v24/bin"
+        local = home / ".local/bin"
+        external = home / "custom npm/bin"
+        managed = home / ".local/share/project-os-v3/providers"
+        config = home / "native gh"
+        config.mkdir(parents=True, mode=0o700)
+        write_new(config / "hosts.yml", b"synthetic session\n")
+        self.executable(native / "node", '#!/bin/sh\nprintf "native Node %s\\n" "$*"\n')
+        self.executable(native / "npm", '#!/usr/bin/env node\n')
+        self.executable(external / "vercel", '#!/usr/bin/env node\n')
+        self.executable(local / "owner-tool", '#!/bin/sh\nprintf "local tool\\n"\n')
+        self.executable(native / "python3", '#!/bin/sh\nprintf "native Python\\n"\n')
+        self.executable(local / "gh", '''#!/bin/sh
+test -f "$GH_CONFIG_DIR/hosts.yml" && test -z "$GH_TOKEN$GH_DEBUG$CONTROL_PLANE_API_KEY" || exit 7
+case "$*" in
+    *'issues/1/comments?'*) body='[]' ;;
+    *'issues/1') body='{"number":1,"title":"Fixture","state":"open","body":null,"comments":0,"url":"https://api.github.com/repos/owner/repo/issues/1","repository_url":"https://api.github.com/repos/owner/repo"}' ;;
+    *'issues/2') printf 'HTTP/2.0 403 Forbidden\\r\\n\\r\\n{}'; exit 1 ;;
+    *) body='{}' ;;
+esac
+printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' "$body"
+''')
+        with patch.dict(os.environ, {"HOME": str(home), "PATH": f".:{native}::{local}:{external}:relative:/usr/bin:/bin",
+                                     "GH_CONFIG_DIR": str(config), "GH_TOKEN": "fixture", "GH_DEBUG": "api",
+                                     "CONTROL_PLANE_API_KEY": "ambient-fixture"}, clear=True):
+            _, _, env, tunnel_env, _, _ = commands(root)
+        paths = env["PATH"].split(os.pathsep)
+        self.assertTrue(all(os.path.isabs(p) for p in paths))
+        self.assertEqual(paths[-1], str(Path(sys.prefix) / "bin"))
+        self.assertEqual(tunnel_env["PATH"], "/usr/bin:/bin")
+        for name in ("GH_CONFIG_DIR", "GH_TOKEN", "GH_DEBUG"):
+            self.assertNotIn(name, tunnel_env)
+        for name in ("CONTROL_PLANE_API_KEY", "CONTROL_PLANE_TUNNEL_ID", "GH_TOKEN", "GH_DEBUG"):
+            self.assertNotIn(name, env)
+        # Installation after service startup is visible through its existing PATH.
+        self.executable(managed / "npm/bin/codex", '#!/usr/bin/env node\n')
+        cwd = root / "workspace"
+        cwd.mkdir()
+        self.executable(cwd / "gh", "#!/bin/sh\nexit 99\n")
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(shutil.which("gh"), str(local / "gh"))
+            result = read_context("owner/repo", [1, 2])
+            self.assertTrue(result["issues"][1]["complete"])
+            self.assertEqual(result["issues"][2]["issue"]["error"], "GH_FORBIDDEN")
+            jobs = Jobs(root / "state")
+            ident = jobs.submit("user_fixture", 'npm --version && vercel && codex && owner-tool && python3 && '
+                                'test -z "$CONTROL_PLANE_API_KEY$CONTROL_PLANE_TUNNEL_ID" && '
+                                'gh api repos/owner/repo/issues/1', str(cwd), "native-tools")["job_id"]
+            run_pending(jobs, enabled=lambda: True)
+            self.assertEqual(jobs.get("user_fixture", ident)["exit_code"], 0)
+            stdout = jobs.evidence("user_fixture", ident, "stdout", 0, 1024)["log"]["text"]
+            self.assertIn("native Node " + str(native / "npm"), stdout)
+            self.assertIn("native Node " + str(external / "vercel"), stdout)
+            self.assertIn("native Node " + str(managed / "npm/bin/codex"), stdout)
+            self.assertIn("local tool\nnative Python\nHTTP/2.0 200 OK", stdout)
+
+            self.executable(managed / "node/bin/node", '#!/bin/sh\nprintf "managed Node %s\\n" "$*"\n')
+            self.executable(managed / "node/bin/npm", '#!/usr/bin/env node\n')
+            ident = jobs.submit("user_fixture", "npm --version && codex", str(cwd), "managed-node")["job_id"]
+            run_pending(jobs, enabled=lambda: True)
+            self.assertEqual(jobs.get("user_fixture", ident)["exit_code"], 0)
+            stdout = jobs.evidence("user_fixture", ident, "stdout", 0, 1024)["log"]["text"]
+            self.assertIn("managed Node " + str(managed / "node/bin/npm"), stdout)
+            self.assertIn("managed Node " + str(managed / "npm/bin/codex"), stdout)
+
+    @unittest.skipIf(os.getuid() == 0, "Requires unprivileged user")
+    def test_installed_delivery_clients_execute_by_name_in_a_terminal_job(self):
+        clients = ("project-os-drive", "project-os-resend")
+        bin_dir = Path(sys.prefix) / "bin"
+        if not all((bin_dir / client).is_file() for client in clients):
+            self.skipTest("Requires the installed candidate wheel and console scripts")
+        root = self.service_fixture()
+        with patch.dict(os.environ, {"HOME": str(root), "PATH": "/usr/bin:/bin"}, clear=True):
+            _, _, env, _, _, _ = commands(root)
+        jobs = Jobs(root / "state")
+        with patch.dict(os.environ, env, clear=True):
+            for client in clients:
+                with self.subTest(client=client):
+                    self.assertEqual(shutil.which(client), str(bin_dir / client))
+                    ident = jobs.submit("user_fixture", [client, "--help"], str(root), client)["job_id"]
+                    run_pending(jobs, enabled=lambda: True)
+                    self.assertEqual(jobs.get("user_fixture", ident)["exit_code"], 0)
+                    log = jobs.evidence("user_fixture", ident, "stdout", 0, 1024)["log"]["text"]
+                    self.assertIn("usage: " + client, log)
+
     def test_tls_chain_and_no_overwrite(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d).resolve()
@@ -27,19 +141,20 @@ class ServiceSetupTests(unittest.TestCase):
 
     @unittest.skipIf(os.getuid()==0,"Requires unprivileged user")
     def test_prepare_preserves_state_and_separates_key(self):
-        with tempfile.TemporaryDirectory() as d:
+        from test_setup_instance import outside_git_tempdir
+        with outside_git_tempdir() as d, patch("project_os_bridge.lifecycle.exclusive_lifecycle", side_effect=nullcontext):
             root=Path(d).resolve()
             state=root/"state"
             state.mkdir(mode=0o700)
             config={"issuer":"https://fixture.authkit.app","resource":"https://api.openai.com/v1/mcp/tunnel_fixture","subject":"user_fixture"}
             write_new(root/"oauth.json",json.dumps(config).encode())
-            write_new(state/"allow-authenticated-probe",b"")
-            marker=state/"allow-authenticated-probe"
+            write_new(state/"allow-browser",b"")
+            marker=state/"allow-browser"
             key="synthetic-test-runtime-key"
             tunnel=root/"tunnel-client"
             write_new(tunnel,b"#!/bin/sh\nexit 0\n")
             tunnel.chmod(0o700)
-            with patch("project_os_bridge.service_setup.os.path.lexists",return_value=False), patch.object(sys,"base_prefix","/synthetic-base"):
+            with patch.object(sys,"base_prefix","/synthetic-base"):
                 service=prepare_service(root,tunnel,key)
             self.assertTrue(marker.exists())
             self.assertEqual(json.loads((root/"oauth.json").read_text()),config)
@@ -55,38 +170,19 @@ class ServiceSetupTests(unittest.TestCase):
             self.assertEqual(context.verify_mode,ssl.CERT_REQUIRED)
             self.assertTrue(context.check_hostname)
             self.assertEqual((service/"runtime-key").stat().st_mode&0o777,0o600)
-            self.assertNotIn("--project-config", bridge)
-            self.assertIn("--github-projects", bridge)
-            project = root / "project" / ".project-os"
-            project.mkdir(parents=True, mode=0o700)
-            locator = project / "config.json"
-            write_new(locator, b"{}")
-            runtime_path = service / "runtime.json"
-            runtime = json.loads(runtime_path.read_text())
-            self.assertEqual(runtime["github_projects"], {})
-            legacy = {name: value for name, value in runtime.items() if name != "github_projects"}
-            runtime_path.write_text(json.dumps({**legacy, "project_config": str(locator)}))
-            bridge, cmd, env, tenv, context, _ = commands(root)
-            self.assertEqual(bridge[bridge.index("--project-config") + 1], str(locator))
-            self.assertNotIn("--github-projects", bridge)
-            self.assertNotIn(str(locator), cmd)
-            self.assertNotIn(key, " ".join(bridge + cmd))
-            runtime_path.write_text(json.dumps({**legacy, "project_config": "relative/config.json"}))
-            with self.assertRaises(ValueError):
-                commands(root)
-            runtime_path.write_text(json.dumps(runtime))
-            with self.assertRaises(FileExistsError):
-                with patch("project_os_bridge.service_setup.os.path.lexists",return_value=False), patch.object(sys,"base_prefix","/synthetic-base"):
-                    prepare_service(root,tunnel,key)
+            runtime = json.loads((service / "runtime.json").read_text())
+            self.assertEqual(runtime, {"tunnel": str(tunnel), "tunnel_id": "tunnel_fixture"})
+            with self.assertRaises(FileExistsError), patch.object(sys, "base_prefix", "/synthetic-base"):
+                prepare_service(root, tunnel, key)
             (service/"runtime-key").chmod(0o644)
             with self.assertRaises(PermissionError):
                 commands(root)
 
     @unittest.skipIf(os.getuid() == 0, "Requires unprivileged user")
     def test_guided_service_failure_can_retry_without_touching_existing_instance(self):
-        import contextlib
         from project_os_bridge.setup_instance import initialize
-        with tempfile.TemporaryDirectory() as folder, patch("project_os_bridge.lifecycle.exclusive_lifecycle", side_effect=contextlib.nullcontext):
+        from test_setup_instance import outside_git_tempdir
+        with outside_git_tempdir() as folder, patch("project_os_bridge.lifecycle.exclusive_lifecycle", side_effect=nullcontext):
             root = Path(folder).resolve() / "instance"
             initialize(root, "https://fixture.authkit.app", "https://api.openai.com/v1/mcp/tunnel_fixture", "user_fixture")
             before = (root / "oauth.json").read_bytes()
@@ -96,12 +192,12 @@ class ServiceSetupTests(unittest.TestCase):
             with patch.object(sys, "base_prefix", "/synthetic-base"):
                 with patch("project_os_bridge.service_setup.generate_tls", side_effect=OSError("synthetic interruption")):
                     with self.assertRaises(OSError):
-                        prepare_service(root, tunnel, "synthetic-only-runtime-key", staged=True)
+                        prepare_service(root, tunnel, "synthetic-only-runtime-key")
                 self.assertFalse((root / "service").exists())
-                prepared = prepare_service(root, tunnel, "synthetic-only-runtime-key", staged=True)
+                prepared = prepare_service(root, tunnel, "synthetic-only-runtime-key")
                 unit = (prepared / "project-os-bridge.service").read_bytes()
                 with self.assertRaises(FileExistsError):
-                    prepare_service(root, tunnel, "different-synthetic-key", staged=True)
+                    prepare_service(root, tunnel, "different-synthetic-key")
                 self.assertEqual((prepared / "project-os-bridge.service").read_bytes(), unit)
                 self.assertEqual((root / "oauth.json").read_bytes(), before)
 

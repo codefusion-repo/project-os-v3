@@ -1,8 +1,4 @@
-"""One-time local OAuth enrollment, never a remote MCP handler.
-
-Run from the reviewed installed interpreter as the existing service owner.
-The Desktop client JSON is local input; no tokens, codes, or IDs are printed.
-"""
+"""Configure and verify the installation owner’s native Google Drive OAuth session."""
 import argparse
 import base64
 import fcntl
@@ -20,19 +16,16 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 
-from .drive_delivery import API, SCOPE, TOKEN, DrivePublisher, DriveDeliveryError, drive_id
-from .github_operational import _private_bytes, _unique_object
-from .maintenance import save, sync_dir
+from .drive_delivery import SCOPE, TOKEN, DrivePublisher, DriveDeliveryError
+from .maintenance import private_bytes, unique
+from .maintenance import save
 from .workos_auth import private_directory, private_file
 
 AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
-FOLDER_MIME = "application/vnd.google-apps.folder"
-FOLDER_NAME = "Project OS QA"
-DIRECTORY = "drive-delivery"
 
 
 def read_json(path):
-    return json.loads(_private_bytes(path, 16384), object_pairs_hook=_unique_object)
+    return json.loads(private_bytes(path, 16384), object_pairs_hook=unique)
 
 
 def desktop_client(path):
@@ -133,7 +126,7 @@ def secure_import(path, *, home=None):
         if (len(payload) != info.st_size or file_stamp(os.fstat(fd)) != file_stamp(info)
                 or file_stamp(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) != file_stamp(info)):
             raise PermissionError("DRIVE_IMPORT_FILE_CHANGED")
-        return validate_desktop_client(json.loads(payload, object_pairs_hook=_unique_object))
+        return validate_desktop_client(json.loads(payload, object_pairs_hook=unique))
     finally:
         if fd is not None:
             os.close(fd)
@@ -210,175 +203,73 @@ def authorize(client):
     return {**client, "refresh_token": data["refresh_token"], "scope": SCOPE}
 
 
-def reauthorize(credential, plan, client_path=None, *, imported_client=None):
-    """Replace only after the same owner and existing folder are verified."""
-    previous = read_json(credential) if os.path.lexists(credential) else None
-    if imported_client is not None:
-        client = imported_client
-    elif client_path is None:
-        if previous is None or not previous.get("client_secret"):
-            raise ValueError("DRIVE_CLIENT_JSON_REQUIRED")
-        client = {key: previous[key] for key in ("client_id", "client_secret")}
-    else:
-        client = desktop_client(client_path)
-    # Existing delivery receipts include the OAuth client in their binding.
-    if plan is not None and previous is not None and client["client_id"] != previous["client_id"]:
-        raise PermissionError("DRIVE_EXISTING_CLIENT_REQUIRED")
-    candidate = authorize(client)
-    with tempfile.TemporaryDirectory(dir=credential.parent, prefix=".reauthorize-") as folder:
-        staged = Path(folder) / "credentials.json"
-        save(staged, candidate)
-        if plan is not None:
-            publisher = DrivePublisher(staged, plan["folder_id"], plan["owner_permission_id"])
-            try:
-                user = publisher._json("GET", API + "/about", params={"fields": "user(permissionId)"})
-                if user.get("user", {}).get("permissionId") != publisher.owner:
-                    raise PermissionError("DRIVE_OWNER_CHANGED")
-                try:
-                    publisher.require_folder()
-                except DriveDeliveryError as exc:
-                    if plan["state"] != "RESERVED" or str(exc) != "DRIVE_HTTP_404":
-                        raise
-            finally:
-                publisher.close()
-        else:
-            publisher = DrivePublisher(staged, "pending", "pending")
-            try:
-                user = publisher._json("GET", API + "/about", params={"fields": "user(permissionId)"})
-                drive_id(user.get("user", {}).get("permissionId"))
-            finally:
-                publisher.close()
-        # The lock covers all owner-local enrollment writers.
-        save(credential, candidate)
+def credential_path(home=None):
+    return (Path.home() if home is None else Path(home)) / ".config/project-os/drive/session.json"
 
 
-def disconnect(state):
-    """Elimina credenciales OAuth locales sin cambiar el cliente ni la carpeta."""
-    directory = state / DIRECTORY
-    if not os.path.lexists(directory):
-        return False
-    private_directory(directory)
-    fd = os.open(directory / "enroll.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+def verify(credential):
+    client = DrivePublisher(credential)
     try:
-        private_file(directory / "enroll.lock")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        credential = directory / "credentials.json"
-        if not os.path.lexists(credential):
-            return False
-        data = read_json(credential)
-        if (set(data) != {"client_id", "client_secret", "refresh_token", "scope"}
-                or data["scope"] != SCOPE or not isinstance(data["client_id"], str)
-                or not data["client_id"]):
-            raise ValueError("DRIVE_CREDENTIAL_INVALID")
-        if not data["client_secret"] and not data["refresh_token"]:
-            return False
-        save(credential, {**data, "client_secret": "", "refresh_token": ""})
-        return True
+        client.owner()
     finally:
-        os.close(fd)
+        client.close()
 
 
-def enroll(root, client_path=None, *, edit=False, import_client=False):
+def configure(path, client_path=None):
     if os.getuid() == 0:
         raise PermissionError("DRIVE_UNPRIVILEGED_OWNER_REQUIRED")
-    private_directory(root)
-    for parent in (root, *root.parents):
-        if os.path.lexists(parent / ".git"):
-            raise PermissionError("DRIVE_STATE_OUTSIDE_GIT_REQUIRED")
-    state = root / "state"
-    private_directory(state)
-    private_file(root / "oauth.json")
-    private_file(state / "jobs.sqlite3")
-    private_file(root / "service" / "runtime.json")
-    directory = state / DIRECTORY
-    directory.mkdir(mode=0o700, exist_ok=True)
-    private_directory(directory)
-    sync_dir(state)
-    fd = os.open(directory / "enroll.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    if any(os.path.lexists(p / ".git") for p in (path.parent, *path.parents)):
+        raise PermissionError("DRIVE_STATE_OUTSIDE_GIT_REQUIRED")
+    private_directory(path.parent)
+    fd = os.open(path.parent / ".setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        private_file(directory / "enroll.lock")
+        private_file(path.parent / ".setup.lock")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        credential = directory / "credentials.json"
-        binding = directory / "binding.json"
-        plan = None
-        if os.path.lexists(binding):
-            plan = read_json(binding)
-            if (set(plan) != {"folder_id", "owner_permission_id", "state"}
-                    or plan["state"] not in {"RESERVED", "READY"}):
-                raise ValueError("DRIVE_ENROLLMENT_INVALID")
-        if edit or not os.path.lexists(credential) or not read_json(credential).get("refresh_token"):
-            if import_client:
-                try:
-                    imported = secure_import(client_path)
-                except (OSError, ValueError, TypeError) as exc:
-                    raise DriveImportError("DRIVE_IMPORT_REJECTED") from None
-                reauthorize(credential, plan, imported_client=imported)
-            else:
-                reauthorize(credential, plan, client_path)
-        elif client_path is not None:
-            raise ValueError("DRIVE_EDIT_REQUIRED")
-        if plan is None:
-            p = DrivePublisher(credential, "pending", "pending")
+        if client_path is not None:
             try:
-                user = p._json("GET", API + "/about", params={"fields": "user(permissionId)"})
-                ids = p._json("GET", API + "/files/generateIds",
-                               params={"count": 1, "space": "drive", "type": "files"}).get("ids")
-                if not isinstance(ids, list) or len(ids) != 1:
-                    raise DriveDeliveryError("DRIVE_ID_UNAVAILABLE")
-                plan = {"folder_id": drive_id(ids[0]),
-                        "owner_permission_id": drive_id(user.get("user", {}).get("permissionId")),
-                        "state": "RESERVED"}
-            finally:
-                p.close()
-            save(binding, plan)
-        p = DrivePublisher(credential, plan["folder_id"], plan["owner_permission_id"])
-        try:
-            user = p._json("GET", API + "/about", params={"fields": "user(permissionId)"})
-            if user.get("user", {}).get("permissionId") != p.owner:
-                raise PermissionError("DRIVE_OWNER_CHANGED")
-            if plan["state"] == "RESERVED":
-                # A pre-generated ID makes retry of the same create safe.
-                # Do not allocate another ID after an ambiguous create.
-                try:
-                    p.require_folder()
-                except DriveDeliveryError as exc:
-                    if str(exc) != "DRIVE_HTTP_404":
-                        raise
-                    try:
-                        p._json("POST", API + "/files", params={"fields": "id"},
-                                json={"id": p.folder, "name": FOLDER_NAME, "mimeType": FOLDER_MIME})
-                    except DriveDeliveryError as create_error:
-                        if str(create_error) != "DRIVE_HTTP_409":
-                            raise
-                p.require_folder()
-                save(binding, {**plan, "state": "READY"})
-            else:
-                p.require_folder()
-        finally:
-            p.close()
+                client = secure_import(client_path)
+            except (OSError, ValueError, TypeError):
+                raise DriveImportError("DRIVE_IMPORT_REJECTED") from None
+        else:
+            previous = read_json(path)
+            client = {key: previous[key] for key in ("client_id", "client_secret")}
+        candidate = authorize(client)
+        with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+            staged = Path(folder) / "session.json"
+            save(staged, candidate)
+            verify(staged)
+            save(path, candidate)
     finally:
         os.close(fd)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("action", choices=("configure", "verify", "disconnect", "status"))
     parser.add_argument("--client-json", type=Path)
-    parser.add_argument("--edit", action="store_true")
-    parser.add_argument("--import-client", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
-    if not sys.stdin.isatty():
-        parser.exit(1, "DRIVE_LOCAL_INTERACTIVE_OWNER_REQUIRED\n")
-    if args.import_client and args.client_json is None:
-        parser.exit(1, "DRIVE_IMPORT_FILE_REQUIRED\n")
+    path = credential_path()
     try:
-        enroll(args.root, args.client_json, edit=args.edit, import_client=args.import_client)
+        if path.exists():
+            private_directory(path.parent)
+            private_file(path)
+        if args.action == "status":
+            print(json.dumps({"configured": path.is_file()}))
+            return
+        if args.action == "verify":
+            verify(path)
+        elif not sys.stdin.isatty() or os.getuid() == 0:
+            raise PermissionError("DRIVE_LOCAL_INTERACTIVE_OWNER_REQUIRED")
+        elif args.action == "disconnect":
+            path.unlink(missing_ok=True)
+        else:
+            configure(path, args.client_json)
     except DriveImportError:
         parser.exit(3, "DRIVE_IMPORT_REJECTED; no OAuth attempted\n")
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, httpx.HTTPError, KeyboardInterrupt):
-        parser.exit(1, "DRIVE_ENROLLMENT_BLOCKED; preserve local state and retry only the same enrollment\n")
-    print("DRIVE_ENROLLMENT_READY; owner-private folder verified; no upload or grant activated.")
+        parser.exit(1, "DRIVE_SESSION_UNAVAILABLE; verify native OAuth and configured account.\n")
+    print("DRIVE_OPERATION_CONFIRMED")
 
 
 if __name__ == "__main__":

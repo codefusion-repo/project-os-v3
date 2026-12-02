@@ -3,12 +3,13 @@ import json
 import re
 import unicodedata
 from datetime import datetime, timezone
+from functools import partial
 
-from .github import GitHubReader, GitHubReadError
+from .github_transport import gh_request
 
 MAX_CONTEXT_BYTES = 512 * 1024
-MAX_TEXT = 16_384
-PROJECT = re.compile(r"[A-Za-z0-9_-]{1,80}")
+MAX_TEXT = 65536
+REPOSITORY = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}")
 # Defense in depth only: arbitrary prose can contain unknown secrets.
 SENSITIVE = re.compile(
     r"-----BEGIN [^\n]{0,80}PRIVATE KEY-----|"
@@ -22,6 +23,7 @@ ERRORS = frozenset({
     "RESPONSE_LIMIT", "GH_FAILED_OR_TIMEOUT", "GH_UNAVAILABLE_OR_INVALID_JSON",
     "INVALID_RESPONSE", "AGGREGATE_LIMIT", "PAGE_LIMIT", "RESOURCE_MISMATCH",
     "GH_RATE_LIMIT", "GH_HTTP_ERROR", "GH_SESSION_CHANGED", "GH_AUTH_REQUIRED", "GH_CONFIG_UNAVAILABLE",
+    "NOT_AN_ISSUE", "GH_NOT_FOUND_OR_INACCESSIBLE", "GH_FORBIDDEN",
 })
 
 
@@ -92,7 +94,7 @@ def _issue_error(data, repository, number):
             or data.get("state") not in ("open", "closed")
             or type(data.get("comments")) is not int or not 0 <= data["comments"] <= 2**63 - 1):
         return "INVALID_RESPONSE"
-    return None
+    return "NOT_AN_ISSUE" if "pull_request" in data else None
 
 
 def _comment_error(data, repository, number):
@@ -119,7 +121,7 @@ def _issue(repository, number, item):
         issue_valid = True
     else:
         record, altered = {}, False
-        result = {"complete": False, "error": issue_error}
+        result = {"complete": False, "error": issue_error, "http_status": issue.get("http_status")}
         issue_valid = False
         complete = False
     comments, seen = [], set()
@@ -140,6 +142,7 @@ def _issue(repository, number, item):
                 continue
             seen.add(raw["id"])
             comment, changed = _project_fields(raw, ("id", "body", "created_at", "updated_at"))
+            comment["source_url"] = f"https://github.com/{repository}/issues/{number}#issuecomment-{raw['id']}"
             comments.append(comment)
             altered |= changed
         if record["comments"] != len(comments):
@@ -155,96 +158,53 @@ def _issue(repository, number, item):
         "source": "github.com", "untrusted_content": True,
     }
 
+def read_context(repository, numbers, *, authorize=lambda: None,
+                 request=partial(gh_request, use_native_path=True)):
+    if not REPOSITORY.fullmatch(repository) or repository.split("/")[1] in {".", ".."}:
+        raise ValueError("INVALID_REPOSITORY")
+    if not 1 <= len(numbers) <= 5 or any(type(n) is not int or not 1 <= n <= 2**31 - 1 for n in numbers):
+        raise ValueError("INVALID_ISSUE_NUMBERS")
 
-class GitHubContext:
-    """Reuse the real reader with a mandatory, trusted, current exact-repo grant.
+    def read(endpoint):
+        authorize()
+        result = request(None, endpoint)
+        authorize()
+        return result
 
-    authorize(principal, project, repository) must return True only for a current
-    local grant. It is supplied by trusted application code, never by tool input.
-    Operational construction is explicit and separately gated.
-    """
-
-    def __init__(self, reader: GitHubReader, authorize, *, audit=None):
-        if type(reader) is not GitHubReader or not callable(authorize):
-            raise ValueError("Real reader and explicit grant evaluator required")
-        self.reader = reader
-        self.authorize = authorize
-        self.audit = audit
-
-    def require(self, principal, project):
-        try:
-            if not isinstance(project, str) or not PROJECT.fullmatch(project):
-                raise PermissionError("DENIED")
-            repo = self.reader.authorized_repository(principal, project)
-            if self.authorize(principal, project, repo) is not True:
-                raise PermissionError("DENIED")
-            return repo
-        except (OSError, ValueError, TypeError):
-            raise PermissionError("DENIED") from None
-
-    def read(self, principal, project, numbers, *, check_session=None, agents_revision=None):
-        repo = self.require(principal, project)
-        if agents_revision is not None and (not isinstance(agents_revision, str)
-                or not re.fullmatch(r"[0-9a-f]{40}", agents_revision)):
-            raise ValueError("Invalid revision")
-        if (not isinstance(numbers, (list, tuple)) or len(numbers) > 5
-                or (not numbers and agents_revision is None)
-                or any(type(n) is not int or not 1 <= n <= 2_147_483_647 for n in numbers)):
-            raise ValueError("Invalid issue selection")
-
-        stamp = self.reader.session_stamp()
-
-        def check_access():
-            if check_session is not None:
-                check_session()
-            if self.require(principal, project) != repo or self.reader.session_stamp() != stamp:
-                raise PermissionError("DENIED")
-
-        check_access()
-        account = self.reader.account()
-        check_access()
-        try:
-            raw = (self.reader.batch_issues(principal, project, numbers, check_access=check_access)
-                   if numbers else {"complete": True, "issues": {}})
-            failure = None
-        except GitHubReadError as exc:
-            failure = _error(str(exc))
-            raw = {"complete": False, "issues": {}}
-        check_access()
-        response = {
-            "complete": raw["complete"], "issues": {}, "omitted_issues": [],
-            "error": failure, "retrieved_at": datetime.now(timezone.utc).isoformat(),
-            "source": "github.com", "untrusted_content": True,
-        }
-        if failure is not None:
-            response["omitted_issues"] = list(dict.fromkeys(numbers))
-        if agents_revision is not None:
-            try:
-                agents = self.reader.agents_document(principal, project, agents_revision, check_access=check_access)
-                content, altered = _text(agents["content"])
-                if altered:
-                    response["agents"] = {"complete": False, "error": "CONTENT_FILTERED"}
-                else:
-                    response["agents"] = {"complete": True, "data": {**agents, "content": content}}
-            except GitHubReadError as exc:
-                response["agents"] = {"complete": False, "error": _error(str(exc))}
-            response["complete"] &= response["agents"]["complete"]
-        # Reserve space for all omission identifiers and error metadata.
-        budget = MAX_CONTEXT_BYTES - 1024
-        for number, item in raw["issues"].items():
-            projected = _issue(repo, number, item)
-            response["issues"][number] = projected
-            if _size(response) > budget:
-                del response["issues"][number]
-                response["omitted_issues"].append(number)
-                response["error"] = "BATCH_RESPONSE_LIMIT"
-                response["complete"] = False
-            elif not projected["complete"]:
-                response["complete"] = False
-        if _size(response) > MAX_CONTEXT_BYTES:
-            raise RuntimeError("CONTEXT_RESPONSE_LIMIT")
-        check_access()
-        if self.reader.account() != account:
-            raise PermissionError("GH_SESSION_CHANGED")
-        check_access()
-        return response
+    units = {}
+    halted = None
+    for number in dict.fromkeys(numbers):
+        prefix = f"repos/{repository}/issues/{number}"
+        issue = read(prefix) if halted is None else halted
+        error, comments = None, []
+        if issue.get("complete") and _issue_error(issue.get("data"), repository, number) is None:
+            for page in range(1, 6):
+                response = read(f"{prefix}/comments?per_page=100&page={page}")
+                if not response.get("complete") or not isinstance(response.get("data"), list):
+                    error = response.get("error", "INVALID_RESPONSE")
+                    if error in {"GH_RATE_LIMIT", "GH_SESSION_CHANGED", "GH_AUTH_REQUIRED", "GH_CONFIG_UNAVAILABLE"}:
+                        halted = response
+                    break
+                candidate = comments + response["data"]
+                if _size(candidate) > MAX_CONTEXT_BYTES:
+                    error = "AGGREGATE_LIMIT"
+                    break
+                comments = candidate
+                if len(response["data"]) < 100:
+                    break
+            else:
+                error = "PAGE_LIMIT"
+        elif issue.get("error") in {"GH_RATE_LIMIT", "GH_SESSION_CHANGED", "GH_AUTH_REQUIRED", "GH_CONFIG_UNAVAILABLE"}:
+            halted = issue
+        unit = _issue(repository, number, {
+            "issue": issue, "comments": comments, "comments_error": error,
+            "complete": issue.get("complete") and error is None,
+            "retrieved_at": datetime.now(timezone.utc).isoformat(),
+        })
+        unit["source_url"] = f"https://github.com/{repository}/issues/{number}"
+        if _size(units) + _size(unit) > MAX_CONTEXT_BYTES:
+            unit = {"source_url": unit["source_url"], "complete": False, "error": "AGGREGATE_LIMIT"}
+        units[number] = unit
+    missing = [number for number, unit in units.items() if not unit["complete"]]
+    return {"repository": repository, "source": "github.com via native gh", "untrusted_content": True,
+            "complete": not missing, "incomplete_numbers": missing, "issues": units}

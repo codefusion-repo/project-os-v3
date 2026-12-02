@@ -1,4 +1,4 @@
-"""Fixed two-child HTTPS supervisor; no remote control or shell."""
+"""Supervise the authenticated loopback Bridge and its HTTPS tunnel."""
 import argparse
 import fcntl
 import json
@@ -32,11 +32,7 @@ def commands(root):
     service = root / "service"
     private_directory(service)
     config = json.loads(read_private(service / "runtime.json", 64 * 1024))
-    required = {"tunnel", "tunnel_id", "image"}
-    if (not isinstance(config, dict) or not required <= set(config)
-            or set(config) - required - {"project_config", "github_projects"}
-            or config["image"] is not None
-            or ("project_config" in config and "github_projects" in config)):
+    if not isinstance(config, dict) or set(config) != {"tunnel", "tunnel_id"}:
         raise ValueError("Invalid service configuration")
     tunnel = checked_path(Path(config["tunnel"]))
     info = tunnel.stat()
@@ -55,29 +51,32 @@ def commands(root):
     # Trust only this private CA for the readiness probe.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.load_verify_locations(cafile=str(ca))
-    env = {"PATH":"/usr/bin:/bin", "HOME":str(Path.home()), "LC_ALL":"C",
-           "XDG_RUNTIME_DIR":f"/run/user/{os.getuid()}"}
-    # Service and operator resolve the same owner-native gh configuration.
-    for name in ("GH_CONFIG_DIR", "XDG_CONFIG_HOME"):
+    home = Path.home()
+    providers = home / ".local/share/project-os-v3/providers"
+    managed = (providers / "node/bin", providers / "npm/bin", providers / "supabase")
+    # User systemd supplies the installation's native PATH. Relative entries
+    # would resolve differently in each Job's working directory.
+    native = [Path(entry) for entry in os.get_exec_path() if os.path.isabs(entry)]
+    fallback = (home / ".local/bin", Path("/usr/local/bin"), Path("/usr/bin"), Path("/bin"))
+    # The installed clients live here. Keep native Python first and preserve
+    # the venv path even when sys.executable is a symlink to host Python.
+    venv_bin = Path(sys.prefix) / "bin"
+    paths = [path for path in (*managed, *native, *fallback) if path != venv_bin]
+    env = {"PATH": os.pathsep.join(map(str, dict.fromkeys((*paths, venv_bin)))),
+           "HOME": str(home), "LC_ALL": "C", "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"}
+    for name in ("GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                 "CODEX_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME"):
         if os.environ.get(name):
             env[name] = os.environ[name]
     bridge = [sys.executable, "-I", "-m", "project_os_bridge.authenticated",
               "--config",str(root/"oauth.json"),"--state-dir",str(root/"state"),
               "--port","8765","--tls-cert",str(cert),"--tls-key",str(cert_key),
               "--supervised-ca",str(ca)]
-    if "project_config" in config:
-        if not isinstance(config["project_config"], str):
-            raise ValueError("Project configuration requires non-fixture profile")
-        project_config = checked_path(Path(config["project_config"]))
-        bridge += ["--project-config", str(project_config)]
-    if "github_projects" in config:
-        if not isinstance(config["github_projects"], dict):
-            raise ValueError("Project grants require non-fixture profile")
-        bridge += ["--github-projects"]
     tunnel_cmd = [str(tunnel),"run","--config",str(service/"tunnel.yaml"),
                   "--mcp.server-url","https://127.0.0.1:8765/mcp",
                   "--ca-bundle",str(ca),"--mcp.oauth-trusted-origin",verifier.issuer]
-    tunnel_env = dict(env, CONTROL_PLANE_TUNNEL_ID=config["tunnel_id"], CONTROL_PLANE_API_KEY=key)
+    tunnel_env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "LC_ALL": "C",
+                  "CONTROL_PLANE_TUNNEL_ID": config["tunnel_id"], "CONTROL_PLANE_API_KEY": key}
     # The private HTTP observation is scoped to this systemd invocation.
     if os.environ.get("INVOCATION_ID"):
         env["INVOCATION_ID"] = os.environ["INVOCATION_ID"]

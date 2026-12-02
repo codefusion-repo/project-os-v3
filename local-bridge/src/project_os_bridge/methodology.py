@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .github_operational import _private_bytes, _unique_object
+from .maintenance import private_bytes, unique
 
 CANONICAL = "codefusion-repo/project-os-v3"
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -101,8 +101,8 @@ def installed_receipt():
     venv = Path(sys.prefix)
     if venv.name != ".venv" or venv.parent.name != "local-bridge":
         raise ValueError("METHODOLOGY_UNAVAILABLE")
-    receipt = json.loads(_private_bytes(venv / ".project-os-bridge-install.json", 1024),
-                         object_pairs_hook=_unique_object)
+    receipt = json.loads(private_bytes(venv / ".project-os-bridge-install.json", 1024),
+                         object_pairs_hook=unique)
     if (not isinstance(receipt, dict) or set(receipt) != {"sha", "wheel_sha256"}
             or not isinstance(receipt["sha"], str) or not SHA.fullmatch(receipt["sha"])
             or not isinstance(receipt["wheel_sha256"], str)

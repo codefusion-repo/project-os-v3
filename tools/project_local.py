@@ -167,71 +167,22 @@ def validate_repository(value):
 
 
 def validate_config(data):
-    if not isinstance(data, dict) or type(data.get('version')) is not int or data['version'] not in (1, 2):
-        raise ProjectError('Formato local desconocido; no se sobrescribirá automáticamente.')
-    common = {'version', 'name', 'prompt_dir', 'checkouts'}
-    allowed = common | ({'primary_repo', 'related_repos'} if data['version'] == 1 else {'repositories', 'github_context'})
-    if set(data) - allowed:
-        raise ProjectError('Formato local desconocido; no se sobrescribirá automáticamente.')
+    allowed = {'version', 'name', 'prompt_dir', 'checkouts', 'repositories'}
+    if not isinstance(data, dict) or type(data.get('version')) is not int or data['version'] != 2 or set(data) - allowed:
+        raise ProjectError('Formato local desconocido; se conserva sin cambios.')
     if not isinstance(data.get('name', ''), str) or not isinstance(data.get('prompt_dir', '.project-os/prompts'), str):
         raise ProjectError('Configuración local inválida.')
-    checkouts = data.get('checkouts', {})
-    if not isinstance(checkouts, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in checkouts.items()):
+    checkouts, repos = data.get('checkouts', {}), data.get('repositories')
+    if not isinstance(checkouts, dict) or not isinstance(repos, list):
         raise ProjectError('Configuración local inválida.')
-    if len({name.casefold() for name in checkouts}) != len(checkouts):
-        raise ProjectError('Hay checkouts ambiguos para el mismo repositorio.')
+    names = {validate_repository(name).casefold() for name in repos}
+    if len(names) != len(repos) or len({name.casefold() for name in checkouts}) != len(checkouts):
+        raise ProjectError('La configuración contiene repositorios duplicados.')
     for name, location in checkouts.items():
-        validate_repository(name)
-        if not location:
-            raise ProjectError('Hay un checkout sin ruta; conserva y revisa la configuración.')
+        if validate_repository(name).casefold() not in names or not isinstance(location, str) or not location:
+            raise ProjectError('Hay un checkout sin repositorio o ruta asociado.')
         path(location)
-    if data['version'] == 1:
-        primary = data.get('primary_repo', '')
-        related = data.get('related_repos', [])
-        if not isinstance(primary, str) or not isinstance(related, list):
-            raise ProjectError('Configuración local inválida.')
-        if primary:
-            validate_repository(primary)
-        for value in related:
-            validate_repository(value)
-    else:
-        repos = data.get('repositories')
-        if not isinstance(repos, list) or not repos:
-            raise ProjectError('La configuración requiere al menos un repositorio.')
-        for value in repos:
-            validate_repository(value)
-        if len({value.casefold() for value in repos}) != len(repos):
-            raise ProjectError('La configuración contiene repositorios duplicados.')
-        if any(name.casefold() not in {value.casefold() for value in repos} for name in checkouts):
-            raise ProjectError('Hay checkouts sin repositorio asociado; conserva y revisa la configuración.')
-        if 'github_context' in data:
-            binding = data['github_context']
-            if not isinstance(binding, dict) or set(binding) != {'project', 'repository', 'repository_id'}:
-                raise ProjectError('Configuración GitHub context inválida.')
-            repo = binding['repository']
-            validate_repository(repo)
-            if (repo.casefold() not in {value.casefold() for value in repos}
-                    or not isinstance(binding['project'], str)
-                    or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', binding['project'])
-                    or type(binding['repository_id']) is not int
-                    or not 0 < binding['repository_id'] <= 2**63 - 1):
-                raise ProjectError('Configuración GitHub context inválida.')
     return data
-
-
-def migrate_v1(data):
-    validate_config(data)
-    if data['version'] != 1:
-        raise ProjectError('La configuración no corresponde a la versión anterior.')
-    values = ([data['primary_repo']] if data.get('primary_repo') else []) + data.get('related_repos', [])
-    repositories = []
-    for value in values:
-        if value.casefold() not in {entry.casefold() for entry in repositories}:
-            repositories.append(value)
-    result = {key: value for key, value in data.items() if key not in ('primary_repo', 'related_repos', 'version')}
-    result.update(version=2, repositories=repositories)
-    validate_config(result)
-    return result
 
 
 def _read_config_dir(directory):
@@ -272,8 +223,6 @@ EXPECTED_UNSPECIFIED = object()
 def save_config(project, data, expected=EXPECTED_UNSPECIFIED):
     project = path(project)
     validate_config(data)
-    if data['version'] != 2:
-        raise ProjectError('Solo se pueden guardar configuraciones de versión 2.')
     temporary_name = '.config-' + uuid.uuid4().hex
     message = preflight(project / '.project-os', prepare=True, names=('config.json', temporary_name))
     directory = open_directory(project / '.project-os', create=True)
@@ -281,7 +230,7 @@ def save_config(project, data, expected=EXPECTED_UNSPECIFIED):
         # Never replace a symlink, unknown or incompatible configuration.
         existing = _read_config_dir(directory)
         if expected is not EXPECTED_UNSPECIFIED and existing != expected:
-            raise ProjectError('La configuración cambió durante la migración; se conserva sin sobrescribir.')
+            raise ProjectError('La configuración cambió durante la edición; se conserva sin sobrescribir.')
         fd = os.open(temporary_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
         try:
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
@@ -506,8 +455,6 @@ def save_workspace(directory, checkouts, name=None):
         raise ProjectError("Hay datos privados versionados. Se conserva su contenido.")
     existing = read_config(directory)
     data = dict(existing or {"version": 2, "name": name or directory.name, "repositories": []})
-    if data["version"] == 1:
-        data = migrate_v1(data)
     repositories = {repo.casefold(): repo for repo in data["repositories"]}
     locations = dict(data.get("checkouts", {}))
     for root, repo in checkouts:

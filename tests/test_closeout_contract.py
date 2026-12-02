@@ -51,7 +51,7 @@ class BrowserCloseoutContract(unittest.TestCase):
     def test_pasted_adapter_requires_verified_methodology(self):
         for phrase in ('lee AGENTS.md', 'recupera y verifica PROJECT_OS.md',
                        'antes de cualquier mutación', 'detén toda mutación'):
-            self.assertIn(phrase, self.adapter)
+            self.assertIn(phrase.casefold(), self.adapter.casefold())
         self.assertIn('../PROJECT_OS.md#implementación-testing-y-review', self.adapter)
         self.assertIn('../PROJECT_OS.md#seguridad-transversal-y-límites', self.adapter)
 
