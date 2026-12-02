@@ -1,6 +1,8 @@
 import importlib.util
+import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -239,6 +241,81 @@ class Providers(unittest.TestCase):
             self.assertIn("perfiles pendientes", str(ui.shown))
         with patch.object(setup, "codex_permissions_ready", return_value=True):
             self.assertTrue(setup.native_verify("Codex", provider, ui, root=ROOT, run=lambda _: (0, "")))
+
+    def test_codex_rpc_diagnostic_keeps_ambiguous_errors_read_only(self):
+        missing = ("failed to resolve feature override precedence: config defines "
+                   "`[permissions]` profiles but does not set `default_permissions`")
+        cases = (
+            ("initialize", -32603, missing, "Error: app-server could not initialize", "", missing),
+            ("config/read", -32603, missing + ".", "Error: config is invalid", "", missing + "."),
+            ("config/read", -32000, missing, "", "Error: config load failed", "(-32000)"),
+            ("config/read", None, None, missing, "Error: app-server exited", "CODEX_CONFIG_RPC_INCOMPLETE"),
+            ("initialize", None, "invalid", "", "Error: malformed response", "CODEX_CONFIG_RPC_INVALID"),
+            ("config/read", -32603, 'token="fixture-rpc-value"', "", "OPENAI_API_KEY=fixture-stderr-value",
+             "[OMITTED: PRIVATE_OR_UNBOUNDED]"),
+            ("config/read", -32603, "é" * 2049, "", "flood", "[OMITTED: TEXT_LIMIT]"),
+        )
+        fixture = """
+import json
+import os
+import sys
+
+phase, code, detail, early, late = json.loads(sys.argv[1])
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request["method"]
+    with open("calls", "a") as calls:
+        calls.write(method + "\\n")
+    if method != phase:
+        if "id" in request:
+            print(json.dumps({"id": request["id"], "result": {}}), flush=True)
+        continue
+    print(early, file=sys.stderr, flush=True)
+    if code is None:
+        if detail is None:
+            os.close(1)
+        else:
+            print("{broken fixture-protocol-value", flush=True)
+    else:
+        error = {"code": code, "message": detail, "data": "fixture-rpc-data"}
+        print(json.dumps({"id": request["id"], "error": error}), flush=True)
+    for extra in sys.stdin:
+        with open("calls", "a") as calls:
+            calls.write(json.loads(extra)["method"] + "\\n")
+    print("x" * 131072 if late == "flood" else late, file=sys.stderr, flush=True)
+    break
+"""
+        popen = subprocess.Popen
+        for phase, code, detail, early, late, expected in cases:
+            with self.subTest(phase=phase, expected=expected), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                ui = RecordingUI()
+                ui.confirm = Mock(return_value=True)
+                run = Mock(return_value=(0, ""))
+                start = Mock(side_effect=lambda _, **kwargs: popen(
+                    [sys.executable, "-c", fixture, json.dumps([phase, code, detail, early, late])],
+                    **kwargs))
+                with patch.object(setup, "native_detect", return_value="Instalado"), \
+                     patch.object(setup.subprocess, "Popen", start):
+                    self.assertFalse(setup.native_setup("Codex", setup.NATIVE["Codex"], ui,
+                                                      root=root, run=run))
+                start.assert_called_once()
+                ui.confirm.assert_not_called()
+                run.assert_not_called()
+                methods = ["initialize"] if phase == "initialize" else ["initialize", "initialized", "config/read"]
+                self.assertEqual((root / "calls").read_text().splitlines(), methods)
+                diagnostic = ui.shown[-1][1][-1]
+                self.assertTrue(diagnostic.startswith(phase + ": CODEX_CONFIG_"))
+                self.assertIn(expected, diagnostic)
+                if early:
+                    self.assertIn(early, diagnostic)
+                if late.startswith("Error"):
+                    self.assertIn(late, diagnostic)
+                if late == "flood":
+                    self.assertIn("[OMITTED: STDERR_LIMIT]", diagnostic)
+                for private in ("fixture-rpc-value", "fixture-stderr-value",
+                                "fixture-protocol-value", "fixture-rpc-data"):
+                    self.assertNotIn(private, diagnostic)
 
     def test_codex_saved_home_and_pending_state_are_reused_without_mutation(self):
         ui = RecordingUI()

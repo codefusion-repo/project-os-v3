@@ -442,6 +442,85 @@ class CodexProviderTests(unittest.TestCase):
                 self.assertFalse(result["turn_completed"])
                 self.assertEqual(result["command_exit_codes"], [])
 
+    def test_turn_error_prefers_useful_diagnostics(self):
+        from project_os_bridge.codex_provider import execute_turn
+        generic = {"type": "error", "message": "Something went wrong."}
+        startup = {"type": "error", "message": "startup failed"}
+        startup_diagnostic = "Error: default_permissions requires a `[permissions]` table"
+        specific = {"type": "turn.failed", "message": "Turn failed",
+                    "error": {"message": "Native permission profile unavailable"}}
+        cases = (
+            ([startup], startup_diagnostic, startup_diagnostic),
+            ([specific, startup], startup_diagnostic, "Native permission profile unavailable"),
+            ([startup], "api_key=fixture-stderr-value", startup["message"]),
+            ([generic], "Could not load native configuration", "Could not load native configuration"),
+            ([specific, generic], "Internal error", "Native permission profile unavailable"),
+            ([{"type": "error", "message": "Bearer fixture-json-value"}],
+             "Could not start app-server", "Could not start app-server"),
+            ([generic], "api_key=fixture-stderr-value", generic["message"]),
+            ([generic], "x" * 131072, generic["message"]),
+        )
+        for events, stderr, expected in cases:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                cli = root / "codex"
+                cli.write_text("#!" + sys.executable + "\nimport json, sys\n"
+                               + "for event in " + repr(events) + ":\n"
+                               + "    print(json.dumps(event), flush=True)\n"
+                               + "sys.stderr.write(" + repr(stderr) + ")\nsys.exit(1)\n")
+                cli.chmod(0o700)
+                result = execute_turn(str(cli), root, dict(os.environ), self.task,
+                                      self.request["expected_sha"], lambda: True)
+                self.assertEqual(result["provider_error"], expected)
+                self.assertEqual(result["cli_exit_code"], 1)
+                self.assertTrue(result["cleanup_verified"])
+                self.assertFalse(result["effects_reconciled"])
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux process ownership")
+    def test_turn_collects_buffered_stderr_during_protocol_failure_and_cancellation(self):
+        from project_os_bridge.codex_provider import execute_turn
+        for cancelled, stderr, expected in (
+            (False, "Native configuration rejected", "Native configuration rejected"),
+            (False, "Bearer fixture-private-value", "[OMITTED: PRIVATE_OR_UNBOUNDED]"),
+            (False, "x" * 4097, "[OMITTED: STDERR_LIMIT]"),
+            (False, "x" * 131072, "[OMITTED: STDERR_LIMIT]"),
+            (True, "Codex stopped while loading configuration", "Codex stopped while loading configuration"),
+        ):
+            with (
+                self.subTest(cancelled=cancelled, stderr_size=len(stderr), expected=expected),
+                tempfile.TemporaryDirectory() as folder,
+            ):
+                root = Path(folder)
+                cli = root / "codex"
+                cli.write_text("#!" + sys.executable + "\n" + f"""
+import os
+from pathlib import Path
+import signal
+import time
+
+def stop(*_):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    os.write(2, {stderr.encode()!r})
+    raise SystemExit(1)
+
+signal.signal(signal.SIGTERM, stop)
+Path("ready").write_text(str(os.getpid()))
+if not {cancelled!r}:
+    os.write(1, b'{{broken fixture-output}}\\n')
+time.sleep(30)
+""")
+                cli.chmod(0o700)
+                ready = root / "ready"
+                result = execute_turn(str(cli), root, dict(os.environ), self.task,
+                                      self.request["expected_sha"], lambda: not (cancelled and ready.exists()))
+                self.assertEqual(result["provider_error"], expected)
+                self.assertEqual(result["reason"], "CODEX_STOPPED" if cancelled else "CODEX_PROTOCOL_OR_PROCESS_FAILED")
+                self.assertTrue(result["cleanup_verified"])
+                self.assertTrue(result["process_group_stopped"])
+                self.assertTrue(result["descendants_stopped"])
+                self.assertFalse(result["effects_reconciled"])
+                self.assertFalse(Path("/proc", ready.read_text()).exists())
+
     def test_turn_has_no_execution_deadline(self):
         from project_os_bridge.codex_provider import execute_turn
         with patch("project_os_bridge.codex_provider._Child") as cls:
