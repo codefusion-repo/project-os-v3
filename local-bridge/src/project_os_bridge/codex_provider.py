@@ -26,6 +26,7 @@ LIMIT_TYPES = frozenset({"rate_limit_reached", "workspace_owner_credits_depleted
                          "workspace_member_usage_limit_reached"})
 MAX_STREAM = 32 * 1024 * 1024
 MAX_LINE = 2 * 1024 * 1024
+MAX_DIAGNOSTIC = 4096
 
 
 def valid_branch(branch):
@@ -125,7 +126,7 @@ class _Child:
                 [sys.executable, "-I", "-m", "project_os_bridge.codex_child",
                  str(control_read), str(status_write), *argv],
                 cwd=cwd, env=env, stdin=stdin, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, start_new_session=True, umask=0o077,
+                stderr=subprocess.PIPE, start_new_session=True, umask=0o077,
                 pass_fds=(control_read, status_write))
         except BaseException:
             os.close(control_write)
@@ -139,6 +140,16 @@ class _Child:
         self.pending = b""
         self.total = 0
         self.eof = False
+        self.stderr_eof = False
+        self.stderr_bytes = bytearray()
+        self.stderr_truncated = False
+
+    def stderr_summary(self):
+        if self.stderr_truncated:
+            return "[OMITTED: STDERR_LIMIT]"
+        if not self.stderr_bytes:
+            return None
+        return _summary(self.stderr_bytes.decode("utf-8", errors="replace").strip())
 
     def send(self, value):
         data = json.dumps(value, separators=(",", ":")).encode() + b"\n"
@@ -148,7 +159,10 @@ class _Child:
     def event(self, deadline, enabled):
         # A deadline bounds RPC probes, not a durable implementation turn.
         with selectors.DefaultSelector() as selector:
-            selector.register(self.process.stdout, selectors.EVENT_READ)
+            if not self.eof:
+                selector.register(self.process.stdout, selectors.EVENT_READ, "stdout")
+            if not self.stderr_eof:
+                selector.register(self.process.stderr, selectors.EVENT_READ, "stderr")
             while True:
                 if not enabled():
                     raise TimeoutError("CODEX_STOPPED")
@@ -162,22 +176,31 @@ class _Child:
                     if not isinstance(event, dict):
                         raise ValueError("CODEX_PROTOCOL_INVALID")
                     return event
-                if self.eof:
-                    if self.pending:
-                        raise ValueError("CODEX_PROTOCOL_INVALID")
+                if self.eof and self.pending:
+                    raise ValueError("CODEX_PROTOCOL_INVALID")
+                if self.eof and self.stderr_eof:
                     return None
                 interval = 0.25 if deadline is None else min(0.25, max(0, deadline-time.monotonic()))
-                if not selector.select(timeout=interval):
-                    continue
-                chunk = os.read(self.process.stdout.fileno(), 65536)
-                if not chunk:
-                    self.eof = True
-                    continue
-                self.total += len(chunk)
-                self.pending += chunk
-                if ((deadline is not None and self.total > MAX_STREAM)
-                        or (len(self.pending) > MAX_LINE and b"\n" not in self.pending)):
-                    raise ValueError("CODEX_STREAM_LIMIT")
+                for key, _ in selector.select(timeout=interval):
+                    chunk = os.read(key.fd, 65536)
+                    if key.data == "stderr":
+                        if not chunk:
+                            self.stderr_eof = True
+                            selector.unregister(key.fileobj)
+                        else:
+                            room = MAX_DIAGNOSTIC - len(self.stderr_bytes)
+                            self.stderr_bytes.extend(chunk[:room])
+                            self.stderr_truncated |= len(chunk) > room
+                        continue
+                    if not chunk:
+                        self.eof = True
+                        selector.unregister(key.fileobj)
+                        continue
+                    self.total += len(chunk)
+                    self.pending += chunk
+                    if ((deadline is not None and self.total > MAX_STREAM)
+                            or (len(self.pending) > MAX_LINE and b"\n" not in self.pending)):
+                        raise ValueError("CODEX_STREAM_LIMIT")
 
     def response(self, request_id, deadline, enabled):
         while True:
@@ -214,6 +237,7 @@ class _Child:
         finally:
             os.close(self.status)
             process.stdout.close()
+            process.stderr.close()
 
 
 def probe_capacity(executable, root, env, enabled):
@@ -418,6 +442,10 @@ def execute_turn(executable, root, env, task, expected_sha, enabled):
     verified = started and clean and complete and not failed and code == 0
     reason = None if verified else ("CODEX_EFFECT_UNCERTAIN" if not clean else
                                     failure or "CODEX_TURN_FAILED")
+    if not verified and child is not None and provider_error is None:
+        diagnostic = child.stderr_summary()
+        if isinstance(diagnostic, str):
+            provider_error = diagnostic
     return {"started": started, "exit_code": code if verified or code != 0 else 125,
             "cli_exit_code": code if started else None,
             "cleanup_verified": clean, "effects_reconciled": verified,

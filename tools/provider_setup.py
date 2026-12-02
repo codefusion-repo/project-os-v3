@@ -826,6 +826,14 @@ def reconcile_codex_permissions(rpc, *, verify_only=False, confirm=None):
     current = user["config"].get("permissions", {})
     edits = [{"keyPath": "permissions." + name, "value": value, "mergeStrategy": "replace"}
              for name, value in CODEX_PERMISSIONS.items() if current.get(name) != value]
+    # Named profiles require a native selector. Keep an explicit default
+    # or legacy sandbox selection; otherwise use the native workspace default.
+    effective = config.get("config", {})
+    if not any(source.get(key) is not None
+               for source in (user["config"], effective)
+               for key in ("default_permissions", "sandbox_mode")):
+        edits.append({"keyPath": "default_permissions", "value": ":workspace",
+                      "mergeStrategy": "replace"})
     if verify_only:
         return not edits
     if not edits:
@@ -934,6 +942,19 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
         if ui.confirm("Consultar dispositivos ADB", ["adb devices; puede iniciar el servidor ADB local.", provider["help"]]):
             return native_verify(name, provider, ui, root=root, run=run)
         return False
+    # Repair incomplete native configuration before login/status: those
+    # operations themselves require a usable config.toml.
+    if name == "Codex":
+        try:
+            configure_codex_permissions(root, confirm=lambda: ui.confirm(
+                "Configurar perfiles Codex", [
+                    "Crea o actualiza project-os-implement y project-os-review en config.toml.",
+                    "Si no existe una selección nativa, usa :workspace como default_permissions.",
+                    "Conserva la sesión, selectores existentes, otras preferencias y confianza de proyectos; ambos perfiles tienen red."]))
+        except (OSError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError):
+            ui.show(name, ["Configuración de perfiles Codex pendiente. Revisa la configuración nativa."])
+            return False
+        ui.show(name, ["Perfiles nativos de implementación y review configurados."])
     verify = list(provider["verify"])
     initially_authenticated = run(verify)[0] == 0
     if reconnect is None:
@@ -967,16 +988,6 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
                     ["gh", "auth", "setup-git", "--hostname", "github.com"]):
                 ui.show(name, ["Cuenta autenticada; configuración HTTPS de Git pendiente."])
                 return False
-        if name == "Codex":
-            try:
-                configure_codex_permissions(root, confirm=lambda: ui.confirm(
-                    "Configurar perfiles Codex", [
-                        "Crea o actualiza solo project-os-implement y project-os-review en config.toml.",
-                        "Conserva la sesión, otras preferencias y la confianza de proyectos; ambos perfiles tienen red."]))
-            except (OSError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError):
-                ui.show(name, ["Sesión verificada; configuración de perfiles Codex pendiente. Revisa la configuración nativa."])
-                return False
-            ui.show(name, ["Perfiles nativos de implementación y review configurados."])
         ui.show(name, ["Autenticación verificada. El acceso depende del recurso nativo."])
         return True
     ui.show(name, ["Autenticación o consulta fallida. Revisa la sesión y conectividad del proveedor."])

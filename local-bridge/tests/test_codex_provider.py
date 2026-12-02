@@ -418,6 +418,30 @@ class CodexProviderTests(unittest.TestCase):
                 self.assertEqual(result["agent_message"], "Target not reached")
                 git_check.assert_not_called()
 
+    def test_startup_stderr_is_bounded_sanitized_and_preserves_cleanup(self):
+        from project_os_bridge.codex_provider import execute_turn
+        cases = [
+            ("Error: default_permissions requires a `[permissions]` table",
+             "Error: default_permissions requires a `[permissions]` table"),
+            ("Error: api_key=fixture-secret-value", "[OMITTED: PRIVATE_OR_UNBOUNDED]"),
+            ("Error: /home/fixture/private", "[OMITTED: PRIVATE_OR_UNBOUNDED]"),
+            ("x" * 131072, "[OMITTED: STDERR_LIMIT]"),
+        ]
+        for diagnostic, expected in cases:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                cli = root / "codex"
+                cli.write_text("#!" + sys.executable + "\nimport sys\nsys.stderr.write("
+                               + repr(diagnostic) + ")\nsys.exit(1)\n")
+                cli.chmod(0o700)
+                result = execute_turn(str(cli), root, dict(os.environ), self.task,
+                                      self.request["expected_sha"], lambda: True)
+                self.assertEqual(result["cli_exit_code"], 1)
+                self.assertEqual(result["provider_error"], expected)
+                self.assertTrue(result["cleanup_verified"])
+                self.assertFalse(result["turn_completed"])
+                self.assertEqual(result["command_exit_codes"], [])
+
     def test_turn_has_no_execution_deadline(self):
         from project_os_bridge.codex_provider import execute_turn
         with patch("project_os_bridge.codex_provider._Child") as cls:

@@ -17,6 +17,50 @@ spec.loader.exec_module(setup)
 
 
 class NativePermissions(unittest.TestCase):
+    def test_initial_config_and_repair_support_native_auth_commands(self):
+        for initial in (None, 'model = "gpt-6.1-terra"\n',
+                        'sandbox_mode = "workspace-write"\n',
+                        '[permissions.project-os-implement]\nextends = ":workspace"\n'):
+            with self.subTest(initial=initial), tempfile.TemporaryDirectory(
+                    prefix="project-os-native-", dir=Path.home()) as folder:
+                root = Path(folder)
+                home = root / "codex-home"
+                home.mkdir(mode=0o700)
+                config = home / "config.toml"
+                if initial is not None:
+                    config.write_text(initial, encoding="utf-8")
+                env = {**os.environ, "CODEX_HOME": str(home), "HOME": str(root)}
+                for key in ("OPENAI_API_KEY", "CODEX_API_KEY"):
+                    env.pop(key, None)
+                with patch.dict(os.environ, env, clear=True):
+                    self.assertFalse(setup.codex_permissions_ready(root))
+                    self.assertTrue(setup.configure_codex_permissions(root))
+                    saved = config.read_bytes()
+                    current = tomllib.loads(saved.decode())
+                    self.assertEqual(current["permissions"], setup.CODEX_PERMISSIONS)
+                    if initial and "sandbox_mode" in initial:
+                        self.assertEqual(current["sandbox_mode"], "workspace-write")
+                        self.assertNotIn("default_permissions", current)
+                    else:
+                        self.assertEqual(current["default_permissions"], ":workspace")
+                    if initial and "model =" in initial:
+                        self.assertEqual(current["model"], "gpt-6.1-terra")
+                    # These native commands load full runtime config; no account
+                    # credentials or interactive login are needed in CI.
+                    for selector in ([], ["--config", 'default_permissions="project-os-implement"'],
+                                     ["--config", 'default_permissions="project-os-review"']):
+                        result = subprocess.run(["codex", *selector, "login", "status"], cwd=root,
+                            capture_output=True, text=True, timeout=30)
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn("Not logged in", result.stderr)
+                        self.assertNotIn("Error loading configuration", result.stderr)
+                    result = subprocess.run(["codex", "logout"], cwd=root, capture_output=True,
+                                            text=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(setup.codex_permissions_ready(root))
+                    self.assertFalse(setup.configure_codex_permissions(root))
+                    self.assertEqual(config.read_bytes(), saved)
+
     def test_native_reconciliation_and_sandbox(self):
         # Do not place the checkout under a writable temporary root.
         with tempfile.TemporaryDirectory(prefix="project-os-native-", dir=Path.home()) as folder:
