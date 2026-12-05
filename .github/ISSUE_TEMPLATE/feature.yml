@@ -1,0 +1,20 @@
+name: Propuesta
+description: Proponer una mejora verificable
+title: "[FEATURE] "
+body:
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Problema y resultado esperado
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Alcance y criterios de aceptación
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Referencias, riesgos y dependencias

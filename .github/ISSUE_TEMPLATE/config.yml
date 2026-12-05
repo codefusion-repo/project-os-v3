@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Reporte privado de vulnerabilidades
+    url: https://github.com/codefusion-repo/project-os-v3/security/advisories/new
+    about: No publiques vulnerabilidades ni secretos en issues.
+  - name: Soporte y contribuciones
+    url: https://github.com/codefusion-repo/project-os-v3/blob/main/SUPPORT.md
+    about: Consulta los canales y expectativas de soporte.

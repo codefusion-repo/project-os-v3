@@ -57,6 +57,22 @@ if [ "$mode" = build ]; then
   pip_run wheel --no-index --no-build-isolation --no-deps "$source_dir" -w "$work/project-wheel"
   wheels=("$work/project-wheel/"*.whl)
   [ "${#wheels[@]}" = 1 ] && [ -f "${wheels[0]}" ] || exit 1
+  "$python" -I - "${wheels[0]}" "$source_dir" <<'PY'
+from email.parser import BytesParser
+from pathlib import Path
+from zipfile import ZipFile
+import sys
+with ZipFile(sys.argv[1]) as wheel:
+    metadata = [name for name in wheel.namelist() if name.endswith(".dist-info/METADATA")]
+    assert len(metadata) == 1
+    headers = BytesParser().parsebytes(wheel.read(metadata[0]))
+    assert headers["License-Expression"] == "Apache-2.0"
+    assert set(headers.get_all("License-File", [])) == {"LICENSE", "NOTICE"}
+    prefix = metadata[0].removesuffix("METADATA") + "licenses/"
+    for filename in ("LICENSE", "NOTICE"):
+        assert wheel.read(prefix + filename) == (Path(sys.argv[2]) / filename).read_bytes()
+print("PROJECT_WHEEL_LICENSE_PASS")
+PY
   sha256sum "${wheels[0]}"
 fi
 bash local-bridge/scripts/ci-locked-audit.sh "$python" "$target" "$work/pins.txt"

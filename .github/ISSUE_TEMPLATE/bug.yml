@@ -1,0 +1,23 @@
+name: Reporte de bug
+description: Reportar un defecto reproducible (no vulnerabilidades)
+title: "[BUG] "
+body:
+  - type: markdown
+    attributes:
+      value: No incluyas secretos ni información privada. Para vulnerabilidades usa el canal indicado en SECURITY.md.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problema y comportamiento esperado
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproducción mínima, entorno y SHA
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidencia sanitizada y riesgos

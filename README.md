@@ -1,6 +1,12 @@
 # Project OS v3
 
+Proyecto open source mantenido por [CodeFusion](https://github.com/codefusion-repo). Código y documentación propios bajo [Apache License 2.0](LICENSE). La [política de marca](TRADEMARKS.md) distingue las distribuciones oficiales de las derivadas.
+
 Metodología común y entorno de desarrollo para agentes. Browser puede trabajar remotamente mediante GitHub Connector o usar el terminal general del Bridge en WSL. Codex CLI es opcional. La interfaz administrativa configura herramientas y observa Jobs.
+
+## Estado del proyecto
+
+El desarrollo y la validación operativa continúan en GitHub. Consulta [producto](docs/PRODUCT.md) y [releases](https://github.com/codefusion-repo/project-os-v3/releases); no se garantiza estabilidad ni soporte comercial. El entorno de producción utiliza WSL2 dedicado; no se requiere acceso a cuentas ni proyectos privados de CodeFusion.
 
 ## Instalar y actualizar
 
@@ -27,3 +33,11 @@ La intención y la autorización de la superficie delimitan efectos. Para trabaj
 ## Desarrollo del kit
 
 Usa la revisión central integrada, el workflow y las reglas del checkout. La aceptación operativa de producción se registra en GitHub. La configuración local y las credenciales permanecen privadas. [Producto](docs/PRODUCT.md) · [Contrato Bridge](local-bridge/README.md) · [Seguridad](local-bridge/SECURITY.md)
+
+## Comunidad y licencia
+
+- [Contribuir](CONTRIBUTING.md) · [Código de conducta](CODE_OF_CONDUCT.md) · [Gobernanza](GOVERNANCE.md).
+- [Soporte](SUPPORT.md) · [Reporte privado de vulnerabilidades](SECURITY.md).
+- [Apache-2.0](LICENSE) · [Avisos](NOTICE) · [Componentes de terceros](THIRD_PARTY_NOTICES.md) · [Marca](TRADEMARKS.md).
+
+El software puede utilizarse, modificarse y distribuirse comercialmente según Apache-2.0. El nombre y la identidad oficial no se licencian como marca mediante Apache-2.0. Los servicios de terceros tienen sus propios términos.

@@ -1,0 +1,25 @@
+# Componentes y licencias de terceros
+
+Project OS v3 licencia su código y documentación propios bajo [Apache-2.0](LICENSE). No relicencia software de terceros. El wheel del Bridge contiene el paquete propio; las dependencias se instalan como distribuciones independientes desde sus fuentes oficiales y no se incorporan al wheel del proyecto. Los locks fijan versiones y hashes; cada distribución conserva sus archivos de licencia y avisos.
+
+## Dependencias observadas
+
+Inventario de familias de licencia a partir de los metadatos de las distribuciones instaladas para la revisión de adopción (ver issue #126). Cuando el metadato solo contiene un clasificador general, se debe consultar el texto del paquete concreto; esta tabla no sustituye sus condiciones.
+
+| Componente(s) | Licencia declarada |
+|---|---|
+| annotated-types, anyio, attrs, jsonschema, jsonschema-specifications, mcp, mcp-types, pip, pydantic, pydantic-core, PyJWT, referencing, rpds-py, setuptools, truststore, typing-inspection, h11 | MIT |
+| click, httpcore, httpcore2, httpx, httpx2, idna, pycparser, sse-starlette, starlette, uvicorn, prompt-toolkit, wcwidth | BSD (consultar variante del paquete) |
+| cffi | MIT-0 |
+| cryptography | Apache-2.0 OR BSD-3-Clause (incluye componentes con avisos propios) |
+| opentelemetry-api, python-multipart | Apache-2.0 |
+| certifi | MPL-2.0 |
+| typing-extensions | PSF-2.0 |
+
+Versiones y hashes exactos: [runtime](local-bridge/requirements-linux-py312.lock), [bootstrap](local-bridge/requirements-bootstrap.lock), [build](local-bridge/requirements-build.lock), [auditoría](local-bridge/requirements-audit.lock). Las herramientas de auditoría y build no forman parte del wheel propio. El instalador del selector declara su dependencia de prompt-toolkit en [install.sh](install.sh). Consulta los archivos de licencia de cada paquete instalado para redistribuirlo, incluidos los componentes nativos de wheels y sus avisos.
+
+## Herramientas e integraciones externas
+
+Git, Python, WSL, GitHub Actions, Codex, WorkOS, Infisical, Resend, SDKs y demás herramientas opcionales se obtienen de sus proveedores y conservan sus propias licencias y términos. La instalación no concede licencias sobre estos servicios ni sustituye la aceptación nativa de sus términos. Consulta [producto](docs/PRODUCT.md) y [Bridge](local-bridge/README.md).
+
+Si se incorpora contenido de terceros al repositorio o se crea una distribución que agrupa dependencias, identificar antes su procedencia, titulares, texto de licencia y avisos requeridos, y actualizar este inventario y NOTICE cuando corresponda.
