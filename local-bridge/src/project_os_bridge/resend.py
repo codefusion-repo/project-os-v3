@@ -473,13 +473,14 @@ def main():
                                   + (" (vacío conserva el actual)" if old else "") + ": ").strip()
                 if not recipient and old:
                     recipient = old["recipient"]
-                jobs = ask_bool("Notificar estados terminales de Jobs", bool(old and old["jobs"]))
-                maintenance = ask_bool("Notificar resultados de mantenimiento", bool(old and old["maintenance"]))
+                initial = old is None and not os.path.lexists(path.with_name("notifications.json"))
+                jobs = ask_bool("Notificar estados terminales de Jobs", old["jobs"] if old else initial)
+                maintenance = ask_bool("Notificar resultados de mantenimiento", old["maintenance"] if old else initial)
                 print("Se enviarán estado, identificador, fechas, resultado técnico y metadata registrada "
                       "de artefactos APK, sin comandos, rutas, logs, enlaces ni secretos.")
                 print("Compartir descripción es opcional. Usa labels sin datos personales ni secretos.")
                 labels = ask_bool("Incluir el label del Job en el correo",
-                                  bool(old and old["recipient"] == recipient and label_consent(path,old)))
+                                  initial or bool(old and old["recipient"] == recipient and label_consent(path,old)))
                 if input("Guardar preferencias (s/N): ").strip().lower() != "s":
                     raise ValueError("RESEND_NOT_CONFIRMED")
                 set_preferences(path, recipient, jobs, maintenance, include_label=labels)
