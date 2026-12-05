@@ -35,12 +35,35 @@ def request(key, method, endpoint, *, payload=None, idempotency=None):
         response = conn.getresponse()
         raw = response.read(16_385)
         result = {"status": response.status, "accepted": 200 <= response.status < 300}
-        if method == "POST" and result["accepted"] and len(raw) <= 16_384:
-            received = json.loads(raw)
-            result["message_id"] = received.get("id") if isinstance(received, dict) else None
+        if len(raw) <= 16_384:
+            try:
+                received = json.loads(raw)
+            except (ValueError, UnicodeError):
+                received = None
+            if isinstance(received, dict):
+                if method == "POST" and result["accepted"]:
+                    result["message_id"] = received.get("id")
+                elif not result["accepted"]:
+                    name = received.get("name")
+                    if name in ("restricted_api_key", "invalid_api_key", "missing_api_key"):
+                        result["error"] = name
         return result
     finally:
         conn.close()
+
+
+def verify(key):
+    """Read-only probe; a sending-only key need not grant domain administration."""
+    result = request(key, "GET", "/domains")
+    if result["accepted"]:
+        state = "query_allowed"
+    elif result.get("error") == "restricted_api_key" and result["status"] in (401, 403):
+        state = "query_restricted"
+    elif result.get("error") in ("invalid_api_key", "missing_api_key"):
+        state = "credentials_rejected"
+    else:
+        state = "unconfirmed"
+    return {**result, "configured": True, "verification": state, "send_verified": False}
 
 
 def main():
@@ -63,7 +86,7 @@ def main():
         elif args.action == "verify":
             # Report native scope limitations of sending-only keys. Never send a
             # message to test credentials.
-            result = request(config(path)["api_key"], "GET", "/domains")
+            result = verify(config(path)["api_key"])
         elif args.action == "send":
             data = config(path)
             message = sys.stdin.read(16385)
@@ -97,7 +120,7 @@ def main():
                 save(path, {"api_key": key, "sender": sender})
                 result = {"configured": True}
         print(json.dumps(result))
-        if result.get("accepted") is False:
+        if result.get("accepted") is False and result.get("verification") != "query_restricted":
             raise SystemExit(1)
     except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException, Warning, KeyboardInterrupt):
         parser.exit(1, "RESEND_UNAVAILABLE: reconcile provider state before retrying a send.\n")

@@ -186,7 +186,7 @@ PROVIDER_GUIDANCE = {
     "Resend": (
         "En Resend verifica el dominio del remitente y crea una API Key con acceso nativo apropiado.",
         "Introduce un remitente autorizado y la API Key oculta en Configurar.",
-        "Verificar consulta dominios; no realiza un envío ni acredita entrega."),
+        "Verificar consulta dominios; una clave de envío puede tener consulta restringida. No requiere acceso completo ni acredita envío o entrega."),
     "Google Drive": (
         "En Google Cloud Console habilita Google Drive API.",
         "Google Auth Platform → Clients: crea un cliente OAuth Desktop app y descarga su JSON.",
