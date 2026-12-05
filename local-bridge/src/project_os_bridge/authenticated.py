@@ -434,17 +434,22 @@ def main():
     os.umask(0o077)
     if os.getuid() == 0 or os.geteuid() != os.getuid():
         parser.error("An unprivileged service user is required")
+    stage = "configuration"
     try:
         root = args.config.parent
         if any(os.path.lexists(p / ".git") for p in (root, *root.parents)):
             raise ValueError("Private Bridge configuration must be outside Git")
         venv = Path(sys.prefix)
+        stage = "receipt"
         installed_receipt()
+        stage = "tls"
         tls = tls_options(args.tls_cert, args.tls_key)
-        verifier = load_config(args.config, args.state_dir)
         private_file(args.supervised_ca)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.load_verify_locations(cafile=str(args.supervised_ca))
+        stage = "oauth"
+        verifier = load_config(args.config, args.state_dir)
+        stage = "worker"
         readiness = lambda: verify_metadata(read_metadata(context), verifier)
         diagnostics = Diagnostics(verifier, root, tls_context=context)
         maintenance = Maintenance(root, venv.parents[1])
@@ -455,7 +460,7 @@ def main():
             server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=8765, access_log=False, **tls))
             serve_with_worker(server, jobs, verifier, readiness)
     except (OSError, RuntimeError, ValueError):
-        parser.exit(1, "BRIDGE_UNAVAILABLE: verify the reviewed receipt, private service configuration and worker.\n")
+        parser.exit(1 if stage == "worker" else 2, f"BRIDGE_STARTUP_FAILURE stage={stage}\n")
 
 
 if __name__ == "__main__":

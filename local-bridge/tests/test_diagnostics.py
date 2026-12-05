@@ -98,10 +98,16 @@ class DiagnosticsTests(unittest.TestCase):
         with patch("project_os_bridge.diagnostics.subprocess.run") as run:
             run.return_value = SimpleNamespace(returncode=0, stdout=(
                 b"TUNNEL_EXIT code=1; bridge retained\nprivate unexpected text\n"
+                b"BRIDGE_STARTUP_FAILURE stage=tls\n"
+                b"BRIDGE_EXIT phase=startup code=2\n"
                 b"BRIDGE_RECOVERY attempt=1\n"))
             result = supervisor_observations()
-            self.assertEqual(result["counts"], {"tunnel_exit": 1, "bridge_recovery": 1})
+            self.assertEqual(result["counts"], {"tunnel_exit": 1, "bridge_startup_stage": 1,
+                                                "bridge_exit": 1, "bridge_recovery": 1})
             self.assertEqual(result["last_event"], "bridge_recovery")
+            self.assertEqual(result["last_startup_stage"], "tls")
+            self.assertEqual(result["last_bridge_exit"], {"phase": "startup", "code": 2})
+            self.assertEqual(result["last_tunnel_exit_code"], 1)
             self.assertNotIn("private", json.dumps(result))
             argv = run.call_args.args[0]
             self.assertIn("--unit=project-os-bridge.service", argv)

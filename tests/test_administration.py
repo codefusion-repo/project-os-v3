@@ -66,10 +66,14 @@ class Providers(unittest.TestCase):
         for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Infisical"):
             provider = setup.NATIVE[name]
             ui = RecordingUI()
+            if name == "Infisical":
+                ui.menu = Mock(return_value="browser")
             with (self.subTest(name=name), patch.object(setup, "prepare_native_gh", return_value=True),
                   patch.object(setup, "github_https_ready", return_value=True)):
                 setup.native_setup(name, provider, ui, root=ROOT, which=lambda _: "/usr/bin/tool",
-                    run=lambda _: (0, "sensitive vendor output"),
+                    run=lambda args: (0, json.dumps({"sessions": [{"principalType": "user",
+                        "status": "authenticated", "verification": {"state": "verified"}}]})
+                        if args[-1] == "--json" else "sensitive vendor output"),
                     launch=lambda _: self.fail("A working session must not be replaced."))
                 self.assertIn("Autenticación verificada", str(ui.shown))
                 self.assertNotIn("sensitive vendor output", str(ui.shown))
@@ -351,6 +355,12 @@ printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
                 self.assertTrue(setup.prepare_native_gh(RecordingUI()))
                 self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
                 self.assertEqual(hosts.read_text(), "fixture")
+                directory.chmod(0o777)
+                self.assertFalse(setup.prepare_native_gh(None, verify_only=True))
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o777)
+                self.assertTrue(setup.prepare_native_gh(RecordingUI()))
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+                self.assertTrue(setup.prepare_native_gh(None, verify_only=True))
                 hosts.chmod(0o644)
                 self.assertFalse(setup.prepare_native_gh(RecordingUI()))
                 self.assertEqual(hosts.stat().st_mode & 0o777, 0o644)
@@ -581,3 +591,184 @@ class ProductionAdministration(unittest.TestCase):
         admin.monitor()
         self.assertEqual(admin.query.call_args_list[0].args, ("jobs",))
         self.assertEqual(admin.query.call_args_list[1].args, ("jobs", "--job", job["job_id"]))
+
+
+class CleanInstallRegressions(unittest.TestCase):
+    def test_gh_custom_xdg_path_and_symlink_refusal(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder) / "home"
+            home.mkdir(mode=0o700)
+            custom = Path(folder) / "xdg"
+            with patch.object(Path, "home", return_value=home), patch.dict(os.environ, {
+                    "XDG_CONFIG_HOME": str(custom), "GH_CONFIG_DIR": ""}):
+                self.assertFalse(setup.prepare_native_gh(None, verify_only=True))
+                self.assertFalse(custom.exists())
+                self.assertTrue(setup.prepare_native_gh(RecordingUI()))
+                directory = custom / "gh"
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+                directory.rmdir()
+                other = home / "other"
+                other.mkdir(mode=0o755)
+                directory.symlink_to(other, target_is_directory=True)
+                self.assertFalse(setup.prepare_native_gh(RecordingUI()))
+                self.assertEqual(other.stat().st_mode & 0o777, 0o755)
+
+    def test_github_prepared_before_auth_and_verify_is_read_only(self):
+        provider = setup.NATIVE["GitHub CLI"]
+        order = []
+        def run(args):
+            order.append(tuple(args))
+            return 0, ""
+        def prepare(*args, **kwargs):
+            order.append(("prepare", kwargs.get("verify_only", False)))
+            return True
+        with patch.object(setup, "prepare_native_gh", side_effect=prepare), \
+                patch.object(setup, "github_https_ready", return_value=True):
+            self.assertTrue(setup.native_setup("GitHub CLI", provider, RecordingUI(), root=ROOT,
+                            run=run, launch=lambda _: self.fail("Unexpected login"), which=lambda _: "/usr/bin/gh"))
+            self.assertLess(order.index(("prepare", False)), order.index(provider["verify"]))
+            order.clear()
+            self.assertTrue(setup.native_verify("GitHub CLI", provider, RecordingUI(), root=ROOT, run=run))
+            self.assertEqual(order[0], ("prepare", True))
+
+    def test_infisical_machine_private_native_inputs_and_child_only_environment(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
+            values = dict(zip(setup.INFISICAL_MACHINE_KEYS, ("https://eu.infisical.com",
+                          "fixture-id", "fixture-secret")))
+            ui = RecordingUI()
+            ui.menu = Mock(side_effect=["machine", "https://eu.infisical.com"])
+            ui.entry = Mock(side_effect=["fixture-id", "fixture-secret"])
+            before = dict(os.environ)
+            with patch.object(setup.subprocess, "run", return_value=Mock(returncode=0)) as run:
+                self.assertEqual(setup.configure_infisical(ui, ROOT, Mock()), "machine")
+            call = run.call_args
+            self.assertNotIn("fixture-secret", str(call.args))
+            self.assertEqual(call.kwargs["env"]["INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET"], "fixture-secret")
+            self.assertEqual(call.kwargs["stdout"], subprocess.DEVNULL)
+            self.assertEqual(call.kwargs["stderr"], subprocess.DEVNULL)
+            self.assertEqual(dict(os.environ), before)
+            self.assertEqual(setup.read_infisical_machine(), values)
+            self.assertEqual(setup.infisical_machine_path().stat().st_mode & 0o777, 0o600)
+            self.assertNotIn("fixture-secret", str(ui.shown))
+            ui.menu = Mock(side_effect=["machine", "https://app.infisical.com"])
+            ui.entry = Mock(side_effect=["other", "other-secret"])
+            with patch.object(setup, "infisical_machine_login", return_value=False):
+                self.assertIsNone(setup.configure_infisical(ui, ROOT, Mock()))
+            self.assertEqual(setup.read_infisical_machine(), values)
+            ui.menu = Mock(return_value="machine")
+            self.assertTrue(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT))
+            self.assertIsNone(setup.read_infisical_machine())
+
+    def test_infisical_browser_login_is_not_forced_interactive(self):
+        ui = RecordingUI()
+        ui.menu = Mock(return_value="browser")
+        launch = Mock(return_value=0)
+        self.assertEqual(setup.configure_infisical(ui, ROOT, launch), "user")
+        launch.assert_called_once_with(["infisical", "login"])
+        ui.menu.return_value = "interactive"
+        self.assertEqual(setup.configure_infisical(ui, ROOT, launch), "user")
+        launch.assert_called_with(["infisical", "login", "-i"])
+        self.assertFalse(setup.infisical_user_verified(lambda _: (0, json.dumps({"sessions": [
+            {"principalType": "user", "status": "authenticated", "verification": {"state": "unknown"}}]}))))
+        for bad in ("http://example.com", "https://user:password@example.com", "https://example.com/api"):
+            self.assertIsNone(setup.infisical_domain(bad))
+
+    def test_native_menu_separates_intents(self):
+        ui = Mock()
+        ui.menu.side_effect = ["configure", "repair", "verify", "disconnect", "back"]
+        admin = tui.Administration(selector, setup, ui=ui)
+        with patch.object(setup, "native_detect", return_value="Instalado"), \
+                patch.object(setup, "native_session_state", return_value="Sesión verificada"), \
+                patch.object(setup, "native_setup", return_value=True) as configure, \
+                patch.object(setup, "native_verify") as verify, patch.object(setup, "native_disconnect") as disconnect:
+            admin.native("Codex")
+        self.assertEqual([call.kwargs["edit"] for call in configure.call_args_list], [False, True])
+        self.assertEqual([label for _, label in ui.menu.call_args.args[1]],
+                         ["Configurar", "Reparar/reconectar", "Verificar", "Desconectar", "Volver"])
+        verify.assert_called_once()
+        disconnect.assert_called_once()
+
+    @unittest.skipIf(os.getuid() == 0, "Native operator required")
+    def test_host_and_network_diagnostics_without_instance_or_wheel(self):
+        with tempfile.TemporaryDirectory() as folder:
+            missing = Path(folder) / "absent"
+            for section in ("host", "runtime", "service", "network"):
+                result = setup.bridge_local_diagnostics(ROOT, missing, section)
+                self.assertEqual(result["scope"], "local")
+                self.assertEqual(result["status"], "observed", section)
+            jobs = setup.bridge_local_diagnostics(ROOT, missing, "jobs")
+            self.assertEqual(jobs["reason"], "reviewed_runtime_required")
+            self.assertFalse(missing.exists())
+
+
+    def test_github_configure_repairs_without_permission_instruction_or_extra_confirmation(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
+            directory = Path(folder) / "gh"
+            directory.mkdir(mode=0o700)
+            (directory / "hosts.yml").touch(mode=0o600)
+            directory.chmod(0o777)
+            ui = RecordingUI(False)
+            with patch.dict(os.environ, {"GH_CONFIG_DIR": str(directory)}), \
+                    patch.object(setup, "github_https_ready", return_value=True):
+                self.assertTrue(setup.native_setup("GitHub CLI", setup.NATIVE["GitHub CLI"],
+                    ui, root=ROOT, run=lambda _: (0, ""), which=lambda _: "/usr/bin/gh",
+                    launch=lambda _: self.fail("Existing session must not be replaced")))
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+
+    def test_github_rejects_git_directory_and_unsafe_config_file(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
+            home = Path(folder)
+            repo = home / "repo"
+            (repo / ".git").mkdir(parents=True)
+            directory = repo / "gh"
+            with patch.dict(os.environ, {"GH_CONFIG_DIR": str(directory)}):
+                self.assertFalse(setup.prepare_native_gh(RecordingUI(), approved=True))
+                self.assertFalse(directory.exists())
+            directory = home / "gh"
+            directory.mkdir(mode=0o700)
+            outside = home / "other.yml"
+            outside.touch(mode=0o600)
+            (directory / "config.yml").symlink_to(outside)
+            with patch.dict(os.environ, {"GH_CONFIG_DIR": str(directory)}):
+                self.assertFalse(setup.prepare_native_gh(RecordingUI(), approved=True))
+            self.assertEqual(outside.stat().st_mode & 0o777, 0o600)
+
+    def test_infisical_configuration_can_add_machine_with_existing_user(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
+            ui = RecordingUI()
+            ui.menu = Mock(side_effect=["machine", "https://eu.infisical.com"])
+            ui.entry = Mock(side_effect=["fixture-id", "fixture-secret"])
+            with patch.object(setup, "infisical_machine_login", return_value=True), \
+                    patch.object(setup, "infisical_user_verified", return_value=True):
+                self.assertTrue(setup.native_setup("Infisical", setup.NATIVE["Infisical"],
+                    ui, root=ROOT, run=lambda _: (0, ""), which=lambda _: "/usr/bin/infisical",
+                    launch=lambda _: self.fail("User session must not be replaced")))
+            self.assertIsNotNone(setup.private_infisical_machine())
+
+    def test_infisical_malformed_private_inputs_do_not_block_user_or_repair(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
+            path = setup.infisical_machine_path()
+            path.parent.mkdir(parents=True, mode=0o700)
+            path.touch(mode=0o600)
+            path.write_text("malformed\n")
+            ui = RecordingUI()
+            with patch.object(setup, "infisical_user_verified", return_value=True):
+                self.assertTrue(setup.native_verify("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT))
+            self.assertIn("configuración local no verificable", str(ui.shown))
+            ui.menu = Mock(side_effect=["machine", "https://eu.infisical.com"])
+            ui.entry = Mock(side_effect=["fixture-id", "fixture-secret"])
+            with patch.object(setup, "infisical_machine_login", return_value=True):
+                self.assertEqual(setup.configure_infisical(ui, ROOT, Mock(), reuse=True), "machine")
+            self.assertEqual(setup.read_infisical_machine()["INFISICAL_DOMAIN"], "https://eu.infisical.com")
+            path.chmod(0o644)
+            ui.menu = Mock(return_value="machine")
+            self.assertFalse(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT))
+            self.assertTrue(path.exists())
+
+    def test_diagnostics_display_native_states_without_json_dump(self):
+        self.assertEqual(tui.state_row("Servicio local", "failed"), "× Servicio local · Error")
+        lines = tui.Administration.diagnostic_lines({"active": "failed", "supervisor": {
+            "last_startup_stage": "tls", "last_bridge_exit": {"phase": "startup", "code": 2}}})
+        self.assertIn("Estado del servicio: Error", lines)
+        self.assertIn("  Última fase de fallo: tls", lines)
+        self.assertIn("    code: 2", lines)

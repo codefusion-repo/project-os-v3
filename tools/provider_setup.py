@@ -5,12 +5,14 @@ import os
 import platform
 import re
 import shutil
+import shlex
 import stat
 import subprocess
 import sys
 import tempfile
 import unicodedata
 import urllib.request
+from urllib.parse import urlsplit
 import zipfile
 from pathlib import Path
 
@@ -19,7 +21,17 @@ ORIGIN = "https://github.com/codefusion-repo/project-os-v3.git"
 
 
 def native_environment(args):
-    if Path(args[0]).name != "gh":
+    tool = Path(args[0]).name
+    if tool == "infisical":
+        # TUI chooses a native session explicitly; ambient tokens/passwords
+        # must not silently select a different account or domain.
+        excluded = {"INFISICAL_TOKEN", "INFISICAL_UNIVERSAL_AUTH_ACCESS_TOKEN",
+                    "INFISICAL_UNIVERSAL_AUTH_CLIENT_ID",
+                    "INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET", "INFISICAL_EMAIL",
+                    "INFISICAL_PASSWORD", "INFISICAL_DOMAIN", "INFISICAL_API_URL",
+                    "INFISICAL_PROFILE", "INFISICAL_LOG_LEVEL"}
+        return {key: value for key, value in os.environ.items() if key not in excluded}
+    if tool != "gh":
         return None
     # Native gh configuration, not inherited token overrides or debug output.
     return {key: value for key, value in os.environ.items() if key not in {
@@ -141,7 +153,7 @@ NATIVE = {
     "Vercel": {"tool": "vercel", "verify": ("vercel", "whoami"),
                "login": ("vercel", "login"), "logout": ("vercel", "logout"), "package": "vercel@68.0.0", "node_min": 20},
     "Infisical": {"tool": "infisical", "verify": ("infisical", "login", "status"),
-                  "login": ("infisical", "login", "-i"), "logout": ("infisical", "logout"),
+                  "login": ("infisical", "login"), "logout": ("infisical", "logout"),
                   "package": "@infisical/cli@0.45.15", "node_min": 18},
     "ADB": {"tool": "adb", "install": ("sudo", "apt-get", "install", "adb"),
             "help": "Inicia únicamente el emulador autorizado en Windows y utiliza el transporte ya configurado. La detección no concede acceso."},
@@ -204,54 +216,284 @@ def owned_directory(path, *, create=False, private=False):
 
 
 def prepare_native_gh(ui, *, verify_only=False, approved=False):
-    """Protege la configuración nativa sin leer ni copiar credenciales."""
+    """Prepare only the effective gh directory, through trusted descriptors."""
     home = Path.home()
     directory = Path(os.environ.get("GH_CONFIG_DIR") or
                      (Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config")) / "gh"))
+    descriptors = []
     try:
-        if not directory.is_absolute() or directory.resolve() != directory:
-            raise PermissionError()
-        inside = directory.is_relative_to(home) and directory != home
-        if not inside and not directory.exists():
-            raise PermissionError()
-        if not directory.exists():
+        if (not directory.is_absolute() or ".." in directory.parts
+                or directory == home or directory in home.parents
+                or any(os.path.lexists(parent / ".git") for parent in (directory, *directory.parents))):
+            raise PermissionError("Unsafe gh configuration directory")
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        uid = os.getuid()
+        descriptors.append(os.open(directory.anchor, flags))
+        parts = directory.parts[1:]
+        for index, part in enumerate(parts):
+            parent = descriptors[-1]
+            final = index == len(parts) - 1
+            try:
+                fd = os.open(part, flags, dir_fd=parent)
+            except FileNotFoundError:
+                if verify_only or os.fstat(parent).st_uid != uid:
+                    return False
+                if not approved:
+                    if not ui.confirm("Preparar sesión GitHub", [
+                            "Project OS crea el directorio nativo de gh con permisos privados (0700).",
+                            "No crea otra sesión ni almacén de tokens."]):
+                        return False
+                    approved = True
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=parent)
+                except FileExistsError:
+                    pass
+                fd = os.open(part, flags, dir_fd=parent)
+            descriptors.append(fd)
+            info = os.fstat(fd)
+            if final:
+                if info.st_uid != uid:
+                    raise PermissionError("Foreign gh configuration directory")
+            elif (info.st_uid not in (0, uid)
+                  or (info.st_mode & 0o022 and not
+                      (info.st_uid == 0 and info.st_mode & stat.S_ISVTX))):
+                raise PermissionError("Unsafe gh configuration parent")
+        fd = descriptors[-1]
+        # Check path identity before changing a directory, not just its name.
+        for index, part in enumerate(parts):
+            named = os.stat(part, dir_fd=descriptors[index], follow_symlinks=False)
+            opened = os.fstat(descriptors[index + 1])
+            if (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino):
+                raise PermissionError("gh configuration directory changed")
+        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
             if verify_only:
                 return False
-            if not approved and not ui.confirm("Preparar sesión GitHub", [
-                    "Crea el directorio de configuración nativo de gh con permisos privados (0700).",
-                    "No crea otra sesión ni almacén de tokens."]):
+            if not approved and not ui.confirm("Proteger sesión GitHub", [
+                    "Project OS restringe el directorio nativo de gh a su propietario (0700).",
+                    "No cambia credenciales ni permisos de otros archivos."]):
                 return False
-            if not owned_directory(directory, create=True, private=True):
-                raise PermissionError()
-        if inside and not owned_directory(directory):
-            raise PermissionError()
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            info = os.fstat(fd)
-            if info.st_uid != os.getuid() or info.st_mode & 0o022:
-                raise PermissionError()
-            if info.st_mode & 0o077:
-                if verify_only or not inside or (not approved and not ui.confirm("Proteger sesión GitHub", [
-                        "Restringe el directorio nativo de gh a su propietario (0700).",
-                        "No cambia credenciales, cuentas ni archivos de otros proveedores."])):
-                    return False
-                os.fchmod(fd, 0o700)
+            os.fchmod(fd, 0o700)
+        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
+            raise PermissionError("gh configuration mode unconfirmed")
+        # Existing entries could have been planted while this directory was
+        # writable. Refuse unsafe credential or CLI configuration files.
+        for filename, forbidden in (("config.yml", 0o022), ("hosts.yml", 0o077)):
             try:
-                hosts = os.stat("hosts.yml", dir_fd=fd, follow_symlinks=False)
+                info = os.stat(filename, dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError:
-                return not verify_only  # Before login, gh will create it.
-            if (not stat.S_ISREG(hosts.st_mode) or hosts.st_uid != os.getuid()
-                    or hosts.st_nlink != 1 or hosts.st_mode & 0o077):
-                raise PermissionError()
-            return True
-        finally:
-            os.close(fd)
+                if filename == "hosts.yml":
+                    return not verify_only
+                continue
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
+                    or info.st_nlink != 1 or info.st_mode & forbidden):
+                raise PermissionError("Unsafe gh configuration file")
+        return True
     except (OSError, ValueError):
-        ui.show("Git y GitHub", [
-            "Configuración nativa no privada o no verificable.",
-            "Revisa GH_CONFIG_DIR/XDG_CONFIG_HOME y permisos del directorio (0700) y hosts.yml (0600).",
-            "No se copiaron ni reemplazaron credenciales."])
+        if ui is not None:
+            ui.show("Git y GitHub", [
+                "Project OS no pudo preparar la configuración nativa de forma segura.",
+                "Comprueba GH_CONFIG_DIR/XDG_CONFIG_HOME: directorio propio fuera de Git, hosts.yml privado y config.yml seguro.",
+                "No se copiaron ni reemplazaron credenciales."])
         return False
+    finally:
+        for fd in reversed(descriptors):
+            os.close(fd)
+
+
+INFISICAL_MACHINE_KEYS = ("INFISICAL_DOMAIN", "INFISICAL_UNIVERSAL_AUTH_CLIENT_ID",
+                          "INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET")
+
+
+def infisical_machine_path():
+    # One private file of native CLI environment inputs, not a token cache,
+    # provider policy, service, or per-project binding.
+    return Path.home() / ".config/project-os/infisical-machine.env"
+
+
+def infisical_domain(value):
+    try:
+        parts = urlsplit(value)
+        if (parts.scheme != "https" or not parts.hostname or parts.username
+                or parts.password or parts.query or parts.fragment
+                or parts.path not in ("", "/") or any(c.isspace() for c in value)):
+            return None
+        if parts.port is not None and not 0 < parts.port <= 65535:
+            return None
+        return "https://" + parts.netloc
+    except ValueError:
+        return None
+
+
+def infisical_credential(value):
+    return bool(value and len(value) <= 2048 and value.isascii()
+                and all(32 < ord(c) < 127 for c in value))
+
+
+def private_infisical_machine():
+    """Return a safe existing path, without reading credentials."""
+    path = infisical_machine_path()
+    if not os.path.lexists(path):
+        return None
+    if not owned_directory(path.parent) or any(os.path.lexists(p / ".git") for p in path.parents):
+        raise PermissionError("Unsafe Infisical configuration directory")
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 16384):
+        raise PermissionError("Unsafe Infisical configuration file")
+    return path
+
+
+def read_infisical_machine():
+    path = private_infisical_machine()
+    if path is None:
+        return None
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 16384):
+            raise PermissionError("Unsafe Infisical configuration file")
+        raw = stream.read(16385)
+    if len(raw) > 16384:
+        raise ValueError("Invalid Infisical configuration")
+    values = {}
+    for line in raw.decode("utf-8").splitlines():
+        fields = shlex.split(line)
+        if len(fields) != 1:
+            raise ValueError("Invalid Infisical configuration")
+        key, sep, value = fields[0].partition("=")
+        if not sep or key not in INFISICAL_MACHINE_KEYS or key in values:
+            raise ValueError("Invalid Infisical configuration")
+        values[key] = value
+    if (set(values) != set(INFISICAL_MACHINE_KEYS)
+            or infisical_domain(values["INFISICAL_DOMAIN"]) != values["INFISICAL_DOMAIN"]
+            or not all(infisical_credential(values[key]) for key in INFISICAL_MACHINE_KEYS[1:])):
+        raise ValueError("Invalid Infisical configuration")
+    return values
+
+
+def save_infisical_machine(values):
+    path = infisical_machine_path()
+    if any(os.path.lexists(p / ".git") for p in path.parents):
+        raise PermissionError("Infisical configuration must be outside Git")
+    if not owned_directory(path.parent, create=True):
+        raise PermissionError("Unsafe Infisical configuration directory")
+    private_infisical_machine()  # Refuse unsafe metadata; explicit repair may replace malformed contents.
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     prefix=".infisical-", delete=False) as stream:
+        candidate = Path(stream.name)
+        try:
+            for key in INFISICAL_MACHINE_KEYS:
+                stream.write(key + "=" + shlex.quote(values[key]) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(candidate, path)
+        finally:
+            candidate.unlink(missing_ok=True)
+
+
+def infisical_machine_login(values, root):
+    args = ["infisical", "login", "--method=universal-auth", "--silent", "--plain",
+            "--domain", values["INFISICAL_DOMAIN"]]
+    # The pinned CLI returns an access token on stdout. Never expose or save
+    # that output. Credentials are scoped to this one subprocess.
+    env = {**native_environment(args), **values}
+    try:
+        result = subprocess.run(args, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=30, check=False)
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def infisical_user_verified(run):
+    code, output = run(["infisical", "login", "status", "--json"])
+    try:
+        sessions = json.loads(output)["sessions"]
+        return code == 0 and any(
+            item.get("principalType") == "user"
+            and item.get("status") == "authenticated"
+            and item.get("verification", {}).get("state") == "verified"
+            for item in sessions)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def configure_infisical(ui, root, launch, *, run=None, reuse=False):
+    method = ui.menu("Autenticación Infisical", [
+        ("browser", "Usuario — Navegador / SSO (incluye cuentas sociales)"),
+        ("machine", "Machine Identity — Universal Auth"),
+        ("interactive", "Usuario — Credenciales en la CLI"), ("back", "Volver")])
+    if method in (None, "back"):
+        return None
+    if method != "machine":
+        if reuse and run is not None and infisical_user_verified(run):
+            return "user"
+        if not ui.confirm("Autenticar usuario Infisical", [
+                "Completa el consentimiento en la CLI o navegador oficial.",
+                "La sesión de usuario puede cambiar; la Machine Identity no se reemplaza."]):
+            return None
+        if launch(["infisical", "login"] + (["-i"] if method == "interactive" else [])):
+            ui.show("Infisical", ["Autenticación de usuario interrumpida o fallida."])
+            return None
+        return "user"
+    try:
+        private_infisical_machine()
+        if reuse:
+            try:
+                values = read_infisical_machine()
+            except ValueError:
+                values = None  # An explicitly confirmed setup can replace malformed private inputs.
+            if values is not None and infisical_machine_login(values, root):
+                ui.show("Infisical", ["Machine Identity existente verificada; no se modificó."])
+                return "machine"
+    except OSError:
+        ui.show("Infisical", ["La configuración local de Machine Identity no es segura. No se reemplazó."])
+        return None
+    region = ui.menu("Instancia Infisical", [
+        ("https://app.infisical.com", "Cloud US"),
+        ("https://eu.infisical.com", "Cloud EU"),
+        ("custom", "Instancia propia HTTPS"), ("back", "Volver")])
+    if region in (None, "back"):
+        return None
+    domain = infisical_domain(ui.entry("URL HTTPS de la instancia") if region == "custom" else region)
+    if not domain:
+        ui.show("Infisical", ["URL HTTPS inválida; no se enviaron credenciales."])
+        return None
+    client_id = ui.entry("Universal Auth Client ID (vacío cancela)", secret=True)
+    secret = ui.entry("Universal Auth Client Secret (vacío cancela)", secret=True)
+    if not all(infisical_credential(value) for value in (client_id, secret)):
+        ui.show("Infisical", ["Credenciales incompletas o inválidas; no se guardaron cambios."])
+        return None
+    values = dict(zip(INFISICAL_MACHINE_KEYS, (domain, client_id, secret)))
+    if not ui.confirm("Configurar Machine Identity", [
+            "La CLI autenticará la identidad en " + domain + ".",
+            "Si funciona, Project OS guardará únicamente los inputs nativos en un archivo 0600 del usuario.",
+            "No se guarda un token ni se alteran las sesiones de usuario o el entorno global."]):
+        return None
+    if not infisical_machine_login(values, root):
+        ui.show("Infisical", ["Universal Auth no confirmado. Revisa dominio y credenciales; se conserva la configuración anterior."])
+        return None
+    save_infisical_machine(values)
+    ui.show("Infisical", ["Machine Identity autenticada. La CLI puede renovar el acceso cuando lo necesite.",
+                         "Consulta el uso nativo en local-bridge/WSL-VALIDATION.md."])
+    return "machine"
+
+
+def native_session_state(name, provider):
+    if name == "ADB":
+        return "Consulta los dispositivos con Verificar."
+    if name == "GitHub CLI" and not prepare_native_gh(None, verify_only=True):
+        return "Configuración privada o sesión pendiente"
+    if name == "Infisical":
+        user = "Usuario verificado" if infisical_user_verified(probe) else "Usuario no confirmado"
+        try:
+            machine = "Machine Identity guardada" if private_infisical_machine() else "Machine Identity sin configurar"
+        except OSError:
+            machine = "Machine Identity no verificable"
+        return user + " · " + machine
+    return "Sesión verificada" if probe(list(provider["verify"]))[0] == 0 else "Sesión no confirmada"
 
 
 def provider_directory():
@@ -548,6 +790,22 @@ def native_verify(name, provider, ui, *, root, run=None, which=None):
                        "Sin autorización: " + str(states.count("unauthorized"))]
                 if not rc else ["Consulta ADB fallida."])
         return rc == 0 and "device" in states
+    if name == "GitHub CLI" and not prepare_native_gh(ui, verify_only=True):
+        ui.show(name, ["Configuración privada o sesión pendiente. Usa Configurar o Reparar/reconectar."])
+        return False
+    if name == "Infisical":
+        user_ok = infisical_user_verified(run)
+        try:
+            values = read_infisical_machine()
+        except (OSError, ValueError):
+            ui.show(name, ["Usuario: " + ("verificado" if user_ok else "no confirmado"),
+                           "Machine Identity: configuración local no verificable."])
+            return user_ok
+        machine_ok = values is not None and infisical_machine_login(values, root)
+        ui.show(name, ["Usuario: " + ("verificado" if user_ok else "no confirmado"),
+                       "Machine Identity: " + ("verificada" if machine_ok else
+                                                "no confirmada" if values else "sin configurar")])
+        return user_ok or machine_ok
     ok = run(list(provider["verify"]))[0] == 0
     ui.show(name, ["Autenticación verificada. El acceso depende del recurso nativo." if ok else
                    "No se confirmó la sesión. Edita la configuración y revisa la conectividad."])
@@ -567,6 +825,26 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
             return False
         ui.show(name, ["ADB confirmó la desconexión TCP."])
         return True
+    if name == "Infisical" and os.path.lexists(infisical_machine_path()):
+        method = ui.menu("Desconectar Infisical", [
+            ("machine", "Retirar Machine Identity local"), ("user", "Cerrar sesión de usuario"),
+            ("back", "Volver")])
+        if method in (None, "back"):
+            return False
+        if method == "machine":
+            if not ui.confirm("Retirar Machine Identity", [
+                    "Elimina los inputs de Universal Auth guardados por Project OS.",
+                    "No revoca las credenciales en el proveedor ni cierra la sesión de usuario."]):
+                return False
+            try:
+                path = private_infisical_machine()
+                if path is not None:
+                    path.unlink()
+            except OSError:
+                ui.show(name, ["Configuración Machine Identity insegura o no retirada; no se confirmó la desconexión."])
+                return False
+            ui.show(name, ["Configuración Machine Identity retirada. Revocación remota no realizada."])
+            return True
     command = provider.get("logout")
     if not command:
         return False
@@ -643,6 +921,20 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
             if launch(["adb", "connect", endpoint]):
                 return False
         return native_verify(name, provider, ui, root=root, run=run, which=which)
+    # Prepare before reading/authenticating the native session. A selected
+    # setup/repair can create or tighten the directory; Verify never does.
+    if name == "GitHub CLI" and not prepare_native_gh(ui, approved=True):
+        return False
+    if name == "Infisical":
+        method = configure_infisical(ui, root, launch, run=run, reuse=not edit)
+        if method == "machine":
+            return True
+        if method is None:
+            return False
+        ok = infisical_user_verified(run)
+        ui.show(name, ["Autenticación verificada. El acceso depende del recurso nativo." if ok else
+                       "No se confirmó la sesión de usuario. Revisa la conectividad o reconecta."])
+        return ok
     verify = list(provider["verify"])
     initially_authenticated = run(verify)[0] == 0
     if reconnect is None:
@@ -653,19 +945,19 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
                           ["Completa el consentimiento en la CLI o navegador oficial.",
                            "La sesión nativa puede cambiar; el proveedor puede no conservarla si falla el proceso.",
                            "No se garantiza rollback de la sesión nativa. Verifica el resultado antes de operar.",
-                           *(["Git HTTPS reutilizará esta sesión y configurará su helper global; prepara o restringe el directorio gh del propietario a 0700 si hace falta."] if name == "GitHub CLI" else [])]):
+                           *(["Git HTTPS reutilizará esta sesión y configurará su helper global. Project OS prepara los permisos del directorio nativo."] if name == "GitHub CLI" else [])]):
             return
         if edit and run([*(provider["login"][:3] if name == "GitHub CLI" else provider["login"]), "--help"])[0]:
             ui.show(name, ["La versión instalada no confirma el flujo de reconexión."])
             return False
-        if name == "GitHub CLI" and not prepare_native_gh(ui, approved=True):
-            return False
         if launch(list(provider["login"])):
             ui.show(name, ["Autenticación interrumpida o fallida."])
             return
+        if name == "GitHub CLI" and not prepare_native_gh(ui, approved=True):
+            return False
     authenticated = run(verify)[0] == 0 if needs_login else initially_authenticated
     if authenticated:
-        if name == "GitHub CLI" and not prepare_native_gh(ui, verify_only=needs_login):
+        if name == "GitHub CLI" and not prepare_native_gh(ui, verify_only=True):
             return False
         if name == "GitHub CLI" and (needs_login or not github_https_ready(run, which)):
             if not needs_login and not ui.confirm("Configurar acceso Git HTTPS", [
@@ -757,3 +1049,16 @@ def bridge_local(root, instance, *args, run=probe):
         return rc, result if isinstance(result, dict) else {}
     except ValueError:
         return rc, {}
+
+
+def bridge_local_diagnostics(root, instance, section, *, run=probe):
+    bootstrap = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+                 "runpy.run_module('project_os_bridge.diagnostics', run_name='__main__')")
+    rc, output = run([sys.executable, "-I", "-B", "-c", bootstrap,
+                      str(root / "local-bridge/src"), "--root", str(instance),
+                      "--local-only", "--section", section], timeout=15)
+    try:
+        result = json.loads(output)
+        return result[0] if not rc and isinstance(result, list) and len(result) == 1 else None
+    except ValueError:
+        return None

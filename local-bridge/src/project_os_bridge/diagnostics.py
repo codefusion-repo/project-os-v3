@@ -18,10 +18,9 @@ import time
 from pathlib import Path
 from typing import Literal, get_args
 
-from .lifecycle import UNIT, prepared_unit, snapshot, systemctl
+from .lifecycle import UNIT, prepared_unit, snapshot, systemctl, unit_path
 from .readiness import read_metadata, verify_metadata
-from .workos_auth import load_config, private_directory, private_file
-from .security import MAX_AUDIT_BYTES
+from .private_paths import private_directory, private_file
 from .core import STATES
 
 Section = Literal["host", "security", "runtime", "service", "network", "jobs", "audit"]
@@ -136,6 +135,11 @@ def codex_process_observations(proc=Path("/proc"), *, uid=None, local_identities
 _SUPERVISOR_PATTERNS = (
     (r"BRIDGE_EXIT phase=(startup|running) code=(-?[0-9]{1,3})", "bridge_exit"),
     (r"BRIDGE_TLS_READINESS_TIMEOUT", "tls_timeout"),
+    (r"BRIDGE_STARTUP_FAILURE stage=(configuration|receipt|tls|oauth|worker)", "bridge_startup_stage"),
+    (r"BRIDGE_STARTUP_CONFIGURATION_ERROR", "bridge_configuration_error"),
+    (r"BRIDGE_LOCAL_PORT_UNAVAILABLE", "bridge_port_unavailable"),
+    (r"BRIDGE_START_FAILED errno=([0-9]{1,5}|None)", "bridge_start_failed"),
+    (r"BRIDGE_DIAGNOSTIC_UNAVAILABLE", "bridge_diagnostic_unavailable"),
     (r"TUNNEL_EXIT code=(-?[0-9]{1,3}); bridge retained", "tunnel_exit"),
     (r"TUNNEL_START_FAILED errno=([0-9]{1,5}|None); bridge retained", "tunnel_start_failed"),
     (r"BRIDGE_RECOVERY attempt=([12])", "bridge_recovery"),
@@ -157,13 +161,21 @@ def supervisor_observations():
         return {"status": "unavailable_or_no_events"}
     counts = Counter()
     last = None
+    details = {}
     for line in result.stdout.decode("utf-8").splitlines():
         for pattern, kind in _SUPERVISOR_PATTERNS:
-            if re.fullmatch(pattern, line):
+            match = re.fullmatch(pattern, line)
+            if match:
                 counts[kind] += 1
                 last = kind
+                if kind == "bridge_startup_stage":
+                    details["last_startup_stage"] = match[1]
+                elif kind == "bridge_exit":
+                    details["last_bridge_exit"] = {"phase": match[1], "code": int(match[2])}
+                elif kind == "tunnel_exit":
+                    details["last_tunnel_exit_code"] = int(match[1])
                 break
-    return {"status": "observed", "counts": dict(counts), "last_event": last,
+    return {"status": "observed", "counts": dict(counts), "last_event": last, **details,
             "scope": "current_boot_last_30_matching_events", "remote_readiness": "not_assessed"}
 
 
@@ -193,13 +205,14 @@ def numeric_version(value):
 
 class Diagnostics:
     def __init__(self, verifier, root, *, tls_context=None):
-        private_directory(root)
-        if verifier.state_dir != root / "state":
-            raise ValueError("Instance identity mismatch")
-        private_directory(verifier.state_dir)
+        if verifier is not None:
+            private_directory(root)
+            if verifier.state_dir != root / "state":
+                raise ValueError("Instance identity mismatch")
+            private_directory(verifier.state_dir)
         self.verifier = verifier
         self.root = root
-        self.state = verifier.state_dir
+        self.state = verifier.state_dir if verifier is not None else None
         self.context = tls_context
 
     def host(self):
@@ -217,7 +230,12 @@ class Diagnostics:
         result = {}
         for kind in ("subuid", "subgid"):
             entries = []
-            for line in bounded_text(Path("/etc") / kind, 65536).splitlines():
+            try:
+                raw = bounded_text(Path("/etc") / kind, 65536)
+            except FileNotFoundError:
+                result[kind] = {"status": "not_available"}
+                continue
+            for line in raw.splitlines():
                 if not line or line.startswith("#"):
                     continue
                 owner, start, count = line.split(":")
@@ -250,8 +268,8 @@ class Diagnostics:
 
     def runtime(self):
         return {"python": ".".join(map(str, sys.version_info[:3])),
-                "bridge_version": numeric_version(version("project-os-local-bridge")),
-                "mcp_version": numeric_version(version("mcp")),
+                "bridge_version": numeric_version(version("project-os-local-bridge")) if self.verifier else "not_assessed",
+                "mcp_version": numeric_version(version("mcp")) if self.verifier else "not_assessed",
                 "sqlite_version": numeric_version(sqlite3.sqlite_version),
                 "dedicated_venv": sys.prefix != sys.base_prefix,
                 "native_tools_available": {name: shutil.which(name) is not None for name in
@@ -262,8 +280,14 @@ class Diagnostics:
 
     def service(self):
         # Reuse exact-unit validation; no lifecycle locks, mutations or raw status.
-        unit = prepared_unit(self.root)
-        result = snapshot(unit, lambda *args: systemctl(*args, timeout=3))
+        if self.verifier is None:
+            if not os.path.lexists(self.root / "service"):
+                return {"instance_service": "not_prepared", "unit_state": "not_assessed"}
+            unit = unit_path(self.root)
+            result = snapshot(unit, lambda *args: systemctl(*args, timeout=3), allow_reload=True)
+        else:
+            unit = prepared_unit(self.root)
+            result = snapshot(unit, lambda *args: systemctl(*args, timeout=3))
         if result["linked"]:
             try:
                 result["supervisor"] = supervisor_observations()
@@ -312,6 +336,7 @@ class Diagnostics:
                 "recovery_action": "reconcile_job_then_verify_effects" if unconfirmed else None}
 
     def audit(self):
+        from .security import MAX_AUDIT_BYTES
         private_directory(self.state)
         path = self.state / "security-audit.jsonl"
         if not os.path.lexists(path):
@@ -330,23 +355,31 @@ class Diagnostics:
         if section not in SECTIONS:
             raise ValueError("Unknown diagnostic section")
         stamp = datetime.now(timezone.utc).isoformat()
+        local = self.verifier is None
+        scope = {"scope": "local"} if local else {}
+        if local and section in ("jobs", "audit"):
+            return {"section": section, "observed_at": stamp, **scope,
+                    "status": "unavailable", "reason": "reviewed_runtime_required"}
         try:
-            private_directory(self.root)
-            private_directory(self.state)
+            if not local:
+                private_directory(self.root)
+                private_directory(self.state)
             # Dispatch only known internal methods; no caller-controlled paths.
             collectors = {"host": self.host, "security": self.security, "runtime": self.runtime,
                           "service": self.service, "network": self.network, "jobs": self.jobs, "audit": self.audit}
             data = collectors[section]()
         except Exception:
             # No exception messages, filenames, subprocess output or raw records.
-            return {"section": section, "observed_at": stamp, "status": "unavailable"}
-        return {"section": section, "observed_at": stamp, "status": "observed", "data": data}
+            return {"section": section, "observed_at": stamp, **scope, "status": "unavailable"}
+        return {"section": section, "observed_at": stamp, **scope, "status": "observed", "data": data}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--section", choices=(*SECTIONS, "all"), default="all")
+    parser.add_argument("--local-only", action="store_true",
+                        help="Observe the native host without OAuth or the reviewed runtime")
     parser.add_argument("--local-codex-identities", action="store_true",
                         help="Local operator only: show PID, parent and start ticks; no signals")
     args = parser.parse_args()
@@ -356,6 +389,12 @@ def main():
         if os.getuid() == 0:
             raise PermissionError("Unprivileged operator required")
         root = args.root
+        if args.local_only:
+            sections = SECTIONS if args.section == "all" else (args.section,)
+            diagnostics = Diagnostics(None, root)
+            print(json.dumps([diagnostics.collect(section) for section in sections], sort_keys=True))
+            return
+        from .workos_auth import load_config
         private_directory(root)
         verifier = load_config(root / "oauth.json", root / "state")
         ca = root / "service" / "ca.pem"

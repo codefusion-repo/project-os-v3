@@ -184,9 +184,12 @@ def main():
 
             if args.section not in SECTIONS:
                 parser.error("Unknown diagnostic section")
-            ca = root / "service" / "ca.pem"
-            private_file(ca)
-            context = ssl.create_default_context(cafile=str(ca))
+            context = None
+            if args.section == "network":
+                ca = root / "service" / "ca.pem"
+                if os.path.lexists(ca):
+                    private_file(ca)
+                    context = ssl.create_default_context(cafile=str(ca))
             result = Diagnostics(verifier, root, tls_context=context).collect(args.section)
         elif action == "update-info":
             try:

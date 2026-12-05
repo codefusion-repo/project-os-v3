@@ -31,6 +31,40 @@ class ServiceSetupTests(unittest.TestCase):
             prepare_service(root, tunnel, "synthetic-test-runtime-key")
         return root
 
+    @unittest.skipIf(os.getuid() == 0, "Requires unprivileged user")
+    def test_installed_supervisor_command_serves_real_tls_readiness(self):
+        import http.client
+        import subprocess
+        import time
+        from project_os_bridge.readiness import read_metadata, verify_metadata
+        if not (Path(sys.prefix) / ".project-os-bridge-install.json").is_file():
+            self.skipTest("Requires the actual installed wheel and receipt")
+        root = self.service_fixture()
+        bridge, _, env, _, context, verifier = commands(root)
+        self.assertNotIn("--port", bridge)
+        child = subprocess.Popen(bridge, env=env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline:
+                self.assertIsNone(child.poll(), "Installed Bridge exited before TLS readiness")
+                try:
+                    metadata = read_metadata(context)
+                    verify_metadata(metadata, verifier)
+                    break
+                except (OSError, RuntimeError, ValueError):
+                    time.sleep(0.2)
+            else:
+                self.fail("Installed Bridge did not reach TLS readiness")
+            connection = http.client.HTTPSConnection("127.0.0.1", 8765, timeout=3, context=context)
+            try:
+                connection.request("POST", "/mcp", body=b"{}", headers={"Content-Type": "application/json"})
+                self.assertEqual(connection.getresponse().status, 401)
+            finally:
+                connection.close()
+        finally:
+            stop_child(child, 30)
+
     @staticmethod
     def executable(path, body):
         path.parent.mkdir(parents=True, exist_ok=True)
