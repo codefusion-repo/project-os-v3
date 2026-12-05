@@ -290,7 +290,7 @@ class Administration:
         native_name = "GitHub CLI" if github else name
         while True:
             installed = self.providers.native_detect(provider)
-            options = [("configure", "Configurar"), ("repair", "Reparar/reconectar")]
+            options = [("configure", "Configurar"), ("repair", "Reconectar")]
             if github and shutil.which("git"):
                 options.append(("author", "Editar autor Git"))
             info = [state_row("Herramienta", installed)]
@@ -326,7 +326,7 @@ class Administration:
             state = "Estado local sin confirmar" if rc else (
                 "Sesión guardada" if json.loads(output)["configured"] else "Sin configurar")
             choice = self.ui.menu(name, [("configure", "Configurar"),
-                ("repair", "Reparar/reconectar"), ("verify", "Verificar"),
+                ("repair", "Reconectar"), ("verify", "Verificar"),
                 ("disconnect", "Desconectar"), ("back", "Volver")],
                 descriptions=[state_row("Estado local", state)])
             if choice in (None, "back"):
@@ -335,7 +335,7 @@ class Administration:
                     "Retira la sesión guardada de esta instalación. Los recursos permanecen en el proveedor."]):
                 continue
             if choice == "configure" and state == "Sesión guardada":
-                self.ui.show(name, ["La sesión ya está guardada. Usa Verificar o Reparar/reconectar."])
+                self.ui.show(name, ["La sesión ya está guardada. Usa Verificar o Reconectar."])
                 continue
             extra = []
             if choice == "repair":
@@ -363,60 +363,96 @@ class Administration:
     def bridge(self):
         while True:
             status = self.status()
-            if status.get("unavailable"):
-                reason = ("Comprueba el receipt del runtime y el checkout canónico."
-                          if status.get("reason") == "runtime_receipt_unverified" else
-                          "Comprueba la instancia privada y la unidad systemd de usuario.")
-                service = status.get("service")
-                info = [reason, "Unidad systemd: " + (service["active"] if service else "sin confirmar")]
-                if service and service["pending_job"]:
-                    info.append("Transición de systemd pendiente.")
-                if status.get("maintenance_state") not in (None, "idle"):
-                    info.append("Mantenimiento: " + status["maintenance_state"])
-                choice = self.ui.menu("Local Bridge", [("diagnose", "Verificar"),
-                                      ("disconnect", "Desconectar Browser"),
-                                      ("stop", "Detener servicio"), ("back", "Volver")], descriptions=info)
-                if choice in (None, "back"):
-                    return
-                if choice == "diagnose":
-                    self.diagnostics()
-                else:
-                    self.action("disconnect") if choice == "disconnect" else self.action("service", "stop")
-                continue
-            if status.get("prepared"):
-                connected = status.get("browser_enabled")
-                options = [("connect", "Conectar Browser"), ("diagnose", "Verificar")]
-                if connected or status.get("browser_marker"):
-                    options.append(("disconnect", "Desconectar Browser"))
-                options += [("stop", "Detener servicio"), ("restart", "Reparar/reconectar — Reiniciar servicio"),
-                            ("maintenance", ("Deshabilitar" if status["maintenance_enabled"] else "Habilitar")
-                             + " mantenimiento remoto del kit")]
-                info = [state_row("Servicio local", status["service"]["active"]), self.connection(status)]
-                if status.get("maintenance_state") not in (None, "idle", "SUCCEEDED", "BLOCKED"):
-                    info.append("Mantenimiento: " + status["maintenance_state"] + " · consulta Job Monitor.")
-                if status.get("unconfirmed_process_trees"):
-                    info.append("Limpieza de procesos pendiente · revisa Job Monitor y la unidad de usuario.")
+            service = status.get("service") or {}
+            unavailable = status.get("unavailable")
+            prepared = status.get("prepared")
+            maintenance = status.get("maintenance_state")
+            busy = maintenance not in (None, "idle", "SUCCEEDED", "BLOCKED")
+            options = []
+            info = [state_row("Servicio local", service.get("active", "Sin confirmar")),
+                    self.connection(status)]
+            if unavailable:
+                info.append("Comprueba el receipt del runtime y el checkout canónico."
+                            if status.get("reason") == "runtime_receipt_unverified" else
+                            "Comprueba la instancia privada y la unidad systemd de usuario.")
             else:
-                options, info = [("prepare", "Configurar — Preparar HTTPS y túnel"),
-                                 ("diagnose", "Verificar")], ["Instancia aún no preparada."]
+                options.append(("configure", "Configurar"))
+                if not prepared:
+                    info.append("Instancia aún no preparada.")
+            options.append(("diagnose", "Verificar"))
+            if prepared and not unavailable and not busy:
+                options.append(("reconnect", "Reconectar"))
+            # Withdrawal remains available even if the installed runtime cannot
+            # be trusted or the service/maintenance outcome is uncertain.
+            if unavailable or status.get("browser_marker") or status.get("browser_enabled") or (
+                    prepared and (service.get("active") != "inactive" or service.get("pending_job"))):
+                options.append(("disconnect", "Desconectar"))
+            if prepared and not unavailable:
+                options.append(("advanced", "Opciones avanzadas"))
+            if service.get("pending_job"):
+                info.append("Transición de systemd pendiente.")
+            if busy:
+                info.append("Mantenimiento: " + maintenance + " · consulta Job Monitor.")
+            if status.get("unconfirmed_process_trees"):
+                info.append("Limpieza de procesos pendiente · revisa Job Monitor y la unidad de usuario.")
             choice = self.ui.menu("Local Bridge", options + [("back", "Volver")], descriptions=info)
             if choice in (None, "back"):
                 return
-            if choice == "prepare":
-                self.prepare_bridge()
+            if choice == "configure":
+                if prepared:
+                    self.ui.show("Local Bridge", [
+                        "La instancia HTTPS y el túnel ya están configurados.",
+                        "Reconectar reutiliza esta configuración. No reemplaza la identidad ni los datos locales."])
+                else:
+                    self.prepare_bridge()
             elif choice == "diagnose":
                 self.diagnostics()
-            elif choice == "maintenance":
-                if self.ui.confirm("Cambiar acceso al mantenimiento remoto", [
-                        "La opción permite solicitar reemplazo del runtime de Project OS con revisión y CI verificados."]):
-                    self.action("maintenance-access", "disable" if status["maintenance_enabled"] else "enable")
-            elif choice == "connect":
-                if self.ui.confirm("Conectar Browser", [
-                        "Autoriza terminal remoto para la identidad de WorkOS configurada.",
-                        "Los comandos dispondrán del usuario y las sesiones nativas de este WSL."]):
-                    self.action("connect")
-            elif self.ui.confirm(choice, ["Puede interrumpir Jobs activos. Revisa los resultados en Job Monitor."]):
-                self.action(choice) if choice == "disconnect" else self.action("service", choice)
+            elif choice == "advanced":
+                self.bridge_advanced()
+            elif choice == "reconnect":
+                self.reconnect_bridge()
+            elif choice == "disconnect":
+                if self.ui.confirm("Desconectar", [
+                        "Retira el acceso de Browser y detiene el servicio local.",
+                        "Puede interrumpir Jobs activos. Conserva la configuración y el historial.",
+                        "Consulta Job Monitor para comprobar los resultados."]):
+                    self.action("service", "stop")
+
+    def reconnect_bridge(self):
+        if not self.ui.confirm("Reconectar", [
+                "Reutiliza la instancia HTTPS, el túnel y la identidad WorkOS configurados.",
+                "Si el servicio está activo, lo detiene y vuelve a iniciar; puede interrumpir Jobs.",
+                "Autoriza terminal remoto para esa identidad con los permisos del usuario WSL."]):
+            return False
+        # Re-read after consent; never start on top of a pending or unverified
+        # stop. Native admin holds its own lifecycle/maintenance guards.
+        status = self.status()
+        service = status.get("service") or {}
+        if (status.get("unavailable") or not status.get("prepared") or not service
+                or service.get("pending_job") or service.get("active") in ("activating", "deactivating")
+                or status.get("maintenance_state") not in (None, "idle", "SUCCEEDED", "BLOCKED")):
+            self.ui.show("Local Bridge", ["No se confirmó un estado apto para reconectar. Consulta Verificar."])
+            return False
+        if service.get("active") != "inactive" or status.get("browser_marker") or status.get("browser_enabled"):
+            if not self.action("service", "stop"):
+                return False
+        return self.action("connect")
+
+    def bridge_advanced(self):
+        while True:
+            status = self.status()
+            if not status.get("prepared") or status.get("unavailable"):
+                return
+            enabled = status.get("maintenance_enabled")
+            choice = self.ui.menu("Opciones avanzadas · Local Bridge", [
+                ("maintenance", ("Deshabilitar" if enabled else "Habilitar") + " mantenimiento remoto del kit"),
+                ("back", "Volver")], descriptions=[
+                    state_row("Mantenimiento remoto", "Habilitado" if enabled else "Deshabilitado")])
+            if choice in (None, "back"):
+                return
+            if self.ui.confirm("Cambiar acceso al mantenimiento remoto", [
+                    "La opción permite solicitar reemplazo del runtime de Project OS con revisión y CI verificados."]):
+                self.action("maintenance-access", "disable" if enabled else "enable")
 
     @staticmethod
     def connection(status):

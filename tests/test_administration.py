@@ -684,7 +684,7 @@ class CleanInstallRegressions(unittest.TestCase):
             admin.native("Codex")
         self.assertEqual([call.kwargs["edit"] for call in configure.call_args_list], [False, True])
         self.assertEqual([label for _, label in ui.menu.call_args.args[1]],
-                         ["Configurar", "Reparar/reconectar", "Verificar", "Desconectar", "Volver"])
+                         ["Configurar", "Reconectar", "Verificar", "Desconectar", "Volver"])
         verify.assert_called_once()
         disconnect.assert_called_once()
 
@@ -772,3 +772,100 @@ class CleanInstallRegressions(unittest.TestCase):
         self.assertIn("Estado del servicio: Error", lines)
         self.assertIn("  Última fase de fallo: tls", lines)
         self.assertIn("    code: 2", lines)
+
+
+class ContextualBridgeMenu(unittest.TestCase):
+    def state(self, **overrides):
+        return {"prepared": True, "browser_enabled": True, "browser_marker": True,
+                "service": {"active": "active", "pending_job": False},
+                "maintenance_enabled": True, "maintenance_state": "idle", **overrides}
+
+    def admin(self, choices, *, consent=True):
+        ui = RecordingUI(consent)
+        ui.menu = Mock(side_effect=choices)
+        return tui.Administration(selector, setup, ui=ui), ui
+
+    def test_active_bridge_menu_has_one_disconnect_and_one_reconnect(self):
+        admin, ui = self.admin(["back"])
+        with patch.object(admin, "status", return_value=self.state()):
+            admin.bridge()
+        self.assertEqual([label for _, label in ui.menu.call_args.args[1]],
+                         ["Configurar", "Verificar", "Reconectar", "Desconectar", "Opciones avanzadas", "Volver"])
+
+    def test_disconnect_stops_service_and_never_reauthorizes(self):
+        admin, ui = self.admin(["disconnect", "back"])
+        with patch.object(admin, "status", return_value=self.state()), \
+                patch.object(admin, "action", return_value=True) as action:
+            admin.bridge()
+        action.assert_called_once_with("service", "stop")
+
+    def test_disconnect_remains_available_without_runtime(self):
+        admin, ui = self.admin(["disconnect", "back"])
+        status = {"unavailable": True, "browser_marker": True, "service": None,
+                  "reason": "runtime_receipt_unverified"}
+        with patch.object(admin, "status", return_value=status), \
+                patch.object(admin, "action", return_value=True) as action:
+            admin.bridge()
+        self.assertEqual([label for _, label in ui.menu.call_args.args[1]],
+                         ["Verificar", "Desconectar", "Volver"])
+        action.assert_called_once_with("service", "stop")
+
+    def test_reconnect_stops_before_connect_and_reuses_preparation(self):
+        admin, _ = self.admin(["reconnect", "back"])
+        with patch.object(admin, "status", return_value=self.state()), \
+                patch.object(admin, "action", return_value=True) as action, \
+                patch.object(admin, "prepare_bridge") as prepare:
+            admin.bridge()
+        self.assertEqual([c.args for c in action.call_args_list], [("service", "stop"), ("connect",)])
+        prepare.assert_not_called()
+
+    def test_reconnect_inactive_unlinked_service_uses_native_connect(self):
+        admin, _ = self.admin([])
+        status = self.state(browser_enabled=False, browser_marker=False,
+                            service={"active": "inactive", "pending_job": False, "linked": False})
+        with patch.object(admin, "status", return_value=status), \
+                patch.object(admin, "action", return_value=True) as action:
+            self.assertTrue(admin.reconnect_bridge())
+        action.assert_called_once_with("connect")
+
+    def test_reconnect_never_continues_after_unconfirmed_stop(self):
+        admin, _ = self.admin([])
+        with patch.object(admin, "status", return_value=self.state()), \
+                patch.object(admin, "action", return_value=False) as action:
+            self.assertFalse(admin.reconnect_bridge())
+        action.assert_called_once_with("service", "stop")
+
+    def test_reconnect_rechecks_pending_and_maintenance_after_consent(self):
+        for status in (self.state(maintenance_state="RUNNING"),
+                       self.state(service={"active": "activating", "pending_job": True}),
+                       {"unavailable": True}):
+            with self.subTest(status=status):
+                admin, _ = self.admin([])
+                with patch.object(admin, "status", return_value=status), \
+                        patch.object(admin, "action") as action:
+                    self.assertFalse(admin.reconnect_bridge())
+                action.assert_not_called()
+
+    def test_cancel_disconnect_and_reconnect_have_no_effect(self):
+        admin, _ = self.admin(["disconnect", "reconnect", "back"], consent=False)
+        with patch.object(admin, "status", return_value=self.state()), \
+                patch.object(admin, "action") as action:
+            admin.bridge()
+        action.assert_not_called()
+
+    def test_advanced_only_exposes_maintenance(self):
+        admin, ui = self.admin(["advanced", "maintenance", "back", "back"])
+        with patch.object(admin, "status", return_value=self.state()), \
+                patch.object(admin, "action", return_value=True) as action:
+            admin.bridge()
+        action.assert_called_once_with("maintenance-access", "disable")
+        self.assertEqual([label for _, label in ui.menu.call_args_list[1].args[1]],
+                         ["Deshabilitar mantenimiento remoto del kit", "Volver"])
+
+    def test_unprepared_only_configures_or_verifies(self):
+        admin, ui = self.admin(["configure", "back"])
+        with patch.object(admin, "status", return_value={}), \
+                patch.object(admin, "prepare_bridge") as prepare:
+            admin.bridge()
+        self.assertEqual([label for _, label in ui.menu.call_args.args[1]], ["Configurar", "Verificar", "Volver"])
+        prepare.assert_called_once()

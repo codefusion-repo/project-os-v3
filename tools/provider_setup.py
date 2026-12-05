@@ -791,7 +791,7 @@ def native_verify(name, provider, ui, *, root, run=None, which=None):
                 if not rc else ["Consulta ADB fallida."])
         return rc == 0 and "device" in states
     if name == "GitHub CLI" and not prepare_native_gh(ui, verify_only=True):
-        ui.show(name, ["Configuración privada o sesión pendiente. Usa Configurar o Reparar/reconectar."])
+        ui.show(name, ["Configuración privada o sesión pendiente. Usa Configurar o Reconectar."])
         return False
     if name == "Infisical":
         user_ok = infisical_user_verified(run)
