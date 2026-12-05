@@ -467,7 +467,8 @@ class Administration:
             if name == "Resend":
                 options.append(("notifications", "Notificaciones — Destinatario y preferencias globales"))
                 descriptions.extend(["Avisos de Jobs: " + ("Activos" if notices.get("jobs") else "No activos"),
-                                     "Avisos de mantenimiento: " + ("Activos" if notices.get("maintenance") else "No activos")])
+                                     "Avisos de mantenimiento: " + ("Activos" if notices.get("maintenance") else "No activos"),
+                                     "Compartir descripción del Job: " + ("Sí" if notices.get("include_label") else "No")])
             options.extend([("disconnect", "Desconectar — Retirar sesión local"), ("back", "Volver")])
             choice = self.ui.menu(name, options, descriptions=descriptions)
             if choice in (None, "back"):

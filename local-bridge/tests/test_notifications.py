@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 from project_os_bridge import resend
 from project_os_bridge import maintenance as m
 from project_os_bridge.core import Jobs
+from project_os_bridge.artifacts import Artifacts
 from project_os_bridge.worker import run_pending
 
 
@@ -154,7 +155,8 @@ class NotificationTests(unittest.TestCase):
         # Host runner loads the old reviewed stdlib sender before replacing venv.
         sender=runpy.run_path(str(Path(resend.__file__)),init_globals={
             "read_json":m.read_json,"save":m.save,"private_dir":m.private_dir,
-            "maintenance_records":m.maintenance_records})["notify_maintenance"]
+            "maintenance_records":m.maintenance_records,
+            "transition_evidence":m.transition_evidence})["notify_maintenance"]
         sender.__globals__["request"]=self.request
         self.assertTrue(sender(self.state,record,path=self.path))
         self.poll()
@@ -186,6 +188,147 @@ class NotificationTests(unittest.TestCase):
         self.enable()
         self.assertTrue(resend.preferences(self.path)["jobs"])
         self.assertEqual(resend.config(self.path)["api_key"],"re_fixture_only")
+
+    def labeled_job(self, label, key, *, error=None, exit_code=0, apk=False):
+        ident = self.jobs.submit("fixture", ["true"], str(self.root), key, label=label)["job_id"]
+        self.assertEqual(self.jobs.claim()["id"], ident)
+        if apk:
+            source = self.root / "private-client-name.apk"
+            source.write_bytes(b"synthetic APK bytes")
+            Artifacts(self.jobs).register("fixture", ident, str(source), "private artifact label")
+        self.jobs.finish(ident, "SUCCEEDED" if exit_code == 0 else "FAILED",
+                         cleanup="confirmed", exit_code=exit_code, error=error)
+        return ident
+
+    def test_html_plain_and_legacy_preferences_without_label(self):
+        self.enable()
+        before = resend.preferences(self.path)
+        ident = self.labeled_job("Flutter Android build", "legacy", apk=True)
+        self.poll()
+        payload = self.request.call_args.kwargs["payload"]
+        self.assertEqual(resend.preferences(self.path), before)
+        self.assertEqual(set(before), {"recipient","jobs","maintenance","since"})
+        self.assertIn("<!doctype html>", payload["html"])
+        self.assertIn("#047857", payload["html"])
+        for field in ("Exit code", "Elapsed (execution)", "Process cleanup", "Started", "Completed", ident):
+            for part in ("html","text"):
+                self.assertIn(field,payload[part])
+        for private in ("Flutter Android build", "private-client-name.apk", "private artifact label", str(self.root)):
+            self.assertNotIn(private,payload["html"]+payload["text"]+payload["subject"])
+        self.assertNotIn("href=",payload["html"])
+        self.assertNotIn("src=",payload["html"])
+        self.assertFalse(resend.label_consent(self.path,before))
+
+    def test_label_consent_bound_to_recipient_and_timestamp(self):
+        self.enable()
+        old = self.labeled_job("Old deployment description","old")
+        before = resend.preferences(self.path)
+        resend.set_preferences(self.path,"recipient@example.test",True,True,include_label=True)
+        self.assertEqual(resend.preferences(self.path),before)
+        self.assertTrue(resend.label_consent(self.path,before))
+        self.poll()
+        self.assertNotIn("Old deployment description",self.request.call_args.kwargs["payload"]["text"])
+        new = self.labeled_job("Netlify preview deployment","new")
+        self.poll()
+        self.assertIn("Netlify preview deployment",self.request.call_args.kwargs["payload"]["html"])
+        self.assertIn("Netlify preview deployment",self.request.call_args.kwargs["payload"]["text"])
+        resend.set_preferences(self.path,"other@example.test",True,True)
+        self.assertFalse(resend.label_consent(self.path,resend.preferences(self.path)))
+        newer=self.labeled_job("Private new deployment","newer")
+        self.poll()
+        self.assertNotIn("Private new deployment",self.request.call_args.kwargs["payload"]["text"])
+        self.assertEqual(self.request.call_args.kwargs["payload"]["to"],["other@example.test"])
+        self.assertEqual(len({old,new,newer}),3)
+
+    def test_labels_and_diagnostics_do_not_expose_untrusted_content(self):
+        resend.set_preferences(self.path,"recipient@example.test",True,True,include_label=True)
+        for i,label in enumerate(("<img src=x>", "/home/private/file", "re_fixture_only",
+                                  "ghp_abcdefgh1234", "https://private.test", "email@private.test",
+                                  "token=private", "a"*32)):
+            with self.subTest(label=label):
+                self.labeled_job(label,"privacy-"+str(i),error="raw private diagnostic",exit_code=1)
+                self.poll()
+                payload=self.request.call_args.kwargs["payload"]
+                for part in ("html","text","subject"):
+                    self.assertNotIn(label,payload[part])
+                    self.assertNotIn("raw private diagnostic",payload[part])
+                self.assertIn("See private Job evidence",payload["text"])
+                self.assertIn("#b91c1c",payload["html"])
+        self.assertEqual(self.request.call_count,8)
+
+    def test_apk_registration_not_delivery_or_deployment(self):
+        resend.set_preferences(self.path,"recipient@example.test",True,True,include_label=True)
+        ident=self.labeled_job("Build APK Flutter","apk-build",apk=True)
+        with self.jobs.transaction(write=False) as conn:
+            artifact=dict(conn.execute("SELECT id,size,sha256 FROM artifacts WHERE job_id=?",(ident,)).fetchone())
+        self.poll()
+        p=self.request.call_args.kwargs["payload"]
+        for part in ("html","text"):
+            self.assertIn("Build APK Flutter",p[part])
+            self.assertIn(artifact["sha256"],p[part])
+            self.assertIn(artifact["id"],p[part])
+            self.assertIn(str(artifact["size"]),p[part])
+            self.assertIn("Private delivery / recipient receipt not established",p[part])
+            self.assertNotIn("Descargar APK",p[part])
+        self.labeled_job("Vercel production deployment","deployment")
+        self.poll()
+        p=self.request.call_args.kwargs["payload"]
+        self.assertIn("Vercel production deployment",p["text"])
+        self.assertIn("does not establish a verified deployment",p["text"])
+        self.assertNotIn("Registered APK",p["text"])
+        self.assertNotIn("href=",p["html"])
+        self.labeled_job("Deliver APK to Drive","delivery")
+        self.poll()
+        p=self.request.call_args.kwargs["payload"]
+        self.assertIn("Deliver APK to Drive",p["text"])
+        self.assertIn("recipient delivery",p["text"])
+        self.assertNotIn("href=",p["html"])
+
+    def test_maintenance_exact_diagnostic_and_revisions(self):
+        self.enable(jobs=False)
+        service=m.Maintenance(self.root,self.root/"kit")
+        service.store.parent.mkdir(mode=0o700)
+        service.store.mkdir(mode=0o700)
+        record=self.maintenance_record("BLOCKED","rollback")
+        diagnostic={"step":"preflight","code":"PERMISSION_DENIED","exit_code":None}
+        service.write_evidence(record,"diagnostic",diagnostic)
+        self.assertTrue(resend.notify_maintenance(self.state,record,path=self.path))
+        p=self.request.call_args.kwargs["payload"]
+        for part in ("html","text"):
+            self.assertIn("Installation rollback",p[part])
+            self.assertIn("Previous revision",p[part])
+            self.assertIn("Target revision",p[part])
+            self.assertIn("preflight / PERMISSION_DENIED",p[part])
+            self.assertIn("not proof of installation on failure",p[part])
+        self.assertIn("#b45309",p["html"])
+        self.assertEqual(service.public_status(record)["diagnostic"],diagnostic)
+        # Stale diagnostics cannot follow a different transition.
+        record["state"]="SUCCEEDED"
+        record["stage"]="complete"
+        record["updated_at"]=self.now()
+        self.assertTrue(resend.notify_maintenance(self.state,record,path=self.path))
+        self.assertNotIn("PERMISSION_DENIED",self.request.call_args.kwargs["payload"]["text"])
+
+    def test_renderer_all_states_and_missing_metadata(self):
+        for kind,states,ident in (("jobs",resend.JOB_STATES,"1"*32),
+                                  ("maintenance",resend.MAINTENANCE_STATES,"2"*64)):
+            for state in states:
+                with self.subTest(state=state):
+                    p=resend.email_body(kind,ident,state,self.now())
+                    self.assertIn(resend.COLORS[state],p["html"])
+                    self.assertIn(state,p["text"])
+                    self.assertNotIn("None",p["text"])
+
+    def test_legacy_receipt_never_replayed_after_format_change(self):
+        self.enable()
+        ident=self.terminal("SUCCEEDED")
+        self.poll()
+        prior=self.jobs.evidence("fixture",ident,None,0,8192)["notification"]
+        self.jobs=Jobs(self.state)
+        resend.set_preferences(self.path,"recipient@example.test",True,True,include_label=True)
+        self.poll()
+        self.request.assert_called_once()
+        self.assertEqual(self.jobs.evidence("fixture",ident,None,0,8192)["notification"],prior)
 
 
 if __name__ == "__main__":
