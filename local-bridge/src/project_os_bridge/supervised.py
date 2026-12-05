@@ -130,15 +130,17 @@ def drain_bridge_stderr(stream):
     """Drain the pipe without retaining raw text, secrets or arbitrary logs."""
     known = re.compile(rb"BRIDGE_STARTUP_FAILURE stage=(configuration|receipt|tls|oauth|worker)\n")
     emitted = 0
+    continued = False
     try:
         with stream:
             while True:
                 line = stream.readline(4096)
                 if not line:
                     return
-                if emitted < 12 and known.fullmatch(line):
+                if not continued and emitted < 12 and known.fullmatch(line):
                     print(line.decode("ascii").strip(), flush=True)
                     emitted += 1
+                continued = not line.endswith(b"\n")
     except OSError:
         print("BRIDGE_DIAGNOSTIC_UNAVAILABLE", flush=True)
 
@@ -235,7 +237,11 @@ def run(root):
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         from .maintenance_guard import require_no_installation
         require_no_installation(Path(sys.executable))
-        bridge_cmd, tunnel_cmd, env, tunnel_env, context, verifier = commands(root)
+        try:
+            bridge_cmd, tunnel_cmd, env, tunnel_env, context, verifier = commands(root)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+            print("BRIDGE_STARTUP_FAILURE stage=configuration", flush=True)
+            raise
         stop = threading.Event()
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_:stop.set())

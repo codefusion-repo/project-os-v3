@@ -161,13 +161,21 @@ def supervisor_observations():
         return {"status": "unavailable_or_no_events"}
     counts = Counter()
     last = None
+    details = {}
     for line in result.stdout.decode("utf-8").splitlines():
         for pattern, kind in _SUPERVISOR_PATTERNS:
-            if re.fullmatch(pattern, line):
+            match = re.fullmatch(pattern, line)
+            if match:
                 counts[kind] += 1
                 last = kind
+                if kind == "bridge_startup_stage":
+                    details["last_startup_stage"] = match[1]
+                elif kind == "bridge_exit":
+                    details["last_bridge_exit"] = {"phase": match[1], "code": int(match[2])}
+                elif kind == "tunnel_exit":
+                    details["last_tunnel_exit_code"] = int(match[1])
                 break
-    return {"status": "observed", "counts": dict(counts), "last_event": last,
+    return {"status": "observed", "counts": dict(counts), "last_event": last, **details,
             "scope": "current_boot_last_30_matching_events", "remote_readiness": "not_assessed"}
 
 
@@ -222,7 +230,12 @@ class Diagnostics:
         result = {}
         for kind in ("subuid", "subgid"):
             entries = []
-            for line in bounded_text(Path("/etc") / kind, 65536).splitlines():
+            try:
+                raw = bounded_text(Path("/etc") / kind, 65536)
+            except FileNotFoundError:
+                result[kind] = {"status": "not_available"}
+                continue
+            for line in raw.splitlines():
                 if not line or line.startswith("#"):
                     continue
                 owner, start, count = line.split(":")

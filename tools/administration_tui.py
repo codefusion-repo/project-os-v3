@@ -191,8 +191,12 @@ class Terminal:
 
 
 def state_row(name, state):
-    icon = "×" if state in {"Incompatible", "Error", "No verificado", "Sesión no verificada"} else ("✓" if state in {"Verificado", "Disponible", "Activo", "Configurado", "Sesión verificada", "Identidad verificada"} else "●")
-    return f"{icon} {name:<32} {state}"
+    state = {"active": "Activo", "failed": "Error", "inactive": "Inactivo",
+             "activating": "Iniciando", "deactivating": "Deteniendo"}.get(state, state)
+    icon = ("×" if state in {"Incompatible", "Error", "No verificado", "Sesión no verificada"}
+            else "✓" if state in {"Verificado", "Disponible", "Activo", "Configurado", "Instalado",
+                                  "Sesión verificada", "Identidad verificada"} else "●")
+    return f"{icon} {name} · {state}"
 
 
 class Administration:
@@ -498,9 +502,42 @@ class Administration:
                     lines.append("No se pudo obtener la observación local. Comprueba el entorno y el runtime.")
                 elif result.get("reason") == "reviewed_runtime_required":
                     lines.append("Esta sección requiere una instancia privada y el runtime revisado.")
+                elif result.get("status") != "observed":
+                    lines.append("Observación no disponible. No equivale a un estado correcto ni a una desconexión.")
                 else:
-                    lines.extend(self.evidence(result))
+                    lines.extend(self.diagnostic_lines(result["data"]))
                 self.ui.show(labels[choice], lines)
+
+    @staticmethod
+    def diagnostic_lines(data):
+        # Keep actual observed values while avoiding an undifferentiated JSON dump.
+        labels = {"wsl": "WSL", "platform": "Plataforma", "cpu_count": "CPUs",
+                  "cgroup_v2": "cgroup v2", "interop_observed": "Interop observado",
+                  "linked": "Unidad vinculada", "active": "Estado del servicio",
+                  "enabled": "Inicio habilitado", "pending_job": "Transición pendiente",
+                  "instance_service": "Instancia", "unit_state": "Estado de unidad",
+                  "supervisor": "Supervisor", "last_startup_stage": "Última fase de fallo",
+                  "last_bridge_exit": "Última salida Bridge", "last_tunnel_exit_code": "Última salida del túnel",
+                  "native_tools_available": "Herramientas en PATH", "metadata_verified": "Metadata TLS verificada",
+                  "unauthenticated_401": "HTTP 401 sin credencial", "external_reachability": "Alcance remoto"}
+        values = {"active": "Activo", "failed": "Error", "inactive": "Inactivo",
+                  "not_prepared": "Sin preparar", "not_assessed": "No evaluado",
+                  "observed": "Observado", "unavailable": "No disponible"}
+        lines = []
+        def visit(items, depth=0):
+            for key, value in items.items():
+                label = labels.get(key, key.replace("_", " "))
+                prefix = "  " * depth + label
+                if isinstance(value, dict):
+                    lines.append(prefix + ":")
+                    visit(value, depth + 1)
+                else:
+                    display = ("Sí" if value is True else "No" if value is False else
+                               "Sin dato" if value is None else values.get(value, value)
+                               if isinstance(value, str) else value)
+                    lines.append(f"{prefix}: {display}")
+        visit(data)
+        return lines or ["No hay observaciones registradas."]
 
     @staticmethod
     def evidence(result):

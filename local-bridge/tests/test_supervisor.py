@@ -102,7 +102,8 @@ class StartupDiagnosticsTests(unittest.TestCase):
         from project_os_bridge.supervised import drain_bridge_stderr
         stream = io.BytesIO(b"arbitrary credential-shaped output\n"
                             b"BRIDGE_STARTUP_FAILURE stage=tls\n"
-                            b"BRIDGE_STARTUP_FAILURE stage=not-a-stage\n")
+                            b"BRIDGE_STARTUP_FAILURE stage=not-a-stage\n" +
+                            b"x" * 4096 + b"BRIDGE_STARTUP_FAILURE stage=oauth\n")
         with patch("builtins.print") as emit:
             drain_bridge_stderr(stream)
         emit.assert_called_once_with("BRIDGE_STARTUP_FAILURE stage=tls", flush=True)
