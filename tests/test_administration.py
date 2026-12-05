@@ -925,3 +925,151 @@ class VisualPresentation(unittest.TestCase):
         options = ui.menu.call_args.args[1]
         self.assertEqual([key for key, _ in options], [*setup.INTEGRATIONS, "back"])
         self.assertTrue(all(" — " in label for _, label in options[:-1]))
+
+
+class ProjectDiscoveryMenu(unittest.TestCase):
+    def test_menu_keeps_add_and_management_separate(self):
+        ui = Mock()
+        ui.menu.return_value = "back"
+        admin = tui.Administration(selector, setup, ui=ui)
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
+            admin.projects()
+        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["add", "manage", "back"])
+
+    def test_select_multiple_real_checkouts_and_manual_folder(self):
+        ui = RecordingUI()
+        admin = tui.Administration(selector, setup, ui=ui)
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
+            home = Path(folder)
+            first, second, plain = home / "first", home / "second", home / "plain"
+            for item in (first, second, plain):
+                item.mkdir()
+            for item, url in ((first, "git@github.com:org/first.git"),
+                              (second, "https://github.com/org/second.git")):
+                subprocess.run(["git", "init", "-q", "-b", "main", str(item)], check=True)
+                subprocess.run(["git", "-C", str(item), "remote", "add", "origin", url], check=True)
+            store = home / ".config/project-os/projects.json"
+            ui.menu = Mock(return_value=("add", [str(first), str(second)]))
+            admin.add_projects(store, [])
+            entries = admin.project_entries(store)
+            self.assertEqual([entry["repositories"] for entry in entries], [["org/first"], ["org/second"]])
+            self.assertEqual([entry["name"] for entry in entries], ["first", "second"])
+            self.assertIn("main", str(ui.menu.call_args.args[1]))
+            ui.menu = Mock(return_value=("manual", []))
+            ui.entry = Mock(return_value=str(plain))
+            admin.add_projects(store, entries)
+            self.assertEqual(admin.project_entries(store)[-1]["repositories"], [])
+            self.assertEqual(list(plain.iterdir()), [])
+            self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["add", "manual", "back"])
+
+    def test_cancellation_and_identity_change_do_not_write_preferences(self):
+        ui = RecordingUI()
+        admin = tui.Administration(selector, setup, ui=ui)
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
+            home = Path(folder)
+            checkout = home / "repo"
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            store = home / ".config/project-os/projects.json"
+            ui.menu = Mock(return_value=None)
+            admin.add_projects(store, [])
+            self.assertFalse(store.exists())
+            def changed(*args, **kwargs):
+                subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin",
+                                "https://github.com/org/changed.git"], check=True)
+                return "add", [str(checkout)]
+            ui.menu = Mock(side_effect=changed)
+            admin.add_projects(store, [])
+            self.assertFalse(store.exists())
+            self.assertIn("cambió", str(ui.shown))
+
+    def test_central_checkout_and_duplicate_are_not_selectable_manually(self):
+        admin = tui.Administration(selector, setup, ui=RecordingUI())
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            checkout = home / "repo"
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            sub = checkout / "sub"
+            sub.mkdir()
+            entry, _, _ = admin.project_candidate(checkout, [])
+            with self.assertRaises(local.ProjectError):
+                admin.project_candidate(sub, [entry])
+            admin.root = checkout
+            with self.assertRaises(local.ProjectError):
+                admin.project_candidate(sub, [])
+
+
+class ProviderGuidanceAndCleanup(unittest.TestCase):
+    def test_every_integration_has_contextual_guidance_without_new_actions(self):
+        self.assertEqual(set(setup.PROVIDER_GUIDANCE), set(setup.INTEGRATIONS))
+        for name, lines in setup.PROVIDER_GUIDANCE.items():
+            with self.subTest(name=name):
+                self.assertGreaterEqual(len(lines), 2)
+                self.assertTrue(all(isinstance(line, str) and line for line in lines))
+        self.assertIn("Universal Auth", " ".join(setup.PROVIDER_GUIDANCE["Infisical"]))
+        self.assertIn("Google Drive API", " ".join(setup.PROVIDER_GUIDANCE["Google Drive"]))
+        self.assertIn("CIMD", " ".join(setup.PROVIDER_GUIDANCE["Local Bridge"]))
+        ui = Mock()
+        ui.menu.return_value = "back"
+        admin = tui.Administration(selector, setup, ui=ui)
+        with patch.object(setup, "native_detect", return_value="Instalado"), \
+                patch.object(setup, "native_session_state", return_value="Sesión verificada"), \
+                patch.object(setup, "native_setup") as configure:
+            admin.native("Infisical")
+        configure.assert_not_called()
+        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]],
+                         ["configure", "repair", "verify", "disconnect", "back"])
+        self.assertTrue(set(setup.PROVIDER_GUIDANCE["Infisical"]).issubset(ui.menu.call_args.kwargs["descriptions"]))
+
+    def test_clear_only_visible_terminal_and_never_redirected_output(self):
+        terminal = tui.Terminal()
+        with patch.object(tui.sys.stdout, "isatty", return_value=True), \
+                patch.dict(os.environ, {"TERM": "xterm"}), patch("builtins.print") as printed:
+            terminal.clear()
+            printed.assert_called_once_with("\x1b[2J\x1b[H", end="", flush=True)
+        with patch.object(tui.sys.stdout, "isatty", return_value=False), patch("builtins.print") as printed:
+            terminal.clear()
+            printed.assert_not_called()
+
+    def test_native_result_is_acknowledged_before_return_to_menu(self):
+        ui = Mock()
+        ui.menu.side_effect = ["verify", "back"]
+        admin = tui.Administration(selector, setup, ui=ui)
+        with patch.object(admin, "python", return_value=Path("/synthetic/python")), \
+                patch.object(setup, "probe", return_value=(0, '{"configured":true}')), \
+                patch.object(setup, "execute", return_value=1):
+            admin.api_provider("Resend")
+        ui.command_result.assert_called_once()
+        self.assertIn("sin confirmar", str(ui.command_result.call_args))
+        self.assertIn("API Key", str(ui.menu.call_args.kwargs["descriptions"]))
+
+
+class ProjectCanonicalEdit(unittest.TestCase):
+    def test_legacy_subfolder_preference_blocks_duplicate_checkout(self):
+        admin = tui.Administration(selector, setup, ui=RecordingUI())
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "repo"
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            sub = root / "sub"
+            sub.mkdir()
+            legacy = {"name": "Legacy", "path": str(sub), "repositories": []}
+            with self.assertRaisesRegex(local.ProjectError, "ya está vinculada"):
+                admin.project_candidate(root, [legacy])
+            candidate, _, _ = admin.project_candidate(sub, [legacy], previous=legacy)
+            self.assertEqual(candidate["path"], str(root))
+
+    def test_edit_persists_canonical_checkout_root(self):
+        ui = Mock()
+        admin = tui.Administration(selector, setup, ui=ui)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "repo"
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            sub = root / "sub"
+            sub.mkdir()
+            previous = {"name": "Old", "path": str(root), "repositories": []}
+            updated = {"name": "New", "path": str(sub), "repositories": []}
+            ui.menu.side_effect = [0, "edit", "back"]
+            with patch.object(admin, "project_entries", return_value=[previous]), \
+                    patch.object(admin, "edit_project", return_value=updated), \
+                    patch.object(admin, "save_projects") as save:
+                admin.manage_projects(Path(folder) / "projects.json")
+            self.assertEqual(save.call_args.args[2], [{"name": "New", "path": str(root), "repositories": []}])

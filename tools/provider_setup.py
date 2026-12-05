@@ -164,6 +164,46 @@ INTEGRATIONS = ("Git y GitHub", "Codex", "Local Bridge", "Infisical", "Resend",
                 "Google Drive", "Supabase", "Vercel", "ADB")
 
 
+# Operational guidance, not new actions, grants or authentication flows.
+PROVIDER_GUIDANCE = {
+    "Git y GitHub": (
+        "Usa la cuenta GitHub autorizada y completa el login en el navegador oficial.",
+        "Git HTTPS reutiliza gh; el autor Git es independiente de la cuenta autenticada.",
+        "Configurar y Reconectar preparan el directorio privado de gh automáticamente."),
+    "Codex": (
+        "CLI opcional. Completa el login nativo con la cuenta autorizada.",
+        "El acceso a recursos depende del entorno y la cuenta; no se conceden permisos desde esta pantalla."),
+    "Local Bridge": (
+        "Prepara AuthKit y el usuario dedicado en WorkOS Connect; habilita CIMD.",
+        "Resource Indicator: URL MCP pública exacta del conector. Clave runtime del túnel: Read + Use.",
+        "Configura OAuth/CIMD en ChatGPT con el dominio AuthKit sin barra final.",
+        "Introduce los valores privados solo en la TUI local. Reconectar reutiliza la instancia.",
+        "Comprueba health autenticado desde Browser. Guía: local-bridge/WORKOS.md."),
+    "Infisical": (
+        "Usuario: navegador/SSO o CLI. Machine Identity: habilita Universal Auth en Infisical.",
+        "Selecciona la instancia HTTPS correcta y prepara Client ID y Client Secret.",
+        "Roles, acceso a proyectos y rotación se administran en Infisical; no pegues secretos en el chat."),
+    "Resend": (
+        "En Resend verifica el dominio del remitente y crea una API Key con acceso nativo apropiado.",
+        "Introduce un remitente autorizado y la API Key oculta en Configurar.",
+        "Verificar consulta dominios; no realiza un envío ni acredita entrega."),
+    "Google Drive": (
+        "En Google Cloud Console habilita Google Drive API.",
+        "Google Auth Platform → Clients: crea un cliente OAuth Desktop app y descarga su JSON.",
+        "Autoriza la cuenta dedicada del agente con scope drive.file; conserva el JSON fuera de Git."),
+    "Supabase": (
+        "Completa login con la cuenta autorizada en la CLI oficial.",
+        "Verificar consulta los proyectos accesibles; no vincula ni modifica un proyecto."),
+    "Vercel": (
+        "Completa login nativo con la cuenta autorizada y comprueba el equipo en Vercel.",
+        "Verificar consulta la identidad; no vincula proyectos ni ejecuta despliegues."),
+    "ADB": (
+        "Inicia únicamente el emulador o dispositivo autorizado y prepara el transporte nativo.",
+        "Configurar admite host:puerto para TCP; vacío comprueba el transporte actual.",
+        "Verificar distingue dispositivos activos y pendientes; no habilita acceso adicional."),
+}
+
+
 def native_detect(provider, *, run=probe, which=shutil.which):
     tool = provider["tool"]
     if not which(tool):
@@ -424,7 +464,8 @@ def configure_infisical(ui, root, launch, *, run=None, reuse=False):
     method = ui.menu("Autenticación Infisical", [
         ("browser", "Usuario — Navegador / SSO (incluye cuentas sociales)"),
         ("machine", "Machine Identity — Universal Auth"),
-        ("interactive", "Usuario — Credenciales en la CLI"), ("back", "Volver")])
+        ("interactive", "Usuario — Credenciales en la CLI"), ("back", "Volver")],
+        descriptions=PROVIDER_GUIDANCE["Infisical"])
     if method in (None, "back"):
         return None
     if method != "machine":
@@ -435,7 +476,7 @@ def configure_infisical(ui, root, launch, *, run=None, reuse=False):
                 "La sesión de usuario puede cambiar; la Machine Identity no se reemplaza."]):
             return None
         if launch(["infisical", "login"] + (["-i"] if method == "interactive" else [])):
-            ui.show("Infisical", ["Autenticación de usuario interrumpida o fallida."])
+            getattr(ui, "command_result", ui.show)("Infisical", ["Autenticación de usuario interrumpida o fallida."])
             return None
         return "user"
     try:
@@ -454,7 +495,9 @@ def configure_infisical(ui, root, launch, *, run=None, reuse=False):
     region = ui.menu("Instancia Infisical", [
         ("https://app.infisical.com", "Cloud US"),
         ("https://eu.infisical.com", "Cloud EU"),
-        ("custom", "Instancia propia HTTPS"), ("back", "Volver")])
+        ("custom", "Instancia propia HTTPS"), ("back", "Volver")],
+        descriptions=["Usa la misma instancia donde existe la Machine Identity.",
+                      "Universal Auth debe estar habilitado; prepara Client ID y Client Secret."])
     if region in (None, "back"):
         return None
     domain = infisical_domain(ui.entry("URL HTTPS de la instancia") if region == "custom" else region)
@@ -951,7 +994,7 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
             ui.show(name, ["La versión instalada no confirma el flujo de reconexión."])
             return False
         if launch(list(provider["login"])):
-            ui.show(name, ["Autenticación interrumpida o fallida."])
+            getattr(ui, "command_result", ui.show)(name, ["Autenticación interrumpida o fallida."])
             return
         if name == "GitHub CLI" and not prepare_native_gh(ui, approved=True):
             return False

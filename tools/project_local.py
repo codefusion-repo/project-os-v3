@@ -4,6 +4,8 @@ import os
 import re
 import stat
 import subprocess
+import time
+from collections import deque
 import uuid
 import urllib.error
 import urllib.request
@@ -27,7 +29,7 @@ def path(value):
     return value
 
 
-def git(root, *args, check=True):
+def git(root, *args, check=True, timeout=None):
     environment = dict(os.environ)
     for key in tuple(environment):
         if key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY',
@@ -36,24 +38,24 @@ def git(root, *args, check=True):
     environment['GIT_NO_REPLACE_OBJECTS'] = '1'
     try:
         result = subprocess.run(['git', '-C', str(root), '-c', 'core.fsmonitor=false', *args],
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, env=environment)
-    except OSError as exc:
-        raise ProjectError('Git no está disponible; no se puede comprobar la protección.') from exc
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, env=environment, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ProjectError('No se pudo consultar Git localmente.') from exc
     if check and result.returncode:
         raise ProjectError('Git no pudo comprobar la ruta o referencia indicada.')
     return result
 
 
-def git_root(location):
+def git_root(location, *, timeout=None):
     location = path(location)
     existing = location
     while not existing.exists() and existing != existing.parent:
         existing = existing.parent
     # Do not use a nonexistent path as git -C, and reject links in the whole path.
-    result = git(existing, 'rev-parse', '--show-toplevel', check=False)
+    result = git(existing, 'rev-parse', '--show-toplevel', check=False, timeout=timeout)
     if result.returncode == 0:
         return path(os.fsdecode(result.stdout).strip())
-    bare = git(existing, 'rev-parse', '--is-bare-repository', check=False)
+    bare = git(existing, 'rev-parse', '--is-bare-repository', check=False, timeout=timeout)
     if bare.returncode == 0 and bare.stdout.strip() == b'true':
         raise ProjectError('No se guardan datos privados dentro de un repositorio Git bare.')
     # A visible .git marker with failed Git access is not proof of safety.
@@ -381,8 +383,8 @@ DISCOVERY_EXCLUDED = frozenset({
 })
 
 
-def github_origin(root):
-    raw = git(root, "config", "--local", "--get-all", "remote.origin.url", check=False)
+def github_origin(root, *, timeout=None):
+    raw = git(root, "config", "--local", "--get-all", "remote.origin.url", check=False, timeout=timeout)
     urls = os.fsdecode(raw.stdout).splitlines()
     if len(urls) != 1:
         return None
@@ -393,42 +395,73 @@ def github_origin(root):
     return validate_repository(match[1]) if match else None
 
 
-def discover_checkouts(location, *, exclude=None, max_depth=4, max_directories=512):
-    """Find local checkout roots within one selected tree, without following links."""
+def discover_checkouts(location, *, exclude=None, max_depth=4, max_directories=512,
+                       automatic=False, max_seconds=5):
+    """Bounded local discovery; automatic mode permits the operator's home only."""
     root = path(location)
     if not root.is_dir():
         raise ProjectError("La carpeta seleccionada no está disponible.")
-    if root in {Path(root.anchor), Path.home()}:
+    if root == Path(root.anchor) or (root == Path.home() and not automatic):
         raise ProjectError("Selecciona una carpeta de trabajo dentro del home o un checkout.")
-    containing = git_root(root)
-    if containing is not None:
-        return ([containing] if containing != exclude else []), False
-    seen, found = 0, []
-    pending = [(root, 0)]
-    while pending and seen < max_directories:
-        current, depth = pending.pop()
+    if automatic and root != path(Path.home()):
+        raise ProjectError("La detección automática está limitada al home.")
+    exclude = path(exclude) if exclude is not None else None
+    def excluded(candidate):
+        return exclude is not None and (candidate == exclude or exclude in candidate.parents)
+    if excluded(root):
+        return [], False
+    if not automatic:
+        containing = git_root(root, timeout=2)
+        if containing is not None:
+            return ([containing] if not excluded(containing) else []), False
+    deadline = time.monotonic() + max_seconds
+    device = root.stat().st_dev
+    seen, scanned, found, truncated = 0, 0, [], False
+    pending = deque([(root, 0)])
+    while pending and seen < max_directories and time.monotonic() < deadline:
+        current, depth = pending.popleft()
         seen += 1
-        if current == exclude:
-            continue
-        if os.path.lexists(current / ".git"):
-            try:
-                if git_root(current) == current:
+        try:
+            if excluded(current) or current.is_symlink() or current.stat().st_dev != device:
+                continue
+            if os.path.lexists(current / ".git"):
+                if git_root(current, timeout=min(1, max(.01, deadline - time.monotonic()))) == current:
                     found.append(current)
-            except ProjectError:
                 continue
+            if depth >= max_depth:
+                truncated = True
+                continue
+            with os.scandir(current) as children:
+                for child in children:
+                    scanned += 1
+                    if scanned > max_directories * 8 or time.monotonic() >= deadline:
+                        truncated = True
+                        break
+                    if (not child.name.startswith(".") and child.name not in DISCOVERY_EXCLUDED
+                            and child.is_dir(follow_symlinks=False)):
+                        if seen + len(pending) >= max_directories:
+                            truncated = True
+                            break
+                        pending.append((Path(child.path), depth + 1))
+        except (OSError, ProjectError):
             continue
-        if depth < max_depth:
-            try:
-                with os.scandir(current) as children:
-                    for child in children:
-                        if (not child.name.startswith(".") and child.name not in DISCOVERY_EXCLUDED
-                                and child.is_dir(follow_symlinks=False)):
-                            pending.append((Path(child.path), depth + 1))
-                            if len(pending) >= max_directories:
-                                break
-            except PermissionError:
-                continue
-    return sorted(found), bool(pending) or seen == max_directories
+        if scanned > max_directories * 8:
+            break
+    return sorted(found), truncated or bool(pending) or time.monotonic() >= deadline
+
+
+def checkout_identity(root, *, timeout=2):
+    """Read only Git identity. Never display an arbitrary remote URL or use the network."""
+    if git_root(root, timeout=timeout) != root:
+        raise ProjectError("No se confirmó el checkout Git.")
+    branch = git(root, "symbolic-ref", "--quiet", "--short", "HEAD", check=False, timeout=timeout)
+    if branch.returncode == 0:
+        label = os.fsdecode(branch.stdout).strip()
+    else:
+        head = git(root, "rev-parse", "--short", "HEAD", check=False, timeout=timeout)
+        label = "HEAD separado " + os.fsdecode(head.stdout).strip() if head.returncode == 0 else "HEAD sin confirmar"
+    repository = github_origin(root, timeout=timeout)
+    return label, repository
 
 
 def checkout_details(root):
