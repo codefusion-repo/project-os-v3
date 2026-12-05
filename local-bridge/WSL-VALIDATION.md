@@ -33,3 +33,25 @@ En **Integraciones → Local Bridge**, la revocación retira el acceso local aun
 Si el servicio pierde un Job, consulta `get_job_evidence` y `reconcile_job`. La lectura `health` distingue bloqueo del dispatcher, mantenimiento y cwd solapados. Si queda limpieza sin confirmar, verifica el estado de la unidad. Una parada local autorizada puede vaciar su cgroup tras la pérdida del dueño. Verifica la parada, conecta explícitamente si corresponde y comprueba que el Job anterior conserva `INTERRUPTED`. Si falta evidencia de la frontera, conserva la incertidumbre hasta un resultado durable o cambio de boot. Revocar o parar durante mantenimiento conserva sus registros y puede requerir recuperación local del runtime. Verifica por separado los efectos en proveedores. El runner nunca reejecuta trabajo despachado. Para artefactos usa el registro original, comprueba los bytes y reconcilia los efectos de entrega mediante el identificador nativo guardado.
 
 Ver [contrato Bridge](README.md), [WorkOS](WORKOS.md) y [operación remota WSL](REMOTE-WSL.md).
+
+
+### Configuración y recuperación de sesiones nativas
+
+- Git y GitHub → **Configurar** reutiliza la sesión existente. **Reparar/reconectar** puede iniciar sesión nuevamente. Project OS crea o restringe el directorio efectivo de gh (GH_CONFIG_DIR, XDG_CONFIG_HOME/gh o ~/.config/gh) a 0700 antes de autenticar; no usa sudo ni modifica recursivamente otros archivos. Verificar no cambia permisos. Si una ruta, propietario o hosts.yml es inseguro, la operación se detiene sin reemplazar credenciales.
+- Infisical → **Configurar** ofrece usuario por navegador/SSO, Machine Identity mediante Universal Auth y usuario por CLI. Universal Auth usa la instancia HTTPS elegida. Si la autenticación nativa funciona, conserva únicamente sus variables de entrada en un archivo privado del usuario (~/.config/project-os/infisical-machine.env, 0600); no almacena el token devuelto, ni añade credenciales al entorno global de systemd o al Bridge. No envíes ese archivo ni su contenido a Browser/GitHub. La sesión de usuario queda independiente en el almacenamiento nativo de la CLI. Verificar comprueba la sesión de usuario y, si existe la configuración de Machine Identity, solicita un acceso temporal sin mostrar el token. Desconectar distingue retirar la configuración local de cerrar la sesión de usuario; la revocación remota se realiza en Infisical.
+- Para una operación nativa como Machine Identity, usa un subshell con el archivo privado y solicita un token en cada operación según las necesidades de la CLI. Ejemplo de verificación (no imprime el token):
+
+```bash
+(
+  set +x
+  set -a
+  . "$HOME/.config/project-os/infisical-machine.env" || exit 1
+  set +a
+  token=$(infisical login --method=universal-auth --silent --plain) || exit 1
+  unset INFISICAL_UNIVERSAL_AUTH_CLIENT_ID INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET
+  INFISICAL_TOKEN="$token" infisical login status --json
+)
+
+```
+
+Entorno y diagnóstico presenta observaciones locales de WSL, herramientas, servicio y red aunque Browser esté desconectado o el runtime no esté preparado. Jobs y auditoría requieren la instancia y runtime revisados. Las observaciones locales no certifican la conexión remota. Los fallos de configuración del arranque del Bridge no se reintentan como si fueran transitorios; consulta Servicio local para los códigos sanitizados por fase. Tras instalar una revisión correctiva con el coordinador nativo y su digest verificado, reinicia el servicio desde Integraciones y comprueba TLS local y health autenticado en Browser.

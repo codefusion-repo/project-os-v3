@@ -70,7 +70,7 @@ def commands(root):
             env[name] = os.environ[name]
     bridge = [sys.executable, "-I", "-m", "project_os_bridge.authenticated",
               "--config",str(root/"oauth.json"),"--state-dir",str(root/"state"),
-              "--port","8765","--tls-cert",str(cert),"--tls-key",str(cert_key),
+              "--tls-cert",str(cert),"--tls-key",str(cert_key),
               "--supervised-ca",str(ca)]
     tunnel_cmd = [str(tunnel),"run","--config",str(service/"tunnel.yaml"),
                   "--mcp.server-url","https://127.0.0.1:8765/mcp",
@@ -120,27 +120,59 @@ def stop_children(tunnel, bridge):
 
 
 class BridgeExited(RuntimeError):
-    """A stopped bridge child, distinct from invalid configuration."""
+    """A stopped child, with an explicit transient/configuration distinction."""
+    def __init__(self, message, *, retryable=True):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+def drain_bridge_stderr(stream):
+    """Drain the pipe without retaining raw text, secrets or arbitrary logs."""
+    known = re.compile(rb"BRIDGE_STARTUP_FAILURE stage=(configuration|receipt|tls|oauth|worker)\n")
+    emitted = 0
+    try:
+        with stream:
+            while True:
+                line = stream.readline(4096)
+                if not line:
+                    return
+                if emitted < 12 and known.fullmatch(line):
+                    print(line.decode("ascii").strip(), flush=True)
+                    emitted += 1
+    except OSError:
+        print("BRIDGE_DIAGNOSTIC_UNAVAILABLE", flush=True)
 
 
 def supervise(bridge_cmd, tunnel_cmd, env, tunnel_env, context, verifier, stop):
-    bridge = tunnel = None
+    bridge = tunnel = reader = None
     # Check the port before starting the child; never reuse an existing listener.
     import socket
-    with socket.socket() as listener:
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(("127.0.0.1",8765))
+    try:
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1",8765))
+    except OSError:
+        print("BRIDGE_LOCAL_PORT_UNAVAILABLE", flush=True)
+        raise
     try:
         if stop.is_set():
             return
-        bridge = subprocess.Popen(bridge_cmd, env=env, stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            bridge = subprocess.Popen(bridge_cmd, env=env, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        except OSError as exc:
+            print(f"BRIDGE_START_FAILED errno={exc.errno}", flush=True)
+            raise
+        reader = threading.Thread(target=drain_bridge_stderr, args=(bridge.stderr,), daemon=True)
+        reader.start()
         deadline = time.monotonic()+30
         while not stop.is_set():
             code = bridge.poll()
             if code is not None:
                 print(f"BRIDGE_EXIT phase=startup code={code}", flush=True)
-                raise BridgeExited("Bridge exited during startup")
+                if code == 2:
+                    print("BRIDGE_STARTUP_CONFIGURATION_ERROR", flush=True)
+                raise BridgeExited("Bridge exited during startup", retryable=code != 2)
             if time.monotonic() >= deadline:
                 print("BRIDGE_TLS_READINESS_TIMEOUT", flush=True)
                 raise RuntimeError("Local TLS readiness failed")
@@ -182,7 +214,11 @@ def supervise(bridge_cmd, tunnel_cmd, env, tunnel_env, context, verifier, stop):
                     retry_at = now + (60 if failures >= 3 else 2)
             stop.wait(0.5)
     finally:
-        stop_children(tunnel, bridge)
+        try:
+            stop_children(tunnel, bridge)
+        finally:
+            if reader is not None:
+                reader.join(timeout=2)
 
 
 def run(root):
@@ -207,10 +243,10 @@ def run(root):
             try:
                 supervise(bridge_cmd, tunnel_cmd, env, tunnel_env, context, verifier, stop)
                 return
-            except BridgeExited:
+            except BridgeExited as exc:
                 if stop.is_set():
                     return
-                if attempt == 2:
+                if not exc.retryable or attempt == 2:
                     raise
                 print(f"BRIDGE_RECOVERY attempt={attempt + 1}", flush=True)
                 if stop.wait(2):

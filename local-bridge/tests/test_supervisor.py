@@ -1,4 +1,5 @@
 import unittest
+import io
 from unittest.mock import patch, Mock
 from project_os_bridge.supervised import read_metadata
 
@@ -31,6 +32,7 @@ class LifecycleTests(unittest.TestCase):
         order=[]
         stop=Event()
         bridge=Mock()
+        bridge.stderr=io.BytesIO()
         tunnel=Mock()
         bridge.poll.return_value=None
         tunnel.poll.return_value=None
@@ -93,3 +95,27 @@ class LifecycleTests(unittest.TestCase):
             stop_children(tunnel, bridge)
         bridge.terminate.assert_called_once()
         bridge.wait.assert_called_once_with(timeout=90)
+
+
+class StartupDiagnosticsTests(unittest.TestCase):
+    def test_sanitized_stderr_does_not_publish_raw_child_output(self):
+        from project_os_bridge.supervised import drain_bridge_stderr
+        stream = io.BytesIO(b"arbitrary credential-shaped output\n"
+                            b"BRIDGE_STARTUP_FAILURE stage=tls\n"
+                            b"BRIDGE_STARTUP_FAILURE stage=not-a-stage\n")
+        with patch("builtins.print") as emit:
+            drain_bridge_stderr(stream)
+        emit.assert_called_once_with("BRIDGE_STARTUP_FAILURE stage=tls", flush=True)
+
+    def test_cli_configuration_exit_is_not_retryable(self):
+        from threading import Event
+        from project_os_bridge.supervised import supervise, BridgeExited
+        child = Mock()
+        child.poll.return_value = 2
+        child.stderr = io.BytesIO(b"unrecognized arguments: fixture\n")
+        with patch("socket.socket"), \
+                patch("project_os_bridge.supervised.subprocess.Popen", return_value=child), \
+                patch("project_os_bridge.supervised.stop_children"):
+            with self.assertRaises(BridgeExited) as raised:
+                supervise(["bridge"], ["tunnel"], {}, {}, Mock(), Mock(), Event())
+        self.assertFalse(raised.exception.retryable)

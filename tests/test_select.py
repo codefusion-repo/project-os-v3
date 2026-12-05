@@ -436,6 +436,42 @@ class AdministrationTerminal(unittest.TestCase):
                     proc.wait(timeout=8)
                 os.close(master)
 
+    def test_separate_intents_are_navigable_at_two_terminal_sizes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            kit = install(Path(temp) / "kit")
+            script = ("import runpy; T=runpy.run_path(" + repr(str(kit / "tools/administration_tui.py")) +
+                      ")['Terminal']; print('RESULT:', T().menu('Git y GitHub', "
+                      "[('configure', 'Configurar'), ('repair', 'Reparar/reconectar'), "
+                      "('verify', 'Verificar'), ('disconnect', 'Desconectar'), ('back', 'Volver')], "
+                      "descriptions=['Estado: sesión pendiente']))")
+            for size in ((12, 40), (28, 100)):
+                with self.subTest(size=size):
+                    master, slave = pty.openpty()
+                    termios.tcsetwinsize(slave, size)
+                    proc = subprocess.Popen([sys.executable, "-c", script], stdin=slave,
+                                            stdout=slave, stderr=slave, env=dict(os.environ, TERM="xterm"))
+                    os.close(slave)
+                    data = bytearray()
+                    def wait_for(marker):
+                        deadline = time.monotonic() + 8
+                        while marker not in data:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+                                self.fail(f"Missing {marker!r}: {data[-1024:]!r}")
+                            data.extend(os.read(master, 65536))
+                    try:
+                        wait_for(b"Configurar")
+                        os.write(master, b"\x1b[B")
+                        wait_for(b"Reparar/reconectar")
+                        os.write(master, b"\r")
+                        wait_for(b"RESULT: repair")
+                        self.assertEqual(proc.wait(timeout=8), 0)
+                    finally:
+                        if proc.poll() is None:
+                            proc.terminate()
+                            proc.wait(timeout=8)
+                        os.close(master)
+
     def test_noninteractive_cli_preserves_multiline_report(self):
         with tempfile.TemporaryDirectory() as temp:
             report = '# Reporte de ejecución\n\nPrimera línea\ng\ne\nc\nÚltima línea'

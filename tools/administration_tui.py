@@ -19,8 +19,11 @@ from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.styles import Style
 
 STYLE = Style.from_dict({
-    "": "fg:#e3e5ed bg:#252830", "panel": "fg:#e3e5ed bg:#252830", "title": "bold #87adf0", "hint": "#a9aec3", "rule": "#555b70",
-    "active": "bold fg:#a6c8ff bg:#363f52", "success": "#86c99a", "pending": "#d0bd85", "error": "#e89b91",
+    "": "fg:#e5e9f2 bg:#1b202b", "panel": "fg:#e5e9f2 bg:#1b202b",
+    "title": "bold fg:#a6c8ff", "section": "bold fg:#f3f6ff",
+    "hint": "#a9b6cb", "rule": "#52627b", "footer": "fg:#b3c1d8 bg:#273142",
+    "active": "bold fg:#dceaff bg:#374a65", "success": "#9dd8b1",
+    "pending": "#f0ce8b", "error": "#f0a89d",
 })
 TITLE = "PROJECT OS v3"
 SUBTITLE = "Agent Development Environment"
@@ -115,7 +118,7 @@ class Terminal:
         def head():
             width = max(1, self.terminal_columns())
             return [("class:title", TITLE + "\n"), ("class:hint", SUBTITLE + "\n"),
-                    ("class:rule", "─" * min(width, 52) + "\n"), ("", clean(title))]
+                    ("class:rule", "─" * min(width, 52) + "\n"), ("class:section", clean(title))]
         header = Window(FormattedTextControl(head), style="class:panel", height=lambda: min(4, max(2, self.terminal_rows() // 3)),
                         wrap_lines=True)
         instructions = "↑ ↓ mover   Espacio marcar   Enter aplicar   Esc volver" if multiple else "↑ ↓ mover   Enter elegir   Esc volver"
@@ -123,7 +126,7 @@ class Terminal:
             instructions += "   PgUp detalles · PgDn opciones"
         body = Window(FormattedTextControl(lambda: list(rows()), focusable=True), style="class:panel", wrap_lines=True, always_hide_cursor=True)
         panels = [header, body, Window(FormattedTextControl([("class:hint", instructions)]),
-                                       style="class:panel", height=lambda: min(3, max(1, (len(instructions) + max(1, self.terminal_columns()) - 1)
+                                       style="class:footer", height=lambda: min(3, max(1, (len(instructions) + max(1, self.terminal_columns()) - 1)
                                                                 // max(1, self.terminal_columns()))), wrap_lines=True)]
         return Application(layout=Layout(HSplit(panels), focused_element=body),
                            key_bindings=keys, style=STYLE, full_screen=True).run()
@@ -170,7 +173,7 @@ class Terminal:
         except (EOFError, KeyboardInterrupt):
             pass
 
-    def entry(self, label, *, paths=False, default=""):
+    def entry(self, label, *, paths=False, default="", secret=False):
         keys = KeyBindings()
 
         @keys.add("escape", eager=True)
@@ -178,7 +181,7 @@ class Terminal:
             event.app.exit(result="")
 
         try:
-            return prompt(clean(label) + "  › ", default=default, key_bindings=keys,
+            return prompt(clean(label) + "  › ", default=default, key_bindings=keys, is_password=secret,
                           completer=PathCompleter(expanduser=True, only_directories=True) if paths else None).strip()
         except (EOFError, KeyboardInterrupt):
             return ""
@@ -283,23 +286,19 @@ class Administration:
         native_name = "GitHub CLI" if github else name
         while True:
             installed = self.providers.native_detect(provider)
-            options = [("configure", "Configurar o reparar")]
+            options = [("configure", "Configurar"), ("repair", "Reparar/reconectar")]
             if github and shutil.which("git"):
                 options.append(("author", "Editar autor Git"))
+            info = [state_row("Herramienta", installed)]
             if installed == "Instalado":
+                info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
                 options += [("verify", "Verificar"), ("disconnect", "Desconectar")]
-            choice = self.ui.menu(name, options + [("back", "Volver")], descriptions=[installed])
+            choice = self.ui.menu(name, options + [("back", "Volver")], descriptions=info)
             if choice in (None, "back"):
                 return
-            if choice == "configure":
-                edit = False
-                if installed == "Instalado" and name != "ADB":
-                    mode = self.ui.menu(name, [("keep", "Reutilizar la sesión nativa"),
-                                               ("edit", "Reconectar o cambiar cuenta"), ("back", "Volver")])
-                    if mode in (None, "back"):
-                        continue
-                    edit = mode == "edit"
-                if self.providers.native_setup(native_name, provider, self.ui, root=self.root, edit=edit) and github:
+            if choice in ("configure", "repair"):
+                if self.providers.native_setup(native_name, provider, self.ui, root=self.root,
+                                               edit=choice == "repair") and github:
                     self.providers.native_setup("Git", self.providers.NATIVE["Git"], self.ui,
                                                 root=self.root)
             elif choice == "author":
@@ -322,15 +321,21 @@ class Administration:
             rc, output = self.providers.probe([*cmd, "status"])
             state = "Estado local sin confirmar" if rc else (
                 "Sesión guardada" if json.loads(output)["configured"] else "Sin configurar")
-            choice = self.ui.menu(name, [("configure", "Configurar o editar"),
-                ("verify", "Verificar sesión"), ("disconnect", "Desconectar sesión local"),
-                ("back", "Volver")], descriptions=[state])
+            choice = self.ui.menu(name, [("configure", "Configurar"),
+                ("repair", "Reparar/reconectar"), ("verify", "Verificar"),
+                ("disconnect", "Desconectar"), ("back", "Volver")],
+                descriptions=[state_row("Estado local", state)])
             if choice in (None, "back"):
                 return
             if choice == "disconnect" and not self.ui.confirm("Desconectar " + name, [
                     "Retira la sesión guardada de esta instalación. Los recursos permanecen en el proveedor."]):
                 continue
+            if choice == "configure" and state == "Sesión guardada":
+                self.ui.show(name, ["La sesión ya está guardada. Usa Verificar o Reparar/reconectar."])
+                continue
             extra = []
+            if choice == "repair":
+                choice = "configure"
             if choice == "configure" and module == "drive_setup":
                 source = self.ui.menu(name, [("import", "Importar cliente OAuth Desktop"),
                                              ("reuse", "Reutilizar cliente guardado"), ("back", "Volver")])
@@ -364,26 +369,32 @@ class Administration:
                     info.append("Transición de systemd pendiente.")
                 if status.get("maintenance_state") not in (None, "idle"):
                     info.append("Mantenimiento: " + status["maintenance_state"])
-                choice = self.ui.menu("Local Bridge", [("disconnect", "Revocar acceso de Browser"),
+                choice = self.ui.menu("Local Bridge", [("diagnose", "Verificar"),
+                                      ("disconnect", "Desconectar Browser"),
                                       ("stop", "Detener servicio"), ("back", "Volver")], descriptions=info)
-                if choice in ("disconnect", "stop"):
+                if choice in (None, "back"):
+                    return
+                if choice == "diagnose":
+                    self.diagnostics()
+                else:
                     self.action("disconnect") if choice == "disconnect" else self.action("service", "stop")
-                return
+                continue
             if status.get("prepared"):
                 connected = status.get("browser_enabled")
-                options = [("diagnose", "Verificar estado"), ("connect", "Iniciar y conectar Browser")]
+                options = [("connect", "Conectar Browser"), ("diagnose", "Verificar")]
                 if connected or status.get("browser_marker"):
-                    options.append(("disconnect", "Revocar acceso de Browser"))
-                options += [("stop", "Detener servicio"), ("restart", "Reiniciar servicio"),
+                    options.append(("disconnect", "Desconectar Browser"))
+                options += [("stop", "Detener servicio"), ("restart", "Reparar/reconectar — Reiniciar servicio"),
                             ("maintenance", ("Deshabilitar" if status["maintenance_enabled"] else "Habilitar")
                              + " mantenimiento remoto del kit")]
-                info = [status["service"]["active"], self.connection(status)]
+                info = [state_row("Servicio local", status["service"]["active"]), self.connection(status)]
                 if status.get("maintenance_state") not in (None, "idle", "SUCCEEDED", "BLOCKED"):
                     info.append("Mantenimiento: " + status["maintenance_state"] + " · consulta Job Monitor.")
                 if status.get("unconfirmed_process_trees"):
                     info.append("Limpieza de procesos pendiente · revisa Job Monitor y la unidad de usuario.")
             else:
-                options, info = [("prepare", "Preparar HTTPS y túnel")], []
+                options, info = [("prepare", "Configurar — Preparar HTTPS y túnel"),
+                                 ("diagnose", "Verificar")], ["Instancia aún no preparada."]
             choice = self.ui.menu("Local Bridge", options + [("back", "Volver")], descriptions=info)
             if choice in (None, "back"):
                 return
@@ -409,6 +420,8 @@ class Administration:
             return "Browser autenticado · " + status["browser_connection"]
         if status.get("browser_enabled"):
             return "Acceso autorizado · verifica health autenticado en Browser"
+        if status.get("unavailable"):
+            return "Conexión Browser no verificable"
         return "Acceso Browser desconectado"
 
     def prepare_bridge(self):
@@ -451,11 +464,18 @@ class Administration:
             self.providers.execute([*args, "--prepare-service", "--tunnel-client", str(tunnel)])
 
     def diagnostics(self):
-        status = self.status()
-        options = [("sdk", "SDKs y herramientas de build")]
-        options += [(key, key) for key in ("host", "security", "runtime", "service", "network", "jobs", "audit")]
-        summary = [platform.release(), "Python " + platform.python_version(), self.connection(status)]
+        labels = {"host": "Sistema y entorno WSL", "security": "Seguridad del entorno",
+                  "runtime": "Runtime y herramientas", "service": "Servicio local",
+                  "network": "Red y HTTPS local", "jobs": "Estado de Jobs",
+                  "audit": "Auditoría del Bridge"}
+        options = [("sdk", "SDKs y herramientas de build"), *labels.items()]
         while True:
+            status = self.status()
+            service = status.get("service") or {}
+            summary = [platform.release(), "Python " + platform.python_version(),
+                       state_row("Servicio local", service.get("active", "Sin confirmar")),
+                       self.connection(status),
+                       "Las observaciones locales no requieren una conexión Browser."]
             choice = self.ui.menu("Entorno y diagnóstico", options + [("back", "Volver")], descriptions=summary)
             if choice in (None, "back"):
                 return
@@ -470,8 +490,17 @@ class Administration:
                     "Expo / React Native · usa Node y las dependencias y CLI locales del proyecto.",
                     "Consulta local-bridge/WSL-VALIDATION.md para preparar las rutas del servicio y verificar desde un Job."])
             else:
-                result = self.query("diagnostics", choice)
-                self.ui.show(choice, self.evidence(result))
+                result = self.query("diagnostics", choice) if choice not in ("host", "security") else None
+                if not result or result.get("status") != "observed":
+                    result = self.providers.bridge_local_diagnostics(self.root, self.instance, choice)
+                lines = ["Alcance: observación local; no certifica acceso remoto."] if result and result.get("scope") == "local" else []
+                if not result:
+                    lines.append("No se pudo obtener la observación local. Comprueba el entorno y el runtime.")
+                elif result.get("reason") == "reviewed_runtime_required":
+                    lines.append("Esta sección requiere una instancia privada y el runtime revisado.")
+                else:
+                    lines.extend(self.evidence(result))
+                self.ui.show(labels[choice], lines)
 
     @staticmethod
     def evidence(result):
