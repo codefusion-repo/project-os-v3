@@ -1041,3 +1041,35 @@ class ProviderGuidanceAndCleanup(unittest.TestCase):
         ui.command_result.assert_called_once()
         self.assertIn("sin confirmar", str(ui.command_result.call_args))
         self.assertIn("API Key", str(ui.menu.call_args.kwargs["descriptions"]))
+
+
+class ProjectCanonicalEdit(unittest.TestCase):
+    def test_legacy_subfolder_preference_blocks_duplicate_checkout(self):
+        admin = tui.Administration(selector, setup, ui=RecordingUI())
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "repo"
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            sub = root / "sub"
+            sub.mkdir()
+            legacy = {"name": "Legacy", "path": str(sub), "repositories": []}
+            with self.assertRaisesRegex(local.ProjectError, "ya está vinculada"):
+                admin.project_candidate(root, [legacy])
+            candidate, _, _ = admin.project_candidate(sub, [legacy], previous=legacy)
+            self.assertEqual(candidate["path"], str(root))
+
+    def test_edit_persists_canonical_checkout_root(self):
+        ui = Mock()
+        admin = tui.Administration(selector, setup, ui=ui)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "repo"
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            sub = root / "sub"
+            sub.mkdir()
+            previous = {"name": "Old", "path": str(root), "repositories": []}
+            updated = {"name": "New", "path": str(sub), "repositories": []}
+            ui.menu.side_effect = [0, "edit", "back"]
+            with patch.object(admin, "project_entries", return_value=[previous]), \
+                    patch.object(admin, "edit_project", return_value=updated), \
+                    patch.object(admin, "save_projects") as save:
+                admin.manage_projects(Path(folder) / "projects.json")
+            self.assertEqual(save.call_args.args[2], [{"name": "New", "path": str(root), "repositories": []}])

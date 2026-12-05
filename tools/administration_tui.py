@@ -793,8 +793,17 @@ class Administration:
         central = self.local.path(self.root)
         if folder == central or central in folder.parents:
             raise self.local.ProjectError("La instalación central se administra en Actualización.")
-        if any(entry is not previous and self.local.path(entry["path"]) == folder for entry in entries):
-            raise self.local.ProjectError("La carpeta ya está vinculada.")
+        for registered in entries:
+            if registered is previous:
+                continue
+            try:
+                existing = self.local.path(registered["path"])
+                if existing == folder or (root and root in existing.parents
+                        and existing.is_dir() and self.local.git_root(existing, timeout=2) == root):
+                    raise self.local.ProjectError("La carpeta ya está vinculada.")
+            except OSError:
+                # A stale preference may still be removed in Administrar proyectos.
+                continue
         branch, repository = self.local.checkout_identity(root) if root else (None, None)
         name = folder.name
         if not name or not name.isprintable() or len(name) > 100:
@@ -905,7 +914,8 @@ class Administration:
                 updated = self.edit_project(active)
                 if updated:
                     try:
-                        self.project_candidate(updated["path"], entries, previous=active)
+                        candidate, _, _ = self.project_candidate(updated["path"], entries, previous=active)
+                        updated["path"] = candidate["path"]
                     except (OSError, self.local.ProjectError):
                         self.ui.show("Proyectos", ["La carpeta no se pudo vincular o ya está registrada."])
                         continue
