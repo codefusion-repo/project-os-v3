@@ -1,14 +1,23 @@
 """Disposable maintenance contract tests. No real systemd or network calls."""
+from contextlib import contextmanager, nullcontext, redirect_stdout
+import fcntl
+import io
 import json
 import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
+from project_os_bridge import admin
+from project_os_bridge.core import Jobs
+from project_os_bridge.lifecycle import UNIT
 from project_os_bridge import maintenance as m
+from project_os_bridge.service_setup import render_unit
 
 OLD = "1" * 40
 NEW = "2" * 40
@@ -95,6 +104,95 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(self.submit("next")["state"], "ACCEPTED")
         self.launch.assert_called_once()
         self.assertEqual(self.service.status("request-1")["state"], "BLOCKED")
+
+    def test_local_revoke_and_stop_precede_accepted_or_recovery_state(self):
+        self.launch.side_effect = subprocess.TimeoutExpired("systemd", 10)
+        self.assertEqual(self.submit()["state"], "ACCEPTED")
+        jobs = Jobs(self.service.state)
+        marker = self.service.state / m.FLAGS[0]
+        unit = self.root / "service" / UNIT
+        unit.write_text(render_unit(self.root, self.service.python))
+        unit.chmod(0o600)
+        self.assertFalse(self.service.python.exists())
+        (self.service.venv / m.RECEIPT).unlink()
+        native_actions = []
+        active, pending = "activating", "42"
+
+        def systemctl(argv, **_kwargs):
+            nonlocal active, pending
+            self.assertEqual(argv[:3], ["/usr/bin/systemctl", "--user", "--no-pager"])
+            self.assertEqual(argv[-1], UNIT)
+            if argv[3] == "show":
+                fields = dict(Id=UNIT, LoadState="loaded", FragmentPath=str(unit), DropInPaths="",
+                              NeedDaemonReload="yes", ActiveState=active, UnitFileState="linked", Job=pending)
+                return SimpleNamespace(returncode=0, stdout="\n".join(f"{k}={v}" for k, v in fields.items()))
+            native_actions.append(argv[3:])
+            self.assertEqual(argv[3:], ["stop", "--job-mode=replace", UNIT])
+            self.assertFalse(marker.exists())
+            with (self.service.store / "lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if active == "active":
+                return SimpleNamespace(returncode=1, stdout="")
+            active, pending = "inactive", ""
+            return SimpleNamespace(returncode=0, stdout="")
+
+        @contextmanager
+        def lifecycle_lock(*, wait):
+            self.assertTrue(wait)
+            self.assertFalse(marker.exists())
+            # Model a local connect admitted just before withdrawal acquired
+            # the lifecycle lock. Its marker must not outlive the stop.
+            marker.touch(mode=0o600)
+            yield
+
+        def local(*args, fails=False):
+            output = io.StringIO()
+            with (patch.object(sys, "argv", ["admin", "--root", str(self.root), *args]),
+                  redirect_stdout(output), patch.object(admin, "exclusive_lifecycle", lifecycle_lock),
+                  patch("project_os_bridge.lifecycle.subprocess.run", side_effect=systemctl),
+                  patch("project_os_bridge.workos_auth.load_config", side_effect=AssertionError("OAuth must be optional"))):
+                if fails:
+                    with self.assertRaises(SystemExit) as failed, patch.object(sys, "stderr", io.StringIO()):
+                        admin.main()
+                    self.assertEqual(failed.exception.code, 1)
+                else:
+                    admin.main()
+            return json.loads(output.getvalue())
+
+        accepted = self.service.active.read_bytes()
+        queued = jobs.submit("fixture", ["false"], str(self.kit), "accepted")
+        self.assertTrue(local("disconnect")["browser_revoked"])
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.service.active.read_bytes(), accepted)
+        self.assertEqual(jobs.get("fixture", queued["job_id"])["state"], "CANCELLED")
+        self.assertEqual(native_actions, [])
+
+        self.service.transition(self.service.current(), "LOCAL_RECOVERY_REQUIRED", "restoring")
+        record = self.service.active.read_bytes()
+        m.save(self.service.venv / m.RECEIPT, {"invalid": True})
+        marker.touch(mode=0o600)
+        marker.write_text("maintenance:" + m.request_id("request-1") + "\n")
+        queued = jobs.submit("fixture", ["false"], str(self.kit), "recovery")
+        before = local("--local-only", "status")
+        self.assertEqual(before["maintenance_state"], "LOCAL_RECOVERY_REQUIRED")
+        self.assertTrue(before["service"]["pending_job"])
+        result = local("service", "stop")
+        self.assertTrue(result["browser_revoked"])
+        self.assertEqual(result["service"]["active"], "inactive")
+        self.assertEqual(local("--local-only", "status")["service"], result["service"])
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.service.active.read_bytes(), record)
+        self.assertEqual(jobs.get("fixture", queued["job_id"])["state"], "CANCELLED")
+        self.assertEqual(len(native_actions), 1)
+
+        active = "active"
+        result = local("service", "stop", fails=True)
+        self.assertTrue(result["browser_revoked"])
+        self.assertIsNone(result["service"])
+        self.assertFalse(marker.exists())
+        self.assertEqual(local("--local-only", "status")["service"]["active"], "active")
+        self.assertEqual(self.service.active.read_bytes(), record)
+        self.assertEqual(len(native_actions), 2)
 
     def test_wrong_approved_digest_blocks_before_quiescence(self):
         # Real preflight and run state machine; only external dependencies are
@@ -240,7 +338,10 @@ class MaintenanceTests(unittest.TestCase):
             events.append(action)
             self.assertEqual(args[:2], ("--maintenance-request", result["id"]))
             if revoke_during and action == revoke_during[0]:
-                (service.state / revoke_during[1]).unlink()
+                if revoke_during[1] == m.FLAGS[0]:
+                    m.revoke_browser(self.root)
+                else:
+                    (service.state / revoke_during[1]).unlink()
             if action == "recover-release":
                 self.assertEqual(service.current()["state"], "LOCAL_RECOVERY_REQUIRED")
                 if recovery == "partial":
@@ -260,7 +361,7 @@ class MaintenanceTests(unittest.TestCase):
             events.append("readiness")
             assert_suspended()
             if revoke_during and revoke_during[0] == "readiness":
-                (service.state / revoke_during[1]).unlink()
+                m.revoke_browser(self.root)
             if "readiness" in (fail, recovery):
                 raise RuntimeError("fixture failure")
 
@@ -328,7 +429,11 @@ class MaintenanceTests(unittest.TestCase):
                         self.assertFalse((service.state / revoke_during[1]).exists())
             else:
                 self.assertFalse(service.enabled())
-                self.assertEqual(events[-1], fail)
+                if revoke_during:
+                    self.assertFalse((service.state / m.FLAGS[0]).exists())
+                    self.assertEqual(events, ["stop", "fence", "restore", "release"])
+                else:
+                    self.assertEqual(events[-1], fail)
             with self.assertRaises(ValueError):
                 service.run(result["id"])
         else:
@@ -353,6 +458,9 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_rollback_order_and_audit_preservation(self):
         self.run_fixture(rollback=True)
+
+    def test_rollback_does_not_start_after_local_revoke_at_release(self):
+        self.run_fixture(rollback=True, fail="starting", revoke_during=("release", m.FLAGS[0]))
 
     def test_failure_after_fence_requires_local_recovery(self):
         self.run_fixture(fail="upgrade")

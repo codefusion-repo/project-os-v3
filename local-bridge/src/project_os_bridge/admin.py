@@ -1,18 +1,24 @@
 """Administration of the reviewed local installation and its private evidence."""
 import argparse
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
+import sqlite3
+import subprocess
 import sys
 
 from .artifacts import Artifacts
 from .core import Jobs, STATES
-from .diagnostics import Diagnostics, SECTIONS
-from .lifecycle import exclusive_lifecycle, operate, prepared_unit
-from .maintenance import FLAG, Maintenance, TERMINAL, maintenance_records
+from .lifecycle import exclusive_lifecycle, operate, prepared_unit, snapshot, unit_path
+from .maintenance import DiagnosticFailure, FLAG, FLAGS, Maintenance, TERMINAL, maintenance_records, revoke_browser
 from .methodology import installed_receipt
 from .observability import browser_connection
-from .workos_auth import BROWSER_ACCESS, load_config, private_file
+from .private_paths import private_directory, private_file
+from .worker import exclusive_worker, recover
+
+BROWSER_ACCESS = FLAGS[0]
+ADMIN_ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
 
 
 def marker(state, name, enabled):
@@ -29,15 +35,88 @@ def marker(state, name, enabled):
             path.unlink()
 
 
+def cancel_queued(state, actor=None):
+    if os.path.lexists(state / "jobs.sqlite3"):
+        Jobs(state).cancel_queued(actor)
+
+
+def observe_stopped(state):
+    if (state / "jobs.sqlite3").is_file():
+        jobs = Jobs(state)
+        with exclusive_worker(jobs):
+            recover(jobs)
+
+
+def maintenance_state(maintenance):
+    try:
+        record = maintenance.current()
+        return record["state"] if record else "idle"
+    except (OSError, ValueError, TypeError, KeyError):
+        return "state_unreadable"
+
+
+def local_status(root, maintenance):
+    private_directory(root)
+    state = root / "state"
+    private_directory(state)
+    result = {"browser_marker": os.path.lexists(state / BROWSER_ACCESS),
+              "maintenance_state": maintenance_state(maintenance), "service": None}
+    try:
+        result["service"] = snapshot(unit_path(root), allow_reload=True)
+    except ADMIN_ERRORS:
+        pass
+    return result
+
+
+def withdraw(root, maintenance, *, stopping):
+    revoke_browser(root)
+    result = {"browser_revoked": True, "service": None, "jobs_observed": False}
+    state = root / "state"
+    try:
+        if stopping:
+            # Barrier for an already-admitted start or explicit local connect.
+            # HTTP can need this lock during shutdown, so release it before stop.
+            try:
+                with maintenance.locked():
+                    revoke_browser(root)
+            except (OSError, ValueError):
+                # An unavailable maintenance lock cannot admit another start.
+                # Still reconcile any native start already queued for this unit.
+                pass
+            with exclusive_lifecycle(wait=True):
+                revoke_browser(root)
+                try:
+                    result["service"] = operate(unit_path(root), "stop", stop_pending=True)
+                finally:
+                    cancel_queued(state)
+                observe_stopped(state)
+        else:
+            lock = maintenance.locked() if os.path.lexists(root / "service") else nullcontext()
+            with lock:
+                revoke_browser(root)
+                cancel_queued(state)
+    except ADMIN_ERRORS:
+        result["browser_revoked"] = not os.path.lexists(state / BROWSER_ACCESS)
+    else:
+        result["jobs_observed"] = True
+    return result
+
+
 def status(root, verifier, maintenance):
+    from .diagnostics import Diagnostics
+
     prepared = os.path.lexists(root / "service")
     result = {"revision": installed_receipt()["sha"], "prepared": prepared}
     if prepared:
-        service = operate(prepared_unit(root), "status")
-        counts = Diagnostics(verifier, root).jobs().get("counts", {})
+        service = operate(prepared_unit(root, allow_fenced=True), "status")
+        jobs = Diagnostics(verifier, root).jobs()
+        counts = jobs.get("counts", {})
         result.update(service=service, browser_enabled=verifier.enabled(),
+                      browser_marker=os.path.lexists(verifier.state_dir / BROWSER_ACCESS),
                       browser_connection=browser_connection(verifier) if service["active"] == "active" else None,
                       maintenance_enabled=maintenance.enabled(),
+                      maintenance_state=maintenance_state(maintenance),
+                      unconfirmed_process_trees=jobs.get("unconfirmed_process_trees", 0),
                       active_jobs=sum(counts.get(key, 0) for key in ("QUEUED", "RUNNING")))
     return result
 
@@ -45,6 +124,7 @@ def status(root, verifier, maintenance):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--local-only", action="store_true", help="Read native service status without the runtime")
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("status")
     service = commands.add_parser("service")
@@ -71,26 +151,48 @@ def main():
     artifact.add_argument("artifact_id")
     commands.add_parser("remove-orphan-artifacts")
     detail = commands.add_parser("diagnostics")
-    detail.add_argument("section", choices=SECTIONS)
+    detail.add_argument("section")
     args = parser.parse_args()
     os.umask(0o077)
     try:
         if os.getuid() == 0:
             raise PermissionError("An unprivileged operator is required")
         root = args.root
-        verifier = load_config(root / "oauth.json", root / "state")
-        maintenance = Maintenance(root, Path(sys.prefix).parents[1])
         action = args.action
+        stopping = action == "service" and args.operation == "stop"
+        maintenance = Maintenance(root, Path(sys.prefix).parents[1])
+        if action == "disconnect" or stopping:
+            result = withdraw(root, maintenance, stopping=stopping)
+            print(json.dumps(result))
+            if not (result["browser_revoked"] and result["jobs_observed"] and (not stopping or result["service"])):
+                parser.exit(1, "LOCAL_WITHDRAWAL_UNCONFIRMED: inspect native status and private Job evidence.\n")
+            return
+        if args.local_only:
+            if action != "status":
+                parser.error("--local-only is only for status")
+            print(json.dumps(local_status(root, maintenance)))
+            return
+
+        from .workos_auth import load_config
+
+        verifier = load_config(root / "oauth.json", root / "state")
         if action == "status":
             result = status(root, verifier, maintenance)
         elif action == "diagnostics":
             import ssl
+            from .diagnostics import Diagnostics, SECTIONS
+
+            if args.section not in SECTIONS:
+                parser.error("Unknown diagnostic section")
             ca = root / "service" / "ca.pem"
             private_file(ca)
             context = ssl.create_default_context(cafile=str(ca))
             result = Diagnostics(verifier, root, tls_context=context).collect(args.section)
         elif action == "update-info":
-            result = maintenance.update_info()
+            try:
+                result = maintenance.update_info()
+            except DiagnosticFailure as exc:
+                result = {"state": "unverified", "diagnostic": exc.diagnostic}
         elif action == "update-apply":
             key = f"tui-{args.expected_sha}-{args.target_sha}-{args.run}"
             result = maintenance.submit("update", args.expected_sha, args.target_sha,
@@ -132,23 +234,21 @@ def main():
                 if action == "connect":
                     operate(unit, "link")
                     operate(unit, "start")
+                    if not os.path.lexists(verifier.state_dir / BROWSER_ACCESS):
+                        cancel_queued(verifier.state_dir, verifier.subject)
                     marker(verifier.state_dir, BROWSER_ACCESS, True)
-                elif action == "disconnect":
-                    marker(verifier.state_dir, BROWSER_ACCESS, False)
-                    if (verifier.state_dir / "jobs.sqlite3").is_file():
-                        Jobs(verifier.state_dir).cancel_queued(verifier.subject)
                 elif action == "maintenance-access":
                     marker(verifier.state_dir, FLAG, args.setting == "enable")
                 else:
                     if args.operation == "restart":
                         operate(unit, "stop")
+                        observe_stopped(verifier.state_dir)
                         operate(unit, "reset-failed")
-                    if args.operation != "stop":
-                        operate(unit, "link")
-                    operate(unit, "stop" if args.operation == "stop" else "start")
+                    operate(unit, "link")
+                    operate(unit, "start")
             result = {"observed": True}
         print(json.dumps(result, ensure_ascii=True))
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+    except ADMIN_ERRORS:
         parser.exit(1, "LOCAL_ADMIN_UNAVAILABLE: check the private installation and requested operation.\n")
 
 

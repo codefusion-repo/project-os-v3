@@ -16,15 +16,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID, ExtendedKeyUsageOID
 
-from .workos_auth import load_config, private_directory
-
-SAFE_PATH = re.compile(r"/[A-Za-z0-9_./-]+")
-
-
-def checked_path(path):
-    if not SAFE_PATH.fullmatch(str(path)) or path.resolve(strict=True) != path:
-        raise ValueError("Canonical path without shell or systemd metacharacters required")
-    return path
+from .private_paths import SAFE_PATH, checked_path, private_directory
+from .workos_auth import load_config
 
 
 def write_new(path, data):

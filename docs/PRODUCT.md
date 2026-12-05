@@ -6,6 +6,6 @@ La decisión de producción define un entorno WSL dedicado para agentes, con Bro
 - Local Bridge autentica la conexión, ejecuta un terminal general bajo el usuario WSL, conserva Jobs y evidencia privada, y mantiene su instalación verificada.
 - Codex es una CLI opcional. Browser utiliza el mismo entorno para delegar o continuar directamente, previa reconciliación.
 - Las herramientas y sus cuentas se configuran en Integraciones y aplican sus permisos nativos. La TUI ofrece asimismo una lista opcional de proyectos, diagnóstico, Job Monitor y actualización.
-- Los prototipos pueden crearse en carpetas sin Git. El trabajo versionado conserva la unidad GitHub, la revisión independiente y los controles de integración. Los artefactos se conservan y entregan de forma independiente, según el resultado solicitado.
+- Los prototipos pueden crearse en carpetas sin Git. El trabajo versionado conserva la unidad GitHub, la revisión independiente y los controles de integración. Los artefactos se conservan y entregan de forma independiente. La identidad receptora verifica el acceso y los bytes cuando el resultado incluye recepción privada.
 
 La instalación limpia en WSL es el recorrido de producción. Las revisiones compatibles de producción se actualizan y restauran mediante receipts, CI, digest del wheel y quiescencia. Las decisiones y evidencias del MVP se conservan en Git y GitHub. [Contrato Bridge](../local-bridge/README.md) · [Metodología](../PROJECT_OS.md) · [Validación de instalación](../local-bridge/WSL-VALIDATION.md)

@@ -10,12 +10,9 @@ import tempfile
 import uuid
 
 from .core import ID, now
-from .workos_auth import private_directory, private_file
+from .private_paths import private_directory, private_file
 
-MAX_FILE = 1024**3
-MAX_STORE = 4 * MAX_FILE
 MAX_INLINE = 48 * 1024
-MAX_PER_JOB = 32
 BLOCK = 1024 * 1024
 
 
@@ -58,58 +55,67 @@ class Artifacts:
             raise ValueError("INVALID_ARTIFACT_NAME")
         with self.locked():
             authorize()
-            total = sum(item.stat().st_size for item in self.root.iterdir() if item.is_file())
             fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as data:
-                before = os.fstat(data.fileno())
+                before = os.fstat(fd)
                 if not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid():
                     raise ValueError("ARTIFACT_REGULAR_OWNER_FILE_REQUIRED")
-                if before.st_size > MAX_FILE or total + before.st_size > MAX_STORE:
-                    raise ValueError("ARTIFACT_STORAGE_LIMIT")
-                fd, temp_name = tempfile.mkstemp(dir=self.root, prefix=".staged-")
-                staged = Path(temp_name)
+                digest = self.read_source(data, before, authorize)
+                with self.jobs.transaction(write=False) as conn:
+                    existing = conn.execute("""SELECT * FROM artifacts WHERE job_id=? AND
+                                               name=? AND sha256=? AND label IS ?""",
+                                            (job_id, source.name, digest, label)).fetchone()
+                if existing is not None:
+                    return self.read_copy(existing, authorize=authorize)
+                record = {"id": uuid.uuid4().hex, "job_id": job_id, "name": source.name,
+                          "label": label, "size": before.st_size, "sha256": digest, "created_at": now()}
+                target = self.root / digest
+                staged = None
                 try:
-                    sha, size = hashlib.sha256(), 0
-                    with os.fdopen(fd, "wb") as copy:
-                        while block := data.read(BLOCK):
-                            authorize()
-                            size += len(block)
-                            if size > before.st_size:
+                    # A repeat or alias must not need space for another copy.
+                    if not os.path.lexists(target):
+                        fd, temp_name = tempfile.mkstemp(dir=self.root, prefix=".staged-")
+                        staged = Path(temp_name)
+                        with os.fdopen(fd, "wb") as copy:
+                            data.seek(0)
+                            if self.read_source(data, before, authorize, copy) != digest:
                                 raise ValueError("ARTIFACT_SOURCE_CHANGED")
-                            sha.update(block)
-                            copy.write(block)
-                        if stamp(before) != stamp(os.fstat(data.fileno())) or size != before.st_size:
-                            raise ValueError("ARTIFACT_SOURCE_CHANGED")
-                        copy.flush()
-                        os.fsync(copy.fileno())
-                    digest = sha.hexdigest()
-                    target = self.root / digest
+                            copy.flush()
+                            os.fsync(copy.fileno())
+                    result = self.read_copy(record, authorize=authorize, path=staged)
                     with self.jobs.transaction() as conn:
                         authorize()
-                        existing = conn.execute("""SELECT * FROM artifacts WHERE job_id=? AND
-                                                   name=? AND sha256=? AND label IS ?""",
-                                                (job_id, source.name, digest, label)).fetchone()
-                        if existing:
-                            ident = existing["id"]
-                        else:
-                            if conn.execute("SELECT count(*) FROM artifacts WHERE job_id=?", (job_id,)).fetchone()[0] >= MAX_PER_JOB:
-                                raise ValueError("ARTIFACT_JOB_LIMIT")
-                            ident = uuid.uuid4().hex
-                            conn.execute("INSERT INTO artifacts VALUES (?,?,?,?,?,?,?)",
-                                         (ident, job_id, source.name, label, size, digest, now()))
-                        if os.path.lexists(target):
-                            if private_file(target).st_size != size:
-                                raise ValueError("ARTIFACT_INTEGRITY_ERROR")
-                        else:
+                        if staged is not None:
                             staged.rename(target)
-                            dirfd = os.open(self.root, os.O_DIRECTORY)
-                            try:
-                                os.fsync(dirfd)
-                            finally:
-                                os.close(dirfd)
+                        # Also sync a reused blob: an earlier registration may
+                        # have renamed it before directory sync or commit failed.
+                        dirfd = os.open(self.root, os.O_DIRECTORY)
+                        try:
+                            os.fsync(dirfd)
+                        finally:
+                            os.close(dirfd)
+                        conn.execute("INSERT INTO artifacts VALUES (?,?,?,?,?,?,?)", tuple(record.values()))
+                    return result
                 finally:
-                    staged.unlink(missing_ok=True)
-        return self.get(actor, ident, authorize=authorize)
+                    # A published blob may already have a committed reference.
+                    # Only explicit orphan cleanup may remove it after failure.
+                    if staged is not None:
+                        staged.unlink(missing_ok=True)
+
+    @staticmethod
+    def read_source(data, before, authorize, copy=None):
+        sha, size = hashlib.sha256(), 0
+        while block := data.read(BLOCK):
+            authorize()
+            size += len(block)
+            if size > before.st_size:
+                raise ValueError("ARTIFACT_SOURCE_CHANGED")
+            sha.update(block)
+            if copy is not None:
+                copy.write(block)
+        if stamp(before) != stamp(os.fstat(data.fileno())) or size != before.st_size:
+            raise ValueError("ARTIFACT_SOURCE_CHANGED")
+        return sha.hexdigest()
 
     def remove(self, actor, ident):
         if not ID.fullmatch(ident):
@@ -136,7 +142,7 @@ class Artifacts:
                     private_file(path)
                     path.unlink()
 
-    def get(self, actor, ident, *, authorize=lambda: None):
+    def get(self, actor, ident, *, cursor=None, limit=16384, authorize=lambda: None):
         if not ID.fullmatch(ident):
             raise ValueError("INVALID_ARTIFACT_ID")
         with self.jobs.transaction(write=False) as conn:
@@ -144,25 +150,42 @@ class Artifacts:
                                WHERE a.id=? AND j.principal=?""", (ident, actor)).fetchone()
             if row is None:
                 raise ValueError("ARTIFACT_NOT_FOUND")
+        return self.read_copy(row, cursor=cursor, limit=limit, authorize=authorize)
+
+    def read_copy(self, row, *, cursor=None, limit=16384, authorize, path=None):
         target = self.root / row["sha256"]
-        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(path if path is not None else target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        result = dict(row)
+        result.update(artifact_id=result.pop("id"), location=str(target),
+                      recovery="paged_base64_or_wsl_private_file", inline_base64=None)
         with os.fdopen(fd, "rb") as handle:
             info = os.fstat(handle.fileno())
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
                     or info.st_mode & 0o077 or info.st_size != row["size"]):
                 raise ValueError("ARTIFACT_INTEGRITY_ERROR")
-            sha, inline = hashlib.sha256(), bytearray()
-            while block := handle.read(BLOCK):
-                authorize()
-                sha.update(block)
-                if row["size"] <= MAX_INLINE:
-                    inline.extend(block)
-            if sha.hexdigest() != row["sha256"] or stamp(info) != stamp(os.fstat(handle.fileno())):
+            authorize()
+            if cursor is not None:
+                if not 0 <= cursor <= info.st_size or not 1 <= limit <= 16384:
+                    raise ValueError("INVALID_ARTIFACT_PAGE")
+                handle.seek(cursor)
+                page = handle.read(limit)
+                end = cursor + len(page)
+                result.update(verified=False, page={"cursor": cursor, "next_cursor": end,
+                               "has_more": end < info.st_size,
+                               "bytes_base64": base64.b64encode(page).decode("ascii")})
+            else:
+                sha, inline = hashlib.sha256(), bytearray()
+                while block := handle.read(BLOCK):
+                    authorize()
+                    sha.update(block)
+                    if info.st_size <= MAX_INLINE:
+                        inline.extend(block)
+                if sha.hexdigest() != row["sha256"]:
+                    raise ValueError("ARTIFACT_INTEGRITY_ERROR")
+                result["verified"] = True
+                if info.st_size <= MAX_INLINE:
+                    result["recovery"] = "inline_base64_or_wsl_private_file"
+                    result["inline_base64"] = base64.b64encode(inline).decode("ascii")
+            if stamp(info) != stamp(os.fstat(handle.fileno())):
                 raise ValueError("ARTIFACT_INTEGRITY_ERROR")
-        result = dict(row)
-        result.update(artifact_id=result.pop("id"), verified=True, location=str(target),
-                      recovery="wsl_private_file", inline_base64=None)
-        if row["size"] <= MAX_INLINE:
-            result.update(recovery="inline_base64_or_wsl_private_file",
-                          inline_base64=base64.b64encode(inline).decode("ascii"))
         return result

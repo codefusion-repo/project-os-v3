@@ -37,6 +37,7 @@ from .methodology import installed_context, installed_receipt
 from .readiness import read_metadata, verify_metadata
 from .security import Audit, RequestGate
 from .worker import reconcile, run_pending
+from .process_owner import identity
 from .workos_auth import SCOPE, load_config, private_directory, private_file
 
 
@@ -135,12 +136,28 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
                 receipt = None
             recovering = jobs.recovery_count()
             from importlib.metadata import version
-            busy = maintenance_pending(maintenance)
-            return {"status": "ready" if receipt and not busy else "limited",
+            record = None
+            maintenance_state = "unavailable" if maintenance is None else "idle"
+            try:
+                record = maintenance.current() if maintenance else None
+                if record:
+                    maintenance_state = record["state"]
+                busy = record is not None and maintenance_state not in MAINTENANCE_TERMINAL
+            except (OSError, ValueError, KeyError, TypeError):
+                maintenance_state, busy = "state_unreadable", True
+            owner_live = recovering and any(identity(saved["pid"]) == saved for saved in jobs.unconfirmed_owners())
+            scope = ("maintenance" if busy else "dispatcher" if owner_live else
+                     "overlapping_cwds" if recovering else "none_observed")
+            return {"status": "ready" if receipt and scope == "none_observed" else "limited",
                     "version": version("project-os-local-bridge"), "receipt": receipt,
-                    "execution_ready": receipt is not None and not busy,
-                    "recovery": {"unconfirmed_process_trees": recovering},
-                    "maintenance_available": maintenance is not None and maintenance.enabled()}
+                    "execution_ready": receipt is not None and not busy and not owner_live,
+                    "execution_scope": scope,
+                    "recovery": {"unconfirmed_process_trees": recovering,
+                                 "action": "reconcile_job_then_verify_effects" if recovering else None},
+                    "maintenance_state": maintenance_state,
+                    "maintenance_available": maintenance is not None and not busy and not recovering
+                    and maintenance.enabled(),
+                    "scope": "local_observation"}
         return await call(collect)
 
     @mcp.tool(annotations=Read)
@@ -212,10 +229,12 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
         return await call(lambda: artifacts.register(actor, job_id, path, label, authorize=principal))
 
     @mcp.tool(annotations=Read)
-    async def get_artifact(artifact_id: StrictStr) -> dict:
-        """Verify a private copy and report its actual recovery channel and metadata."""
+    async def get_artifact(artifact_id: StrictStr, cursor: StrictInt | None = None,
+                           limit: StrictInt = 16384) -> dict:
+        """Verify a private copy or read one bounded base64 byte page. Verify assembled bytes against sha256."""
         actor = actor_for_request()
-        return await call(lambda: artifacts.get(actor, artifact_id, authorize=principal))
+        return await call(lambda: artifacts.get(actor, artifact_id, cursor=cursor, limit=limit,
+                                               authorize=principal))
 
     @mcp.tool(annotations=Read)
     async def methodology_context(workflow: StrictStr, skills: list[StrictStr], templates: list[StrictStr],

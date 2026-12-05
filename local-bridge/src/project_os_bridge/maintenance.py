@@ -181,6 +181,15 @@ def marker_stamp(path, expected, *, stamp=None, replacement=None):
         return observed
 
 
+def revoke_browser(root):
+    """Unlink both an enabled and a suspended marker, independent of maintenance."""
+    private_dir(root)
+    state = root / "state"
+    private_dir(state)
+    (state / FLAGS[0]).unlink(missing_ok=True)
+    sync_dir(state)
+
+
 def unique(pairs):
     result = {}
     for key, value in pairs:
@@ -625,22 +634,26 @@ class Maintenance:
 
     def update_info(self):
         """Read canonical main and reuse the existing maintenance evidence gate."""
-        current = receipt(self.venv)["sha"]
+        with diagnostic_step("admission"):
+            current = receipt(self.venv)["sha"]
         config = None
-        target = api("/git/ref/heads/main", config)["object"]["sha"]
-        if not SHA.fullmatch(target):
-            raise ValueError("Invalid main SHA")
+        with diagnostic_step("github_main"):
+            target = api("/git/ref/heads/main", config)["object"]["sha"]
+            if not SHA.fullmatch(target):
+                raise ValueError("Invalid main SHA")
         if current == target:
             return {"state": "current"}
         if not self.enabled():
             return {"state": "not_authorized"}
-        active = self.current()
+        with diagnostic_step("admission"):
+            active = self.current()
         if active and active["state"] not in TERMINAL:
-            return {"state": "busy"}
-        result = api("/actions/runs?head_sha=" + target + "&event=push&per_page=100", config)
-        runs = result["workflow_runs"]
-        if result["total_count"] != len(runs):
-            raise ValueError("Incomplete CI evidence")
+            return {"state": "busy", "maintenance_state": active["state"]}
+        with diagnostic_step("github_run"):
+            result = api("/actions/runs?head_sha=" + target + "&event=push&per_page=100", config)
+            runs = result["workflow_runs"]
+            if result["total_count"] != len(runs):
+                raise ValueError("Incomplete CI evidence")
         candidates = [run for run in runs if run["workflow_id"] == WORKFLOW_ID
                       and run["head_sha"] == target and run["event"] == "push"]
         if len(candidates) != 1 or candidates[0]["status"] != "completed" or candidates[0]["conclusion"] != "success":
@@ -649,13 +662,14 @@ class Maintenance:
         if type(run["id"]) is not int or run["id"] <= 0 or type(run["run_attempt"]) is not int or run["run_attempt"] < 1:
             raise ValueError("Invalid CI identity")
         prefix = f"maintenance-wheel-{run['run_attempt']}-"
-        evidence = api("/actions/runs/" + str(run["id"]) + "/artifacts?per_page=100", config)
-        matches = [artifact["name"][len(prefix):] for artifact in evidence["artifacts"]
-                   if artifact["name"].startswith(prefix)]
-        if evidence["total_count"] != len(evidence["artifacts"]) or len(matches) != 1:
-            raise ValueError("Unconfirmed wheel evidence")
-        key = "tui-" + current + "-" + target + "-" + str(run["id"])
-        req = request("update", current, target, matches[0], run["id"], request_id(key))
+        with diagnostic_step("wheel_evidence"):
+            evidence = api("/actions/runs/" + str(run["id"]) + "/artifacts?per_page=100", config)
+            matches = [artifact["name"][len(prefix):] for artifact in evidence["artifacts"]
+                       if artifact["name"].startswith(prefix)]
+            if evidence["total_count"] != len(evidence["artifacts"]) or len(matches) != 1:
+                raise ValueError("Unconfirmed wheel evidence")
+            key = "tui-" + current + "-" + target + "-" + str(run["id"])
+            req = request("update", current, target, matches[0], run["id"], request_id(key))
         approved_main(req, config)
         return {"state": "available", "expected_sha": current, "target_sha": target,
                 "wheel_sha256": matches[0], "ci_run_id": run["id"]}
@@ -844,6 +858,13 @@ class Maintenance:
                     LOG.warning("maintenance_admission outcome=UNCONFIRMED")
             raise
 
+    @contextmanager
+    def suspended_start(self, record, stamps, token):
+        # Local stop first revokes admission, then serializes with this start.
+        with self.locked():
+            self.check_opt_ins(stamps, set(record["flags"]), token)
+            yield
+
     def recover_failed_update(self, record, head, branch, stamps, token):
         req = record["request"]
         suspended = set(record["flags"])
@@ -859,8 +880,9 @@ class Maintenance:
             with diagnostic_step("recovery_opt_ins"):
                 self.check_opt_ins(stamps, suspended, token)
             with diagnostic_step("recovery_start"):
-                start_attempted = True
-                self.lifecycle("start")
+                with self.suspended_start(record, stamps, token):
+                    start_attempted = True
+                    self.lifecycle("start")
             with diagnostic_step("recovery_readiness"):
                 self.readiness()
                 if receipt(self.venv) != record["previous"]:
@@ -887,6 +909,7 @@ class Maintenance:
             self.transition(record, "RUNNING", "preflight")
         req = record["request"]
         mutated = False
+        start_attempted = False
         request_arg = ("--maintenance-request", ident)
         token = ("maintenance:" + ident + "\n").encode("ascii")
         try:
@@ -947,13 +970,19 @@ class Maintenance:
             self.coordinator(head, "release", *request_arg)
             with self.locked():
                 self.transition(record, "RUNNING", "starting")
-            self.check_opt_ins(stamps, set(record["flags"]), token)
-            self.lifecycle("start")
+            with self.suspended_start(record, stamps, token):
+                start_attempted = True
+                self.lifecycle("start")
             self.readiness()
             self.resume_opt_ins(record, stamps, token)
             with self.locked():
                 self.transition(record, "SUCCEEDED", "complete")
         except Exception as exc:
+            if start_attempted and not os.path.lexists(self.state / FLAGS[0]):
+                try:
+                    self.lifecycle("stop")
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    LOG.warning("maintenance_stop outcome=UNCONFIRMED")
             diagnostic = failure(record["stage"], exc)
             LOG.warning("maintenance_failure step=%s code=%s exit_code=%s",
                         diagnostic["step"], diagnostic["code"], diagnostic["exit_code"])

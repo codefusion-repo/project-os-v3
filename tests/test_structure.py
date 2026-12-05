@@ -104,6 +104,14 @@ class Structure(unittest.TestCase):
         self.assertIn('../workflows/review_for_close.md', adapter)
         self.assertIn('<url_permanente_del_comentario>', adapter)
 
+    def test_delegated_publication_and_private_recovery_are_in_shared_contract(self):
+        shared = (ROOT / "PROJECT_OS.md").read_text()
+        self.assertIn("ejecutor responsable de una tarea delegada publica directamente", shared)
+        self.assertIn("Browser comprueba las referencias y revisa la ejecución independientemente", shared)
+        self.assertIn("conserva el informe técnico completo privadamente", shared)
+        for path in ("adapters/terminal-agent.md", "adapters/browser-chat.md", "workflows/implement.md"):
+            self.assertIn("#trazabilidad-github-obligatoria", (ROOT / path).read_text())
+
     def test_provider_invariance_and_mandatory_github_templates(self):
         shared = (ROOT / 'PROJECT_OS.md').read_text()
         self.assertIn('## Invariancia de la metodología entre proveedores', shared)

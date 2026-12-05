@@ -10,13 +10,15 @@ import re
 import sqlite3
 import uuid
 
-from .workos_auth import private_directory, private_file
+from .private_paths import private_directory, private_file
 
 STATES = ("QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED")
 TERMINAL = frozenset(STATES[2:])
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 ID = re.compile(r"[0-9a-f]{32}")
 LOG_LIMIT = 256 * 1024
+LOG_TRUNCATED = 1
+LOG_INCOMPLETE = 2
 QUEUE_LIMIT = 32
 # A target revision must declare the same on-disk contract for maintenance.
 PRODUCTION_STATE_SCHEMA = 1
@@ -131,6 +133,8 @@ class Jobs:
         result["job_id"] = result.pop("id")
         result.update(type="terminal", terminal=row["state"] in TERMINAL, evidence_available=True,
                       cancellation_requested=bool(row["cancel_requested"]))
+        if row["state"] == "INTERRUPTED":
+            result["effects"] = "verification_required"
         start = row["started_at"]
         result["duration_seconds"] = ((datetime.fromisoformat(row["ended_at"] or now())
                                         - datetime.fromisoformat(start)).total_seconds() if start else None)
@@ -212,7 +216,10 @@ class Jobs:
         result = {**self.status(row), "input_sha256": row["input_digest"],
                   "stdin_bytes": row["stdin_bytes"], "events": events, "artifacts": artifacts}
         if stream is not None:
+            if stream not in ("stdout", "stderr"):
+                raise ValueError("INVALID_LOG_STREAM")
             path = self.logs / ident / stream
+            present = True
             try:
                 if row["logs_removed"]:
                     raise FileNotFoundError
@@ -223,12 +230,17 @@ class Jobs:
                 size = info.st_size
             except FileNotFoundError:
                 data, size = b"", 0
+                present = False
             end = cursor + len(data)
+            flags = row[stream + "_truncated"]
+            truncated = bool(flags & LOG_TRUNCATED)
+            complete = (row["state"] in TERMINAL and row["state"] != "INTERRUPTED" and present
+                        and not flags)
             result["log"] = {"stream": stream, "cursor": cursor, "next_cursor": end,
                              "bytes_retained": max(size, end if data else 0), "has_more": end < size,
-                             "truncated": bool(row[stream + "_truncated"]),
+                             "byte_limit": LOG_LIMIT, "truncated": truncated,
                              "removed": bool(row["logs_removed"]),
-                             "capture_complete": row["state"] in {"SUCCEEDED", "FAILED", "CANCELLED"} and not row["logs_removed"],
+                             "capture_complete": complete,
                              "text": data.decode("utf-8", errors="replace"),
                              "bytes_base64": base64.b64encode(data).decode("ascii")}
         return result
@@ -238,9 +250,18 @@ class Jobs:
             return [json.loads(row[0]) for row in conn.execute(
                 "SELECT process FROM jobs WHERE cleanup='unconfirmed' AND process IS NOT NULL")]
 
-    def cancel_queued(self, actor):
+    def unconfirmed_jobs(self):
+        with self.transaction(write=False) as conn:
+            return conn.execute("SELECT principal,id FROM jobs WHERE state='INTERRUPTED' "
+                                "AND cleanup='unconfirmed'").fetchall()
+
+    def cancel_queued(self, actor=None):
+        # Local withdrawal applies to this installation, even without OAuth.
+        query = "SELECT id FROM jobs WHERE state='QUEUED'"
+        if actor is not None:
+            query += " AND principal=?"
         with self.transaction() as conn:
-            for row in conn.execute("SELECT id FROM jobs WHERE principal=? AND state='QUEUED'", (actor,)):
+            for row in conn.execute(query, () if actor is None else (actor,)):
                 conn.execute("""UPDATE jobs SET state='CANCELLED', cancel_requested=1, ended_at=?,
                                 input=NULL WHERE id=?""", (now(), row["id"]))
                 self.event(conn, row["id"], "CANCELLED")

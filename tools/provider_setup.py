@@ -285,7 +285,7 @@ def use_service_environment(*, run=probe):
             os.environ.pop(name, None)
 
 
-def activate_native_paths():
+def activate_native_paths(kit=None):
     if sys.platform != "linux":
         return
     root = provider_directory()
@@ -294,7 +294,11 @@ def activate_native_paths():
              if owned_directory(root, private=True) else [])
     native = [entry for entry in os.get_exec_path() if os.path.isabs(entry)]
     fallback = (str(Path.home() / ".local/bin"), "/usr/local/bin", "/usr/bin", "/bin")
-    os.environ["PATH"] = os.pathsep.join(dict.fromkeys([*paths, *native, *fallback]))
+    entries = [*paths, *native, *fallback]
+    if kit is not None:
+        client_bin = str(kit / "local-bridge/.venv/bin")
+        entries = [entry for entry in entries if entry != client_bin] + [client_bin]
+    os.environ["PATH"] = os.pathsep.join(dict.fromkeys(entries))
 
 
 def installed_tunnel(*, run=probe):
@@ -737,3 +741,19 @@ def bridge_query(python, instance, *args, run=probe):
 def bridge_action(python, instance, *args, launch=execute):
     return launch([str(python), "-I", "-m", "project_os_bridge.admin",
                    "--root", str(instance), *args])
+
+
+def bridge_local(root, instance, *args, run=probe):
+    # Use the TUI's own interpreter and the fixed checkout source for local
+    # withdrawal. Installed-wheel checks still gate runtime operations.
+    bootstrap = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+                 "runpy.run_module('project_os_bridge.admin', run_name='__main__')")
+    status = args == ("status",)
+    local_only = ("--local-only",) if status else ()
+    rc, output = run([sys.executable, "-I", "-B", "-c", bootstrap, str(root / "local-bridge/src"),
+                      "--root", str(instance), *local_only, *args], timeout=10 if status else None)
+    try:
+        result = json.loads(output)
+        return rc, result if isinstance(result, dict) else {}
+    except ValueError:
+        return rc, {}

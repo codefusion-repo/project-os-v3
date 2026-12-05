@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs only inside this checkout and a user-owned launcher; never edits shell files.
+# Installs into the central checkout and configures the installation user's Bash PATH.
 set -eu
 umask 077
 case "$(uname -s)" in Linux) ;; *) printf '%s\n' 'Se requiere Linux o WSL.' >&2; exit 1;; esac
@@ -179,7 +179,40 @@ else
     mv -f -- "$TEMP_LAUNCHER" "$LAUNCHER"
 fi
 printf '%s\n' "Launcher instalado: $LAUNCHER"
-case ":${PATH:-}:" in *":$BIN_DIR:"*) ;; *) printf '%s\n' "Agrega $BIN_DIR a PATH en tu shell para ejecutar project-os-v3.";; esac
+if [ "$PREPARE_CURRENT" = no ]; then
+    python3 - "$HOME" "$KIT_DIR" "$BIN_DIR" <<'PY'
+import os, shlex, stat, sys
+from pathlib import Path
+
+home, kit, bin_dir = sys.argv[1:]
+home = Path(home)
+script = shlex.quote(kit + '/tools/native-path.sh')
+begin = b'# Project OS v3 managed tool PATH\n'
+hook = begin + (
+    f'case "$-" in *i*) if [ -n "${{BASH_VERSION:-}}" ] && [ -r {script} ]; then\n'
+    f'    . {script} {shlex.quote(kit)} {shlex.quote(bin_dir)}\n'
+    'fi ;; esac\n'
+).encode()
+profiles = [home / name for name in ('.bash_profile', '.bash_login', '.profile')]
+for path in (home / '.bashrc', next((p for p in profiles if os.path.lexists(p)), profiles[-1])):
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        with os.fdopen(fd, 'r+b') as profile:
+            import fcntl
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o022 or info.st_size > 1024 * 1024):
+                raise PermissionError()
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            content = profile.read(1024 * 1024 + 1)
+            if len(content) > 1024 * 1024 or (begin in content and hook not in content):
+                raise ValueError()
+            if hook not in content:
+                profile.write(b'\n' + hook)
+    except (OSError, ValueError):
+        print(f'Se conserva {path.name}. Revisa la activación Bash del PATH gestionado.', file=sys.stderr)
+PY
+fi
 if [ -n "$MODE" ]; then
     "$PYTHON" "$KIT_DIR/tools/select.py" --providers "$MODE"
 fi

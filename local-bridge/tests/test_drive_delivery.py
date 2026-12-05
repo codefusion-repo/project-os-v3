@@ -67,7 +67,8 @@ class DriveDeliveryTests(unittest.TestCase):
     def test_private_exact_bytes_and_same_id_reconciliation(self):
         sent = self.deliver()
         self.assertEqual(sent, {"file_id": "file", "sha256": SHA, "size": len(BODY),
-                                "url": "https://drive.google.com/file/d/file/view"})
+                                "url": "https://drive.google.com/file/d/file/view",
+                                "access": "owner_only", "copy_verified": True, "receipt": "unverified"})
         self.assertEqual(self.deliver(), sent)
         self.assertEqual(self.uploads, [BODY])
 
