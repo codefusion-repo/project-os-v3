@@ -473,6 +473,21 @@ class Administration:
                         continue
                     extra = ["--client-json", str(path)]
             self.ui.clear()
+            if name == "Resend" and choice == "verify":
+                rc, output = self.providers.probe([*cmd, choice], timeout=20)
+                try:
+                    result = json.loads(output)
+                    verification = result.get("verification") if isinstance(result, dict) else None
+                except ValueError:
+                    verification = None
+                messages = {
+                    "query_allowed": "Consulta administrativa permitida. Envío y entrega no verificados.",
+                    "query_restricted": "Clave reconocida con consulta restringida. No requiere acceso completo. Envío y entrega no verificados.",
+                    "credentials_rejected": "Resend rechazó las credenciales. Revisa la configuración nativa.",
+                }
+                getattr(self.ui, "command_result", self.ui.show)(name, [
+                    messages.get(verification, "Operación sin confirmar. Revisa el resultado nativo.")])
+                continue
             rc = self.providers.execute([*cmd, choice, *extra])
             getattr(self.ui, "command_result", self.ui.show)(name, ["Operación confirmada." if not rc else
                                           "Operación sin confirmar. Revisa el resultado nativo."])
