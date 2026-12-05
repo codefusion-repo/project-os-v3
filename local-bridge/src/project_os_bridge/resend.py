@@ -35,18 +35,18 @@ def request(key, method, endpoint, *, payload=None, idempotency=None):
         response = conn.getresponse()
         raw = response.read(16_385)
         result = {"status": response.status, "accepted": 200 <= response.status < 300}
-        if len(raw) <= 16_384:
+        if method == "POST" and result["accepted"] and len(raw) <= 16_384:
+            received = json.loads(raw)
+            result["message_id"] = received.get("id") if isinstance(received, dict) else None
+        elif method == "GET" and endpoint == "/domains" and not result["accepted"] and len(raw) <= 16_384:
             try:
                 received = json.loads(raw)
             except (ValueError, UnicodeError):
                 received = None
             if isinstance(received, dict):
-                if method == "POST" and result["accepted"]:
-                    result["message_id"] = received.get("id")
-                elif not result["accepted"]:
-                    name = received.get("name")
-                    if name in ("restricted_api_key", "invalid_api_key", "missing_api_key"):
-                        result["error"] = name
+                name = received.get("name")
+                if name in ("restricted_api_key", "invalid_api_key", "missing_api_key"):
+                    result["error"] = name
         return result
     finally:
         conn.close()

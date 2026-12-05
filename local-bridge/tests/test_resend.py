@@ -35,3 +35,15 @@ class ResendVerificationTests(unittest.TestCase):
             result = resend.request("re_fixture_only", "GET", "/domains")
         self.assertEqual(result, {"status": 401, "accepted": False, "error": "restricted_api_key"})
         connection.close.assert_called_once()
+
+    def test_send_response_contract_preserved(self):
+        connection = Mock()
+        response = connection.getresponse.return_value
+        response.status = 200
+        response.read.return_value = b'{"id":"fixture-message"}'
+        with patch.object(resend.http.client, "HTTPSConnection", return_value=connection):
+            self.assertEqual(resend.request("re_fixture_only", "POST", "/emails"),
+                             {"status": 200, "accepted": True, "message_id": "fixture-message"})
+            response.read.return_value = b"invalid json"
+            with self.assertRaises(ValueError):
+                resend.request("re_fixture_only", "POST", "/emails")

@@ -1042,6 +1042,24 @@ class ProviderGuidanceAndCleanup(unittest.TestCase):
         self.assertIn("sin confirmar", str(ui.command_result.call_args))
         self.assertIn("API Key", str(ui.menu.call_args.kwargs["descriptions"]))
 
+    def test_resend_restricted_query_is_not_a_failed_session_or_verified_send(self):
+        ui = Mock()
+        ui.menu.side_effect = ["verify", "back"]
+        admin = tui.Administration(selector, setup, ui=ui)
+        with patch.object(admin, "python", return_value=Path("/synthetic/python")), \
+                patch.object(setup, "probe", side_effect=[
+                    (0, '{"configured":true}'),
+                    (0, '{"configured":true,"accepted":false,"verification":"query_restricted","send_verified":false}'),
+                    (0, '{"configured":true}')]), \
+                patch.object(setup, "execute") as execute:
+            admin.api_provider("Resend")
+        execute.assert_not_called()
+        message = str(ui.command_result.call_args)
+        self.assertIn("consulta restringida", message)
+        self.assertIn("Envío y entrega no verificados", message)
+        self.assertNotIn("Operación sin confirmar", message)
+
+
 
 class ProjectCanonicalEdit(unittest.TestCase):
     def test_legacy_subfolder_preference_blocks_duplicate_checkout(self):
