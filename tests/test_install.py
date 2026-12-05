@@ -195,6 +195,10 @@ class Installer(unittest.TestCase):
             providers = root / ".local/share/project-os-v3/providers"
             for directory, tools in ((providers / "node/bin", ("node",)),
                                      (providers / "npm/bin", ("codex",)),
+                                     (providers / "flutter/bin", ("flutter", "dart")),
+                                     (providers / "jdk/bin", ("java", "javac")),
+                                     (providers / "android/cmdline-tools/latest/bin", ("sdkmanager",)),
+                                     (providers / "gradle/bin", ("gradle",)),
                                      (kit / "local-bridge/.venv/bin", ("project-os-drive", "project-os-resend")),
                                      (native, ("gh",))):
                 directory.mkdir(parents=True, exist_ok=True)
@@ -204,11 +208,12 @@ class Installer(unittest.TestCase):
                     path.chmod(0o700)
             for login in ([], ["--login"]):
                 shell = subprocess.run(["/bin/bash", *login, "-ic",
-                    'command -v project-os-v3; node; codex; project-os-drive; project-os-resend; command -v gh'],
+                    'command -v project-os-v3; node; codex; project-os-drive; project-os-resend; command -v gh; flutter; dart; javac; sdkmanager; gradle; printf "%s\\n" "$JAVA_HOME" "$ANDROID_HOME"'],
                     env={**env, "PATH": f"{native}:/usr/bin:/bin"}, text=True, capture_output=True)
                 self.assertEqual(shell.returncode, 0, shell.stderr)
                 self.assertEqual(shell.stdout.splitlines(), [
-                    str(launch), "node", "codex", "project-os-drive", "project-os-resend", str(native / "gh")])
+                    str(launch), "node", "codex", "project-os-drive", "project-os-resend", str(native / "gh"),
+                    "flutter", "dart", "javac", "sdkmanager", "gradle", str(providers / "jdk"), str(providers / "android")])
             self.assertEqual(len(list(bindir.iterdir())), 1)
             previous_launcher = launch.read_bytes()
             other = root / 'other'

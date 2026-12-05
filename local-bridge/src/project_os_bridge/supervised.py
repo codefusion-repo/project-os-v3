@@ -53,7 +53,8 @@ def commands(root):
     context.load_verify_locations(cafile=str(ca))
     home = Path.home()
     providers = home / ".local/share/project-os-v3/providers"
-    managed = (providers / "node/bin", providers / "npm/bin", providers / "supabase")
+    managed = tuple(providers / name for name in ("node/bin", "npm/bin", "supabase",
+        "flutter/bin", "jdk/bin", "android/cmdline-tools/latest/bin", "android/platform-tools", "gradle/bin"))
     # User systemd supplies the installation's native PATH. Relative entries
     # would resolve differently in each Job's working directory.
     native = [Path(entry) for entry in os.get_exec_path() if os.path.isabs(entry)]
@@ -68,6 +69,14 @@ def commands(root):
                  "CODEX_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME"):
         if os.environ.get(name):
             env[name] = os.environ[name]
+    for variable, name, executable in (("JAVA_HOME", "jdk", "bin/javac"),
+            ("ANDROID_HOME", "android", "cmdline-tools/latest/bin/sdkmanager"),
+            ("ANDROID_SDK_ROOT", "android", "cmdline-tools/latest/bin/sdkmanager")):
+        directory = providers / name
+        if (directory / executable).is_file():
+            env[variable] = str(directory)
+        elif env.get(variable) == str(directory):
+            env.pop(variable, None)
     bridge = [sys.executable, "-I", "-m", "project_os_bridge.authenticated",
               "--config",str(root/"oauth.json"),"--state-dir",str(root/"state"),
               "--tls-cert",str(cert),"--tls-key",str(cert_key),

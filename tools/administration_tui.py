@@ -323,17 +323,71 @@ class Administration:
                 # PATH is a cheap local observation, not authentication or version verification.
                 observed = (" · en PATH" if shutil.which(provider["tool"]) else " · fuera de PATH") if provider else ""
                 options.append((name, name + " — " + details[name] + observed))
+            options.append(("toolchains", "Herramientas de compilación — Instalar y administrar SDKs y toolchains"))
             choice = self.ui.menu("Integraciones", options + [("back", "Volver")],
                                   descriptions=self.bridge_summary(status), focus=focus)
             if choice in (None, "back"):
                 return
             focus = choice
-            if choice == "Local Bridge":
+            if choice == "toolchains":
+                self.toolchains()
+            elif choice == "Local Bridge":
                 self.bridge()
             elif choice in {"Google Drive", "Resend"}:
                 self.api_provider(choice)
             else:
                 self.native(choice)
+
+    def toolchains_quiescent(self):
+        if not os.path.lexists(self.instance):
+            return True
+        status = self.status()
+        if status.get("unavailable"):
+            return False
+        if status.get("prepared") is False:
+            return True
+        service = status.get("service") or {}
+        return (service.get("active") == "inactive" and service.get("pending_job") is False
+                and status.get("active_jobs") == 0 and status.get("unconfirmed_process_trees") == 0
+                and status.get("maintenance_state") in ("idle", "SUCCEEDED", "BLOCKED", "FAILED", "ROLLED_BACK"))
+
+    def toolchains(self):
+        module = self.providers.build_toolchains()
+        focus = None
+        while True:
+            options = []
+            for key, (name, executables, description) in module.TOOLS.items():
+                available = all(shutil.which(executable) for executable in executables)
+                options.append((key, name + (" · En PATH" if available else " · Pendiente") + " — " + description))
+            choice = self.ui.menu("Herramientas de compilación", options + [("back", "Volver")],
+                descriptions=["Instalación selectiva; conserva SDKs y sesiones existentes.",
+                              "Expo / React Native: usa Node y las CLI locales del proyecto.",
+                              "Para modificar SDKs, detén el Bridge y cierra builds locales; reconecta después."],
+                focus=focus)
+            if choice in (None, "back"):
+                return
+            focus = choice
+            self.toolchain(module, choice)
+
+    def toolchain(self, module, key):
+        name, executables, description = module.TOOLS[key]
+        while True:
+            receipt = module.receipt(self.providers, key)
+            info = [description, *[state_row(executable, "Disponible" if shutil.which(executable) else "Fuera de PATH")
+                                  for executable in executables]]
+            if receipt:
+                info.append("Release administrado: " + receipt["version"])
+            else:
+                info.append("Instalaciones preexistentes se reutilizan; no se sobrescriben ni eliminan.")
+            options = [("configure", "Configurar — Instalar o reutilizar herramientas"),
+                       ("verify", "Verificar — Consultar versiones y componentes")]
+            if receipt:
+                options.extend([("update", "Actualizar — Consultar release oficial y preparar reemplazo"),
+                                ("remove", "Desinstalar — Retirar únicamente el SDK administrado")])
+            action = self.ui.menu(name, options + [("back", "Volver")], descriptions=info)
+            if action in (None, "back"):
+                return
+            module.manage(self.providers, key, action, self.ui, quiescent=self.toolchains_quiescent)
 
     def native(self, name):
         github = name == "Git y GitHub"
@@ -602,12 +656,12 @@ class Administration:
                 tools = ("node", "npm", "npx", "flutter", "dart", "java", "javac", "adb", "sdkmanager", "gradle")
                 lines = [tool + (" · en PATH" if shutil.which(tool) else " · fuera de PATH") for tool in tools]
                 self.ui.show("SDKs y herramientas de build", [*lines, "",
-                    "Flutter/Dart · usa el SDK Flutter, añade su bin al PATH y ejecuta flutter doctor.",
-                    "Android · usa el JDK y SDK requeridos por el proyecto. Revisa JAVA_HOME y ANDROID_HOME. "
-                    "Usa el gestor nativo del SDK para preparar plataformas y build-tools.",
+                    "Instala y administra SDKs desde Integraciones → Herramientas de compilación.",
+                    "Flutter/Dart · flutter doctor es una comprobación nativa adicional.",
+                    "Android · JAVA_HOME y ANDROID_HOME deben corresponder al SDK del proyecto.",
                     "Gradle · usa ./gradlew si el proyecto lo incluye, aunque gradle no figure en PATH.",
                     "Expo / React Native · usa Node y las dependencias y CLI locales del proyecto.",
-                    "Consulta local-bridge/WSL-VALIDATION.md para preparar las rutas del servicio y verificar desde un Job."])
+                    "Esta pantalla solo observa PATH; verifica versiones en Integraciones y compilación desde un Job."])
             else:
                 result = self.query("diagnostics", choice) if choice not in ("host", "security") else None
                 if not result or result.get("status") != "observed":

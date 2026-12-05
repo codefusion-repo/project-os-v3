@@ -574,7 +574,7 @@ def activate_native_paths(kit=None):
     if sys.platform != "linux":
         return
     root = provider_directory()
-    managed = (root / "node/bin", root / "npm/bin", root / "supabase")
+    managed = tuple(root / entry for entry in MANAGED_TOOL_PATHS)
     paths = ([str(path) for path in managed if owned_directory(path)]
              if owned_directory(root, private=True) else [])
     native = [entry for entry in os.get_exec_path() if os.path.isabs(entry)]
@@ -584,6 +584,29 @@ def activate_native_paths(kit=None):
         client_bin = str(kit / "local-bridge/.venv/bin")
         entries = [entry for entry in entries if entry != client_bin] + [client_bin]
     os.environ["PATH"] = os.pathsep.join(dict.fromkeys(entries))
+    for variable, directory, executable in TOOLCHAIN_ENV:
+        location = root / directory
+        if owned_directory(location) and (location / executable).is_file():
+            os.environ[variable] = str(location)
+        elif os.environ.get(variable) == str(location):
+            os.environ.pop(variable, None)
+
+
+MANAGED_TOOL_PATHS = ("node/bin", "npm/bin", "supabase", "flutter/bin", "jdk/bin",
+                      "android/cmdline-tools/latest/bin", "android/platform-tools", "gradle/bin")
+TOOLCHAIN_ENV = (("JAVA_HOME", "jdk", "bin/javac"),
+                 ("ANDROID_HOME", "android", "cmdline-tools/latest/bin/sdkmanager"),
+                 ("ANDROID_SDK_ROOT", "android", "cmdline-tools/latest/bin/sdkmanager"))
+
+
+def build_toolchains():
+    """Load the adjacent administration helpers without shadowing stdlib select."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("project_os_toolchains",
+                                                  Path(__file__).with_name("build_toolchains.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def installed_tunnel(*, run=probe):
@@ -704,6 +727,12 @@ def install_release(tool, ui, launch, *, confirm=True, run=probe):
                 binary = source / ("bin/node" if name else "supabase")
             if not binary.is_file() or not os.access(binary, os.X_OK) or os.path.lexists(destination):
                 raise ValueError("Release binary unavailable")
+            if tool == "node":
+                marker = source / ".project-os-toolchain.json"
+                fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "w") as stream:
+                    json.dump({"tool": tool, "version": "v" + NODE_VERSION, "sha256": expected, "url": url}, stream)
+                source.chmod(0o700)
             source.rename(destination)
     except (OSError, ValueError, zipfile.BadZipFile):
         ui.show(tool, ["Falló la descarga, verificación o instalación. Revisa la conectividad y vuelve a seleccionar."])

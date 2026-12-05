@@ -97,6 +97,8 @@ case "$*" in
 esac
 printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' "$body"
 ''')
+        for executable in ("jdk/bin/javac", "flutter/bin/flutter", "android/cmdline-tools/latest/bin/sdkmanager", "gradle/bin/gradle"):
+            self.executable(managed / executable, "#!/bin/sh\nexit 0\n")
         with patch.dict(os.environ, {"HOME": str(home), "PATH": f".:{native}::{local}:{external}:relative:/usr/bin:/bin",
                                      "GH_CONFIG_DIR": str(config), "GH_TOKEN": "fixture", "GH_DEBUG": "api",
                                      "CONTROL_PLANE_API_KEY": "ambient-fixture"}, clear=True):
@@ -104,6 +106,11 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' "$body"
         paths = env["PATH"].split(os.pathsep)
         self.assertTrue(all(os.path.isabs(p) for p in paths))
         self.assertEqual(paths[-1], str(Path(sys.prefix) / "bin"))
+        for directory in ("flutter/bin", "jdk/bin", "android/cmdline-tools/latest/bin", "android/platform-tools", "gradle/bin"):
+            self.assertIn(str(managed / directory), paths)
+        self.assertEqual(env["JAVA_HOME"], str(managed / "jdk"))
+        self.assertEqual(env["ANDROID_HOME"], str(managed / "android"))
+        self.assertEqual(env["ANDROID_SDK_ROOT"], str(managed / "android"))
         self.assertEqual(tunnel_env["PATH"], "/usr/bin:/bin")
         for name in ("GH_CONFIG_DIR", "GH_TOKEN", "GH_DEBUG"):
             self.assertNotIn(name, tunnel_env)
