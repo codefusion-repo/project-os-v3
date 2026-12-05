@@ -23,6 +23,21 @@ class Structure(unittest.TestCase):
         self.assertEqual({p.parent.name for p in (ROOT / 'skills').glob('*/SKILL.md')}, SKILLS)
         self.assertEqual({p.stem for p in (ROOT / 'templates').glob('*.md')}, TEMPLATES)
 
+    def test_open_source_distribution_documents(self):
+        for name in ("LICENSE", "NOTICE", "TRADEMARKS.md", "CONTRIBUTING.md",
+                     "CODE_OF_CONDUCT.md", "SECURITY.md", "SUPPORT.md",
+                     "GOVERNANCE.md", "THIRD_PARTY_NOTICES.md"):
+            self.assertTrue((ROOT / name).is_file(), name)
+            self.assertIn(f"]({name})", (ROOT / "README.md").read_text(), name)
+        for name in ("LICENSE", "NOTICE"):
+            self.assertEqual((ROOT / name).read_bytes(),
+                             (ROOT / "local-bridge" / name).read_bytes())
+        self.assertIn('license = "Apache-2.0"',
+                      (ROOT / "local-bridge/pyproject.toml").read_text())
+        for name in ("bug.yml", "feature.yml", "config.yml"):
+            self.assertTrue((ROOT / ".github/ISSUE_TEMPLATE" / name).is_file())
+        self.assertTrue((ROOT / ".github/PULL_REQUEST_TEMPLATE.md").is_file())
+
     def test_workflows_and_skills_have_operational_sections(self):
         for path in (ROOT / 'workflows').glob('*.md'):
             content = path.read_text()

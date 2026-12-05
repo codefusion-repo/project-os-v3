@@ -5,6 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "project-os-local-bridge"
 version = "0.1.0"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.12"
 dependencies = ["mcp==2.3.0", "PyJWT[crypto]==2.15.1", "httpx==0.28.1"]
 
