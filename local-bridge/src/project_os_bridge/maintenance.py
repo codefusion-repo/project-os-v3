@@ -1014,15 +1014,10 @@ class Maintenance:
 def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
-    action = parser.add_mutually_exclusive_group(required=True)
-    action.add_argument("--run", nargs=3)
-    action.add_argument("--revoke-browser", type=Path)
+    parser.add_argument("--run", nargs=3, required=True)
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        if args.revoke_browser is not None and os.getuid() != 0:
-            revoke_browser(args.revoke_browser)
-            return
         if os.getuid() == 0 or sys.prefix != sys.base_prefix or sys.version_info[:2] != (3, 12):
             raise PermissionError("Unprivileged host Python required")
         root, kit, ident = args.run

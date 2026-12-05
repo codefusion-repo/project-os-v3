@@ -12,8 +12,8 @@ import time
 
 from .core import LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, now
 from .lifecycle import UNIT
+from .private_paths import private_directory, private_file
 from .process_owner import identity
-from .workos_auth import private_directory, private_file
 
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 

@@ -6,7 +6,6 @@ from enum import Enum
 import json
 import os
 import re
-import stat
 import threading
 import time
 from pathlib import Path
@@ -16,6 +15,8 @@ import httpx
 import jwt
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 from mcp.server.auth.provider import AccessToken
+
+from .private_paths import private_directory, private_file
 
 SCOPE = "openid"
 CLIENT_ID = "https://chatgpt.com/oauth/client.json"
@@ -62,21 +63,6 @@ def observe_auth(outcome):
     if observation is not None:
         observation.outcome = outcome
     return None
-
-
-def private_file(path):
-    st = path.lstat()
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_nlink != 1:
-        raise PermissionError("Private regular file required")
-    return st
-
-
-def private_directory(path):
-    if not path.is_absolute() or path.resolve(strict=True) != path:
-        raise ValueError("Canonical absolute directory required")
-    st = path.stat()
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
-        raise PermissionError("Private directory required")
 
 
 def validate_issuer(issuer):

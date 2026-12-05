@@ -465,6 +465,64 @@ class LocalProjects(unittest.TestCase):
             self.assertEqual(local.git(repo, "check-ignore", ".project-os/config.json").returncode, 0)
 
 class ProductionAdministration(unittest.TestCase):
+    def test_bridge_withdrawal_uses_local_admin_even_with_missing_or_unusable_runtime(self):
+        native_service = {"linked": True, "active": "inactive", "enabled": False, "pending_job": False}
+        cases = (
+            (None, True, "runtime_receipt_unverified"),
+            ("broken", True, "runtime_receipt_unverified"),
+            ("valid", False, "runtime_receipt_unverified"),
+            ("valid", True, "instance_or_service_unverified"),
+        )
+        local_admin = setup.bridge_local
+        for receipt, interpreter, reason in cases:
+            with self.subTest(receipt=receipt, interpreter=interpreter), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                ui = RecordingUI()
+                admin = tui.Administration(selector, setup, ui=ui)
+                admin.root = root
+                admin.instance = root / "instance"
+                admin.instance.mkdir(mode=0o700)
+                python = root / "local-bridge/.venv/bin/python"
+                python.parent.mkdir(parents=True)
+                if interpreter:
+                    python.touch(mode=0o600)  # Present but cannot be executed.
+                if receipt is not None:
+                    path = python.parents[1] / ".project-os-bridge-install.json"
+                    path.touch(mode=0o600)
+                    path.write_text(json.dumps({"sha": "1" * 40, "wheel_sha256": "2" * 64})
+                                    if receipt == "valid" else receipt)
+
+                status_result = {"maintenance_state": "LOCAL_RECOVERY_REQUIRED",
+                                 "service": {**native_service, "active": "activating", "pending_job": True}}
+                stop_result = {"browser_revoked": True, "service": native_service, "jobs_observed": True}
+                failure = {"browser_revoked": True, "service": None, "jobs_observed": False}
+                run = Mock(side_effect=[(0, json.dumps(status_result)), (0, json.dumps(stop_result)),
+                                        (1, json.dumps(failure))])
+
+                with (patch.object(setup, "reviewed_checkout", return_value=True),
+                      patch.object(setup, "bridge_local", side_effect=lambda *args: local_admin(*args, run=run)),
+                      patch.object(setup, "bridge_action") as installed_action):
+                    self.assertEqual(admin.status(), {**status_result, "unavailable": True, "reason": reason})
+                    self.assertTrue(admin.action("service", "stop"))
+                    self.assertIn("Unidad systemd de usuario detenida.", ui.shown[-1][1])
+                    self.assertFalse(admin.action("service", "stop"))
+                    self.assertIn("Parada sin confirmar.", " ".join(ui.shown[-1][1]))
+                    self.assertNotIn("Unidad systemd de usuario detenida.", ui.shown[-1][1])
+                    installed_action.assert_not_called()
+                status_cmd, stop_cmd, _ = [invocation.args[0] for invocation in run.call_args_list]
+                self.assertEqual(status_cmd[:4], [sys.executable, "-I", "-B", "-c"])
+                self.assertEqual(status_cmd[5:], [str(root / "local-bridge/src"), "--root", str(admin.instance),
+                                                  "--local-only", "status"])
+                self.assertEqual(stop_cmd[-2:], ["service", "stop"])
+
+    def test_local_admin_status_bootstrap_runs_without_installed_bridge(self):
+        with tempfile.TemporaryDirectory() as folder:
+            instance = Path(folder).resolve()
+            (instance / "state").mkdir(mode=0o700)
+            rc, result = setup.bridge_local(ROOT, instance, "status")
+        self.assertEqual(rc, 0)
+        self.assertEqual(result, {"browser_marker": False, "maintenance_state": "idle", "service": None})
+
     def test_sdk_diagnostics_reports_missing_tools_and_native_preparation(self):
         ui = Mock()
         ui.menu.side_effect = ["sdk", "back"]

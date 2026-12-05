@@ -10,12 +10,9 @@ import tempfile
 import uuid
 
 from .core import ID, now
-from .workos_auth import private_directory, private_file
+from .private_paths import private_directory, private_file
 
-MAX_FILE = 1024**3
-MAX_STORE = 4 * MAX_FILE
 MAX_INLINE = 48 * 1024
-MAX_PER_JOB = 32
 BLOCK = 1024 * 1024
 
 
@@ -63,47 +60,35 @@ class Artifacts:
                 before = os.fstat(fd)
                 if not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid():
                     raise ValueError("ARTIFACT_REGULAR_OWNER_FILE_REQUIRED")
-                if before.st_size > MAX_FILE:
-                    raise ValueError("ARTIFACT_STORAGE_LIMIT")
                 digest = self.read_source(data, before, authorize)
-                size = before.st_size
-                target = self.root / digest
                 with self.jobs.transaction(write=False) as conn:
                     existing = conn.execute("""SELECT * FROM artifacts WHERE job_id=? AND
                                                name=? AND sha256=? AND label IS ?""",
                                             (job_id, source.name, digest, label)).fetchone()
-                    if existing is not None:
-                        return self.read_copy(existing, authorize=authorize)
-                    if conn.execute("SELECT count(*) FROM artifacts WHERE job_id=?", (job_id,)).fetchone()[0] >= MAX_PER_JOB:
-                        raise ValueError("ARTIFACT_JOB_LIMIT")
+                if existing is not None:
+                    return self.read_copy(existing, authorize=authorize)
                 record = {"id": uuid.uuid4().hex, "job_id": job_id, "name": source.name,
-                          "label": label, "size": size, "sha256": digest, "created_at": now()}
-                if os.path.lexists(target):
-                    result = self.read_copy(record, authorize=authorize)
-                    with self.jobs.transaction() as conn:
-                        authorize()
-                        conn.execute("INSERT INTO artifacts VALUES (?,?,?,?,?,?,?)", tuple(record.values()))
-                    return result
-                files = (item.lstat() for item in self.root.iterdir())
-                used = sum(info.st_size for info in files if stat.S_ISREG(info.st_mode))
-                if used + size > MAX_STORE:
-                    raise ValueError("ARTIFACT_STORAGE_LIMIT")
-
-                # Stage only bytes that need storing. Reverify the same open
-                # source after rewind before publishing any new reference.
-                fd, temp_name = tempfile.mkstemp(dir=self.root, prefix=".staged-")
-                staged = Path(temp_name)
+                          "label": label, "size": before.st_size, "sha256": digest, "created_at": now()}
+                target = self.root / digest
+                staged = None
                 try:
-                    with os.fdopen(fd, "wb") as copy:
-                        data.seek(0)
-                        if self.read_source(data, before, authorize, copy) != digest:
-                            raise ValueError("ARTIFACT_SOURCE_CHANGED")
-                        copy.flush()
-                        os.fsync(copy.fileno())
+                    # A repeat or alias must not need space for another copy.
+                    if not os.path.lexists(target):
+                        fd, temp_name = tempfile.mkstemp(dir=self.root, prefix=".staged-")
+                        staged = Path(temp_name)
+                        with os.fdopen(fd, "wb") as copy:
+                            data.seek(0)
+                            if self.read_source(data, before, authorize, copy) != digest:
+                                raise ValueError("ARTIFACT_SOURCE_CHANGED")
+                            copy.flush()
+                            os.fsync(copy.fileno())
                     result = self.read_copy(record, authorize=authorize, path=staged)
                     with self.jobs.transaction() as conn:
                         authorize()
-                        staged.rename(target)
+                        if staged is not None:
+                            staged.rename(target)
+                        # Also sync a reused blob: an earlier registration may
+                        # have renamed it before directory sync or commit failed.
                         dirfd = os.open(self.root, os.O_DIRECTORY)
                         try:
                             os.fsync(dirfd)
@@ -112,7 +97,10 @@ class Artifacts:
                         conn.execute("INSERT INTO artifacts VALUES (?,?,?,?,?,?,?)", tuple(record.values()))
                     return result
                 finally:
-                    staged.unlink(missing_ok=True)
+                    # A published blob may already have a committed reference.
+                    # Only explicit orphan cleanup may remove it after failure.
+                    if staged is not None:
+                        staged.unlink(missing_ok=True)
 
     @staticmethod
     def read_source(data, before, authorize, copy=None):

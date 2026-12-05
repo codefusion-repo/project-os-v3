@@ -8,8 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .service_setup import checked_path, render_unit
-from .workos_auth import private_directory, private_file
+from .private_paths import checked_path, private_directory, private_file
 
 UNIT = "project-os-bridge.service"
 PROPERTIES = ("Id", "LoadState", "FragmentPath", "DropInPaths",
@@ -45,7 +44,7 @@ def exclusive_lifecycle(*, wait=False):
         os.close(fd)
 
 
-def prepared_unit(root, *, allow_fenced=False):
+def unit_path(root):
     if os.getuid() == 0:
         raise PermissionError("Unprivileged account required")
     checked_path(root)
@@ -55,6 +54,14 @@ def prepared_unit(root, *, allow_fenced=False):
     directory = root / "service"
     private_directory(directory)
     unit = checked_path(directory / UNIT)
+    private_file(unit)
+    return unit
+
+
+def prepared_unit(root, *, allow_fenced=False):
+    from .service_setup import render_unit
+
+    unit = unit_path(root)
     if private_file(unit).st_size > 8192:
         raise ValueError("Invalid prepared unit")
     python = Path(sys.executable)
@@ -70,7 +77,7 @@ def prepared_unit(root, *, allow_fenced=False):
     return unit
 
 
-def snapshot(unit, call=systemctl):
+def snapshot(unit, call=systemctl, *, allow_reload=False):
     result = call("show", "--all", *("--property=" + key for key in PROPERTIES), UNIT)
     fields = {}
     for line in result.stdout.splitlines():
@@ -94,8 +101,9 @@ def snapshot(unit, call=systemctl):
     if result.returncode or fields["LoadState"] != "loaded" or not fields["FragmentPath"]:
         raise RuntimeError("Unit unavailable")
     fragment = Path(fields["FragmentPath"])
+    reload_states = ("no", "yes") if allow_reload else ("no",)
     if (not fragment.is_absolute() or fragment.resolve(strict=True) != unit
-            or fields["DropInPaths"] or fields["NeedDaemonReload"] != "no"):
+            or fields["DropInPaths"] or fields["NeedDaemonReload"] not in reload_states):
         raise PermissionError("Foreign or changed unit; no operation")
     if fields["UnitFileState"] not in ("linked", "enabled", "disabled"):
         raise RuntimeError("Unsupported unit file state")
@@ -106,7 +114,10 @@ def snapshot(unit, call=systemctl):
 
 
 def operate(unit, action, call=systemctl, *, stop_pending=False):
-    before = snapshot(unit, call)
+    # Withdrawing access only needs the loaded unit's exact identity. A
+    # maintenance interruption can leave its on-disk definition awaiting reload.
+    allow_reload = action == "stop" and stop_pending
+    before = snapshot(unit, call, allow_reload=allow_reload)
     if action == "status":
         return before
     if not (action == "stop" and stop_pending) and (
@@ -157,11 +168,11 @@ def operate(unit, action, call=systemctl, *, stop_pending=False):
         result = call(*args)
     except subprocess.TimeoutExpired:
         # A timeout does not mean systemd did not apply the operation.
-        after = snapshot(unit, call)
+        after = snapshot(unit, call, allow_reload=allow_reload)
         if not after["pending_job"] and check(after):
             return after
         raise RuntimeError("Lifecycle outcome unconfirmed; inspect status before retry") from None
-    after = snapshot(unit, call)
+    after = snapshot(unit, call, allow_reload=allow_reload)
     if result.returncode or after["pending_job"] or not check(after):
         raise RuntimeError("Lifecycle outcome unconfirmed; inspect status before retry")
     return after

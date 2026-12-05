@@ -10,7 +10,7 @@ import re
 import sqlite3
 import uuid
 
-from .workos_auth import private_directory, private_file
+from .private_paths import private_directory, private_file
 
 STATES = ("QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED")
 TERMINAL = frozenset(STATES[2:])
@@ -255,9 +255,13 @@ class Jobs:
             return conn.execute("SELECT principal,id FROM jobs WHERE state='INTERRUPTED' "
                                 "AND cleanup='unconfirmed'").fetchall()
 
-    def cancel_queued(self, actor):
+    def cancel_queued(self, actor=None):
+        # Local withdrawal applies to this installation, even without OAuth.
+        query = "SELECT id FROM jobs WHERE state='QUEUED'"
+        if actor is not None:
+            query += " AND principal=?"
         with self.transaction() as conn:
-            for row in conn.execute("SELECT id FROM jobs WHERE principal=? AND state='QUEUED'", (actor,)):
+            for row in conn.execute(query, () if actor is None else (actor,)):
                 conn.execute("""UPDATE jobs SET state='CANCELLED', cancel_requested=1, ended_at=?,
                                 input=NULL WHERE id=?""", (now(), row["id"]))
                 self.event(conn, row["id"], "CANCELLED")

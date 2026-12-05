@@ -213,22 +213,34 @@ class Administration:
         if not os.path.lexists(self.instance):
             return {}
         python = self.python()
-        if not python:
-            return {"unavailable": True, "reason": "runtime_receipt_unverified"}
-        return self.providers.bridge_query(python, self.instance, "status") or {
-            "unavailable": True, "reason": "instance_or_service_unverified"}
+        if python:
+            status = self.providers.bridge_query(python, self.instance, "status")
+            if status:
+                return status
+        rc, native = self.providers.bridge_local(self.root, self.instance, "status")
+        native = native if rc == 0 else {}
+        return {**native, "unavailable": True, "reason": (
+            "runtime_receipt_unverified" if not python else "instance_or_service_unverified")}
 
     def action(self, *args):
+        if args in (("disconnect",), ("service", "stop")):
+            rc, result = self.providers.bridge_local(self.root, self.instance, *args)
+            revoked = result.get("browser_revoked")
+            jobs_observed = result.get("jobs_observed")
+            lines = ["Acceso de Browser retirado." if revoked else
+                     "Retirada del acceso de Browser sin confirmar."]
+            confirmed = revoked and jobs_observed
+            if args == ("service", "stop"):
+                service = result.get("service") or {}
+                stopped = service.get("active") == "inactive" and service.get("pending_job") is False
+                lines.append("Unidad systemd de usuario detenida." if stopped else
+                             "Parada sin confirmar. Consulta el estado de la unidad antes de reintentar.")
+                confirmed = confirmed and stopped
+            if not jobs_observed:
+                lines.append("Consulta el estado de los Jobs y el mantenimiento.")
+            self.ui.show("Local Bridge", lines)
+            return rc == 0 and confirmed is True
         python = self.python()
-        if not python and args in (("disconnect",), ("service", "stop")):
-            script = self.root / "local-bridge/src/project_os_bridge/maintenance.py"
-            rc = self.providers.execute([sys.executable, "-I", str(script), "--revoke-browser", str(self.instance)])
-            if not rc:
-                message = ("Acceso retirado. Revisa el estado de los Jobs."
-                           if args == ("disconnect",) else
-                           "Acceso retirado. Comprueba la parada de la unidad de usuario y el estado del mantenimiento.")
-                self.ui.show("Local Bridge", [message])
-                return args == ("disconnect",)
         rc = self.providers.bridge_action(python, self.instance, *args) if python else 1
         self.ui.show("Local Bridge", ["Operación registrada. Consulta el estado." if rc == 0
                                       else "Resultado sin confirmar. Consulta el diagnóstico local."])
@@ -346,8 +358,14 @@ class Administration:
                 reason = ("Comprueba el receipt del runtime y el checkout canónico."
                           if status.get("reason") == "runtime_receipt_unverified" else
                           "Comprueba la instancia privada y la unidad systemd de usuario.")
+                service = status.get("service")
+                info = [reason, "Unidad systemd: " + (service["active"] if service else "sin confirmar")]
+                if service and service["pending_job"]:
+                    info.append("Transición de systemd pendiente.")
+                if status.get("maintenance_state") not in (None, "idle"):
+                    info.append("Mantenimiento: " + status["maintenance_state"])
                 choice = self.ui.menu("Local Bridge", [("disconnect", "Revocar acceso de Browser"),
-                                      ("stop", "Detener servicio"), ("back", "Volver")], descriptions=[reason])
+                                      ("stop", "Detener servicio"), ("back", "Volver")], descriptions=info)
                 if choice in ("disconnect", "stop"):
                     self.action("disconnect") if choice == "disconnect" else self.action("service", "stop")
                 return

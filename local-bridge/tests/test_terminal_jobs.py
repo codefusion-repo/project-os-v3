@@ -1,11 +1,14 @@
 import base64
 import ctypes
+from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -125,26 +128,104 @@ class TerminalJobs(unittest.TestCase):
         blobs.remove(self.actor, alias["artifact_id"])
         self.assertFalse(stored.exists())
 
-    def test_artifact_quota_counts_growth_and_checks_dedup_integrity(self):
-        ident = self.submit("printf 1234 > one; cp one two; printf x > three", "quota")
-        run_pending(self.jobs, enabled=lambda: True)
+    def test_artifact_dedup_needs_no_second_copy_and_allows_more_than_32_refs(self):
+        ident = self.submit(["true"], "refs")
+        (self.cwd / "one").write_bytes(b"1234")
+        (self.cwd / "two").write_bytes(b"1234")
         blobs = Artifacts(self.jobs)
-        with patch("project_os_bridge.artifacts.MAX_STORE", 4):
-            first = blobs.register(self.actor, ident, "one", None)
+        first = blobs.register(self.actor, ident, "one", None)
+        with patch("project_os_bridge.artifacts.tempfile.mkstemp", side_effect=OSError(errno.ENOSPC, "fixture")) as stage:
             retry = blobs.register(self.actor, ident, "one", None)
-            alias = blobs.register(self.actor, ident, "two", None)
-            self.assertEqual(first["artifact_id"], retry["artifact_id"])
-            self.assertNotEqual(first["artifact_id"], alias["artifact_id"])
-            self.assertEqual(first["location"], alias["location"])
-            self.assertEqual(blobs.get(self.actor, alias["artifact_id"])["inline_base64"], "MTIzNA==")
-            with self.assertRaisesRegex(ValueError, "ARTIFACT_STORAGE_LIMIT"):
-                blobs.register(self.actor, ident, "three", None)
-            Path(first["location"]).write_bytes(b"123x")
-            with self.assertRaisesRegex(ValueError, "ARTIFACT_INTEGRITY_ERROR"):
-                blobs.register(self.actor, ident, "two", "bad copy")
-            self.assertFalse(list(blobs.root.glob(".staged-*")))
-            refs = self.jobs.evidence(self.actor, ident, None, 0, 1)["artifacts"]
-            self.assertEqual(len(refs), 2)
+            aliases = [blobs.register(self.actor, ident, "two", f"copy {index}") for index in range(35)]
+        stage.assert_not_called()
+        self.assertEqual(first["artifact_id"], retry["artifact_id"])
+        self.assertEqual(len({first["artifact_id"], *(item["artifact_id"] for item in aliases)}), 36)
+        self.assertEqual({item["location"] for item in aliases}, {first["location"]})
+        self.assertEqual(base64.b64decode(blobs.get(self.actor, aliases[-1]["artifact_id"])["inline_base64"]), b"1234")
+        self.assertEqual(first["sha256"], hashlib.sha256(b"1234").hexdigest())
+        self.assertEqual(blobs.get(self.actor, first["artifact_id"], cursor=1, limit=2)["page"]["bytes_base64"], "MjM=")
+        with blobs.locked(), self.assertRaisesRegex(ValueError, "ARTIFACT_STORE_BUSY"):
+            blobs.register(self.actor, ident, "two", "concurrent")
+        self.assertEqual(sorted(p.name for p in blobs.root.iterdir()), [".lock", first["sha256"]])
+        Path(first["location"]).write_bytes(b"123x")
+        with self.assertRaisesRegex(ValueError, "ARTIFACT_INTEGRITY_ERROR"):
+            blobs.register(self.actor, ident, "two", "bad copy")
+        refs = self.jobs.evidence(self.actor, ident, None, 0, 1)["artifacts"]
+        self.assertEqual(len(refs), 36)
+
+    def test_artifact_io_and_commit_failures_leave_only_complete_references(self):
+        ident = self.submit(["true"], "failures")
+        source = self.cwd / "source"
+        source.write_bytes(b"previous bytes")
+        blobs = Artifacts(self.jobs)
+        first = blobs.register(self.actor, ident, source.name, None)
+        source.write_bytes(b"new bytes")
+        target = blobs.root / hashlib.sha256(b"new bytes").hexdigest()
+        with patch("project_os_bridge.artifacts.os.fsync", side_effect=OSError(errno.ENOSPC, "fixture")):
+            with self.assertRaises(OSError) as failure:
+                blobs.register(self.actor, ident, source.name, None)
+        self.assertEqual(failure.exception.errno, errno.ENOSPC)
+        self.assertFalse(target.exists())
+        self.assertFalse(list(blobs.root.glob(".staged-*")))
+
+        fsync = os.fsync
+
+        def fail_directory_sync(fd):
+            if target.exists():
+                raise OSError(errno.EIO, "fixture")
+            return fsync(fd)
+
+        with patch("project_os_bridge.artifacts.os.fsync", side_effect=fail_directory_sync):
+            with self.assertRaises(OSError) as failure:
+                blobs.register(self.actor, ident, source.name, None)
+        self.assertEqual(failure.exception.errno, errno.EIO)
+        self.assertEqual(target.read_bytes(), b"new bytes")
+
+        transaction = self.jobs.transaction
+
+        @contextmanager
+        def reject_commit(*, write=True):
+            with transaction(write=write) as conn:
+                yield conn
+                if write:
+                    conn.set_authorizer(lambda op, arg, *_: sqlite3.SQLITE_DENY
+                                        if op == sqlite3.SQLITE_TRANSACTION and arg == "COMMIT" else sqlite3.SQLITE_OK)
+
+        with patch.object(self.jobs, "transaction", reject_commit), self.assertRaises(sqlite3.DatabaseError):
+            blobs.register(self.actor, ident, source.name, None)
+        refs = self.jobs.evidence(self.actor, ident, None, 0, 1)["artifacts"]
+        self.assertEqual([item["artifact_id"] for item in refs], [first["artifact_id"]])
+        self.assertEqual(Path(first["location"]).read_bytes(), b"previous bytes")
+
+        # Failure during explicit cleanup leaves the orphan available for a
+        # later cleanup or a registration of the same verified bytes.
+        with patch.object(Path, "unlink", side_effect=OSError(errno.EIO, "fixture")):
+            with self.assertRaises(OSError):
+                blobs.remove_orphans()
+        self.assertEqual(target.read_bytes(), b"new bytes")
+        blobs.remove_orphans()
+        self.assertFalse(target.exists())
+        self.assertEqual(Path(first["location"]).read_bytes(), b"previous bytes")
+        copied = blobs.register(self.actor, ident, source.name, None)
+        self.assertEqual(base64.b64decode(copied["inline_base64"]), b"new bytes")
+
+    def test_artifact_source_change_never_publishes_a_reference(self):
+        ident = self.submit(["true"], "source-change")
+        source = self.cwd / "source"
+        source.write_bytes(b"before")
+        blobs = Artifacts(self.jobs)
+        read_source = blobs.read_source
+
+        def change_source(data, before, authorize, copy=None):
+            if copy is not None:
+                source.write_bytes(b"edited")
+            return read_source(data, before, authorize, copy)
+
+        with patch.object(blobs, "read_source", change_source):
+            with self.assertRaisesRegex(ValueError, "ARTIFACT_SOURCE_CHANGED"):
+                blobs.register(self.actor, ident, source.name, None)
+        self.assertEqual(self.jobs.evidence(self.actor, ident, None, 0, 1)["artifacts"], [])
+        self.assertEqual([p.name for p in blobs.root.iterdir()], [".lock"])
 
     def test_long_unicode_report_survives_truncation_and_failed_delivery(self):
         name = "informe técnico 東京.md"
