@@ -996,3 +996,48 @@ class ProjectDiscoveryMenu(unittest.TestCase):
             admin.root = checkout
             with self.assertRaises(local.ProjectError):
                 admin.project_candidate(sub, [])
+
+
+class ProviderGuidanceAndCleanup(unittest.TestCase):
+    def test_every_integration_has_contextual_guidance_without_new_actions(self):
+        self.assertEqual(set(setup.PROVIDER_GUIDANCE), set(setup.INTEGRATIONS))
+        for name, lines in setup.PROVIDER_GUIDANCE.items():
+            with self.subTest(name=name):
+                self.assertGreaterEqual(len(lines), 2)
+                self.assertTrue(all(isinstance(line, str) and line for line in lines))
+        self.assertIn("Universal Auth", " ".join(setup.PROVIDER_GUIDANCE["Infisical"]))
+        self.assertIn("Google Drive API", " ".join(setup.PROVIDER_GUIDANCE["Google Drive"]))
+        self.assertIn("CIMD", " ".join(setup.PROVIDER_GUIDANCE["Local Bridge"]))
+        ui = Mock()
+        ui.menu.return_value = "back"
+        admin = tui.Administration(selector, setup, ui=ui)
+        with patch.object(setup, "native_detect", return_value="Instalado"), \
+                patch.object(setup, "native_session_state", return_value="Sesión verificada"), \
+                patch.object(setup, "native_setup") as configure:
+            admin.native("Infisical")
+        configure.assert_not_called()
+        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]],
+                         ["configure", "repair", "verify", "disconnect", "back"])
+        self.assertTrue(set(setup.PROVIDER_GUIDANCE["Infisical"]).issubset(ui.menu.call_args.kwargs["descriptions"]))
+
+    def test_clear_only_visible_terminal_and_never_redirected_output(self):
+        terminal = tui.Terminal()
+        with patch.object(tui.sys.stdout, "isatty", return_value=True), \
+                patch.dict(os.environ, {"TERM": "xterm"}), patch("builtins.print") as printed:
+            terminal.clear()
+            printed.assert_called_once_with("\x1b[2J\x1b[H", end="", flush=True)
+        with patch.object(tui.sys.stdout, "isatty", return_value=False), patch("builtins.print") as printed:
+            terminal.clear()
+            printed.assert_not_called()
+
+    def test_native_result_is_acknowledged_before_return_to_menu(self):
+        ui = Mock()
+        ui.menu.side_effect = ["verify", "back"]
+        admin = tui.Administration(selector, setup, ui=ui)
+        with patch.object(admin, "python", return_value=Path("/synthetic/python")), \
+                patch.object(setup, "probe", return_value=(0, '{"configured":true}')), \
+                patch.object(setup, "execute", return_value=1):
+            admin.api_provider("Resend")
+        ui.command_result.assert_called_once()
+        self.assertIn("sin confirmar", str(ui.command_result.call_args))
+        self.assertIn("API Key", str(ui.menu.call_args.kwargs["descriptions"]))

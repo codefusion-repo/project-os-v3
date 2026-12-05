@@ -146,8 +146,13 @@ class Terminal:
         panels = [header, body, Window(FormattedTextControl([("class:footer", instructions)]),
                                        style="class:footer", height=lambda: min(3, max(1, (len(instructions) + max(1, self.terminal_columns()) - 1)
                                                                 // max(1, self.terminal_columns()))), wrap_lines=True)]
-        return Application(layout=Layout(HSplit(panels), focused_element=body),
-                           key_bindings=keys, style=STYLE, full_screen=True).run()
+        try:
+            return Application(layout=Layout(HSplit(panels), focused_element=body),
+                               key_bindings=keys, style=STYLE, full_screen=True).run()
+        finally:
+            # prompt_toolkit restores the previous visible buffer on leaving the
+            # alternate screen. Clear that buffer between acknowledged operations.
+            self.clear()
 
     def terminal_columns(self):
         from shutil import get_terminal_size
@@ -190,6 +195,8 @@ class Terminal:
             prompt([("class:prompt", "Enter · Volver  ")], key_bindings=keys, style=STYLE)
         except (EOFError, KeyboardInterrupt):
             pass
+        finally:
+            self.clear()
 
     def entry(self, label, *, paths=False, default="", secret=False):
         keys = KeyBindings()
@@ -268,8 +275,8 @@ class Administration:
             return rc == 0 and confirmed is True
         python = self.python()
         rc = self.providers.bridge_action(python, self.instance, *args) if python else 1
-        self.ui.show("Local Bridge", ["Operación registrada. Consulta el estado." if rc == 0
-                                      else "Resultado sin confirmar. Consulta el diagnóstico local."])
+        getattr(self.ui, "command_result", self.ui.show)("Local Bridge", ["Operación registrada. Consulta el estado." if rc == 0
+                                                else "Resultado sin confirmar. Consulta el diagnóstico local."])
         return rc == 0
 
     def run(self):
@@ -343,6 +350,7 @@ class Administration:
                 info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
                 options += [("verify", "Verificar — Consultar estado y sesión"),
                             ("disconnect", "Desconectar — Retirar sesión local")]
+            info.extend(self.providers.PROVIDER_GUIDANCE[name])
             choice = self.ui.menu(name, options + [("back", "Volver")], descriptions=info)
             if choice in (None, "back"):
                 return
@@ -374,7 +382,7 @@ class Administration:
             choice = self.ui.menu(name, [("configure", "Configurar — Preparar sesión nativa"),
                 ("repair", "Reconectar — Autenticar nuevamente"), ("verify", "Verificar — Comprobar sesión"),
                 ("disconnect", "Desconectar — Retirar sesión local"), ("back", "Volver")],
-                descriptions=[state_row("Estado local", state)])
+                descriptions=[state_row("Estado local", state), *self.providers.PROVIDER_GUIDANCE[name]])
             if choice in (None, "back"):
                 return
             if choice == "disconnect" and not self.ui.confirm("Desconectar " + name, [
@@ -394,8 +402,10 @@ class Administration:
                 if source == "import":
                     directory = self.providers.drive_import_directory()
                     if not directory or not self.ui.guide("Cliente OAuth Desktop", [
+                            *self.providers.PROVIDER_GUIDANCE["Google Drive"],
                             "Copia el JSON del cliente autorizado a " + str(directory),
-                            "Completa el flujo nativo con la cuenta dedicada del agente."]):
+                            "La carpeta se prepara de forma privada; no necesitas chmod, automount ni interop.",
+                            "No pegues credenciales en el chat. Completa el consentimiento nativo."]):
                         continue
                     path = self.ui.menu("Seleccionar JSON", [(p, p.name) for p in
                                         self.providers.drive_import_candidates(directory)] + [("back", "Volver")])
@@ -404,7 +414,8 @@ class Administration:
                     extra = ["--client-json", str(path)]
             self.ui.clear()
             rc = self.providers.execute([*cmd, choice, *extra])
-            self.ui.show(name, ["Operación confirmada." if not rc else "Operación sin confirmar. Revisa el resultado nativo."])
+            getattr(self.ui, "command_result", self.ui.show)(name, ["Operación confirmada." if not rc else
+                                          "Operación sin confirmar. Revisa el resultado nativo."])
 
     def bridge(self):
         while True:
@@ -440,6 +451,7 @@ class Administration:
                 info.append("Mantenimiento: " + maintenance + " · consulta Job Monitor.")
             if status.get("unconfirmed_process_trees"):
                 info.append("Limpieza de procesos pendiente · revisa Job Monitor y la unidad de usuario.")
+            info.extend(self.providers.PROVIDER_GUIDANCE["Local Bridge"])
             choice = self.ui.menu("Local Bridge", options + [("back", "Volver")], descriptions=info)
             if choice in (None, "back"):
                 return
@@ -548,7 +560,7 @@ class Administration:
             if not self.ui.confirm("Instalar runtime verificado", ["Revisión " + sha]):
                 return
             if self.providers.execute(["bash", str(self.root / "local-bridge/scripts/install.sh"), sha, wheel]):
-                self.ui.show("Local Bridge", ["Instalación sin confirmar. Consulta la salida y conserva los datos."])
+                getattr(self.ui, "command_result", self.ui.show)("Local Bridge", ["Instalación sin confirmar. Consulta la salida y conserva los datos."])
                 return
             python = self.python()
             if not python:
@@ -556,13 +568,16 @@ class Administration:
                 return
         args = [str(python), "-I", "-m", "project_os_bridge.setup_instance", "--root", str(self.instance), "--guided"]
         if not os.path.lexists(self.instance) and self.providers.execute(args):
+            getattr(self.ui, "command_result", self.ui.show)("Local Bridge", ["Configuración sin confirmar. Consulta la salida; conserva los pasos guardados."])
             return
         status = self.status()
         if status.get("prepared") or status.get("unavailable"):
             return
         tunnel = self.providers.ensure_tunnel(self.ui)
         if tunnel:
-            self.providers.execute([*args, "--prepare-service", "--tunnel-client", str(tunnel)])
+            rc = self.providers.execute([*args, "--prepare-service", "--tunnel-client", str(tunnel)])
+            getattr(self.ui, "command_result", self.ui.show)("Local Bridge", ["Preparación registrada. Consulta Verificar." if not rc else
+                                                    "Preparación sin confirmar. Consulta la salida."])
 
     def diagnostics(self):
         labels = {"host": "Sistema y entorno WSL", "security": "Seguridad del entorno",

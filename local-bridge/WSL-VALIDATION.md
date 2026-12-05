@@ -69,3 +69,7 @@ Reabre `project-os-v3` después de actualizar. Compara el menú principal con la
 ### Proyectos opcionales
 
 En Proyectos → Agregar carpeta, comprueba que aparecen checkouts del home no vinculados (nombre, rama y origin GitHub sin URL cruda). Marca varios con Espacio y elige Agregar seleccionados. Para carpetas no detectadas, fuera del home o sin Git usa Ingresar ruta manualmente. No existe una opción de carpeta de búsqueda; la detección automática es acotada. Administrar proyectos permite consultar, editar y quitar preferencias sin borrar carpetas ni cambiar Git. Distintos checkouts/worktrees del mismo remoto son rutas diferentes; una ruta ya vinculada no se agrega otra vez.
+
+### Guías contextuales y limpieza de pantalla
+
+Cada menú de Integraciones incluye preparación, autenticación y límites propios del proveedor. Drive recupera los pasos de Google Cloud y JSON Desktop; Infisical distingue SSO y Universal Auth; Local Bridge remite a WORKOS.md. Verificar no sustituye una prueba de acceso a recursos o entrega. Al volver de menús y reconocer resultados, se limpia la vista visible del terminal sin borrar scrollback ni logs de Jobs; las salidas nativas de configuración se conservan hasta reconocer el resultado.
