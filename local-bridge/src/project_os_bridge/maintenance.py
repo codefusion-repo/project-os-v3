@@ -465,6 +465,7 @@ class Maintenance:
         self.active = self.store / "active.json"
         self.venv = kit / "local-bridge/.venv"
         self.python = self.venv / "bin/python"
+        self.notification_sender = None
 
     def enabled(self):
         try:
@@ -520,6 +521,11 @@ class Maintenance:
 
     def public_status(self, record):
         result = public(record)
+        if record["state"] in {"SUCCEEDED", "BLOCKED", "LOCAL_RECOVERY_REQUIRED"} and __package__:
+            from .resend import notification_status
+            notice = notification_status(self.state, "maintenance", record["request"]["id"], record["state"])
+            if notice is not None:
+                result["notification"] = notice
         if record["state"] not in {"BLOCKED", "LOCAL_RECOVERY_REQUIRED", "ACCEPTED"}:
             return result
         for kind in ("diagnostic", "recovery"):
@@ -899,7 +905,29 @@ class Maintenance:
             return {"state": "UNCONFIRMED", "diagnostic": exc.diagnostic}
         return {"state": "LOCAL_READY", "diagnostic": None}
 
+    def notify_result(self, record):
+        try:
+            if self.notification_sender is not None:
+                self.notification_sender(self.state, record)
+        except Exception:
+            LOG.debug("maintenance_notification outcome=UNCONFIRMED")
+
     def run(self, ident):
+        try:
+            return self.run_request(ident)
+        finally:
+            # The persisted outcome, not an exception or an in-memory record,
+            # controls notification, including recovery failures after persistence.
+            if self.notification_sender is not None:
+                try:
+                    with self.locked():
+                        record = self.lookup(ident)
+                    if record is not None:
+                        self.notify_result(record)
+                except Exception:
+                    LOG.debug("maintenance_notification outcome=UNCONFIRMED")
+
+    def run_request(self, ident):
         # The lock is held only while recording state. ACCEPTED/RUNNING and
         # the fixed systemd service serialize requests through the outage.
         with self.locked():
@@ -1024,6 +1052,15 @@ def main():
         if not DIGEST.fullmatch(ident) or not all(PATH.fullmatch(p) for p in (root, kit)):
             raise ValueError("Invalid local runner identity")
         service = Maintenance(Path(root), Path(kit))
+        # Capture the reviewed stdlib sender and private-file helpers before the
+        # coordinator moves the old runtime. Never depend on the target venv.
+        try:
+            from runpy import run_path
+            service.notification_sender = run_path(str(Path(__file__).with_name("resend.py")),
+                init_globals={"read_json": read_json, "save": save, "private_dir": private_dir,
+                              "maintenance_records": maintenance_records})["notify_maintenance"]
+        except Exception:
+            LOG.debug("maintenance_notification outcome=UNAVAILABLE")
         if not service.run(ident):
             raise SystemExit(1)
     except Exception:

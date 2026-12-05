@@ -215,6 +215,11 @@ class Jobs:
                 "SELECT id AS artifact_id,name,label,size,sha256 FROM artifacts WHERE job_id=? ORDER BY created_at", (ident,))]
         result = {**self.status(row), "input_sha256": row["input_digest"],
                   "stdin_bytes": row["stdin_bytes"], "events": events, "artifacts": artifacts}
+        if row["state"] in TERMINAL:
+            from .resend import notification_status
+            notice = notification_status(self.root, "jobs", ident, row["state"])
+            if notice is not None:
+                result["notification"] = notice
         if stream is not None:
             if stream not in ("stdout", "stderr"):
                 raise ValueError("INVALID_LOG_STREAM")

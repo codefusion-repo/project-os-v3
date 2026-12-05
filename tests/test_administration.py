@@ -1087,6 +1087,18 @@ class ProviderGuidanceAndCleanup(unittest.TestCase):
         self.assertIn("Envío y entrega no verificados", message)
         self.assertNotIn("Operación sin confirmar", message)
 
+    def test_resend_preferences_from_existing_session(self):
+        ui = Mock()
+        ui.menu.side_effect = ["notifications", "back"]
+        admin = tui.Administration(selector, setup, ui=ui)
+        with patch.object(admin, "python", return_value=Path("/synthetic/python")), \
+                patch.object(setup, "probe", return_value=(0, '{"configured":true,"notifications":{"jobs":true,"maintenance":false}}')), \
+                patch.object(setup, "execute", return_value=0) as execute:
+            admin.api_provider("Resend")
+        execute.assert_called_once_with(["/synthetic/python", "-I", "-m", "project_os_bridge.resend", "notifications"])
+        self.assertIn(("notifications", "Notificaciones — Destinatario y preferencias globales"), ui.menu.call_args.args[1])
+        self.assertIn("Avisos de Jobs: Activos", ui.menu.call_args.kwargs["descriptions"])
+        self.assertIn("Avisos de mantenimiento: No activos", ui.menu.call_args.kwargs["descriptions"])
 
 
 class ProjectCanonicalEdit(unittest.TestCase):

@@ -275,9 +275,11 @@ def dispatch(jobs, job, enabled):
                 truncated=tuple(capture.values()), **recovered_result(result))
 
 
-def run_pending(jobs, *, enabled):
+def run_pending(jobs, *, enabled, notify=None):
     with exclusive_worker(jobs):
         recover(jobs)
+        if notify is not None:
+            notify()
         while enabled():
             if any(identity(saved["pid"]) == saved for saved in jobs.unconfirmed_owners()):
                 return
@@ -285,3 +287,5 @@ def run_pending(jobs, *, enabled):
             if job is None:
                 return
             dispatch(jobs, job, enabled)
+            if notify is not None:
+                notify()
