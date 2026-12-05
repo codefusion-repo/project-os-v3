@@ -28,7 +28,7 @@ def systemctl(*args, timeout=150):
 
 
 @contextmanager
-def exclusive_lifecycle():
+def exclusive_lifecycle(*, wait=False):
     # The unit name is shared by all instances for this user, so lock at user scope.
     directory = Path(f"/run/user/{os.getuid()}")
     private_directory(directory)
@@ -39,13 +39,13 @@ def exclusive_lifecycle():
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or info.st_nlink != 1 or info.st_mode & 0o077):
             raise PermissionError("Unsafe lifecycle lock")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
     finally:
         os.close(fd)
 
 
-def prepared_unit(root):
+def prepared_unit(root, *, allow_fenced=False):
     if os.getuid() == 0:
         raise PermissionError("Unprivileged account required")
     checked_path(root)
@@ -57,7 +57,15 @@ def prepared_unit(root):
     unit = checked_path(directory / UNIT)
     if private_file(unit).st_size > 8192:
         raise ValueError("Invalid prepared unit")
-    if unit.read_text(encoding="utf-8") != render_unit(root, Path(sys.executable)):
+    python = Path(sys.executable)
+    expected = render_unit(root, python)
+    allowed = {expected}
+    if allow_fenced:
+        allowed.add(expected.replace(
+            "StartLimitBurst=3\n", "StartLimitBurst=3\nRefuseManualStart=yes\n").replace(
+            f"ExecStart={python} -I -m project_os_bridge.supervised --root {root}\n",
+            f"# Maintenance binding: {python}\nExecStart=/usr/bin/false\n"))
+    if unit.read_text(encoding="utf-8") not in allowed:
         raise PermissionError("Prepared unit differs from reviewed definition")
     return unit
 
@@ -97,11 +105,12 @@ def snapshot(unit, call=systemctl):
             "enabled": fields["UnitFileState"] == "enabled", "pending_job": pending}
 
 
-def operate(unit, action, call=systemctl):
+def operate(unit, action, call=systemctl, *, stop_pending=False):
     before = snapshot(unit, call)
     if action == "status":
         return before
-    if before["pending_job"] or before["active"] in ("activating", "deactivating"):
+    if not (action == "stop" and stop_pending) and (
+            before["pending_job"] or before["active"] in ("activating", "deactivating")):
         raise RuntimeError("Transition in progress; inspect status")
     if action == "link":
         if before["linked"]:
@@ -116,9 +125,9 @@ def operate(unit, action, call=systemctl):
         args = ("start", "--job-mode=fail", UNIT)
         check = lambda state: state["linked"] and state["active"] == "active"
     elif action == "stop":
-        if before["active"] == "inactive":
+        if before["active"] == "inactive" and not before["pending_job"]:
             return before
-        args = ("stop", "--job-mode=fail", UNIT)
+        args = ("stop", "--job-mode=replace" if stop_pending else "--job-mode=fail", UNIT)
         check = lambda state: state["active"] == "inactive"
     elif action == "reset-failed":
         if not before["linked"] or before["active"] == "active":

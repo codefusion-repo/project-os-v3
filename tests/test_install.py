@@ -174,9 +174,12 @@ class Installer(unittest.TestCase):
             wheels = root / 'wheels'
             wheels.mkdir()
             wheel(wheels)
-            bindir = root / 'bin'
+            bindir = root / 'launcher tools'
             rc = root / '.bashrc'
-            rc.write_text('sentinel\n')
+            rc.write_text('# preexisting configuration\n')
+            profile = root / '.bash_profile'
+            profile.write_text('# custom login configuration\n')
+            (root / ".hushlogin").touch()
             env = dict(os.environ, HOME=str(root), PROJECT_OS_BIN_DIR=str(bindir), PIP_NO_INDEX='1', PIP_FIND_LINKS=wheels.as_uri(), **transport(root))
             for _ in range(2):
                 result = subprocess.run([str(kit / 'install.sh')], env=env, cwd=root, text=True, capture_output=True)
@@ -184,7 +187,28 @@ class Installer(unittest.TestCase):
             launch = bindir / 'project-os-v3'
             self.assertTrue(launch.is_file())
             self.assertEqual(launch.stat().st_mode & 0o777, 0o700)
-            self.assertEqual(rc.read_text(), 'sentinel\n')
+            self.assertTrue(rc.read_text().startswith('# preexisting configuration\n'))
+            self.assertTrue(profile.read_text().startswith('# custom login configuration\n'))
+            for startup in (rc, profile):
+                self.assertEqual(startup.read_text().count('# Project OS v3 managed tool PATH'), 1)
+            native = root / "native tools"
+            providers = root / ".local/share/project-os-v3/providers"
+            for directory, tools in ((providers / "node/bin", ("node",)),
+                                     (providers / "npm/bin", ("codex",)),
+                                     (kit / "local-bridge/.venv/bin", ("project-os-drive", "project-os-resend")),
+                                     (native, ("gh",))):
+                directory.mkdir(parents=True, exist_ok=True)
+                for name in tools:
+                    path = directory / name
+                    path.write_text("#!/bin/sh\nprintf '%s\\n' " + name + "\n")
+                    path.chmod(0o700)
+            for login in ([], ["--login"]):
+                shell = subprocess.run(["/bin/bash", *login, "-ic",
+                    'command -v project-os-v3; node; codex; project-os-drive; project-os-resend; command -v gh'],
+                    env={**env, "PATH": f"{native}:/usr/bin:/bin"}, text=True, capture_output=True)
+                self.assertEqual(shell.returncode, 0, shell.stderr)
+                self.assertEqual(shell.stdout.splitlines(), [
+                    str(launch), "node", "codex", "project-os-drive", "project-os-resend", str(native / "gh")])
             self.assertEqual(len(list(bindir.iterdir())), 1)
             previous_launcher = launch.read_bytes()
             other = root / 'other'

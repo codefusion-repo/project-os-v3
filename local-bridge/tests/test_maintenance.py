@@ -1,13 +1,19 @@
 """Disposable maintenance contract tests. No real systemd or network calls."""
+from contextlib import nullcontext, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
+from project_os_bridge import admin
+from project_os_bridge.core import Jobs
 from project_os_bridge import maintenance as m
 
 OLD = "1" * 40
@@ -96,6 +102,34 @@ class MaintenanceTests(unittest.TestCase):
         self.launch.assert_called_once()
         self.assertEqual(self.service.status("request-1")["state"], "BLOCKED")
 
+    def test_local_revoke_and_stop_precede_accepted_or_recovery_state(self):
+        self.launch.side_effect = subprocess.TimeoutExpired("systemd", 10)
+        self.assertEqual(self.submit()["state"], "ACCEPTED")
+        jobs = Jobs(self.service.state)
+        marker = self.service.state / m.FLAGS[0]
+        unit = self.root / "service" / "project-os-bridge.service"
+        verifier = SimpleNamespace(state_dir=self.service.state, subject="fixture")
+        for state, stage, args in (("ACCEPTED", "accepted", ["disconnect"]),
+                                    ("LOCAL_RECOVERY_REQUIRED", "restoring", ["service", "stop"])):
+            with self.subTest(state=state):
+                if state != "ACCEPTED":
+                    self.service.transition(self.service.current(), state, stage)
+                    marker.touch(mode=0o600)
+                    marker.write_text("maintenance:" + m.request_id("request-1") + "\n")
+                record = self.service.active.read_bytes()
+                queued = jobs.submit(verifier.subject, ["false"], str(self.kit), state)
+                with (patch.object(sys, "argv", ["admin", "--root", str(self.root), *args]),
+                      patch.object(admin, "load_config", return_value=verifier),
+                      patch.object(admin, "exclusive_lifecycle", return_value=nullcontext()),
+                      patch.object(admin, "prepared_unit", return_value=unit),
+                      patch.object(admin, "operate", side_effect=lambda *a, **kw: self.assertFalse(marker.exists())) as op,
+                      redirect_stdout(io.StringIO())):
+                    admin.main()
+                self.assertFalse(marker.exists())
+                self.assertEqual(self.service.active.read_bytes(), record)
+                self.assertEqual(jobs.get(verifier.subject, queued["job_id"])["state"], "CANCELLED")
+                self.assertEqual(op.call_args_list, [] if args == ["disconnect"] else [
+                    call(unit, "stop", stop_pending=True)])
     def test_wrong_approved_digest_blocks_before_quiescence(self):
         # Real preflight and run state machine; only external dependencies are
         # doubled. A syntactically valid but different digest must not cause
@@ -240,7 +274,10 @@ class MaintenanceTests(unittest.TestCase):
             events.append(action)
             self.assertEqual(args[:2], ("--maintenance-request", result["id"]))
             if revoke_during and action == revoke_during[0]:
-                (service.state / revoke_during[1]).unlink()
+                if revoke_during[1] == m.FLAGS[0]:
+                    m.revoke_browser(self.root)
+                else:
+                    (service.state / revoke_during[1]).unlink()
             if action == "recover-release":
                 self.assertEqual(service.current()["state"], "LOCAL_RECOVERY_REQUIRED")
                 if recovery == "partial":
@@ -260,7 +297,7 @@ class MaintenanceTests(unittest.TestCase):
             events.append("readiness")
             assert_suspended()
             if revoke_during and revoke_during[0] == "readiness":
-                (service.state / revoke_during[1]).unlink()
+                m.revoke_browser(self.root)
             if "readiness" in (fail, recovery):
                 raise RuntimeError("fixture failure")
 
@@ -328,7 +365,11 @@ class MaintenanceTests(unittest.TestCase):
                         self.assertFalse((service.state / revoke_during[1]).exists())
             else:
                 self.assertFalse(service.enabled())
-                self.assertEqual(events[-1], fail)
+                if revoke_during:
+                    self.assertFalse((service.state / m.FLAGS[0]).exists())
+                    self.assertEqual(events, ["stop", "fence", "restore", "release"])
+                else:
+                    self.assertEqual(events[-1], fail)
             with self.assertRaises(ValueError):
                 service.run(result["id"])
         else:
@@ -353,6 +394,9 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_rollback_order_and_audit_preservation(self):
         self.run_fixture(rollback=True)
+
+    def test_rollback_does_not_start_after_local_revoke_at_release(self):
+        self.run_fixture(rollback=True, fail="starting", revoke_during=("release", m.FLAGS[0]))
 
     def test_failure_after_fence_requires_local_recovery(self):
         self.run_fixture(fail="upgrade")

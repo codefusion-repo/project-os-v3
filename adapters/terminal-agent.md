@@ -12,7 +12,7 @@ Si la sesión lo permite, inspecciona y edita el checkout, ejecuta comandos y co
 
 Reutiliza el contexto agrupado ya verificado si está disponible y consulta fuentes vivas para lo faltante o desactualizado. Si preparas un checkout para un Job, verifica origin, rama, HEAD y SHA exacto; un fetch ordinario autorizado no cambia por sí mismo la rama ni acredita que un Job haya ejecutado. Conserva index y cambios existentes y reconcilia cualquier efecto incierto antes de repetirlo.
 
-Para trabajo versionado, si el PM autoriza una rama de destino, comprueba base y rama y prepara una rama compatible en el checkout existente. Verifica al finalizar rama, descendencia, preservación de cambios y pruebas. La CLI de Codex es opcional y usa la misma vía de terminal. Utiliza su configuración, sesión y permisos nativos. Registra el modelo efectivo únicamente si puedes verificarlo.
+Para trabajo versionado, si el PM autoriza una rama de destino, comprueba base y rama y prepara una rama compatible en el checkout existente. Verifica al finalizar rama, descendencia, preservación de cambios y pruebas. Cuando seas el ejecutor delegado, aplica la [publicación del ejecutor](../PROJECT_OS.md#trazabilidad-github-obligatoria) mediante Git/gh nativo según capacidad. Conserva el informe completo en un archivo privado que el orquestador pueda recuperar, incluso si stdout se recorta. Si usas Bridge, vincula el archivo al Job como artefacto y devuelve su ID, tamaño y digest. La CLI de Codex es opcional y usa la misma vía de terminal. Utiliza su configuración, sesión y permisos nativos. Registra el modelo efectivo únicamente si puedes verificarlo.
 
 ## Referencias operativas
 

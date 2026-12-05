@@ -756,11 +756,25 @@ class AuthTests(unittest.TestCase):
             self.assertEqual(art["sha256"], hashlib.sha256(b"binary-input").hexdigest())
             (workspace / "output.bin").unlink()
             self.assertEqual(tool("get_artifact", artifact_id=art["artifact_id"])["inline_base64"], "YmluYXJ5LWlucHV0")
+            artifact_page = tool("get_artifact", artifact_id=art["artifact_id"], cursor=0, limit=6)
+            self.assertEqual(artifact_page["page"], {"cursor": 0, "next_cursor": 6,
+                             "has_more": True, "bytes_base64": "YmluYXJ5"})
+            self.assertFalse(artifact_page["verified"])
+            self.assertIn("INVALID_ARTIFACT_PAGE", tool("get_artifact", True, artifact_id=art["artifact_id"], cursor=999))
             self.assertEqual(tool("reconcile_job", job_id=ident)["state"], "SUCCEEDED")
             second = tool("submit_terminal_job", command=["false"], cwd=str(workspace), request_key="another")
             self.assertEqual(tool("cancel_job", job_id=second["job_id"])["state"], "CANCELLED")
             self.assertIn("MAINTENANCE_UNAVAILABLE", tool("maintenance_status", True, request_key="missing"))
             self.assertEqual(tool("operational_diagnostics", section="jobs")["status"], "unavailable")
+            lost = tool("submit_terminal_job", command=["false"], cwd=str(workspace), request_key="lost")
+            jobs.claim()
+            jobs.finish(lost["job_id"], "INTERRUPTED", cleanup="unconfirmed")
+            with patch("project_os_bridge.authenticated.installed_receipt", return_value={
+                    "sha": "a" * 40, "wheel_sha256": "b" * 64}):
+                health = tool("health")
+            self.assertEqual((health["status"], health["execution_scope"], health["execution_ready"]),
+                             ("limited", "overlapping_cwds", True))
+            self.assertEqual(health["recovery"]["unconfirmed_process_trees"], 1)
 
     def test_token_revocation_during_grouped_context_blocks_disclosure(self):
         from project_os_bridge.github_context import read_context

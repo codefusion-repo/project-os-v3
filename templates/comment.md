@@ -16,4 +16,4 @@ Preparar una entrada nueva en el issue o PR existente por cada ejecución materi
 >
 > **Riesgos y siguiente paso:** {{pendientes_y_accion_segura}}
 
-Con capacidad y autorización, publica un comentario nuevo y verifica su URL y contenido. No edites ni reemplaces entradas anteriores; la descripción del PR no sustituye el historial. Evita publicar dos veces el mismo resultado, pero registra cada nueva ejecución material. Sin acceso o permiso, conserva este texto como borrador e informa trazabilidad pendiente. Omite datos irrelevantes y no inventes resultados.
+Aplica la [trazabilidad central](../PROJECT_OS.md#trazabilidad-github-obligatoria). Con capacidad y autorización, publica un comentario nuevo y verifica su URL y contenido. No edites ni reemplaces entradas anteriores; la descripción del PR no sustituye el historial. Evita publicar dos veces el mismo resultado, pero registra cada nueva ejecución material. Sin acceso o permiso, conserva el informe privado recuperable e informa trazabilidad pendiente. Omite datos irrelevantes y no inventes resultados.

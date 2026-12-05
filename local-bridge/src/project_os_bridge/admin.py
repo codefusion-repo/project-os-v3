@@ -3,15 +3,18 @@ import argparse
 import json
 import os
 from pathlib import Path
+import sqlite3
+import subprocess
 import sys
 
 from .artifacts import Artifacts
 from .core import Jobs, STATES
 from .diagnostics import Diagnostics, SECTIONS
 from .lifecycle import exclusive_lifecycle, operate, prepared_unit
-from .maintenance import FLAG, Maintenance, TERMINAL, maintenance_records
+from .maintenance import DiagnosticFailure, FLAG, Maintenance, TERMINAL, maintenance_records, revoke_browser
 from .methodology import installed_receipt
 from .observability import browser_connection
+from .worker import exclusive_worker, recover
 from .workos_auth import BROWSER_ACCESS, load_config, private_file
 
 
@@ -29,15 +32,35 @@ def marker(state, name, enabled):
             path.unlink()
 
 
+def cancel_queued(verifier):
+    if (verifier.state_dir / "jobs.sqlite3").is_file():
+        Jobs(verifier.state_dir).cancel_queued(verifier.subject)
+
+
+def observe_stopped(state):
+    if (state / "jobs.sqlite3").is_file():
+        jobs = Jobs(state)
+        with exclusive_worker(jobs):
+            recover(jobs)
+
+
 def status(root, verifier, maintenance):
     prepared = os.path.lexists(root / "service")
     result = {"revision": installed_receipt()["sha"], "prepared": prepared}
     if prepared:
-        service = operate(prepared_unit(root), "status")
-        counts = Diagnostics(verifier, root).jobs().get("counts", {})
+        service = operate(prepared_unit(root, allow_fenced=True), "status")
+        jobs = Diagnostics(verifier, root).jobs()
+        counts = jobs.get("counts", {})
+        try:
+            record = maintenance.current()
+            state = record["state"] if record else "idle"
+        except (OSError, ValueError, TypeError, KeyError):
+            state = "state_unreadable"
         result.update(service=service, browser_enabled=verifier.enabled(),
+                      browser_marker=os.path.lexists(verifier.state_dir / BROWSER_ACCESS),
                       browser_connection=browser_connection(verifier) if service["active"] == "active" else None,
                       maintenance_enabled=maintenance.enabled(),
+                      maintenance_state=state, unconfirmed_process_trees=jobs.get("unconfirmed_process_trees", 0),
                       active_jobs=sum(counts.get(key, 0) for key in ("QUEUED", "RUNNING")))
     return result
 
@@ -78,10 +101,26 @@ def main():
         if os.getuid() == 0:
             raise PermissionError("An unprivileged operator is required")
         root = args.root
-        verifier = load_config(root / "oauth.json", root / "state")
-        maintenance = Maintenance(root, Path(sys.prefix).parents[1])
         action = args.action
-        if action == "status":
+        stopping = action == "service" and args.operation == "stop"
+        withdrawing = action == "disconnect" or stopping
+        if withdrawing:
+            revoke_browser(root)
+        maintenance = Maintenance(root, Path(sys.prefix).parents[1])
+        if stopping:
+            with maintenance.locked(), exclusive_lifecycle(wait=True):
+                try:
+                    operate(prepared_unit(root, allow_fenced=True), "stop", stop_pending=True)
+                finally:
+                    cancel_queued(load_config(root / "oauth.json", root / "state"))
+                observe_stopped(root / "state")
+            print(json.dumps({"observed": True}))
+            return
+        verifier = load_config(root / "oauth.json", root / "state")
+        if action == "disconnect":
+            cancel_queued(verifier)
+            result = {"observed": True}
+        elif action == "status":
             result = status(root, verifier, maintenance)
         elif action == "diagnostics":
             import ssl
@@ -90,7 +129,10 @@ def main():
             context = ssl.create_default_context(cafile=str(ca))
             result = Diagnostics(verifier, root, tls_context=context).collect(args.section)
         elif action == "update-info":
-            result = maintenance.update_info()
+            try:
+                result = maintenance.update_info()
+            except DiagnosticFailure as exc:
+                result = {"state": "unverified", "diagnostic": exc.diagnostic}
         elif action == "update-apply":
             key = f"tui-{args.expected_sha}-{args.target_sha}-{args.run}"
             result = maintenance.submit("update", args.expected_sha, args.target_sha,
@@ -132,23 +174,21 @@ def main():
                 if action == "connect":
                     operate(unit, "link")
                     operate(unit, "start")
+                    if not os.path.lexists(verifier.state_dir / BROWSER_ACCESS):
+                        cancel_queued(verifier)
                     marker(verifier.state_dir, BROWSER_ACCESS, True)
-                elif action == "disconnect":
-                    marker(verifier.state_dir, BROWSER_ACCESS, False)
-                    if (verifier.state_dir / "jobs.sqlite3").is_file():
-                        Jobs(verifier.state_dir).cancel_queued(verifier.subject)
                 elif action == "maintenance-access":
                     marker(verifier.state_dir, FLAG, args.setting == "enable")
                 else:
                     if args.operation == "restart":
                         operate(unit, "stop")
+                        observe_stopped(verifier.state_dir)
                         operate(unit, "reset-failed")
-                    if args.operation != "stop":
-                        operate(unit, "link")
-                    operate(unit, "stop" if args.operation == "stop" else "start")
+                    operate(unit, "link")
+                    operate(unit, "start")
             result = {"observed": True}
         print(json.dumps(result, ensure_ascii=True))
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
         parser.exit(1, "LOCAL_ADMIN_UNAVAILABLE: check the private installation and requested operation.\n")
 
 

@@ -16,7 +16,7 @@ Resumir findings, evidencia, decisión y límites de una review.
 {{apto_para_continuar_o_cambios_requeridos}}
 
 ## Estado de publicación
-{{url_del_comentario_verificada_o_review_no_publicado_con_motivo}}
+{{url_del_comentario_verificada_o_review_no_publicado_con_motivo_y_referencia_privada_recuperable}}
 
 ## Limitaciones
 {{que_no_se_pudo_verificar}}

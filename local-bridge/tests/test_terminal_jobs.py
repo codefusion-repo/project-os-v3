@@ -1,5 +1,10 @@
+import base64
+import ctypes
+import hashlib
+import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import subprocess
 import sys
@@ -7,9 +12,13 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from project_os_bridge.artifacts import Artifacts
 from project_os_bridge.core import Jobs, LOG_LIMIT
+from project_os_bridge.maintenance import Maintenance
+from project_os_bridge.process_owner import identity
+from project_os_bridge import worker as dispatcher
 from project_os_bridge.worker import reconcile, run_pending
 
 
@@ -115,6 +124,146 @@ class TerminalJobs(unittest.TestCase):
         self.assertEqual(self.status(ident)["state"], "SUCCEEDED")
         blobs.remove(self.actor, alias["artifact_id"])
         self.assertFalse(stored.exists())
+
+    def test_artifact_quota_counts_growth_and_checks_dedup_integrity(self):
+        ident = self.submit("printf 1234 > one; cp one two; printf x > three", "quota")
+        run_pending(self.jobs, enabled=lambda: True)
+        blobs = Artifacts(self.jobs)
+        with patch("project_os_bridge.artifacts.MAX_STORE", 4):
+            first = blobs.register(self.actor, ident, "one", None)
+            retry = blobs.register(self.actor, ident, "one", None)
+            alias = blobs.register(self.actor, ident, "two", None)
+            self.assertEqual(first["artifact_id"], retry["artifact_id"])
+            self.assertNotEqual(first["artifact_id"], alias["artifact_id"])
+            self.assertEqual(first["location"], alias["location"])
+            self.assertEqual(blobs.get(self.actor, alias["artifact_id"])["inline_base64"], "MTIzNA==")
+            with self.assertRaisesRegex(ValueError, "ARTIFACT_STORAGE_LIMIT"):
+                blobs.register(self.actor, ident, "three", None)
+            Path(first["location"]).write_bytes(b"123x")
+            with self.assertRaisesRegex(ValueError, "ARTIFACT_INTEGRITY_ERROR"):
+                blobs.register(self.actor, ident, "two", "bad copy")
+            self.assertFalse(list(blobs.root.glob(".staged-*")))
+            refs = self.jobs.evidence(self.actor, ident, None, 0, 1)["artifacts"]
+            self.assertEqual(len(refs), 2)
+
+    def test_long_unicode_report_survives_truncation_and_failed_delivery(self):
+        name = "informe técnico 東京.md"
+        line = "Evidencia: ./directorio válido/ámbito 🚀\n"
+        expected = (line * 8000).encode()
+        task = ("import pathlib, sys; name, line = sys.argv[1:]; raw = (line * 8000).encode(); "
+                "pathlib.Path(name).write_bytes(raw); sys.stdout.buffer.write(raw)")
+        ident = self.submit([sys.executable, "-c", task, name, line], "report")
+        run_pending(self.jobs, enabled=lambda: True)
+        self.assertEqual(self.status(ident)["state"], "SUCCEEDED")
+        blobs = Artifacts(self.jobs)
+        report = blobs.register(self.actor, ident, str(self.cwd / name), "evidencia")
+        attempt = self.submit(["false"], "delivery-denied-fixture")
+        run_pending(self.jobs, enabled=lambda: True)
+        self.assertEqual(self.status(attempt)["exit_code"], 1)
+        self.assertEqual(report["sha256"], hashlib.sha256(expected).hexdigest())
+        self.assertGreater(len(expected), LOG_LIMIT)
+        cursor, log_data, file_data = 0, bytearray(), bytearray()
+        while True:
+            log = self.jobs.evidence(self.actor, ident, "stdout", cursor, 4093)["log"]
+            log_data.extend(base64.b64decode(log["bytes_base64"]))
+            self.assertTrue(log["truncated"])
+            self.assertFalse(log["capture_complete"])
+            if not log["has_more"]:
+                break
+            cursor = log["next_cursor"]
+        self.assertEqual(log_data, expected[:LOG_LIMIT])
+        cursor = 0
+        while True:
+            read = blobs.get(self.actor, report["artifact_id"], cursor=cursor, limit=4093)
+            self.assertEqual(read["sha256"], report["sha256"])
+            self.assertFalse(read["verified"])
+            page = read["page"]
+            file_data.extend(base64.b64decode(page["bytes_base64"]))
+            if not page["has_more"]:
+                break
+            cursor = page["next_cursor"]
+        self.assertEqual(file_data, expected)
+        self.assertTrue(blobs.get(self.actor, report["artifact_id"])["verified"])
+        self.assertEqual(self.jobs.submit(self.actor, [sys.executable, "-c", task, name, line],
+                                         str(self.cwd), "report")["job_id"], ident)
+
+    def test_same_boot_needs_empty_cgroup_even_if_owner_pid_is_reused(self):
+        # Real Linux processes and durable SQLite, with a disposable fixture
+        # for the user-systemd cgroup filesystem that CI cannot administer.
+        service = Maintenance(self.root, self.root)
+        service.state = self.root
+        ident = self.submit(
+            "echo launched >> count; exec " + shlex.quote(sys.executable) + " -c "
+            + shlex.quote("import os, pathlib, time; os.setsid(); pathlib.Path('descendant').write_text(str(os.getpid())); time.sleep(60)"),
+            "lost")
+        code = ("from pathlib import Path; import sys; from project_os_bridge.core import Jobs; "
+                "from project_os_bridge.worker import run_pending; "
+                "run_pending(Jobs(Path(sys.argv[1])), enabled=lambda: True)")
+        # Adopt the synthetic orphan so the test can reap it even in CI.
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+        previous = ctypes.c_int()
+        self.assertEqual(prctl(37, ctypes.byref(previous), 0, 0, 0), 0)
+        self.assertEqual(prctl(36, 1, 0, 0, 0), 0)
+        self.addCleanup(prctl, 36, previous.value, 0, 0, 0)
+        worker = subprocess.Popen([sys.executable, "-c", code, str(self.root)], stdin=subprocess.DEVNULL)
+        self.addCleanup(worker.wait, 5)
+        self.addCleanup(lambda: worker.kill() if worker.poll() is None else None)
+        self.await_condition(lambda: (self.cwd / "descendant").exists())
+        descendant = int((self.cwd / "descendant").read_text())
+        descendant_identity = identity(descendant)
+        self.assertIsNotNone(descendant_identity)
+        saved = json.loads(self.jobs.running()[0]["process"])
+        os.kill(saved["pid"], signal.SIGSTOP)
+        worker.kill()
+        worker.wait(timeout=5)
+        os.kill(saved["pid"], signal.SIGKILL)
+        os.waitpid(saved["pid"], 0)
+
+        def reap_descendant():
+            if identity(descendant) == descendant_identity:
+                os.kill(descendant, signal.SIGKILL)
+                os.waitpid(descendant, 0)
+
+        self.addCleanup(reap_descendant)
+        group = self.root / dispatcher.UNIT
+        group.mkdir()
+        (self.root / "cgroup.controllers").touch()
+        events = group / "cgroup.events"
+        events.write_text("populated 1\nfrozen 0\n")
+        log_dir = self.jobs.logs / ident
+        boundary = log_dir / "boundary.json"
+        boundary.write_text(json.dumps({"group": "/" + group.name,
+            "device": group.stat().st_dev, "inode": group.stat().st_ino, "root_inode": self.root.stat().st_ino}))
+        boundary.chmod(0o600)
+        later = self.submit("echo fresh >> count", "after-loss")
+        reused = {**saved, "start": saved["start"] + 1}
+        with (patch.object(dispatcher, "CGROUP_ROOT", self.root),
+              patch.object(dispatcher, "identity", side_effect=lambda pid: reused if pid == saved["pid"] else identity(pid))):
+            run_pending(self.jobs, enabled=lambda: True)
+            self.assertEqual(self.status(ident)["state"], "INTERRUPTED")
+            self.assertFalse(reconcile(self.jobs, self.actor, ident)["owner_observed"])
+            self.assertEqual(self.status(later)["state"], "QUEUED")
+            with self.assertRaisesRegex(RuntimeError, "unconfirmed cleanup"):
+                service.idle_jobs()
+            self.assertIsNotNone(identity(descendant))
+            reap_descendant()
+            events.write_text("populated 0\nfrozen 0\n")
+            run_pending(self.jobs, enabled=lambda: True)
+            service.idle_jobs()
+            status = self.status(ident)
+            self.assertEqual((status["state"], status["cleanup"], status["exit_code"], status["effects"]),
+                             ("INTERRUPTED", "confirmed", None, "verification_required"))
+            self.assertEqual(self.status(later)["state"], "SUCCEEDED")
+            self.assertEqual((self.cwd / "count").read_text(), "launched\nfresh\n")
+
+    def test_new_boot_reconciles_previous_generation_without_a_boundary(self):
+        ident = self.submit(["false"], "old-boot")
+        self.jobs.claim()
+        saved = {**identity(os.getpid()), "boot": "old-boot-fixture"}
+        self.jobs.attach(ident, saved, str(self.cwd))
+        run_pending(self.jobs, enabled=lambda: True)
+        self.assertEqual((self.status(ident)["state"], self.status(ident)["cleanup"]),
+                         ("INTERRUPTED", "boot_changed"))
 
     def test_checkout_existing_git_worktree_uses_same_runner(self):
         ident = self.submit("git init -q && git status --porcelain && printf dirty > untracked", "one")

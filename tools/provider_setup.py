@@ -285,7 +285,7 @@ def use_service_environment(*, run=probe):
             os.environ.pop(name, None)
 
 
-def activate_native_paths():
+def activate_native_paths(kit=None):
     if sys.platform != "linux":
         return
     root = provider_directory()
@@ -294,7 +294,11 @@ def activate_native_paths():
              if owned_directory(root, private=True) else [])
     native = [entry for entry in os.get_exec_path() if os.path.isabs(entry)]
     fallback = (str(Path.home() / ".local/bin"), "/usr/local/bin", "/usr/bin", "/bin")
-    os.environ["PATH"] = os.pathsep.join(dict.fromkeys([*paths, *native, *fallback]))
+    entries = [*paths, *native, *fallback]
+    if kit is not None:
+        client_bin = str(kit / "local-bridge/.venv/bin")
+        entries = [entry for entry in entries if entry != client_bin] + [client_bin]
+    os.environ["PATH"] = os.pathsep.join(dict.fromkeys(entries))
 
 
 def installed_tunnel(*, run=probe):

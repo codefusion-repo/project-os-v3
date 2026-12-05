@@ -16,7 +16,7 @@ Resumir cambios, comandos ejecutados y resultados observados. Cuando aplique, vi
 {{pendientes_y_límites}}
 
 **Trazabilidad remota:** {{sha_o_url_verificados_y_pr_checks_disponibles_o_trazabilidad_pendiente_con_bloqueo}}
-**Comentario nuevo de ejecución:** {{url_verificada_o_borrador_pendiente_con_motivo}}
+**Comentario nuevo de ejecución:** {{marcador_y_url_verificada_o_referencia_privada_recuperable_y_motivo}}
 
 > Cuando exista unidad y la intención autorizada incluya trazabilidad, sin restricción de publicación, crear una entrada nueva por ejecución material; incluir también intentos, bloqueos y validaciones fallidas. No editar entradas históricas.
 

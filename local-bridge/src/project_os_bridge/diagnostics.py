@@ -308,7 +308,8 @@ class Diagnostics:
         volume = os.statvfs(self.state)
         return {"database": "observed", "database_bytes": size,
                 "available_bytes": volume.f_bavail * volume.f_frsize,
-                "counts": counts, "unconfirmed_process_trees": unconfirmed}
+                "counts": counts, "unconfirmed_process_trees": unconfirmed,
+                "recovery_action": "reconcile_job_then_verify_effects" if unconfirmed else None}
 
     def audit(self):
         private_directory(self.state)

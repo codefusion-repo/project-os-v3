@@ -212,10 +212,23 @@ class Administration:
     def status(self):
         if not os.path.lexists(self.instance):
             return {}
-        return self.query("status") or {"unavailable": True}
+        python = self.python()
+        if not python:
+            return {"unavailable": True, "reason": "runtime_receipt_unverified"}
+        return self.providers.bridge_query(python, self.instance, "status") or {
+            "unavailable": True, "reason": "instance_or_service_unverified"}
 
     def action(self, *args):
         python = self.python()
+        if not python and args in (("disconnect",), ("service", "stop")):
+            script = self.root / "local-bridge/src/project_os_bridge/maintenance.py"
+            rc = self.providers.execute([sys.executable, "-I", str(script), "--revoke-browser", str(self.instance)])
+            if not rc:
+                message = ("Acceso retirado. Revisa el estado de los Jobs."
+                           if args == ("disconnect",) else
+                           "Acceso retirado. Comprueba la parada de la unidad de usuario y el estado del mantenimiento.")
+                self.ui.show("Local Bridge", [message])
+                return args == ("disconnect",)
         rc = self.providers.bridge_action(python, self.instance, *args) if python else 1
         self.ui.show("Local Bridge", ["Operación registrada. Consulta el estado." if rc == 0
                                       else "Resultado sin confirmar. Consulta el diagnóstico local."])
@@ -223,7 +236,7 @@ class Administration:
 
     def run(self):
         self.providers.use_service_environment()
-        self.providers.activate_native_paths()
+        self.providers.activate_native_paths(self.root)
         actions = {"projects": self.projects, "integrations": self.integrations,
                    "diagnostics": self.diagnostics, "jobs": self.monitor, "update": self.update}
         while True:
@@ -330,17 +343,27 @@ class Administration:
         while True:
             status = self.status()
             if status.get("unavailable"):
-                self.ui.show("Local Bridge", ["La instancia guardada no se pudo verificar. Consulta el runbook de WSL."])
+                reason = ("Comprueba el receipt del runtime y el checkout canónico."
+                          if status.get("reason") == "runtime_receipt_unverified" else
+                          "Comprueba la instancia privada y la unidad systemd de usuario.")
+                choice = self.ui.menu("Local Bridge", [("disconnect", "Revocar acceso de Browser"),
+                                      ("stop", "Detener servicio"), ("back", "Volver")], descriptions=[reason])
+                if choice in ("disconnect", "stop"):
+                    self.action("disconnect") if choice == "disconnect" else self.action("service", "stop")
                 return
             if status.get("prepared"):
                 connected = status.get("browser_enabled")
                 options = [("diagnose", "Verificar estado"), ("connect", "Iniciar y conectar Browser")]
-                if connected:
+                if connected or status.get("browser_marker"):
                     options.append(("disconnect", "Revocar acceso de Browser"))
                 options += [("stop", "Detener servicio"), ("restart", "Reiniciar servicio"),
                             ("maintenance", ("Deshabilitar" if status["maintenance_enabled"] else "Habilitar")
                              + " mantenimiento remoto del kit")]
                 info = [status["service"]["active"], self.connection(status)]
+                if status.get("maintenance_state") not in (None, "idle", "SUCCEEDED", "BLOCKED"):
+                    info.append("Mantenimiento: " + status["maintenance_state"] + " · consulta Job Monitor.")
+                if status.get("unconfirmed_process_trees"):
+                    info.append("Limpieza de procesos pendiente · revisa Job Monitor y la unidad de usuario.")
             else:
                 options, info = [("prepare", "Preparar HTTPS y túnel")], []
             choice = self.ui.menu("Local Bridge", options + [("back", "Volver")], descriptions=info)
@@ -380,8 +403,16 @@ class Administration:
             if not sha:
                 self.ui.show("Local Bridge", ["Se requiere el checkout limpio de main canónico."])
                 return
-            self.local.verify_canonical(self.root, sha)
-            wheel = self.local.bootstrap_wheel(sha)
+            try:
+                self.local.verify_canonical(self.root, sha)
+            except (OSError, ValueError, RuntimeError):
+                self.ui.show("Local Bridge", ["main canónico sin confirmar. Revisa el remoto y el estado del checkout."])
+                return
+            try:
+                wheel = self.local.bootstrap_wheel(sha)
+            except (OSError, ValueError, RuntimeError):
+                self.ui.show("Local Bridge", ["Wheel de CI sin confirmar. Comprueba el run integrado, su receipt y digest."])
+                return
             if not self.ui.confirm("Instalar runtime verificado", ["Revisión " + sha]):
                 return
             if self.providers.execute(["bash", str(self.root / "local-bridge/scripts/install.sh"), sha, wheel]):
@@ -476,7 +507,12 @@ class Administration:
                     self.ui.show(choice, ["Registro no disponible."])
                     break
                 log = result["log"]
-                self.ui.show(choice, log["text"].splitlines() + (["Registro truncado."] if log["truncated"] else []))
+                lines = log["text"].splitlines()
+                if log["truncated"]:
+                    lines.append("Registro truncado.")
+                elif result.get("terminal") and not log.get("capture_complete") and not log.get("removed"):
+                    lines.append("Captura incompleta. Consulta los artefactos conservados.")
+                self.ui.show(choice, lines)
                 if not log["has_more"] or not self.ui.confirm("Ver la siguiente página"):
                     break
                 offset = log["next_cursor"]
@@ -486,7 +522,17 @@ class Administration:
         if status.get("prepared"):
             result = self.query("update-info")
             if not result or result["state"] != "available":
-                self.ui.show("Actualización", self.evidence(result))
+                actions = {
+                    "admission": "Comprueba el receipt y el registro local de mantenimiento.",
+                    "github_main": "Comprueba acceso a main canónico con la sesión GitHub nativa.",
+                    "github_run": "Comprueba el run de CI de la revisión integrada.",
+                    "github_checks": "Comprueba los checks requeridos de la revisión integrada.",
+                    "github_rules": "Comprueba las reglas y los checks requeridos de main.",
+                    "wheel_evidence": "Comprueba el receipt y digest del wheel de CI.",
+                }
+                diagnostic = (result or {}).get("diagnostic", {})
+                message = actions.get(diagnostic.get("step"))
+                self.ui.show("Actualización", ([message] if message else []) + self.evidence(result))
                 return False
             if self.ui.confirm("Instalar revisión integrada", [
                     "Versión " + result["target_sha"],

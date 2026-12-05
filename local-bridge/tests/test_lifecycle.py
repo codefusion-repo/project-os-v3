@@ -136,6 +136,12 @@ class LifecycleTests(unittest.TestCase):
                 operate(self.unit, action, call)
             self.assertEqual(call.call_count, 1)
 
+    def test_local_stop_supersedes_pending_start_for_exact_unit(self):
+        call = Mock(side_effect=[self.status(active="activating", pending=True),
+                                 SimpleNamespace(returncode=0), self.status()])
+        self.assertEqual(operate(self.unit, "stop", call, stop_pending=True)["active"], "inactive")
+        self.assertEqual(call.call_args_list[1].args, ("stop", "--job-mode=replace", UNIT))
+
     def test_reset_failed_is_explicit_and_never_starts(self):
         call = Mock(side_effect=[self.status(active="failed"), SimpleNamespace(returncode=0),
                                  self.status(), self.status()])

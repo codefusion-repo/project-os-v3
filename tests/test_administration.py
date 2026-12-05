@@ -210,6 +210,16 @@ printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
                 self.assertNotIn(str(shell_only), os.get_exec_path())
                 self.assertTrue(all(os.path.isabs(p) for p in os.get_exec_path()))
                 self.assertEqual(shutil.which("npm"), str(npm))
+                kit = home / "kit path"
+                client_bin = kit / "local-bridge/.venv/bin"
+                client_bin.mkdir(parents=True)
+                for client in ("project-os-drive", "project-os-resend"):
+                    command = client_bin / client
+                    command.touch(mode=0o700)
+                setup.activate_native_paths(kit)
+                self.assertEqual(shutil.which("project-os-drive"), str(client_bin / "project-os-drive"))
+                self.assertEqual(shutil.which("project-os-resend"), str(client_bin / "project-os-resend"))
+                self.assertEqual(os.get_exec_path()[-1], str(client_bin))
                 self.assertTrue(setup.install_npm_provider(setup.NATIVE["Codex"], RecordingUI(), setup.probe,
                                                           lambda cmd: setup.probe(cmd)[0], shutil.which))
                 self.assertEqual(shutil.which("codex"), str(setup.provider_directory() / "npm/bin/codex"))

@@ -1,4 +1,4 @@
-"""Optional native Drive API client for private, explicitly selected delivery."""
+"""Native Drive client for a verified owner-private copy."""
 import hashlib
 import json
 import logging
@@ -209,7 +209,8 @@ class DrivePublisher:
         self.require_folder(folder, owner)
         self.require_private(file_id, owner)
         return {"file_id": file_id, "sha256": sha256, "size": size,
-                "url": "https://drive.google.com/file/d/" + file_id + "/view"}
+                "url": "https://drive.google.com/file/d/" + file_id + "/view",
+                "access": "owner_only", "copy_verified": True, "receipt": "unverified"}
 
 
 def main():
@@ -223,7 +224,7 @@ def main():
     folder = commands.add_parser("create-folder")
     folder.add_argument("--file-id", required=True)
     folder.add_argument("--name", required=True)
-    deliver = commands.add_parser("deliver")
+    deliver = commands.add_parser("deliver", help="Verify an owner-only copy. Recipient receipt is unverified.")
     deliver.add_argument("--file-id", required=True, help="Reuse this reserved ID to reconcile a lost reply")
     deliver.add_argument("--folder", required=True, help="Existing owner-private Drive folder ID")
     deliver.add_argument("--sha256", required=True)

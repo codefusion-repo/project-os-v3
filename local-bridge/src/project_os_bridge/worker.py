@@ -10,9 +10,72 @@ import sys
 import tempfile
 import time
 
-from .core import LOG_LIMIT, now
+from .core import LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, now
+from .lifecycle import UNIT
 from .process_owner import identity
 from .workos_auth import private_directory, private_file
+
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+
+
+def cgroup_path(pid):
+    for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
+        if line.startswith("0::"):
+            path = Path(line[3:])
+            if path.is_absolute() and path.name == UNIT and ".." not in path.parts:
+                return str(path)
+    return None
+
+
+def record_boundary(path, owner_pid):
+    """Record containment before releasing the owner to launch the command."""
+    try:
+        group = cgroup_path("self")
+        if group is None or group != cgroup_path(owner_pid):
+            return
+        if not (CGROUP_ROOT / "cgroup.controllers").is_file():
+            return
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+            info = (CGROUP_ROOT / group.lstrip("/")).stat()
+            json.dump({"group": group, "device": info.st_dev, "inode": info.st_ino,
+                       "root_inode": CGROUP_ROOT.stat().st_ino}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        fd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        # An unavailable boundary leaves outcome/boot-based proof in place.
+        return
+
+
+def boundary_quiescent(path):
+    try:
+        if private_file(path).st_size > 4096 or not (CGROUP_ROOT / "cgroup.controllers").is_file():
+            return False
+        saved = json.loads(path.read_bytes())
+        group = Path(saved["group"])
+        root = CGROUP_ROOT.stat()
+        if (not group.is_absolute() or group.name != UNIT or ".." in group.parts
+                or (saved["device"], saved["root_inode"]) != (root.st_dev, root.st_ino)):
+            return False
+        try:
+            fd = os.open(CGROUP_ROOT / group.relative_to("/"), os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            # The kernel permits removing the cgroup only after its live tasks
+            # and child cgroups are gone. A recreated directory has a new inode.
+            return True
+        try:
+            info = os.fstat(fd)
+            return info.st_dev == saved["device"] and (
+                info.st_ino != saved["inode"] or
+                "populated 0" in Path(f"/proc/self/fd/{fd}/cgroup.events").read_text().splitlines())
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 @contextmanager
@@ -51,6 +114,8 @@ def observe(jobs, row):
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     if boot != saved["boot"]:
         return "boot_changed", None
+    if boundary_quiescent(jobs.logs / row["id"] / "boundary.json"):
+        return "confirmed", None
     return "unconfirmed", None
 
 
@@ -60,7 +125,7 @@ def recovered_result(result):
             "signal": -code if code is not None and code < 0 else None}
 
 
-def reconcile(jobs, actor, ident, *, authorize=lambda: None):
+def reconcile(jobs, actor, ident, *, authorize=lambda: None, automatic=False):
     with jobs.transaction() as conn:
         authorize()
         row = jobs.owned(conn, actor, ident)
@@ -70,14 +135,13 @@ def reconcile(jobs, actor, ident, *, authorize=lambda: None):
                 observed = recovered_result(result)
                 conn.execute("""UPDATE jobs SET cleanup=?,exit_code=?,signal=? WHERE id=?""",
                              (cleanup, observed["exit_code"], observed["signal"], ident))
-            conn.execute("UPDATE jobs SET last_observed_at=? WHERE id=?", (now(), ident))
+            if not automatic or cleanup != "unconfirmed":
+                conn.execute("UPDATE jobs SET last_observed_at=? WHERE id=?", (now(), ident))
             row = jobs.owned(conn, actor, ident)
         result = jobs.status(row)
-        if row["state"] == "INTERRUPTED":
-            result["effects"] = "verification_required"
-            if row["cleanup"] == "unconfirmed":
-                saved = json.loads(row["process"])
-                result["owner_observed"] = identity(saved["pid"]) == saved
+        if row["state"] == "INTERRUPTED" and row["cleanup"] == "unconfirmed" and row["process"] is not None:
+            saved = json.loads(row["process"])
+            result["owner_observed"] = identity(saved["pid"]) == saved
         return result
 
 
@@ -87,6 +151,8 @@ def recover(jobs):
         cleanup, result = observe(jobs, row)
         jobs.finish(row["id"], "INTERRUPTED", cleanup=cleanup, error="WORKER_INTERRUPTED",
                     **recovered_result(result))
+    for actor, ident in jobs.unconfirmed_jobs():
+        reconcile(jobs, actor, ident, automatic=True)
 
 
 def dispatch(jobs, job, enabled):
@@ -96,7 +162,7 @@ def dispatch(jobs, job, enabled):
     private_directory(path)
     payload = json.loads(job["input"])
     retained = {"stdout": 0, "stderr": 0}
-    truncated = dict.fromkeys(retained, False)
+    capture = dict.fromkeys(retained, 0)
     input_value = payload["stdin"]
     result_path = path / "outcome.json"
     control, start = os.pipe()
@@ -131,6 +197,7 @@ def dispatch(jobs, job, enabled):
             process = identity(owner.pid)
             effective_cwd = os.readlink(f"/proc/{owner.pid}/cwd") if process is not None else None
             if process is not None and enabled() and jobs.attach(ident, process, effective_cwd):
+                record_boundary(path / "boundary.json", owner.pid)
                 try:
                     os.write(start, b"1")
                     started = True
@@ -171,8 +238,14 @@ def dispatch(jobs, job, enabled):
                         name = key.data
                         data = raw[:LOG_LIMIT - retained[name]]
                         if data:
-                            retained[name] += logs[name].write(data)
-                        truncated[name] |= len(raw) != len(data)
+                            written = logs[name].write(data)
+                            retained[name] += written
+                            if written != len(data):
+                                capture[name] |= LOG_INCOMPLETE
+                        if len(raw) != len(data):
+                            capture[name] |= LOG_TRUNCATED
+                for key in selector.get_map().values():
+                    capture[key.data] |= LOG_INCOMPLETE
             for handle in logs.values():
                 os.fsync(handle.fileno())
     except OSError as exc:
@@ -188,7 +261,7 @@ def dispatch(jobs, job, enabled):
     result = outcome(result_path)
     if result is None:
         jobs.finish(ident, "INTERRUPTED", cleanup="unconfirmed" if started else "not_started", error="PROCESS_OWNER_LOST",
-                    truncated=tuple(truncated.values()))
+                    truncated=tuple(capture.values()))
         return
     code = result["exit"]
     if not started:
@@ -198,7 +271,7 @@ def dispatch(jobs, job, enabled):
     if final == "INTERRUPTED":
         error = "SERVICE_STOPPED_OR_REVOKED"
     jobs.finish(ident, final, cleanup="confirmed" if started else "not_started", error=error,
-                truncated=tuple(truncated.values()), **recovered_result(result))
+                truncated=tuple(capture.values()), **recovered_result(result))
 
 
 def run_pending(jobs, *, enabled):
