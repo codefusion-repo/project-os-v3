@@ -7,6 +7,7 @@ import platform
 import re
 import shutil
 import stat
+import subprocess
 import tarfile
 import tempfile
 import urllib.request
@@ -206,9 +207,8 @@ def observe(provider, tool):
         lines.append(name + (" · verificado" + (" " + version[0] if version else "") if rc == 0 else " · sin verificar"))
         ok = ok and rc == 0
     if tool == "android":
-        root = provider.provider_directory() / "android"
-        if not (root / "cmdline-tools/latest/bin/sdkmanager").is_file():
-            root = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "/nonexistent")
+        root, _ = android_root(provider)
+        root = root or Path("/nonexistent")
         platforms = [p.name for p in (root / "platforms").glob("android-*") if (p / "android.jar").is_file()]
         builds = [p.name for p in (root / "build-tools").glob("*") if (p / "aapt2").is_file()]
         lines.extend(["Plataformas: " + (", ".join(sorted(platforms)) or "ninguna confirmada"),
@@ -218,8 +218,26 @@ def observe(provider, tool):
     return ok, lines
 
 
-def android_packages(provider, ui, root):
-    executable = root / "cmdline-tools/latest/bin/sdkmanager"
+def android_root(provider):
+    managed = provider.provider_directory() / "android"
+    if (managed / "cmdline-tools/latest/bin/sdkmanager").is_file():
+        return managed, managed / "cmdline-tools/latest/bin/sdkmanager"
+    binary = shutil.which("sdkmanager")
+    if not binary:
+        return None, None
+    binary = Path(binary).resolve()
+    # sdkmanager lives at SDK/cmdline-tools/<version>/bin/sdkmanager.
+    if binary.parent.name == "bin" and binary.parent.parent.parent.name == "cmdline-tools":
+        root = binary.parent.parent.parent.parent
+        return root, binary
+    return None, None
+
+
+def android_packages(provider, ui, root, *, executable=None, quiescent=lambda: True):
+    executable = executable or root / "cmdline-tools/latest/bin/sdkmanager"
+    if not executable.is_file() or not shutil.which("javac"):
+        ui.show("Android SDK", ["No se confirmó sdkmanager o Java JDK."])
+        return False
     api = ui.entry("Android API del proyecto", default="36")
     ver = ui.entry("Versión build-tools del proyecto", default="36.0.0") if api else None
     if not api or not ver:
@@ -227,12 +245,18 @@ def android_packages(provider, ui, root):
     if not re.fullmatch(r"\d{1,3}", api) or not re.fullmatch(r"\d{1,3}\.\d+\.\d+", ver):
         raise ValueError("Versiones Android inválidas")
     packages = ["platform-tools", "platforms;android-" + api, "build-tools;" + ver]
-    if not ui.confirm("Componentes Android", [*packages,
+    if not ui.confirm("Componentes Android", ["SDK: " + str(root), *packages,
             "sdkmanager oficial comprueba los paquetes de su repositorio.",
             "Lee y acepta las licencias en el proceso nativo; no se aceptan automáticamente."]):
         return False
+    if not quiescent():
+        return False
     args = [str(executable), "--sdk_root=" + str(root)]
-    rc = provider.execute([*args, "--licenses"]) or provider.execute([*args, "--install", *packages])
+    rc = provider.execute([*args, "--licenses"])
+    if not rc:
+        if not quiescent():
+            return False
+        rc = provider.execute([*args, "--install", *packages])
     ok = not rc and all(p.is_file() for p in (root / "platform-tools/adb",
               root / "platforms" / ("android-" + api) / "android.jar", root / "build-tools" / ver / "aapt2"))
     getattr(ui, "command_result", ui.show)("Android SDK", ["Componentes confirmados." if ok else
@@ -263,11 +287,13 @@ def staged_source(provider, ui, tool, stage, version, url, digest, folder):
         raise ValueError("Ejecutables esperados ausentes")
     # Run all version probes against the staged SDK. npm/npx must resolve its Node.
     env = dict(os.environ, PATH=str(source / "bin") + os.pathsep + os.environ.get("PATH", ""))
+    if tool == "flutter":
+        env["CI"] = "true"
+        env["FLUTTER_SUPPRESS_ANALYTICS"] = "true"
     if tool == "jdk":
         env["JAVA_HOME"] = str(source)
     if tool == "android":
         env["ANDROID_HOME"] = env["ANDROID_SDK_ROOT"] = str(source)
-    import subprocess
     for binary in binaries:
         flag = "-version" if tool == "jdk" else "--version"
         if subprocess.run([str(binary), flag], env=env, cwd=stage, stdin=subprocess.DEVNULL,
@@ -286,23 +312,40 @@ def manage(provider, tool, action, ui, *, quiescent):
         ok, lines = observe(provider, tool)
         ui.show(title, lines)
         return ok
-    if action == "configure" and not previous:
+    if action == "configure":
         ok, lines = observe(provider, tool)
-        if ok:
+        if ok and tool != "android":
             ui.show(title, ["Se reutiliza la instalación existente.", *lines])
             return True
+        if tool == "android" and not previous and shutil.which("sdkmanager"):
+            sdk, binary = android_root(provider)
+            if not sdk or not quiescent():
+                ui.show(title, ["SDK externo conservado. Confirma su raíz y detén el Bridge antes de añadir componentes."])
+                return False
+            return android_packages(provider, ui, sdk, executable=binary, quiescent=quiescent)
+        if not previous and any(shutil.which(name) for name in TOOLS[tool][1]):
+            # A lone adb or system Java may coexist with the full managed SDK.
+            ui.show(title, ["Hay herramientas parciales o incompatibles. Se conservan; el SDK completo tendrá un prefijo propio."])
     if not provider.ubuntu() or os.getuid() == 0:
         ui.show(title, ["Se requiere Ubuntu/WSL y usuario sin privilegios."])
         return False
-    if os.path.lexists(dst) and not previous or action in ("update", "remove") and not previous:
+    if (os.path.lexists(dst) or action in ("update", "remove")) and not previous:
         ui.show(title, ["SDK sin receipt administrado. Se conserva; no se reemplazan ni retiran instalaciones ajenas."])
         return False
     if tool in ("android", "gradle") and action != "remove" and not shutil.which("javac"):
         ui.show(title, ["Configura Java JDK primero."])
         return False
-    if action == "remove" and tool == "node" and (root / "npm/bin").is_dir() and any((root / "npm/bin").iterdir()):
-        ui.show(title, ["Node se conserva porque existen proveedores npm gestionados."])
-        return False
+    if tool == "node" and previous and action in ("update", "remove"):
+        globals_dir = dst / "lib/node_modules"
+        bundled = {"npm", "corepack"}
+        if globals_dir.is_dir() and any(p.name not in bundled for p in globals_dir.iterdir()):
+            ui.show(title, ["Node se conserva: existen paquetes globales dentro del SDK.",
+                            "Migra esos paquetes a un prefijo separado antes de actualizar o retirar Node."])
+            return False
+        npm_bin = root / "npm/bin"
+        if action == "remove" and npm_bin.is_dir() and any(npm_bin.iterdir()):
+            ui.show(title, ["Node se conserva porque existen proveedores npm gestionados."])
+            return False
     if action == "remove" and tool == "jdk" and any((root / name).exists() for name in ("android", "gradle")):
         ui.show(title, ["Java se conserva porque existen SDKs gestionados que dependen de él."])
         return False
@@ -336,11 +379,12 @@ def manage(provider, tool, action, ui, *, quiescent):
             if action not in ("configure", "update"):
                 raise ValueError("Acción desconocida")
             if previous and tool == "android" and action == "configure":
-                return android_packages(provider, ui, dst)
+                return android_packages(provider, ui, dst, quiescent=quiescent)
             version, url, digest, folder = release(tool)
-            if previous and previous["version"] == version and previous["sha256"] == digest:
+            if (previous and previous["version"] == version and previous["sha256"] == digest
+                    and action == "update"):
                 if tool == "android":
-                    return android_packages(provider, ui, dst)
+                    return android_packages(provider, ui, dst, quiescent=quiescent)
                 ui.show(title, ["Release administrada al día."])
                 return True
             if not ui.confirm(("Actualizar " if previous else "Instalar ") + title, [
@@ -380,11 +424,11 @@ def manage(provider, tool, action, ui, *, quiescent):
             ui.show(title, ["SDK retirado. Abre otra shell y reconecta el Bridge."])
             return True
         if tool == "android":
-            return android_packages(provider, ui, dst)
+            return android_packages(provider, ui, dst, quiescent=quiescent)
         ok, lines = observe(provider, tool)
         ui.show(title, [*lines, "Abre otra shell y reconecta el Bridge para aplicar el entorno."])
         return ok
-    except (OSError, ValueError, TypeError, KeyError, StopIteration, RuntimeError, tarfile.TarError, zipfile.BadZipFile):
+    except (OSError, ValueError, TypeError, KeyError, StopIteration, RuntimeError, subprocess.TimeoutExpired, tarfile.TarError, zipfile.BadZipFile):
         ui.show(title, ["Operación no confirmada. Revisa el estado antes de reintentar; no se reemplazan SDKs ajenos."])
         return False
     finally:
