@@ -368,10 +368,10 @@ def staged_source(provider, ui, tool, stage, version, url, digest, folder):
     for binary in binaries:
         flag = "-version" if tool == "jdk" else "--version"
         ui.progress("Verificando " + binary.name + "…")
-        rc, version, reason = version_probe(provider, binary, flag, env=env, cwd=stage, timeout=180)
+        rc, observed_version, reason = version_probe(provider, binary, flag, env=env, cwd=stage, timeout=180)
         if rc:
             raise ToolchainError(binary.name + " falló (exit " + str(rc) + "): " + reason)
-        ui.progress(binary.name + " · versión " + (version or "disponible"))
+        ui.progress(binary.name + " · versión " + (observed_version or "disponible"))
     write_receipt(source, tool, version, url, digest)
     return source
 

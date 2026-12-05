@@ -249,3 +249,23 @@ class HistoricalNodeTests(unittest.TestCase):
                 self.assertTrue(sdk.adopt_node(setup, ui, root))
             self.assertEqual(sdk.receipt(setup, "node")["version"], "v24.22.3")
             self.assertEqual((node / "bin/node").read_bytes(), b"node")
+
+
+class ReleaseReceiptTests(unittest.TestCase):
+    def test_staging_preserves_release_identity_not_executable_version(self):
+        for tool, release_version, observed_version, folder, url, names in (
+            ("jdk", "17.0.21.1+2", "17.0.21.1", "jdk", "https://github.com/adoptium/fixture.tar.gz", ("bin/java", "bin/javac")),
+            ("android", "15859902", "22.0", "cmdline-tools", "https://dl.google.com/fixture.zip", ("bin/sdkmanager",)),
+        ):
+            with self.subTest(tool=tool), tempfile.TemporaryDirectory() as temp:
+                stage = Path(temp)
+                def extracted(archive, target, zipped):
+                    for name in names:
+                        binary = target / folder / name
+                        binary.parent.mkdir(parents=True, exist_ok=True)
+                        binary.write_text("#!/bin/sh\n")
+                        binary.chmod(0o700)
+                with patch.object(sdk, "download"), patch.object(sdk, "extract", side_effect=extracted), \
+                        patch.object(sdk, "version_probe", return_value=(0, observed_version, "")):
+                    source = sdk.staged_source(setup, Mock(), tool, stage, release_version, url, "a" * 64, folder)
+                self.assertEqual(json.loads((source / sdk.MARKER).read_text())["version"], release_version)
