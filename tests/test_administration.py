@@ -63,7 +63,7 @@ class Providers(unittest.TestCase):
                 setup.drive_import_directory(home)
 
     def test_existing_sessions_are_reused_in_common_flow(self):
-        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Infisical"):
+        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase", "Infisical"):
             provider = setup.NATIVE[name]
             ui = RecordingUI()
             if name == "Infisical":
@@ -77,6 +77,34 @@ class Providers(unittest.TestCase):
                     launch=lambda _: self.fail("A working session must not be replaced."))
                 self.assertIn("Autenticación verificada", str(ui.shown))
                 self.assertNotIn("sensitive vendor output", str(ui.shown))
+
+    def test_web_cli_catalog_and_native_node_minimum(self):
+        expected = {"Cloudflare": ("wrangler", "wrangler@4.171.0", (22, 12, 0)),
+                    "Netlify": ("netlify", "netlify-cli@27.23.0", (22, 13, 0)),
+                    "Firebase": ("firebase", "firebase-tools@15.38.1", 20)}
+        for name, (tool, package, minimum) in expected.items():
+            provider = setup.NATIVE[name]
+            with self.subTest(name=name):
+                self.assertEqual((provider["tool"], provider["package"], provider["node_min"]),
+                                 (tool, package, minimum))
+                self.assertEqual(provider["verify"], {"Cloudflare": ("wrangler", "whoami", "--json"),
+                    "Netlify": ("netlify", "api", "getCurrentUser"),
+                    "Firebase": ("firebase", "projects:list", "--non-interactive")}[name])
+                self.assertEqual(setup.native_detect(provider, which=lambda _: None), "Ausente")
+                self.assertFalse(setup.native_verify(name, provider, RecordingUI(), root=ROOT,
+                                                     run=lambda _: (1, "private output")))
+        for name, version in (("Cloudflare", "v22.11.0"), ("Netlify", "v22.12.0"), ("Firebase", "v18.20.0")):
+            with self.subTest(name=name), patch.object(setup, "install_release", return_value=False) as install:
+                self.assertFalse(setup.install_npm_provider(setup.NATIVE[name], RecordingUI(),
+                    lambda args: (0, version), Mock(side_effect=AssertionError("No package install")),
+                    lambda _: "/fixture/bin"))
+                install.assert_called_once()
+        for tool, override in (("wrangler", "CLOUDFLARE_API_TOKEN"), ("netlify", "NETLIFY_AUTH_TOKEN"),
+                               ("firebase", "FIREBASE_TOKEN")):
+            with patch.dict(os.environ, {override: "fixture", "PATH": "/fixture"}):
+                environment = setup.native_environment([tool, "--version"])
+                self.assertNotIn(override, environment)
+                self.assertEqual(environment["PATH"], "/fixture")
 
     def test_reused_github_session_repairs_only_https_helper_with_consent(self):
         provider = setup.NATIVE["GitHub CLI"]
@@ -103,7 +131,7 @@ class Providers(unittest.TestCase):
             lambda _: "/usr/bin/gh"))
 
     def test_native_disconnect_requires_consent_and_supported_command(self):
-        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Infisical"):
+        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase", "Infisical"):
             provider = setup.NATIVE[name]
             launch = Mock(return_value=0)
             with self.subTest(name=name):
@@ -554,7 +582,7 @@ class ProductionAdministration(unittest.TestCase):
 
     def test_catalog_and_native_sessions(self):
         self.assertEqual(set(setup.INTEGRATIONS), {"Git y GitHub", "Codex", "Local Bridge",
-            "Infisical", "Resend", "Google Drive", "Supabase", "Vercel", "ADB"})
+            "Infisical", "Resend", "Google Drive", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase", "ADB"})
         self.assertEqual(setup.NATIVE["Infisical"]["verify"], ("infisical", "login", "status"))
         calls = []
         ok = setup.native_setup("Codex", setup.NATIVE["Codex"], RecordingUI(), root=ROOT,

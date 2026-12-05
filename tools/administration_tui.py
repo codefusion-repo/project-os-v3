@@ -313,6 +313,9 @@ class Administration:
                    "Google Drive": "Entrega privada de archivos",
                    "Supabase": "CLI y acceso nativo a proyectos",
                    "Vercel": "CLI y sesión de despliegue",
+                   "Cloudflare": "Wrangler y cuenta de Workers",
+                   "Netlify": "CLI y cuenta de sitios web",
+                   "Firebase": "CLI y proyectos Google",
                    "ADB": "Dispositivos y emuladores autorizados"}
         focus = None
         while True:

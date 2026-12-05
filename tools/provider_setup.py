@@ -31,6 +31,14 @@ def native_environment(args):
                     "INFISICAL_PASSWORD", "INFISICAL_DOMAIN", "INFISICAL_API_URL",
                     "INFISICAL_PROFILE", "INFISICAL_LOG_LEVEL"}
         return {key: value for key, value in os.environ.items() if key not in excluded}
+    web_overrides = {
+        "wrangler": {"CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_KEY", "CLOUDFLARE_EMAIL", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_PROFILE", "WRANGLER_LOG"},
+        "netlify": {"NETLIFY_AUTH_TOKEN", "NETLIFY_SITE_ID", "NETLIFY_API_HOST"},
+        "firebase": {"FIREBASE_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT"},
+    }
+    if tool in web_overrides:
+        # Administrative session actions must not silently select an ambient token or destination.
+        return {key: value for key, value in os.environ.items() if key not in web_overrides[tool]}
     if tool != "gh":
         return None
     # Native gh configuration, not inherited token overrides or debug output.
@@ -124,7 +132,7 @@ def guide(mode, run=probe, out=print):
     if mode not in MODES:
         raise ValueError("Modo inválido")
     out("Project OS — configuración de proveedores de la instalación")
-    for name in ("git", "gh", "python3", "codex", "infisical", "adb", "systemctl"):
+    for name in ("git", "gh", "python3", "codex", "infisical", "vercel", "wrangler", "netlify", "firebase", "adb", "systemctl"):
         rc, _ = run([name, "--version"])
         out(name + ": " + ("AVAILABLE" if rc == 0 else "UNAVAILABLE_OR_FAILED"))
     if mode in ("terminal", "both"):
@@ -152,6 +160,15 @@ NATIVE = {
                  "login": ("supabase", "login"), "logout": ("supabase", "logout")},
     "Vercel": {"tool": "vercel", "verify": ("vercel", "whoami"),
                "login": ("vercel", "login"), "logout": ("vercel", "logout"), "package": "vercel@68.0.0", "node_min": 20},
+    "Cloudflare": {"tool": "wrangler", "verify": ("wrangler", "whoami", "--json"),
+                   "login": ("wrangler", "login"), "logout": ("wrangler", "logout"),
+                   "package": "wrangler@4.171.0", "node_min": (22, 12, 0)},
+    "Netlify": {"tool": "netlify", "verify": ("netlify", "api", "getCurrentUser"),
+                "login": ("netlify", "login"), "logout": ("netlify", "logout"),
+                "package": "netlify-cli@27.23.0", "node_min": (22, 13, 0)},
+    "Firebase": {"tool": "firebase", "verify": ("firebase", "projects:list", "--non-interactive"),
+                 "login": ("firebase", "login", "--no-localhost"), "logout": ("firebase", "logout"),
+                 "package": "firebase-tools@15.38.1", "node_min": 20},
     "Infisical": {"tool": "infisical", "verify": ("infisical", "login", "status"),
                   "login": ("infisical", "login"), "logout": ("infisical", "logout"),
                   "package": "@infisical/cli@0.45.15", "node_min": 18},
@@ -161,7 +178,7 @@ NATIVE = {
 
 # Administrative navigation only. The terminal can use any native tool.
 INTEGRATIONS = ("Git y GitHub", "Codex", "Local Bridge", "Infisical", "Resend",
-                "Google Drive", "Supabase", "Vercel", "ADB")
+                "Google Drive", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase", "ADB")
 
 
 # Operational guidance, not new actions, grants or authentication flows.
@@ -197,6 +214,15 @@ PROVIDER_GUIDANCE = {
     "Vercel": (
         "Completa login nativo con la cuenta autorizada y comprueba el equipo en Vercel.",
         "Verificar consulta la identidad; no vincula proyectos ni ejecuta despliegues."),
+    "Cloudflare": (
+        "Autentica Wrangler con la cuenta dedicada; completa OAuth nativo.",
+        "Verificar consulta la identidad; comprueba cuenta, Worker y plan antes de desplegar."),
+    "Netlify": (
+        "Completa el login nativo de Netlify con la cuenta autorizada.",
+        "Verificar consulta el estado de sesión; el sitio y sus créditos se comprueban al desplegar."),
+    "Firebase": (
+        "Completa el login Google de Firebase CLI con la cuenta dedicada.",
+        "Verificar consulta proyectos accesibles; no crea proyectos ni activa facturación."),
     "ADB": (
         "Inicia únicamente el emulador o dispositivo autorizado y prepara el transporte nativo.",
         "Configurar admite host:puerto para TCP; vacío comprueba el transporte actual.",
@@ -746,8 +772,11 @@ def install_npm_provider(provider, ui, run, launch, which):
         if not which("node") or not which("npm"):
             return False
         rc, version = run(["node", "--version"])
-        match = re.fullmatch(r"v([0-9]+)\.[0-9]+\.[0-9]+", version.strip())
-        return not rc and bool(match) and int(match[1]) >= provider["node_min"] and run(["npm", "--version"])[0] == 0
+        match = re.fullmatch(r"v([0-9]+)\.([0-9]+)\.([0-9]+)", version.strip())
+        minimum = provider["node_min"]
+        minimum = (minimum, 0, 0) if isinstance(minimum, int) else minimum
+        return (not rc and bool(match) and tuple(map(int, match.groups())) >= minimum
+                and run(["npm", "--version"])[0] == 0)
 
     if not compatible() and (not install_release("node", ui, launch) or not compatible()):
         return False
@@ -926,7 +955,9 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
         return False
     if not ui.confirm("Desconectar " + name, [
             "Cierra la sesión nativa mediante el proveedor. Puede requerir iniciar sesión nuevamente.",
-            "No se eliminan proyectos ni se modifican permisos del Bridge."]):
+            "No se eliminan proyectos ni se modifican permisos del Bridge.",
+            *(["Firebase logout sin correo cierra todas las cuentas CLI guardadas del agente."]
+              if name == "Firebase" else [])]):
         return False
     if launch(list(command)):
         ui.show(name, ["Desconexión no confirmada. Comprueba el estado antes de reintentar."])
@@ -1019,10 +1050,13 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
                            "No se garantiza rollback de la sesión nativa. Verifica el resultado antes de operar.",
                            *(["Git HTTPS reutilizará esta sesión y configurará su helper global. Project OS prepara los permisos del directorio nativo."] if name == "GitHub CLI" else [])]):
             return
-        if edit and run([*(provider["login"][:3] if name == "GitHub CLI" else provider["login"]), "--help"])[0]:
+        login = list(provider["login"])
+        if edit and name == "Firebase":
+            login.append("--reauth")
+        if edit and run([*(login[:3] if name == "GitHub CLI" else login), "--help"])[0]:
             ui.show(name, ["La versión instalada no confirma el flujo de reconexión."])
             return False
-        if launch(list(provider["login"])):
+        if launch(login):
             getattr(ui, "command_result", ui.show)(name, ["Autenticación interrumpida o fallida."])
             return
         if name == "GitHub CLI" and not prepare_native_gh(ui, approved=True):
