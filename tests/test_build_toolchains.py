@@ -99,16 +99,16 @@ class LifecycleTests(unittest.TestCase):
         return source
 
     def test_install_update_rollback_remove_and_preserve_external(self):
-        with patch.object(sdk, "observe", return_value=(False, [])), \
+        with patch.object(sdk, "observe", side_effect=lambda provider, tool: (tool == "jdk", [])), \
                 patch.object(sdk.shutil, "which", side_effect=lambda n: "/usr/bin/javac" if n == "javac" else None), \
                 patch.object(sdk, "release", return_value=("1.0", "https://services.gradle.org/a.zip", "a" * 64, "gradle")) as release, \
                 patch.object(sdk, "staged_source", side_effect=self.stage):
-            self.assertFalse(sdk.manage(setup, "gradle", "configure", self.ui, quiescent=lambda: False))
-            self.assertFalse(self.root.exists())
-            # Observe is deliberately false: installed SDK exists, but no claim of version verification.
-            sdk.manage(setup, "gradle", "configure", self.ui, quiescent=lambda: True)
+            # New install succeeds even with an active Bridge; observe is deliberately false for Gradle.
+            sdk.manage(setup, "gradle", "configure", self.ui, quiescent=lambda: False)
             self.assertEqual(sdk.receipt(setup, "gradle")["version"], "1.0")
             release.return_value = ("2.0", "https://services.gradle.org/b.zip", "b" * 64, "gradle")
+            self.assertFalse(sdk.manage(setup, "gradle", "update", self.ui, quiescent=lambda: False))
+            self.assertEqual(sdk.receipt(setup, "gradle")["version"], "1.0")
             with patch.object(sdk, "staged_source", side_effect=ValueError("bad hash")):
                 self.assertFalse(sdk.manage(setup, "gradle", "update", self.ui, quiescent=lambda: True))
             self.assertEqual(sdk.receipt(setup, "gradle")["version"], "1.0")
@@ -147,6 +147,7 @@ class LifecycleTests(unittest.TestCase):
         (root / "licenses/fixture").write_text("accepted")
         (root / "platforms/android-36/android.jar").touch()
         with patch.object(sdk.shutil, "which", return_value="/usr/bin/javac"), \
+                patch.object(sdk, "observe", return_value=(True, [])), \
                 patch.object(sdk, "release", return_value=("2", "https://dl.google.com/a.zip", "b" * 64, "cmdline-tools")), \
                 patch.object(sdk, "staged_source", side_effect=self.stage), \
                 patch.object(sdk, "android_packages", return_value=True):
@@ -163,7 +164,7 @@ class LifecycleTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
         with patch.object(sdk.shutil, "which", side_effect=lambda n: str(binary) if n == "sdkmanager" else "/usr/bin/javac"), \
-                patch.object(sdk, "observe", return_value=(False, [])), \
+                patch.object(sdk, "observe", side_effect=lambda provider, tool: (tool == "jdk", [])), \
                 patch.object(setup, "execute", return_value=0) as execute:
             self.ui.entry.side_effect = ["36", "36.0.0", "36", "36.0.0"]
             self.ui.confirm.return_value = False
@@ -175,3 +176,76 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual([call.args[0] for call in execute.call_args_list], [
                 args + ["--licenses"], args + ["--install", "platform-tools", "platforms;android-36", "build-tools;36.0.0"]])
         self.assertFalse((self.root / "android").exists())
+
+
+class RecoveryTests(unittest.TestCase):
+    def test_temurin_403_falls_back_to_exact_official_asset(self):
+        import urllib.error
+        tag = "jdk-17.0.21.1+2"
+        name = "OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz"
+        asset = {"name": name, "browser_download_url":
+                 "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/" + name,
+                 "digest": "sha256:" + "a" * 64}
+        response = {"tag_name": tag, "draft": False, "prerelease": False, "assets": [asset]}
+        error = urllib.error.HTTPError("https://api.adoptium.net/", 403, "Forbidden", {}, None)
+        with patch.object(sdk, "metadata", side_effect=[error, json.dumps(response).encode()]):
+            self.assertEqual(sdk.release("jdk", "x86_64"), ("17.0.21.1+2", asset["browser_download_url"], "a" * 64, None))
+        asset["digest"] = ""
+        with patch.object(sdk, "metadata", side_effect=[error, json.dumps(response).encode()]):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                sdk.release("jdk", "x86_64")
+
+    def test_dependency_install_is_guided_and_cancelable(self):
+        ui = Mock()
+        with patch.object(sdk, "observe", return_value=(False, [])), patch.object(sdk, "_manage", return_value=True) as manage:
+            ui.confirm.return_value = False
+            self.assertFalse(sdk.manage(setup, "android", "configure", ui, quiescent=lambda: False))
+            manage.assert_not_called()
+            ui.confirm.return_value = True
+            self.assertTrue(sdk.manage(setup, "android", "configure", ui, quiescent=lambda: False))
+            self.assertEqual([c.args[1:3] for c in manage.call_args_list], [("jdk", "configure"), ("android", "configure")])
+
+    def test_stderr_reports_known_diagnostic_without_private_output(self):
+        self.assertEqual(sdk.stderr_reason("error while loading shared libraries: libz.so.1: secret"), "Falta biblioteca: libz.so.1")
+        self.assertNotIn("secret", sdk.stderr_reason("token=secret"))
+        result = Mock(returncode=0, stdout="", stderr='openjdk version "17.0.21.1"')
+        with patch.object(sdk.subprocess, "run", return_value=result):
+            self.assertEqual(sdk.version_probe(setup, "/fixture/java", "-version")[:2], (0, "17.0.21.1"))
+
+    def test_tree_identity_detects_modified_files_and_links(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            first, second = root / "first", root / "second"
+            for directory in (first, second):
+                directory.mkdir()
+                (directory / "bin").mkdir()
+                (directory / "bin/node").write_bytes(b"node")
+                (directory / "bin/node").chmod(0o700)
+                (directory / "bin/npm").symlink_to("node")
+            self.assertEqual(sdk.tree_identity(first), sdk.tree_identity(second))
+            (second / "bin/node").write_bytes(b"modified")
+            self.assertNotEqual(sdk.tree_identity(first), sdk.tree_identity(second))
+
+
+@unittest.skipIf(os.getuid() == 0, "Requires unprivileged owner")
+class HistoricalNodeTests(unittest.TestCase):
+    def test_verified_legacy_node_adopts_without_overwriting(self):
+        with tempfile.TemporaryDirectory() as name, patch.object(Path, "home", return_value=Path(name)):
+            root = setup.provider_directory()
+            node = root / "node"
+            self.assertTrue(setup.owned_directory(root, create=True, private=True))
+            node.mkdir(mode=0o755)
+            (node / "bin").mkdir()
+            for binary in sdk.TOOLS["node"][1]:
+                path = node / "bin" / binary
+                path.write_bytes(binary.encode())
+                path.chmod(0o755)
+            ui = Mock()
+            ui.confirm.return_value = True
+            def extracted(archive, target, zipped):
+                sdk.shutil.copytree(node, target / "fixture")
+            with patch.object(sdk, "historical_node_release", return_value=("v24.22.3", "https://nodejs.org/a.tar.xz", "a" * 64, "fixture")), \
+                    patch.object(sdk, "download"), patch.object(sdk, "extract", side_effect=extracted):
+                self.assertTrue(sdk.adopt_node(setup, ui, root))
+            self.assertEqual(sdk.receipt(setup, "node")["version"], "v24.22.3")
+            self.assertEqual((node / "bin/node").read_bytes(), b"node")

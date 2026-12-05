@@ -11,6 +11,7 @@ import subprocess
 import tarfile
 import tempfile
 import urllib.request
+import urllib.error
 import zipfile
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -28,7 +29,7 @@ ANDROID_VERSION = "15859902"
 ANDROID_SHA = "4e4c464f145a7512b57d088ac6c278c03c9eea610886b35a5e0804e74eedf583"
 HOSTS = {"nodejs.org", "storage.googleapis.com", "api.adoptium.net", "github.com",
          "release-assets.githubusercontent.com", "objects.githubusercontent.com",
-         "services.gradle.org", "downloads.gradle.org", "dl.google.com"}
+         "services.gradle.org", "downloads.gradle.org", "dl.google.com", "api.github.com"}
 VERSION = re.compile(r"[A-Za-z0-9.+-]{1,64}\Z")
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 
@@ -47,7 +48,8 @@ class Redirect(urllib.request.HTTPRedirectHandler):
 
 
 def opened(url):
-    return urllib.request.build_opener(Redirect()).open(safe_url(url), timeout=45)
+    request = urllib.request.Request(safe_url(url), headers={"User-Agent": "Project-OS-v3"})
+    return urllib.request.build_opener(Redirect()).open(request, timeout=45)
 
 
 def metadata(url, limit=8 * 1024 * 1024):
@@ -56,6 +58,34 @@ def metadata(url, limit=8 * 1024 * 1024):
     if len(raw) > limit:
         raise ValueError("Metadatos demasiado grandes")
     return raw
+
+
+class ToolchainError(ValueError):
+    """Operator-safe failure message; no raw URLs, environment or exception dumps."""
+
+
+def temurin_github(arch):
+    cpu = "aarch64" if arch == "arm64" else "x64"
+    item = json.loads(metadata("https://api.github.com/repos/adoptium/temurin17-binaries/releases/latest"))
+    tag = item["tag_name"]
+    match = re.fullmatch(r"jdk-(17\.\d+\.\d+(?:\.\d+)?\+\d+)", tag)
+    if not match or item.get("draft") or item.get("prerelease"):
+        raise ToolchainError("Release oficial Temurin 17 no confirmada")
+    version = match[1]
+    filename = "OpenJDK17U-jdk_" + cpu + "_linux_hotspot_" + version.replace("+", "_") + ".tar.gz"
+    assets = [asset for asset in item["assets"] if asset["name"] == filename]
+    if len(assets) != 1:
+        raise ToolchainError("No se encontró un JDK Temurin Linux para esta arquitectura")
+    asset = assets[0]
+    url = asset["browser_download_url"]
+    prefix = "https://github.com/adoptium/temurin17-binaries/releases/download/"
+    from urllib.parse import unquote
+    if not url.startswith(prefix) or unquote(url[len(prefix):]) != tag + "/" + filename:
+        raise ToolchainError("Origen de release Temurin inesperado")
+    digest = asset.get("digest") or ""
+    if not digest.startswith("sha256:") or not DIGEST.fullmatch(digest[7:]):
+        raise ToolchainError("GitHub no publicó el SHA-256 de este JDK")
+    return version, safe_url(url), digest[7:], None
 
 
 def release(tool, machine=None):
@@ -88,8 +118,12 @@ def release(tool, machine=None):
         url, folder = base + filename, "flutter"
     elif tool == "jdk":
         cpu = "aarch64" if arch == "arm64" else "x64"
-        data = json.loads(metadata("https://api.adoptium.net/v3/assets/latest/17/hotspot"
-                                   "?architecture=" + cpu + "&image_type=jdk&os=linux&vendor=eclipse"))
+        try:
+            data = json.loads(metadata("https://api.adoptium.net/v3/assets/latest/17/hotspot"
+                                       "?architecture=" + cpu + "&image_type=jdk&os=linux&vendor=eclipse"))
+        except (urllib.error.URLError, TimeoutError):
+            # Same vendor, exact official GitHub release and independently published asset digest.
+            return temurin_github(arch)
         item = next(x for x in data if x["binary"]["architecture"] == cpu
                     and x["binary"]["image_type"] == "jdk" and x["binary"]["os"] == "linux")
         package = item["binary"]["package"]
@@ -128,7 +162,7 @@ def download(url, digest, archive):
             hashed.update(chunk)
             output.write(chunk)
     if not size or hashed.hexdigest() != digest:
-        raise ValueError("SHA-256 no coincide")
+        raise ToolchainError("SHA-256 de la descarga no coincide; archivo rechazado")
 
 
 def extract(archive, target, zipped):
@@ -193,6 +227,42 @@ def write_receipt(source, tool, version, url, digest):
         json.dump({"tool": tool, "version": version, "url": url, "sha256": digest}, stream)
 
 
+def stderr_reason(output):
+    """Extract actionable diagnostics without printing arbitrary subprocess output."""
+    if not output:
+        return "sin detalle en stderr"
+    patterns = (
+        (r"error while loading shared libraries:\s*(lib[A-Za-z0-9_.+-]+\.so(?:\.\d+)*)", "Falta biblioteca: "),
+        (r"UnsupportedClassVersionError", "Java incompatible: "),
+        (r"JAVA_HOME is (?:not set|set to an invalid directory)", ""),
+        (r"Could not create the Java Virtual Machine", ""),
+        (r"Permission denied", ""),
+        (r"No space left on device", ""),
+        (r"Exec format error", ""),
+        (r"Could not find or load main class", ""),
+    )
+    for pattern, label in patterns:
+        match = re.search(pattern, output, re.I)
+        if match:
+            return label + (match[1] if match.lastindex else match[0])
+    return "stderr no reconocido (contenido omitido por privacidad)"
+
+
+def version_probe(provider, binary, flag, *, env=None, cwd=None, timeout=30):
+    try:
+        result = subprocess.run([str(binary), flag], env=env if env is not None else
+                                provider.native_environment([str(binary), flag]),
+                                cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 1, "", "Tiempo de espera agotado"
+    except OSError as exc:
+        return 1, "", "No se pudo ejecutar (errno " + str(exc.errno) + ")"
+    output = result.stdout + "\n" + result.stderr
+    match = re.search(r"\b\d+(?:\.\d+){1,3}(?:[-+][A-Za-z0-9.]+)?", output)
+    return result.returncode, match[0] if match else "", stderr_reason(result.stderr)
+
+
 def observe(provider, tool):
     lines, ok = [], True
     for name in TOOLS[tool][1]:
@@ -202,9 +272,9 @@ def observe(provider, tool):
             ok = False
             continue
         arg = "version" if name == "adb" else "-version" if name in ("java", "javac") else "--version"
-        rc, output = provider.probe([path, arg])
-        version = re.search(r"\b\d+(?:\.\d+){1,3}(?:[-+][A-Za-z0-9.]+)?", output)
-        lines.append(name + (" · verificado" + (" " + version[0] if version else "") if rc == 0 else " · sin verificar"))
+        rc, version, reason = version_probe(provider, path, arg)
+        lines.append(name + (" · verificado" + (" " + version if version else "") if rc == 0 else
+                             " · sin verificar (exit " + str(rc) + "; " + reason + ")"))
         ok = ok and rc == 0
     if tool == "android":
         root, _ = android_root(provider)
@@ -266,14 +336,15 @@ def android_packages(provider, ui, root, *, executable=None, quiescent=lambda: T
 
 def staged_source(provider, ui, tool, stage, version, url, digest, folder):
     archive = stage / "archive"
-    ui.progress("Descargando y verificando " + TOOLS[tool][0] + "…")
+    ui.progress("Descargando y verificando SHA-256 de " + TOOLS[tool][0] + "…")
     download(url, digest, archive)
+    ui.progress("SHA-256 correcto. Extrayendo SDK…")
     target = stage / "content"
     extract(archive, target, url.endswith(".zip"))
     children = list(target.iterdir())
     source = target / folder if folder else children[0] if len(children) == 1 else None
     if source is None or source.is_symlink() or not source.is_dir():
-        raise ValueError("Raíz de SDK inesperada")
+        raise ToolchainError("Raíz de SDK inesperada")
     if tool == "android":
         android = stage / "sdk"
         (android / "cmdline-tools").mkdir(parents=True, mode=0o700)
@@ -284,7 +355,7 @@ def staged_source(provider, ui, tool, stage, version, url, digest, folder):
         binaries = [source / "bin" / name for name in TOOLS[tool][1]]
     source.chmod(0o700)
     if not all(p.is_file() and os.access(p, os.X_OK) and p.resolve().is_relative_to(source.resolve()) for p in binaries):
-        raise ValueError("Ejecutables esperados ausentes")
+        raise ToolchainError("Ejecutables esperados ausentes o fuera del SDK")
     # Run all version probes against the staged SDK. npm/npx must resolve its Node.
     env = dict(os.environ, PATH=str(source / "bin") + os.pathsep + os.environ.get("PATH", ""))
     if tool == "flutter":
@@ -296,14 +367,135 @@ def staged_source(provider, ui, tool, stage, version, url, digest, folder):
         env["ANDROID_HOME"] = env["ANDROID_SDK_ROOT"] = str(source)
     for binary in binaries:
         flag = "-version" if tool == "jdk" else "--version"
-        if subprocess.run([str(binary), flag], env=env, cwd=stage, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180).returncode:
-            raise ValueError("Prueba de versión fallida")
+        ui.progress("Verificando " + binary.name + "…")
+        rc, version, reason = version_probe(provider, binary, flag, env=env, cwd=stage, timeout=180)
+        if rc:
+            raise ToolchainError(binary.name + " falló (exit " + str(rc) + "): " + reason)
+        ui.progress(binary.name + " · versión " + (version or "disponible"))
     write_receipt(source, tool, version, url, digest)
     return source
 
 
+def legacy_node(provider):
+    """Candidate only; a historical path is not proof of archive identity."""
+    root = provider.provider_directory() / "node"
+    return (provider.owned_directory(root) and not os.path.lexists(root / MARKER)
+            and all((root / "bin" / name).is_file() for name in TOOLS["node"][1]))
+
+
+def tree_identity(directory):
+    """Compare the complete release tree, including symbolic links, without following them."""
+    result = {}
+    for path in directory.rglob("*"):
+        relative = str(path.relative_to(directory))
+        if relative == MARKER:
+            continue
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            result[relative] = ("link", os.readlink(path))
+        elif stat.S_ISDIR(info.st_mode):
+            result[relative] = ("directory",)
+        elif stat.S_ISREG(info.st_mode):
+            with path.open("rb") as stream:
+                result[relative] = ("file", hashlib.file_digest(stream, "sha256").hexdigest(),
+                                    bool(info.st_mode & 0o111))
+        else:
+            raise ToolchainError("Node histórico contiene un tipo de archivo inesperado")
+    return result
+
+
+def historical_node_release(provider, directory):
+    rc, output = provider.probe([str(directory / "bin/node"), "--version"])
+    version = output.strip()
+    if rc or not re.fullmatch(r"v\d+\.\d+\.\d+", version):
+        raise ToolchainError("No se pudo identificar la versión de Node histórico")
+    arch = {"x86_64": "x64", "aarch64": "arm64"}.get(platform.machine())
+    if not arch:
+        raise ToolchainError("Arquitectura Node no soportada")
+    folder = "node-" + version + "-linux-" + arch
+    filename = folder + ".tar.xz"
+    base = "https://nodejs.org/dist/" + version + "/"
+    # Reuse the reviewed historical pin when possible; otherwise query the
+    # official checksum for the exact observed version, not latest.
+    pin = provider.RELEASES["node"].get(platform.machine())
+    if pin and version == "v" + provider.NODE_VERSION:
+        digest = pin[1]
+    else:
+        rows = [line.split() for line in metadata(base + "SHASUMS256.txt", 65536).decode("ascii").splitlines()]
+        matches = [row[0] for row in rows if len(row) == 2 and row[1].lstrip("*") == filename]
+        if len(matches) != 1 or not DIGEST.fullmatch(matches[0]):
+            raise ToolchainError("No se confirmó el SHA-256 de Node histórico")
+        digest = matches[0]
+    return version, base + filename, digest, folder
+
+
+def adopt_node(provider, ui, root):
+    directory = root / "node"
+    if not legacy_node(provider):
+        raise ToolchainError("No se encontró una instalación histórica verificable")
+    version, url, digest, folder = historical_node_release(provider, directory)
+    if not ui.confirm("Administrar Node histórico", [
+            "Versión: " + version, "Fuente: " + url, "SHA-256: " + digest,
+            "Se compara todo el SDK con la distribución oficial; no se reemplaza ningún archivo.",
+            "Solo se registra el receipt y protege el directorio si todos los archivos coinciden."]):
+        return False
+    with tempfile.TemporaryDirectory(dir=root, prefix=".node-verify-") as name:
+        stage = Path(name)
+        archive = stage / "archive"
+        ui.progress("Descargando referencia oficial de Node…")
+        download(url, digest, archive)
+        extract(archive, stage / "content", False)
+        reference = stage / "content" / folder
+        ui.progress("Comparando archivos, enlaces y permisos de ejecución…")
+        if not legacy_node(provider) or tree_identity(directory) != tree_identity(reference):
+            raise ToolchainError("Node histórico difiere de la release oficial; se conserva sin adoptar")
+        old_mode = stat.S_IMODE(directory.stat().st_mode)
+        directory.chmod(0o700)
+        try:
+            write_receipt(directory, "node", version, url, digest)
+        except BaseException:
+            directory.chmod(old_mode)
+            raise
+    ui.show("Node.js / npm / npx", ["Instalación histórica verificada y administrada sin reemplazar archivos."])
+    return True
+
+
+def error_detail(exc):
+    if isinstance(exc, urllib.error.HTTPError):
+        return "HTTP " + str(exc.code) + " de la fuente oficial"
+    if isinstance(exc, urllib.error.URLError):
+        return "No se pudo conectar con la fuente oficial (" + type(exc.reason).__name__ + ")"
+    if isinstance(exc, ToolchainError):
+        return str(exc)
+    if isinstance(exc, PermissionError):
+        return "Permisos insuficientes (errno " + str(exc.errno) + ")"
+    if isinstance(exc, OSError):
+        return "Error del sistema (errno " + str(exc.errno) + ")"
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "Tiempo de espera agotado"
+    if isinstance(exc, (tarfile.TarError, zipfile.BadZipFile)):
+        return "Archivo comprimido inválido o inseguro"
+    if isinstance(exc, (ValueError, KeyError, TypeError, StopIteration)):
+        return "Datos de release, integridad o estructura del SDK no válidos"
+    return type(exc).__name__
+
+
 def manage(provider, tool, action, ui, *, quiescent):
+    # Resolve dependencies before acquiring the shared SDK lock.
+    if tool in ("android", "gradle") and action in ("configure", "update"):
+        java_ok, _ = observe(provider, "jdk")
+        if not java_ok:
+            if not ui.confirm("Java JDK requerido", [
+                    TOOLS[tool][0] + " necesita Java y javac.",
+                    "Configurar Java primero; se conservarán las instalaciones existentes."]):
+                return False
+            if not manage(provider, "jdk", "configure", ui, quiescent=quiescent):
+                ui.show(TOOLS[tool][0], ["Java sigue pendiente. Revisa el diagnóstico anterior."])
+                return False
+    return _manage(provider, tool, action, ui, quiescent=quiescent)
+
+
+def _manage(provider, tool, action, ui, *, quiescent):
     title = TOOLS[tool][0]
     root = provider.provider_directory()
     dst = root / tool
@@ -322,20 +514,22 @@ def manage(provider, tool, action, ui, *, quiescent):
             if not sdk or not quiescent():
                 ui.show(title, ["SDK externo conservado. Confirma su raíz y detén el Bridge antes de añadir componentes."])
                 return False
-            return android_packages(provider, ui, sdk, executable=binary, quiescent=quiescent)
+            try:
+                return android_packages(provider, ui, sdk, executable=binary, quiescent=quiescent)
+            except (OSError, ValueError) as exc:
+                ui.show(title, ["Componentes Android: " + error_detail(exc)])
+                return False
         if not previous and any(shutil.which(name) for name in TOOLS[tool][1]):
             # A lone adb or system Java may coexist with the full managed SDK.
             ui.show(title, ["Hay herramientas parciales o incompatibles. Se conservan; el SDK completo tendrá un prefijo propio."])
     if not provider.ubuntu() or os.getuid() == 0:
         ui.show(title, ["Se requiere Ubuntu/WSL y usuario sin privilegios."])
         return False
-    if (os.path.lexists(dst) or action in ("update", "remove")) and not previous:
+    adoption = action == "adopt" and tool == "node" and legacy_node(provider)
+    if not adoption and (os.path.lexists(dst) or action in ("update", "remove", "adopt")) and not previous:
         ui.show(title, ["SDK sin receipt administrado. Se conserva; no se reemplazan ni retiran instalaciones ajenas."])
         return False
-    if tool in ("android", "gradle") and action != "remove" and not shutil.which("javac"):
-        ui.show(title, ["Configura Java JDK primero."])
-        return False
-    if tool == "node" and previous and action in ("update", "remove"):
+    if tool == "node" and previous and action in ("configure", "update", "remove"):
         globals_dir = dst / "lib/node_modules"
         bundled = {"npm", "corepack"}
         if globals_dir.is_dir() and any(p.name not in bundled for p in globals_dir.iterdir()):
@@ -349,19 +543,28 @@ def manage(provider, tool, action, ui, *, quiescent):
     if action == "remove" and tool == "jdk" and any((root / name).exists() for name in ("android", "gradle")):
         ui.show(title, ["Java se conserva porque existen SDKs gestionados que dependen de él."])
         return False
-    if not quiescent():
-        ui.show(title, ["Detén Local Bridge y cierra compilaciones locales antes de cambiar SDKs."])
+    # New SDKs are prepared privately and published by rename; existing SDK
+    # replacements/removals still require a stopped Bridge and no builds.
+    disruptive = bool(previous) and action in ("configure", "update", "remove")
+    if disruptive and not quiescent():
+        ui.show(title, ["Detén Local Bridge y cierra compilaciones locales antes de reemplazar o retirar SDKs."])
         return False
-    if not provider.owned_directory(root, create=True, private=True):
-        raise PermissionError("Prefijo de SDKs inseguro")
-    lock = os.open(root / ".toolchains.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    stage_name = "Preparar prefijo privado"
+    lock = None
     try:
+        if not provider.owned_directory(root, create=True, private=True):
+            raise ToolchainError("Prefijo de SDKs inseguro")
+        lock = os.open(root / ".toolchains.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        stage_name = "Adquirir exclusión de herramientas"
         info = os.fstat(lock)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
             raise PermissionError("Lock inseguro")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if receipt(provider, tool) != previous or os.path.lexists(dst) != bool(previous):
-            raise ValueError("Estado del SDK cambió")
+        if receipt(provider, tool) != previous or os.path.lexists(dst) != bool(previous or adoption):
+            raise ToolchainError("El estado del SDK cambió; vuelve a consultar")
+        if adoption:
+            stage_name = "Verificar Node histórico"
+            return adopt_node(provider, ui, root)
         backup = root / (".previous-" + tool)
         if os.path.lexists(backup):
             ui.show(title, ["Existe una versión anterior retenida por una operación interrumpida.",
@@ -380,6 +583,8 @@ def manage(provider, tool, action, ui, *, quiescent):
                 raise ValueError("Acción desconocida")
             if previous and tool == "android" and action == "configure":
                 return android_packages(provider, ui, dst, quiescent=quiescent)
+            stage_name = "Consultar release oficial"
+            ui.progress(stage_name + " de " + title + "…")
             version, url, digest, folder = release(tool)
             if (previous and previous["version"] == version and previous["sha256"] == digest
                     and action == "update"):
@@ -389,7 +594,8 @@ def manage(provider, tool, action, ui, *, quiescent):
                 return True
             details = [
                 "Versión: " + version, "Fuente: " + url, "SHA-256: " + digest, "Destino: " + str(dst),
-                "Se verifica la release antes de sustituir el SDK; el anterior se conserva si falla la preparación."]
+                "Se verifica la release antes de sustituir el SDK; el anterior se conserva si falla la preparación.",
+                "Cierra compilaciones locales antes de instalar. Una nueva instalación no requiere detener el Bridge."]
             if tool == "android":
                 details.extend(["Lee el acuerdo Android SDK en https://developer.android.com/studio#terms-and-conditions.",
                                 "Continuar confirma que aceptas ese acuerdo para descargar las herramientas.",
@@ -398,9 +604,12 @@ def manage(provider, tool, action, ui, *, quiescent):
                 return False
             with tempfile.TemporaryDirectory(dir=root, prefix=".toolchain-") as name:
                 stage = Path(name)
+                stage_name = "Descarga, integridad, extracción y prueba de versión"
                 source = staged_source(provider, ui, tool, stage, version, url, digest, folder)
-                if not quiescent() or receipt(provider, tool) != previous:
-                    return False
+                stage_name = "Publicar SDK verificado"
+                if (disruptive and not quiescent()) or receipt(provider, tool) != previous or (
+                        os.path.lexists(dst) != bool(previous)):
+                    raise ToolchainError("Estado de servicio o SDK cambió antes de publicar")
                 # Update Android command-line tools only; keep all packages and licenses.
                 if previous and tool == "android":
                     current = dst / "cmdline-tools/latest"
@@ -429,12 +638,16 @@ def manage(provider, tool, action, ui, *, quiescent):
             ui.show(title, ["SDK retirado. Abre otra shell y reconecta el Bridge."])
             return True
         if tool == "android":
-            return android_packages(provider, ui, dst, quiescent=quiescent)
+            stage_name = "Instalar componentes Android"
+            return android_packages(provider, ui, dst, quiescent=quiescent if previous else lambda: True)
         ok, lines = observe(provider, tool)
         ui.show(title, [*lines, "Abre otra shell y reconecta el Bridge para aplicar el entorno."])
         return ok
-    except (OSError, ValueError, TypeError, KeyError, StopIteration, RuntimeError, subprocess.TimeoutExpired, tarfile.TarError, zipfile.BadZipFile):
-        ui.show(title, ["Operación no confirmada. Revisa el estado antes de reintentar; no se reemplazan SDKs ajenos."])
+    except (OSError, ValueError, TypeError, KeyError, StopIteration, RuntimeError, subprocess.TimeoutExpired, tarfile.TarError, zipfile.BadZipFile) as exc:
+        getattr(ui, "command_result", ui.show)(title, [
+            stage_name + ": " + error_detail(exc),
+            "Operación no confirmada. Comprueba el estado antes de reintentar."])
         return False
     finally:
-        os.close(lock)
+        if lock is not None:
+            os.close(lock)
