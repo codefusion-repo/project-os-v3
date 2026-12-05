@@ -1081,7 +1081,7 @@ class ToolchainNavigation(unittest.TestCase):
         admin = tui.Administration(selector, setup, ui=ui)
         module = setup.build_toolchains()
         ui.menu.return_value = "back"
-        with patch.object(module, "receipt", return_value=None), patch.object(module, "manage") as manage:
+        with patch.object(module, "receipt", return_value=None), patch.object(module, "legacy_node", return_value=False), patch.object(module, "manage") as manage:
             admin.toolchain(module, "node")
         self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["configure", "verify", "back"])
         manage.assert_not_called()

@@ -362,7 +362,8 @@ class Administration:
             choice = self.ui.menu("Herramientas de compilación", options + [("back", "Volver")],
                 descriptions=["Instalación selectiva; conserva SDKs y sesiones existentes.",
                               "Expo / React Native: usa Node y las CLI locales del proyecto.",
-                              "Para modificar SDKs, detén el Bridge y cierra builds locales; reconecta después."],
+                              "Instalaciones nuevas sin detener el Bridge; para reemplazar o retirar, detén el servicio.",
+                              "Cierra builds locales y reconecta después para aplicar el entorno."],
                 focus=focus)
             if choice in (None, "back"):
                 return
@@ -384,6 +385,8 @@ class Administration:
             if receipt:
                 options.extend([("update", "Actualizar — Consultar release oficial y preparar reemplazo"),
                                 ("remove", "Desinstalar — Retirar únicamente el SDK administrado")])
+            elif key == "node" and module.legacy_node(self.providers):
+                options.append(("adopt", "Administrar instalación histórica — Comprobar release y registrar receipt"))
             action = self.ui.menu(name, options + [("back", "Volver")], descriptions=info)
             if action in (None, "back"):
                 return
