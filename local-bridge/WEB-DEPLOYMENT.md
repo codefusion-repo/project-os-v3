@@ -15,6 +15,19 @@ En Integraciones selecciona Vercel, Cloudflare, Netlify o Firebase. Configurar r
 
 El Node LTS 24 gestionado es compatible según los metadatos de releases; no reemplaces instalaciones ajenas ni toolchains mientras existan builds. Las versiones son pins de instalación inicial, no requisitos para ejecutar una CLI existente compatible. Verifica versiones, identidad, plan y permisos efectivos antes de operar. Las consultas administrativas de estas tres nuevas CLI excluyen overrides de tokens y destinos listados en el código; las sesiones/credenciales nativas restantes no equivalen a aislamiento ni revocación global. No uses tokens como argumentos ni publiques logs sensibles.
 
+## Netlify headless: alternativa opcional con Infisical
+
+Netlify CLI 27.23.0 puede guardar OAuth en un keychain no disponible desde WSL headless. La sesión nativa sigue independiente; no se fuerza almacenamiento legacy ni se instala otro keyring. Si ya existe una Machine Identity de Infisical configurada, crea un secreto compartido `NETLIFY_AUTH_TOKEN` en la raíz del entorno autorizado. En Integraciones → Netlify → Configurar alternativa Infisical introduce el Project ID y slug del entorno. La consulta real de identidad debe aprobar antes de conservar la referencia. El valor no se guarda localmente ni se muestra. La TUI distingue la sesión CLI local de la referencia, y Verificar consulta la identidad mediante el mismo código utilizado en el terminal.
+
+Desde Bash o un Job de Bridge en una carpeta autorizada:
+
+```bash
+project-os-v3 netlify --verify
+project-os-v3 netlify api listSites
+```
+
+El prefijo explícito `project-os-v3 netlify` recupera únicamente ese secreto con Universal Auth e inyecta `NETLIFY_AUTH_TOKEN` en el proceso Netlify. No afecta a la CLI `netlify` normal ni al entorno global. Verificar usa una carpeta temporal sin configuración de proyecto y no muestra identidad ni valores. Un fallo de recuperación no ejecuta Netlify ni recurre a otra cuenta. Retirar referencia Infisical elimina solo el locator privado; no cierra la sesión nativa, elimina el secreto ni revoca el PAT. La revocación y rotación se gestionan en Netlify/Infisical. Configura el acceso mínimo necesario a ese secreto. Ejecuta comandos y builds únicamente sobre código confiable: los procesos descendientes de la CLI pueden heredar el token, y las salidas de comandos nativos pueden contener datos privados. El prefijo rechaza login/logout/switch, --auth y --debug; usa la CLI nativa sin el prefijo para administrar su sesión. No uses otras opciones que revelen secretos o sustituyan la cuenta/API; no publiques salidas sin sanitizar. Comprueba acceso desde Browser por separado; el estado local no acredita conexión remota.
+
 ## Operación
 
 - Vercel: consulta proyecto/equipo y deployment ID con Connector o CLI. Usa preview con `vercel deploy` (sin `--prod`), comprueba estado/URL y protección; `vercel promote` y `vercel rollback` sobre deployment identificado, cuando la configuración lo permita. Comprueba si Git auto-deploy produce efectos al hacer push. [CLI](https://vercel.com/docs/cli) · [Promote](https://vercel.com/docs/cli/promote) · [Rollback](https://vercel.com/docs/cli/rollback).
