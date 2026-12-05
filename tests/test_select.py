@@ -441,7 +441,7 @@ class AdministrationTerminal(unittest.TestCase):
             kit = install(Path(temp) / "kit")
             script = ("import runpy; T=runpy.run_path(" + repr(str(kit / "tools/administration_tui.py")) +
                       ")['Terminal']; print('RESULT:', T().menu('Git y GitHub', "
-                      "[('configure', 'Configurar'), ('repair', 'Reparar/reconectar'), "
+                      "[('configure', 'Configurar'), ('repair', 'Reconectar'), "
                       "('verify', 'Verificar'), ('disconnect', 'Desconectar'), ('back', 'Volver')], "
                       "descriptions=['Estado: sesión pendiente']))")
             for size in ((12, 40), (28, 100)):
@@ -462,7 +462,7 @@ class AdministrationTerminal(unittest.TestCase):
                     try:
                         wait_for(b"Configurar")
                         os.write(master, b"\x1b[B")
-                        wait_for(b"Reparar/reconectar")
+                        wait_for(b"Reconectar")
                         os.write(master, b"\r")
                         wait_for(b"RESULT: repair")
                         self.assertEqual(proc.wait(timeout=8), 0)
