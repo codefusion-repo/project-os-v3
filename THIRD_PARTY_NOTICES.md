@@ -20,6 +20,6 @@ Versiones y hashes exactos: [runtime](local-bridge/requirements-linux-py312.lock
 
 ## Herramientas e integraciones externas
 
-Git, Python, WSL, GitHub Actions, Codex, WorkOS, Infisical, Resend, SDKs y demás herramientas opcionales se obtienen de sus proveedores y conservan sus propias licencias y términos. La instalación no concede licencias sobre estos servicios ni sustituye la aceptación nativa de sus términos. Consulta [producto](docs/PRODUCT.md) y [Bridge](local-bridge/README.md).
+Git, Python, WSL, GitHub Actions, Codex, WorkOS, Infisical, Resend, Vercel, Wrangler, Netlify CLI, Firebase CLI, SDKs y demás herramientas opcionales se obtienen de sus proveedores y conservan sus propias licencias y términos. La instalación no concede licencias sobre estos servicios ni sustituye la aceptación nativa de sus términos. Consulta [producto](docs/PRODUCT.md) y [Bridge](local-bridge/README.md).
 
 Si se incorpora contenido de terceros al repositorio o se crea una distribución que agrupa dependencias, identificar antes su procedencia, titulares, texto de licencia y avisos requeridos, y actualizar este inventario y NOTICE cuando corresponda.
