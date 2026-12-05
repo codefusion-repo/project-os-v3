@@ -403,3 +403,36 @@ class Versions(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class AutomaticCheckoutDiscovery(unittest.TestCase):
+    def test_home_discovery_excludes_links_hidden_caches_and_central_checkout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            good = repo(home / "dev" / "app")
+            kit = repo(home / "central")
+            repo(home / ".private" / "secret")
+            repo(home / "dev" / "node_modules" / "dependency")
+            (home / "alias").symlink_to(good, target_is_directory=True)
+            git(good, "remote", "add", "origin", "ssh://git@github.com/org/app.git")
+            with patch.object(Path, "home", return_value=home):
+                found, _ = local.discover_checkouts(home, exclude=kit, automatic=True)
+                self.assertEqual(found, [good])
+                with self.assertRaises(local.ProjectError):
+                    local.discover_checkouts(home)
+                with self.assertRaises(local.ProjectError):
+                    local.discover_checkouts(home / "dev", automatic=True)
+            branch, origin = local.checkout_identity(good)
+            self.assertTrue(branch)
+            self.assertEqual(origin, "org/app")
+
+    def test_budget_is_reported_and_remote_credentials_are_not_returned(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            checkout = repo(home / "app")
+            git(checkout, "remote", "add", "origin", "https://secret@example.invalid/org/app.git")
+            with patch.object(Path, "home", return_value=home):
+                found, truncated = local.discover_checkouts(home, automatic=True, max_directories=1)
+            self.assertEqual(found, [])
+            self.assertTrue(truncated)
+            self.assertIsNone(local.checkout_identity(checkout)[1])

@@ -65,3 +65,7 @@ Entorno y diagnóstico presenta observaciones locales de WSL, herramientas, serv
 ### Aceptación visual de la TUI
 
 Reabre `project-os-v3` después de actualizar. Compara el menú principal con la referencia visual del MVP (fda37bb41738848a16191e600cec53436c4b4574, tools/enrollment_tui.py): encabezado, estado del Bridge, conexión observada, descripciones por acción, color de selección y separadores. Recorre Integraciones, diagnóstico, Job Monitor, actualización y formularios. Confirma navegación y lectura de alcance también en un terminal estrecho, sin recuperar acciones o permisos del MVP. La prueba PTY verifica contenido y SGR del render real; el aspecto de Windows Terminal depende de su paleta y tamaño y requiere aceptación visual local.
+
+### Proyectos opcionales
+
+En Proyectos → Agregar carpeta, comprueba que aparecen checkouts del home no vinculados (nombre, rama y origin GitHub sin URL cruda). Marca varios con Espacio y elige Agregar seleccionados. Para carpetas no detectadas, fuera del home o sin Git usa Ingresar ruta manualmente. No existe una opción de carpeta de búsqueda; la detección automática es acotada. Administrar proyectos permite consultar, editar y quitar preferencias sin borrar carpetas ni cambiar Git. Distintos checkouts/worktrees del mismo remoto son rutas diferentes; una ruta ya vinculada no se agrega otra vez.

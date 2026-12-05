@@ -925,3 +925,74 @@ class VisualPresentation(unittest.TestCase):
         options = ui.menu.call_args.args[1]
         self.assertEqual([key for key, _ in options], [*setup.INTEGRATIONS, "back"])
         self.assertTrue(all(" — " in label for _, label in options[:-1]))
+
+
+class ProjectDiscoveryMenu(unittest.TestCase):
+    def test_menu_keeps_add_and_management_separate(self):
+        ui = Mock()
+        ui.menu.return_value = "back"
+        admin = tui.Administration(selector, setup, ui=ui)
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
+            admin.projects()
+        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["add", "manage", "back"])
+
+    def test_select_multiple_real_checkouts_and_manual_folder(self):
+        ui = RecordingUI()
+        admin = tui.Administration(selector, setup, ui=ui)
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
+            home = Path(folder)
+            first, second, plain = home / "first", home / "second", home / "plain"
+            for item in (first, second, plain):
+                item.mkdir()
+            for item, url in ((first, "git@github.com:org/first.git"),
+                              (second, "https://github.com/org/second.git")):
+                subprocess.run(["git", "init", "-q", "-b", "main", str(item)], check=True)
+                subprocess.run(["git", "-C", str(item), "remote", "add", "origin", url], check=True)
+            store = home / ".config/project-os/projects.json"
+            ui.menu = Mock(return_value=("add", [str(first), str(second)]))
+            admin.add_projects(store, [])
+            entries = admin.project_entries(store)
+            self.assertEqual([entry["repositories"] for entry in entries], [["org/first"], ["org/second"]])
+            self.assertEqual([entry["name"] for entry in entries], ["first", "second"])
+            self.assertIn("main", str(ui.menu.call_args.args[1]))
+            ui.menu = Mock(return_value=("manual", []))
+            ui.entry = Mock(return_value=str(plain))
+            admin.add_projects(store, entries)
+            self.assertEqual(admin.project_entries(store)[-1]["repositories"], [])
+            self.assertEqual(list(plain.iterdir()), [])
+            self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["add", "manual", "back"])
+
+    def test_cancellation_and_identity_change_do_not_write_preferences(self):
+        ui = RecordingUI()
+        admin = tui.Administration(selector, setup, ui=ui)
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
+            home = Path(folder)
+            checkout = home / "repo"
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            store = home / ".config/project-os/projects.json"
+            ui.menu = Mock(return_value=None)
+            admin.add_projects(store, [])
+            self.assertFalse(store.exists())
+            def changed(*args, **kwargs):
+                subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin",
+                                "https://github.com/org/changed.git"], check=True)
+                return "add", [str(checkout)]
+            ui.menu = Mock(side_effect=changed)
+            admin.add_projects(store, [])
+            self.assertFalse(store.exists())
+            self.assertIn("cambió", str(ui.shown))
+
+    def test_central_checkout_and_duplicate_are_not_selectable_manually(self):
+        admin = tui.Administration(selector, setup, ui=RecordingUI())
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            checkout = home / "repo"
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            sub = checkout / "sub"
+            sub.mkdir()
+            entry, _, _ = admin.project_candidate(checkout, [])
+            with self.assertRaises(local.ProjectError):
+                admin.project_candidate(sub, [entry])
+            admin.root = checkout
+            with self.assertRaises(local.ProjectError):
+                admin.project_candidate(sub, [])

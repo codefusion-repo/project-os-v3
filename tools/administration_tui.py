@@ -36,7 +36,7 @@ def clean(value):
 
 
 class Terminal:
-    def menu(self, title, options, *, descriptions=(), multiple=False, selected=(), review_scope=False, dismiss=False, focus=None):
+    def menu(self, title, options, *, descriptions=(), multiple=False, selected=(), review_scope=False, dismiss=False, focus=None, actions=()):
         options = list(options)
         from textwrap import wrap
         # Preserve the status color on continuation rows, including narrow terminals.
@@ -55,6 +55,7 @@ class Terminal:
         first_detail = -len(descriptions)
         index = first_detail if review_scope else next((i for i, (key, _) in enumerate(options) if key == focus), 0)
         checked = set(selected)
+        actions = set(actions)
         keys = KeyBindings()
 
         @keys.add("down")
@@ -85,7 +86,7 @@ class Terminal:
 
         @keys.add(" ")
         def toggle(_):
-            if multiple and index >= 0:
+            if multiple and index >= 0 and options[index][0] not in actions:
                 checked.symmetric_difference_update({options[index][0]})
 
         @keys.add("enter")
@@ -94,7 +95,14 @@ class Terminal:
             if index < 0:
                 # Las instrucciones son texto, incluso al desplazar su vista.
                 return
-            result = ([key for key, _ in options if key in checked] if multiple else options[index][0])
+            key = options[index][0]
+            if multiple and actions:
+                if key not in actions:
+                    checked.symmetric_difference_update({key})
+                    return
+                event.app.exit(result=(key, [value for value, _ in options if value in checked and value not in actions]))
+                return
+            result = ([key for key, _ in options if key in checked] if multiple else key)
             event.app.exit(result=result)
 
         @keys.add("escape", eager=True)
@@ -112,7 +120,7 @@ class Terminal:
                 yield "class:rule", "─" * min(self.terminal_columns(), 52) + "\n"
             for row, (key, label) in enumerate(options):
                 prefix = "❯ " if index == row else "  "
-                if multiple:
+                if multiple and key not in actions:
                     prefix += "[✓] " if key in checked else "[ ] "
                 name, separator, description = clean(label).partition(" — ")
                 yield ("class:active" if index == row else ""), prefix + name
@@ -129,7 +137,9 @@ class Terminal:
                     ("class:rule", "─" * min(width, 52) + "\n"), ("class:section", clean(title))]
         header = Window(FormattedTextControl(head), style="class:panel", height=lambda: min(4, max(2, self.terminal_rows() // 3)),
                         wrap_lines=True)
-        instructions = "↑ ↓ mover   Espacio marcar   Enter aplicar   Esc volver" if multiple else "↑ ↓ mover   Enter elegir   Esc volver"
+        instructions = ("↑ ↓ mover   Espacio marcar   Enter elegir   Esc volver" if actions else
+                        "↑ ↓ mover   Espacio marcar   Enter aplicar   Esc volver" if multiple else
+                        "↑ ↓ mover   Enter elegir   Esc volver")
         if descriptions:
             instructions += "   PgUp detalles · PgDn opciones"
         body = Window(FormattedTextControl(lambda: list(rows()), focusable=True), style="class:panel", wrap_lines=True, always_hide_cursor=True)
@@ -746,27 +756,144 @@ class Administration:
             raise PermissionError("Private preferences must be outside Git")
         while True:
             entries = self.project_entries(path)
-            options = [(i, entry["name"] + " — " + entry["path"]) for i, entry in enumerate(entries)]
-            choice = self.ui.menu("Proyectos (opcional)", options + [
-                ("add", "Agregar carpeta — Vincular una preferencia local"), ("back", "Volver")],
+            choice = self.ui.menu("Proyectos", [
+                ("add", "Agregar carpeta — Agregar proyectos existentes"),
+                ("manage", "Administrar proyectos — Consultar y editar proyectos vinculados"),
+                ("back", "Volver")],
                 descriptions=["Carpetas vinculadas: " + str(len(entries)),
-                              "La lista es opcional; no limita el acceso nativo ni cambia los repositorios."])
+                              "La lista es opcional; no limita el acceso nativo."])
             if choice in (None, "back"):
                 return
             if choice == "add":
-                entry = self.edit_project({})
-                if entry:
-                    self.save_projects(path, entries, [*entries, entry])
+                self.add_projects(path, entries)
+            elif choice == "manage":
+                self.manage_projects(path)
+
+    def project_candidate(self, folder, entries, *, previous=None):
+        folder = self.local.path(folder)
+        if not folder.is_dir():
+            raise self.local.ProjectError("La carpeta no está disponible.")
+        root = self.local.git_root(folder, timeout=2)
+        folder = root or folder
+        central = self.local.path(self.root)
+        if folder == central or central in folder.parents:
+            raise self.local.ProjectError("La instalación central se administra en Actualización.")
+        if any(entry is not previous and self.local.path(entry["path"]) == folder for entry in entries):
+            raise self.local.ProjectError("La carpeta ya está vinculada.")
+        branch, repository = self.local.checkout_identity(root) if root else (None, None)
+        name = folder.name
+        if not name or not name.isprintable() or len(name) > 100:
+            raise self.local.ProjectError("Nombre de carpeta no válido.")
+        entry = {"name": name, "path": str(folder), "repositories": [repository] if repository else []}
+        return entry, branch, repository
+
+    def add_projects(self, path, entries):
+        self.ui.progress("Detectando repositorios Git…")
+        try:
+            roots, truncated = self.local.discover_checkouts(Path.home(), exclude=self.root, automatic=True)
+        except (OSError, self.local.ProjectError):
+            roots, truncated = [], True
+        candidates = {}
+        labels = []
+        import time
+        deadline = time.monotonic() + 5
+        for root in roots:
+            if time.monotonic() >= deadline or len(candidates) >= 64:
+                truncated = True
+                break
+            try:
+                entry, branch, repository = self.project_candidate(root, entries)
+            except (OSError, self.local.ProjectError):
                 continue
+            key = entry["path"]
+            if branch is None or key in candidates:
+                continue
+            candidates[key] = entry
+            labels.append((key, entry["name"] + " — " + key + " · " + branch + " · " +
+                           (repository or "Sin origin GitHub verificable")))
+        selected = []
+        while True:
+            summary = [str(len(candidates)) + " repositorios Git disponibles para agregar.",
+                       "Marca los repositorios y elige Agregar seleccionados, o ingresa una ruta."]
+            if truncated:
+                summary.append("Detección acotada; puedes ingresar cualquier ruta manualmente.")
+            choice = self.ui.menu("Agregar carpeta", labels + [
+                ("add", "Agregar seleccionados — Vincular las carpetas marcadas"),
+                ("manual", "Ingresar ruta manualmente — Carpeta con o sin Git"),
+                ("back", "Volver")], descriptions=summary, multiple=True,
+                selected=selected, actions=("add", "manual", "back"))
+            if choice is None or choice[0] == "back":
+                return
+            action, selected = choice
+            if action == "manual":
+                value = self.ui.entry("Ruta de la carpeta", paths=True)
+                if not value:
+                    continue
+                try:
+                    entry, _, _ = self.project_candidate(value, entries)
+                except (OSError, self.local.ProjectError) as exc:
+                    self.ui.show("Agregar carpeta", [str(exc) if isinstance(exc, self.local.ProjectError)
+                                                     else "No se pudo comprobar la carpeta."])
+                    continue
+                self.save_projects(path, entries, [*entries, entry])
+                return
+            if not selected:
+                self.ui.show("Agregar carpeta", ["Marca al menos un repositorio."])
+                continue
+            # Revalidate every selected checkout and its identity before the one atomic
+            # preference write. No repository is enrolled or modified.
+            new = list(entries)
+            try:
+                for key in selected:
+                    entry, branch, _ = self.project_candidate(key, new)
+                    if branch is None or entry != candidates[key]:
+                        raise self.local.ProjectError("La identidad de un repositorio cambió. Vuelve a detectar.")
+                    new.append(entry)
+            except (OSError, KeyError, self.local.ProjectError):
+                self.ui.show("Agregar carpeta", ["La selección cambió o ya no es verificable. Vuelve a abrir Agregar carpeta."])
+                return
+            self.save_projects(path, entries, new)
+            return
+
+    def manage_projects(self, path):
+        while True:
+            entries = self.project_entries(path)
+            options = []
+            for i, entry in enumerate(entries):
+                location = entry["path"]
+                state = "No verificado"
+                try:
+                    folder = self.local.path(location)
+                    if folder.is_dir():
+                        root = self.local.git_root(folder, timeout=2)
+                        if root:
+                            branch, remote = self.local.checkout_identity(root)
+                            state = branch + " · " + (remote or "Sin origin GitHub verificable")
+                        else:
+                            state = "Sin Git"
+                    else:
+                        state = "Carpeta no disponible"
+                except (OSError, self.local.ProjectError):
+                    pass
+                options.append((i, entry["name"] + " — " + location + " · " + state))
+            choice = self.ui.menu("Administrar proyectos", options + [("back", "Volver")],
+                                  descriptions=["Carpetas vinculadas: " + str(len(entries))])
+            if choice in (None, "back"):
+                return
             active = entries[choice]
             action = self.ui.menu(active["name"], [
                 ("edit", "Editar — Cambiar nombre, carpeta o referencias"),
                 ("remove", "Quitar de la lista — Conservar archivos y repositorios"),
-                ("back", "Volver")], descriptions=active["repositories"])
+                ("back", "Volver")], descriptions=[active["path"], *active["repositories"]])
             new = list(entries)
             if action == "edit":
                 updated = self.edit_project(active)
                 if updated:
+                    try:
+                        self.project_candidate(updated["path"], entries, previous=active)
+                    except (OSError, self.local.ProjectError):
+                        self.ui.show("Proyectos", ["La carpeta no se pudo vincular o ya está registrada."])
+                        continue
                     new[choice] = updated
             elif action == "remove":
                 new.pop(choice)

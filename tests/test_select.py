@@ -517,6 +517,40 @@ class AdministrationTerminal(unittest.TestCase):
                     proc.wait(timeout=8)
                 os.close(master)
 
+    def test_project_multiselect_action_rows_are_not_checkboxes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            kit = install(Path(temp) / "kit")
+            script = ("import runpy; T=runpy.run_path(" + repr(str(kit / "tools/administration_tui.py")) +
+                      ")['Terminal']; print('RESULT:', T().menu('Agregar carpeta', "
+                      "[('a','Repo A'),('b','Repo B'),('add','Agregar seleccionados'),"
+                      "('manual','Ingresar ruta manualmente'),('back','Volver')], "
+                      "multiple=True,actions=('add','manual','back')))")
+            master, slave = pty.openpty()
+            termios.tcsetwinsize(slave, (24, 100))
+            proc = subprocess.Popen([sys.executable, "-c", script], stdin=slave,
+                                    stdout=slave, stderr=slave, env=dict(os.environ, TERM="xterm"))
+            os.close(slave)
+            data = bytearray()
+            def wait_for(marker):
+                deadline = time.monotonic() + 8
+                while marker not in data:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+                        self.fail(f"Missing {marker!r}: {data[-2048:]!r}")
+                    data.extend(os.read(master, 65536))
+            try:
+                wait_for(b"Agregar seleccionados")
+                self.assertIn(b"[ ] Repo A", data)
+                self.assertNotIn(b"[ ] Agregar seleccionados", data)
+                os.write(master, b" \x0e \x0e\r")
+                wait_for(b"RESULT: ('add', ['a', 'b'])")
+                self.assertEqual(proc.wait(timeout=8), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=8)
+                os.close(master)
+
     def test_noninteractive_cli_preserves_multiline_report(self):
         with tempfile.TemporaryDirectory() as temp:
             report = '# Reporte de ejecución\n\nPrimera línea\ng\ne\nc\nÚltima línea'
