@@ -923,7 +923,7 @@ class VisualPresentation(unittest.TestCase):
         setup_action.assert_not_called()
         session.assert_not_called()
         options = ui.menu.call_args.args[1]
-        self.assertEqual([key for key, _ in options], [*setup.INTEGRATIONS, "back"])
+        self.assertEqual([key for key, _ in options], [*setup.INTEGRATIONS, "toolchains", "back"])
         self.assertTrue(all(" — " in label for _, label in options[:-1]))
 
 
@@ -1073,3 +1073,30 @@ class ProjectCanonicalEdit(unittest.TestCase):
                     patch.object(admin, "save_projects") as save:
                 admin.manage_projects(Path(folder) / "projects.json")
             self.assertEqual(save.call_args.args[2], [{"name": "New", "path": str(root), "repositories": []}])
+
+
+class ToolchainNavigation(unittest.TestCase):
+    def test_toolchains_preserve_external_installation_actions(self):
+        ui = Mock()
+        admin = tui.Administration(selector, setup, ui=ui)
+        module = setup.build_toolchains()
+        ui.menu.return_value = "back"
+        with patch.object(module, "receipt", return_value=None), patch.object(module, "manage") as manage:
+            admin.toolchain(module, "node")
+        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["configure", "verify", "back"])
+        manage.assert_not_called()
+        with patch.object(module, "receipt", return_value={"version": "v24.23.0"}):
+            admin.toolchain(module, "node")
+        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["configure", "verify", "update", "remove", "back"])
+
+    def test_quiescence_requires_confirmed_stop_and_zero_jobs(self):
+        admin = tui.Administration(selector, setup, ui=Mock())
+        state = {"prepared": True, "service": {"active": "inactive", "pending_job": False},
+                 "active_jobs": 0, "unconfirmed_process_trees": 0, "maintenance_state": "SUCCEEDED"}
+        with patch.object(tui.os.path, "lexists", return_value=True), patch.object(admin, "status", return_value=state):
+            self.assertTrue(admin.toolchains_quiescent())
+            for change in ({"active_jobs": 1}, {"unconfirmed_process_trees": 1},
+                           {"unavailable": True}, {"maintenance_state": "RUNNING"},
+                           {"service": {"active": "active", "pending_job": False}}):
+                with patch.object(admin, "status", return_value={**state, **change}):
+                    self.assertFalse(admin.toolchains_quiescent())
