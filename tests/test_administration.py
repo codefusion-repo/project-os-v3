@@ -541,7 +541,8 @@ class ProductionAdministration(unittest.TestCase):
               patch.object(tui.shutil, "which", side_effect=lambda name: "/usr/bin/" + name
                            if name in {"node", "npm", "java"} else None)):
             admin.diagnostics()
-        self.assertIn(("sdk", "SDKs y herramientas de build"), ui.menu.call_args.args[1])
+        self.assertIn(("sdk", "SDKs y herramientas de build"),
+                      [(key, label.partition(" — ")[0]) for key, label in ui.menu.call_args.args[1]])
         title, lines = ui.show.call_args.args
         self.assertEqual(title, "SDKs y herramientas de build")
         self.assertIn("node · en PATH", lines)
@@ -683,7 +684,7 @@ class CleanInstallRegressions(unittest.TestCase):
                 patch.object(setup, "native_verify") as verify, patch.object(setup, "native_disconnect") as disconnect:
             admin.native("Codex")
         self.assertEqual([call.kwargs["edit"] for call in configure.call_args_list], [False, True])
-        self.assertEqual([label for _, label in ui.menu.call_args.args[1]],
+        self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
                          ["Configurar", "Reconectar", "Verificar", "Desconectar", "Volver"])
         verify.assert_called_once()
         disconnect.assert_called_once()
@@ -789,7 +790,7 @@ class ContextualBridgeMenu(unittest.TestCase):
         admin, ui = self.admin(["back"])
         with patch.object(admin, "status", return_value=self.state()):
             admin.bridge()
-        self.assertEqual([label for _, label in ui.menu.call_args.args[1]],
+        self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
                          ["Configurar", "Verificar", "Reconectar", "Desconectar", "Opciones avanzadas", "Volver"])
 
     def test_disconnect_stops_service_and_never_reauthorizes(self):
@@ -806,7 +807,7 @@ class ContextualBridgeMenu(unittest.TestCase):
         with patch.object(admin, "status", return_value=status), \
                 patch.object(admin, "action", return_value=True) as action:
             admin.bridge()
-        self.assertEqual([label for _, label in ui.menu.call_args.args[1]],
+        self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
                          ["Verificar", "Desconectar", "Volver"])
         action.assert_called_once_with("service", "stop")
 
@@ -859,7 +860,7 @@ class ContextualBridgeMenu(unittest.TestCase):
                 patch.object(admin, "action", return_value=True) as action:
             admin.bridge()
         action.assert_called_once_with("maintenance-access", "disable")
-        self.assertEqual([label for _, label in ui.menu.call_args_list[1].args[1]],
+        self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args_list[1].args[1]],
                          ["Deshabilitar mantenimiento remoto del kit", "Volver"])
 
     def test_unprepared_only_configures_or_verifies(self):
@@ -867,5 +868,60 @@ class ContextualBridgeMenu(unittest.TestCase):
         with patch.object(admin, "status", return_value={}), \
                 patch.object(admin, "prepare_bridge") as prepare:
             admin.bridge()
-        self.assertEqual([label for _, label in ui.menu.call_args.args[1]], ["Configurar", "Verificar", "Volver"])
+        self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]], ["Configurar", "Verificar", "Volver"])
         prepare.assert_called_once()
+
+
+class VisualPresentation(unittest.TestCase):
+    def test_main_menu_uses_observed_status_descriptions_and_preserves_focus(self):
+        ui = Mock()
+        ui.menu.side_effect = ["integrations", "exit"]
+        admin = tui.Administration(selector, setup, ui=ui)
+        ready = {"prepared": True, "service": {"active": "active", "pending_job": False},
+                 "browser_enabled": True, "browser_connection": "2026-12-05T08:00:00+00:00"}
+        with patch.object(admin, "status", side_effect=[ready, {}]) as status, \
+                patch.object(admin, "integrations"), \
+                patch.object(setup, "use_service_environment"), \
+                patch.object(setup, "activate_native_paths"):
+            self.assertEqual(admin.run(), 0)
+        self.assertEqual(status.call_count, 2)
+        first, second = ui.menu.call_args_list
+        self.assertEqual(first.args[0], "Menú principal")
+        self.assertEqual([key for key, _ in first.args[1]],
+                         ["projects", "integrations", "diagnostics", "jobs", "update", "exit"])
+        self.assertTrue(all(" — " in label for _, label in first.args[1]))
+        self.assertEqual(first.kwargs["descriptions"], [
+            "✓ Local Bridge · Activo",
+            "✓ Conexión Browser comprobada · última verificación: 2026-12-05T08:00:00+00:00"])
+        self.assertEqual(second.kwargs["focus"], "integrations")
+        self.assertIn("● Acceso Browser · Sin configurar", second.kwargs["descriptions"])
+
+    def test_status_never_promotes_authorization_to_authenticated_connection(self):
+        cases = [
+            ({"unavailable": True, "browser_enabled": True, "browser_connection": "old"}, "×"),
+            ({"prepared": True, "browser_enabled": True, "service": {"active": "active"}}, "●"),
+            ({"prepared": True, "browser_enabled": True, "browser_connection": "old",
+              "service": {"active": "inactive"}}, "●"),
+            ({"prepared": True, "browser_enabled": True, "browser_connection": "old",
+              "service": {"active": "active", "pending_job": True}}, "●"),
+            ({"prepared": True, "browser_marker": True}, "●"),
+        ]
+        for status, prefix in cases:
+            with self.subTest(status=status):
+                self.assertTrue(tui.Administration.connection(status).startswith(prefix))
+                self.assertNotIn("comprobada ·", tui.Administration.connection(status))
+
+    def test_integration_overview_is_read_only_and_has_descriptions(self):
+        ui = Mock()
+        ui.menu.return_value = "back"
+        admin = tui.Administration(selector, setup, ui=ui)
+        with patch.object(admin, "status", return_value={}), \
+                patch.object(setup, "native_setup") as setup_action, \
+                patch.object(setup, "native_session_state") as session, \
+                patch.object(tui.shutil, "which", return_value=None):
+            admin.integrations()
+        setup_action.assert_not_called()
+        session.assert_not_called()
+        options = ui.menu.call_args.args[1]
+        self.assertEqual([key for key, _ in options], [*setup.INTEGRATIONS, "back"])
+        self.assertTrue(all(" — " in label for _, label in options[:-1]))

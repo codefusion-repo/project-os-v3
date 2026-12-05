@@ -472,6 +472,51 @@ class AdministrationTerminal(unittest.TestCase):
                             proc.wait(timeout=8)
                         os.close(master)
 
+    def test_main_menu_renders_mvp_hierarchy_and_semantic_colors(self):
+        # Actual prompt_toolkit render through a PTY, not a mock of Terminal.menu.
+        with tempfile.TemporaryDirectory() as temp:
+            kit = install(Path(temp) / "kit")
+            script = ("import runpy; from unittest.mock import Mock; from pathlib import Path; "
+                      "ns=runpy.run_path(" + repr(str(kit / "tools/administration_tui.py")) + "); "
+                      "admin=ns['Administration'](Mock(ROOT=Path('.')), Mock()); "
+                      "admin.status=Mock(return_value={'prepared':True,'service':{'active':'active'},"
+                      "'browser_enabled':True,'browser_connection':'2026-12-05T08:00:00+00:00'}); "
+                      "print('RESULT:',admin.run())")
+            master, slave = pty.openpty()
+            termios.tcsetwinsize(slave, (30, 120))
+            proc = subprocess.Popen([sys.executable, "-c", script], stdin=slave,
+                                    stdout=slave, stderr=slave, env=dict(os.environ, TERM="xterm-256color",
+                                    COLORTERM="truecolor", PROMPT_TOOLKIT_COLOR_DEPTH="DEPTH_24_BIT"))
+            os.close(slave)
+            data = bytearray()
+            def wait_for(marker):
+                deadline = time.monotonic() + 8
+                while marker not in data:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+                        self.fail(f"Missing {marker!r}: {data[-2048:]!r}")
+                    data.extend(os.read(master, 65536))
+            try:
+                wait_for("Esc volver".encode())
+                for fragment in ("PROJECT OS v3", "Menú principal", "Local Bridge",
+                                 "Conexión Browser comprobada", "última verificación:",
+                                 "Agregar y administrar carpetas vinculadas (opcional)",
+                                 "Instalar y conectar proveedores", "Consultar ejecuciones y resultados",
+                                 "Cerrar la interfaz sin detener el servicio"):
+                    self.assertIn(fragment.encode(), data)
+                # Truecolor SGR values from the historical palette. Assert that
+                # the title, active action, and successful observation are rendered.
+                for color in (b"38;2;135;173;240", b"38;2;166;200;255", b"38;2;134;201;154"):
+                    self.assertIn(color, data)
+                os.write(master, b"\x1b")
+                wait_for(b"RESULT: 0")
+                self.assertEqual(proc.wait(timeout=8), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=8)
+                os.close(master)
+
     def test_noninteractive_cli_preserves_multiline_report(self):
         with tempfile.TemporaryDirectory() as temp:
             report = '# Reporte de ejecución\n\nPrimera línea\ng\ne\nc\nÚltima línea'
