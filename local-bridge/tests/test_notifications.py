@@ -32,6 +32,73 @@ class NotificationTests(unittest.TestCase):
     def enable(self, jobs=True, maintenance=True):
         resend.set_preferences(self.path, "recipient@example.test", jobs, maintenance)
 
+    def configure_notifications(self, answers, *, confirmed=True):
+        with patch("sys.argv", ["project-os-resend", "notifications"]), \
+                patch("sys.stdin.isatty", return_value=True), \
+                patch.object(resend, "session_path", return_value=self.path), \
+                patch("builtins.input", side_effect=answers) as prompt, \
+                patch("builtins.print"):
+            if confirmed:
+                resend.main()
+            else:
+                with self.assertRaises(SystemExit) as exc:
+                    resend.main()
+                self.assertEqual(exc.exception.code, 1)
+        self.assertEqual(prompt.call_count, len(answers))
+        return [call.args[0] for call in prompt.call_args_list]
+
+    def test_initial_defaults_require_explicit_save(self):
+        prompts = self.configure_notifications(
+            ["recipient@example.test", "", "", "", ""], confirmed=False)
+        self.assertTrue(all(prompt.endswith("[S/n]: ") for prompt in prompts[1:4]))
+        self.assertIsNone(resend.preferences(self.path))
+        self.assertFalse(self.path.with_name("notification-labels.json").exists())
+        self.request.assert_not_called()
+        self.configure_notifications(["recipient@example.test", "", "", "", "s"])
+        prefs = resend.preferences(self.path)
+        self.assertTrue(prefs["jobs"])
+        self.assertTrue(prefs["maintenance"])
+        self.assertTrue(resend.label_consent(self.path, prefs))
+        self.request.assert_not_called()
+
+    def test_explicitly_disabled_defaults_are_preserved(self):
+        self.configure_notifications(["recipient@example.test", "n", "n", "n", "s"])
+        before = resend.preferences(self.path)
+        prompts = self.configure_notifications(["", "", "", "", "s"])
+        self.assertTrue(all(prompt.endswith("[s/N]: ") for prompt in prompts[1:4]))
+        self.assertEqual(resend.preferences(self.path), before)
+        self.assertFalse(resend.label_consent(self.path, before))
+
+    def test_edit_preserves_consent_but_not_for_different_recipient(self):
+        self.configure_notifications(["recipient@example.test", "", "", "", "s"])
+        before = resend.preferences(self.path)
+        prompts = self.configure_notifications(["", "", "", "", "s"])
+        self.assertTrue(all(prompt.endswith("[S/n]: ") for prompt in prompts[1:4]))
+        self.assertEqual(resend.preferences(self.path), before)
+        self.assertTrue(resend.label_consent(self.path, before))
+        prompts = self.configure_notifications(["other@example.test", "", "", "", "s"])
+        self.assertTrue(all(prompt.endswith("[S/n]: ") for prompt in prompts[1:3]))
+        self.assertTrue(prompts[3].endswith("[s/N]: "))
+        self.assertFalse(resend.label_consent(self.path, resend.preferences(self.path)))
+
+    def test_legacy_preferences_do_not_silently_enable_label(self):
+        self.enable(jobs=True, maintenance=False)
+        before = resend.preferences(self.path)
+        prompts = self.configure_notifications(["", "", "", "", "s"])
+        self.assertTrue(prompts[1].endswith("[S/n]: "))
+        self.assertTrue(all(prompt.endswith("[s/N]: ") for prompt in prompts[2:4]))
+        self.assertEqual(resend.preferences(self.path), before)
+        self.assertFalse(resend.label_consent(self.path, before))
+
+    def test_invalid_preferences_do_not_default_to_enabled(self):
+        m.save(self.path.with_name("notifications.json"), {"invalid": True})
+        prompts = self.configure_notifications(["recipient@example.test", "", "", "", "s"])
+        self.assertTrue(all(prompt.endswith("[s/N]: ") for prompt in prompts[1:4]))
+        prefs = resend.preferences(self.path)
+        self.assertFalse(prefs["jobs"])
+        self.assertFalse(prefs["maintenance"])
+        self.assertFalse(resend.label_consent(self.path, prefs))
+
     def terminal(self, state):
         ident = self.jobs.submit("fixture", ["true"], str(self.root), state.lower())["job_id"]
         if state == "CANCELLED":
