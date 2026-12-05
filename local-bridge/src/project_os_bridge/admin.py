@@ -108,7 +108,12 @@ def main():
             revoke_browser(root)
         maintenance = Maintenance(root, Path(sys.prefix).parents[1])
         if stopping:
-            with maintenance.locked(), exclusive_lifecycle(wait=True):
+            # Wait for an already-admitted maintenance start to finish. New
+            # starts fail their marker check. Release this lock before stopping
+            # the HTTP service so its in-flight requests can exit.
+            with maintenance.locked():
+                pass
+            with exclusive_lifecycle(wait=True):
                 try:
                     operate(prepared_unit(root, allow_fenced=True), "stop", stop_pending=True)
                 finally:

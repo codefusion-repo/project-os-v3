@@ -265,6 +265,16 @@ class TerminalJobs(unittest.TestCase):
         self.assertEqual((self.status(ident)["state"], self.status(ident)["cleanup"]),
                          ("INTERRUPTED", "boot_changed"))
 
+    def test_revocation_during_boundary_capture_keeps_command_unstarted(self):
+        ident = self.submit("printf launched > count", "revoked-before-start")
+        enabled = threading.Event()
+        enabled.set()
+        with patch.object(dispatcher, "record_boundary", side_effect=lambda *_: enabled.clear()):
+            run_pending(self.jobs, enabled=enabled.is_set)
+        self.assertFalse((self.cwd / "count").exists())
+        self.assertEqual((self.status(ident)["state"], self.status(ident)["cleanup"]),
+                         ("INTERRUPTED", "not_started"))
+
     def test_checkout_existing_git_worktree_uses_same_runner(self):
         ident = self.submit("git init -q && git status --porcelain && printf dirty > untracked", "one")
         run_pending(self.jobs, enabled=lambda: True)

@@ -1,5 +1,6 @@
 """Disposable maintenance contract tests. No real systemd or network calls."""
 from contextlib import nullcontext, redirect_stdout
+import fcntl
 import io
 import json
 import os
@@ -109,6 +110,12 @@ class MaintenanceTests(unittest.TestCase):
         marker = self.service.state / m.FLAGS[0]
         unit = self.root / "service" / "project-os-bridge.service"
         verifier = SimpleNamespace(state_dir=self.service.state, subject="fixture")
+
+        def stop(*_args, **_kwargs):
+            self.assertFalse(marker.exists())
+            with (self.service.store / "lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
         for state, stage, args in (("ACCEPTED", "accepted", ["disconnect"]),
                                     ("LOCAL_RECOVERY_REQUIRED", "restoring", ["service", "stop"])):
             with self.subTest(state=state):
@@ -122,7 +129,7 @@ class MaintenanceTests(unittest.TestCase):
                       patch.object(admin, "load_config", return_value=verifier),
                       patch.object(admin, "exclusive_lifecycle", return_value=nullcontext()),
                       patch.object(admin, "prepared_unit", return_value=unit),
-                      patch.object(admin, "operate", side_effect=lambda *a, **kw: self.assertFalse(marker.exists())) as op,
+                      patch.object(admin, "operate", side_effect=stop) as op,
                       redirect_stdout(io.StringIO())):
                     admin.main()
                 self.assertFalse(marker.exists())

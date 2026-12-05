@@ -196,8 +196,9 @@ def dispatch(jobs, job, enabled):
             control = None
             process = identity(owner.pid)
             effective_cwd = os.readlink(f"/proc/{owner.pid}/cwd") if process is not None else None
-            if process is not None and enabled() and jobs.attach(ident, process, effective_cwd):
+            if process is not None and enabled():
                 record_boundary(path / "boundary.json", owner.pid)
+            if process is not None and enabled() and jobs.attach(ident, process, effective_cwd) and enabled():
                 try:
                     os.write(start, b"1")
                     started = True
