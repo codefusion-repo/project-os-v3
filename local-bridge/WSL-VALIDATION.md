@@ -61,3 +61,7 @@ Ver [contrato Bridge](README.md), [WorkOS](WORKOS.md) y [operación remota WSL](
 ```
 
 Entorno y diagnóstico presenta observaciones locales de WSL, herramientas, servicio y red aunque Browser esté desconectado o el runtime no esté preparado. Jobs y auditoría requieren la instancia y runtime revisados. Las observaciones locales no certifican la conexión remota. Los fallos de configuración del arranque del Bridge no se reintentan como si fueran transitorios; consulta Servicio local para la última fase y código sanitizados observados en el boot actual. Tras instalar una revisión correctiva con el coordinador nativo y su digest verificado, reinicia el servicio desde Integraciones y comprueba TLS local y health autenticado en Browser.
+
+### Aceptación visual de la TUI
+
+Reabre `project-os-v3` después de actualizar. Compara el menú principal con la referencia visual del MVP (fda37bb41738848a16191e600cec53436c4b4574, tools/enrollment_tui.py): encabezado, estado del Bridge, conexión observada, descripciones por acción, color de selección y separadores. Recorre Integraciones, diagnóstico, Job Monitor, actualización y formularios. Confirma navegación y lectura de alcance también en un terminal estrecho, sin recuperar acciones o permisos del MVP. La prueba PTY verifica contenido y SGR del render real; el aspecto de Windows Terminal depende de su paleta y tamaño y requiere aceptación visual local.
