@@ -1192,6 +1192,7 @@ class ProviderGuidanceAndCleanup(unittest.TestCase):
         self.assertIn(("notifications", "Notificaciones — Destinatario y preferencias globales"), ui.menu.call_args.args[1])
         self.assertIn("Avisos de Jobs: Activos", ui.menu.call_args.kwargs["descriptions"])
         self.assertIn("Avisos de mantenimiento: No activos", ui.menu.call_args.kwargs["descriptions"])
+        self.assertIn("Compartir descripción del Job: No", ui.menu.call_args.kwargs["descriptions"])
 
 
 class ProjectCanonicalEdit(unittest.TestCase):

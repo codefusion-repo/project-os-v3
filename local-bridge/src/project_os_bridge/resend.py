@@ -3,6 +3,8 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+import html
+import hashlib
 import logging
 import stat
 import getpass
@@ -17,7 +19,7 @@ import warnings
 # The maintenance runner loads this reviewed stdlib client before replacing its
 # venv. In that path the existing private-file helpers are injected by run_path.
 if __package__:
-    from .maintenance import read_json, save, private_dir, maintenance_records
+    from .maintenance import read_json, save, private_dir, maintenance_records, transition_evidence
 
 LOG = logging.getLogger("project_os.resend")
 JOB_STATES = frozenset({"SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"})
@@ -126,10 +128,22 @@ def preference_lock(path):
         os.close(fd)
 
 
-def set_preferences(path, recipient, jobs, maintenance):
+def label_consent(path, prefs, ended=None):
+    """Separate opt-in keeps the existing config readable by a rollback runtime."""
+    try:
+        record = read_json(path.with_name("notification-labels.json"), 1024)
+        fingerprint = hashlib.sha256(json.dumps(prefs, sort_keys=True).encode()).hexdigest()
+        return (set(record) == {"preferences_sha256", "since"}
+                and record["preferences_sha256"] == fingerprint
+                and timestamp(record["since"]) <= timestamp(ended or datetime.now(timezone.utc).isoformat()))
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def set_preferences(path, recipient, jobs, maintenance, *, include_label=False):
     if not valid_recipient(recipient):
         raise ValueError("RESEND_INVALID_RECIPIENT")
-    if type(jobs) is not bool or type(maintenance) is not bool:
+    if type(jobs) is not bool or type(maintenance) is not bool or type(include_label) is not bool:
         raise ValueError("RESEND_INVALID_PREFERENCES")
     with preference_lock(path):
         config(path)
@@ -138,10 +152,18 @@ def set_preferences(path, recipient, jobs, maintenance):
         except (ValueError, TypeError):
             old = None
         desired = {"recipient": recipient, "jobs": jobs, "maintenance": maintenance}
-        if old is not None and all(old[k] == v for k, v in desired.items()):
-            return
-        save(path.with_name("notifications.json"),
-             {**desired, "since": datetime.now(timezone.utc).isoformat()})
+        same = old is not None and all(old[k] == v for k, v in desired.items())
+        consent = path.with_name("notification-labels.json")
+        # Revoke before changing recipient/preferences. No stale opt-in on failure.
+        if not same or not include_label:
+            consent.unlink(missing_ok=True)
+        if not same:
+            old = {**desired, "since": datetime.now(timezone.utc).isoformat()}
+            save(path.with_name("notifications.json"), old)
+        if include_label and not label_consent(path, old):
+            save(consent, {"preferences_sha256": hashlib.sha256(
+                json.dumps(old, sort_keys=True).encode()).hexdigest(),
+                "since": datetime.now(timezone.utc).isoformat()})
 
 
 def event_key(kind, ident, state):
@@ -181,7 +203,121 @@ def eligible(prefs, kind, ended):
     return prefs is not None and prefs[kind] and timestamp(ended) >= timestamp(prefs["since"])
 
 
-def notify_event(root, kind, ident, state, ended, *, path=None):
+COLORS = {"SUCCEEDED": "#047857", "FAILED": "#b91c1c", "BLOCKED": "#b45309",
+          "INTERRUPTED": "#b45309", "CANCELLED": "#475569",
+          "LOCAL_RECOVERY_REQUIRED": "#b91c1c"}
+CLEANUP = {"confirmed": "Confirmed", "not_started": "Not started", "pending": "Pending",
+           "unconfirmed": "Unconfirmed", "boot_changed": "Host reboot observed"}
+JOB_ERRORS = {"WORKER_INTERRUPTED", "PROCESS_OWNER_LOST", "SERVICE_STOPPED_OR_REVOKED"}
+
+
+def safe_label(value):
+    # Labels are operator-authored descriptions, not a command or log. Consent
+    # is mandatory; reject common path, URL, email, token and assignment shapes.
+    # This is defense in depth, not a general-purpose secret detector.
+    if (not isinstance(value, str) or not 1 <= len(value) <= 80 or not value.isprintable()
+            or not re.fullmatch(r"[\w .,:#()–—+-]+", value)
+            or re.search(r"\b(?:re_|gh[pousr]_|github_pat_|sk-|eyJ)[\w-]+|[A-Za-z0-9_-]{28,}", value)):
+        return None
+    return value.strip() or None
+
+
+def utc_text(value):
+    try:
+        return timestamp(value).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def email_body(kind, ident, state, ended, *, metadata=None, include_label=False):
+    """Shared HTML/plain renderer, adapted from the MVP's email_body only.
+
+    Metadata is a selected durable snapshot, not commands, logs or raw provider
+    output. No remote assets, links, or inferred delivery/deployment claims.
+    """
+    metadata = metadata or {}
+    operation = "Terminal Job" if kind == "jobs" else {
+        "update": "Installation update", "rollback": "Installation rollback"
+    }.get(metadata.get("action"), "Maintenance")
+    details = []
+    def add(key, value):
+        if value is not None:
+            details.append((key, str(value)))
+    if kind == "jobs":
+        label = safe_label(metadata.get("label")) if include_label else None
+        add("Description", label or "Terminal execution (description not shared)")
+        add("Execution mode", {"argv": "Arguments", "shell": "Shell"}.get(metadata.get("mode")))
+        add("Started", utc_text(metadata.get("started_at")))
+        try:
+            elapsed = (timestamp(ended) - timestamp(metadata.get("started_at"))).total_seconds()
+            if elapsed >= 0:
+                add("Elapsed (execution)", f"{elapsed:.2f} s")
+        except (ValueError, TypeError, OverflowError):
+            pass
+        for key, title in (("exit_code", "Exit code"), ("signal", "Signal")):
+            if type(metadata.get(key)) is int:
+                add(title, metadata[key])
+        add("Process cleanup", CLEANUP.get(metadata.get("cleanup")))
+        error = metadata.get("error")
+        if isinstance(error, str) and (error in JOB_ERRORS or re.fullmatch(r"START_ERRNO_[0-9]{1,4}", error)):
+            add("Diagnostic", error)
+        elif error:
+            add("Diagnostic", "See private Job evidence")
+        count = metadata.get("artifact_count")
+        if type(count) is int and count > 0:
+            add("Registered artifacts", count)
+        for artifact in metadata.get("apks", []):
+            # Names/labels/paths may be sensitive; only fixed identifiers and
+            # registered integrity metadata are included. No byte reread here.
+            if (re.fullmatch(r"[0-9a-f]{32}", artifact["id"])
+                    and re.fullmatch(r"[0-9a-f]{64}", artifact["sha256"])
+                    and type(artifact["size"]) is int and artifact["size"] >= 0):
+                add("Registered APK", artifact["id"])
+                add("Size (bytes)", artifact["size"])
+                add("SHA-256 (registered)", artifact["sha256"])
+        if metadata.get("apks"):
+            add("APK delivery", "Private delivery / recipient receipt not established by Job record")
+        note = ("Recorded terminal outcome. Successful execution does not establish "
+                "a verified deployment, review, merge, artifact availability or recipient delivery. "
+                "Consult private Project OS evidence.")
+    else:
+        for key,title in (("expected_sha","Previous revision"),("target_sha","Target revision")):
+            value=metadata.get(key)
+            if isinstance(value,str) and re.fullmatch(r"[0-9a-f]{40}",value):
+                add(title,value)
+        stage=metadata.get("stage")
+        if stage in {"accepted","preflight","quiescing","stopped","fenced","installing","restoring","starting","complete"}:
+            add("Stage",stage)
+        diagnostic=metadata.get("diagnostic")
+        if diagnostic:
+            add("Diagnostic", diagnostic["step"] + " / " + diagnostic["code"])
+            if diagnostic["exit_code"] is not None:
+                add("Diagnostic exit code", diagnostic["exit_code"])
+        note = ("Recorded maintenance outcome. Target revision is not proof of installation on failure. "
+                "A successful result records local TLS readiness and anonymous 401, not remote delivery.")
+    add("Job / request",ident)
+    add("Completed",utc_text(ended))
+    rows = "".join('<tr><td style="padding:8px 0;color:#64748b;font-size:12px">'
+                   + html.escape(k) + '</td></tr><tr><td style="padding:0 0 12px;'
+                   'color:#0f172a;word-break:break-word;overflow-wrap:anywhere">' + html.escape(v) + '</td></tr>'
+                   for k,v in details)
+    body = ('<!doctype html><html lang="en"><body style="margin:0;background:#f1f5f9;'
+            'font-family:Arial,sans-serif;color:#0f172a"><table role="presentation" width="100%" '
+            'style="padding:24px 12px"><tr><td align="center"><table role="presentation" '
+            'width="100%" style="max-width:560px;background:#ffffff;border-radius:16px;'
+            'border:1px solid #e2e8f0"><tr><td style="padding:28px">'
+            '<p style="font-size:12px;font-weight:bold;letter-spacing:2px;color:#475569">PROJECT OS</p>'
+            '<span style="font-weight:bold;color:' + COLORS[state] + '">' + html.escape(state)
+            + '</span><h1 style="font-size:24px;line-height:1.3">' + html.escape(operation)
+            + '</h1><table role="presentation" width="100%">' + rows + '</table><hr style="border:0;'
+            'border-top:1px solid #e2e8f0"><p style="font-size:13px;line-height:1.6;color:#475569">'
+            + html.escape(note) + '</p></td></tr></table></td></tr></table></body></html>')
+    return {"subject":"Project OS | " + state + " | " + operation,
+            "html":body,"text":"Project OS — " + state + " | " + operation + "\n"
+            + "\n".join(k + ": " + v for k,v in details) + "\n\n" + note}
+
+
+def notify_event(root, kind, ident, state, ended, *, path=None, metadata=None):
     """One durable attempt per terminal event; an uncertain effect is never replayed.
 
     The stable provider key is a second line of defence. An attempt marker is
@@ -205,14 +341,13 @@ def notify_event(root, kind, ident, state, ended, *, path=None):
             private_dir(root)
             target.parent.mkdir(mode=0o700, exist_ok=True)
             private_dir(target.parent)
+            content = email_body(kind, ident, state, ended, metadata=metadata,
+                                 include_label=kind == "jobs" and label_consent(path,prefs,ended))
             # A successful atomic save is required before any external effect.
             save(target, {"outcome": "UNCONFIRMED", "http_status": None})
-            title = "Project OS — " + ("Job" if kind == "jobs" else "Maintenance") + " " + state
             result = request(data["api_key"], "POST", "/emails",
                              idempotency=event_key(kind, ident, state),
-                             payload={"from": data["sender"], "to": [prefs["recipient"]],
-                                      "subject": title,
-                                      "text": title + "\nEvent: " + ident + "\nCompleted: " + ended})
+                             payload={"from": data["sender"], "to": [prefs["recipient"]], **content})
             status = result.get("status")
             if type(status) is not int or not 100 <= status <= 599:
                 return True
@@ -234,8 +369,12 @@ def notify_event(root, kind, ident, state, ended, *, path=None):
 
 def notify_maintenance(root, record, *, path=None):
     if record["state"] in MAINTENANCE_STATES:
-        return notify_event(root, "maintenance", record["request"]["id"], record["state"],
-                            record["updated_at"], path=path)
+        req=record["request"]
+        evidence=transition_evidence(root.parent / "service/maintenance",record,"diagnostic")
+        metadata={"action":req["action"],"expected_sha":req["expected_sha"],
+                  "target_sha":req["target_sha"],"stage":record["stage"],"diagnostic":evidence}
+        return notify_event(root, "maintenance", req["id"], record["state"],
+                            record["updated_at"], path=path, metadata=metadata)
     return False
 
 
@@ -259,7 +398,18 @@ def poll_notifications(jobs, *, path=None):
                                     "AND state IN ('SUCCEEDED','FAILED','CANCELLED','INTERRUPTED') "
                                     "ORDER BY ended_at", (since,)).fetchall()
             for row in rows:
-                if notify_event(jobs.root, "jobs", row["id"], row["state"], row["ended_at"], path=path):
+                if os.path.lexists(receipt_path(jobs.root,"jobs",row["id"],row["state"])):
+                    continue
+                with jobs.transaction(write=False) as conn:
+                    metadata=dict(conn.execute("SELECT label,mode,started_at,exit_code,signal,error,cleanup "
+                                               "FROM jobs WHERE id=?",(row["id"],)).fetchone())
+                    metadata["artifact_count"]=conn.execute(
+                        "SELECT count(*) FROM artifacts WHERE job_id=?",(row["id"],)).fetchone()[0]
+                    metadata["apks"]=[dict(a) for a in conn.execute(
+                        "SELECT id,size,sha256 FROM artifacts WHERE job_id=? AND lower(substr(name,-4))='.apk' "
+                        "ORDER BY id LIMIT 5",(row["id"],))]
+                if notify_event(jobs.root, "jobs", row["id"], row["state"], row["ended_at"],
+                                path=path, metadata=metadata):
                     return
     except Exception:
         LOG.debug("resend_poll outcome=UNCONFIRMED")
@@ -294,7 +444,8 @@ def main():
                 prefs = None
             result = {"configured": path.is_file(),
                       "notifications": {"jobs": bool(prefs and prefs["jobs"] and path.is_file()),
-                                        "maintenance": bool(prefs and prefs["maintenance"] and path.is_file())}}
+                                        "maintenance": bool(prefs and prefs["maintenance"] and path.is_file()),
+                                        "include_label": bool(prefs and path.is_file() and label_consent(path,prefs))}}
         elif args.action == "verify":
             # Report native scope limitations of sending-only keys. Never send a
             # message to test credentials.
@@ -324,17 +475,23 @@ def main():
                     recipient = old["recipient"]
                 jobs = ask_bool("Notificar estados terminales de Jobs", bool(old and old["jobs"]))
                 maintenance = ask_bool("Notificar resultados de mantenimiento", bool(old and old["maintenance"]))
-                print("Se enviarán únicamente identificador, estado y fecha; no logs ni comandos.")
+                print("Se enviarán estado, identificador, fechas, resultado técnico y metadata registrada "
+                      "de artefactos APK, sin comandos, rutas, logs, enlaces ni secretos.")
+                print("Compartir descripción es opcional. Usa labels sin datos personales ni secretos.")
+                labels = ask_bool("Incluir el label del Job en el correo",
+                                  bool(old and old["recipient"] == recipient and label_consent(path,old)))
                 if input("Guardar preferencias (s/N): ").strip().lower() != "s":
                     raise ValueError("RESEND_NOT_CONFIRMED")
-                set_preferences(path, recipient, jobs, maintenance)
-                result = {"configured": True, "notifications": {"jobs": jobs, "maintenance": maintenance}}
+                set_preferences(path, recipient, jobs, maintenance, include_label=labels)
+                result = {"configured": True, "notifications": {"jobs": jobs, "maintenance": maintenance,
+                                                               "include_label": labels}}
             elif args.action == "disconnect":
                 if path.parent.exists():
                     with preference_lock(path):
                         # Revocation must not depend on parsing a preference or key.
                         path.unlink(missing_ok=True)
                         path.with_name("notifications.json").unlink(missing_ok=True)
+                        path.with_name("notification-labels.json").unlink(missing_ok=True)
                 result = {"configured": False}
             else:
                 path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -351,6 +508,7 @@ def main():
                     if not os.path.lexists(path):
                         # Do not resurrect a stale opt-in after disconnect.
                         path.with_name("notifications.json").unlink(missing_ok=True)
+                        path.with_name("notification-labels.json").unlink(missing_ok=True)
                     save(path, {"api_key": key, "sender": sender})
                 result = {"configured": True}
         print(json.dumps(result))

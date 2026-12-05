@@ -306,6 +306,25 @@ def maintenance_records(directory, *, strict=True):
             yield record
 
 
+def transition_evidence(store, record, kind):
+    """Read only evidence bound to the exact persisted transition."""
+    path = store / (record["request"]["id"] + "." + kind + ".json")
+    try:
+        evidence = read_json(path, 1024)
+        fields = {"state", "stage", "updated_at"}
+        value = evidence[kind]
+        valid = valid_diagnostic(value) if kind == "diagnostic" else valid_recovery(value)
+        if set(evidence) != fields | {kind} or not valid:
+            raise ValueError("Invalid maintenance evidence")
+        if all(evidence[key] == record[key] for key in fields):
+            return value
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, TypeError, KeyError):
+        LOG.warning("maintenance_evidence outcome=UNAVAILABLE")
+    return None
+
+
 def public(record):
     # No raw exception messages, command arguments, paths, markers or secrets.
     result = {**record["request"], "state": record["state"], "stage": record["stage"],
@@ -529,20 +548,9 @@ class Maintenance:
         if record["state"] not in {"BLOCKED", "LOCAL_RECOVERY_REQUIRED", "ACCEPTED"}:
             return result
         for kind in ("diagnostic", "recovery"):
-            path = self.store / (record["request"]["id"] + "." + kind + ".json")
-            if not os.path.lexists(path):
-                continue
-            try:
-                evidence = read_json(path, 1024)
-                fields = {"state", "stage", "updated_at"}
-                value = evidence[kind]
-                valid = valid_diagnostic(value) if kind == "diagnostic" else valid_recovery(value)
-                if set(evidence) != fields | {kind} or not valid:
-                    raise ValueError("Invalid maintenance evidence")
-                if all(evidence[key] == record[key] for key in fields):
-                    result[kind] = value
-            except (OSError, ValueError, TypeError, KeyError):
-                LOG.warning("maintenance_evidence outcome=UNAVAILABLE")
+            value = transition_evidence(self.store, record, kind)
+            if value is not None:
+                result[kind] = value
         return result
 
     def status(self, key):
@@ -1058,7 +1066,8 @@ def main():
             from runpy import run_path
             service.notification_sender = run_path(str(Path(__file__).with_name("resend.py")),
                 init_globals={"read_json": read_json, "save": save, "private_dir": private_dir,
-                              "maintenance_records": maintenance_records})["notify_maintenance"]
+                              "maintenance_records": maintenance_records,
+                              "transition_evidence": transition_evidence})["notify_maintenance"]
         except Exception:
             LOG.debug("maintenance_notification outcome=UNAVAILABLE")
         if not service.run(ident):
