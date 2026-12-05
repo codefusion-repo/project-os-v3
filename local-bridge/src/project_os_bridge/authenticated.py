@@ -383,7 +383,7 @@ def exclusive_http_service(root):
         os.close(fd)
 
 
-def serve_with_worker(server, jobs, verifier, readiness):
+def serve_with_worker(server, jobs, verifier, readiness, *, notify=None):
     stop = threading.Event()
     failed = threading.Event()
 
@@ -405,7 +405,10 @@ def serve_with_worker(server, jobs, verifier, readiness):
                         raise
                     stop.wait(0.25)
             while not stop.is_set() and not server.should_exit:
-                run_pending(jobs, enabled=enabled)
+                if notify is None:
+                    run_pending(jobs, enabled=enabled)
+                else:
+                    run_pending(jobs, enabled=enabled, notify=notify)
                 stop.wait(0.25)
         except Exception:
             # Exceptions may include private paths or user command input.
@@ -458,7 +461,17 @@ def main():
             app = build_http_app(verifier, jobs, diagnostics=diagnostics, maintenance=maintenance)
             import uvicorn
             server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=8765, access_log=False, **tls))
-            serve_with_worker(server, jobs, verifier, readiness)
+            from .resend import poll_notifications
+            last_notification_poll = float("-inf")
+
+            def notify():
+                nonlocal last_notification_poll
+                # Avoid rescanning history on every 250ms idle worker iteration.
+                if time.monotonic() - last_notification_poll >= 2:
+                    last_notification_poll = time.monotonic()
+                    poll_notifications(jobs)
+
+            serve_with_worker(server, jobs, verifier, readiness, notify=notify)
     except (OSError, RuntimeError, ValueError):
         parser.exit(1 if stage == "worker" else 2, f"BRIDGE_STARTUP_FAILURE stage={stage}\n")
 

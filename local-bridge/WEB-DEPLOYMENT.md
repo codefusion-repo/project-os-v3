@@ -17,7 +17,7 @@ El Node LTS 24 gestionado es compatible según los metadatos de releases; no ree
 
 ## Netlify headless: alternativa opcional con Infisical
 
-Netlify CLI 27.23.0 puede guardar OAuth en un keychain no disponible desde WSL headless. La sesión nativa sigue independiente; no se fuerza almacenamiento legacy ni se instala otro keyring. Si ya existe una Machine Identity de Infisical configurada, crea un secreto compartido `NETLIFY_AUTH_TOKEN` en la raíz del entorno autorizado. En Integraciones → Netlify → Configurar alternativa Infisical introduce el Project ID y slug del entorno. La consulta real de identidad debe aprobar antes de conservar la referencia. El valor no se guarda localmente ni se muestra. La TUI distingue la sesión CLI local de la referencia, y Verificar consulta la identidad mediante el mismo código utilizado en el terminal.
+Netlify CLI 27.23.0 puede guardar OAuth en un keychain no disponible desde WSL headless. La sesión nativa sigue independiente (Reconectar invoca `netlify login --new`); no se fuerza almacenamiento legacy ni se instala otro keyring. Si ya existe una Machine Identity de Infisical configurada, crea un secreto compartido `NETLIFY_AUTH_TOKEN` en la raíz del entorno autorizado. En Integraciones → Netlify → Configurar alternativa Infisical introduce el Project ID y slug del entorno. La consulta real de identidad debe aprobar antes de conservar la referencia. El valor no se guarda localmente ni se muestra. La TUI distingue la sesión CLI local de la referencia, y Verificar consulta la identidad mediante el mismo código utilizado en el terminal.
 
 Desde Bash o un Job de Bridge en una carpeta autorizada:
 

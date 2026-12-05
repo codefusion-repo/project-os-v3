@@ -490,12 +490,23 @@ def validate_netlify_reference(data):
     return data
 
 
-def read_netlify_reference():
+def private_netlify_reference():
     path = netlify_reference_path()
     if not os.path.lexists(path):
         return None
     if not owned_directory(path.parent) or any(os.path.lexists(p / ".git") for p in path.parents):
         raise PermissionError("NETLIFY_REFERENCE_UNSAFE")
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_nlink != 1 or info.st_mode & 0o077):
+        raise PermissionError("NETLIFY_REFERENCE_UNSAFE")
+    return path
+
+
+def read_netlify_reference():
+    path = private_netlify_reference()
+    if path is None:
+        return None
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
@@ -513,11 +524,7 @@ def save_netlify_reference(data):
     if any(os.path.lexists(p / ".git") for p in path.parents) or not owned_directory(path.parent, create=True):
         raise PermissionError("NETLIFY_REFERENCE_UNSAFE")
     # Validate metadata without preventing explicit repair of malformed JSON.
-    if os.path.lexists(path):
-        info = path.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_nlink != 1 or info.st_mode & 0o077):
-            raise PermissionError("NETLIFY_REFERENCE_UNSAFE")
+    private_netlify_reference()
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                      prefix=".netlify-", delete=False) as stream:
         candidate = Path(stream.name)
@@ -611,6 +618,8 @@ def netlify_command(args, *, reference=None, verify=False):
         # An explicit native command, not a generic shell, global injection or fallback.
         return subprocess.run(["netlify", *args], env=env, check=False).returncode
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        if not verify:
+            print("NETLIFY_ACCESS_UNCONFIRMED: revisa la referencia y ejecuta project-os-v3 netlify --verify", file=sys.stderr)
         return 1
 
 
@@ -645,8 +654,9 @@ def disconnect_netlify_reference(ui):
             "Elimina solo la referencia local. No elimina el secreto, no revoca el token ni cierra sesiones nativas."]):
         return False
     try:
-        if read_netlify_reference() is not None:
-            netlify_reference_path().unlink()
+        path = private_netlify_reference()
+        if path is not None:
+            path.unlink()
     except (OSError, ValueError):
         ui.show("Netlify", ["No se confirmó la retirada de la referencia."])
         return False
@@ -1233,6 +1243,8 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
         login = list(provider["login"])
         if edit and name == "Firebase":
             login.append("--reauth")
+        if edit and name == "Netlify":
+            login.append("--new")
         if edit and run([*(login[:3] if name == "GitHub CLI" else login), "--help"])[0]:
             ui.show(name, ["La versión instalada no confirma el flujo de reconexión."])
             return False

@@ -155,6 +155,50 @@ class Providers(unittest.TestCase):
             self.assertFalse(setup.configure_netlify_reference(ui))
             save.assert_not_called()
 
+    def test_netlify_reference_repair_and_disconnect_without_native_logout(self):
+        reference = {"project_id": "11111111-2222-3333-4444-555555555555", "environment": "dev"}
+        with tempfile.TemporaryDirectory() as directory, patch.object(Path, "home", return_value=Path(directory)):
+            setup.save_netlify_reference(reference)
+            path = setup.netlify_reference_path()
+            path.write_text("{")
+            with self.assertRaises(ValueError):
+                setup.read_netlify_reference()
+            self.assertTrue(setup.disconnect_netlify_reference(RecordingUI()))
+            self.assertFalse(path.exists())
+            setup.save_netlify_reference(reference)
+            path.write_text("{")
+            setup.save_netlify_reference(reference)
+            self.assertEqual(setup.read_netlify_reference(), reference)
+            path.unlink()
+            target = Path(directory) / "unrelated"
+            target.write_text("fixture")
+            path.symlink_to(target)
+            self.assertFalse(setup.disconnect_netlify_reference(RecordingUI()))
+            self.assertTrue(path.is_symlink())
+            self.assertEqual(target.read_text(), "fixture")
+
+    def test_netlify_tui_does_not_claim_remote_access_from_saved_locator(self):
+        ui = Mock()
+        ui.menu.side_effect = ["infisical_verify", "back"]
+        admin = tui.Administration(selector, setup, ui=ui)
+        with patch.object(setup, "native_detect", return_value="Instalado"), \
+                patch.object(setup, "native_session_state", return_value="Sesión verificada"), \
+                patch.object(setup, "read_netlify_reference", return_value={"project_id": "fixture", "environment": "dev"}), \
+                patch.object(setup, "netlify_command", return_value=1) as verify, \
+                patch.object(setup, "native_setup") as native:
+            admin.native("Netlify")
+        verify.assert_called_once_with([], verify=True)
+        native.assert_not_called()
+        self.assertIn("no confirmado", str(ui.show.call_args))
+        self.assertIn("requiere Verificar", str(ui.menu.call_args.kwargs["descriptions"]))
+
+    def test_netlify_native_reconnect_uses_new_login(self):
+        ui = RecordingUI()
+        launch = Mock(return_value=0)
+        self.assertTrue(setup.native_setup("Netlify", setup.NATIVE["Netlify"], ui, root=ROOT,
+                        run=lambda _: (0, ""), which=lambda _: "/usr/bin/netlify", launch=launch, edit=True))
+        launch.assert_called_once_with(["netlify", "login", "--new"])
+
     def test_reused_github_session_repairs_only_https_helper_with_consent(self):
         provider = setup.NATIVE["GitHub CLI"]
         calls = []
@@ -1136,6 +1180,18 @@ class ProviderGuidanceAndCleanup(unittest.TestCase):
         self.assertIn("Envío y entrega no verificados", message)
         self.assertNotIn("Operación sin confirmar", message)
 
+    def test_resend_preferences_from_existing_session(self):
+        ui = Mock()
+        ui.menu.side_effect = ["notifications", "back"]
+        admin = tui.Administration(selector, setup, ui=ui)
+        with patch.object(admin, "python", return_value=Path("/synthetic/python")), \
+                patch.object(setup, "probe", return_value=(0, '{"configured":true,"notifications":{"jobs":true,"maintenance":false}}')), \
+                patch.object(setup, "execute", return_value=0) as execute:
+            admin.api_provider("Resend")
+        execute.assert_called_once_with(["/synthetic/python", "-I", "-m", "project_os_bridge.resend", "notifications"])
+        self.assertIn(("notifications", "Notificaciones — Destinatario y preferencias globales"), ui.menu.call_args.args[1])
+        self.assertIn("Avisos de Jobs: Activos", ui.menu.call_args.kwargs["descriptions"])
+        self.assertIn("Avisos de mantenimiento: No activos", ui.menu.call_args.kwargs["descriptions"])
 
 
 class ProjectCanonicalEdit(unittest.TestCase):
