@@ -45,6 +45,15 @@ def outputs(folder):
 
 
 class CommandLine(unittest.TestCase):
+    def test_netlify_explicit_entrypoint_fails_without_reference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([sys.executable, str(SCRIPT), "netlify", "--verify"],
+                                    cwd=directory, env={**os.environ, "HOME": directory},
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("NETLIFY_ACCESS_UNCONFIRMED", result.stdout)
+            self.assertFalse((Path(directory) / ".config").exists())
+
     def test_list_without_writes_and_invalid_options(self):
         with tempfile.TemporaryDirectory() as temp:
             dest = Path(temp) / 'out'

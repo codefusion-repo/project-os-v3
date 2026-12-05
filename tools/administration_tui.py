@@ -407,9 +407,21 @@ class Administration:
                 options.append(("author", "Editar autor Git — Cambiar identidad de los commits"))
             info = [state_row("Herramienta", installed)]
             if installed == "Instalado":
-                info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
+                info.append(state_row("Sesión CLI local" if name == "Netlify" else "Estado",
+                                      self.providers.native_session_state(native_name, provider)))
                 options += [("verify", "Verificar — Consultar estado y sesión"),
                             ("disconnect", "Desconectar — Retirar sesión local")]
+            if name == "Netlify" and installed == "Instalado":
+                # Native session and optional headless reference are independent.
+                try:
+                    reference = self.providers.read_netlify_reference()
+                    reference_state = "Guardada; requiere Verificar" if reference else "Sin configurar"
+                except (OSError, ValueError):
+                    reference_state = "No verificable"
+                info.append(state_row("Infisical", reference_state))
+                options += [("infisical_configure", "Configurar alternativa Infisical"),
+                            ("infisical_verify", "Verificar acceso mediante Infisical"),
+                            ("infisical_disconnect", "Retirar referencia Infisical")]
             info.extend(self.providers.PROVIDER_GUIDANCE[name])
             choice = self.ui.menu(name, options + [("back", "Volver")], descriptions=info)
             if choice in (None, "back"):
@@ -419,6 +431,14 @@ class Administration:
                                                edit=choice == "repair") and github:
                     self.providers.native_setup("Git", self.providers.NATIVE["Git"], self.ui,
                                                 root=self.root)
+            elif choice == "infisical_configure":
+                self.providers.configure_netlify_reference(self.ui)
+            elif choice == "infisical_verify":
+                ok = self.providers.netlify_command([], verify=True) == 0
+                self.ui.show(name, ["Identidad remota verificada mediante Infisical." if ok else
+                                    "Acceso mediante Infisical no confirmado."])
+            elif choice == "infisical_disconnect":
+                self.providers.disconnect_netlify_reference(self.ui)
             elif choice == "author":
                 self.providers.native_setup("Git", self.providers.NATIVE["Git"], self.ui, root=self.root, edit=True)
             elif choice == "verify":

@@ -925,6 +925,21 @@ def configure_project(project, config, args):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["netlify"]:
+        # Explicit execution of a native provider CLI, independent of prompt generation.
+        spec = importlib.util.spec_from_file_location("provider_setup", ROOT / "tools/provider_setup.py")
+        provider = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(provider)
+        provider.activate_native_paths(ROOT)
+        if argv[1:] == ["--verify"]:
+            result = provider.netlify_command([], verify=True)
+            print("NETLIFY_IDENTITY_VERIFIED" if result == 0 else "NETLIFY_ACCESS_UNCONFIRMED")
+            return result
+        if not argv[1:]:
+            print("Uso: project-os-v3 netlify --verify | <comando nativo>", file=sys.stderr)
+            return 2
+        return provider.netlify_command(argv[1:])
     parser = Parser(description='Genera prompts Markdown sin ejecutar operaciones.')
     parser.add_argument('--list', action='store_true', help='listar operaciones y skills')
     parser.add_argument('--project', help='raíz local del proyecto o workspace')
@@ -943,6 +958,7 @@ def main(argv=None):
     parser.add_argument('--output-dir', help='carpeta de salida explícita')
     parser.add_argument('--prototype', action='store_true', help='implement + rapid-prototype')
     parser.add_argument('--providers', choices=('terminal', 'chatgpt', 'both'), help='guía de configuración y comprobación de proveedores con consentimiento')
+    parser.epilog = 'Netlify opcional mediante Infisical: project-os-v3 netlify --verify | <comando nativo>'
     args = parser.parse_args(argv)
     try:
         if args.providers:

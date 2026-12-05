@@ -12,7 +12,8 @@ import sys
 import tempfile
 import unicodedata
 import urllib.request
-from urllib.parse import urlsplit
+import urllib.error
+from urllib.parse import urlsplit, urlencode
 import zipfile
 from pathlib import Path
 
@@ -33,7 +34,7 @@ def native_environment(args):
         return {key: value for key, value in os.environ.items() if key not in excluded}
     web_overrides = {
         "wrangler": {"CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_KEY", "CLOUDFLARE_EMAIL", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_PROFILE", "WRANGLER_LOG"},
-        "netlify": {"NETLIFY_AUTH_TOKEN", "NETLIFY_SITE_ID", "NETLIFY_API_HOST"},
+        "netlify": {"NETLIFY_AUTH_TOKEN", "NETLIFY_SITE_ID", "NETLIFY_API_HOST", "NETLIFY_API_URL"},
         "firebase": {"FIREBASE_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT"},
     }
     if tool in web_overrides:
@@ -471,6 +472,195 @@ def infisical_machine_login(values, root):
         return result.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+# Optional installation-wide Netlify secret locator, not a project binding or
+# token cache. The existing Universal Auth inputs remain the only machine login.
+def netlify_reference_path():
+    return infisical_machine_path().with_name("netlify-infisical.json")
+
+
+def validate_netlify_reference(data):
+    if (not isinstance(data, dict) or set(data) != {"project_id", "environment"}
+            or not isinstance(data["project_id"], str)
+            or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", data["project_id"])
+            or not isinstance(data["environment"], str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", data["environment"])):
+        raise ValueError("NETLIFY_REFERENCE_INVALID")
+    return data
+
+
+def private_netlify_reference():
+    path = netlify_reference_path()
+    if not os.path.lexists(path):
+        return None
+    if not owned_directory(path.parent) or any(os.path.lexists(p / ".git") for p in path.parents):
+        raise PermissionError("NETLIFY_REFERENCE_UNSAFE")
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_nlink != 1 or info.st_mode & 0o077):
+        raise PermissionError("NETLIFY_REFERENCE_UNSAFE")
+    return path
+
+
+def read_netlify_reference():
+    path = private_netlify_reference()
+    if path is None:
+        return None
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 4096):
+            raise PermissionError("NETLIFY_REFERENCE_UNSAFE")
+        raw = stream.read(4097)
+    if len(raw) > 4096:
+        raise ValueError("NETLIFY_REFERENCE_INVALID")
+    return validate_netlify_reference(json.loads(raw))
+
+
+def save_netlify_reference(data):
+    validate_netlify_reference(data)
+    path = netlify_reference_path()
+    if any(os.path.lexists(p / ".git") for p in path.parents) or not owned_directory(path.parent, create=True):
+        raise PermissionError("NETLIFY_REFERENCE_UNSAFE")
+    # Validate metadata without preventing explicit repair of malformed JSON.
+    private_netlify_reference()
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     prefix=".netlify-", delete=False) as stream:
+        candidate = Path(stream.name)
+        try:
+            json.dump(data, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(candidate, path)
+        finally:
+            candidate.unlink(missing_ok=True)
+
+
+def infisical_json(domain, endpoint, *, payload=None, token=None):
+    # Use the configured HTTPS origin; do not follow redirects with credentials.
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(domain + endpoint,
+        data=json.dumps(payload).encode() if payload is not None else None, headers=headers)
+    opener = urllib.request.build_opener(NoRedirect())
+    try:
+        with opener.open(request, timeout=20) as response:
+            raw = response.read(65537)
+        if len(raw) > 65536:
+            raise ValueError("INFISICAL_RESPONSE_INVALID")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("INFISICAL_RESPONSE_INVALID")
+        return data
+    except urllib.error.HTTPError as exc:
+        # Do not propagate remote body, URLs, or credential-bearing exceptions.
+        raise ValueError("INFISICAL_HTTP_" + str(exc.code)) from None
+    except (OSError, ValueError):
+        raise ValueError("INFISICAL_REQUEST_FAILED") from None
+
+
+def netlify_secret(reference):
+    validate_netlify_reference(reference)
+    values = read_infisical_machine()
+    if not values:
+        raise ValueError("INFISICAL_MACHINE_UNCONFIGURED")
+    domain = values["INFISICAL_DOMAIN"]
+    auth = infisical_json(domain, "/api/v1/auth/universal-auth/login", payload={
+        "clientId": values["INFISICAL_UNIVERSAL_AUTH_CLIENT_ID"],
+        "clientSecret": values["INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET"]})
+    access = auth.get("accessToken")
+    if not isinstance(access, str) or not infisical_credential(access):
+        raise ValueError("INFISICAL_AUTH_UNCONFIRMED")
+    query = urlencode({"projectId": reference["project_id"], "environment": reference["environment"],
+                       "secretPath": "/", "viewSecretValue": "true"})
+    response = infisical_json(domain, "/api/v4/secrets/NETLIFY_AUTH_TOKEN?" + query, token=access)
+    secret = response.get("secret")
+    if (not isinstance(secret, dict) or secret.get("secretKey") != "NETLIFY_AUTH_TOKEN"
+            or secret.get("secretValueHidden") is True):
+        raise ValueError("NETLIFY_SECRET_UNAVAILABLE")
+    value = secret.get("secretValue")
+    if (not isinstance(value, str) or not infisical_credential(value)
+            or value == "<hidden-by-infisical>"):
+        raise ValueError("NETLIFY_SECRET_UNAVAILABLE")
+    return value
+
+
+def netlify_command(args, *, reference=None, verify=False):
+    """Explicit opt-in: only the chosen Netlify subprocess receives the secret."""
+    try:
+        reference = read_netlify_reference() if reference is None else reference
+        if reference is None:
+            raise ValueError("NETLIFY_REFERENCE_UNCONFIGURED")
+        if not verify and (not args or args[0] in {"login", "logout", "switch"} or any(
+                arg == "--auth" or arg.startswith("--auth=") or arg == "--debug" for arg in args)):
+            return 2
+        token = netlify_secret(reference)
+        env = native_environment(["netlify"])
+        # Machine identity inputs are not needed by Netlify or its children.
+        for key in (*INFISICAL_MACHINE_KEYS, "INFISICAL_TOKEN", "INFISICAL_UNIVERSAL_AUTH_ACCESS_TOKEN"):
+            env.pop(key, None)
+        env["NETLIFY_AUTH_TOKEN"] = token
+        if verify:
+            # No project-local configuration, interactive prompts or raw identity output.
+            with tempfile.TemporaryDirectory() as directory:
+                result = subprocess.run(["netlify", "api", "getCurrentUser"], cwd=directory,
+                    env={**env, "CI": "true"}, stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=25, check=False)
+            identity = json.loads(result.stdout) if result.returncode == 0 else None
+            return 0 if isinstance(identity, dict) and bool(identity.get("id")) else 1
+        # An explicit native command, not a generic shell, global injection or fallback.
+        return subprocess.run(["netlify", *args], env=env, check=False).returncode
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        if not verify:
+            print("NETLIFY_ACCESS_UNCONFIRMED: revisa la referencia y ejecuta project-os-v3 netlify --verify", file=sys.stderr)
+        return 1
+
+
+def configure_netlify_reference(ui):
+    project = ui.entry("Project ID de Infisical (UUID)")
+    if not project:
+        return False
+    environment = ui.entry("Entorno de Infisical (slug, por ejemplo dev)")
+    if not environment:
+        return False
+    reference = {"project_id": project.strip(), "environment": environment.strip()}
+    try:
+        validate_netlify_reference(reference)
+        if not ui.confirm("Configurar Netlify mediante Infisical", [
+                "Consulta NETLIFY_AUTH_TOKEN en la raíz del entorno elegido mediante la Machine Identity existente.",
+                "Solo se conserva la referencia local; no el token. No modifica la sesión nativa ni otros Jobs."]):
+            return False
+        if netlify_command([], reference=reference, verify=True):
+            ui.show("Netlify", ["Acceso mediante Infisical no confirmado. Se conserva la configuración anterior."])
+            return False
+        save_netlify_reference(reference)
+    except (OSError, ValueError):
+        ui.show("Netlify", ["Referencia local inválida o insegura. No se modificó la sesión nativa."])
+        return False
+    ui.show("Netlify", ["Identidad remota verificada mediante Infisical.",
+                        "Usa project-os-v3 netlify para ejecutar con esta referencia."])
+    return True
+
+
+def disconnect_netlify_reference(ui):
+    if not ui.confirm("Retirar referencia Infisical de Netlify", [
+            "Elimina solo la referencia local. No elimina el secreto, no revoca el token ni cierra sesiones nativas."]):
+        return False
+    try:
+        path = private_netlify_reference()
+        if path is not None:
+            path.unlink()
+    except (OSError, ValueError):
+        ui.show("Netlify", ["No se confirmó la retirada de la referencia."])
+        return False
+    return True
 
 
 def infisical_user_verified(run):
@@ -1053,6 +1243,8 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
         login = list(provider["login"])
         if edit and name == "Firebase":
             login.append("--reauth")
+        if edit and name == "Netlify":
+            login.append("--new")
         if edit and run([*(login[:3] if name == "GitHub CLI" else login), "--help"])[0]:
             ui.show(name, ["La versión instalada no confirma el flujo de reconexión."])
             return False

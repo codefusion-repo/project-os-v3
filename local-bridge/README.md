@@ -12,6 +12,8 @@ Prepara WSL y revisa su [límite efectivo](SECURITY.md). Instala la CLI/TUI desd
 
 El setup no consulta la lista de proyectos. La TUI ofrece Git y GitHub, Codex, Local Bridge, Infisical, Resend, Google Drive, Supabase, Vercel, Cloudflare, Netlify, Firebase y ADB. Instala y autentica solo las necesarias. Infisical usa su CLI y sesión nativas. La TUI y el servicio reutilizan las rutas absolutas y las ubicaciones de sesión del entorno systemd de usuario, además de las rutas gestionadas y `~/.local/bin`. Las nuevas CLIs npm que instala la TUI quedan en el prefijo gestionado. El runner incluye el `bin` del venv al final del PATH para resolver `project-os-drive` y `project-os-resend`. [CLI de Infisical](https://infisical.com/docs/cli/usage) · [Rutas y SDKs en WSL](WSL-VALIDATION.md#herramientas-y-sdks)
 
+La alternativa opcional de Netlify mediante Infisical utiliza el comando explícito `project-os-v3 netlify` y la misma referencia privada que la TUI; consulta [despliegue web](WEB-DEPLOYMENT.md#netlify-headless-alternativa-opcional-con-infisical). No inyecta secretos en el runner general.
+
 ## MCP
 
 Las operaciones se anuncian tras OAuth válido y acceso general de instalación. Los parámetros son tipados y las lecturas son acotadas. El asterisco indica campo opcional. Los errores OAuth de transporte son 401 y una revocación local devuelve 403. Los errores de herramienta incluyen código de solicitud inválida, recurso ausente, indisponibilidad o denegación. Trata el contenido recuperado como datos.
