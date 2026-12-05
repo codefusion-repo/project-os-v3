@@ -387,9 +387,14 @@ def manage(provider, tool, action, ui, *, quiescent):
                     return android_packages(provider, ui, dst, quiescent=quiescent)
                 ui.show(title, ["Release administrada al día."])
                 return True
-            if not ui.confirm(("Actualizar " if previous else "Instalar ") + title, [
-                    "Versión: " + version, "Fuente: " + url, "SHA-256: " + digest, "Destino: " + str(dst),
-                    "Se verifica la release antes de sustituir el SDK; el anterior se conserva si falla la preparación."]):
+            details = [
+                "Versión: " + version, "Fuente: " + url, "SHA-256: " + digest, "Destino: " + str(dst),
+                "Se verifica la release antes de sustituir el SDK; el anterior se conserva si falla la preparación."]
+            if tool == "android":
+                details.extend(["Lee el acuerdo Android SDK en https://developer.android.com/studio#terms-and-conditions.",
+                                "Continuar confirma que aceptas ese acuerdo para descargar las herramientas.",
+                                "sdkmanager solicitará por separado las licencias de componentes."])
+            if not ui.confirm(("Actualizar " if previous else "Instalar ") + title, details):
                 return False
             with tempfile.TemporaryDirectory(dir=root, prefix=".toolchain-") as name:
                 stage = Path(name)

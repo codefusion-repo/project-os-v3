@@ -32,7 +32,8 @@ class ReleaseTests(unittest.TestCase):
                                        "checksum": "d" * 64}}, "version": {"semver": "17.0.21.1+2"}}]
         with patch.object(sdk, "metadata", return_value=json.dumps(jdk).encode()):
             self.assertEqual(sdk.release("jdk", "x86_64")[2], "d" * 64)
-            jdk[0]["binary"]["package"]["link"] = "https://github.com/other/release"
+        jdk[0]["binary"]["package"]["link"] = "https://github.com/other/release"
+        with patch.object(sdk, "metadata", return_value=json.dumps(jdk).encode()):
             with self.assertRaises(ValueError):
                 sdk.release("jdk", "x86_64")
         with patch.object(sdk, "metadata", return_value=json.dumps(
@@ -89,7 +90,7 @@ class LifecycleTests(unittest.TestCase):
 
     def stage(self, provider, ui, tool, stage, version, url, digest, folder):
         source = stage / "sdk"
-        source.mkdir()
+        source.mkdir(mode=0o700)
         (source / "version").write_text(version)
         if tool == "android":
             (source / "cmdline-tools/latest").mkdir(parents=True)
