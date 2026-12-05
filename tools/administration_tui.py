@@ -437,12 +437,19 @@ class Administration:
         cmd = [str(python), "-I", "-m", "project_os_bridge." + module]
         while True:
             rc, output = self.providers.probe([*cmd, "status"])
+            result = {} if rc else json.loads(output)
             state = "Estado local sin confirmar" if rc else (
-                "Sesión guardada" if json.loads(output)["configured"] else "Sin configurar")
-            choice = self.ui.menu(name, [("configure", "Configurar — Preparar sesión nativa"),
-                ("repair", "Reconectar — Autenticar nuevamente"), ("verify", "Verificar — Comprobar sesión"),
-                ("disconnect", "Desconectar — Retirar sesión local"), ("back", "Volver")],
-                descriptions=[state_row("Estado local", state), *self.providers.PROVIDER_GUIDANCE[name]])
+                "Sesión guardada" if result["configured"] else "Sin configurar")
+            notices = result.get("notifications", {})
+            options = [("configure", "Configurar — Preparar sesión nativa"),
+                ("repair", "Reconectar — Autenticar nuevamente"), ("verify", "Verificar — Comprobar sesión")]
+            descriptions = [state_row("Estado local", state), *self.providers.PROVIDER_GUIDANCE[name]]
+            if name == "Resend":
+                options.append(("notifications", "Notificaciones — Destinatario y preferencias globales"))
+                descriptions.extend(["Avisos de Jobs: " + ("Activos" if notices.get("jobs") else "No activos"),
+                                     "Avisos de mantenimiento: " + ("Activos" if notices.get("maintenance") else "No activos")])
+            options.extend([("disconnect", "Desconectar — Retirar sesión local"), ("back", "Volver")])
+            choice = self.ui.menu(name, options, descriptions=descriptions)
             if choice in (None, "back"):
                 return
             if choice == "disconnect" and not self.ui.confirm("Desconectar " + name, [
@@ -450,6 +457,9 @@ class Administration:
                 continue
             if choice == "configure" and state == "Sesión guardada":
                 self.ui.show(name, ["La sesión ya está guardada. Usa Verificar o Reconectar."])
+                continue
+            if choice == "notifications" and state != "Sesión guardada":
+                self.ui.show(name, ["Configura primero la sesión nativa de Resend."])
                 continue
             extra = []
             if choice == "repair":
