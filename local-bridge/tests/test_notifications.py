@@ -403,7 +403,7 @@ class NotificationTests(unittest.TestCase):
             self.assertIn("second.apk", payload[part])
             self.assertEqual(payload[part].count("https://drive.google.com/drive/folders/folder"), 1)
             self.assertNotIn("drive.google.com/file/d/", payload[part])
-            self.assertIn("SHA-256 (Drive verified)", payload[part])
+            self.assertIn("SHA-256 (verified at delivery)", payload[part])
             self.assertIn("Unverified", payload[part])
         self.assertIn('href="https://drive.google.com/drive/folders/folder"', payload["html"])
         self.assertEqual(payload["to"], ["recipient@example.test"])
@@ -423,6 +423,25 @@ class NotificationTests(unittest.TestCase):
         self.assertNotIn("<script>", payload["html"])
         self.assertNotIn("private</script>", payload["text"])
         self.assertIn("Private artifact", payload["text"])
+
+    def test_folder_only_notice_has_no_integrity_claim(self):
+        from project_os_bridge.drive_delivery import record_folder
+        self.enable()
+        ident = self.terminal("SUCCEEDED")
+        path = self.state / "logs" / ident
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with patch.dict(os.environ, {"PROJECT_OS_JOB_EVIDENCE": str(path)}):
+            self.assertTrue(record_folder("folder", resend.preferences(self.path)))
+        with patch("project_os_bridge.drive_delivery.DrivePublisher", side_effect=AssertionError("No Drive client")):
+            self.poll()
+            self.poll()
+        self.request.assert_called_once()
+        payload = self.request.call_args.kwargs["payload"]
+        for part in ("html", "text"):
+            self.assertEqual(payload[part].count("https://drive.google.com/drive/folders/folder"), 1)
+            self.assertNotIn("Verified Drive copy", payload[part])
+            self.assertNotIn("SHA-256", payload[part])
+        self.assertEqual(payload["to"], ["recipient@example.test"])
 
     def test_delivery_renderer_distinct_private_folders(self):
         record = {"file_id": "file", "folder": "folder-one", "name": "one.apk",

@@ -233,7 +233,7 @@ def email_body(kind, ident, state, ended, *, metadata=None, include_label=False)
     """Shared HTML/plain renderer, adapted from the MVP's email_body only.
 
     Metadata is a selected durable snapshot, not commands, logs or raw provider
-    output. Only revalidated private Drive locators; no arbitrary URLs or remote assets.
+    output. Only authorized recorded Drive locators; no arbitrary URLs or remote assets.
     """
     metadata = metadata or {}
     operation = "Terminal Job" if kind == "jobs" else {
@@ -278,22 +278,26 @@ def email_body(kind, ident, state, ended, *, metadata=None, include_label=False)
                 add("SHA-256 (registered)", artifact["sha256"])
         if metadata.get("apks"):
             add("APK delivery", "Private delivery / recipient receipt not established by Job record")
-        for item in metadata.get("deliveries", [])[:5] if state == "SUCCEEDED" else []:
+        for item in metadata.get("deliveries", []) if state == "SUCCEEDED" else []:
+            if (not isinstance(item.get("folder"), str)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", item["folder"])):
+                continue
+            url = "https://drive.google.com/drive/folders/" + item["folder"]
+            if set(item) == {"folder"}:
+                links[url] = "Open Google Drive folder"
+                continue
             if (not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", item["file_id"])
-                    or not isinstance(item.get("folder"), str)
-                    or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", item["folder"])
                     or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
                     or type(item["size"]) is not int or item["size"] <= 0):
                 continue
             name = safe_label(item["name"]) or "Private artifact"
-            url = "https://drive.google.com/drive/folders/" + item["folder"]
-            add("Private Drive copy", name)
+            add("Verified Drive copy (recorded)", name)
             add("Size (bytes)", item["size"])
-            add("SHA-256 (Drive verified)", item["sha256"])
+            add("SHA-256 (verified at delivery)", item["sha256"])
             links[url] = "Open Google Drive folder"
         if links:
-            operation = "Private artifact delivery"
-            add("Recipient receipt", "Unverified — open the folder with the authorized Drive account")
+            operation = "Artifact delivery"
+            add("Recipient receipt", "Unverified — use your authorized Drive account")
         note = ("Recorded terminal outcome. Successful execution does not establish "
                 "a verified deployment, review, merge, artifact availability or recipient delivery. "
                 "Consult private Project OS evidence.")
