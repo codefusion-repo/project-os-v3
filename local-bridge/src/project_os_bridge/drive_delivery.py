@@ -1,5 +1,6 @@
 """Native Drive folders, verified copies and optional Job notification evidence."""
 import hashlib
+import fcntl
 import json
 import logging
 import os
@@ -148,14 +149,28 @@ class DrivePublisher:
     def project_folder(self, project):
         """Optional organization by explicit name, independent of Git/registry."""
         valid_name(project)
-        root = self.find_folder("Project-OS")
-        if root is None:
-            root = self.create_folder(self.reserve(), "Project-OS")["folder_id"]
-        folder = self.find_folder(project, root)
-        if folder is None:
-            folder = self.create_folder(self.reserve(), project, parent=root)["folder_id"]
-        return {"root_id": root, "folder_id": folder,
-                "url": "https://drive.google.com/drive/folders/" + folder}
+        # Serialize native lookup/create across local Jobs and CLI invocations.
+        # No persisted mapping: Drive remains the source of truth.
+        private_dir(self.credential_path.parent)
+        fd = os.open(self.credential_path.with_name("folders.lock"),
+                     os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o077):
+                raise PermissionError("DRIVE_UNSAFE_LOCK")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self._check()
+            root = self.find_folder("Project-OS")
+            if root is None:
+                root = self.create_folder(self.reserve(), "Project-OS")["folder_id"]
+            folder = self.find_folder(project, root)
+            if folder is None:
+                folder = self.create_folder(self.reserve(), project, parent=root)["folder_id"]
+            return {"root_id": root, "folder_id": folder,
+                    "url": "https://drive.google.com/drive/folders/" + folder}
+        finally:
+            os.close(fd)
 
     def reserve(self):
         obj = self._json("GET", API + "/files/generateIds",

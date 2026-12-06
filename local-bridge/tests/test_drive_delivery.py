@@ -1,4 +1,6 @@
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import json
 import os
 from unittest.mock import patch
@@ -154,6 +156,33 @@ class DriveDeliveryTests(unittest.TestCase):
             self.assertEqual(len(self.folder_creates), 2)
         finally:
             client.close()
+
+    def test_project_folder_concurrent_lookup_create(self):
+        first_lookup = threading.Event()
+        second_started = threading.Event()
+        def create(first=False):
+            client = DrivePublisher(self.credential, transport=httpx.MockTransport(self.handle))
+            lookup = client.find_folder
+            if first:
+                def pause(name, parent="root"):
+                    result = lookup(name, parent)
+                    if name == "Project-OS":
+                        first_lookup.set()
+                        self.assertTrue(second_started.wait(5))
+                    return result
+                client.find_folder = pause
+            else:
+                self.assertTrue(first_lookup.wait(5))
+                second_started.set()
+            try:
+                return client.project_folder("demo")
+            finally:
+                client.close()
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(create, True)
+            second = executor.submit(create)
+            self.assertEqual(first.result(timeout=10), second.result(timeout=10))
+        self.assertEqual(len(self.folder_creates), 2)
 
     def test_existing_checksum_mismatch_and_denial(self):
         self.visible = True
