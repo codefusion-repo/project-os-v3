@@ -314,7 +314,7 @@ class Administration:
                    "Supabase": "CLI y acceso nativo a proyectos",
                    "Vercel": "CLI y sesión de despliegue",
                    "Cloudflare": "Wrangler y cuenta de Workers",
-                   "Netlify": "CLI y cuenta de sitios web",
+                   "Netlify": "CLI y autenticación mediante Infisical",
                    "Firebase": "CLI y proyectos Google",
                    "ADB": "Dispositivos y emuladores autorizados"}
         focus = None
@@ -395,7 +395,41 @@ class Administration:
                 return
             module.manage(self.providers, key, action, self.ui, quiescent=self.toolchains_quiescent)
 
+    def netlify(self):
+        provider = self.providers.NATIVE["Netlify"]
+        focus = None
+        while True:
+            installed = self.providers.native_detect(provider)
+            info = [state_row("Herramienta", installed)]
+            if installed == "Instalado":
+                info.append(state_row("Autenticación", self.providers.netlify_status()))
+                info.append("Método · Infisical (Personal Access Token)")
+            else:
+                info.append("Autenticación pendiente de instalar la herramienta.")
+            choice = self.ui.menu("Netlify", [
+                ("configure", "Configurar — Preparar herramienta y autenticación"),
+                ("repair", "Reconectar — Recuperar acceso mediante Infisical"),
+                ("verify", "Verificar — Consultar identidad real"),
+                ("disconnect", "Desconectar — Retirar referencia local"),
+                ("back", "Volver")], descriptions=[*info, *self.providers.PROVIDER_GUIDANCE["Netlify"]], focus=focus)
+            if choice in (None, "back"):
+                return
+            focus = choice
+            if choice == "verify":
+                # Re-enter the loop for a fresh observation, not a saved-state claim.
+                continue
+            if choice == "disconnect":
+                self.providers.disconnect_netlify_reference(self.ui)
+                continue
+            if installed == "Instalado" or self.providers.prepare_native_tool(
+                    "Netlify", provider, self.ui,
+                    run=lambda args: self.providers.probe(args, cwd=self.root),
+                    launch=lambda args: self.providers.execute(args, cwd=self.root), which=shutil.which):
+                self.providers.configure_netlify_reference(self.ui, root=self.root, reconnect=choice == "repair")
+
     def native(self, name):
+        if name == "Netlify":
+            return self.netlify()
         github = name == "Git y GitHub"
         provider = self.providers.NATIVE["GitHub CLI" if github else name]
         native_name = "GitHub CLI" if github else name
@@ -407,21 +441,9 @@ class Administration:
                 options.append(("author", "Editar autor Git — Cambiar identidad de los commits"))
             info = [state_row("Herramienta", installed)]
             if installed == "Instalado":
-                info.append(state_row("Sesión CLI local" if name == "Netlify" else "Estado",
-                                      self.providers.native_session_state(native_name, provider)))
+                info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
                 options += [("verify", "Verificar — Consultar estado y sesión"),
                             ("disconnect", "Desconectar — Retirar sesión local")]
-            if name == "Netlify" and installed == "Instalado":
-                # Native session and optional headless reference are independent.
-                try:
-                    reference = self.providers.read_netlify_reference()
-                    reference_state = "Guardada; requiere Verificar" if reference else "Sin configurar"
-                except (OSError, ValueError):
-                    reference_state = "No verificable"
-                info.append(state_row("Infisical", reference_state))
-                options += [("infisical_configure", "Configurar alternativa Infisical"),
-                            ("infisical_verify", "Verificar acceso mediante Infisical"),
-                            ("infisical_disconnect", "Retirar referencia Infisical")]
             info.extend(self.providers.PROVIDER_GUIDANCE[name])
             choice = self.ui.menu(name, options + [("back", "Volver")], descriptions=info)
             if choice in (None, "back"):
@@ -431,14 +453,6 @@ class Administration:
                                                edit=choice == "repair") and github:
                     self.providers.native_setup("Git", self.providers.NATIVE["Git"], self.ui,
                                                 root=self.root)
-            elif choice == "infisical_configure":
-                self.providers.configure_netlify_reference(self.ui)
-            elif choice == "infisical_verify":
-                ok = self.providers.netlify_command([], verify=True) == 0
-                self.ui.show(name, ["Identidad remota verificada mediante Infisical." if ok else
-                                    "Acceso mediante Infisical no confirmado."])
-            elif choice == "infisical_disconnect":
-                self.providers.disconnect_netlify_reference(self.ui)
             elif choice == "author":
                 self.providers.native_setup("Git", self.providers.NATIVE["Git"], self.ui, root=self.root, edit=True)
             elif choice == "verify":
