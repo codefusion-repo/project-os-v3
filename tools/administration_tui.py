@@ -314,7 +314,7 @@ class Administration:
                    "Supabase": "CLI y acceso nativo a proyectos",
                    "Vercel": "CLI y sesión de despliegue",
                    "Cloudflare": "Wrangler y cuenta de Workers",
-                   "Netlify": "CLI y cuenta de sitios web",
+                   "Netlify": "CLI y autenticación mediante Infisical",
                    "Firebase": "CLI y proyectos Google",
                    "ADB": "Dispositivos y emuladores autorizados"}
         focus = None
@@ -402,17 +402,15 @@ class Administration:
             installed = self.providers.native_detect(provider)
             info = [state_row("Herramienta", installed)]
             if installed == "Instalado":
-                state, infisical_ok, native_ok = self.providers.netlify_status()
-                info += [state_row("Netlify headless", "Identidad verificada" if infisical_ok else "No verificado"),
-                         state_row("Infisical (referencia)", state),
-                         state_row("Sesión CLI local", "Sesión verificada" if native_ok else "No verificado")]
+                info.append(state_row("Autenticación", self.providers.netlify_status()))
+                info.append("Método · Infisical (Personal Access Token)")
             else:
                 info.append("Autenticación pendiente de instalar la herramienta.")
             choice = self.ui.menu("Netlify", [
                 ("configure", "Configurar — Preparar herramienta y autenticación"),
-                ("repair", "Reconectar — Reparar credencial o cambiar método"),
+                ("repair", "Reconectar — Recuperar acceso mediante Infisical"),
                 ("verify", "Verificar — Consultar identidad real"),
-                ("disconnect", "Desconectar — Retirar método elegido"),
+                ("disconnect", "Desconectar — Retirar referencia local"),
                 ("back", "Volver")], descriptions=[*info, *self.providers.PROVIDER_GUIDANCE["Netlify"]], focus=focus)
             if choice in (None, "back"):
                 return
@@ -421,25 +419,13 @@ class Administration:
                 # Re-enter the loop for a fresh observation, not a saved-state claim.
                 continue
             if choice == "disconnect":
-                method = self.ui.menu("Desconectar Netlify", [
-                    ("infisical", "Infisical — Retirar solo la referencia local"),
-                    ("native", "CLI nativa — Cerrar sesión local"), ("back", "Volver")])
-                if method == "infisical":
-                    self.providers.disconnect_netlify_reference(self.ui)
-                elif method == "native":
-                    self.providers.native_disconnect("Netlify", provider, self.ui, root=self.root)
+                self.providers.disconnect_netlify_reference(self.ui)
                 continue
-            method = self.ui.menu("Autenticación Netlify", [
-                ("infisical", "Infisical — Personal Access Token para terminal y Bridge"),
-                ("native", "CLI nativa — Usar sesión oficial existente o iniciar sesión"),
-                ("back", "Volver")])
-            if method == "infisical":
-                if self.providers.prepare_native_tool("Netlify", provider, self.ui,
-                        run=lambda args: self.providers.probe(args, cwd=self.root),
-                        launch=lambda args: self.providers.execute(args, cwd=self.root), which=shutil.which):
-                    self.providers.configure_netlify_reference(self.ui, root=self.root, reconnect=choice == "repair")
-            elif method == "native":
-                self.providers.native_setup("Netlify", provider, self.ui, root=self.root, edit=choice == "repair")
+            if installed == "Instalado" or self.providers.prepare_native_tool(
+                    "Netlify", provider, self.ui,
+                    run=lambda args: self.providers.probe(args, cwd=self.root),
+                    launch=lambda args: self.providers.execute(args, cwd=self.root), which=shutil.which):
+                self.providers.configure_netlify_reference(self.ui, root=self.root, reconnect=choice == "repair")
 
     def native(self, name):
         if name == "Netlify":
