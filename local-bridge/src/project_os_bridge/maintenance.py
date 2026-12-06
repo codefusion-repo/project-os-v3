@@ -769,7 +769,8 @@ class Maintenance:
             with diagnostic_step("rollback_identity"):
                 if os.path.lexists(self.venv.parent / ".venv-install.rollback"):
                     tx = self.rollback_tx()
-                    if tx["sha"] == target:
+                    if tx["sha"] == target and (tx["phase"] != "restored"
+                                                 or tx["candidate_identity"] is None):
                         raise ValueError("Retained transaction for target; reconcile locally")
         else:
             # Do not fetch or choose an arbitrary historical revision. The
@@ -1001,6 +1002,9 @@ class Maintenance:
                 self.coordinator(head, "restore", *request_arg)
                 if (private_bytes(primary, 4 * 1024 * 1024) if primary.exists() else None) != before:
                     raise RuntimeError("Primary audit changed during restore")
+                # Free the active rollback slot before starting the older
+                # runtime. Its update preflight need not know the new protocol.
+                self.coordinator(head, "archive", *request_arg, "--rollback-sha", head)
             if receipt(self.venv) != {"sha": req["target_sha"], "wheel_sha256": req["wheel_sha256"]}:
                 raise RuntimeError("Installation receipt mismatch")
             self.coordinator(head, "release", *request_arg)

@@ -431,7 +431,7 @@ class MaintenanceTests(unittest.TestCase):
                 self.assertFalse(service.enabled())
                 if revoke_during:
                     self.assertFalse((service.state / m.FLAGS[0]).exists())
-                    self.assertEqual(events, ["stop", "fence", "restore", "release"])
+                    self.assertEqual(events, ["stop", "fence", "restore", "archive", "release"])
                 else:
                     self.assertEqual(events[-1], fail)
             with self.assertRaises(ValueError):
@@ -440,7 +440,7 @@ class MaintenanceTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(status["state"], "SUCCEEDED")
             self.assertEqual(status["readiness_basis"], "local_tls_and_anonymous_401")
-            self.assertEqual(events, ["stop", "fence", "restore", "release", "start", "readiness"]
+            self.assertEqual(events, ["stop", "fence", "restore", "archive", "release", "start", "readiness"]
                              if rollback else ["stop", "fast-forward", "fence", "upgrade",
                                                "release", "start", "readiness"])
             self.assertEqual(m.receipt(service.venv), PREVIOUS if rollback else TARGET)
