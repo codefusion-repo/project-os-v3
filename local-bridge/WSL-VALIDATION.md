@@ -69,7 +69,7 @@ Entorno y diagnóstico presenta observaciones locales de WSL, herramientas, serv
 
 ### Aceptación visual de la TUI
 
-Reabre `project-os-v3` después de actualizar. Comprueba el menú principal: encabezado, estado del Bridge, conexión observada, descripciones por acción, color de selección y separadores. Recorre Integraciones, diagnóstico, Job Monitor, actualización y formularios. Confirma navegación y lectura de alcance también en un terminal estrecho, con acciones contextualizadas y sin permisos paralelos. La prueba PTY verifica contenido y SGR del render real; el aspecto de Windows Terminal depende de su paleta y tamaño y requiere aceptación visual local.
+Para validar cambios visuales, reabre `project-os-v3` después de actualizar. Comprueba el menú principal: encabezado, estado del Bridge, conexión observada, descripciones por acción, color de selección y separadores. Recorre Integraciones, diagnóstico, Job Monitor, actualización y formularios. Confirma navegación y lectura de alcance también en un terminal estrecho, con acciones contextualizadas y sin permisos paralelos. La prueba PTY verifica contenido y SGR del render real; el aspecto de Windows Terminal depende de su paleta y tamaño y requiere aceptación visual local.
 
 ### Proyectos opcionales
 

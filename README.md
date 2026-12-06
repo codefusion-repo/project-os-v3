@@ -16,8 +16,12 @@ Usa Ubuntu WSL2 dedicado con systemd, Git, Python 3.12 con venv y un usuario no 
 git clone --branch main https://github.com/codefusion-repo/project-os-v3.git
 cd project-os-v3
 git rev-parse HEAD
-# Después de comprobar la revisión y los checks del SHA mostrado:
-REVIEWED_SHA=$(git rev-parse HEAD)
+```
+
+Comprueba la revisión y los checks de ese SHA en GitHub. Introduce exactamente el SHA aprobado (40 caracteres) en el siguiente paso; no sustituyas un SHA revisado por otro más nuevo sin verificarlo.
+
+```sh
+REVIEWED_SHA=SHA_COMPLETO_REVISADO
 ./install.sh "$REVIEWED_SHA"
 project-os-v3
 ```
