@@ -240,7 +240,7 @@ def email_body(kind, ident, state, ended, *, metadata=None, include_label=False)
         "update": "Installation update", "rollback": "Installation rollback"
     }.get(metadata.get("action"), "Maintenance")
     details = []
-    links = []
+    links = {}
     def add(key, value):
         if value is not None:
             details.append((key, str(value)))
@@ -280,18 +280,20 @@ def email_body(kind, ident, state, ended, *, metadata=None, include_label=False)
             add("APK delivery", "Private delivery / recipient receipt not established by Job record")
         for item in metadata.get("deliveries", [])[:5] if state == "SUCCEEDED" else []:
             if (not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", item["file_id"])
+                    or not isinstance(item.get("folder"), str)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", item["folder"])
                     or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
                     or type(item["size"]) is not int or item["size"] <= 0):
                 continue
             name = safe_label(item["name"]) or "Private artifact"
-            url = "https://drive.google.com/file/d/" + item["file_id"] + "/view"
+            url = "https://drive.google.com/drive/folders/" + item["folder"]
             add("Private Drive copy", name)
             add("Size (bytes)", item["size"])
             add("SHA-256 (Drive verified)", item["sha256"])
-            links.append((name, url))
+            links[url] = "Open Google Drive folder"
         if links:
             operation = "Private artifact delivery"
-            add("Recipient receipt", "Unverified — sign in to the authorized Drive account")
+            add("Recipient receipt", "Unverified — open the folder with the authorized Drive account")
         note = ("Recorded terminal outcome. Successful execution does not establish "
                 "a verified deployment, review, merge, artifact availability or recipient delivery. "
                 "Consult private Project OS evidence.")
@@ -318,8 +320,8 @@ def email_body(kind, ident, state, ended, *, metadata=None, include_label=False)
                    for k,v in details)
     buttons = "".join('<p style="margin:16px 0"><a style="display:inline-block;background:#047857;'
                       'color:#ffffff;padding:12px 16px;border-radius:8px;text-decoration:none" href="'
-                      + html.escape(url, quote=True) + '">Download ' + html.escape(name)
-                      + '</a></p>' for name,url in links)
+                      + html.escape(url, quote=True) + '">' + html.escape(name)
+                      + '</a></p>' for url,name in links.items())
     body = ('<!doctype html><html lang="en"><body style="margin:0;background:#f1f5f9;'
             'font-family:Arial,sans-serif;color:#0f172a"><table role="presentation" width="100%" '
             'style="padding:24px 12px"><tr><td align="center"><table role="presentation" '
@@ -334,7 +336,7 @@ def email_body(kind, ident, state, ended, *, metadata=None, include_label=False)
     return {"subject":"Project OS | " + state + " | " + operation,
             "html":body,"text":"Project OS — " + state + " | " + operation + "\n"
             + "\n".join(k + ": " + v for k,v in details)
-            + "".join("\nDownload " + name + ": " + url for name,url in links) + "\n\n" + note}
+            + "".join("\n" + name + ": " + url for url,name in links.items()) + "\n\n" + note}
 
 
 def notify_event(root, kind, ident, state, ended, *, path=None, metadata=None):
