@@ -33,6 +33,7 @@ class DriveDeliveryTests(unittest.TestCase):
         self.folders = {"root-id": {"id": "root-id", "name": "My Drive", "parents": []}}
         self.folder_creates = []
         self.reservations = 0
+        self.root_metadata_reads = 0
         self.checksum = SHA
         self.media_reads = 0
 
@@ -55,10 +56,11 @@ class DriveDeliveryTests(unittest.TestCase):
         if path.endswith("/files") and req.method == "POST" and not path.startswith("/upload/"):
             obj = json.loads(req.read())
             self.folder_creates.append(obj)
-            self.folders[obj["id"]] = obj
+            self.folders[obj["id"]] = {"parents": ["root-id"], **obj}
             return httpx.Response(200, json={"id": obj["id"]})
         if path.endswith("/files/root"):
-            return httpx.Response(200, json={"id": "root-id"})
+            self.root_metadata_reads += 1
+            return httpx.Response(404)
         if "/files/" in path and path.rsplit("/",1)[-1] in self.folders:
             obj = self.folders[path.rsplit("/",1)[-1]]
             return httpx.Response(200, json={**obj, "mimeType": FOLDER_MIME, "trashed": False})
@@ -153,6 +155,26 @@ class DriveDeliveryTests(unittest.TestCase):
             self.folders["duplicate"] = {**self.folders[first["folder_id"]], "id": "duplicate"}
             with self.assertRaisesRegex(DriveDeliveryError, "DRIVE_FOLDER_AMBIGUOUS"):
                 client.project_folder("demo")
+            self.assertEqual(len(self.folder_creates), 2)
+        finally:
+            client.close()
+
+    def test_root_creation_with_unavailable_root_metadata(self):
+        client = DrivePublisher(self.credential, transport=httpx.MockTransport(self.handle))
+        try:
+            with self.assertRaisesRegex(DriveDeliveryError, "DRIVE_HTTP_404"):
+                client._file("root", "id")
+            self.root_metadata_reads = 0
+            result = client.project_folder("demo")
+            self.assertNotIn("parents", self.folder_creates[0])
+            self.assertEqual(self.folder_creates[1]["parents"], [result["root_id"]])
+            self.assertEqual(client.create_folder(result["root_id"], "Project-OS"),
+                             {"folder_id": result["root_id"]})
+            self.assertEqual(client.project_folder("demo"), result)
+            self.assertEqual(self.root_metadata_reads, 0)
+            self.assertEqual(len(self.folder_creates), 2)
+            with self.assertRaisesRegex(DriveDeliveryError, "DRIVE_FOLDER_IDENTITY_MISMATCH"):
+                client.create_folder(result["folder_id"], "demo")
             self.assertEqual(len(self.folder_creates), 2)
         finally:
             client.close()

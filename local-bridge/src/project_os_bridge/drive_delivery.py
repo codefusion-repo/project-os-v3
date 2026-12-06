@@ -183,18 +183,28 @@ class DrivePublisher:
     def create_folder(self, file_id, name, *, parent="root"):
         file_id, parent = drive_id(file_id), drive_id(parent)
         valid_name(name)
-        if parent == "root":
-            parent = drive_id(self._file("root", "id")["id"])
         try:
             info = self.require_folder(file_id)
         except DriveDeliveryError as exc:
             if str(exc) != "DRIVE_HTTP_404":
                 raise
+            metadata = {"id": file_id, "name": name, "mimeType": FOLDER_MIME}
+            # With drive.file, root metadata may be inaccessible. Omitting
+            # parents creates directly in My Drive; explicit children use IDs.
+            if parent != "root":
+                metadata["parents"] = [parent]
             self._json("POST", API + "/files", expected=(200, 201), params={"fields": "id"},
-                       json={"id": file_id, "name": name, "mimeType": FOLDER_MIME,
-                             "parents": [parent]})
+                       json=metadata)
             info = self.require_folder(file_id)
-        if info.get("name") != name or info.get("parents") != [parent]:
+        if info.get("name") != name:
+            raise DriveDeliveryError("DRIVE_FOLDER_IDENTITY_MISMATCH")
+        # Resolve root membership through the same native child query used
+        # for reuse; never fetch metadata of the root itself.
+        if parent == "root":
+            matches_parent = self.find_folder(name, parent) == file_id
+        else:
+            matches_parent = info.get("parents") == [parent]
+        if not matches_parent:
             raise DriveDeliveryError("DRIVE_FOLDER_IDENTITY_MISMATCH")
         return {"folder_id": file_id}
 
