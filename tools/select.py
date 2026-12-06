@@ -958,7 +958,7 @@ def main(argv=None):
     parser.add_argument('--output-dir', help='carpeta de salida explícita')
     parser.add_argument('--prototype', action='store_true', help='implement + rapid-prototype')
     parser.add_argument('--providers', choices=('terminal', 'chatgpt', 'both'), help='guía de configuración y comprobación de proveedores con consentimiento')
-    parser.epilog = 'Netlify opcional mediante Infisical: project-os-v3 netlify --verify | <comando nativo>'
+    parser.epilog = 'Netlify mediante Infisical: project-os-v3 netlify --verify | <comando nativo>'
     args = parser.parse_args(argv)
     try:
         if args.providers:

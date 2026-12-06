@@ -63,7 +63,7 @@ class Providers(unittest.TestCase):
                 setup.drive_import_directory(home)
 
     def test_existing_sessions_are_reused_in_common_flow(self):
-        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase", "Infisical"):
+        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Cloudflare", "Firebase", "Infisical"):
             provider = setup.NATIVE[name]
             ui = RecordingUI()
             if name == "Infisical":
@@ -87,12 +87,14 @@ class Providers(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual((provider["tool"], provider["package"], provider["node_min"]),
                                  (tool, package, minimum))
-                self.assertEqual(provider["verify"], {"Cloudflare": ("wrangler", "whoami", "--json"),
-                    "Netlify": ("netlify", "api", "getCurrentUser"),
-                    "Firebase": ("firebase", "projects:list", "--non-interactive")}[name])
                 self.assertEqual(setup.native_detect(provider, which=lambda _: None), "Ausente")
-                self.assertFalse(setup.native_verify(name, provider, RecordingUI(), root=ROOT,
-                                                     run=lambda _: (1, "private output")))
+                if name == "Netlify":
+                    self.assertFalse({"verify", "login", "logout"} & provider.keys())
+                else:
+                    self.assertEqual(provider["verify"], {"Cloudflare": ("wrangler", "whoami", "--json"),
+                        "Firebase": ("firebase", "projects:list", "--non-interactive")}[name])
+                    self.assertFalse(setup.native_verify(name, provider, RecordingUI(), root=ROOT,
+                                                         run=lambda _: (1, "private output")))
         for name, version in (("Cloudflare", "v22.11.0"), ("Netlify", "v22.12.0"), ("Firebase", "v18.20.0")):
             with self.subTest(name=name), patch.object(setup, "install_release", return_value=False) as install:
                 self.assertFalse(setup.install_npm_provider(setup.NATIVE[name], RecordingUI(),
@@ -187,22 +189,27 @@ class Providers(unittest.TestCase):
         admin = tui.Administration(selector, setup, ui=ui)
         with patch.object(setup, "native_detect", return_value="Instalado"), \
                 patch.object(setup, "netlify_status", side_effect=[
-                    ("No verificado", False, False), ("Identidad verificada", True, False)]) as verify:
+                    "No verificado", "Identidad verificada"]) as verify:
             admin.native("Netlify")
         self.assertEqual(verify.call_count, 2)
         self.assertEqual([key for key, _ in ui.menu.call_args.args[1]],
                          ["configure", "repair", "verify", "disconnect", "back"])
-        self.assertIn("× Netlify headless · No verificado", ui.menu.call_args_list[0].kwargs["descriptions"])
-        self.assertIn("✓ Netlify headless · Identidad verificada", ui.menu.call_args.kwargs["descriptions"])
-        self.assertIn("✓ Infisical (referencia) · Identidad verificada", ui.menu.call_args.kwargs["descriptions"])
+        self.assertIn("× Autenticación · No verificado", ui.menu.call_args_list[0].kwargs["descriptions"])
+        self.assertIn("✓ Autenticación · Identidad verificada", ui.menu.call_args.kwargs["descriptions"])
+        self.assertIn("Método · Infisical (Personal Access Token)", ui.menu.call_args.kwargs["descriptions"])
+        self.assertFalse(any("Sesión CLI" in row for row in ui.menu.call_args.kwargs["descriptions"]))
 
     def test_netlify_status_requires_real_verification(self):
         reference = {"project_id": "11111111-2222-3333-4444-555555555555", "environment": "dev"}
         with patch.object(setup, "read_netlify_reference", return_value=reference), \
-                patch.object(setup, "native_session_state", return_value="Sesión no confirmada"), \
+                patch.object(setup, "native_session_state", side_effect=AssertionError("External sessions are not managed")), \
                 patch.object(setup, "netlify_command", side_effect=[0, 1]):
-            self.assertEqual(setup.netlify_status(), ("Identidad verificada", True, False))
-            self.assertEqual(setup.netlify_status(), ("No verificado", False, False))
+            self.assertEqual(setup.netlify_status(), "Identidad verificada")
+            self.assertEqual(setup.netlify_status(), "No verificado")
+        with patch.object(setup, "read_netlify_reference", return_value=None), \
+                patch.object(setup, "netlify_command") as command:
+            self.assertEqual(setup.netlify_status(), "Sin configurar")
+        command.assert_not_called()
 
     def test_netlify_reuses_verified_existing_reference_without_prompt(self):
         ui = Mock()
@@ -292,12 +299,22 @@ class Providers(unittest.TestCase):
         configure.assert_not_called()
         ui.confirm.assert_not_called()
 
-    def test_netlify_native_reconnect_uses_new_login(self):
-        ui = RecordingUI()
-        launch = Mock(return_value=0)
-        self.assertTrue(setup.native_setup("Netlify", setup.NATIVE["Netlify"], ui, root=ROOT,
-                        run=lambda _: (0, ""), which=lambda _: "/usr/bin/netlify", launch=launch, edit=True))
-        launch.assert_called_once_with(["netlify", "login", "--new"])
+    def test_netlify_actions_use_only_infisical_without_native_session_mutations(self):
+        ui = Mock()
+        ui.menu.side_effect = ["configure", "repair", "disconnect", "back"]
+        admin = tui.Administration(selector, setup, ui=ui)
+        with patch.object(setup, "native_detect", return_value="Instalado"), \
+                patch.object(setup, "netlify_status", return_value="Identidad verificada"), \
+                patch.object(setup, "configure_netlify_reference") as configure, \
+                patch.object(setup, "disconnect_netlify_reference") as disconnect, \
+                patch.object(setup, "native_setup") as native_setup, \
+                patch.object(setup, "native_disconnect") as native_disconnect:
+            admin.native("Netlify")
+        self.assertEqual([call.kwargs["reconnect"] for call in configure.call_args_list], [False, True])
+        disconnect.assert_called_once_with(ui)
+        native_setup.assert_not_called()
+        native_disconnect.assert_not_called()
+        self.assertEqual(ui.menu.call_count, 4)
 
     def test_reused_github_session_repairs_only_https_helper_with_consent(self):
         provider = setup.NATIVE["GitHub CLI"]
@@ -324,7 +341,7 @@ class Providers(unittest.TestCase):
             lambda _: "/usr/bin/gh"))
 
     def test_native_disconnect_requires_consent_and_supported_command(self):
-        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase", "Infisical"):
+        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Cloudflare", "Firebase", "Infisical"):
             provider = setup.NATIVE[name]
             launch = Mock(return_value=0)
             with self.subTest(name=name):

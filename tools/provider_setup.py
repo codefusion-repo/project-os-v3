@@ -164,8 +164,7 @@ NATIVE = {
     "Cloudflare": {"tool": "wrangler", "verify": ("wrangler", "whoami", "--json"),
                    "login": ("wrangler", "login"), "logout": ("wrangler", "logout"),
                    "package": "wrangler@4.171.0", "node_min": (22, 12, 0)},
-    "Netlify": {"tool": "netlify", "verify": ("netlify", "api", "getCurrentUser"),
-                "login": ("netlify", "login"), "logout": ("netlify", "logout"),
+    "Netlify": {"tool": "netlify",
                 "package": "netlify-cli@27.23.0", "node_min": (22, 13, 0)},
     "Firebase": {"tool": "firebase", "verify": ("firebase", "projects:list", "--non-interactive"),
                  "login": ("firebase", "login", "--no-localhost"), "logout": ("firebase", "logout"),
@@ -219,7 +218,7 @@ PROVIDER_GUIDANCE = {
         "Autentica Wrangler con la cuenta dedicada; completa OAuth nativo.",
         "Verificar consulta la identidad; comprueba cuenta, Worker y plan antes de desplegar."),
     "Netlify": (
-        "Configurar guía la autenticación headless mediante Infisical o reutiliza una sesión CLI nativa.",
+        "Configura el PAT mediante Infisical. Usa project-os-v3 netlify en terminal y Bridge.",
         "Verificar consulta la identidad real; los sitios, permisos y créditos se comprueban al desplegar."),
     "Firebase": (
         "Completa el login Google de Firebase CLI con la cuenta dedicada.",
@@ -474,7 +473,7 @@ def infisical_machine_login(values, root):
         return False
 
 
-# Optional installation-wide Netlify secret locator, not a project binding or
+# Installation-wide Netlify secret locator, not a project binding or
 # token cache. The existing Universal Auth inputs remain the only machine login.
 def netlify_reference_path():
     return infisical_machine_path().with_name("netlify-infisical.json")
@@ -604,7 +603,7 @@ def netlify_secret(reference):
 
 
 def netlify_command(args, *, reference=None, verify=False):
-    """Explicit opt-in: only the chosen Netlify subprocess receives the secret."""
+    """Only the selected Netlify subprocess receives the managed Infisical secret."""
     try:
         reference = read_netlify_reference() if reference is None else reference
         if reference is None:
@@ -635,19 +634,14 @@ def netlify_command(args, *, reference=None, verify=False):
 
 
 def netlify_status():
-    """Observe each method separately; a locator is not evidence of access."""
+    """Report only the managed Infisical authentication, never external sessions."""
     try:
         reference = read_netlify_reference()
-        reference_state = "Configurado" if reference else "Sin configurar"
     except (OSError, ValueError):
-        reference, reference_state = None, "No verificado"
-    infisical_ok = bool(reference) and netlify_command([], reference=reference, verify=True) == 0
-    if infisical_ok:
-        reference_state = "Identidad verificada"
-    elif reference:
-        reference_state = "No verificado"
-    native_ok = native_session_state("Netlify", NATIVE["Netlify"]) == "Sesión verificada"
-    return reference_state, infisical_ok, native_ok
+        return "No verificado"
+    if reference is None:
+        return "Sin configurar"
+    return "Identidad verificada" if netlify_command([], reference=reference, verify=True) == 0 else "No verificado"
 
 
 def infisical_projects(session):
@@ -776,7 +770,7 @@ def configure_netlify_reference(ui, *, root, reconnect=False):
                                 "INFISICAL_HTTP_401", "INFISICAL_HTTP_403"}:
                 raise
             if not ui.confirm("Conectar Infisical", [
-                    "Netlify headless requiere una Machine Identity con acceso a NETLIFY_AUTH_TOKEN.",
+                    "Netlify requiere una Machine Identity con acceso a NETLIFY_AUTH_TOKEN.",
                     "Si es necesario, reemplaza la Machine Identity local usando Universal Auth.",
                     "No cambia roles ni la sesión de usuario; otras referencias pueden depender de esta identidad."]):
                 return False
@@ -816,10 +810,10 @@ def configure_netlify_reference(ui, *, root, reconnect=False):
             if previous is None:
                 save_netlify_reference(reference)
             if not ui.guide("Completar autenticación Netlify", [
-                    "Genera un Personal Access Token: https://app.netlify.com/user/applications#personal-access-tokens",
+                    "Si falta el PAT o está rechazado, genera uno: https://app.netlify.com/user/applications#personal-access-tokens",
                     "Abre el proyecto en Infisical: " + domain + "/project/" + reference["project_id"] + "/settings",
                     "En Secrets selecciona " + reference["environment"] + " y la raíz /.",
-                    "Guarda el PAT en NETLIFY_AUTH_TOKEN. No lo pegues aquí ni en el chat.",
+                    "Conserva un PAT válido; ante un fallo de conexión, vuelve a verificar sin cambiarlo. Guarda el PAT solo en NETLIFY_AUTH_TOKEN.",
                     "Continuar vuelve a consultar el acceso real; Volver conserva la configuración anterior o pendiente."]):
                 return False
             ok = netlify_command([], reference=reference, verify=True) == 0
@@ -1435,8 +1429,6 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=shuti
         login = list(provider["login"])
         if edit and name == "Firebase":
             login.append("--reauth")
-        if edit and name == "Netlify":
-            login.append("--new")
         if edit and run([*(login[:3] if name == "GitHub CLI" else login), "--help"])[0]:
             ui.show(name, ["La versión instalada no confirma el flujo de reconexión."])
             return False
