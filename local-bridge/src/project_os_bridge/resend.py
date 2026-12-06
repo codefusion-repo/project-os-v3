@@ -233,13 +233,14 @@ def email_body(kind, ident, state, ended, *, metadata=None, include_label=False)
     """Shared HTML/plain renderer, adapted from the MVP's email_body only.
 
     Metadata is a selected durable snapshot, not commands, logs or raw provider
-    output. No remote assets, links, or inferred delivery/deployment claims.
+    output. Only authorized recorded Drive locators; no arbitrary URLs or remote assets.
     """
     metadata = metadata or {}
     operation = "Terminal Job" if kind == "jobs" else {
         "update": "Installation update", "rollback": "Installation rollback"
     }.get(metadata.get("action"), "Maintenance")
     details = []
+    links = {}
     def add(key, value):
         if value is not None:
             details.append((key, str(value)))
@@ -277,6 +278,26 @@ def email_body(kind, ident, state, ended, *, metadata=None, include_label=False)
                 add("SHA-256 (registered)", artifact["sha256"])
         if metadata.get("apks"):
             add("APK delivery", "Private delivery / recipient receipt not established by Job record")
+        for item in metadata.get("deliveries", []) if state == "SUCCEEDED" else []:
+            if (not isinstance(item.get("folder"), str)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", item["folder"])):
+                continue
+            url = "https://drive.google.com/drive/folders/" + item["folder"]
+            if set(item) == {"folder"}:
+                links[url] = "Open Google Drive folder"
+                continue
+            if (not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", item["file_id"])
+                    or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
+                    or type(item["size"]) is not int or item["size"] <= 0):
+                continue
+            name = safe_label(item["name"]) or "Private artifact"
+            add("Verified Drive copy (recorded)", name)
+            add("Size (bytes)", item["size"])
+            add("SHA-256 (verified at delivery)", item["sha256"])
+            links[url] = "Open Google Drive folder"
+        if links:
+            operation = "Artifact delivery"
+            add("Recipient receipt", "Unverified — use your authorized Drive account")
         note = ("Recorded terminal outcome. Successful execution does not establish "
                 "a verified deployment, review, merge, artifact availability or recipient delivery. "
                 "Consult private Project OS evidence.")
@@ -301,6 +322,10 @@ def email_body(kind, ident, state, ended, *, metadata=None, include_label=False)
                    + html.escape(k) + '</td></tr><tr><td style="padding:0 0 12px;'
                    'color:#0f172a;word-break:break-word;overflow-wrap:anywhere">' + html.escape(v) + '</td></tr>'
                    for k,v in details)
+    buttons = "".join('<p style="margin:16px 0"><a style="display:inline-block;background:#047857;'
+                      'color:#ffffff;padding:12px 16px;border-radius:8px;text-decoration:none" href="'
+                      + html.escape(url, quote=True) + '">' + html.escape(name)
+                      + '</a></p>' for url,name in links.items())
     body = ('<!doctype html><html lang="en"><body style="margin:0;background:#f1f5f9;'
             'font-family:Arial,sans-serif;color:#0f172a"><table role="presentation" width="100%" '
             'style="padding:24px 12px"><tr><td align="center"><table role="presentation" '
@@ -309,12 +334,13 @@ def email_body(kind, ident, state, ended, *, metadata=None, include_label=False)
             '<p style="font-size:12px;font-weight:bold;letter-spacing:2px;color:#475569">PROJECT OS</p>'
             '<span style="font-weight:bold;color:' + COLORS[state] + '">' + html.escape(state)
             + '</span><h1 style="font-size:24px;line-height:1.3">' + html.escape(operation)
-            + '</h1><table role="presentation" width="100%">' + rows + '</table><hr style="border:0;'
+            + '</h1><table role="presentation" width="100%">' + rows + '</table>' + buttons + '<hr style="border:0;'
             'border-top:1px solid #e2e8f0"><p style="font-size:13px;line-height:1.6;color:#475569">'
             + html.escape(note) + '</p></td></tr></table></td></tr></table></body></html>')
     return {"subject":"Project OS | " + state + " | " + operation,
             "html":body,"text":"Project OS — " + state + " | " + operation + "\n"
-            + "\n".join(k + ": " + v for k,v in details) + "\n\n" + note}
+            + "\n".join(k + ": " + v for k,v in details)
+            + "".join("\n" + name + ": " + url for url,name in links.items()) + "\n\n" + note}
 
 
 def notify_event(root, kind, ident, state, ended, *, path=None, metadata=None):
@@ -341,6 +367,10 @@ def notify_event(root, kind, ident, state, ended, *, path=None, metadata=None):
             private_dir(root)
             target.parent.mkdir(mode=0o700, exist_ok=True)
             private_dir(target.parent)
+            if kind == "jobs" and state == "SUCCEEDED":
+                # Lazy import: the stdlib maintenance sender never needs Drive.
+                from .drive_delivery import notification_deliveries
+                metadata = {**(metadata or {}), "deliveries": notification_deliveries(root, ident, prefs)}
             content = email_body(kind, ident, state, ended, metadata=metadata,
                                  include_label=kind == "jobs" and label_consent(path,prefs,ended))
             # A successful atomic save is required before any external effect.

@@ -183,6 +183,8 @@ def dispatch(jobs, job, enabled):
             # Service environment deliberately excludes tunnel and control-plane
             # credentials. Native home, config paths and tool PATH are retained.
             env = dict(os.environ)
+            # Native clients can preserve structured evidence in the existing Job directory.
+            env["PROJECT_OS_JOB_EVIDENCE"] = str(path)
             for key in ("INVOCATION_ID", "CONTROL_PLANE_API_KEY", "CONTROL_PLANE_TUNNEL_ID"):
                 env.pop(key, None)
             owner = subprocess.Popen(
