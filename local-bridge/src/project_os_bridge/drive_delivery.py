@@ -6,10 +6,12 @@ import os
 import re
 import stat
 from urllib.parse import urlsplit
+from pathlib import Path
 
 import httpx
 
-from .maintenance import private_bytes, unique
+from .maintenance import private_bytes, private_dir, read_json, save, unique
+from .core import digest
 
 SCOPE = "https://www.googleapis.com/auth/drive.file"
 TOKEN = "https://oauth2.googleapis.com/token"
@@ -170,6 +172,27 @@ class DrivePublisher:
                                "Content-Range": f"bytes 0-{len(raw)-1}/{len(raw)}"},
                       content=raw)
 
+    def verify_existing(self, file_id, folder, name, sha256, size, *, owner=None):
+        """Verify provider checksum and owner-private metadata, without transfer."""
+        file_id, folder = drive_id(file_id), drive_id(folder)
+        if (not isinstance(name, str) or not name or not name.isprintable()
+                or len(name.encode()) > 255 or not isinstance(sha256, str)
+                or not SHA.fullmatch(sha256) or type(size) is not int or not 0 < size <= MAX_FILE):
+            raise ValueError("INVALID_FILE_IDENTITY")
+        current_owner = self.owner()
+        if owner is not None and current_owner != owner:
+            raise PermissionError("DRIVE_OWNER_CHANGED")
+        self.require_folder(folder, current_owner)
+        obj = self._file(file_id)
+        if (obj.get("id") != file_id or obj.get("parents") != [folder]
+                or obj.get("name") != name or obj.get("trashed") is not False
+                or obj.get("ownedByMe") is not True or obj.get("driveId")
+                or obj.get("size") != str(size) or obj.get("sha256Checksum") != sha256):
+            raise DriveDeliveryError("DRIVE_FILE_IDENTITY_MISMATCH")
+        self.require_private(file_id, current_owner)
+        return {"file_id": file_id, "folder": folder, "owner": current_owner,
+                "name": name, "size": size, "sha256": sha256}
+
     def deliver(self, file_id, source, sha256, folder, name):
         file_id, folder = drive_id(file_id), drive_id(folder)
         if not SHA.fullmatch(sha256) or not name or not name.isprintable() or len(name.encode()) > 255:
@@ -213,9 +236,75 @@ class DrivePublisher:
                 "access": "owner_only", "copy_verified": True, "receipt": "unverified"}
 
 
+def notification_preferences():
+    from . import resend
+    try:
+        prefs = resend.preferences(resend.session_path())
+        return prefs if prefs and prefs["jobs"] else None
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def record_delivery(record, prefs):
+    """Explicit permission to mail this locator; not a grant of Drive access."""
+    if not prefs or not prefs["jobs"]:
+        return False
+    try:
+        path = Path(os.environ["PROJECT_OS_JOB_EVIDENCE"])
+        if not re.fullmatch(r"[0-9a-f]{32}", path.name):
+            return False
+        private_dir(path)
+        filename = "drive-delivery-" + hashlib.sha256(record["file_id"].encode()).hexdigest() + ".json"
+        save(path / filename, {**record, "preferences_sha256": digest(prefs)})
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def notification_deliveries(root, ident, prefs):
+    """Recheck structured Job evidence under the current recipient preference lock."""
+    from .drive_setup import credential_path
+    if not re.fullmatch(r"[0-9a-f]{32}", ident):
+        return []
+    path = root / "logs" / ident
+    try:
+        private_dir(path)
+        records = sorted(path.glob("drive-delivery-*.json"))[:5]
+    except OSError:
+        return []
+    if not records:
+        return []
+    verified = []
+    try:
+        client = DrivePublisher(credential_path())
+        try:
+            client.http.timeout = httpx.Timeout(5, connect=3)
+            for file in records:
+                try:
+                    item = read_json(file, 4096)
+                    if (not isinstance(item, dict)
+                            or set(item) != {"file_id", "folder", "owner", "name", "size", "sha256",
+                                             "preferences_sha256"}
+                            or item["preferences_sha256"] != digest(prefs)):
+                        continue
+                    expected = "drive-delivery-" + hashlib.sha256(
+                        drive_id(item["file_id"]).encode()).hexdigest() + ".json"
+                    if file.name != expected:
+                        continue
+                    verified.append(client.verify_existing(
+                        item["file_id"], item["folder"], item["name"], item["sha256"],
+                        item["size"], owner=drive_id(item["owner"])))
+                except (OSError, ValueError, TypeError, KeyError, DriveDeliveryError, httpx.HTTPError):
+                    continue
+        finally:
+            client.close()
+    except (OSError, ValueError, TypeError, KeyError, DriveDeliveryError, httpx.HTTPError):
+        return []
+    return verified
+
+
 def main():
     import argparse
-    from pathlib import Path
     from .drive_setup import credential_path
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -230,7 +319,15 @@ def main():
     deliver.add_argument("--sha256", required=True)
     deliver.add_argument("--name", required=True)
     deliver.add_argument("source", type=Path)
+    deliver.add_argument("--notify", action="store_true",
+                         help="Authorize verified links in this Job's existing notification")
+    existing = commands.add_parser("verify-existing", help="Reconcile an existing copy without transfer")
+    for option in ("file-id", "folder", "sha256", "name"):
+        existing.add_argument("--" + option, required=True)
+    existing.add_argument("--size", required=True, type=int)
+    existing.add_argument("--notify", action="store_true")
     args = parser.parse_args()
+    prefs = notification_preferences() if getattr(args, "notify", False) else None
     try:
         client = DrivePublisher(credential_path())
         try:
@@ -238,8 +335,24 @@ def main():
                 result = {"file_id": client.reserve()}
             elif args.action == "create-folder":
                 result = client.create_folder(args.file_id, args.name)
-            else:
+            elif args.action == "deliver":
                 result = client.deliver(args.file_id, args.source, args.sha256, args.folder, args.name)
+                if args.notify:
+                    # Notification evidence failure must not invalidate a verified transfer.
+                    try:
+                        record = client.verify_existing(args.file_id, args.folder, args.name,
+                                                        args.sha256, result["size"])
+                        recorded = record_delivery(record, prefs)
+                    except (OSError, ValueError, TypeError, KeyError, DriveDeliveryError, httpx.HTTPError):
+                        recorded = False
+                    result["notification_context"] = "recorded" if recorded else "unavailable"
+            else:
+                record = client.verify_existing(args.file_id, args.folder, args.name, args.sha256, args.size)
+                result = {"file_id": record["file_id"], "size": record["size"], "sha256": record["sha256"],
+                          "url": "https://drive.google.com/file/d/" + record["file_id"] + "/view",
+                          "access": "owner_only", "remote_checksum_verified": True, "receipt": "unverified"}
+                if args.notify:
+                    result["notification_context"] = "recorded" if record_delivery(record, prefs) else "unavailable"
             print(json.dumps(result))
         finally:
             client.close()

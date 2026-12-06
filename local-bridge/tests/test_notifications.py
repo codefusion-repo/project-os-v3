@@ -386,6 +386,39 @@ class NotificationTests(unittest.TestCase):
                     self.assertIn(state,p["text"])
                     self.assertNotIn("None",p["text"])
 
+    def test_private_delivery_notification_uses_existing_receipt_and_renderer(self):
+        self.enable()
+        ident = self.terminal("SUCCEEDED")
+        record = {"file_id": "private-file", "name": "example.apk",
+                  "size": 123, "sha256": "a" * 64, "owner": "owner", "folder": "folder"}
+        with patch("project_os_bridge.drive_delivery.notification_deliveries", return_value=[record]) as verify:
+            self.poll()
+            self.poll()
+        verify.assert_called_once_with(self.state, ident, resend.preferences(self.path))
+        self.request.assert_called_once()
+        payload = self.request.call_args.kwargs["payload"]
+        for part in ("html", "text"):
+            self.assertIn("https://drive.google.com/file/d/private-file/view", payload[part])
+            self.assertIn("example.apk", payload[part])
+            self.assertIn("SHA-256 (Drive verified)", payload[part])
+            self.assertIn("Unverified", payload[part])
+        self.assertIn('href="https://drive.google.com/file/d/private-file/view"', payload["html"])
+        self.assertEqual(payload["to"], ["recipient@example.test"])
+
+    def test_delivery_renderer_rejects_arbitrary_links_and_failed_jobs(self):
+        record = {"file_id": "file", "name": "<script>private</script>",
+                  "size": 123, "sha256": "a" * 64}
+        for state, item in (("SUCCEEDED", {**record, "file_id": "https://evil.test"}),
+                            ("FAILED", record)):
+            payload = resend.email_body("jobs", "a"*32, state, self.now(),
+                                        metadata={"deliveries": [item]})
+            self.assertNotIn("href=", payload["html"])
+        payload = resend.email_body("jobs", "a"*32, "SUCCEEDED", self.now(),
+                                    metadata={"deliveries": [record]})
+        self.assertNotIn("<script>", payload["html"])
+        self.assertNotIn("private</script>", payload["text"])
+        self.assertIn("Private artifact", payload["text"])
+
     def test_legacy_receipt_never_replayed_after_format_change(self):
         self.enable()
         ident=self.terminal("SUCCEEDED")
