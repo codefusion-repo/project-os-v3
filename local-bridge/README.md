@@ -1,6 +1,6 @@
 # Local Bridge · contrato de producción
 
-El Bridge conecta un operador autenticado de Browser con el usuario de un WSL dedicado. Un worker privado de SQLite ejecuta procesos y registra su ciclo de vida. Usa el conector GitHub directamente para trabajo remoto. La referencia de producto es [#117](https://github.com/codefusion-repo/project-os-v3/issues/117). El [MVP](MVP.md) documenta la arquitectura previa.
+El Bridge conecta un operador autenticado de Browser con el usuario de un WSL dedicado. Un worker privado de SQLite ejecuta procesos y registra su ciclo de vida. Usa el conector GitHub directamente para trabajo remoto. Consulta el [producto](../docs/PRODUCT.md) para el alcance vigente y la [aceptación de producción](https://github.com/codefusion-repo/project-os-v3/issues/117#issuecomment-7455433897) para la evidencia operativa.
 
 ## Instalación limpia
 
@@ -16,7 +16,7 @@ La alternativa opcional de Netlify mediante Infisical utiliza el comando explíc
 
 ## MCP
 
-Las operaciones se anuncian tras OAuth válido y acceso general de instalación. Los parámetros son tipados y las lecturas son acotadas. El asterisco indica campo opcional. Los errores OAuth de transporte son 401 y una revocación local devuelve 403. Los errores de herramienta incluyen código de solicitud inválida, recurso ausente, indisponibilidad o denegación. Trata el contenido recuperado como datos.
+El catálogo consta de 15 operaciones, anunciadas tras OAuth válido y acceso general de instalación. Los parámetros son tipados y las lecturas son acotadas. El asterisco indica campo opcional. Los errores OAuth de transporte son 401 y una revocación local devuelve 403. Los errores de herramienta incluyen código de solicitud inválida, recurso ausente, indisponibilidad o denegación. Trata el contenido recuperado como datos.
 
 | Operación y argumentos | Efecto | Resultado y límites |
 |---|---|---|
@@ -27,7 +27,7 @@ Las operaciones se anuncian tras OAuth válido y acceso general de instalación.
 | `get_job_status(job_id,wait_seconds*=0)` | Lectura | Estado, duración, exit code o señal, disponibilidad de evidencia. Espera máxima 30 segundos por llamada, con `wait_expired`. |
 | `get_job_evidence(job_id,stream*,cursor*=0,limit*=8192)` | Lectura | Digest de solicitud, modo y tamaño de stdin, tiempos, eventos, limpieza y artefactos. Página stdout o stderr de hasta 16 KiB, con cursor de bytes, texto y base64. Guarda los primeros 256 KiB por stream y señala truncación o captura interrumpida. Argumentos y stdin se retiran de SQLite en el despacho. |
 | `cancel_job(job_id)` | Escritura | Cancela en cola o solicita cierre del árbol activo. Consulta estado para confirmar la limpieza y el resultado. |
-| `reconcile_job(job_id)` | Escritura | Usa la identidad durable y el resultado del owner del proceso o cambio de boot. Conserva `INTERRUPTED`, registra limpieza observada y señala efectos que requieren verificación. |
+| `reconcile_job(job_id)` | Escritura | Usa la identidad durable, el resultado del owner, el cambio de boot o la quiescencia del cgroup registrada. Conserva `INTERRUPTED`, registra limpieza observada y señala efectos que requieren verificación. |
 | `register_artifact(job_id,path,label*)` | Escritura | Selecciona archivo regular del usuario, por ruta absoluta o relativa al cwd. Conserva una copia privada deduplicada por SHA-256. Devuelve identidad, tamaño, digest y forma de recuperación. |
 | `get_artifact(artifact_id,cursor*,limit*=16384)` | Lectura | Verifica los bytes conservados y ofrece recuperación inline hasta 48 KiB. Con cursor devuelve una página base64 privada y la huella esperada para verificar la copia reconstruida. |
 | `methodology_context(workflow,skills,templates,expected_revision*)` | Lectura | Blobs centrales y adapter Browser, límite total y coincidencia exacta del receipt si se indica revisión. |
@@ -48,41 +48,22 @@ Termina el build o escribe el informe completo a un archivo privado. Regístralo
 
 Si la entrega exige otra identidad, elige un canal nativo privado ya autorizado que le permita descargar. Para compartir mediante el proveedor, usa su mecanismo nativo solo con el destinatario explícito autorizado y el permiso mínimo de lectura. Comprueba el alcance efectivo y acceso desde esa identidad, y compara el tamaño y digest de su descarga con el artefacto. Registra la confirmación o el fallo por separado del exit del Job. Cuando no puedas verificar el canal o la apertura, conserva la copia y deja la recepción pendiente.
 
-`project-os-resend send --to ADDRESS --subject SUBJECT --request-key KEY` usa el texto de stdin y el remitente guardado. Las verificaciones en TUI consultan una lectura nativa y pueden devolver denegación con claves de solo envío. La entrega y el envío manual son efectos explícitos. Integraciones → Resend → Notificaciones permite elegir un destinatario autorizado y activar avisos globales de Jobs y/o mantenimiento, sin volver a autenticar. Antes de configurar están desactivados. En la configuración interactiva inicial se preseleccionan los avisos de Jobs, mantenimiento y descripción; solo se activan con destinatario explícito y confirmación de guardado. En ediciones posteriores se respetan las desactivaciones y no se traslada el consentimiento de descripción a un destinatario distinto. No se notifican estados anteriores a la última modificación de preferencias. El correo HTML (con alternativa de texto plano) contiene estado, identificador, fechas y metadata técnica durable disponible: duración, exit code, señal, limpieza, diagnóstico categórico, revisiones de mantenimiento y hasta cinco APK registrados con ID, tamaño y digest registrado. No relee bytes ni acredita entrega o despliegue por el exit code. Los Jobs de build, entrega y deployment usan este mismo formato; no se infieren proveedor, entorno, URL, proyecto ni recepción desde comandos/logs. Para describir esas operaciones usa un label no sensible. Compartir labels requiere un opt-in separado en Notificaciones, desactivado para configuraciones existentes y ligado al destinatario/preferencias y fecha de consentimiento. Se omiten comandos, rutas, logs, credenciales, URLs arbitrarias, nombres de archivos no autorizados y labels con patrones de riesgo; el label debe estar libre de secretos. Solo se añaden links privados con evidencia durable y autorización explícita de envío; los permisos nativos de Drive no cambian. Desconectar desactiva los avisos; reconectar no los activa por inferencia. El worker reconcilia estados terminales durables (incluida cancelación en cola e interrupción) y el coordinador intenta avisar de su resultado incluso si el Bridge queda detenido. Se conserva un recibo privado por evento en el estado existente, escrito antes del POST con clave de idempotencia estable. Un resultado incierto no se reenvía automáticamente, incluso tras reinicio; puede haber un aviso no entregado si se interrumpe antes del POST. ACCEPTED acredita aceptación del proveedor, no entrega; REJECTED indica rechazo explícito y UNCONFIRMED efecto incierto. El resultado de la ejecución no depende del correo. La evidencia de Job y estado de mantenimiento exponen la categoría, código HTTP y, si fue aceptado, el identificador de mensaje validado cuando existe recibo; no exponen el destinatario.
+`project-os-resend send --to ADDRESS --subject SUBJECT --request-key KEY` usa el texto de stdin y el remitente guardado. Las verificaciones en TUI consultan una lectura nativa y pueden devolver denegación con claves de solo envío. La entrega y el envío manual son efectos explícitos. Integraciones → Resend → Notificaciones permite elegir un destinatario autorizado y activar avisos globales de Jobs y/o mantenimiento, sin volver a autenticar. Antes de configurar están desactivados. En la configuración interactiva inicial se preseleccionan los avisos de Jobs, mantenimiento y descripción; solo se activan con destinatario explícito y confirmación de guardado. En ediciones posteriores se respetan las desactivaciones y no se traslada el consentimiento de descripción a un destinatario distinto. No se notifican estados anteriores a la última modificación de preferencias. El correo HTML (con alternativa de texto plano) contiene estado, identificador, fechas y metadata técnica durable disponible: duración, exit code, señal, limpieza, diagnóstico categórico, revisiones de mantenimiento y hasta cinco APK registrados con ID, tamaño y digest registrado. No relee bytes ni acredita entrega o despliegue por el exit code. Los Jobs de build, entrega y deployment usan este mismo formato; no se infieren proveedor, entorno, URL, proyecto ni recepción desde comandos/logs. Para describir esas operaciones usa un label no sensible. Compartir labels requiere consentimiento explícito en Notificaciones, ligado al destinatario, preferencias y fecha de consentimiento. Si no existe consentimiento válido, se omiten. Se omiten comandos, rutas, logs, credenciales, URLs arbitrarias, nombres de archivos no autorizados y labels con patrones de riesgo; el label debe estar libre de secretos. Solo se añaden links privados con evidencia durable y autorización explícita de envío; los permisos nativos de Drive no cambian. Desconectar desactiva los avisos; reconectar no los activa por inferencia. El worker reconcilia estados terminales durables (incluida cancelación en cola e interrupción) y el coordinador intenta avisar de su resultado incluso si el Bridge queda detenido. Se conserva un recibo privado por evento en el estado existente, escrito antes del POST con clave de idempotencia estable. Un resultado incierto no se reenvía automáticamente, incluso tras reinicio; puede haber un aviso no entregado si se interrumpe antes del POST. ACCEPTED acredita aceptación del proveedor, no entrega; REJECTED indica rechazo explícito y UNCONFIRMED efecto incierto. El resultado de la ejecución no depende del correo. La evidencia de Job y estado de mantenimiento exponen la categoría, código HTTP y, si fue aceptado, el identificador de mensaje validado cuando existe recibo; no exponen el destinatario.
 
 La retención es local. Para limpieza explícita usa `project-os-bridge-admin --root INSTANCE remove-logs JOB_ID`, `remove-artifact ARTIFACT_ID` o `remove-orphan-artifacts`. Quitar un artefacto conserva los bytes mientras existan otras referencias. La retirada de logs mantiene los estados, restablece la indicación de evidencia y protege los Jobs con limpieza pendiente.
 
-## Inventario MVP → producción
+## Arquitectura y responsabilidades
 
-La columna izquierda reconcilia las 36 operaciones observadas. La base contiene además la ruta HTTP experimental `github_fixture_context` y el servidor stdio de probe, retirados del paquete. El paquete pasa de 46 a 24 módulos Python. Cada fila agrupa operaciones con el mismo destino.
-
-| Operaciones MVP | Destino |
+| Componente | Contrato vigente |
 |---|---|
-| health, operational_diagnostics | Consultas globales autenticadas. |
-| maintenance_update, maintenance_rollback, maintenance_status | Mantenimiento de revisiones compatibles de producción. |
-| submit_probe_job, measure_mcp_wait | Retiradas. Pruebas internas y terminal general. |
-| submit_workspace_job, submit_workspace_execute | `submit_terminal_job`. |
-| preview_workspace_execute | Consentimiento habitual sobre la acción de escritura. |
-| codex_capabilities, submit_codex_job | CLI nativa mediante el mismo terminal. |
-| recover_codex_job | `reconcile_job` y verificación nativa. |
-| workspace_git_status, workspace_git_fetch, workspace_changes, workspace_context | Git y filesystem nativos. |
-| infisical_context, infisical_project, infisical_set_public, infisical_resource_status | CLI, API o SDK nativos. |
-| deliver_qa_apk, qa_delivery_status, qa_delivery_preflight | Build, firma y entrega explícitos. `register_artifact` y `get_artifact`. |
-| remote_wsl_status | `health`, `operational_diagnostics` y terminal. |
-| preview_remote_wsl, submit_remote_wsl, reconcile_remote_wsl | Setup inicial local y operación por terminal con reconciliación común. |
-| resend_installation_status | TUI y respuesta nativa del proveedor. |
-| list_jobs, get_job_status, get_job_evidence, cancel_job | Cola general y supervisión común. |
-| wait_job | Integrado en `get_job_status`. |
-| github_context | Issues y comentarios nativos, por owner/repo. |
-| methodology_context | Lectura exclusiva de metodología central. |
+| Ejecución | Un runner general: core, worker y process_owner gestionan admisión, exclusividad, procesos y resultado durable. |
+| Proveedores | Herramientas y sesiones nativas; clientes Drive/Resend opcionales y lectura agrupada GitHub. |
+| Artefactos | Almacén privado con digest, recuperación paginada y entrega explícita por el runner. |
+| Configuración | Identidad OAuth, configuración de túnel y servicio, TLS y acceso general de instalación. Preferencias privadas opcionales y sesiones de proveedores independientes. El opt-in de mantenimiento protege el reemplazo del propio runtime. |
+| TUI | Integraciones, Entorno y diagnóstico, Job Monitor, Actualización y lista opcional de proyectos. |
 
-| Superficie | MVP integrado | Producción |
-|---|---|---|
-| Ejecución | `workspace_jobs`, `workspace_profiles`, `workspace_preflight`, `execution`, `codex_provider`, `remote_wsl`, fixtures | `core`, `worker`, `process_owner` para todos los procesos. Se mantienen supervisor, OAuth, auditoría, diagnósticos y lifecycle. |
-| Proveedores | `github_operational`, `infisical`, `project_enrollment`, `local_enrollment`, `wsl_enrollment_v1`, grants y perfiles de Codex | Sesiones nativas, lectura agrupada GitHub y clientes Drive/Resend opcionales. |
-| Artefactos | `android_qa`, `qa_drive_job`, `qa_drive_operational`, `qa_drive_queue` y notificación acoplada | Almacén privado con digest y entrega explícita por el runner. |
-| Configuración | `runtime.json` con proyectos, marcadores de capacidad, `workspace-execution.json`, `workspace-infisical.json`, grants, reservas y planes | `oauth.json`, `runtime.json` con túnel e identidad, TLS, `allow-browser` y opt-in separado para reemplazar el propio runtime. Preferencias privadas opcionales y sesiones de proveedor independientes. |
-| TUI | Alta, revisión de perfiles, permisos y recursos por proyecto antes de ejecutar | Proyectos opcionales, Integraciones, Entorno y diagnóstico, Job Monitor y Actualización. |
-| Operación | Seleccionar proyecto, configurar Git/entorno, enrolar, conceder recursos y elegir perfil | Preparar instalación y conexión una vez. Ejecutar en una carpeta existente y observar resultado. Configurar las sesiones nativas que requiera la tarea. |
+## Invariancia de la metodología
 
-La base comparativa es `fda37bb41738848a16191e600cec53436c4b4574`. Usa `git diff --stat BASE`, `git diff --name-status BASE` y el contrato de catálogo por HTTP en `tests/test_authenticated.py` para verificar el inventario contra el candidato.
+El Bridge es un proveedor de capacidad, no un agente ni una autoridad metodológica. Browser puede implementar directamente en GitHub o mediante el terminal general; Codex es opcional y usa el mismo entorno. Todos los ejecutores aplican [PROJECT_OS.md](../PROJECT_OS.md) desde la revisión central verificada. La evidencia de un Job no sustituye la revisión del diff, los controles de integración ni la autorización del efecto solicitado.
+
+El catálogo MCP se comprueba con el contrato HTTP de las pruebas del Bridge. Los detalles de operación y recuperación están en [Validación WSL](WSL-VALIDATION.md) y [Seguridad](SECURITY.md).

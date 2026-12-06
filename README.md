@@ -6,18 +6,23 @@ Metodología común y entorno de desarrollo para agentes. Browser puede trabajar
 
 ## Estado del proyecto
 
-El desarrollo y la validación operativa continúan en GitHub. Consulta [producto](docs/PRODUCT.md) y [releases](https://github.com/codefusion-repo/project-os-v3/releases); no se garantiza estabilidad ni soporte comercial. El entorno de producción utiliza WSL2 dedicado; no se requiere acceso a cuentas ni proyectos privados de CodeFusion.
+La arquitectura de producción cuenta con [aceptación operativa C01–C10](https://github.com/codefusion-repo/project-os-v3/issues/117#issuecomment-7455433897). El desarrollo continúa en GitHub. Consulta [producto](docs/PRODUCT.md) y [releases oficiales](https://github.com/codefusion-repo/project-os-v3/releases). No se garantiza estabilidad de todas las integraciones ni soporte comercial. El entorno de producción utiliza WSL2 dedicado; no se requiere acceso a cuentas ni proyectos privados de CodeFusion.
 
 ## Instalar y actualizar
 
-Usa un Ubuntu WSL2 dedicado con systemd, Git, Python 3.12 con venv y un usuario no privilegiado. Inspecciona el instalador de la revisión integrada y verificada antes de ejecutarlo. Obtén el SHA completo autorizado de main y sitúa el checkout en esa revisión.
+Usa Ubuntu WSL2 dedicado con systemd, Git, Python 3.12 con venv y un usuario no privilegiado. Clona el repositorio canónico en el filesystem Linux. Comprueba que el SHA de main tiene revisión y CI satisfactorios antes de instalar; revisa el instalador.
 
 ```sh
+git clone --branch main https://github.com/codefusion-repo/project-os-v3.git
+cd project-os-v3
+git rev-parse HEAD
+# Después de comprobar la revisión y los checks del SHA mostrado:
+REVIEWED_SHA=$(git rev-parse HEAD)
 ./install.sh "$REVIEWED_SHA"
 project-os-v3
 ```
 
-En Integraciones configura las herramientas necesarias. Si quieres acceso local desde Browser, prepara Local Bridge, vincula el conector WorkOS y verifica health autenticado desde Browser. La lista de proyectos puede quedar vacía. La sección Actualización consulta main integrado y reutiliza el coordinador de mantenimiento si Bridge está instalado. [Instalación Bridge](local-bridge/README.md) · [WorkOS](local-bridge/WORKOS.md) · [Validación WSL](local-bridge/WSL-VALIDATION.md)
+En Integraciones configura las herramientas necesarias. Si quieres acceso local desde Browser, prepara Local Bridge, vincula el conector WorkOS y verifica health autenticado desde Browser. La lista de proyectos puede quedar vacía. La sección Actualización consulta main integrado y reutiliza el coordinador de mantenimiento si Bridge está instalado. Las releases identifican revisiones publicadas; la instalación central sigue main canónico con SHA exacto, no un checkout detached de un tag. El receipt del Bridge identifica la revisión y el digest del wheel realmente instalados. [Instalación Bridge](local-bridge/README.md) · [WorkOS](local-bridge/WORKOS.md) · [Validación WSL](local-bridge/WSL-VALIDATION.md)
 
 ## Usar la metodología
 

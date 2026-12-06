@@ -5,10 +5,15 @@
 En una distribución nueva y dedicada, confirma WSL2, usuario no root, systemd de usuario y los límites de [seguridad](SECURITY.md). Las opciones `[automount] enabled=false` y `[interop] enabled=false` con `appendWindowsPath=false` requieren comprobar los efectos tras reiniciar la distribución. Usa herramientas nativas ya instaladas cuando sean apropiadas.
 
 1. Sigue el [setup](README.md#instalación-limpia) desde una revisión integrada. Guarda SHA y hash de wheel observados y comprueba que las preferencias pueden comenzar vacías.
-2. Prepara la instancia privada y conecta Browser. Correlaciona el estado local del servicio con una llamada autenticada `health`. Comprueba el SHA y `complete` de la metodología. Comprueba también HTTP 401 sin credencial y 403 al revocar localmente un token todavía válido. Restaura el acceso solo si la prueba lo autoriza.
-3. Desde Browser, ejecuta una tarea autorizada en carpeta no Git y otra sobre el checkout existente. Observa persistencia tras la espera, exit codes, logs paginados, cancelación en cola y activa y reconciliación tras reinicio. Registra el mismo Job en la TUI. Verifica la quiescencia local y cualquier efecto en proveedor antes de volver a actuar.
-4. Usa GitHub Connector con Bridge desconectado. Con Bridge, prueba la lectura agrupada de issues y comentarios de un repo accesible fuera de la lista opcional. Lee archivos técnicos por medios nativos. Verifica operaciones de lectura de GitHub, Infisical y Vercel con cuentas del agente. Conserva una denegación real si ocurre.
-5. En Browser directo, construye un APK autónomo e instalable en carpeta sin Git y prueba otro build de checkout existente. Acredita Flutter y Expo/React Native según toolchains disponibles. Registra tamaño y SHA-256 y verifica la descarga privada con la identidad destinataria, incluso tras un intento de entrega fallido. Comprueba alcance del permiso nativo y digest de lo recibido. Conserva el artefacto y la referencia del Job si falla el canal. Incluye evidencia de Codex opcional o del fallback observado cuando corresponda.
+2. Prepara la instancia privada y conecta Browser. Correlaciona el estado local del servicio con una llamada autenticada `health`. Comprueba el SHA y `complete` de la metodología. Comprueba el resultado autenticado antes de trabajar.
+
+## Aceptación integral y pruebas de recuperación
+
+Estas comprobaciones se aplican a la aceptación de producto o a cambios que afecten su comportamiento, no como pasos obligatorios de cada instalación o tarea. Reutiliza evidencia vigente. Para las negativas de transporte, comprueba HTTP 401 sin credencial y 403 al revocar localmente un token todavía válido; restaura el acceso solo si la prueba lo autoriza.
+
+1. Desde Browser, ejecuta una tarea autorizada en carpeta no Git y otra sobre el checkout existente. Observa persistencia tras la espera, exit codes, logs paginados, cancelación en cola y activa y reconciliación tras reinicio. Registra el mismo Job en la TUI. Verifica la quiescencia local y cualquier efecto en proveedor antes de volver a actuar.
+2. Usa GitHub Connector con Bridge desconectado. Con Bridge, prueba la lectura agrupada de issues y comentarios de un repo accesible fuera de la lista opcional. Lee archivos técnicos por medios nativos. Verifica operaciones de lectura de GitHub, Infisical y Vercel con cuentas del agente. Conserva una denegación real si ocurre.
+3. En Browser directo, construye un APK autónomo e instalable en carpeta sin Git y prueba otro build de checkout existente. Acredita Flutter y Expo/React Native según toolchains disponibles. Registra tamaño y SHA-256, verifica los bytes conservados y el canal privado, y distingue aceptación del proveedor, acceso del destinatario y recepción. Si el resultado exige verificación desde otra identidad, comprueba el permiso nativo y el digest de su descarga; deja explícita la evidencia que falte. Acredita la preservación del artefacto ante un fallo de entrega cuando corresponda. Conserva el artefacto y la referencia del Job si falla el canal. Incluye evidencia de Codex opcional o del fallback observado cuando corresponda.
 
 Las suites en temporales comprueban contratos, lifecycle y seguridad. Registra la ejecución real por separado de los dobles de proveedor o de setup. La aceptación de la unidad y el cierre se rigen por la revisión de GitHub y la autorización vigente.
 
@@ -64,7 +69,7 @@ Entorno y diagnóstico presenta observaciones locales de WSL, herramientas, serv
 
 ### Aceptación visual de la TUI
 
-Reabre `project-os-v3` después de actualizar. Compara el menú principal con la referencia visual del MVP (fda37bb41738848a16191e600cec53436c4b4574, tools/enrollment_tui.py): encabezado, estado del Bridge, conexión observada, descripciones por acción, color de selección y separadores. Recorre Integraciones, diagnóstico, Job Monitor, actualización y formularios. Confirma navegación y lectura de alcance también en un terminal estrecho, sin recuperar acciones o permisos del MVP. La prueba PTY verifica contenido y SGR del render real; el aspecto de Windows Terminal depende de su paleta y tamaño y requiere aceptación visual local.
+Reabre `project-os-v3` después de actualizar. Comprueba el menú principal: encabezado, estado del Bridge, conexión observada, descripciones por acción, color de selección y separadores. Recorre Integraciones, diagnóstico, Job Monitor, actualización y formularios. Confirma navegación y lectura de alcance también en un terminal estrecho, con acciones contextualizadas y sin permisos paralelos. La prueba PTY verifica contenido y SGR del render real; el aspecto de Windows Terminal depende de su paleta y tamaño y requiere aceptación visual local.
 
 ### Proyectos opcionales
 
