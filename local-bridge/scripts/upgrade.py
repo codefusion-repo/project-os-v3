@@ -702,6 +702,35 @@ def restore(venv, backup, active, sha, bound_python, root=None):
     finish(active, tx, backup)
 
 
+def restore_candidate(venv, backup, active, sha, bound_python, root=None):
+    tx = validate_completed(venv, backup, sha, bound_python, root)
+    archive_transaction(venv, backup, sha, bound_python, root)
+    if tx["phase"] != "restored" or tx["candidate_identity"] is None:
+        raise ValueError("No verified retained candidate")
+    tx["phase"] = "restoring"
+    save_json(active, tx)
+    try:
+        move(venv, backup / "previous")
+        move(backup / "candidate", venv)
+        validate_receipt(venv, sha, tx["wheel"])
+        if identity(venv) != tx["candidate_identity"]:
+            raise ValueError("Retained candidate identity mismatch")
+        validate_prior(tx["prior"], venv, backup / "previous", bound_python)
+        tx["phase"] = "installed"
+        finish(active, tx, backup)
+    except BaseException as original:
+        try:
+            restore(venv, backup, active, sha, bound_python, root)
+        except Exception:
+            if isinstance(original, Exception):
+                raise InstallFailure("candidate_validation", original, "restore_unconfirmed") from None
+            raise
+        if isinstance(original, Exception):
+            raise InstallFailure("candidate_validation", original, "restored") from None
+        raise
+    print("BRIDGE RETURN PASS; retained candidate restored; unit remains fenced", flush=True)
+
+
 def replace(kit, sha, wheel, guard, fds, bound_python,
             previous_sha, previous_wheel, run=None, root=None):
     if run is None:
@@ -714,6 +743,24 @@ def replace(kit, sha, wheel, guard, fds, bound_python,
     require_production_revision(kit, sha)
     require_production_revision(kit, previous_sha)
     prior = prior_identity(venv, bound_python, previous_sha, previous_wheel)
+    retained = venv.parent / (ARCHIVE_PREFIX + sha)
+    if os.path.lexists(retained):
+        # A successful rollback preserves the exact approved candidate.
+        # Reuse that transaction instead of rebuilding or discarding history.
+        tx = archive_transaction(venv, retained, sha, bound_python, root)
+        if (tx["phase"] != "restored" or tx["prior"] != prior
+                or tx["wheel"] != wheel or tx["candidate_identity"] is None):
+            raise ValueError("Retained return identity mismatch")
+        relocate_backup(kit, guard, sha, bound_python, root, unarchive=True)
+        try:
+            return restore_candidate(venv, backup, active, sha, bound_python, root)
+        except InstallFailure as exc:
+            if exc.rollback == "restored":
+                try:
+                    relocate_backup(kit, guard, sha, bound_python, root)
+                except Exception:
+                    raise InstallFailure(exc.stage, exc.cause, "restore_unconfirmed") from None
+            raise
     validate_archives(venv, bound_python, root, prior["identity"], next_sha=sha)
     tx = new_transaction(venv, sha, wheel, prior, root)
     # Journal must be durable before the first destructive rename.
@@ -783,7 +830,14 @@ def check_release(kit, sha, guard, bound_python, root=None):
         # An archived-only transaction must not be followed by
         # activation without its rollback metadata at the original location.
         if any(venv.parent.glob(ARCHIVE_PREFIX + "*")):
-            raise RuntimeError("Restore rollback slot before release or complete upgrade")
+            retained = venv.parent / (ARCHIVE_PREFIX + sha)
+            if not os.path.lexists(retained):
+                raise RuntimeError("Restore rollback slot before release or complete upgrade")
+            tx = archive_transaction(venv, retained, sha, bound_python, root)
+            if tx["phase"] != "restored" or tx["candidate_identity"] is None:
+                raise RuntimeError("Restore rollback slot before release or complete upgrade")
+            validate_completed(venv, retained, sha, bound_python, root)
+            validate_archives(venv, bound_python, root, tx["prior"]["identity"], selected=retained)
         return
     tx = validate_completed(venv, backup, sha, bound_python, root)
     validate_archives(venv, bound_python, root, tx["prior"]["identity"])
@@ -919,10 +973,15 @@ def verify_failed_restore(kit, sha, guard, bound_python, root, request_id):
         raise PermissionError("Unexpected failed update")
     venv = kit / "local-bridge/.venv"
     backup = venv.parent / BACKUP
-    no_rollback_mounts(venv, backup)
+    retained = venv.parent / (ARCHIVE_PREFIX + sha)
+    location = backup if os.path.lexists(backup) else retained
+    no_rollback_mounts(venv, location)
     check_release(kit, sha, guard, bound_python, root)
-    tx = archive_transaction(venv, backup, sha, bound_python, root)
-    if (tx["phase"] != "restored" or tx["candidate_identity"] is not None
+    tx = archive_transaction(venv, location, sha, bound_python, root)
+    # A failed build retains opaque partial bytes in the active slot. A
+    # failed return retains a verified candidate in the archived transaction.
+    if (tx["phase"] != "restored"
+            or (tx["candidate_identity"] is None) != (location == backup)
             or tx["wheel"] != req["wheel_sha256"] or tx["prior"]["reviewed"] != record["previous"]):
         raise RuntimeError("Exact prior runtime restore is unconfirmed")
 

@@ -118,6 +118,76 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual((self.venv / "identity").read_text(), "old")
         self.assertTrue((self.bridge / (upgrade.ARCHIVE_PREFIX + next_sha)).is_dir())
 
+    def test_return_to_same_reviewed_sha_reuses_candidate_and_preserves_chain(self):
+        self.replace(self.candidate)
+        candidate = upgrade.identity(self.venv)
+        prior = upgrade.identity(self.backup / "previous")
+        for _ in range(2):
+            self.restore()
+            self.relocate(self.sha)
+            archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
+            self.assertFalse(self.backup.exists())
+            upgrade.check_release(self.kit, self.sha, self.guard, self.bound)
+            self.assertEqual(upgrade.identity(self.venv), prior)
+            self.assertEqual(upgrade.identity(archive / "candidate"), candidate)
+            run = Mock(side_effect=AssertionError("No rebuild"))
+            self.replace(run)
+            run.assert_not_called()
+            self.assertFalse(archive.exists())
+            self.assertEqual(upgrade.identity(self.venv), candidate)
+            self.assertEqual(upgrade.identity(self.backup / "previous"), prior)
+            upgrade.check_release(self.kit, self.sha, self.guard, self.bound)
+
+    def test_return_rejects_wrong_wheel_and_changed_candidate(self):
+        self.replace(self.candidate)
+        self.restore()
+        self.relocate(self.sha)
+        archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
+        run = Mock()
+        with upgrade.checkout_guard(self.kit) as (guard, fd):
+            with self.assertRaises(ValueError):
+                upgrade.replace(self.kit, self.sha, "9"*64, guard, (fd,), self.bound,
+                                self.old_sha, self.old_wheel, run=run)
+        self.write_receipt(archive / "candidate", self.sha, "9"*64)
+        with self.assertRaises(RuntimeError):
+            self.replace(run)
+        run.assert_not_called()
+        self.assertTrue(archive.is_dir())
+        self.assertEqual((self.venv / "identity").read_text(), "old")
+
+    def test_interrupted_return_recovers_prior_without_losing_candidate(self):
+        self.replace(self.candidate)
+        self.restore()
+        self.relocate(self.sha)
+        original_move = upgrade.move
+        def fail(source, target):
+            if source == self.backup / "candidate":
+                raise OSError("synthetic interruption before candidate activation")
+            return original_move(source, target)
+        run = Mock()
+        with patch.object(upgrade, "move", side_effect=fail):
+            with self.assertRaises(upgrade.InstallFailure) as caught:
+                self.replace(run)
+        self.assertEqual(caught.exception.rollback, "restored")
+        self.assertFalse(self.active.exists())
+        self.assertEqual((self.venv / "identity").read_text(), "old")
+        archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
+        self.assertFalse(self.backup.exists())
+        self.assertEqual((archive / "candidate/identity").read_text(), "new")
+        upgrade.check_release(self.kit, self.sha, self.guard, self.bound)
+        record = {"stage": "installing", "request": {"action": "update",
+                  "target_sha": self.sha, "expected_sha": self.old_sha,
+                  "wheel_sha256": self.wheel},
+                  "previous": {"sha": self.old_sha, "wheel_sha256": self.old_wheel}}
+        with patch.object(upgrade, "suspended_request", return_value=record):
+            upgrade.verify_failed_restore(self.kit, self.sha, self.guard, self.bound, None, "fixture")
+            record["request"]["wheel_sha256"] = "9"*64
+            with self.assertRaises(RuntimeError):
+                upgrade.verify_failed_restore(self.kit, self.sha, self.guard, self.bound, None, "fixture")
+        self.replace(run)
+        run.assert_not_called()
+        self.assertEqual((self.venv / "identity").read_text(), "new")
+
     def test_archive_refuses_active_writer_conflict_and_identity_change(self):
         self.replace(self.candidate)
         archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
@@ -260,6 +330,20 @@ class UpgradeTests(unittest.TestCase):
                 cli("release")
             cli("upgrade", "--expected-wheel", next_wheel, "--previous-sha",
                 self.sha, "--previous-wheel", self.wheel)
+            cli("restore")
+            cli("archive", "--rollback-sha", next_sha)
+            cli("release")
+            self.assertFalse(loaded)
+            self.assertFalse(self.backup.exists())  # older runtime preflight
+            cli("fence")
+            with patch.object(upgrade, "build_runner", return_value=Mock(
+                    side_effect=AssertionError("Retained runtime must not rebuild"))):
+                cli("upgrade", "--expected-wheel", next_wheel, "--previous-sha",
+                    self.sha, "--previous-wheel", self.wheel)
+            cli("release")
+            self.assertEqual(upgrade.identity(self.venv)["receipt"],
+                             {"sha": next_sha, "wheel_sha256": next_wheel})
+            cli("fence")
             cli("restore")
             cli("archive", "--rollback-sha", next_sha)
             cli("unarchive", "--rollback-sha", self.sha)
