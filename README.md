@@ -6,7 +6,7 @@ Metodología común y entorno de desarrollo para agentes. Browser puede trabajar
 
 ## Estado del proyecto
 
-La arquitectura de producción cuenta con [aceptación operativa C01–C10](https://github.com/codefusion-repo/project-os-v3/issues/117#issuecomment-7455433897). El desarrollo continúa en GitHub. Consulta [producto](docs/PRODUCT.md) y [releases oficiales](https://github.com/codefusion-repo/project-os-v3/releases). No se garantiza estabilidad de todas las integraciones ni soporte comercial. El entorno de producción utiliza WSL2 dedicado; no se requiere acceso a cuentas ni proyectos privados de CodeFusion.
+La arquitectura de producción cuenta con [aceptación operativa C01–C10](https://github.com/codefusion-repo/project-os-v3/issues/117#issuecomment-7455433897). Los ciclos reales de preview, publicación y restauración de Vercel, Cloudflare, Netlify y Firebase Hosting cuentan con [aceptación operativa](https://github.com/codefusion-repo/project-os-v3/issues/80#issuecomment-7457008764). El desarrollo continúa en GitHub. Consulta [producto](docs/PRODUCT.md) y [releases oficiales](https://github.com/codefusion-repo/project-os-v3/releases). No se garantiza estabilidad de todas las integraciones ni soporte comercial. El entorno de producción utiliza WSL2 dedicado; no se requiere acceso a cuentas ni proyectos privados de CodeFusion.
 
 ## Instalar y actualizar
 
