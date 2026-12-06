@@ -145,7 +145,7 @@ class Structure(unittest.TestCase):
         self.assertIn('secciones sustantivas', skill)
         self.assertIn('relee', skill)
         self.assertIn('template pull-request', (ROOT / 'workflows/implement.md').read_text())
-        self.assertIn('## Methodology invariant', (ROOT / 'local-bridge/MVP.md').read_text())
+        self.assertIn('## Invariancia de la metodología', (ROOT / 'local-bridge/README.md').read_text())
 
     def test_adaptive_execution_roles_are_distinct(self):
         product = (ROOT / 'docs/PRODUCT.md').read_text()
