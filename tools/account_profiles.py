@@ -332,8 +332,9 @@ def vercel_has_session(home):
         return False
 
 
-def child(command, key, home, *, lock, setup=False, capture=False, extra=None, publication=None):
+def child(command, key, home, *, lock=None, setup=False, capture=False, extra=None, publication=None):
     env = process_env(key, home)
+    pass_fds = () if lock is None else (lock,)
     if key in {"codex", "drive"} and not setup and not capture and os.environ.get("PROJECT_OS_JOB_EVIDENCE"):
         env["PROJECT_OS_JOB_EVIDENCE"] = os.environ["PROJECT_OS_JOB_EVIDENCE"]
         if key == "drive":
@@ -364,7 +365,7 @@ def child(command, key, home, *, lock, setup=False, capture=False, extra=None, p
     if key == "cloudflare":
         if publication is None:
             help_result = subprocess.run([command[0], "--help"], cwd=home, env=env,
-                                         capture_output=True, text=True, timeout=15, pass_fds=(lock,))
+                                         capture_output=True, text=True, timeout=15, pass_fds=pass_fds)
             if help_result.returncode or not re.search(r"(?m)^\s*--env-file\s", help_result.stdout):
                 raise ValueError("WRANGLER_ENV_FILE_REQUIRED")
         # An explicit empty file replaces the default dotenv files. Put the
@@ -382,7 +383,7 @@ def child(command, key, home, *, lock, setup=False, capture=False, extra=None, p
     return subprocess.run(command, cwd=home if setup or capture else None, env=env,
                           umask=0o077, check=False, capture_output=capture,
                           text=capture, stdin=subprocess.DEVNULL if capture else None,
-                          timeout=45 if capture else None, pass_fds=(lock,))
+                          timeout=45 if capture else None, pass_fds=pass_fds)
 
 
 def install_cloud(key, providers, ui):
