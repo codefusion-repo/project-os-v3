@@ -121,6 +121,11 @@ def netlify_has_session(home):
 
 def child(command, key, home, *, setup=False, capture=False, extra=None):
     env = process_env(key, home)
+    if key == "drive" and not setup and not capture and os.environ.get("PROJECT_OS_JOB_EVIDENCE"):
+        # Only the Job locator and the service preferences location cross the
+        # profile boundary. Drive credentials still come from the selected HOME.
+        env["PROJECT_OS_JOB_EVIDENCE"] = os.environ["PROJECT_OS_JOB_EVIDENCE"]
+        env["PROJECT_OS_NOTIFICATION_HOME"] = str(Path.home())
     if key == "netlify" and not setup and not netlify_has_session(home):
         message = "NETLIFY_PROFILE_SESSION_REQUIRED: reconecta el perfil en Integraciones."
         if not capture:
