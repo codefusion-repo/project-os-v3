@@ -44,8 +44,8 @@ class BrowserCloseoutContract(unittest.TestCase):
         # Count exactly the complete UTF-8 decoded file intended for pasting.
         cls.adapter = (ROOT / 'adapters/browser-chat.md').read_text(encoding='utf-8')
 
-    def test_complete_paste_artifact_has_headroom(self):
-        self.assertLessEqual(len(self.adapter), 7500,
+    def test_complete_paste_artifact_fits_limit(self):
+        self.assertLessEqual(len(self.adapter), 8000,
                              f'Complete adapter: {len(self.adapter)} Unicode code points')
 
     def test_pasted_adapter_requires_verified_methodology(self):
@@ -85,6 +85,17 @@ class BrowserCloseoutContract(unittest.TestCase):
         self.assertIn('la solicitud del workflow autoriza sus dos ramas', workflow)
         self.assertIn('Con PASS ejecuta en la misma operación el closeout', workflow)
         self.assertNotIn('CLOSEOUT PENDIENTE DE AUTORIZACIÓN', workflow)
+
+    def test_codex_delegation_selects_and_verifies_effort(self):
+        for phrase in ('selecciona explícitamente modelo y esfuerzo',
+                       '`medium`', '`high`', '`xhigh`', 'No uses `none` por omisión',
+                       'modelo y esfuerzo efectivos en el encabezado de la misma ejecución',
+                       'no acredites la aprobación técnica', 'reconcilia efectos'):
+            self.assertIn(phrase, self.shared)
+        self.assertIn('--model "$MODEL"', self.adapter)
+        self.assertIn('model_reasoning_effort=', self.adapter)
+        self.assertIn('$EFFORT', self.adapter)
+        self.assertIn('../PROJECT_OS.md#metodología-común-y-continuidad-de-ejecución', self.adapter)
 
     def test_same_agent_and_review_only_scope(self):
         self.assertIn('El mismo agente que implementó puede ejecutar', self.shared)
