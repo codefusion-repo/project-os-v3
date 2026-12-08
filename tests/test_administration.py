@@ -837,7 +837,7 @@ class ProductionAdministration(unittest.TestCase):
         def choose(title, options, **kwargs):
             choice = next(selections)
             if kwargs.get("live") and isinstance(choice, tuple):
-                descriptions, options = asyncio.run(kwargs["live"]())
+                descriptions, options = asyncio.run(kwargs["live"](lambda: None))
                 self.assertIn("Ocupación 0/7", descriptions[0])
                 self.assertIn("Fixture · /synthetic/folder", dict(options)[choice])
             return choice
@@ -847,6 +847,82 @@ class ProductionAdministration(unittest.TestCase):
         calls = providers.bridge_query.call_args_list
         self.assertEqual(calls[0].args[2:], ("jobs", "--snapshot"))
         self.assertEqual(calls[1].args[2:], ("jobs", "--job", job["job_id"]))
+
+
+    def test_job_monitor_follows_focused_id_through_admission_and_read_failure(self):
+        ui = RecordingUI()
+        providers = Mock()
+        admin = tui.Administration(selector, providers, ui=ui)
+        admin.instance = ROOT
+        admin.project_entries = Mock(return_value=[])
+        admin.job_detail = Mock()
+
+        jobs = [dict(job_id=str(n), type="terminal", state="SUCCEEDED", label=f"Fixture {n}",
+                     cwd=None, created_at=f"2026-12-08T00:00:{n:02}+00:00", started_at=None)
+                for n in range(12, 0, -1)]
+        snapshot = dict(jobs=jobs[1:], slots=7, running=0, unconfirmed=0,
+                        states=dict(terminal=["SUCCEEDED", "FAILED"], maintenance=[]))
+        providers.bridge_query.return_value = snapshot
+        selected = ("terminal", "2")
+
+        def ids(options):
+            return [key[1] for key, _ in options if isinstance(key, tuple)]
+
+        def watch_admission(live):
+            _, options = asyncio.run(live(lambda: None))
+            self.assertEqual(ids(options), [str(n) for n in range(11, 1, -1)])
+            snapshot["jobs"] = jobs
+            summary, options = asyncio.run(live(lambda: selected))
+            self.assertEqual(ids(options), ["2", "1"])
+            self.assertIn("Página 2 · 2 visibles", " ".join(summary))
+            return selected
+
+        def watch_exclusion(live):
+            snapshot["jobs"] = [dict(job, state="FAILED") if job["job_id"] == "2" else job
+                                for job in jobs]
+            _, options = asyncio.run(live(lambda: selected))
+            self.assertEqual(ids(options), ["1"])
+            self.assertEqual(options[0][0], "refresh")
+            providers.bridge_query.return_value = None
+            summary, options = asyncio.run(live(lambda: "refresh"))
+            self.assertIn("Datos de Jobs desactualizados", summary[0])
+            self.assertEqual(ids(options), ["1"])
+            providers.bridge_query.return_value = snapshot
+            summary, _ = asyncio.run(live(lambda: "refresh"))
+            self.assertNotIn("desactualizados", " ".join(summary))
+            return "back"
+
+        def scenario():
+            def open_state(options, kw):
+                asyncio.run(kw["live"](lambda: "state"))
+                return "state"
+
+            def select_state(options, kw):
+                self.assertIn(("SUCCEEDED", "SUCCEEDED"), options)
+                return "SUCCEEDED"
+
+            yield open_state
+            yield select_state
+            yield lambda options, kw: watch_admission(kw["live"])
+
+            def previous(options, kw):
+                self.assertEqual(kw["focus"], selected)
+                self.assertEqual(ids(options), ["2", "1"])
+                return "prev"
+
+            def following(options, kw):
+                self.assertEqual(ids(options), [str(n) for n in range(12, 2, -1)])
+                return "next"
+
+            yield previous
+            yield following
+            yield lambda options, kw: watch_exclusion(kw["live"])
+
+        steps = scenario()
+        ui.menu = Mock(side_effect=lambda title, options, **kw: next(steps)(options, kw))
+        admin.monitor()
+        admin.job_detail.assert_called_once()
+        self.assertEqual(admin.job_detail.call_args.args, ("2",))
 
 
 class CleanInstallRegressions(unittest.TestCase):

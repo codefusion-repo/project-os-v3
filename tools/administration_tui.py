@@ -97,19 +97,22 @@ class Terminal:
 
         refresh = asyncio.Event()
 
+        def focused_key():
+            return options[index][0] if index >= 0 else None
+
         async def poll(app):
             nonlocal descriptions, options, index, first_detail, pinned
             while True:
                 refresh.clear()
-                lines, updated = await live()
+                lines, updated = await live(focused_key)
                 updated = list(updated)
                 new_pinned = description_rows(lines[:2])
                 new_descriptions = description_rows(lines[2:])
                 if new_pinned != pinned or new_descriptions != descriptions or updated != options:
-                    focused = options[index][0] if index >= 0 else None
+                    focused = focused_key()
                     if index >= 0:
                         index = next((i for i, (key, _) in enumerate(updated) if key == focused),
-                                     min(index, len(updated) - 1))
+                                     0)
                     pinned, descriptions, options = new_pinned, new_descriptions, updated
                     first_detail = -len(descriptions)
                     index = max(index, first_detail)
@@ -118,6 +121,11 @@ class Terminal:
                     await asyncio.wait_for(refresh.wait(), timeout=2)
                 except asyncio.TimeoutError:
                     pass
+
+        if live is not None:
+            @keys.add("f5")
+            def refresh_now(_):
+                refresh.set()
 
         @keys.add("enter")
         def accept(event):
@@ -179,6 +187,8 @@ class Terminal:
                         "↑ ↓ mover   Enter elegir   Esc volver")
         if descriptions or live is not None:
             instructions += "   PgUp detalles · PgDn opciones"
+        if live is not None:
+            instructions += "   F5 actualizar"
         body = Window(FormattedTextControl(lambda: list(rows()), focusable=True), style="class:panel", wrap_lines=True, always_hide_cursor=True)
         panels = [header]
         if live is not None:
@@ -831,16 +841,12 @@ class Administration:
 
         filters = dict(state=None, type=None, project=None)
         activity = False
-        anchors = [None]
+        page_index = 0
         focus = None
         snapshot = None
         registry = {}
-        next_anchor = None
         page_size = 10
         types = {"terminal": "Terminal", "maintenance": "Mantenimiento"}
-
-        def key(job):
-            return job["created_at"], job["type"], job["job_id"]
 
         def query(*args):
             return self.providers.bridge_query(python, self.instance, *args)
@@ -856,8 +862,8 @@ class Administration:
 
         errors = []
 
-        def render():
-            nonlocal next_anchor
+        def render(focused=None):
+            nonlocal page_index
             nav = [("refresh", "Actualizar"), ("state", "Filtrar por estado"),
                    ("type", "Filtrar por tipo"), ("project", "Filtrar por proyecto"),
                    ("activity", "Ver historial" if activity else "Ver actividad"),
@@ -898,17 +904,23 @@ class Administration:
                                    "") if cwd is not None else ""
                 if project is None or project == association:
                     matched.append((job, association))
-            history = [(job, association) for job, association in matched
-                       if anchors[-1] is None or key(job) < anchors[-1]]
-            next_anchor = key(history[page_size - 1][0]) if len(history) > page_size else None
-            visible = history[:page_size]
+            # Every page is a slice of the same filtered, ordered snapshot.
+            # Follow the focused Job across page boundaries before drawing it.
+            if isinstance(focused, tuple):
+                for position, (job, _) in enumerate(matched):
+                    if (job["type"], job["job_id"]) == focused:
+                        page_index = position // page_size
+                        break
+            page_index = min(page_index, max(0, (len(matched) - 1) // page_size))
+            start = page_index * page_size
+            visible = matched[start:start + page_size]
             summary.insert(1, f'{"Actividad" if activity else "Historial"} · {len(matched)} resultados filtrados'
-                           f' · Página {len(anchors)} · {len(visible)} visibles')
+                           f' · Página {page_index + 1} · {len(visible)} visibles')
             if not visible:
                 summary.append("Sin ejecuciones para esta vista.")
-            if next_anchor:
+            if start + page_size < len(matched):
                 nav.insert(-1, ("next", "Página siguiente"))
-            if len(anchors) > 1:
+            if page_index:
                 nav.insert(-1, ("prev", "Página anterior"))
             rows = []
             for job, association in visible:
@@ -925,21 +937,23 @@ class Administration:
                 rows.append(((job["type"], job["job_id"]),
                              f'{job["state"]} · {types[job["type"]]} · {label} · {context}'
                              f' — {timestamp} UTC{duration} · ID {job["job_id"]}'))
-            return summary[:1] + errors + summary[1:], nav[:-1] + rows + nav[-1:]
+            return errors + summary, nav[:-1] + rows + nav[-1:]
 
-        async def refresh_async():
+        async def refresh_async(focused_key):
             nonlocal snapshot, registry, errors
             page, projects = await asyncio.to_thread(refresh)
             errors = []
             if page is None or "states" not in page:
+                if snapshot is not None:
+                    errors.append("× Datos de Jobs desactualizados.")
                 errors.append("× No se pudo leer la base de Jobs o el historial de mantenimiento.")
             else:
                 snapshot = page
             if projects is None:
-                errors.append("× No se pudo leer el registro de proyectos.")
+                errors.append("× Registro de proyectos desactualizado. Error de lectura.")
             else:
                 registry = projects
-            return render()
+            return render(focused_key())
 
         while True:
             descriptions, options = render()
@@ -948,13 +962,13 @@ class Administration:
             if choice in (None, "back"):
                 return
             focus = choice
-            if choice == "next" and next_anchor:
-                anchors.append(next_anchor)
+            if choice == "next":
+                page_index += 1
             elif choice == "prev":
-                anchors.pop()
+                page_index -= 1
             elif choice == "activity":
                 activity = not activity
-                anchors = [None]
+                page_index = 0
             elif choice in filters:
                 if choice == "state":
                     states = snapshot["states"] if snapshot else {}
@@ -970,7 +984,7 @@ class Administration:
                                         [("all", "Todos"), *options], focus=filters[choice] if filters[choice] is not None else "all")
                 if selected is not None:
                     filters[choice] = None if selected == "all" else selected
-                    anchors = [None]
+                    page_index = 0
             elif isinstance(choice, tuple):
                 kind, ident = choice
                 if kind == "maintenance":
