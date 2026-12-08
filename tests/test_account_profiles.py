@@ -1026,7 +1026,8 @@ else:
 
     def test_aws_install_prerequisites_use_native_consent_before_mutating_target(self):
         target = setup.provider_directory() / "aws"
-        target.mkdir(mode=0o700, parents=True)
+        self.assertTrue(setup.owned_directory(target.parent, create=True, private=True))
+        target.mkdir(mode=0o700)
         (target / accounts.INSTALL_MARKER).touch(mode=0o600)
         sentinel = target / "partial-fixture"
         sentinel.touch()
