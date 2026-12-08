@@ -27,6 +27,13 @@ tui = load("administration_tui")
 local = selector.project_local
 
 
+def write_netlify_fixture(reference):
+    path = setup.netlify_reference_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch(mode=0o600)
+    path.write_text(json.dumps(reference))
+
+
 class RecordingUI:
     def __init__(self, consent=True):
         self.consented = consent
@@ -112,7 +119,7 @@ class Providers(unittest.TestCase):
     def test_netlify_infisical_reference_and_child_only_access(self):
         reference = {"project_id": "11111111-2222-3333-4444-555555555555", "environment": "dev"}
         with tempfile.TemporaryDirectory() as directory, patch.object(Path, "home", return_value=Path(directory)):
-            setup.save_netlify_reference(reference)
+            write_netlify_fixture(reference)
             self.assertEqual(setup.read_netlify_reference(), reference)
             self.assertEqual(setup.netlify_reference_path().stat().st_mode & 0o777, 0o600)
             self.assertNotIn("token", setup.netlify_reference_path().read_text().lower())
@@ -152,30 +159,18 @@ class Providers(unittest.TestCase):
         with patch.object(setup, "netlify_secret", return_value="fixture"), \
                 patch.object(setup.subprocess, "run", return_value=Mock(returncode=0, stdout="{}")):
             self.assertEqual(setup.netlify_command([], reference=reference, verify=True), 1)
-        ui = RecordingUI()
-        ui.menu = Mock(return_value="reuse")
-        ui.guide = Mock(return_value=False)
-        with patch.object(setup, "read_netlify_reference", return_value=reference), \
-                patch.object(setup, "infisical_access", return_value=("https://example.invalid", "fixture")), \
-                patch.object(setup, "prepare_netlify_secret", return_value=True), \
-                patch.object(setup, "netlify_command", return_value=1), patch.object(setup, "save_netlify_reference") as save:
-            self.assertFalse(setup.configure_netlify_reference(ui, root=ROOT))
-            save.assert_not_called()
 
-    def test_netlify_reference_repair_and_disconnect_without_native_logout(self):
+    def test_netlify_retire_existing_reference_and_preserve_external_target(self):
         reference = {"project_id": "11111111-2222-3333-4444-555555555555", "environment": "dev"}
         with tempfile.TemporaryDirectory() as directory, patch.object(Path, "home", return_value=Path(directory)):
-            setup.save_netlify_reference(reference)
+            write_netlify_fixture(reference)
             path = setup.netlify_reference_path()
             path.write_text("{")
             with self.assertRaises(ValueError):
                 setup.read_netlify_reference()
             self.assertTrue(setup.disconnect_netlify_reference(RecordingUI()))
             self.assertFalse(path.exists())
-            setup.save_netlify_reference(reference)
-            path.write_text("{")
-            setup.save_netlify_reference(reference)
-            self.assertEqual(setup.read_netlify_reference(), reference)
+            write_netlify_fixture(reference)
             path.unlink()
             target = Path(directory) / "unrelated"
             target.write_text("fixture")
@@ -184,21 +179,18 @@ class Providers(unittest.TestCase):
             self.assertTrue(path.is_symlink())
             self.assertEqual(target.read_text(), "fixture")
 
-    def test_netlify_tui_refreshes_observed_state_and_has_only_five_actions(self):
+    def test_netlify_tui_verifies_only_at_operator_request(self):
         ui = Mock()
         ui.menu.side_effect = ["verify", "back"]
         admin = tui.Administration(selector, setup, ui=ui)
         with patch.object(setup, "native_detect", return_value="Instalado"), \
-                patch.object(setup, "netlify_status", side_effect=[
-                    "No verificado", "Identidad verificada"]) as verify:
+                patch.object(setup, "netlify_status", return_value="Identidad verificada") as verify:
             admin.native("Netlify")
-        self.assertEqual(verify.call_count, 2)
+        verify.assert_called_once_with()
+        ui.command_result.assert_called_once_with("PAT en Infisical", ["Identidad verificada"])
         self.assertEqual([key for key, _ in ui.menu.call_args.args[1]],
-                         ["configure", "repair", "verify", "disconnect", "back"])
-        self.assertIn("× Autenticación · No verificado", ui.menu.call_args_list[0].kwargs["descriptions"])
-        self.assertIn("✓ Autenticación · Identidad verificada", ui.menu.call_args.kwargs["descriptions"])
-        self.assertIn("Método · Infisical (Personal Access Token)", ui.menu.call_args.kwargs["descriptions"])
-        self.assertFalse(any("Sesión CLI" in row for row in ui.menu.call_args.kwargs["descriptions"]))
+                         ["verify", "repair", "disconnect", "back"])
+        self.assertFalse(any("OAuth" in row for row in ui.menu.call_args.kwargs["descriptions"]))
 
     def test_netlify_status_requires_real_verification(self):
         reference = {"project_id": "11111111-2222-3333-4444-555555555555", "environment": "dev"}
@@ -212,110 +204,34 @@ class Providers(unittest.TestCase):
             self.assertEqual(setup.netlify_status(), "Sin configurar")
         command.assert_not_called()
 
-    def test_netlify_reuses_verified_existing_reference_without_prompt(self):
-        ui = Mock()
-        reference = {"project_id": "11111111-2222-3333-4444-555555555555", "environment": "dev"}
-        with patch.object(setup, "read_netlify_reference", return_value=reference), \
-                patch.object(setup, "netlify_command", return_value=0), \
-                patch.object(setup, "infisical_access") as access, patch.object(setup, "save_netlify_reference") as save:
-            self.assertTrue(setup.configure_netlify_reference(ui, root=ROOT))
-        access.assert_not_called()
-        save.assert_not_called()
-        ui.menu.assert_not_called()
-        ui.entry.assert_not_called()
-
-    def test_netlify_project_create_only_after_consent_and_native_environment_selection(self):
-        ui = Mock()
-        ui.menu.side_effect = ["create", "dev"]
-        ui.entry.return_value = "project-os-v3"
-        ui.confirm.return_value = True
-        project = {"id": "11111111-2222-3333-4444-555555555555", "name": "project-os-v3",
-                   "environments": [{"slug": "dev", "name": "Development"}]}
-        session = ("https://example.invalid", "fixture-access")
-        with patch.object(setup, "infisical_projects", return_value=[]), \
-                patch.object(setup, "infisical_json", return_value={"project": project}) as request:
-            self.assertEqual(setup.select_netlify_project(ui, session),
-                             {"project_id": project["id"], "environment": "dev"})
-            self.assertEqual(request.call_args.args[1], "/api/v1/projects")
-            self.assertEqual(request.call_args.kwargs["payload"]["projectName"], "project-os-v3")
-        ui.menu.side_effect = ["create"]
-        ui.confirm.return_value = False
-        with patch.object(setup, "infisical_projects", return_value=[]), patch.object(setup, "infisical_json") as request:
-            self.assertIsNone(setup.select_netlify_project(ui, session))
-            request.assert_not_called()
-
-    def test_netlify_secret_create_only_on_missing_never_overwrites(self):
-        reference = {"project_id": "11111111-2222-3333-4444-555555555555", "environment": "dev"}
-        session = ("https://example.invalid", "fixture-access")
-        ui = RecordingUI()
-        with patch.object(setup, "netlify_secret_record", return_value={"secretKey": "NETLIFY_AUTH_TOKEN"}), \
-                patch.object(setup, "infisical_json") as request:
-            self.assertTrue(setup.prepare_netlify_secret(ui, reference, session))
-            request.assert_not_called()
-        with patch.object(setup, "netlify_secret_record", side_effect=ValueError("INFISICAL_HTTP_403")), \
-                patch.object(setup, "infisical_json") as request:
-            with self.assertRaises(ValueError):
-                setup.prepare_netlify_secret(ui, reference, session)
-            request.assert_not_called()
-        with patch.object(setup, "netlify_secret_record", side_effect=[
-                ValueError("INFISICAL_HTTP_404"), {"secretKey": "NETLIFY_AUTH_TOKEN"}]), \
-                patch.object(setup, "infisical_json", side_effect=ValueError("INFISICAL_REQUEST_FAILED")) as request:
-            self.assertTrue(setup.prepare_netlify_secret(ui, reference, session))
-            request.assert_called_once()
-            self.assertEqual(request.call_args.kwargs["payload"]["secretValue"], "")
-
-    def test_netlify_dependency_recovery_and_pending_locator(self):
+    def test_netlify_repair_reconnects_only_machine_identity_for_existing_reference(self):
         ui = Mock()
         ui.confirm.return_value = True
-        ui.guide.return_value = False
         reference = {"project_id": "11111111-2222-3333-4444-555555555555", "environment": "dev"}
-        session = ("https://example.invalid", "fixture-access")
-        with patch.object(setup, "read_netlify_reference", return_value=None), \
-                patch.object(setup, "infisical_access", side_effect=[ValueError("INFISICAL_MACHINE_UNCONFIGURED"), session]), \
-                patch.object(setup, "prepare_native_tool", return_value=True), \
+        with patch.object(setup, "read_netlify_reference", side_effect=[None, reference]), \
+                patch.object(setup, "prepare_native_tool", return_value=True) as prepare, \
                 patch.object(setup, "configure_infisical", return_value="machine") as configure, \
-                patch.object(setup, "select_netlify_project", return_value=reference), \
-                patch.object(setup, "prepare_netlify_secret", return_value=True), \
-                patch.object(setup, "netlify_command", return_value=1), patch.object(setup, "save_netlify_reference") as save:
-            self.assertFalse(setup.configure_netlify_reference(ui, root=ROOT))
+                patch.object(setup, "netlify_command") as command:
+            self.assertFalse(setup.repair_netlify_reference(ui, root=ROOT))
+            prepare.assert_not_called()
+            self.assertTrue(setup.repair_netlify_reference(ui, root=ROOT))
         self.assertTrue(configure.call_args.kwargs["machine_only"])
-        save.assert_called_once_with(reference)
-        self.assertIn("https://app.netlify.com/user/applications#personal-access-tokens", str(ui.guide.call_args))
-        self.assertIn("https://example.invalid/project/" + reference["project_id"] + "/settings", str(ui.guide.call_args))
+        command.assert_not_called()
 
-    def test_netlify_pagination_and_transient_failure(self):
-        session = ("https://example.invalid", "fixture-access")
-        rows = [{"id": str(i)} for i in range(26)]
-        with patch.object(setup, "infisical_json", side_effect=[
-                {"projects": rows[:25], "totalCount": 26}, {"projects": rows[25:], "totalCount": 26}]) as api:
-            self.assertEqual(setup.infisical_projects(session), rows)
-            self.assertIn("offset=25", api.call_args.args[1])
-        with patch.object(setup, "infisical_json", side_effect=[
-                {"projects": rows[:25], "totalCount": 26}, {"projects": rows[:1], "totalCount": 26}]):
-            with self.assertRaises(ValueError):
-                setup.infisical_projects(session)
+    def test_netlify_retirement_returns_to_profiles_without_a_remote_query(self):
         ui = Mock()
-        with patch.object(setup, "read_netlify_reference", return_value=None), patch.object(setup, "infisical_access", side_effect=ValueError("INFISICAL_REQUEST_FAILED")), patch.object(setup, "configure_infisical") as configure:
-            self.assertFalse(setup.configure_netlify_reference(ui, root=ROOT))
-        configure.assert_not_called()
-        ui.confirm.assert_not_called()
-
-    def test_netlify_actions_use_only_infisical_without_native_session_mutations(self):
-        ui = Mock()
-        ui.menu.side_effect = ["configure", "repair", "disconnect", "back"]
+        ui.confirm.return_value = True
+        ui.menu.side_effect = ["service", "disconnect", "back"]
         admin = tui.Administration(selector, setup, ui=ui)
-        with patch.object(setup, "native_detect", return_value="Instalado"), \
-                patch.object(setup, "netlify_status", return_value="Identidad verificada"), \
-                patch.object(setup, "configure_netlify_reference") as configure, \
-                patch.object(setup, "disconnect_netlify_reference") as disconnect, \
-                patch.object(setup, "native_setup") as native_setup, \
-                patch.object(setup, "native_disconnect") as native_disconnect:
-            admin.native("Netlify")
-        self.assertEqual([call.kwargs["reconnect"] for call in configure.call_args_list], [False, True])
-        disconnect.assert_called_once_with(ui)
-        native_setup.assert_not_called()
-        native_disconnect.assert_not_called()
-        self.assertEqual(ui.menu.call_count, 4)
+        with tempfile.TemporaryDirectory() as directory, patch.object(Path, "home", return_value=Path(directory)), \
+                patch.object(setup, "native_detect", return_value="Instalado"), \
+                patch.object(setup, "netlify_status") as verify:
+            write_netlify_fixture({"project_id": "11111111-2222-3333-4444-555555555555", "environment": "dev"})
+            admin.account_menu(setup.account_profiles(), "netlify")
+            self.assertIsNone(setup.read_netlify_reference())
+        verify.assert_not_called()
+        self.assertIn("service", dict(ui.menu.call_args_list[0].args[1]))
+        self.assertNotIn("service", dict(ui.menu.call_args_list[-1].args[1]))
 
     def test_reused_github_session_repairs_only_https_helper_with_consent(self):
         provider = setup.NATIVE["GitHub CLI"]
@@ -793,7 +709,8 @@ class ProductionAdministration(unittest.TestCase):
 
     def test_catalog_and_native_sessions(self):
         self.assertEqual(set(setup.INTEGRATIONS), {"Git y GitHub", "Codex", "Local Bridge",
-            "Infisical", "Resend", "Google Drive", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase", "ADB"})
+            "Infisical", "Resend", "Google Drive", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase",
+            "AWS CLI v2", "OCI CLI", "Google Cloud CLI", "ADB"})
         self.assertEqual(setup.NATIVE["Infisical"]["verify"], ("infisical", "login", "status"))
         calls = []
         ok = setup.native_setup("Codex", setup.NATIVE["Codex"], RecordingUI(), root=ROOT,

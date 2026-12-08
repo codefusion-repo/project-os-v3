@@ -926,12 +926,14 @@ def configure_project(project, config, args):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv[:1] == ["netlify"]:
+    if argv[:1] in (["netlify"], ["accounts"]):
         # Explicit execution of a native provider CLI, independent of prompt generation.
         spec = importlib.util.spec_from_file_location("provider_setup", ROOT / "tools/provider_setup.py")
         provider = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(provider)
         provider.activate_native_paths(ROOT)
+        if argv[0] == "accounts":
+            return provider.account_profiles().cli(provider, ROOT, argv[1:])
         if argv[1:] == ["--verify"]:
             result = provider.netlify_command([], verify=True)
             print("NETLIFY_IDENTITY_VERIFIED" if result == 0 else "NETLIFY_ACCESS_UNCONFIRMED")

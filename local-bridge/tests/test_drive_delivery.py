@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import threading
 import json
 import os
+import sys
 from unittest.mock import patch
 from pathlib import Path
 import tempfile
@@ -141,6 +142,89 @@ class DriveDeliveryTests(unittest.TestCase):
         self.assertEqual(self.uploads, [BODY])
         self.assertEqual(self.media_reads, 1)
         self.assertTrue(all(prefs["recipient"] not in x.read_text() for x in path.glob("*.json")))
+
+    def test_profile_delivery_reuses_service_notification_preferences(self):
+        kit = Path(__file__).resolve().parents[2]
+        with patch.object(sys, "path", [str(kit / "tools"), *sys.path]):
+            import provider_setup
+        accounts = provider_setup.account_profiles()
+        from project_os_bridge import drive_setup, resend
+        from project_os_bridge.maintenance import save
+        service = self.file.parent / "service-home"
+        config = resend.session_path(service).parent
+        config.mkdir(parents=True, mode=0o700)
+        prefs = {"recipient": "fixture@example.invalid", "jobs": True,
+                 "maintenance": False, "since": "2026-01-01T00:00:00+00:00"}
+        save(config / "notifications.json", prefs)
+        # No Resend session/key is needed by the Drive recording process.
+        root = self.file.parent / "state"
+        job = root / "logs" / ("b" * 32)
+        job.mkdir(parents=True, mode=0o700)
+        source = str(self.file)
+        record = {"file_id": "file", "folder": "folder", "name": "artifact.bin",
+                  "sha256": SHA, "size": len(BODY)}
+        args = ["deliver", "--file-id", "file", "--folder", "folder", "--name",
+                "artifact.bin", "--sha256", SHA, source]
+        fixture = """
+import sys
+import os
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv.pop(1))
+from project_os_bridge import drive_delivery, drive_setup
+expected = Path(sys.argv.pop(1))
+size = int(sys.argv.pop(1))
+assert drive_setup.credential_path() == expected
+assert "RESEND_API_KEY" not in os.environ
+assert "NETLIFY_AUTH_TOKEN" not in os.environ
+record = {"file_id": "file", "folder": "folder", "name": "artifact.bin",
+          "sha256": sys.argv[sys.argv.index("--sha256")+1] if "--sha256" in sys.argv else "",
+          "size": size}
+def client(path):
+    assert path == expected
+    assert path.read_text() == expected.parent.parent.parent.parent.name
+    from unittest.mock import Mock
+    obj = Mock()
+    obj.deliver.return_value = {"size": record["size"]}
+    obj.verify_existing.return_value = record
+    return obj
+with patch.object(drive_delivery, "DrivePublisher", side_effect=client):
+    drive_delivery.main()
+"""
+        package = Path(drive_setup.__file__).resolve().parents[1]
+        with patch.dict(os.environ, {"HOME": str(service), "PROJECT_OS_JOB_EVIDENCE": str(job),
+                                     "RESEND_API_KEY": "synthetic", "NETLIFY_AUTH_TOKEN": "synthetic"}, clear=True):
+            os.environ["PATH"] = "/usr/bin:/bin"
+            for index in ("profile-a", "profile-b"):
+                home = service / index
+                credential = drive_setup.credential_path(home)
+                credential.parent.mkdir(parents=True, mode=0o700)
+                credential.write_text(index)
+                credential.chmod(0o600)
+                command = [sys.executable, "-I", "-B", "-c", fixture, str(package), str(credential), str(len(BODY))]
+                # Exercise the real selector child environment and CLI with fake provider I/O.
+                self.assertEqual(accounts.child(command + args, "drive", home).returncode, 0)
+                self.assertEqual(notification_deliveries(root, job.name, prefs), [])
+                self.assertEqual(accounts.child(command + args + ["--notify"], "drive", home).returncode, 0)
+                self.assertEqual(notification_deliveries(root, job.name, prefs), [record])
+                self.assertEqual(accounts.child(command + ["verify-existing", "--file-id", "file",
+                    "--folder", "folder", "--name", "artifact.bin", "--sha256", SHA, "--size",
+                    str(len(BODY)), "--notify"], "drive", home).returncode, 0)
+                self.assertEqual(accounts.child(command + ["notify-folder", "--folder", "folder"],
+                                                "drive", home).returncode, 0)
+                self.assertEqual(notification_deliveries(root, job.name, prefs), [record, {"folder": "folder"}])
+                self.assertEqual(notification_deliveries(root, job.name,
+                    {**prefs, "recipient": "changed@example.invalid"}), [])
+                for item in job.glob("*.json"):
+                    self.assertNotIn(prefs["recipient"], item.read_text())
+                    item.unlink()
+            save(config / "notifications.json", {**prefs, "jobs": False})
+            self.assertEqual(accounts.child(command + args + ["--notify"], "drive", home).returncode, 0)
+            self.assertEqual(list(job.glob("*.json")), [])
+            save(config / "notifications.json", prefs)
+            del os.environ["PROJECT_OS_JOB_EVIDENCE"]
+            self.assertEqual(accounts.child(command + args + ["--notify"], "drive", home).returncode, 0)
+            self.assertEqual(list(job.glob("*.json")), [])
 
     def test_project_folder_reuse_and_ambiguity(self):
         client = DrivePublisher(self.credential, transport=httpx.MockTransport(self.handle))

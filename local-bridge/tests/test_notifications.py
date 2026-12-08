@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import sys
 import tempfile
 import threading
 import unittest
@@ -247,6 +248,92 @@ class NotificationTests(unittest.TestCase):
         run_pending(self.jobs,enabled=lambda:True,notify=self.poll)
         self.assertEqual(self.jobs.get("fixture",ident)["state"],"SUCCEEDED")
         self.request.assert_called_once()
+
+    def test_worker_drive_notification_through_selected_codex_profile(self):
+        from project_os_bridge import drive_setup
+        from project_os_bridge.drive_delivery import notification_deliveries
+
+        kit = Path(__file__).resolve().parents[2]
+        with patch.object(sys, "path", [str(kit / "tools"), *sys.path]):
+            import provider_setup
+        accounts = provider_setup.account_profiles()
+        service = self.root / "service"
+        service.mkdir(mode=0o700)
+        self.path = resend.session_path(service)
+        self.path.parent.mkdir(parents=True, mode=0o700)
+        m.save(self.path, {"api_key": "re_fixture_only", "sender": "sender@example.test"})
+        self.enable()
+        fixture_bin = self.root / "bin"
+        fixture_bin.mkdir()
+        env = {"HOME": str(service), "PATH": f"{fixture_bin}:/usr/bin:/bin",
+               "RESEND_API_KEY": "synthetic", "PROJECT_OS_NOTIFICATION_HOME": str(self.root / "wrong")}
+
+        with patch.dict(os.environ, env, clear=True):
+            profiles = accounts.Profiles(provider_setup, kit)
+            homes = {}
+            for key, profile in (("codex", "c" * 32), ("drive", "d" * 32)):
+                with profiles.open(key, profile, edit=True, create=True) as path:
+                    home = path / ("a" * 32)
+                    home.mkdir(mode=0o700)
+                    profiles.write(path, home, None, None, "fixture")
+                    homes[key] = home
+            credential = drive_setup.credential_path(homes["drive"])
+            credential.parent.mkdir(parents=True, mode=0o700)
+            m.save(credential, {"fixture": "selected-drive"})
+            drive = fixture_bin / "drive-python"
+            package = Path(drive_setup.__file__).resolve().parents[1]
+            drive.write_text(f"""#!{sys.executable}
+import os, sys
+from unittest.mock import Mock, patch
+sys.path.insert(0, {str(package)!r})
+from project_os_bridge import drive_delivery, drive_setup
+assert not {{'CODEX_HOME', 'RESEND_API_KEY'}} & os.environ.keys()
+assert os.environ['PROJECT_OS_NOTIFICATION_HOME'] == {str(service)!r}
+path = drive_setup.credential_path()
+assert str(path) == {str(credential)!r}
+assert 'selected-drive' in path.read_text()
+assert sys.argv[1:4] == ['-I', '-m', 'project_os_bridge.drive_delivery']
+sys.argv = sys.argv[3:]
+with patch.object(drive_delivery, 'DrivePublisher', return_value=Mock(
+        deliver=Mock(return_value={{'size': 1}}))):
+    drive_delivery.main()
+""")
+            codex = fixture_bin / "codex"
+            codex.write_text(f"""#!{sys.executable}
+import os, sys
+from pathlib import Path
+assert Path.home() == Path({str(service)!r})
+assert os.environ['CODEX_HOME'] == {str(homes['codex'] / '.codex')!r}
+assert not {{'RESEND_API_KEY', 'PROJECT_OS_NOTIFICATION_HOME'}} & os.environ.keys()
+assert Path(os.environ['PROJECT_OS_JOB_EVIDENCE']).parent == Path({str(self.state / 'logs')!r})
+sys.path.insert(0, {str(kit / 'tools')!r})
+import provider_setup
+provider_setup.bridge_runtime = lambda root: Path({str(drive)!r})
+assert sys.argv[1] == 'exec'
+raise SystemExit(provider_setup.account_profiles().cli(
+    provider_setup, Path({str(kit)!r}), ['run', 'drive', {'d' * 32!r}, *sys.argv[2:]]))
+""")
+            for executable in (drive, codex):
+                executable.chmod(0o700)
+            artifact = self.root / "artifact"
+            artifact.write_bytes(b"x")
+            base = [sys.executable, str(kit / "tools/select.py"), "accounts", "run",
+                    "codex", "c" * 32, "exec", "deliver", "--file-id", "file", "--folder", "folder",
+                    "--sha256", "a" * 64, "--name", "artifact", str(artifact)]
+            private = self.jobs.submit("fixture", base, str(self.root), "no-consent")["job_id"]
+            shared = self.jobs.submit("fixture", [*base, "--notify"], str(self.root), "consent")["job_id"]
+            run_pending(self.jobs, enabled=lambda: True, notify=self.poll)
+
+        prefs = resend.preferences(self.path)
+        for ident in (private, shared):
+            self.assertEqual(self.jobs.get("fixture", ident)["state"], "SUCCEEDED")
+        self.assertEqual(notification_deliveries(self.state, private, prefs), [])
+        self.assertEqual(len(notification_deliveries(self.state, shared, prefs)), 1)
+        payloads = [call.kwargs["payload"] for call in self.request.call_args_list]
+        self.assertEqual(len(payloads), 2)
+        link = "https://drive.google.com/drive/folders/folder"
+        self.assertEqual(sum(link in payload["html"] for payload in payloads), 1)
+        self.assertTrue(all(payload["to"] == [prefs["recipient"]] for payload in payloads))
 
     def test_invalid_preferences_do_not_break_status_or_session(self):
         m.save(self.path.with_name("notifications.json"),{"invalid":True})

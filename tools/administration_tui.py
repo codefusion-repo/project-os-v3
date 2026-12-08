@@ -9,6 +9,7 @@ import stat
 import fcntl
 import platform
 import shutil
+import subprocess
 import re
 import sys
 import time
@@ -368,10 +369,15 @@ class Administration:
                    "Google Drive": "Entrega privada de archivos",
                    "Supabase": "CLI y acceso nativo a proyectos",
                    "Vercel": "CLI y sesión de despliegue",
-                   "Cloudflare": "Wrangler y cuenta de Workers",
-                   "Netlify": "CLI y autenticación mediante Infisical",
+                   "Cloudflare": "Wrangler y API token de Workers",
+                   "Netlify": "CLI y sitios autorizados",
                    "Firebase": "CLI y proyectos Google",
+                   "AWS CLI v2": "Infraestructura AWS",
+                   "OCI CLI": "Infraestructura Oracle Cloud",
+                   "Google Cloud CLI": "Infraestructura Google Cloud",
                    "ADB": "Dispositivos y emuladores autorizados"}
+        accounts = self.providers.account_profiles()
+        keys = {row[0]: key for key, row in accounts.ACCOUNTS.items()}
         focus = None
         while True:
             status = self.status()
@@ -391,10 +397,143 @@ class Administration:
                 self.toolchains()
             elif choice == "Local Bridge":
                 self.bridge()
-            elif choice in {"Google Drive", "Resend"}:
-                self.api_provider(choice)
+            elif choice in keys:
+                self.account_menu(accounts, keys[choice])
             else:
                 self.native(choice)
+
+    def account_menu(self, accounts, key):
+        name, native, _, _ = accounts.ACCOUNTS[key]
+        registry = accounts.Profiles(self.providers, self.root)
+        provider = self.providers.NATIVE.get(native)
+        service_settings = {
+            "github": "GitHub del runtime — Contexto y mantenimiento de Bridge",
+            "codex": "Codex del runtime — Delegación local",
+            "resend": "Resend del servicio — Credencial y preferencias de avisos",
+            "drive": "Drive del servicio — Credencial para entregas de Bridge",
+        }
+        focus = None
+        while True:
+            try:
+                entries = registry.list(key)
+            except (OSError, ValueError):
+                self.ui.show(name, ["El directorio de perfiles no es seguro o no está disponible."])
+                return
+            options = [("configure", "Configurar — Conectar una cuenta")]
+            options.extend((profile, clean("Perfil incompleto" if identity is None else identity or "Cuenta")
+                            + " · " + profile[:8])
+                           for profile, identity in entries)
+            if key == "github":
+                options.append(("author", "Editar autor Git — Identidad de los commits"))
+            if key in service_settings:
+                options.append(("service", service_settings[key]))
+            if key == "netlify" and self.providers.netlify_reference_path().is_file():
+                options.append(("service", "PAT en Infisical — Administrar referencia existente"))
+            guidance = list(self.providers.PROVIDER_GUIDANCE[name])
+            if key == "cloudflare":
+                guidance = [
+                    "Conecta el perfil con un API token autorizado mediante el campo oculto.",
+                    "Reconectar reemplaza el token del perfil. Las sesiones nativas anteriores siguen en su ubicación.",
+                    "Verificar consulta el estado del token y la identidad disponible.",
+                ]
+            if provider:
+                status = self.providers.native_detect(provider, run=self.providers.probe)
+                guidance.insert(0, state_row("Herramienta", status))
+            choice = self.ui.menu(name, options + [("back", "Volver")], focus=focus, descriptions=guidance)
+            if choice in (None, "back"):
+                return
+            focus = choice
+            try:
+                if choice == "author":
+                    self.providers.native_setup("Git", self.providers.NATIVE["Git"], self.ui,
+                                                root=self.root, edit=True)
+                elif choice == "service":
+                    if provider is None:
+                        self.api_provider(name, service=True)
+                    else:
+                        self.native(name)
+                elif choice == "configure":
+                    if provider:
+                        if key in accounts.CLOUD_DOCS:
+                            target = self.providers.provider_directory() / key
+                            needs_install = (status == "Ausente"
+                                             or (status == "AWS CLI v1" and not os.path.lexists(target))
+                                             or (target / accounts.INSTALL_MARKER).is_file())
+                            if key == "aws" and needs_install and status == "Instalado":
+                                # A working external v2 takes precedence over an unfinished managed copy.
+                                needs_install = shutil.which("aws") == str(target / "bin/aws")
+                            if needs_install:
+                                installed = accounts.install_cloud(key, self.providers, self.ui)
+                                if not installed:
+                                    self.account_result(name, installed)
+                                    continue
+                                self.providers.activate_native_paths(self.root)
+                                status = None
+                        if not self.providers.prepare_native_tool(name if key != "github" else native, provider,
+                                self.ui, run=self.providers.probe, launch=self.providers.execute, which=shutil.which,
+                                status=status):
+                            continue
+                    self.account_result(name, registry.configure(key, self.ui))
+                else:
+                    self.account_actions(registry, name, key, choice, incomplete=dict(entries)[choice] is None)
+            except BlockingIOError:
+                self.account_message(name, "Perfil o instalación en uso. Intenta nuevamente cuando termine la operación.")
+            except (TimeoutError, subprocess.TimeoutExpired):
+                self.account_message(name, "La operación agotó el tiempo de espera.")
+            except (KeyboardInterrupt, EOFError):
+                self.account_result(name, None)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                if str(exc) == "WRANGLER_ENV_FILE_REQUIRED":
+                    self.account_message(name, "La CLI Wrangler en PATH es incompatible con perfiles. Usa una versión con --env-file.")
+                else:
+                    self.account_result(name, False)
+
+    def account_message(self, name, message):
+        getattr(self.ui, "command_result", self.ui.show)(name, [message])
+
+    def account_result(self, name, outcome):
+        if outcome is None:
+            message = "Operación cancelada."
+        elif outcome is True:
+            message = "Operación confirmada."
+        else:
+            profiles = self.providers.account_profiles()
+            message = (profiles.RESEND_VERIFICATION | profiles.CLOUDFLARE_VERIFICATION).get(
+                outcome, "La operación falló o el proveedor no confirmó el acceso.")
+        self.account_message(name, message)
+
+    def account_actions(self, registry, name, key, profile, *, incomplete=False):
+        options = [] if incomplete else [
+            ("verify", "Verificar — Consultar la sesión del perfil"),
+            ("repair", "Reconectar — Autenticar nuevamente este perfil"),
+            ("label", "Editar etiqueta local — Distinguir credenciales"),
+        ]
+        options.extend([("disconnect", "Desconectar — Retirar este perfil local"), ("back", "Volver")])
+        while True:
+            choice = self.ui.menu(name, options, descriptions=[
+                ("Perfil incompleto: " if incomplete else "Perfil: ") + profile])
+            if choice in (None, "back"):
+                return
+            if choice == "verify":
+                _, message = registry.check(key, profile)
+                self.account_message(name, message)
+            elif choice == "repair":
+                self.account_result(name, registry.configure(key, self.ui, profile))
+            elif choice == "label":
+                self.account_result(name, registry.rename(key, profile, self.ui))
+            elif choice == "disconnect":
+                if not self.ui.confirm("Desconectar " + name, [
+                        "Elimina la sesión local de este perfil. La revocación remota se gestiona con el proveedor."]):
+                    self.account_result(name, None)
+                    continue
+                outcome = registry.disconnect(key, profile)
+                if outcome is False:
+                    self.account_message(name, "Retirada local incompleta. Vuelve a seleccionar Desconectar para reintentar.")
+                elif outcome is True:
+                    self.account_message(name, "Perfil retirado localmente.")
+                else:
+                    self.account_result(name, None)
+                return
 
     def toolchains_quiescent(self):
         if not os.path.lexists(self.instance):
@@ -452,35 +591,31 @@ class Administration:
 
     def netlify(self):
         provider = self.providers.NATIVE["Netlify"]
+        name = "PAT en Infisical"
         focus = None
         while True:
             installed = self.providers.native_detect(provider)
-            info = [state_row("Herramienta", installed)]
-            if installed == "Instalado":
-                info.append(state_row("Autenticación", self.providers.netlify_status()))
-                info.append("Método · Infisical (Personal Access Token)")
-            else:
-                info.append("Autenticación pendiente de instalar la herramienta.")
-            choice = self.ui.menu("Netlify", [
-                ("configure", "Configurar — Preparar herramienta y autenticación"),
-                ("repair", "Reconectar — Recuperar acceso mediante Infisical"),
-                ("verify", "Verificar — Consultar identidad real"),
-                ("disconnect", "Desconectar — Retirar referencia local"),
-                ("back", "Volver")], descriptions=[*info, *self.providers.PROVIDER_GUIDANCE["Netlify"]], focus=focus)
+            choice = self.ui.menu(name, [
+                ("verify", "Verificar — Consultar identidad mediante el PAT"),
+                ("repair", "Reconectar — Recuperar Machine Identity y revisar el PAT"),
+                ("disconnect", "Retirar — Eliminar la referencia local"),
+                ("back", "Volver")], descriptions=[
+                    state_row("Herramienta", installed),
+                    "Canal de instalación mediante Universal Auth. Los perfiles Netlify se conectan desde Configurar."],
+                focus=focus)
             if choice in (None, "back"):
                 return
             focus = choice
-            if choice == "verify":
-                # Re-enter the loop for a fresh observation, not a saved-state claim.
-                continue
             if choice == "disconnect":
-                self.providers.disconnect_netlify_reference(self.ui)
-                continue
-            if installed == "Instalado" or self.providers.prepare_native_tool(
+                if self.providers.disconnect_netlify_reference(self.ui):
+                    return
+            elif choice == "repair":
+                self.providers.repair_netlify_reference(self.ui, root=self.root)
+            elif installed == "Instalado" or self.providers.prepare_native_tool(
                     "Netlify", provider, self.ui,
                     run=lambda args: self.providers.probe(args, cwd=self.root),
                     launch=lambda args: self.providers.execute(args, cwd=self.root), which=shutil.which):
-                self.providers.configure_netlify_reference(self.ui, root=self.root, reconnect=choice == "repair")
+                self.account_message(name, self.providers.netlify_status())
 
     def native(self, name):
         if name == "Netlify":
@@ -517,10 +652,11 @@ class Administration:
             else:
                 self.providers.native_disconnect(native_name, provider, self.ui, root=self.root)
 
-    def api_provider(self, name):
+    def api_provider(self, name, *, service=False):
+        title = {"Google Drive": "Drive del servicio", "Resend": "Resend del servicio"}[name] if service else name
         python = self.python()
         if not python:
-            self.ui.show(name, ["Instala el runtime revisado desde Integraciones → Local Bridge."])
+            self.ui.show(title, ["Instala el runtime revisado desde Integraciones → Local Bridge."])
             return
         module = "drive_setup" if name == "Google Drive" else "resend"
         cmd = [str(python), "-I", "-m", "project_os_bridge." + module]
@@ -539,23 +675,23 @@ class Administration:
                                      "Avisos de mantenimiento: " + ("Activos" if notices.get("maintenance") else "No activos"),
                                      "Compartir descripción del Job: " + ("Sí" if notices.get("include_label") else "No")])
             options.extend([("disconnect", "Desconectar — Retirar sesión local"), ("back", "Volver")])
-            choice = self.ui.menu(name, options, descriptions=descriptions)
+            choice = self.ui.menu(title, options, descriptions=descriptions)
             if choice in (None, "back"):
                 return
             if choice == "disconnect" and not self.ui.confirm("Desconectar " + name, [
                     "Retira la sesión guardada de esta instalación. Los recursos permanecen en el proveedor."]):
                 continue
             if choice == "configure" and state == "Sesión guardada":
-                self.ui.show(name, ["La sesión ya está guardada. Usa Verificar o Reconectar."])
+                self.ui.show(title, ["La sesión ya está guardada. Usa Verificar o Reconectar."])
                 continue
             if choice == "notifications" and state != "Sesión guardada":
-                self.ui.show(name, ["Configura primero la sesión nativa de Resend."])
+                self.ui.show(title, ["Configura primero la sesión nativa de Resend."])
                 continue
             extra = []
             if choice == "repair":
                 choice = "configure"
             if choice == "configure" and module == "drive_setup":
-                source = self.ui.menu(name, [("import", "Importar cliente OAuth Desktop — Seleccionar JSON autorizado"),
+                source = self.ui.menu(title, [("import", "Importar cliente OAuth Desktop — Seleccionar JSON autorizado"),
                                              ("reuse", "Reutilizar cliente guardado — Mantener configuración"), ("back", "Volver")])
                 if source in (None, "back"):
                     continue
@@ -574,22 +710,19 @@ class Administration:
                     extra = ["--client-json", str(path)]
             self.ui.clear()
             if name == "Resend" and choice == "verify":
-                rc, output = self.providers.probe([*cmd, choice], timeout=20)
+                _, output = self.providers.probe([*cmd, choice], timeout=20)
                 try:
                     result = json.loads(output)
-                    verification = result.get("verification") if isinstance(result, dict) else None
-                except ValueError:
+                    verification = result.get("verification")
+                    if not isinstance(verification, str):
+                        verification = None
+                except (ValueError, AttributeError):
                     verification = None
-                messages = {
-                    "query_allowed": "Consulta administrativa permitida. Envío y entrega no verificados.",
-                    "query_restricted": "Clave reconocida con consulta restringida. No requiere acceso completo. Envío y entrega no verificados.",
-                    "credentials_rejected": "Resend rechazó las credenciales. Revisa la configuración nativa.",
-                }
-                getattr(self.ui, "command_result", self.ui.show)(name, [
-                    messages.get(verification, "Operación sin confirmar. Revisa el resultado nativo.")])
+                messages = self.providers.account_profiles().RESEND_VERIFICATION
+                self.account_message(title, messages.get(verification, messages["unconfirmed"]))
                 continue
             rc = self.providers.execute([*cmd, choice, *extra])
-            getattr(self.ui, "command_result", self.ui.show)(name, ["Operación confirmada." if not rc else
+            getattr(self.ui, "command_result", self.ui.show)(title, ["Operación confirmada." if not rc else
                                           "Operación sin confirmar. Revisa el resultado nativo."])
 
     def bridge(self):

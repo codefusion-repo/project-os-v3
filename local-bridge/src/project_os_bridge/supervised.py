@@ -53,7 +53,7 @@ def commands(root):
     context.load_verify_locations(cafile=str(ca))
     home = Path.home()
     providers = home / ".local/share/project-os-v3/providers"
-    managed = tuple(providers / name for name in ("node/bin", "npm/bin", "supabase",
+    managed = tuple(providers / name for name in ("node/bin", "npm/bin", "supabase", "aws/bin", "oci/cli-bin", "gcloud/bin",
         "flutter/bin", "jdk/bin", "android/cmdline-tools/latest/bin", "android/platform-tools", "gradle/bin"))
     # User systemd supplies the installation's native PATH. Relative entries
     # would resolve differently in each Job's working directory.
