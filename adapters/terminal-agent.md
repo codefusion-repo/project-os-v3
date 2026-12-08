@@ -1,6 +1,6 @@
 # Adapter: agente de terminal
 
-Aplica [PROJECT_OS.md](../PROJECT_OS.md) como autoridad metodológica. Este adapter gobierna la ejecución del encargo por un agente de terminal, incluido Codex, y el uso directo de terminal cuando corresponda. Aplica la [invariancia](../PROJECT_OS.md#invariancia-de-la-metodología-entre-proveedores).
+Aplica [PROJECT_OS.md](../PROJECT_OS.md) como autoridad metodológica. Este adapter gobierna la ejecución del encargo por un agente de terminal, incluido Codex, y el uso directo de terminal cuando corresponda. Aplica la [metodología común y continuidad](../PROJECT_OS.md#metodología-común-y-continuidad-de-ejecución).
 
 ## Recuperación central y bootstrap
 
