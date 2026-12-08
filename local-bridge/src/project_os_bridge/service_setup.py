@@ -3,6 +3,8 @@ import getpass
 import json
 import os
 import re
+import shutil
+import ssl
 import sys
 import tempfile
 from contextlib import contextmanager
@@ -16,8 +18,13 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID, ExtendedKeyUsageOID
 
-from .private_paths import SAFE_PATH, checked_path, private_directory
+from .private_paths import SAFE_PATH, checked_path, private_directory, private_file
+from .maintenance import private_bytes, sync_dir
+from .maintenance_guard import TLS_RENEWAL
 from .workos_auth import load_config
+
+TLS_FILES = ("ca.pem", "server.pem", "server-key.pem")
+TLS_LIMIT = 16 * 1024
 
 
 def write_new(path, data):
@@ -58,6 +65,81 @@ def generate_tls(directory):
                        ("server-key.pem", key.private_bytes(serialization.Encoding.PEM,
                          serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))):
         write_new(directory / path, data)
+
+
+def tls_status(directory):
+    private_directory(directory)
+    result = {"renewal_pending": os.path.lexists(directory / TLS_RENEWAL)}
+    now = datetime.now(timezone.utc)
+    for label, name in zip(("ca", "server"), TLS_FILES[:2]):
+        cert = x509.load_pem_x509_certificate(private_bytes(directory / name, TLS_LIMIT))
+        result[label] = {
+            "expires_at": cert.not_valid_after_utc.isoformat(),
+            "valid_now": cert.not_valid_before_utc <= now < cert.not_valid_after_utc,
+        }
+    return result
+
+
+def validate_tls(directory):
+    # Exercise the actual trust path, server key and loopback name without
+    # binding a socket or using the network.
+    ca, cert, key = (directory / name for name in TLS_FILES)
+    authority, = x509.load_pem_x509_certificates(private_bytes(ca, TLS_LIMIT))
+    leaf, = x509.load_pem_x509_certificates(private_bytes(cert, TLS_LIMIT))
+    if private_file(key).st_size > TLS_LIMIT:
+        raise ValueError("TLS key exceeds size limit")
+    authority.verify_directly_issued_by(authority)
+    leaf.verify_directly_issued_by(authority)
+    client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    client.load_verify_locations(cafile=str(ca))
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(str(cert), str(key), password=lambda: "")
+    client_in, client_out, server_in, server_out = (ssl.MemoryBIO() for _ in range(4))
+    peers = [
+        (client.wrap_bio(client_in, client_out, server_hostname="127.0.0.1"), client_out, server_in),
+        (server.wrap_bio(server_in, server_out, server_side=True), server_out, client_in),
+    ]
+    for _ in range(8):
+        complete = True
+        for peer, outbound, inbound in peers:
+            try:
+                peer.do_handshake()
+            except ssl.SSLWantReadError:
+                complete = False
+            inbound.write(outbound.read())
+        if complete:
+            return
+    raise ssl.SSLError("Unconfirmed loopback TLS handshake")
+
+
+def renew_tls(directory):
+    pending = directory / TLS_RENEWAL
+    private_directory(directory)
+    if not os.path.lexists(pending):
+        for name in TLS_FILES:
+            private_bytes(directory / name, TLS_LIMIT)
+        with tempfile.TemporaryDirectory(prefix=".tls-stage-", dir=directory) as folder:
+            stage = Path(folder) / "candidate"
+            stage.mkdir(mode=0o700)
+            generate_tls(stage)
+            validate_tls(stage)
+            sync_dir(stage)
+            stage.rename(pending)
+            sync_dir(directory)
+    # The complete candidate stays intact until all replacements are durable.
+    # A killed operator leaves this directory as a start fence and replay source.
+    validate_tls(pending)
+    with tempfile.TemporaryDirectory(prefix=".tls-stage-", dir=directory) as folder:
+        stage = Path(folder)
+        for name in TLS_FILES:
+            write_new(stage / name, private_bytes(pending / name, TLS_LIMIT))
+            (stage / name).replace(directory / name)
+        validate_tls(directory)
+        sync_dir(directory)
+        # Move out of the fence path atomically before discarding staged copies.
+        pending.rename(stage / "complete")
+        sync_dir(directory)
+    return tls_status(directory)
 
 
 def render_unit(root, python):

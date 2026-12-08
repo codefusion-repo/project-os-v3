@@ -17,6 +17,7 @@ MAX_AUDIT_BYTES = 4 * 1024 * 1024
 
 
 AUTH_AUDIT_NAME = "oauth-audit.jsonl"
+AUDIT_NAMES = ("security-audit.jsonl", AUTH_AUDIT_NAME)
 logger = logging.getLogger(__name__)
 
 
@@ -29,7 +30,7 @@ class Audit:
     def __init__(self, root):
         private_directory(root)
         self.root=root
-        self.path=root/"security-audit.jsonl"
+        self.path=root/AUDIT_NAMES[0]
         self.auth_path=root/AUTH_AUDIT_NAME
         self.lock=threading.Lock()
 

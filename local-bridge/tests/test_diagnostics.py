@@ -153,6 +153,16 @@ class DiagnosticsTests(unittest.TestCase):
         path.write_text(json.dumps({"at": "private-time", "event": "mcp_http", "status": 403, "secret": "private"}) + "\n")
         self.assertEqual(self.diagnostics.collect("audit")["status"], "unavailable")
 
+    def test_runtime_lists_optional_cloud_tools_without_requiring_them(self):
+        with patch("project_os_bridge.diagnostics.shutil.which",
+                   side_effect=lambda name: "/fixture/bin/aws" if name == "aws" else None):
+            result = self.diagnostics.collect("runtime")
+        self.assertEqual(result["status"], "observed")
+        tools = result["data"]["native_tools_available"]
+        self.assertTrue(tools["aws"])
+        for name in ("wrangler", "netlify", "firebase", "oci", "gcloud"):
+            self.assertIs(tools[name], False)
+
     def test_failure_and_invalid_section_do_not_leak(self):
         with patch.object(self.diagnostics, "service", side_effect=PermissionError("/private/path")):
             result = self.diagnostics.collect("service")

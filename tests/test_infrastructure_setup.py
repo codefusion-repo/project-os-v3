@@ -291,27 +291,60 @@ with (patch.object(setup, "download", side_effect=pause),
 
     def test_oci_uses_native_wizard_and_disconnect_keeps_key_and_other_sections(self):
         directory = self.home / ".oci"
+        directory.mkdir(mode=0o700)
         key = directory / "fixture-key"
+        key.touch(mode=0o600)
         config = directory / "config"
+        config.touch(mode=0o600)
+        original = "[DEFAULT]\nregion = before\n[other]\nregion = unchanged\n"
+        config.write_text(original)
         run = Mock(return_value=(0, '{"data":"fixture-namespace"}'))
-
-        def wizard(args):
-            self.assertEqual(args, ["oci", "setup", "config"])
-            self.assertIn("Responde No a generar claves", str(self.ui.confirm.call_args))
-            key.touch(mode=0o600)
-            config.touch(mode=0o600)
-            config.write_text("[DEFAULT]\nkey_file = fixture-key\n[other]\nregion = fixture\n")
-            return 0
-
         provider = setup.NATIVE["OCI CLI"]
+        verdict = 1
+        cancel = False
+        expected = original
+        candidate = None
+
+        def wizard(args, *, env=None):
+            nonlocal candidate
+            if args == ["oci", "setup", "config"]:
+                self.assertIn("Responde No a generar claves", str(self.ui.confirm.call_args))
+                candidate = Path(env["HOME"]) / ".oci/config"
+                self.assertEqual(env["OCI_CLI_CONFIG_FILE"], str(candidate))
+                self.assertFalse(candidate.exists())
+                self.assertNotEqual(candidate, config)
+                if cancel:
+                    # A canceled native wizard can exit 0 without a config.
+                    return 0
+                candidate.parent.mkdir(mode=0o700)
+                candidate.touch(mode=0o600)
+                candidate.write_text("[DEFAULT]\nuser = fixture-user\ntenancy = fixture-tenancy\n"
+                    f"fingerprint = fixture-fingerprint\nkey_file = {key}\nregion = after\n")
+                return 0
+            self.assertEqual(args, [*provider["verify"], "--config-file", str(candidate)])
+            self.assertEqual(setup.read_native_ini(candidate).sections(), ["DEFAULT"])
+            self.assertEqual(config.read_text() if config.exists() else None, expected)
+            return verdict
+
         with patch.object(setup, "prepare_native_tool", return_value=True):
+            for cancel, verdict in ((True, 0), (False, 1), (False, 0)):
+                with self.subTest(cancel=cancel, verdict=verdict):
+                    self.assertEqual(setup.native_setup("OCI CLI", provider, self.ui, root=ROOT,
+                        run=run, launch=wizard, edit=True), not cancel and verdict == 0)
+                    self.assertFalse(candidate.exists())
+                    if cancel or verdict:
+                        self.assertEqual(config.read_text(), original)
+            settings = setup.read_native_ini(config)
+            self.assertEqual(settings["DEFAULT"]["region"], "after")
+            self.assertEqual(dict(settings["other"]), {"region": "unchanged"})
+            self.assertTrue(setup.native_disconnect("OCI CLI", provider, self.ui, root=ROOT, run=run))
+            self.assertEqual(setup.read_native_ini(config).sections(), ["other"])
+            config.unlink()
+            expected = None
             self.assertTrue(setup.native_setup("OCI CLI", provider, self.ui, root=ROOT,
-                                              run=run, launch=wizard, edit=True))
-        run.assert_called_once_with(list(provider["verify"]))
-        self.assertTrue(setup.native_disconnect("OCI CLI", provider, self.ui, root=ROOT, run=run))
-        self.assertNotIn("[DEFAULT]", config.read_text())
-        self.assertIn("[other]", config.read_text())
-        self.assertTrue(key.is_file())
+                                              run=run, launch=wizard))
+            self.assertEqual(setup.read_native_ini(config)["DEFAULT"]["key_file"], str(key))
+            self.assertTrue(key.is_file())
 
     def test_gcloud_targets_active_account_and_discards_token_output(self):
         account = "fixture@example.invalid"

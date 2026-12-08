@@ -1,6 +1,5 @@
 """Supervise the authenticated loopback Bridge and its HTTPS tunnel."""
 import argparse
-import fcntl
 import json
 import os
 import re
@@ -10,11 +9,11 @@ import subprocess
 import sys
 import threading
 import time
-import stat
 from pathlib import Path
 
 from .workos_auth import load_config, private_directory, private_file
 from .authenticated import tls_options
+from .lifecycle import exclusive_lock
 from .service_setup import checked_path
 from .readiness import read_metadata, verify_metadata
 
@@ -237,16 +236,11 @@ def run(root):
         raise PermissionError("Unprivileged account required")
     checked_path(root)
     private_directory(root / "service")
-    fd = os.open(root/"service"/"supervisor.lock",os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
-    try:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_nlink != 1 or info.st_mode & 0o077):
-            raise PermissionError("Unsafe supervisor lock")
-        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        from .maintenance_guard import require_no_installation
+    with exclusive_lock(root / "service/supervisor.lock"):
+        from .maintenance_guard import require_no_installation, require_no_local_recovery
         require_no_installation(Path(sys.executable))
         try:
+            require_no_local_recovery(root)
             bridge_cmd, tunnel_cmd, env, tunnel_env, context, verifier = commands(root)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError):
             print("BRIDGE_STARTUP_FAILURE stage=configuration", flush=True)
@@ -266,8 +260,6 @@ def run(root):
                 print(f"BRIDGE_RECOVERY attempt={attempt + 1}", flush=True)
                 if stop.wait(2):
                     return
-    finally:
-        os.close(fd)
 
 
 def main():

@@ -1,14 +1,43 @@
 import base64
 import hashlib
+import tempfile
 import unittest
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from unittest.mock import patch
 
+from project_os_bridge import drive_setup
 from project_os_bridge.drive_setup import authorization_url, callback_code
 from project_os_bridge.drive_delivery import SCOPE
 
 
 class DriveSetupTests(unittest.TestCase):
+    def test_disconnect_serializes_with_configure_and_validates_permissions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "drive/session.json"
+            path.parent.mkdir(mode=0o700)
+            path.touch(mode=0o600)
+            path.write_text('{"client_id":"synthetic","client_secret":"synthetic"}')
+            candidate = {"client_id": "synthetic", "client_secret": "synthetic", "refresh_token": "fixture"}
+
+            def authorize(_client):
+                with self.assertRaises(drive_setup.DriveSetupBusy):
+                    drive_setup.disconnect(path)
+                self.assertTrue(path.exists())
+                return candidate
+
+            with (patch.object(drive_setup, "authorize", side_effect=authorize),
+                  patch.object(drive_setup, "verify")):
+                drive_setup.configure(path)
+            self.assertEqual(drive_setup.read_json(path), candidate)
+            path.chmod(0o644)
+            with self.assertRaises(PermissionError):
+                drive_setup.disconnect(path)
+            path.chmod(0o600)
+            drive_setup.disconnect(path)
+            self.assertFalse(path.exists())
+            self.assertTrue((path.parent / ".setup.lock").is_file())
+
     @unittest.skipUnless(Path("/").stat().st_uid == 0, "Requires native root-owned directory chain")
     def test_secure_import_normalizes_only_owned_regular_json(self):
         import json

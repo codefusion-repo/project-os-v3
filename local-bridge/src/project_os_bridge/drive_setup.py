@@ -1,6 +1,7 @@
 """Configure and verify the installation owner’s native Google Drive OAuth session."""
 import argparse
 import base64
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -18,7 +19,7 @@ import httpx
 
 from .drive_delivery import SCOPE, TOKEN, DrivePublisher, DriveDeliveryError
 from .maintenance import private_bytes, unique
-from .maintenance import save
+from .maintenance import save, sync_dir
 from .workos_auth import private_directory, private_file
 
 AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -215,7 +216,12 @@ def verify(credential):
         client.close()
 
 
-def configure(path, client_path=None):
+class DriveSetupBusy(RuntimeError):
+    pass
+
+
+@contextmanager
+def setup_lock(path):
     if os.getuid() == 0:
         raise PermissionError("DRIVE_UNPRIVILEGED_OWNER_REQUIRED")
     if any(os.path.lexists(p / ".git") for p in (path.parent, *path.parents)):
@@ -224,7 +230,17 @@ def configure(path, client_path=None):
     fd = os.open(path.parent / ".setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         private_file(path.parent / ".setup.lock")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise DriveSetupBusy from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def configure(path, client_path=None):
+    with setup_lock(path):
         if client_path is not None:
             try:
                 client = secure_import(client_path)
@@ -239,8 +255,16 @@ def configure(path, client_path=None):
             save(staged, candidate)
             verify(staged)
             save(path, candidate)
-    finally:
-        os.close(fd)
+
+
+def disconnect(path):
+    if not os.path.lexists(path.parent):
+        return
+    with setup_lock(path):
+        if os.path.lexists(path):
+            private_file(path)
+            path.unlink()
+            sync_dir(path.parent)
 
 
 def main():
@@ -251,7 +275,7 @@ def main():
     os.umask(0o077)
     path = credential_path()
     try:
-        if path.exists():
+        if args.action in ("status", "verify") and os.path.lexists(path):
             private_directory(path.parent)
             private_file(path)
         if args.action == "status":
@@ -262,11 +286,13 @@ def main():
         elif not sys.stdin.isatty() or os.getuid() == 0:
             raise PermissionError("DRIVE_LOCAL_INTERACTIVE_OWNER_REQUIRED")
         elif args.action == "disconnect":
-            path.unlink(missing_ok=True)
+            disconnect(path)
         else:
             configure(path, args.client_json)
     except DriveImportError:
         parser.exit(3, "DRIVE_IMPORT_REJECTED; no OAuth attempted\n")
+    except DriveSetupBusy:
+        parser.exit(4, "DRIVE_SETUP_BUSY; configure, reconnect or disconnect is in progress.\n")
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, httpx.HTTPError, KeyboardInterrupt):
         parser.exit(1, "DRIVE_SESSION_UNAVAILABLE; verify native OAuth and configured account.\n")
     print("DRIVE_OPERATION_CONFIRMED")

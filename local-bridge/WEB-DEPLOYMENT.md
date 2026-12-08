@@ -11,7 +11,7 @@ En Integraciones configura la cuenta dedicada de Vercel, Cloudflare, Netlify o F
 | Vercel | vercel (existente) | según release | `vercel whoami` |
 | Cloudflare | wrangler@4.171.0 | >=22.12.0 | `project-os-v3 cloudflare --verify` |
 | Netlify | netlify-cli@27.23.0 | >=22.13.0 | `netlify api getCurrentUser` |
-| Firebase | firebase-tools@15.38.1 | >=20.0.0 | `firebase projects:list` |
+| Firebase | firebase-tools@15.38.1 | >=20.0.0 | `firebase login:list` y `firebase projects:list --account <cuenta>` |
 
 El Node LTS 24 gestionado es compatible según los metadatos de releases; conserva instalaciones ajenas y toolchains en uso. Las versiones son pins de instalación inicial. Para la publicación precompilada de Cloudflare se comprueba Wrangler 4.171.0, la versión validada para ese recorrido. Verifica versiones, identidad, plan y permisos efectivos antes de operar. Evita pasar tokens como argumentos o publicar logs sensibles.
 

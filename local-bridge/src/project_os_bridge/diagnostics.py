@@ -274,6 +274,7 @@ class Diagnostics:
                 "dedicated_venv": sys.prefix != sys.base_prefix,
                 "native_tools_available": {name: shutil.which(name) is not None for name in
                                            ("git", "gh", "codex", "infisical", "supabase", "vercel", "adb",
+                                            "wrangler", "netlify", "firebase", "aws", "oci", "gcloud",
                                             "node", "npm", "flutter", "dart", "java", "javac", "sdkmanager", "gradle",
                                             "project-os-drive", "project-os-resend")},
                 "artifact_provenance": "requires_reviewed_install_evidence"}

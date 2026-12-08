@@ -27,21 +27,24 @@ def systemctl(*args, timeout=150):
 
 
 @contextmanager
-def exclusive_lifecycle(*, wait=False):
-    # The unit name is shared by all instances for this user, so lock at user scope.
-    directory = Path(f"/run/user/{os.getuid()}")
-    private_directory(directory)
-    fd = os.open(directory / "project-os-bridge-lifecycle.lock",
-                 os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+def exclusive_lock(path, *, wait=False):
+    private_directory(path.parent)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or info.st_nlink != 1 or info.st_mode & 0o077):
-            raise PermissionError("Unsafe lifecycle lock")
+            raise PermissionError("Unsafe Bridge lock")
         fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
     finally:
         os.close(fd)
+
+
+def exclusive_lifecycle(*, wait=False):
+    # The unit name is shared by all instances for this user, so lock at user scope.
+    directory = Path(f"/run/user/{os.getuid()}")
+    return exclusive_lock(directory / "project-os-bridge-lifecycle.lock", wait=wait)
 
 
 def unit_path(root):
@@ -187,8 +190,9 @@ def main():
         unit = prepared_unit(args.root)
         with exclusive_lifecycle():
             if args.action in ("start", "enable"):
-                from .maintenance_guard import require_no_installation
+                from .maintenance_guard import require_no_installation, require_no_local_recovery
                 require_no_installation(Path(sys.executable))
+                require_no_local_recovery(args.root)
             state = operate(unit, args.action)
         print(f"linked={state['linked']} active={state['active']} enabled={state['enabled']} pending_job={state['pending_job']}")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):

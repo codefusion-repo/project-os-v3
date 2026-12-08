@@ -2,6 +2,15 @@
 import os
 from pathlib import Path
 
+TLS_RENEWAL = ".tls-renewal"
+AUDIT_ARCHIVE = ".audit-archive"
+
+
+def require_no_local_recovery(root: Path):
+    if any(os.path.lexists(root / path) for path in
+           (f"service/{TLS_RENEWAL}", f"service/maintenance/{AUDIT_ARCHIVE}")):
+        raise RuntimeError("Unfinished local TLS or audit recovery")
+
 
 def require_no_installation(executable: Path):
     # Do not resolve the interpreter symlink: the stable venv path is the

@@ -69,13 +69,17 @@ def native_environment(args):
         "supabase": {"SUPABASE_ACCESS_TOKEN"},
         "vercel": {"VERCEL_TOKEN", "VERCEL_ACCESS_TOKEN", "VERCEL_API_URL"},
         "netlify": {"NETLIFY_AUTH_TOKEN", "NETLIFY_SITE_ID", "NETLIFY_API_HOST", "NETLIFY_API_URL"},
-        "firebase": {"FIREBASE_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT"},
+        "firebase": {"FIREBASE_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "DEBUG"},
     }
     if tool in credential_overrides:
         # Administrative session actions must not silently select an ambient token or destination.
         env = {key: value for key, value in os.environ.items() if key not in credential_overrides[tool]}
         if tool == "netlify":
             env["NETLIFY_USE_LEGACY_AUTH_STORAGE"] = "1"
+        elif tool == "firebase":
+            # A stored account with unusable OAuth credentials can still fall
+            # through to ADC in requireAuth. Limit only these CLI processes.
+            env.update(GOOGLE_APPLICATION_CREDENTIALS=os.devnull, FORCE_COLOR="0")
         return env
     if tool != "gh":
         return None
@@ -112,9 +116,10 @@ def reviewed_checkout(root, sha, run=probe):
     return True
 
 
-def execute(args, *, cwd=None):
+def execute(args, *, cwd=None, env=None):
     # Interactive local process: no shell, no capture or persistence of credentials.
-    return subprocess.run(args, check=False, cwd=cwd, env=native_environment(args)).returncode
+    return subprocess.run(args, check=False, cwd=cwd,
+                          env=native_environment(args) if env is None else env).returncode
 
 
 def drive_import_directory(home=None):
@@ -1119,6 +1124,46 @@ def read_native_ini(path):
     return config
 
 
+def configure_oci(provider, ui, launch, *, edit):
+    path = Path.home() / ".oci/config"
+    if not owned_directory(path.parent, create=True) or any(os.path.lexists(p / ".git") for p in path.parents):
+        raise PermissionError("Unsafe OCI configuration directory")
+    original = read_native_ini(path)
+    with tempfile.TemporaryDirectory(prefix=".oci-setup-", dir=path.parent) as folder:
+        candidate = Path(folder) / ".oci/config"
+        if not ui.confirm("Reconectar OCI CLI" if edit else "Configurar OCI CLI", [
+                "Acepta la ruta temporal propuesta por OCI: " + str(candidate),
+                "Responde No a generar claves y usa la ruta absoluta de la clave privada autorizada.",
+                "Si pide la frase de la clave, introdúcela en OCI y responde No a guardarla.",
+                "Solo se publicará DEFAULT tras verificar el acceso al namespace."]):
+            return False
+        login = list(provider["login"])
+        env = native_environment(login)
+        env.update(HOME=folder, OCI_CLI_CONFIG_FILE=str(candidate))
+        try:
+            if launch(login, env=env):
+                return False
+            staged = read_native_ini(candidate)
+            fields = {"user", "fingerprint", "key_file", "tenancy", "region"}
+            if staged.sections() != ["DEFAULT"] or set(staged["DEFAULT"]) != fields:
+                return False
+            key = Path(staged["DEFAULT"]["key_file"])
+            if not key.is_absolute() or Path(folder) in key.resolve(strict=True).parents:
+                return False
+            if launch([*provider["verify"], "--config-file", str(candidate)]):
+                return False
+            current = read_native_ini(path)
+            if current != original:
+                ui.show("OCI CLI", ["La configuración cambió durante el asistente. Revisa DEFAULT antes de reintentar."])
+                return False
+            current["DEFAULT"] = staged["DEFAULT"]
+            write_private_provider_file(path, current.write)
+        except KeyboardInterrupt:
+            return False
+    ui.show("OCI CLI", ["OCI confirmó acceso al namespace y se guardó DEFAULT."])
+    return True
+
+
 AWS_KEY_FIELDS = ("aws_access_key_id", "aws_secret_access_key", "aws_session_token")
 AWS_SSO_FIELDS = {"sso_session", "sso_start_url"}
 AWS_OTHER_AUTH = {"credential_process", "role_arn", "web_identity_token_file", "login_session",
@@ -1270,6 +1315,11 @@ def native_session_state(name, provider):
                 "Sin API token configurado")
     if name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Netlify"}:
         return "Consulta el acceso nativo con Verificar."
+    if name == "Firebase":
+        accounts = firebase_accounts(probe)
+        if accounts:
+            return "Cuenta OAuth CLI guardada · usa Verificar."
+        return "Sin cuenta OAuth CLI" if accounts == () else "Sesión OAuth CLI sin confirmar"
     if name == "ADB":
         return "Consulta los dispositivos con Verificar."
     if name == "GitHub CLI" and not prepare_native_gh(None, verify_only=True):
@@ -1589,7 +1639,31 @@ def edit_git_identity(ui, run, launch):
     return True
 
 
-def native_verify(name, provider, ui, *, root, run=None, which=None):
+def firebase_accounts(run):
+    # --json includes the CLI's token records. The human output lists emails.
+    code, output = run(["firebase", "login:list", "--non-interactive"])
+    if not code and 'No authorized accounts, run "firebase login"' in output:
+        return ()
+    active = re.findall(r"^Logged in as (\S+)$", output, re.MULTILINE)
+    others = re.findall(r"^ - (\S+)$", output, re.MULTILINE)
+    if not code and len(active) == 1 and all(valid_git_email(email) for email in active + others):
+        return tuple(active + others)
+    return None
+
+
+def firebase_verify(provider, ui, run, accounts):
+    account = accounts[0] if accounts else None
+    if not account:
+        ui.show("Firebase", ["Sin cuenta OAuth de Firebase CLI." if accounts == () else
+                             "No se pudo consultar la sesión OAuth de Firebase CLI."])
+        return False
+    ok = run([*provider["verify"], "--account", account])[0] == 0
+    ui.show("Firebase", ["Cuenta OAuth CLI: " + account, "Consulta de proyectos confirmada." if ok else
+                         "Consulta de proyectos sin confirmar. Usa Reconectar para renovar la sesión."])
+    return ok
+
+
+def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=None):
     run = run or (lambda args: probe(args, cwd=root))
     if name == "Cloudflare":
         result = verify_cloudflare_token(*read_cloudflare_token())
@@ -1630,6 +1704,8 @@ def native_verify(name, provider, ui, *, root, run=None, which=None):
         ui.show(name, ["Netlify confirmó acceso mediante OAuth. Comprueba sitio y permisos." if ok else
                        "Netlify no confirmó el acceso de la sesión OAuth."])
         return ok
+    if name == "Firebase":
+        return firebase_verify(provider, ui, run, firebase_accounts(run))
     if name == "Git":
         name_value, email = git_identity(run)
         ok = valid_git_name(name_value) and valid_git_email(email)
@@ -1639,11 +1715,21 @@ def native_verify(name, provider, ui, *, root, run=None, which=None):
         if not (which or shutil.which)("adb"):
             ui.show(name, ["ADB no está disponible en el PATH."])
             return False
-        if not ui.confirm("Consultar dispositivos ADB", [
+        if adb_serial is None and not ui.confirm("Consultar dispositivos ADB", [
                 "adb devices puede iniciar el servidor ADB local.", provider["help"]]):
             return False
         rc, output = run(["adb", "devices"])
-        states = [line.split()[1] for line in output.splitlines()[1:] if len(line.split()) >= 2]
+        devices = {parts[0]: parts[1] for line in output.splitlines()[1:]
+                   if len(parts := line.split()) >= 2}
+        if adb_serial is not None:
+            state = devices.get(adb_serial)
+            ui.show(name, ["Consulta ADB fallida." if rc else {
+                "device": "Dispositivo TCP activo.",
+                "offline": "Dispositivo TCP offline.",
+                "unauthorized": "Dispositivo TCP sin autorización.",
+            }.get(state, "Dispositivo TCP sin estado confirmado.")])
+            return rc == 0 and state == "device"
+        states = list(devices.values())
         ui.show(name, ["Dispositivos activos: " + str(states.count("device")),
                        "Offline: " + str(states.count("offline")),
                        "Sin autorización: " + str(states.count("unauthorized"))]
@@ -1687,6 +1773,20 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
         return True
     if name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI"}:
         return disconnect_cloud_cli(name, ui, run, launch)
+    if name == "Firebase":
+        accounts = firebase_accounts(run)
+        if not accounts:
+            return firebase_verify(provider, ui, run, accounts)
+        account = accounts[0]
+        if not ui.confirm("Desconectar Firebase", [
+                "Cierra la sesión OAuth CLI de " + account + ". Las credenciales ADC se administran aparte."]):
+            return False
+        code = launch([*provider["logout"], account])
+        remaining = firebase_accounts(run)
+        removed = remaining is not None and account not in remaining
+        ui.show(name, ["Cuenta OAuth CLI retirada." if removed else "Retirada de la cuenta OAuth CLI sin confirmar.",
+                       *(["La CLI informó un error al cerrar sesión."] if code else [])])
+        return removed
     if name == "ADB":
         if not ui.confirm("Desconectar ADB", [
                 "Desconecta los transportes TCP del servidor ADB local.",
@@ -1726,9 +1826,7 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
         return False
     if not ui.confirm("Desconectar " + name, [
             "Cierra la sesión nativa mediante el proveedor. Puede requerir iniciar sesión nuevamente.",
-            "No se eliminan proyectos ni se modifican permisos del Bridge.",
-            *(["Firebase logout sin correo cierra todas las cuentas CLI guardadas del agente."]
-              if name == "Firebase" else [])]):
+            "No se eliminan proyectos ni se modifican permisos del Bridge."]):
         return False
     if launch(list(command)):
         ui.show(name, ["Desconexión no confirmada. Comprueba el estado antes de reintentar."])
@@ -1938,7 +2036,7 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
     if run is None:
         run = lambda args: probe(args, cwd=root)
     if launch is None:
-        launch = lambda args: execute(args, cwd=root)
+        launch = lambda args, **kwargs: execute(args, cwd=root, **kwargs)
     which = which or shutil.which
     if not prepare_native_tool(name, provider, ui, run=run, launch=launch, which=which):
         return
@@ -1947,22 +2045,17 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
     if name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Netlify"}:
         if not edit and native_verify(name, provider, ui, root=root, run=run):
             return True
+        if name == "OCI CLI":
+            ok = configure_oci(provider, ui, launch, edit=edit)
+            if not ok:
+                ui.show(name, ["Configuración candidata sin confirmar. Se conserva DEFAULT existente."])
+            return ok
         if name == "AWS CLI v2":
             if not configure_aws(ui, launch):
                 return False
         else:
-            guidance = ["Completa la autenticación nativa con la cuenta dedicada."]
-            if name == "OCI CLI":
-                config = Path.home() / ".oci/config"
-                if not owned_directory(config.parent, create=True):
-                    raise PermissionError("Unsafe OCI configuration directory")
-                private_provider_file(config)
-                guidance = [
-                    "Conserva ~/.oci/config y el perfil nativo DEFAULT.",
-                    "Si el archivo existe, elige administrar un perfil dentro de él y evita sobrescribir el archivo.",
-                    "Responde No a generar claves; indica la ruta absoluta a la clave privada ya autorizada.",
-                ]
-            if not ui.confirm("Reconectar " + name if edit else "Configurar " + name, guidance):
+            if not ui.confirm("Reconectar " + name if edit else "Configurar " + name,
+                              ["Completa la autenticación nativa con la cuenta dedicada."]):
                 return None
             login = [*provider["login"], "--new"] if name == "Netlify" and edit else list(provider["login"])
             if launch(login):
@@ -1983,7 +2076,22 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
                 return False
             if launch(["adb", "connect", endpoint]):
                 return False
-        return native_verify(name, provider, ui, root=root, run=run, which=which)
+        return native_verify(name, provider, ui, root=root, run=run, which=which, adb_serial=endpoint or None)
+    if name == "Firebase":
+        accounts = firebase_accounts(run)
+        if accounts is None or (accounts and not edit):
+            return firebase_verify(provider, ui, run, accounts)
+        if not ui.confirm("Reconectar Firebase" if edit else "Configurar Firebase", [
+                "Completa OAuth en el navegador con la cuenta operativa dedicada de Firebase CLI.",
+                *(["Cuenta actual: " + accounts[0]] if accounts else [])]):
+            return False
+        login = list(provider["login"])
+        if accounts:
+            login.extend(["--reauth", "--account", accounts[0]])
+        if launch(login):
+            ui.show(name, ["Autenticación OAuth interrumpida o fallida."])
+            return False
+        return firebase_verify(provider, ui, run, firebase_accounts(run))
     # Prepare before reading/authenticating the native session. A selected
     # setup/repair can create or tighten the directory; Verify never does.
     if name == "GitHub CLI" and not prepare_native_gh(ui, approved=True):
@@ -2011,8 +2119,6 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
                            *(["Git HTTPS reutilizará esta sesión y configurará su helper global. Project OS prepara los permisos del directorio nativo."] if name == "GitHub CLI" else [])]):
             return
         login = list(provider["login"])
-        if edit and name == "Firebase":
-            login.append("--reauth")
         if edit and run([*(login[:3] if name == "GitHub CLI" else login), "--help"])[0]:
             ui.show(name, ["La versión instalada no confirma el flujo de reconexión."])
             return False
@@ -2101,15 +2207,16 @@ def bridge_action(python, instance, *args, launch=execute):
                    "--root", str(instance), *args])
 
 
-def bridge_local(root, instance, *args, run=probe):
+def bridge_local(root, instance, *args, run=probe, python=None):
     # Use the TUI's own interpreter and the fixed checkout source for local
     # withdrawal. Installed-wheel checks still gate runtime operations.
     bootstrap = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
                  "runpy.run_module('project_os_bridge.admin', run_name='__main__')")
     status = args == ("status",)
     local_only = ("--local-only",) if status else ()
-    rc, output = run([sys.executable, "-I", "-B", "-c", bootstrap, str(root / "local-bridge/src"),
-                      "--root", str(instance), *local_only, *args], timeout=10 if status else None)
+    rc, output = run([str(python or sys.executable), "-I", "-B", "-c", bootstrap,
+                      str(root / "local-bridge/src"), "--root", str(instance), *local_only, *args],
+                     timeout=60 if python else 10 if status else None)
     try:
         result = json.loads(output)
         return rc, result if isinstance(result, dict) else {}

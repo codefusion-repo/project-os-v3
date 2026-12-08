@@ -12,7 +12,7 @@ from .artifacts import Artifacts
 from .core import Jobs, SLOT_LIMIT, STATES, date
 from .lifecycle import exclusive_lifecycle, operate, prepared_unit, snapshot, unit_path
 from .maintenance import (DiagnosticFailure, FLAG, FLAGS, Maintenance, STATES as MAINTENANCE_STATES,
-                          TERMINAL, maintenance_records, revoke_browser)
+                          DIGEST, TERMINAL, maintenance_records, revoke_browser, tui_update_key)
 from .methodology import installed_receipt
 from .observability import browser_connection
 from .private_paths import private_directory, private_file
@@ -149,14 +149,21 @@ def main():
     service.add_argument("operation", choices=("start", "stop", "restart"))
     for action in ("connect", "disconnect"):
         commands.add_parser(action)
+    commands.add_parser("tls-status", help="Observe local CA and server certificate expiry")
+    commands.add_parser("renew-tls", help="Renew or finish TLS locally after confirmed stop and quiescence")
+    commands.add_parser("audit-status", help="Observe the shared local audit budget")
+    commands.add_parser("archive-audit", help="Archive or finish archiving audit locally after quiescence")
     maintain = commands.add_parser("maintenance-access")
     maintain.add_argument("setting", choices=("enable", "disable"))
     commands.add_parser("update-info")
+    update_status = commands.add_parser("update-status")
+    update_status.add_argument("--id")
     update = commands.add_parser("update-apply")
     update.add_argument("expected_sha")
     update.add_argument("target_sha")
     update.add_argument("wheel")
     update.add_argument("run", type=int)
+    update.add_argument("after")
     monitor = commands.add_parser("jobs")
     monitor.add_argument("--cursor", type=int)
     monitor.add_argument("--state", choices=STATES)
@@ -192,6 +199,28 @@ def main():
                 parser.error("--local-only is only for status")
             print(json.dumps(local_status(root, maintenance)))
             return
+        if action == "update-status":
+            if args.id is not None and not DIGEST.fullmatch(args.id):
+                raise ValueError("Invalid maintenance ID")
+            with maintenance.locked():
+                record = maintenance.lookup(args.id) if args.id else maintenance.current()
+                result = maintenance.public_status(record) if record else {"state": "NOT_FOUND"}
+            print(json.dumps(result, ensure_ascii=True))
+            return
+        if action in ("tls-status", "renew-tls", "audit-status", "archive-audit"):
+            from .local_recovery import archive_audit, audit_status, quiescent
+            from .service_setup import renew_tls, tls_status
+
+            if action == "tls-status":
+                private_directory(root)
+                result = tls_status(root / "service")
+            elif action == "audit-status":
+                result = audit_status(maintenance)
+            else:
+                with quiescent(maintenance):
+                    result = renew_tls(root / "service") if action == "renew-tls" else archive_audit(maintenance)
+            print(json.dumps(result, ensure_ascii=True))
+            return
 
         from .workos_auth import load_config
 
@@ -217,9 +246,12 @@ def main():
             except DiagnosticFailure as exc:
                 result = {"state": "unverified", "diagnostic": exc.diagnostic}
         elif action == "update-apply":
-            key = f"tui-{args.expected_sha}-{args.target_sha}-{args.run}"
+            if args.after != "none" and not DIGEST.fullmatch(args.after):
+                raise ValueError("Invalid observed maintenance ID")
+            key = tui_update_key(args.expected_sha, args.target_sha, args.wheel, args.run, args.after)
             result = maintenance.submit("update", args.expected_sha, args.target_sha,
-                                        args.wheel, args.run, key, authorize=lambda: None)
+                                        args.wheel, args.run, key, authorize=lambda: None,
+                                        tui_after=args.after)
         elif action == "jobs":
             state = root / "state"
             if args.snapshot:
@@ -260,6 +292,10 @@ def main():
                 record = maintenance.current()
                 if record and record["state"] not in TERMINAL:
                     raise RuntimeError("Maintenance already in progress")
+                if action in ("connect", "service"):
+                    from .maintenance_guard import require_no_installation, require_no_local_recovery
+                    require_no_installation(Path(sys.executable))
+                    require_no_local_recovery(root)
                 if action == "connect":
                     operate(unit, "link")
                     operate(unit, "start")

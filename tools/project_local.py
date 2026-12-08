@@ -1,4 +1,5 @@
 """Project-local preferences and Git privacy preflight; no central project registry."""
+import hashlib
 import json
 import os
 import re
@@ -36,6 +37,7 @@ def git(root, *args, check=True, timeout=None):
                    'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_REPLACE_REF_BASE', 'GIT_CONFIG_COUNT') or key.startswith(('GIT_CONFIG_KEY_', 'GIT_CONFIG_VALUE_')):
             environment.pop(key, None)
     environment['GIT_NO_REPLACE_OBJECTS'] = '1'
+    environment['GIT_NO_LAZY_FETCH'] = '1'
     try:
         result = subprocess.run(['git', '-C', str(root), '-c', 'core.fsmonitor=false', *args],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, env=environment, timeout=timeout)
@@ -368,7 +370,8 @@ def git_document(root, revision, relative):
     if tree.returncode or len(entry) != 2 or entry[1] != relative.encode('utf-8') or not entry[0].startswith((b'100644 blob ', b'100755 blob ')):
         raise ProjectError('El documento operativo no es un archivo regular de la revisión seleccionada.')
     result = git(root, 'show', revision + ':' + relative, check=False)
-    if result.returncode:
+    object_id = hashlib.sha1(b'blob ' + str(len(result.stdout)).encode() + b'\0' + result.stdout).hexdigest()
+    if result.returncode or entry[0].split()[-1] != object_id.encode():
         raise ProjectError('Falta un documento operativo en la revisión seleccionada.')
     try:
         return result.stdout.decode('utf-8')

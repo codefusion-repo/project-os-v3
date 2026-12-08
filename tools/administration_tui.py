@@ -606,6 +606,9 @@ class Administration:
                 self.ui.command_result(name, [RESEND_VERIFICATION.get(verification, RESEND_VERIFICATION["unconfirmed"])])
                 continue
             rc = self.providers.execute([*cmd, choice, *extra])
+            if module == "drive_setup" and rc == 4:
+                self.ui.command_result(name, ["Operación Drive en curso. No se confirmó el cambio de sesión."])
+                continue
             getattr(self.ui, "command_result", self.ui.show)(name, ["Operación confirmada." if not rc else
                                           "Operación sin confirmar. Revisa el resultado nativo."])
 
@@ -1043,7 +1046,22 @@ class Administration:
     def update(self):
         status = self.status()
         if status.get("prepared"):
-            result = self.query("update-info")
+            python = self.python()
+            if not python:
+                return False
+
+            def query(*args):
+                # A rollback can retain a newer verified checkout with an
+                # older wheel. Use its local admin logic with the bound Python.
+                rc, value = self.providers.bridge_local(self.root, self.instance, *args, python=python)
+                return value if rc == 0 else None
+
+            previous = query("update-status")
+            if not previous or previous["state"] not in ("NOT_FOUND", "SUCCEEDED", "BLOCKED"):
+                self.ui.show("Actualización", self.evidence(previous))
+                return False
+            observed = previous.get("id", "none")
+            result = query("update-info")
             if not result or result["state"] != "available":
                 actions = {
                     "admission": "Comprueba el receipt y el registro local de mantenimiento.",
@@ -1060,17 +1078,29 @@ class Administration:
                           "busy": "Mantenimiento en curso", "ci_pending_or_unverified": "CI pendiente o no verificado",
                           "unverified": "Evidencia no verificada"}
                 self.ui.show("Actualización", [state_row("Versión", labels.get(current, "No verificado")),
-                    *([message] if message else []), *self.evidence(result)])
+                    *([message] if message else []), *self.evidence(result),
+                    *(self.evidence(previous) if observed != "none" else [])])
                 return False
-            if self.ui.confirm("Instalar revisión integrada", [
+            if result["after"] != observed:
+                self.ui.show("Actualización", ["El registro de mantenimiento cambió. Consulta Actualización nuevamente."])
+                return False
+            if self.ui.confirm("Instalar revisión integrada" if observed == "none" else "Autorizar un nuevo intento", [
+                    *([f'Solicitud anterior {observed}: {previous["state"]}.'] if observed != "none" else []),
                     "✓ CI integrado verificado por el coordinador",
                     "Actual: " + result["expected_sha"],
                     "Destino: " + result["target_sha"],
                     "Wheel SHA-256: " + result["wheel_sha256"],
                     "CI: " + str(result["ci_run_id"]),
                     "El coordinador verifica CI, receipt y quiescencia antes de cambiar el runtime."]):
-                return self.action("update-apply", result["expected_sha"], result["target_sha"],
-                                   result["wheel_sha256"], str(result["ci_run_id"]))
+                reply = query("update-apply", result["expected_sha"], result["target_sha"],
+                              result["wheel_sha256"], str(result["ci_run_id"]), observed)
+                if not reply:
+                    reply = query("update-status", "--id", result["request_id"])
+                if not reply or reply.get("id") != result["request_id"]:
+                    self.ui.show("Actualización", ["Resultado sin confirmar para " + result["request_id"] + "."])
+                    return False
+                self.ui.show("Actualización", self.evidence(reply))
+                return reply["state"] == "SUCCEEDED"
             return False
         if status.get("unavailable") or os.path.lexists(self.root / "local-bridge/.venv"):
             self.ui.show("Actualización", ["Consulta la recuperación de la instalación existente."])

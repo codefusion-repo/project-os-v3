@@ -1,4 +1,5 @@
 """Disposable maintenance contract tests. No real systemd or network calls."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stdout
 import fcntl
 import io
@@ -84,13 +85,49 @@ class MaintenanceTests(unittest.TestCase):
               patch.object(m, "approved_main") as approved):
             info = self.service.update_info()
             self.assertEqual(info, {"state": "available", "expected_sha": OLD,
-                                    "target_sha": NEW, "wheel_sha256": WHEEL, "ci_run_id": 123})
+                                    "target_sha": NEW, "wheel_sha256": WHEEL, "ci_run_id": 123,
+                                    "after": "none", "request_id":
+                                        m.request_id(m.tui_update_key(OLD, NEW, WHEEL, 123, "none"))})
             self.assertEqual(approved.call_args.args[0]["target_sha"], NEW)
         self.launch.assert_not_called()
         run["conclusion"] = "failure"
         with patch.object(m, "api", side_effect=responses[:2]):
             self.assertEqual(self.service.update_info()["state"], "ci_pending_or_unverified")
         self.launch.assert_not_called()
+
+    def test_tui_reconciles_consent_and_allows_explicit_retry_after_block_and_rollback(self):
+        def attempt(after):
+            key = m.tui_update_key(OLD, NEW, WHEEL, 123, after)
+            return self.submit(key, tui_after=after)
+
+        first = attempt("none")
+        self.assertEqual(attempt("none"), first)
+        self.assertEqual(first["state"], "ACCEPTED")
+        self.assertEqual(self.launch.call_count, 1)
+        with self.assertRaisesRegex(ValueError, "MAINTENANCE_REQUEST_BLOCKED_OR_UNCONFIRMED"):
+            attempt(first["id"])
+        self.service.transition(self.service.current(), "BLOCKED", "preflight")
+        self.assertEqual(attempt("none")["state"], "BLOCKED")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [pool.submit(attempt, first["id"]) for _ in range(2)]
+            second, duplicate = (future.result(timeout=5) for future in attempts)
+        self.assertEqual(duplicate, second)
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertEqual(self.launch.call_count, 2)
+        self.service.transition(self.service.current(), "SUCCEEDED", "complete")
+        m.save(self.service.venv / m.RECEIPT, TARGET)
+        rollback = self.submit("fixture-rollback", action="rollback", expected=NEW, target=OLD,
+                               wheel=PREVIOUS["wheel_sha256"], run_id=None)
+        self.service.transition(self.service.current(), "SUCCEEDED", "complete")
+        m.save(self.service.venv / m.RECEIPT, PREVIOUS)
+        self.assertEqual(attempt(first["id"])["id"], second["id"])
+        with self.assertRaisesRegex(ValueError, "MAINTENANCE_REQUEST_BLOCKED_OR_UNCONFIRMED"):
+            attempt(second["id"])
+        reapplied = attempt(rollback["id"])
+        self.assertEqual(reapplied["state"], "ACCEPTED")
+        self.assertEqual(attempt(rollback["id"]), reapplied)
+        self.assertEqual(self.launch.call_count, 4)
+        self.assertEqual(self.service.lookup(first["id"])["state"], "BLOCKED")
 
     def test_revocation_at_dispatch_and_ambiguous_launch(self):
         self.authorize.side_effect = [None, PermissionError("DENIED")]

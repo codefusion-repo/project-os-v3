@@ -97,6 +97,28 @@ class GuidedActionsTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in run.call_args_list].count(["adb", "devices"]), 1)
         ui.show.assert_called_with("ADB", ["Dispositivos activos: 1", "Offline: 1", "Sin autorización: 1"])
 
+    def test_adb_tcp_setup_uses_selected_serial_even_with_other_active_device(self):
+        provider = self.module.NATIVE["ADB"]
+        serial = "127.0.0.1:5555"
+        ui = Mock()
+        ui.entry.return_value = serial
+        ui.confirm.return_value = True
+        launch = Mock(return_value=0)
+        which = lambda _: "/fixture/adb"
+        for state, label in (("unauthorized", "sin autorización"), ("offline", "offline"), ("device", "activo")):
+            with self.subTest(state=state):
+                def run(args):
+                    if args == ["adb", "devices"]:
+                        return 0, f"List of devices attached\nother\tdevice\n{serial}\t{state}\n"
+                    return 0, "fixture version"
+
+                self.assertEqual(self.module.native_setup("ADB", provider, ui, root=ROOT,
+                                                          run=run, launch=launch, which=which), state == "device")
+                launch.assert_called_with(["adb", "connect", serial])
+                ui.show.assert_called_with("ADB", [f"Dispositivo TCP {label}."])
+                self.assertTrue(self.module.native_verify("ADB", provider, ui, root=ROOT, run=run, which=which))
+                self.assertIn("Dispositivos activos: " + ("2" if state == "device" else "1"), ui.show.call_args.args[1])
+
     def test_explicit_git_author_edit_preserves_gh_session_and_previous_values(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(
                 os.environ, {"GIT_CONFIG_GLOBAL": str(Path(folder) / "gitconfig")}):

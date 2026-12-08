@@ -243,6 +243,12 @@ def request_id(key):
     return hashlib.sha256(key.encode("ascii")).hexdigest()
 
 
+def tui_update_key(expected, target, wheel, run_id, after):
+    # Consent is tied to the observed predecessor, even if a reply is lost.
+    material = json.dumps([expected, target, wheel, run_id, after], separators=(",", ":"))
+    return "tui-" + hashlib.sha256(material.encode("ascii")).hexdigest()
+
+
 def request(action, expected, target, wheel, run_id, ident):
     if (action not in ("update", "rollback") or not isinstance(expected, str)
             or not SHA.fullmatch(expected) or not isinstance(target, str) or not SHA.fullmatch(target)
@@ -603,7 +609,7 @@ class Maintenance:
                 "/usr/bin/python3", "-I", "-B", str(Path(__file__)),
                 "--run", str(self.root), str(self.kit), ident, timeout=10)
 
-    def submit(self, action, expected, target, wheel, run_id, key, *, authorize):
+    def submit(self, action, expected, target, wheel, run_id, key, *, authorize, tui_after=None):
         req = request(action, expected, target, wheel, run_id, request_id(key))
         try:
             with self.locked():
@@ -618,6 +624,8 @@ class Maintenance:
                 old = self.current()
                 if old and old["state"] not in TERMINAL:
                     raise RuntimeError("MAINTENANCE_BUSY_OR_UNCONFIRMED")
+                if tui_after is not None and tui_after != (old["request"]["id"] if old else "none"):
+                    raise RuntimeError("MAINTENANCE_OBSERVATION_CHANGED")
                 previous = receipt(self.venv)
                 if previous["sha"] != expected:
                     raise ValueError("INSTALLED_SHA_MISMATCH")
@@ -682,11 +690,13 @@ class Maintenance:
                        if artifact["name"].startswith(prefix)]
             if evidence["total_count"] != len(evidence["artifacts"]) or len(matches) != 1:
                 raise ValueError("Unconfirmed wheel evidence")
-            key = "tui-" + current + "-" + target + "-" + str(run["id"])
+            after = active["request"]["id"] if active else "none"
+            key = tui_update_key(current, target, matches[0], run["id"], after)
             req = request("update", current, target, matches[0], run["id"], request_id(key))
         approved_main(req, config)
         return {"state": "available", "expected_sha": current, "target_sha": target,
-                "wheel_sha256": matches[0], "ci_run_id": run["id"]}
+                "wheel_sha256": matches[0], "ci_run_id": run["id"],
+                "request_id": req["id"], "after": after}
 
     def checkout(self):
         if (git(self.kit, "rev-parse", "--show-toplevel") != str(self.kit)

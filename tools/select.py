@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -872,9 +873,61 @@ def select_project(explicit, interactive_mode):
         print('Indica un directorio local accesible o owner/repo.')
 
 
-def choose_sources(project=None, allow_unavailable=False):
+def installed_source(venv):
+    python = venv / 'bin/python'
+    if venv.is_symlink() or not python.is_file():
+        raise InputError('Instalación Bridge incompleta. Consulta la recuperación local.')
+    # Use the wheel's own receipt and Git provenance checks, including after
+    # rollback when the checkout contains newer selector code.
+    check = (
+        'import sys; from pathlib import Path; '
+        'from project_os_bridge.maintenance_guard import require_no_installation; '
+        'from project_os_bridge.methodology import CANONICAL, checkout, commit, document, installed_receipt; '
+        'assert Path(sys.prefix) == Path(sys.argv[1]); '
+        'require_no_installation(Path(sys.executable)); '
+        'kit = Path(sys.prefix).parents[1]; '
+        'receipt = installed_receipt(); checkout(kit, CANONICAL); '
+        'revision = commit(kit, receipt["sha"]); document(kit, CANONICAL, revision, "PROJECT_OS.md"); '
+        'require_no_installation(Path(sys.executable)); '
+        'assert receipt == installed_receipt(); print(revision)'
+    )
+    try:
+        result = subprocess.run([str(python), '-I', '-B', '-c', check, str(venv)],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=30, check=True)
+        return project_local.commit(ROOT, result.stdout.decode('ascii').strip())
+    except (OSError, UnicodeError, subprocess.SubprocessError, project_local.ProjectError):
+        raise InputError('No se pudo verificar la metodología del Bridge instalado. Consulta su receipt y la recuperación local.') from None
+
+
+def choose_sources(kit_base=None):
     global SOURCE_VERSION, SOURCE_DESCRIPTION, SOURCE_LOCAL_AVAILABLE
-    result = project_local.git(ROOT, 'rev-parse', '--show-toplevel', check=False)
+    SOURCE_VERSION = None
+    SOURCE_LOCAL_AVAILABLE = False
+    SOURCE_DESCRIPTION = 'contenido local no equivalente a un SHA canónico verificado'
+    bridge = ROOT / 'local-bridge'
+    if kit_base is not None:
+        result = project_local.git(ROOT, 'rev-parse', '--show-toplevel')
+        if (Path(os.fsdecode(result.stdout).strip()) != ROOT or
+                (project_local.github_origin(ROOT) or '').casefold() != 'codefusion-repo/project-os-v3'):
+            raise InputError('La base explícita requiere un checkout del kit canónico.')
+        revision = project_local.commit(ROOT, kit_base)
+        integrated = project_local.git(ROOT, 'rev-list', '--first-parent', 'refs/remotes/origin/main')
+        if revision.encode() not in integrated.stdout.splitlines():
+            raise InputError('La base explícita debe estar integrada en main canónico verificado.')
+        SOURCE_VERSION = revision
+        SOURCE_LOCAL_AVAILABLE = True
+        SOURCE_DESCRIPTION = 'base integrada explícita del kit, comprobada contra origin/main local'
+        return True
+    if any(os.path.lexists(bridge / name) for name in ('.venv', '.venv-install.guard', '.venv-install.rollback')):
+        SOURCE_VERSION = installed_source(bridge / '.venv')
+        SOURCE_LOCAL_AVAILABLE = True
+        SOURCE_DESCRIPTION = 'receipt Bridge y objetos Git verificados; local_reviewed_installation_git_objects'
+        return True
+    try:
+        result = project_local.git(ROOT, 'rev-parse', '--show-toplevel', check=False)
+    except project_local.ProjectError:
+        return True
     if result.returncode == 0 and Path(os.fsdecode(result.stdout).strip()) == ROOT:
         head = project_local.git(ROOT, 'rev-parse', '--verify', 'HEAD', check=False)
         revision = head.stdout.decode('ascii', 'ignore').strip()
@@ -883,9 +936,6 @@ def choose_sources(project=None, allow_unavailable=False):
             SOURCE_LOCAL_AVAILABLE = True
             SOURCE_DESCRIPTION = f'commit {SOURCE_VERSION} disponible en Git local; instalación central; disponibilidad remota no comprobada'
             return True
-    SOURCE_VERSION = None
-    SOURCE_LOCAL_AVAILABLE = False
-    SOURCE_DESCRIPTION = 'contenido local no equivalente a un SHA canónico verificado'
     return True
 
 
@@ -947,6 +997,7 @@ def main(argv=None):
     parser.add_argument('--project', help='raíz local del proyecto o workspace')
     parser.add_argument('--adopt', action='store_true', help='preparar encargo de adaptación')
     parser.add_argument('--target-version', help='Comprobación opcional del SHA de la instalación central (solo --adopt)')
+    parser.add_argument('--kit-base', help='SHA integrado y autorizado para implementar o revisar el propio kit')
     parser.add_argument('--configure', action='store_true', help='guardar preferencias locales explícitamente')
     parser.add_argument('--name', help='nombre local del proyecto (con --configure)')
     parser.add_argument('--checkout', action='append', help='checkout local owner/repo=/ruta (con --configure)')
@@ -970,8 +1021,12 @@ def main(argv=None):
             provider_setup = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(provider_setup)
             return provider_setup.guide(args.providers)
-        check_sensitive(args.project, args.repo, args.workflow, *args.skill, args.locator, args.objective, args.feedback, args.question, args.output_dir, args.name, args.checkout, args.target_version)
+        check_sensitive(args.project, args.repo, args.workflow, *args.skill, args.locator, args.objective, args.feedback, args.question, args.output_dir, args.name, args.checkout, args.target_version, args.kit_base)
+        if args.kit_base is not None and (args.workflow not in ('implement', 'review_for_close') or args.list
+                or args.configure or args.adopt or args.project or args.repo != ['codefusion-repo/project-os-v3']):
+            parser.error('--kit-base requiere --workflow implement o review_for_close y --repo codefusion-repo/project-os-v3')
         if args.list:
+            choose_sources()
             operations, skills, templates = discover()
             for name in ORDER:
                 if name in operations:
@@ -1005,7 +1060,7 @@ def main(argv=None):
         if args.configure:
             configure_project(project, config, args)
             return 0
-        choose_sources()
+        choose_sources(args.kit_base)
         if args.target_version and args.target_version != SOURCE_VERSION:
             parser.error('--target-version debe coincidir con la instalación central')
         operations, skills, templates = discover()

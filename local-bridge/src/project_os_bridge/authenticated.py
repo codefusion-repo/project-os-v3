@@ -463,6 +463,8 @@ def main():
         diagnostics = Diagnostics(verifier, root, tls_context=context)
         maintenance = Maintenance(root, venv.parents[1])
         with exclusive_http_service(args.state_dir):
+            from .maintenance_guard import require_no_local_recovery
+            require_no_local_recovery(root)
             jobs = Jobs(args.state_dir)
             app = build_http_app(verifier, jobs, diagnostics=diagnostics, maintenance=maintenance)
             import uvicorn

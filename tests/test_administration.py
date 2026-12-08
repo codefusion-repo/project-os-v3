@@ -71,7 +71,7 @@ class Providers(unittest.TestCase):
                 setup.drive_import_directory(home)
 
     def test_existing_sessions_are_reused_in_common_flow(self):
-        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Firebase", "Infisical"):
+        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Infisical"):
             provider = setup.NATIVE[name]
             ui = RecordingUI()
             if name == "Infisical":
@@ -291,7 +291,7 @@ class Providers(unittest.TestCase):
             lambda _: "/usr/bin/gh"))
 
     def test_native_disconnect_requires_consent_and_supported_command(self):
-        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Firebase", "Infisical"):
+        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Infisical"):
             provider = setup.NATIVE[name]
             launch = Mock(return_value=0)
             with (self.subTest(name=name), tempfile.TemporaryDirectory() as directory,
@@ -305,6 +305,52 @@ class Providers(unittest.TestCase):
                     run=lambda args: (0 if args[-1] == "--help" else 1, ""), launch=launch))
                 launch.assert_called_once_with(list(provider["logout"]))
         self.assertNotIn("logout", setup.NATIVE["ADB"])
+
+    def test_firebase_oauth_lifecycle_uses_explicit_account_and_leaves_sdk_adc(self):
+        provider = setup.NATIVE["Firebase"]
+        login_list = ["firebase", "login:list", "--non-interactive"]
+        account = "dedicated@example.invalid"
+        absent = (0, '⚠  No authorized accounts, run "firebase login"\n')
+        logged = (0, "Logged in as " + account + "\n")
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
+            adc = Path(folder) / ".config/gcloud/application_default_credentials.json"
+            adc.parent.mkdir(parents=True)
+            adc.write_text("synthetic SDK ADC")
+            ui = RecordingUI()
+            # Even a rc=0 from the projects API via ADC cannot establish CLI OAuth.
+            run = Mock(side_effect=lambda args: absent if args == login_list else (0, "fixture"))
+            self.assertFalse(setup.native_verify("Firebase", provider, ui, root=ROOT, run=run))
+            run.assert_called_once_with(login_list)
+            with patch.object(setup, "prepare_native_tool", return_value=True):
+                launch = Mock(return_value=0)
+                run = Mock(side_effect=[absent, logged, (0, "private-project-output")])
+                self.assertTrue(setup.native_setup("Firebase", provider, ui, root=ROOT, run=run, launch=launch))
+                launch.assert_called_once_with(list(provider["login"]))
+                run.assert_called_with([*provider["verify"], "--account", account])
+                self.assertNotIn("private-project-output", str(ui.shown))
+                run = Mock(side_effect=[logged, logged, (1, "")])
+                self.assertFalse(setup.native_setup("Firebase", provider, ui, root=ROOT, run=run, launch=launch, edit=True))
+                launch.assert_called_with([*provider["login"], "--reauth", "--account", account])
+                launch.reset_mock()
+                self.assertFalse(setup.native_setup("Firebase", provider, RecordingUI(False), root=ROOT,
+                                                    run=Mock(return_value=absent), launch=launch))
+                launch.assert_not_called()
+                launch.return_value = 130
+                run = Mock(return_value=absent)
+                self.assertFalse(setup.native_setup("Firebase", provider, ui, root=ROOT, run=run, launch=launch))
+                run.assert_called_once_with(login_list)
+            launch = Mock(return_value=0)
+            self.assertFalse(setup.native_disconnect("Firebase", provider, ui, root=ROOT,
+                                                     run=Mock(side_effect=[logged, logged]), launch=launch))
+            self.assertTrue(setup.native_disconnect("Firebase", provider, ui, root=ROOT,
+                                                    run=Mock(side_effect=[logged, absent]), launch=launch))
+            launch.assert_called_with(["firebase", "logout", account])
+            with patch.dict(os.environ, {"GOOGLE_APPLICATION_CREDENTIALS": str(adc), "FIREBASE_TOKEN": "fixture"}):
+                env = setup.native_environment(login_list)
+                self.assertEqual(env["GOOGLE_APPLICATION_CREDENTIALS"], os.devnull)
+                self.assertNotIn("FIREBASE_TOKEN", env)
+                self.assertEqual(os.environ["GOOGLE_APPLICATION_CREDENTIALS"], str(adc))
+            self.assertEqual(adc.read_text(), "synthetic SDK ADC")
 
     def test_native_auth_failure_is_reported_and_does_not_fabricate_verification(self):
         ui = RecordingUI()
@@ -1076,6 +1122,26 @@ class ContextualBridgeMenu(unittest.TestCase):
             admin.bridge()
         self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
                          ["Configurar", "Verificar", "Reconectar", "Desconectar", "Opciones avanzadas", "Volver"])
+
+    def test_update_reconciles_lost_reply_and_uses_real_state_on_restart(self):
+        admin, ui = self.admin([])
+        predecessor, ident = "a" * 64, "b" * 64
+        previous = {"state": "BLOCKED", "id": predecessor}
+        offered = {"state": "available", "after": predecessor, "request_id": ident,
+                   "expected_sha": "1" * 40, "target_sha": "2" * 40, "wheel_sha256": "3" * 64, "ci_run_id": 123}
+        pending = {"state": "ACCEPTED", "id": ident}
+        with (patch.object(admin, "status", return_value=self.state()),
+              patch.object(admin, "python", return_value="/fixture/venv/bin/python"),
+              patch.object(setup, "bridge_local", side_effect=[
+                  (0, previous), (0, offered), (1, {}), (0, pending), (0, pending)]) as command):
+            self.assertFalse(admin.update())
+            self.assertFalse(admin.update())
+        calls = [call.args[2:] for call in command.call_args_list]
+        self.assertEqual(calls, [("update-status",), ("update-info",),
+                                ("update-apply", "1" * 40, "2" * 40, "3" * 64, "123", predecessor),
+                                ("update-status", "--id", ident), ("update-status",)])
+        self.assertIn("ACCEPTED", str(ui.shown))
+        self.assertNotIn("SUCCEEDED", str(ui.shown))
 
     def test_disconnect_stops_service_and_never_reauthorizes(self):
         admin, ui = self.admin(["disconnect", "back"])
