@@ -15,9 +15,11 @@ En Integraciones selecciona Vercel, Cloudflare, Netlify o Firebase y conecta cad
 
 El Node LTS 24 gestionado es compatible según los metadatos de releases; no reemplaces instalaciones ajenas ni toolchains mientras existan builds. Las versiones son pins de instalación inicial, no requisitos para ejecutar una CLI existente compatible. Verifica versiones, identidad, plan y permisos efectivos antes de operar. No uses tokens como argumentos ni publiques logs sensibles.
 
+Wrangler con perfil requiere una CLI que admita `--env-file`. El selector pasa un archivo vacío explícito, por lo que Wrangler omite `.env`, `.env.local` y sus variantes para el entorno elegido, también para las variables de proyecto que dependan de esos archivos. Conserva el directorio operativo, el entorno elegido con `--env` y las variables declaradas en la configuración de Wrangler. [Variables de Wrangler](https://developers.cloudflare.com/workers/wrangler/system-environment-variables/).
+
 ## Netlify mediante Infisical
 
-Para instalaciones con una referencia PAT existente, **Integraciones → Netlify → PAT en Infisical** permite verificarla, volver a configurarla o retirarla. El asistente mantiene el acceso mediante Universal Auth al PAT asociado a la referencia privada. La conexión de perfiles nuevos usa OAuth nativo con almacenamiento de archivo, apto para WSL sin keychain. Consulta identidad, sitios y permisos desde el perfil elegido.
+Para instalaciones con una referencia PAT existente, **Integraciones → Netlify → PAT en Infisical** permite verificar el PAT a pedido, reconectar la Machine Identity y retirar la referencia local. Universal Auth recupera el PAT asociado a esa referencia privada. Tras retirarla, el menú desaparece y el prefijo de instalación deja de operar. La conexión de perfiles nuevos usa OAuth nativo con almacenamiento de archivo, apto para WSL sin keychain. Consulta identidad, sitios y permisos desde el perfil elegido.
 
 Desde Bash o un Job de Bridge en una carpeta autorizada:
 

@@ -2,8 +2,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 import io
+import json
 from pathlib import Path
 import os
+import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -24,8 +27,10 @@ RESPONSES = {
     "cloudflare": '{"loggedIn":true,"email":"fixture@example.invalid"}',
     "netlify": '{"id":"fixture","email":"fixture@example.invalid"}',
     "firebase": '{"status":"success","result":[]}',
-    "infisical": '{"sessions":[{"principalType":"user","status":"authenticated",'
-                 '"verification":{"state":"verified"},"email":"fixture@example.invalid"}]}',
+    "infisical": json.dumps({"sessions": [{
+        "principalType": "user", "status": "authenticated", "verification": {"state": "verified"},
+        "domain": "https://app.infisical.com", "userId": "fixture-user",
+        "organization": "fixture-org", "email": "fixture@example.invalid"}]}),
     "resend": '{"verification":"query_restricted","identity":"fixture@example.invalid"}',
     "drive": '{"identity":"fixture-permission"}',
     "aws": '{"Arn":"arn:aws:iam::000000000000:user/fixture"}',
@@ -281,7 +286,10 @@ class AccountProfiles(unittest.TestCase):
     def test_infisical_machine_uses_only_selected_credentials(self):
         self.ui.menu.side_effect = ["machine", "https://app.infisical.com"]
         self.ui.entry.side_effect = ["fixture-client", SECRET]
-        status = result(output='{"sessions":[{"principalType":"machine-identity","identity":{"id":"fixture"}}]}')
+        status = result(output=json.dumps({"sessions": [{
+            "principalType": "machine-identity", "status": "authenticated",
+            "identity": {"id": "fixture", "name": "Fixture"}, "organization": "fixture-org",
+            "domain": "https://app.infisical.com", "verification": {"state": "verified"}}]}))
         with patch.object(setup, "infisical_access", return_value=("https://app.infisical.com", SECRET)) as auth, \
                 patch.object(accounts, "child", side_effect=[status, result()]) as child:
             profile = self.connect("infisical")
@@ -290,6 +298,152 @@ class AccountProfiles(unittest.TestCase):
             self.assertEqual(child.call_args.kwargs["extra"]["INFISICAL_TOKEN"], SECRET)
             self.assertNotIn(SECRET, child.call_args.args)
             self.assertEqual(auth.call_count, 2)
+
+    def test_infisical_reconnection_compares_native_context_and_preserves_label(self):
+        for method in ("user", "machine"):
+            with self.subTest(method=method):
+                session = json.loads(RESPONSES["infisical"])["sessions"][0]
+                if method == "machine":
+                    session.update(principalType="machine-identity", identity={"id": "fixture-machine"})
+                    del session["userId"], session["email"]
+
+                def native(command, key, home, **kwargs):
+                    if command[1:3] == ["login", "status"]:
+                        return result(output=json.dumps({"sessions": [session]}))
+                    return self.native(command, key, home, **kwargs)
+
+                def menu(title, rows, **_kwargs):
+                    return method if title == "Infisical" else rows[0][0]
+
+                self.ui.menu.side_effect = menu
+                with patch.object(setup, "infisical_access", return_value=("https://app.infisical.com", SECRET)), \
+                        patch.object(accounts, "child", side_effect=native):
+                    profile = self.connect("infisical")
+                    self.assertTrue(self.registry.rename("infisical", profile, self.ui))
+                    parent = self.registry.directory("infisical") / profile
+                    before = sorted(parent.iterdir())
+                    variants = {"domain": "https://eu.infisical.com", "organization": "other-org"}
+                    if method == "user":
+                        variants.update(userId="other-user", subOrganization="other-suborg")
+                    else:
+                        variants["identity"] = {"id": "other-machine"}
+                    for field, alternate in variants.items():
+                        original = dict(session)
+                        session[field] = alternate
+                        self.assertFalse(self.registry.configure("infisical", self.ui, profile))
+                        self.assertEqual(self.registry.check("infisical", profile)[0], False)
+                        self.assertEqual(sorted(parent.iterdir()), before)
+                        session.clear()
+                        session.update(original)
+                    session["organization"] = "other-org"
+                    other = self.connect("infisical")
+                    self.assertIn("other-org", dict(self.registry.list("infisical"))[other])
+                    session["organization"] = "fixture-org"
+                    self.assertTrue(self.registry.configure("infisical", self.ui, profile))
+                    self.assertNotEqual(sorted(parent.iterdir()), before)
+                    display = dict(self.registry.list("infisical"))[profile]
+                    for value in ("fixture-secondary", session["domain"], session["organization"]):
+                        self.assertIn(value, display)
+
+    def test_wrangler_explicit_empty_dotenv_keeps_cwd_and_named_environment(self):
+        home = self.home / "profile"
+        home.mkdir()
+        project = self.home / "project"
+        project.mkdir()
+        for name in (".env", ".env.local", ".env.preview", ".env.preview.local"):
+            (project / name).write_text("CLOUDFLARE_API_TOKEN=synthetic-project-token\n")
+        # Wrangler 4.171.0 uses explicit files in place of the default ordered
+        # list, merges the environment, then prefers API token to OAuth.
+        wrangler = self.home / "wrangler"
+        wrangler.write_text(f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args == ["--help"]:
+    print("  --env-file  Path to an .env file to load")
+else:
+    stage = args[args.index("--env") + 1]
+    paths = [arg.split("=", 1)[1] for arg in args if arg.startswith("--env-file=")]
+    paths = paths or [".env", ".env.local", ".env." + stage, ".env." + stage + ".local"]
+    env = dict(os.environ)
+    for name in paths:
+        if Path(name).exists():
+            env.update(line.split("=", 1) for line in Path(name).read_text().splitlines())
+    print(json.dumps([os.getcwd(), stage, env.get("CLOUDFLARE_API_TOKEN", "profile-oauth")]))
+""")
+        wrangler.chmod(0o700)
+        argv = [str(wrangler), "whoami", "--json", "--env", "preview"]
+        before = Path.cwd()
+        try:
+            os.chdir(project)
+            baseline = subprocess.check_output(argv, text=True)
+            self.assertEqual(json.loads(baseline)[-1], "synthetic-project-token")
+            # Capture the operational subprocess without changing the 'capture'
+            # flag of child(), which deliberately verifies in the profile home.
+            run = subprocess.run
+
+            def capture(command, **kwargs):
+                return run(command, **{**kwargs, "capture_output": True, "text": True})
+
+            with patch.object(accounts.subprocess, "run", side_effect=capture):
+                selected = accounts.child(argv, "cloudflare", home)
+                self.assertEqual(json.loads(selected.stdout), [str(project), "preview", "profile-oauth"])
+                with self.assertRaisesRegex(ValueError, "WRANGLER_PROFILE_ENV_FILE"):
+                    accounts.child([*argv, "--envFile=.env.preview"], "cloudflare", home)
+            wrangler.write_text(f"#!{sys.executable}\nprint('CLI sin opción dotenv')\n")
+            with self.assertRaisesRegex(ValueError, "WRANGLER_ENV_FILE_REQUIRED"):
+                accounts.child(argv, "cloudflare", home)
+        finally:
+            os.chdir(before)
+
+    def test_profile_tui_reports_resend_native_states_and_local_failures(self):
+        with patch.object(accounts, "child", side_effect=self.native):
+            profile = self.connect("resend")
+        admin = tui.Administration(selector, setup, ui=self.ui)
+        outcomes = [
+            (result(output=RESPONSES["resend"]), "consulta restringida"),
+            (result(1, '{"verification":"credentials_rejected","secret":"synthetic-private"}'), "rechazó"),
+            (result(1, "synthetic-private"), "no confirmó"),
+            (subprocess.TimeoutExpired(["synthetic-private"], 45), "agotó"),
+        ]
+        for outcome, expected in outcomes:
+            with self.subTest(expected=expected):
+                self.ui.menu.side_effect = [profile, "verify", "back", "back"]
+                with patch.object(accounts, "child", side_effect=[outcome]):
+                    admin.account_menu(accounts, "resend")
+                message = self.ui.command_result.call_args.args[1][0]
+                self.assertIn(expected, message)
+                self.assertNotIn("synthetic-private", message)
+        with self.registry.open("resend", profile, edit=True):
+            self.ui.menu.side_effect = [profile, "verify", "back"]
+            admin.account_menu(accounts, "resend")
+        self.assertIn("en uso", str(self.ui.command_result.call_args))
+        self.ui.menu.side_effect = ["configure", "back"]
+        with patch.object(accounts, "child", return_value=result(130)):
+            admin.account_menu(accounts, "resend")
+        self.assertIn("cancelada", str(self.ui.command_result.call_args))
+
+    def test_oci_guides_before_launching_native_setup(self):
+        with patch.object(accounts, "child") as native:
+            self.ui.guide.return_value = False
+            self.assertIsNone(self.registry.configure("oci", self.ui))
+            native.assert_not_called()
+            self.assertIn("clave privada existente", str(self.ui.guide.call_args))
+        self.ui.guide.return_value = True
+        with patch.object(accounts, "child", side_effect=self.native) as native:
+            self.connect("oci")
+        self.assertEqual(native.call_args_list[0].args[0], ["oci", "setup", "config"])
+        self.assertEqual(native.call_args_list[1].args[0], ["oci", "os", "ns", "get"])
+
+    def test_drive_service_menu_uses_installation_client(self):
+        self.ui.menu.side_effect = ["service", "verify", "back", "back"]
+        admin = tui.Administration(selector, setup, ui=self.ui)
+        with patch.object(admin, "python", return_value=Path("/fixture/python")), \
+                patch.object(setup, "probe", return_value=(0, '{"configured":true}')), \
+                patch.object(setup, "execute", return_value=0) as execute:
+            admin.account_menu(accounts, "drive")
+        self.assertEqual(self.ui.menu.call_args_list[1].args[0], "Drive del servicio")
+        execute.assert_called_once_with(["/fixture/python", "-I", "-m", "project_os_bridge.drive_setup", "verify"])
 
     def test_tui_lists_accounts_and_returns(self):
         with patch.object(accounts, "child", side_effect=self.native):
@@ -396,11 +550,40 @@ class AccountProfiles(unittest.TestCase):
         self.assertEqual(missing.stdout, "")
         self.assertEqual([path.read_bytes() for path in paths], before)
 
-    def test_cloud_install_success_with_official_command_fixtures(self):
+    def test_cloud_install_recovers_after_sigterm_with_official_command_fixtures(self):
         self.ui.confirm.return_value = True
         for key, tool in (("aws", "aws"), ("oci", "oci"), ("gcloud", "gcloud")):
             with self.subTest(key=key):
                 target = setup.provider_directory() / key
+
+                # Stop a real child after the installer entered its first
+                # download or venv step. No real binaries or network are used.
+                script = """
+import sys, time
+from unittest.mock import Mock, patch
+from test_account_profiles import accounts, setup
+def pause(*args, **kwargs):
+    print("started", flush=True)
+    time.sleep(60)
+with patch.object(accounts, "download", side_effect=pause), patch.object(accounts.subprocess, "run", side_effect=pause):
+    accounts.install_cloud(sys.argv[1], setup, Mock())
+"""
+                with subprocess.Popen([sys.executable, "-B", "-c", script, key], cwd=ROOT,
+                                      env={**os.environ, "HOME": str(self.home), "PYTHONPATH": "tests"},
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as attempt:
+                    try:
+                        self.assertTrue(select.select([attempt.stdout], [], [], 8)[0])
+                        self.assertEqual(attempt.stdout.readline().strip(), "started")
+                        attempt.terminate()
+                        self.assertEqual(attempt.wait(timeout=8), -signal.SIGTERM)
+                    finally:
+                        if attempt.poll() is None:
+                            attempt.kill()
+                            attempt.wait()
+                if key == "gcloud":
+                    self.assertFalse(target.exists())
+                else:
+                    self.assertTrue((target / accounts.INSTALL_MARKER).is_file())
 
                 def fake_download(url, location):
                     self.assertTrue(url.startswith(("https://awscli.amazonaws.com/", "https://dl.google.com/")))
@@ -410,8 +593,12 @@ class AccountProfiles(unittest.TestCase):
                     executable = Path(command[0])
                     self.assertNotIn("sudo", command)
                     if command[-1] == "--version":
-                        self.assertEqual(executable, target / "bin" / tool)
-                        return result(output="aws-cli/2.0.0" if key == "aws" else "fixture version")
+                        self.assertEqual(executable, target / "bin" / tool if key != "gcloud"
+                                         else executable.parents[2] / "google-cloud-sdk/bin/gcloud")
+                        if key == "aws":
+                            self.assertTrue(executable.is_symlink())
+                            return result(output=executable.read_text())
+                        return result(output="fixture version")
                     if key == "oci" and command[1:3] == ["-m", "venv"]:
                         (target / "bin").mkdir()
                     elif key == "gcloud":
@@ -419,6 +606,11 @@ class AccountProfiles(unittest.TestCase):
                         (Path(command[-1]) / "google-cloud-sdk").mkdir()
                     elif key == "aws":
                         self.assertEqual(kwargs["env"]["XDG_BIN_HOME"], str(target / "bin"))
+                        binary = target / "aws-cli/v2/current/aws"
+                        binary.parent.mkdir(parents=True)
+                        binary.write_text("aws-cli/2.0.0")
+                        (target / "bin").mkdir()
+                        (target / "bin/aws").symlink_to(binary)
                     else:
                         self.assertEqual(command[-2:], ["install", "oci-cli==3.97.1"])
                     return result()
@@ -433,15 +625,22 @@ class AccountProfiles(unittest.TestCase):
                 self.assertTrue(target.is_dir())
 
     def test_cloud_installer_failure_and_cancellation_use_private_destinations(self):
-        for key in accounts.CLOUD_DOCS:
+        external = setup.provider_directory() / "aws"
+        self.assertTrue(setup.owned_directory(external.parent, create=True, private=True))
+        external.mkdir(mode=0o700)
+        (external / "owner-data").write_text("keep")
+        self.assertFalse(accounts.install_cloud("aws", setup, self.ui))
+        self.assertEqual((external / "owner-data").read_text(), "keep")
+        for key in ("oci", "gcloud"):
             with self.subTest(key=key):
                 with patch.object(accounts, "download", side_effect=OSError), \
                         patch.object(accounts.subprocess, "run", side_effect=OSError):
-                    self.assertFalse(accounts.install_cloud(key, setup, self.ui))
+                    with self.assertRaises(OSError):
+                        accounts.install_cloud(key, setup, self.ui)
                 self.assertFalse((setup.provider_directory() / key).exists())
         self.ui.confirm.return_value = False
         with patch.object(accounts, "download") as download:
-            self.assertFalse(accounts.install_cloud("aws", setup, self.ui))
+            self.assertIsNone(accounts.install_cloud("oci", setup, self.ui))
             download.assert_not_called()
 
 

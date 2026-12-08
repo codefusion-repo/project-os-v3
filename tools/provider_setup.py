@@ -533,25 +533,6 @@ def read_netlify_reference():
     return validate_netlify_reference(json.loads(raw))
 
 
-def save_netlify_reference(data):
-    validate_netlify_reference(data)
-    path = netlify_reference_path()
-    if any(os.path.lexists(p / ".git") for p in path.parents) or not owned_directory(path.parent, create=True):
-        raise PermissionError("NETLIFY_REFERENCE_UNSAFE")
-    # Validate metadata without preventing explicit repair of malformed JSON.
-    private_netlify_reference()
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                     prefix=".netlify-", delete=False) as stream:
-        candidate = Path(stream.name)
-        try:
-            json.dump(data, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-            os.replace(candidate, path)
-        finally:
-            candidate.unlink(missing_ok=True)
-
-
 def infisical_json(domain, endpoint, *, payload=None, token=None):
     # Use the configured HTTPS origin; do not follow redirects with credentials.
     class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -595,20 +576,15 @@ def infisical_access(*, values=None):
     return domain, access
 
 
-def netlify_secret_record(reference, session, *, view_value=False):
+def netlify_secret(reference):
     validate_netlify_reference(reference)
-    domain, access = session
+    domain, access = infisical_access()
     query = urlencode({"projectId": reference["project_id"], "environment": reference["environment"],
-                       "secretPath": "/", "viewSecretValue": str(view_value).lower()})
+                       "secretPath": "/", "viewSecretValue": "true"})
     response = infisical_json(domain, "/api/v4/secrets/NETLIFY_AUTH_TOKEN?" + query, token=access)
     secret = response.get("secret")
     if not isinstance(secret, dict) or secret.get("secretKey") != "NETLIFY_AUTH_TOKEN":
         raise ValueError("NETLIFY_SECRET_UNAVAILABLE")
-    return secret
-
-
-def netlify_secret(reference):
-    secret = netlify_secret_record(reference, infisical_access(), view_value=True)
     if secret.get("secretValueHidden") is True:
         raise ValueError("NETLIFY_SECRET_UNAVAILABLE")
     value = secret.get("secretValue")
@@ -660,189 +636,25 @@ def netlify_status():
     return "Identidad verificada" if netlify_command([], reference=reference, verify=True) == 0 else "No verificado"
 
 
-def infisical_projects(session):
-    domain, access = session
-    projects = []
-    offset = 0
-    while True:
-        response = infisical_json(domain, "/api/v1/projects?" + urlencode({
-            "type": "secret-manager", "limit": 25, "offset": offset}), token=access)
-        page = response.get("projects")
-        if not isinstance(page, list) or any(not isinstance(item, dict) for item in page):
-            raise ValueError("INFISICAL_PROJECTS_UNCONFIRMED")
-        total = response.get("totalCount")
-        if type(total) is not int or total < 0:
-            raise ValueError("INFISICAL_PROJECTS_UNCONFIRMED")
-        projects.extend(page)
-        ids = [item.get("id") for item in projects]
-        if any(not isinstance(value, str) for value in ids) or len(set(ids)) != len(ids):
-            raise ValueError("INFISICAL_PROJECTS_UNCONFIRMED")
-        if len(projects) == total:
-            return projects
-        if not page or len(projects) > total:
-            raise ValueError("INFISICAL_PROJECTS_UNCONFIRMED")
-        offset += len(page)
-        if offset > 1000:
-            raise ValueError("INFISICAL_PROJECT_LIST_TOO_LARGE")
-
-
-def select_netlify_project(ui, session):
-    domain, access = session
-    projects = infisical_projects(session)
-    choices = [(i, str(project.get("name") or project.get("slug") or "Proyecto"))
-               for i, project in enumerate(projects)]
-    choice = ui.menu("Proyecto Infisical", choices + [
-        ("create", "Crear proyecto — Secret Manager"), ("back", "Volver")])
-    if choice in (None, "back"):
-        return None
-    if choice == "create":
-        name = ui.entry("Nombre del proyecto", default="project-os-v3")
-        if not name:
-            return None
-        matches = [item for item in infisical_projects(session)
-                   if name.casefold() in (str(item.get("name", "")).casefold(), str(item.get("slug", "")).casefold())]
-        if matches:
-            ui.show("Infisical", ["Ya existe un proyecto con ese nombre o slug. Selecciónalo; no se creó otro."])
-            return None
-        if not ui.confirm("Crear proyecto Infisical", [
-                "Instancia: " + domain, "Proyecto: " + name,
-                "Crea un Secret Manager con entornos predeterminados en la organización de la Machine Identity.",
-                "No modifica roles, facturación ni otros proyectos."]):
-            return None
-        # Create only, never upsert. Do not retry an uncertain remote mutation.
-        try:
-            response = infisical_json(domain, "/api/v1/projects", token=access, payload={
-                "projectName": name, "type": "secret-manager", "shouldCreateDefaultEnvs": True})
-            project = response.get("project")
-        except (OSError, ValueError):
-            ui.show("Infisical", ["Creación no confirmada. Revisa la lista o el dashboard antes de reintentar.",
-                                  domain])
-            return None
-        if not isinstance(project, dict) or not project.get("id"):
-            ui.show("Infisical", ["Proyecto no confirmado. Revisa el dashboard antes de reintentar.", domain])
-            return None
-    else:
-        project = projects[choice]
-    environments = project.get("environments")
-    if not isinstance(environments, list):
-        raise ValueError("INFISICAL_ENVIRONMENTS_UNCONFIRMED")
-    envs = [(item["slug"], str(item.get("name") or item["slug"]) + " (" + item["slug"] + ")")
-            for item in environments if isinstance(item, dict) and isinstance(item.get("slug"), str)
-            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", item["slug"])]
-    if not envs:
-        raise ValueError("INFISICAL_ENVIRONMENTS_UNCONFIRMED")
-    environment = ui.menu("Entorno de Infisical", envs + [("back", "Volver")],
-                          focus="dev" if any(key == "dev" for key, _ in envs) else envs[0][0])
-    if environment in (None, "back"):
-        return None
-    return validate_netlify_reference({"project_id": project.get("id"), "environment": environment})
-
-
-def prepare_netlify_secret(ui, reference, session):
-    """Only create on explicit 404; never change an existing secret value."""
-    domain, access = session
+def repair_netlify_reference(ui, *, root):
     try:
-        netlify_secret_record(reference, session)
-        return True
-    except ValueError as exc:
-        if str(exc) != "INFISICAL_HTTP_404":
-            raise
-    if not ui.confirm("Preparar NETLIFY_AUTH_TOKEN", [
-            "Proyecto: " + reference["project_id"], "Entorno: " + reference["environment"] + " · raíz /",
-            "Crea solo una variable compartida vacía. No sustituye ni elimina valores existentes."]):
-        return False
-    try:
-        response = infisical_json(domain, "/api/v4/secrets/NETLIFY_AUTH_TOKEN", token=access, payload={
-            "projectId": reference["project_id"], "environment": reference["environment"],
-            "secretPath": "/", "secretValue": "", "type": "shared"})
-        if response.get("approval"):
-            ui.show("Infisical", ["Solicitud de creación pendiente de aprobación nativa."])
-            return False
+        reference = read_netlify_reference()
     except (OSError, ValueError):
-        # A concurrent create or a lost response can mean the key exists.
-        # Observe it once; never repeat the POST or use an update.
-        pass
-    try:
-        netlify_secret_record(reference, session)
-        return True
-    except (OSError, ValueError):
-        ui.show("Infisical", ["Variable no confirmada. Comprueba permisos o estado en el dashboard antes de reintentar."])
+        ui.show("PAT en Infisical", ["La referencia existente no es válida o no se puede leer."])
         return False
-
-
-def configure_netlify_reference(ui, *, root, reconnect=False):
-    try:
-        try:
-            previous = read_netlify_reference()
-        except ValueError:
-            previous = None  # Explicit repair may replace malformed private JSON.
-        if previous and not reconnect and netlify_command([], reference=previous, verify=True) == 0:
-            ui.show("Netlify", ["Identidad verificada. Se reutilizó la configuración existente."])
-            return True
-        try:
-            session = infisical_access()
-        except (OSError, ValueError) as exc:
-            if str(exc) not in {"INFISICAL_MACHINE_UNCONFIGURED", "INFISICAL_AUTH_UNCONFIRMED",
-                                "INFISICAL_HTTP_401", "INFISICAL_HTTP_403"}:
-                raise
-            if not ui.confirm("Conectar Infisical", [
-                    "Netlify requiere una Machine Identity con acceso a NETLIFY_AUTH_TOKEN.",
-                    "Si es necesario, reemplaza la Machine Identity local usando Universal Auth.",
-                    "No cambia roles ni la sesión de usuario; otras referencias pueden depender de esta identidad."]):
-                return False
-            if not prepare_native_tool("Infisical", NATIVE["Infisical"], ui,
-                                       run=lambda args: probe(args, cwd=root),
-                                       launch=lambda args: execute(args, cwd=root), which=shutil.which):
-                return False
-            if configure_infisical(ui, root, lambda args: execute(args, cwd=root), machine_only=True) != "machine":
-                return False
-            session = infisical_access()
-        domain, _ = session
-        reference = previous
-        if previous:
-            choice = ui.menu("Proyecto Infisical", [
-                ("reuse", "Reutilizar referencia actual — " + previous["environment"]),
-                ("select", "Elegir o crear otro proyecto"), ("back", "Volver")])
-            if choice in (None, "back"):
-                return False
-            if choice == "select":
-                reference = None
-        if reference is None:
-            reference = select_netlify_project(ui, session)
-        if reference is None:
-            return False
-        if not ui.confirm("Configurar Netlify", [
-                "Proyecto: " + reference["project_id"], "Entorno: " + reference["environment"],
-                "Consulta únicamente NETLIFY_AUTH_TOKEN en la raíz. Solo se conserva la referencia privada.",
-                "No modifica la sesión nativa de Netlify."]):
-            return False
-        if not prepare_netlify_secret(ui, reference, session):
-            return False
-        # Reuse valid values without asking the operator to copy or rotate them.
-        ok = netlify_command([], reference=reference, verify=True) == 0
-        if not ok:
-            # Persist a pending locator only if there is no prior configuration.
-            # Switching away from an existing locator requires successful verification.
-            if previous is None:
-                save_netlify_reference(reference)
-            if not ui.guide("Completar autenticación Netlify", [
-                    "Si falta el PAT o está rechazado, genera uno: https://app.netlify.com/user/applications#personal-access-tokens",
-                    "Abre el proyecto en Infisical: " + domain + "/project/" + reference["project_id"] + "/settings",
-                    "En Secrets selecciona " + reference["environment"] + " y la raíz /.",
-                    "Conserva un PAT válido; ante un fallo de conexión, vuelve a verificar sin cambiarlo. Guarda el PAT solo en NETLIFY_AUTH_TOKEN.",
-                    "Continuar vuelve a consultar el acceso real; Volver conserva la configuración anterior o pendiente."]):
-                return False
-            ok = netlify_command([], reference=reference, verify=True) == 0
-        if not ok:
-            ui.show("Netlify", ["Acceso no confirmado. Comprueba el PAT, los permisos y la conexión; puedes reanudar."])
-            return False
-        save_netlify_reference(reference)
-    except (OSError, ValueError, TypeError, KeyError):
-        ui.show("Netlify", ["Operación no confirmada. Comprueba acceso, proyecto, entorno y configuración privada. No se modificaron roles ni sesiones nativas."])
+    if reference is None:
         return False
-    ui.show("Netlify", ["Identidad remota verificada mediante Infisical.",
-                        "Usa project-os-v3 netlify para operar desde el terminal o Bridge."])
-    return True
+    if not ui.confirm("Recuperar PAT en Infisical", [
+            "Comprueba NETLIFY_AUTH_TOKEN en la raíz del proyecto " + reference["project_id"]
+            + " y entorno " + reference["environment"] + ".",
+            "Usa Verificar después de recuperar el PAT.",
+            "Continúa solo si necesitas volver a conectar la Machine Identity usada por esta referencia."]):
+        return False
+    if not prepare_native_tool("Infisical", NATIVE["Infisical"], ui,
+                               run=lambda args: probe(args, cwd=root),
+                               launch=lambda args: execute(args, cwd=root), which=shutil.which):
+        return False
+    return configure_infisical(ui, root, lambda args: execute(args, cwd=root), machine_only=True) == "machine"
 
 
 def disconnect_netlify_reference(ui):

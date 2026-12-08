@@ -45,6 +45,7 @@ CLOUD_DOCS = {
     "oci": "https://docs.oracle.com/en-us/iaas/Content/generative-ai/setup-oci-api-auth.htm",
     "gcloud": "https://docs.cloud.google.com/sdk/docs/downloads-versioned-archives",
 }
+INSTALL_MARKER = ".project-os-installing"
 GCLOUD_ARCHIVE = {
     "x86_64": ("x86_64", "c6fdba4cb1551b0da7c1d744eb0dfaf68b59861238d6a6b5ef6bad1ba596b567"),
     "aarch64": ("arm", "af2086c0b506282003f2392d9387d909201d0f64854900f3143f843347528814"),
@@ -83,6 +84,14 @@ def process_env(key, home):
     return env
 
 
+RESEND_VERIFICATION = {
+    "query_allowed": "Consulta administrativa permitida. Envío y entrega no verificados.",
+    "query_restricted": "Clave reconocida con consulta restringida. Envío y entrega no verificados.",
+    "credentials_rejected": "Resend rechazó las credenciales.",
+    "unconfirmed": "Resend no confirmó el acceso.",
+}
+
+
 def child(command, key, home, *, setup=False, capture=False, extra=None):
     env = process_env(key, home)
     if key == "github" and not setup:
@@ -100,6 +109,16 @@ def child(command, key, home, *, setup=False, capture=False, extra=None):
                    "-c", "credential.https://github.com.username=",
                    "-c", "credential.https://github.com.helper=!gh auth git-credential",
                    "-c", "http.extraHeader=", *command[1:]]
+    if key == "cloudflare":
+        help_result = subprocess.run([command[0], "--help"], cwd=home, env=env,
+                                     capture_output=True, text=True, timeout=15)
+        if help_result.returncode or not re.search(r"(?m)^\s*--env-file\s", help_result.stdout):
+            raise ValueError("WRANGLER_ENV_FILE_REQUIRED")
+        if any(arg.partition("=")[0] in {"--env-file", "--envFile", "--no-env-file", "--no-envFile"}
+               for arg in command[1:]):
+            raise ValueError("WRANGLER_PROFILE_ENV_FILE")
+        # An explicit empty file replaces .env, .env.local and their --env variants.
+        command = [command[0], "--env-file=/dev/null", *command[1:]]
     if extra:
         env.update(extra)
     return subprocess.run(command, cwd=home if setup or capture else None, env=env,
@@ -113,20 +132,53 @@ def install_cloud(key, providers, ui):
     if platform.system() != "Linux" or os.getuid() == 0:
         return False
     target = providers.provider_directory() / key
-    if target.exists() or target.is_symlink() or not providers.owned_directory(target.parent, create=True, private=True):
+    if not providers.owned_directory(target.parent, create=True, private=True):
         return False
-    if not ui.confirm("Instalar " + ACCOUNTS[key][0], [
+    fd = os.open(target.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return _install_cloud(key, providers, ui, target, fd)
+    finally:
+        os.close(fd)
+
+
+def _install_cloud(key, providers, ui, target, lock):
+    # AWS links and OCI shebangs can embed the final path. A private marker
+    # written by this installer identifies only its unfinished destinations.
+    marker = target / INSTALL_MARKER
+    retry = False
+    if os.path.lexists(target):
+        if providers.owned_directory(target, private=True):
+            try:
+                info = marker.lstat()
+                retry = (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                         and stat.S_IMODE(info.st_mode) == 0o600
+                         and info.st_nlink == 1 and info.st_size == 0)
+            except FileNotFoundError:
+                pass
+        if not retry:
+            ui.show(ACCOUNTS[key][0], [
+                "La ruta de instalación ya existe. Se conservó su contenido.",
+                "Reutiliza la herramienta en PATH o revisa manualmente esa ruta antes de reintentar."])
+            return False
+    if not ui.confirm(("Reintentar " if retry else "Instalar ") + ACCOUNTS[key][0], [
             "Instalación opcional en el espacio del usuario, sin configurar cuentas.",
             CLOUD_DOCS[key]]):
-        return False
+        return None
+    owns_target = False
     try:
-        target.mkdir(mode=0o700)
-    except OSError:
-        return False
-    try:
-        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        if key != "gcloud":
+            if retry:
+                shutil.rmtree(target)
+            target.mkdir(mode=0o700)
+            owns_target = True
+            marker.touch(mode=0o600, exist_ok=False)
+        with tempfile.TemporaryDirectory(dir=target.parent, prefix=".cloud-install-") as tmp:
             folder = Path(tmp)
             env = {**process_env("", Path.home()), "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
+            # Keep the lock with the installer if the TUI dies while it runs.
+            run_options = {"cwd": folder, "env": env, "check": True, "pass_fds": (lock,)}
+            candidate = target
             if key == "aws":
                 source = folder / "install.sh"
                 download("https://awscli.amazonaws.com/v2/install.sh", source)
@@ -134,8 +186,7 @@ def install_cloud(key, providers, ui):
                 env.update(XDG_DATA_HOME=str(target), XDG_BIN_HOME=str(target / "bin"))
                 command = ["bash", str(source)]
             elif key == "oci":
-                # Venv executables have absolute shebangs, so install at the final path.
-                subprocess.run([sys.executable, "-m", "venv", str(target)], check=True, env=env)
+                subprocess.run([sys.executable, "-m", "venv", str(target)], **run_options)
                 command = [str(target / "bin/python"), "-m", "pip", "install", "oci-cli==3.97.1"]
             else:
                 arch, digest = GCLOUD_ARCHIVE[platform.machine()]
@@ -146,20 +197,26 @@ def install_cloud(key, providers, ui):
                 with source.open("rb") as stream:
                     if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                         raise ValueError("CLOUD_ARCHIVE_DIGEST_MISMATCH")
+                candidate = folder / "google-cloud-sdk"
                 command = ["tar", "-xzf", str(source), "-C", str(folder)]
-            subprocess.run(command, cwd=folder, env=env, check=True)
-            if key == "gcloud":
-                (folder / "google-cloud-sdk").rename(target)
+            subprocess.run(command, **run_options)
             tool = providers.NATIVE[ACCOUNTS[key][1]]["tool"]
-            version = subprocess.run([str(target / "bin" / tool), "--version"],
-                                     env=process_env(key, folder), check=True, capture_output=True, text=True)
-            if key == "aws" and not version.stdout.startswith("aws-cli/2."):
+            version = subprocess.run([str(candidate / "bin" / tool), "--version"],
+                                     env=process_env(key, folder), check=True, capture_output=True, text=True,
+                                     pass_fds=(lock,), timeout=45)
+            if key == "aws" and not (version.stdout or version.stderr).startswith("aws-cli/2."):
                 raise ValueError("AWS_CLI_V2_REQUIRED")
+            if key == "gcloud":
+                if os.path.lexists(target):
+                    raise FileExistsError(target)
+                candidate.rename(target)
+            else:
+                marker.unlink()
         return True
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, KeyboardInterrupt):
-        if target.is_dir() and not target.is_symlink():
+        if owns_target and providers.owned_directory(target, private=True):
             shutil.rmtree(target)
-        return False
+        raise
 
 
 def download(url, dest):
@@ -202,6 +259,33 @@ def safe_identity(value):
     if isinstance(value, str) and 0 < len(value) <= 256 and value.isprintable():
         return value
     return None
+
+
+def infisical_context(identity):
+    if not isinstance(identity, dict):
+        return None
+    fields = tuple(safe_identity(identity.get(name)) for name in ("kind", "domain", "id", "organization"))
+    suborganization = identity.get("subOrganization")
+    if not all(fields) or (suborganization is not None and not safe_identity(suborganization)):
+        return None
+    return (*fields, suborganization)
+
+
+def same_identity(key, expected, observed):
+    if key == "infisical":
+        context = infisical_context(expected)
+        return context is not None and context == infisical_context(observed)
+    return expected == observed
+
+
+def show_identity(identity):
+    context = infisical_context(identity)
+    if context:
+        _, domain, principal, organization, suborganization = context
+        title = safe_identity(identity.get("display"))
+        holder = f"{title} [{principal}]" if title and title != principal else principal
+        return " · ".join(filter(None, (holder, domain, organization, suborganization)))
+    return safe_identity(identity)
 
 
 class Profiles:
@@ -254,7 +338,10 @@ class Profiles:
         generation = path / checked_id(data["generation"])
         if not self.providers.owned_directory(generation, private=True):
             raise PermissionError("PROFILE_GENERATION_UNSAFE")
-        return generation, safe_identity(data.get("identity")), data.get("method"), safe_identity(data.get("label"))
+        identity = data.get("identity")
+        if not infisical_context(identity):
+            identity = safe_identity(identity)
+        return generation, identity, data.get("method"), safe_identity(data.get("label"))
 
     def list(self, key, *, identities=False):
         directory = self.directory(key)
@@ -266,7 +353,7 @@ class Profiles:
                         if not self.providers.owned_directory(path, private=True):
                             raise PermissionError("PROFILE_DIRECTORY_UNSAFE")
                         _, identity, _, label = self.read(path)
-                        display = identity if identities else " · ".join(filter(None, (label, identity))) or None
+                        display = identity if identities else " · ".join(filter(None, (label, show_identity(identity)))) or None
                         profiles.append((path.name, display))
                     except (OSError, ValueError, KeyError, TypeError):
                         profiles.append((path.name, None))
@@ -293,6 +380,18 @@ class Profiles:
         machine = key == "infisical" and method == "machine"
         extra = self.infisical_machine_env(home) if machine else None
         result = child(self.command(key, ACCOUNTS[key][3], admin=True), key, home, capture=True, extra=extra)
+        if key == "resend":
+            try:
+                state = json.loads(result.stdout).get("verification")
+            except (ValueError, AttributeError):
+                state = None
+            if state in ("query_allowed", "query_restricted") and result.returncode == 0:
+                return True, None, state
+            return False, None, "credentials_rejected" if state == "credentials_rejected" else "unconfirmed"
+        ok, identity = self.verified_identity(key, home, result, machine)
+        return ok, identity, None
+
+    def verified_identity(self, key, home, result, machine):
         if result.returncode:
             return False, None
         output = result.stdout.strip()
@@ -320,16 +419,20 @@ class Profiles:
                 return bool(info.get("loggedIn")), safe_identity(info.get("email"))
             if key == "infisical":
                 sessions = json.loads(output)["sessions"]
-                if machine:
-                    if len(sessions) != 1 or sessions[0].get("principalType") != "machine-identity":
-                        return False, None
-                    return True, safe_identity(sessions[0].get("identity", {}).get("id"))
-                verified = [item for item in sessions if item.get("principalType") == "user"
-                            and item.get("status") == "authenticated"
-                            and item.get("verification", {}).get("state") == "verified"]
-                if len(verified) != 1:
+                kind = "machine-identity" if machine else "user"
+                if len(sessions) != 1:
                     return False, None
-                return True, safe_identity(verified[0].get("email") or verified[0].get("userId"))
+                session = sessions[0]
+                if (session.get("principalType") != kind or session.get("status") != "authenticated"
+                        or session.get("verification", {}).get("state") != "verified"):
+                    return False, None
+                holder = session.get("identity", {}) if machine else session
+                identity = {"kind": kind, "domain": session.get("domain"),
+                            "id": holder.get("id" if machine else "userId"),
+                            "display": safe_identity(holder.get("name" if machine else "email")),
+                            "organization": session.get("organization"),
+                            "subOrganization": session.get("subOrganization")}
+                return (True, identity) if infisical_context(identity) else (False, None)
             if key == "drive":
                 data = json.loads(output)
                 return True, safe_identity(data.get("identity"))
@@ -356,7 +459,7 @@ class Profiles:
                 if not label or not ui.confirm("Reconectar " + label, [
                         "El proveedor no confirma el titular. Confirma que quieres reemplazar la sesión de este perfil.",
                         "Para guardar otra credencial por separado, usa Conectar una cuenta."]):
-                    return False
+                    return None
             home = path / uuid.uuid4().hex
             home.mkdir(mode=0o700)
             method = None
@@ -368,18 +471,20 @@ class Profiles:
                                if key == "aws" else [("user", "Usuario / SSO"), ("machine", "Machine Identity")])
                     method = ui.menu(ACCOUNTS[key][0], options + [("back", "Volver")])
                     if method in (None, "back"):
-                        return False
+                        return None
                     if method == "keys" and not configure_aws_keys(home, ui):
-                        return False
+                        return None
                     if method == "machine":
                         region = ui.menu("Instancia Infisical", [
                             ("https://app.infisical.com", "Cloud US"), ("https://eu.infisical.com", "Cloud EU"),
                             ("custom", "Instancia propia HTTPS"), ("back", "Volver")])
                         if region in (None, "back"):
-                            return False
+                            return None
                         domain = self.providers.infisical_domain(ui.entry("URL HTTPS") if region == "custom" else region)
                         cid = ui.entry("Client ID (vacío cancela)", secret=True)
                         secret = ui.entry("Client Secret (vacío cancela)", secret=True)
+                        if not cid or not secret:
+                            return None
                         if not domain or not all(map(self.providers.infisical_credential, (cid, secret))):
                             return False
                         values = dict(zip(self.providers.INFISICAL_MACHINE_KEYS, (domain, cid, secret)))
@@ -387,12 +492,12 @@ class Profiles:
                 if key == "drive":
                     directory = self.providers.drive_import_directory()
                     if not ui.guide("Cliente OAuth Desktop", ["Copia el JSON autorizado a " + str(directory)]):
-                        return False
+                        return None
                     source = ui.menu("Cliente OAuth Desktop", [
                         (item, item.name) for item in self.providers.drive_import_candidates(directory)] +
                         [("back", "Volver")])
                     if source in (None, "back"):
-                        return False
+                        return None
                     args = (*args, "--client-json", str(source), "--import-home", str(directory.parents[2]))
                 if key == "infisical" and method == "user":
                     result = child(self.command(key, ("vault", "set", "file")), key, home, capture=True)
@@ -404,28 +509,37 @@ class Profiles:
                     fd = os.open(config / "config.toml", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                     with os.fdopen(fd, "w") as stream:
                         stream.write('cli_auth_credentials_store = "file"\n')
+                if key == "oci" and not ui.guide("Clave autorizada de OCI", [
+                        "Conserva la ruta de configuración y el perfil DEFAULT que propone OCI.",
+                        "Responde No a la generación de claves e indica la ruta absoluta de la clave privada existente.",
+                        "La clave pública correspondiente debe estar autorizada para ese usuario en OCI."]):
+                    return None
                 if method not in {"machine", "keys"}:
                     result = child(self.command(key, args, admin=True), key, home, setup=True)
+                    if result.returncode in (-2, 130):
+                        return None
                     if result.returncode:
                         return False
-                ok, identity = self.verify(key, home, method)
+                    if key == "oci" and not (home / ".oci/config").is_file():
+                        return None
+                ok, identity, diagnostic = self.verify(key, home, method)
                 if not ok:
-                    return False
-                if not create and expected != identity:
+                    return diagnostic or False
+                if not create and not same_identity(key, expected, identity):
                     ui.show(ACCOUNTS[key][0], [
                         "La identidad cambió o quedó sin confirmar. Se conservó la sesión anterior.",
                         "Usa Conectar una cuenta para dar de alta otra credencial."])
                     return False
                 if create and (identity is None or any(
-                        identity == other_identity for _, other_identity in self.list(key, identities=True))):
+                        same_identity(key, identity, other_identity) for _, other_identity in self.list(key, identities=True))):
                     label = self.ask_label(ui)
                     if label is None:
-                        return False
+                        return None
                 self.write(path, home, identity, method, label)
                 keep = True
                 if previous is not None:
                     shutil.rmtree(previous)
-                return True
+                return diagnostic or True
             finally:
                 if not keep:
                     shutil.rmtree(home)
@@ -450,7 +564,7 @@ class Profiles:
     def rename(self, key, profile, ui):
         label = self.ask_label(ui)
         if label is None:
-            return False
+            return None
         with self.open(key, profile, edit=True) as path:
             home, identity, method, _ = self.read(path)
             self.write(path, home, identity, method, label)
@@ -461,16 +575,26 @@ class Profiles:
             self.read(path)
             shutil.rmtree(path)
 
+    def verification(self, key, home, expected, method):
+        ok, identity, diagnostic = self.verify(key, home, method)
+        ok = ok and ((expected is None and key != "infisical") or same_identity(key, expected, identity))
+        message = RESEND_VERIFICATION.get(diagnostic)
+        if message is None:
+            message = ("Comprobación nativa correcta. Identidad sin confirmar." if identity is None
+                       else "Perfil verificado.") if ok else "Verificación sin confirmar."
+        return ok, message
+
+    def check(self, key, profile):
+        with self.open(key, profile) as path:
+            home, expected, method, _ = self.read(path)
+            return self.verification(key, home, expected, method)
+
     def invoke(self, key, profile, args):
         with self.open(key, profile) as path:
             home, expected, method, _ = self.read(path)
             if args == ["--verify"]:
-                ok, identity = self.verify(key, home, method)
-                ok = ok and (expected is None or expected == identity)
-                if ok and identity is None:
-                    print("Comprobación nativa correcta. Identidad sin confirmar.")
-                else:
-                    print("Perfil verificado." if ok else "Verificación sin confirmar.")
+                ok, message = self.verification(key, home, expected, method)
+                print(message)
                 return 0 if ok else 1
 
             # These native switches replace the selected store or credential.
@@ -515,6 +639,16 @@ def cli(providers, kit, argv):
                     print(f"{key}\t{profile}\t{identity or 'identidad no publicada por la CLI'}")
             return 0
         return profiles.invoke(args.provider, args.profile, args.command)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+    except BlockingIOError:
+        print("Perfil ocupado. Vuelve a intentar cuando termine la operación.", file=sys.stderr)
+        return 1
+    except (TimeoutError, subprocess.TimeoutExpired):
+        print("La consulta nativa agotó el tiempo de espera.", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        if str(exc) == "WRANGLER_ENV_FILE_REQUIRED":
+            print("La CLI Wrangler en PATH es incompatible con perfiles. Usa una versión con --env-file.",
+                  file=sys.stderr)
+            return 1
         print("Perfil u operación no disponible. Comprueba el ID explícito, la sesión y el uso concurrente.", file=sys.stderr)
         return 1

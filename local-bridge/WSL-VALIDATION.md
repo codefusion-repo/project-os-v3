@@ -45,27 +45,6 @@ Ver [contrato Bridge](README.md), [WorkOS](WORKOS.md) y [operación remota WSL](
 ### Configuración y recuperación de sesiones nativas
 
 - Git y GitHub → **Configurar** reutiliza la sesión existente. **Reconectar** puede iniciar sesión nuevamente. Project OS crea o restringe automáticamente el directorio efectivo de gh (GH_CONFIG_DIR, XDG_CONFIG_HOME/gh o ~/.config/gh) a 0700 al seleccionar Configurar o Reconectar, antes de autenticar y sin una instrucción manual ni confirmación adicional para esos permisos. No usa sudo ni modifica recursivamente otros archivos. Verificar no cambia permisos. Si una ruta está dentro de Git, tiene un propietario ajeno, enlaces o archivos de configuración inseguros, la operación se detiene sin reemplazar credenciales.
-- Infisical → **Configurar** permite elegir usuario por navegador/SSO, Machine Identity mediante Universal Auth o usuario por CLI, incluso si la otra sesión ya existe; reutiliza la sesión elegida si está verificada. **Reconectar** vuelve a autenticar solo el método elegido. Universal Auth usa la instancia HTTPS elegida. Si la autenticación nativa funciona, conserva únicamente sus variables de entrada en un archivo privado del usuario (~/.config/project-os/infisical-machine.env, 0600); no almacena el token devuelto, ni añade credenciales al entorno global de systemd o al Bridge. No envíes ese archivo ni su contenido a Browser/GitHub. La sesión de usuario queda independiente en el almacenamiento nativo de la CLI. Verificar comprueba la sesión de usuario y, si existe la configuración de Machine Identity, solicita un acceso temporal sin mostrar el token. Desconectar distingue retirar la configuración local de cerrar la sesión de usuario; la revocación remota se realiza en Infisical.
-- Para una operación nativa como Machine Identity, usa un subshell con el archivo privado y solicita un token en cada operación según las necesidades de la CLI. Ejemplo de verificación (no imprime el token):
-
-```bash
-(
-  set +x
-  # Solo el archivo generado por Project OS, nunca uno recibido de terceros.
-  file="$HOME/.config/project-os/infisical-machine.env"
-  test -f "$file" && test ! -L "$file" && test -O "$file" &&
-    test "$(stat -c '%a:%h' -- "$file")" = "600:1" || exit 1
-  unset INFISICAL_TOKEN INFISICAL_UNIVERSAL_AUTH_ACCESS_TOKEN
-  set -a
-  . "$file" || exit 1
-  set +a
-  token=$(infisical login --method=universal-auth --silent --plain --domain "$INFISICAL_DOMAIN") || exit 1
-  test -n "$token" || exit 1
-  unset INFISICAL_UNIVERSAL_AUTH_CLIENT_ID INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET
-  INFISICAL_TOKEN="$token" infisical login status --json --domain "$INFISICAL_DOMAIN"
-)
-
-```
 
 Entorno y diagnóstico presenta observaciones locales de WSL, herramientas, servicio y red aunque Browser esté desconectado o el runtime no esté preparado. Jobs y auditoría requieren la instancia y runtime revisados. Las observaciones locales no certifican la conexión remota. Los fallos de configuración del arranque del Bridge no se reintentan como si fueran transitorios; consulta Servicio local para la última fase y código sanitizados observados en el boot actual. Tras instalar una revisión correctiva con el coordinador nativo y su digest verificado, reinicia el servicio desde Integraciones y comprueba TLS local y health autenticado en Browser.
 
@@ -79,7 +58,7 @@ En Proyectos → Agregar carpeta, comprueba que aparecen checkouts del home no v
 
 ### Guías contextuales y limpieza de pantalla
 
-Cada menú de Integraciones incluye preparación, autenticación y límites propios del proveedor. Drive recupera los pasos de Google Cloud y JSON Desktop; Infisical distingue SSO y Universal Auth; Local Bridge remite a WORKOS.md. Verificar no sustituye una prueba de acceso a recursos o entrega. Al volver de menús y reconocer resultados, se limpia la vista visible del terminal sin borrar scrollback ni logs de Jobs; las salidas nativas de configuración se conservan hasta reconocer el resultado.
+Cada menú de Integraciones incluye preparación, autenticación y límites propios del proveedor. **Google Drive → Drive del servicio** permite configurar, reconectar, verificar o retirar la credencial de entrega de Bridge, con la guía de Google Cloud y JSON Desktop; Infisical distingue SSO y Universal Auth; Local Bridge remite a WORKOS.md. Verificar no sustituye una prueba de acceso a recursos o entrega. Al volver de menús y reconocer resultados, se limpia la vista visible del terminal sin borrar scrollback ni logs de Jobs; las salidas nativas de configuración se conservan hasta reconocer el resultado.
 
 ### Herramientas de compilación administradas
 
@@ -89,8 +68,6 @@ Si Node contiene paquetes globales fuera de npm/corepack en su propio SDK, se co
 
 Resend: Verificar distingue consulta permitida, consulta restringida (incluido HTTP 401/403 con `restricted_api_key`), credenciales rechazadas explícitamente y estado sin confirmar. No envía correos ni exige permisos administrativos. Solo un envío autorizado con destinatario explícito puede acreditar aceptación del proveedor; la recepción es independiente.
 
-- Netlify → **Configuración de la instalación** conserva Infisical; reutiliza una referencia ya verificada, o guía conexión Universal Auth, selección/creación de proyecto y entorno, secreto vacío sin sobrescritura y dashboard. **Verificar** actualiza la identidad observada; **Desconectar** retira solo la referencia, sin modificar sesiones externas. Consulta [despliegue web](WEB-DEPLOYMENT.md#netlify-mediante-infisical).
-
 
 ## Perfiles de integración
 
@@ -98,7 +75,9 @@ En **Integraciones → proveedor → Configurar** conecta una credencial mediant
 
 Reconectar comprueba la identidad antes de reemplazar la sesión. Si difiere, deja la anterior intacta y permite conectar la nueva credencial por separado desde **Configurar**. Si el proveedor carece de identidad verificable, confirma explícitamente el reemplazo del perfil por su etiqueta. También se conserva la sesión anterior si cancelas o falla la verificación. Desconectar elimina la sesión local del perfil. La revocación remota se gestiona en el proveedor.
 
-Las entradas de GitHub y Codex del runtime y las de Resend y Drive del servicio administran las credenciales usadas por esas funciones de Bridge. Se conserva el launcher de Netlify para instalaciones con una referencia PAT existente. Los comandos elegidos mediante perfiles usan sus propios almacenes y nunca recurren al canal de la instalación.
+Tras actualizar, reabre la TUI y conecta desde **Integraciones → proveedor → Configurar** solo las cuentas que se usarán con `accounts run`. Los perfiles nuevos comienzan vacíos. Las sesiones nativas previas permanecen en su ubicación y no se incorporan al inventario de perfiles.
+
+Las entradas de GitHub y Codex del runtime y las de Resend y Drive del servicio administran las credenciales usadas por esas funciones de Bridge. Para una instalación con referencia PAT de Netlify, **Integraciones → Netlify → PAT en Infisical** ofrece **Verificar**, **Reconectar** la Machine Identity si hace falta y **Retirar** la referencia local. Al retirarla, desaparece el menú y el prefijo `project-os-v3 netlify` pierde ese acceso. El PAT y el secreto remoto se gestionan en Netlify e Infisical. Para dar de alta una cuenta nueva usa el perfil OAuth desde **Configurar**. [Canal PAT](WEB-DEPLOYMENT.md#netlify-mediante-infisical).
 
 El agente ejecuta estos comandos en WSL, mediante un Job local de Browser o desde Codex con el launcher en PATH. La salida del inventario contiene identificadores e identidades privadas de la instalación. Consúltala en el entorno autorizado y evita copiarla al chat, a comentarios o a evidencia pública.
 
@@ -114,7 +93,7 @@ project-os-v3 accounts run github PERFIL git fetch origin
 project-os-v3 accounts run github PERFIL git push origin HEAD
 ```
 
-Indica el ID completo incluso si hay un solo perfil. Comprueba los destinos nativos del encargo (región, tenancy, equipo, repositorio, proyecto o dominio). **Verificar** o `--verify` ejecutan la consulta nativa a pedido. Una operación ordinaria invoca directamente la CLI con el almacén seleccionado y devuelve su resultado. El alta y la reconexión sí comprueban la sesión antes de guardarla. Universal Auth de Infisical obtiene el token requerido al invocar, sin una consulta adicional de estado.
+El agente descubre los perfiles y usa el ID completo de la credencial que corresponde al recurso explícito del encargo, incluso si hay un solo perfil. Comprueba región, tenancy, equipo, repositorio, proyecto o dominio según la operación. Consulta al PM si la evidencia disponible deja una ambigüedad real. **Verificar** o `--verify` ejecutan la consulta nativa a pedido. Una operación ordinaria invoca directamente la CLI con el almacén seleccionado y devuelve su resultado. El alta y la reconexión sí comprueban la sesión antes de guardarla. Universal Auth de Infisical obtiene el token requerido al invocar, sin una consulta adicional de estado.
 
 Para Git usa un remoto con URL `https://github.com/OWNER/REPO.git` sin autenticación incorporada ni otros mecanismos de autenticación HTTP fuera del helper (por ejemplo, `.netrc`). En el proceso Git se deshabilitan los prompts y se reemplazan los helpers configurados por `gh auth git-credential` con el `GH_CONFIG_DIR` seleccionado. Git conserva el directorio de trabajo, los remotos y la configuración de autoría de la instalación y del repositorio. Las credenciales del helper viajan por el protocolo de Git, sin aparecer en los argumentos.
 
@@ -126,12 +105,12 @@ El selector aísla la configuración nativa por proceso. Vercel usa el almacén 
 | `codex` | `CODEX_HOME` privado con almacén nativo de archivo. `codex login status` confirma sesión local y no publica su identidad. |
 | `supabase` | `SUPABASE_HOME` privado, con keyring desactivado. La lista de proyectos confirma acceso al API; no identifica al titular del token. |
 | `vercel`, `cloudflare`, `netlify`, `firebase` | Configuración de usuario aislada. Vercel y Wrangler usan almacenamiento de archivo. Netlify usa OAuth con `NETLIFY_USE_LEGACY_AUTH_STORAGE=1` en el home dedicado. Firebase consulta proyectos y la cuenta guardada. Un perfil no elige un sitio ni vincula un proyecto. |
-| `infisical` | Usuario/SSO en vault de archivo nativo o Universal Auth con los inputs privados ya usados por el kit. Un token de máquina llega solo al proceso Infisical seleccionado. |
+| `infisical` | Usuario/SSO en vault de archivo nativo o Machine Identity mediante Universal Auth. El inventario identifica al titular por ID y muestra el dominio, la organización y la suborganización cuando el CLI la publica. Verificar y Reconectar comparan ese ámbito; una sesión de otro ámbito requiere otro perfil. Un token de máquina llega solo al proceso Infisical seleccionado. |
 | `resend`, `drive` | Clientes del runtime verificado de Bridge y archivos privados independientes. Resend consulta dominios, con posible acceso restringido en claves de solo envío. El resultado no identifica al titular ni acredita envíos. Drive consulta el ID de usuario de Drive con el scope `drive.file`. Usa `accounts run resend PERFIL send …` o `accounts run drive PERFIL deliver …` para acciones explícitas. |
 | `aws` | AWS CLI v2 con IAM Identity Center o claves existentes, config/credenciales y caché AWS privadas. STS devuelve el ARN efectivo. |
-| `oci` | OCI CLI usa clave API existente, configuración privada y el perfil `DEFAULT` del directorio dedicado. Conserva las opciones de ruta predeterminadas del asistente nativo. Se valida acceso al namespace y se muestra el OCID del usuario del config. |
+| `oci` | OCI CLI usa clave API existente, configuración privada y el perfil `DEFAULT` del directorio dedicado. Conserva la ruta de configuración y el perfil predeterminados del asistente, rechaza la generación de claves e indica la ruta absoluta de la clave privada ya autorizada. Se valida acceso al namespace y se muestra el OCID del usuario del config. |
 | `gcloud` | `CLOUDSDK_CONFIG` privado. Se comprueba cuenta activa en ese directorio y la obtención de un token sin mostrarlo; puede reutilizar un token aún vigente. La verificación de permisos para el recurso sigue a cargo del comando nativo. |
 
 ADB usa transporte nativo, Git mantiene autoría separada y Local Bridge conserva la instancia, HTTPS y WorkOS de la instalación. El perfil OAuth de gcloud corresponde al CLI. Los flujos de Application Default Credentials de SDKs y service accounts externos se administran nativamente en su entorno autorizado.
 
-Si falta una CLI cloud, **Configurar** ofrece instalarla en el espacio del usuario. Se reutilizan binarios compatibles en PATH. AWS usa su instalador oficial v2, que verifica el bundle con GPG. OCI usa el paquete oficial `oci-cli` fijado en un venv y la caché de pip. gcloud usa el archivo Linux versionado y comprueba SHA-256 antes de extraerlo. La instalación no inicia sesión ni necesita root. Fuentes [AWS](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html), [OCI](https://docs.oracle.com/en-us/iaas/Content/generative-ai/setup-oci-api-auth.htm), [Google Cloud](https://docs.cloud.google.com/sdk/docs/downloads-versioned-archives).
+Si falta una CLI cloud, **Configurar** ofrece instalarla en el espacio del usuario. Se reutilizan binarios compatibles en PATH. AWS usa su instalador oficial v2, que verifica el bundle con GPG. OCI usa el paquete oficial `oci-cli` fijado en un venv y la caché de pip. gcloud usa el archivo Linux versionado y comprueba SHA-256 antes de extraerlo. La instalación no inicia sesión ni necesita root. Si se interrumpe, vuelve a **Configurar**. El instalador valida gcloud antes de publicar su directorio. AWS y OCI conservan su ruta final para los enlaces y ejecutables; el instalador solo reemplaza una instalación incompleta identificada por su marca privada. Conserva cualquier directorio existente sin marca y revisa su procedencia antes de moverlo o reutilizarlo. Un corte abrupto puede dejar un directorio temporal privado de preparación; el reintento usa uno nuevo. Fuentes [AWS](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html), [OCI](https://docs.oracle.com/en-us/iaas/Content/generative-ai/setup-oci-api-auth.htm), [Google Cloud](https://docs.cloud.google.com/sdk/docs/downloads-versioned-archives).
