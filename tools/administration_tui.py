@@ -369,7 +369,7 @@ class Administration:
                    "Google Drive": "Entrega privada de archivos",
                    "Supabase": "CLI y acceso nativo a proyectos",
                    "Vercel": "CLI y sesión de despliegue",
-                   "Cloudflare": "Wrangler y cuenta de Workers",
+                   "Cloudflare": "Wrangler y API token de Workers",
                    "Netlify": "CLI y sitios autorizados",
                    "Firebase": "CLI y proyectos Google",
                    "AWS CLI v2": "Infraestructura AWS",
@@ -429,6 +429,12 @@ class Administration:
             if key == "netlify" and self.providers.netlify_reference_path().is_file():
                 options.append(("service", "PAT en Infisical — Administrar referencia existente"))
             guidance = list(self.providers.PROVIDER_GUIDANCE[name])
+            if key == "cloudflare":
+                guidance = [
+                    "Conecta el perfil con un API token autorizado mediante el campo oculto.",
+                    "Reconectar reemplaza el token del perfil. Las sesiones nativas anteriores siguen en su ubicación.",
+                    "Verificar consulta el estado del token y la identidad disponible.",
+                ]
             if provider:
                 status = self.providers.native_detect(provider, run=self.providers.probe)
                 guidance.insert(0, state_row("Herramienta", status))
@@ -486,7 +492,8 @@ class Administration:
         elif outcome is True:
             message = "Operación confirmada."
         else:
-            message = self.providers.account_profiles().RESEND_VERIFICATION.get(
+            profiles = self.providers.account_profiles()
+            message = (profiles.RESEND_VERIFICATION | profiles.CLOUDFLARE_VERIFICATION).get(
                 outcome, "La operación falló o el proveedor no confirmó el acceso.")
         self.account_message(name, message)
 

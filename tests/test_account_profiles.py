@@ -1,6 +1,6 @@
 """All providers use fixtures. These tests never authenticate to a service."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -14,6 +14,7 @@ import sys
 import tempfile
 from threading import Barrier, Event
 import unittest
+import urllib.error
 from unittest.mock import Mock, patch
 
 from test_administration import ROOT, setup, tui, selector
@@ -26,7 +27,6 @@ RESPONSES = {
     "codex": "Logged in using ChatGPT",
     "supabase": "[]",
     "vercel": "fixture-user",
-    "cloudflare": '{"loggedIn":true,"email":"fixture@example.invalid"}',
     "netlify": '{"id":"fixture","email":"fixture@example.invalid"}',
     "firebase": '{"status":"success","result":[]}',
     "infisical": json.dumps({"sessions": [{
@@ -79,7 +79,16 @@ class AccountProfiles(unittest.TestCase):
     def test_inventory_configure_verify_and_disconnect_every_integration(self):
         self.assertEqual({row[0] for row in accounts.ACCOUNTS.values()},
                          set(setup.INTEGRATIONS) - {"ADB", "Local Bridge"})
-        with patch.object(accounts, "child", side_effect=self.native):
+        with (patch.object(accounts, "child", side_effect=self.native),
+              patch.object(accounts, "cloudflare_api", side_effect=self.cloudflare_response)):
+            def entry(prompt, **kwargs):
+                if prompt.startswith("API token de Cloudflare"):
+                    return SECRET
+                if prompt.startswith("ID de cuenta"):
+                    return None
+                return self.ui.entry.return_value
+
+            self.ui.entry.side_effect = entry
             for key in accounts.ACCOUNTS:
                 with self.subTest(key=key):
                     profile = self.connect(key)
@@ -499,56 +508,176 @@ class AccountProfiles(unittest.TestCase):
                     for value in ("fixture-secondary", session["domain"], session["organization"]):
                         self.assertIn(value, display)
 
-    def test_wrangler_explicit_empty_dotenv_keeps_cwd_and_named_environment(self):
-        home = self.home / "profile"
-        home.mkdir()
+    @staticmethod
+    def cloudflare_response(endpoint, token):
+        if endpoint == "/user":
+            return {"email": "fixture@example.invalid"}, None
+        return {"status": "active", "id": "fixture-token-id"}, None
+
+    def connect_cloudflare(self, token=SECRET, account=None, label="fixture-label"):
+        self.ui.entry.side_effect = [token, account, label]
+        try:
+            return self.connect("cloudflare")
+        finally:
+            self.ui.entry.side_effect = None
+
+    def test_cloudflare_configure_rotate_and_disconnect_preserve_service_session(self):
+        service = self.home / "installation-session"
+        service.write_bytes(b"fixture session")
+        with (patch.object(accounts, "cloudflare_api", side_effect=self.cloudflare_response) as api,
+              patch.object(accounts, "child") as child):
+            profile = self.connect_cloudflare()
+            self.ui.entry.assert_any_call("API token de Cloudflare (vacío cancela)", secret=True)
+            path = self.registry.directory("cloudflare") / profile
+            initial = self.registry.read(path)[0]
+            metadata = path / "current.json"
+            before = metadata.read_bytes()
+            self.assertNotIn(SECRET.encode(), before)
+            store = initial / accounts.CLOUDFLARE_TOKEN_FILE
+            self.assertEqual(store.stat().st_mode & 0o777, 0o600)
+            self.assertIn("fixture@example.invalid", dict(self.registry.list("cloudflare"))[profile])
+            for replacement, expected in (
+                    ([({"status": "expired"}, None)], "cloudflare_expired"),
+                    ([(None, "cloudflare_unconfirmed")], "cloudflare_unconfirmed"),
+                    ([({"status": "active"}, None), ({"email": "other@example.invalid"}, None)], False),
+                    ([({"status": "active"}, None), (None, "cloudflare_restricted")], False)):
+                api.side_effect = replacement
+                self.ui.entry.side_effect = ["synthetic-replacement", None]
+                self.assertEqual(self.registry.configure("cloudflare", self.ui, profile), expected)
+                self.assertEqual(metadata.read_bytes(), before)
+                self.assertEqual(set(path.iterdir()), {metadata, initial})
+            api.side_effect = self.cloudflare_response
+            self.ui.entry.side_effect = ["synthetic-replacement", None]
+            self.assertTrue(self.registry.configure("cloudflare", self.ui, profile))
+            generation, _, method, _ = self.registry.read(path)
+            self.assertFalse(initial.exists())
+            self.assertEqual(accounts.read_cloudflare_token(generation, method)[0], "synthetic-replacement")
+            calls = api.call_count
+            self.registry.disconnect("cloudflare", profile)
+            self.assertEqual(api.call_count, calls)
+            self.assertEqual(service.read_bytes(), b"fixture session")
+            child.assert_not_called()
+
+    def test_cloudflare_legacy_requires_consent_and_missing_token_fails_closed(self):
+        with (patch.object(accounts, "cloudflare_api", side_effect=self.cloudflare_response) as api,
+              patch.object(accounts, "child") as child):
+            profile = self.connect_cloudflare()
+            path = self.registry.directory("cloudflare") / profile
+            generation, identity, _, label = self.registry.read(path)
+            (generation / accounts.CLOUDFLARE_TOKEN_FILE).unlink()
+            for method in ("api-token", None):
+                self.registry.write(path, generation, identity, method, label)
+                api.reset_mock()
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    self.assertEqual(self.registry.invoke("cloudflare", profile, ["rollback"]), 1)
+                self.assertIn("Reconectar con un API token", stderr.getvalue())
+                self.assertIn("Reconectar con un API token", self.registry.check("cloudflare", profile)[1])
+                api.assert_not_called()
+            oauth = generation / "legacy-session"
+            oauth.write_bytes(b"fixture legacy")
+            self.ui.confirm.return_value = False
+            self.ui.entry.reset_mock()
+            self.assertIsNone(self.registry.configure("cloudflare", self.ui, profile))
+            self.ui.entry.assert_not_called()
+            self.assertEqual(oauth.read_bytes(), b"fixture legacy")
+            self.ui.confirm.return_value = True
+            self.ui.entry.side_effect = ["synthetic-replacement", None]
+            self.assertTrue(self.registry.configure("cloudflare", self.ui, profile))
+            self.assertFalse(generation.exists())
+            child.assert_not_called()
+
+    def test_cloudflare_official_verification_diagnostics_and_optional_identity(self):
+        with patch.object(accounts.urllib.request, "build_opener") as opener:
+            open_request = opener.return_value.open
+            open_request.side_effect = lambda request, **_: io.BytesIO(json.dumps(
+                {"success": True, "result": self.cloudflare_response(request.selector.removeprefix("/client/v4"),
+                                                                      SECRET)[0]}).encode())
+            profile = self.connect_cloudflare()
+            for request in (call.args[0] for call in open_request.call_args_list):
+                self.assertEqual(request.host, "api.cloudflare.com")
+                self.assertEqual(request.get_header("Authorization"), "Bearer " + SECRET)
+                self.assertNotIn(SECRET, request.full_url)
+            for code, diagnostic in ((401, "cloudflare_rejected"), (403, "cloudflare_restricted"),
+                                     (302, "cloudflare_unconfirmed"), (503, "cloudflare_unconfirmed")):
+                open_request.side_effect = urllib.error.HTTPError("", code, SECRET, {}, None)
+                self.assertEqual(self.registry.check("cloudflare", profile),
+                                 (False, accounts.CLOUDFLARE_VERIFICATION[diagnostic]))
+            open_request.side_effect = TimeoutError(SECRET)
+            self.assertEqual(self.registry.check("cloudflare", profile),
+                             (False, accounts.CLOUDFLARE_VERIFICATION["cloudflare_unconfirmed"]))
+        with patch.object(accounts, "cloudflare_api", return_value=({"status": "active", "id": "token-id"}, None)) as api:
+            account = "a" * 32
+            scoped = self.connect_cloudflare(account=account)
+            api.assert_called_once_with(f"/accounts/{account}/tokens/verify", SECRET)
+            self.assertEqual(dict(self.registry.list("cloudflare"))[scoped], account)
+            api.side_effect = [({"status": "active", "id": "token-id"}, None), (None, "cloudflare_restricted")]
+            limited = self.connect_cloudflare()
+            self.assertEqual(dict(self.registry.list("cloudflare"))[limited], "fixture-label")
+
+    def test_cloudflare_wrangler_dispatched_with_isolated_env_and_native_tty(self):
+        with patch.object(accounts, "cloudflare_api", side_effect=self.cloudflare_response) as api:
+            first = self.connect_cloudflare()
+            second = self.connect_cloudflare(token="synthetic-second")
+            api.reset_mock()
+            argv = ["--config", "fixture.jsonc", "versions", "deploy", "--env", "preview"]
+            forbidden = ["CLOUDFLARE_API_KEY", "CF_API_BASE_URL", "CLOUDFLARE_PROFILE", "CI", "WRANGLER_LOG"]
+            with patch.dict(os.environ, {**dict.fromkeys(forbidden, "fixture"),
+                                        "CLOUDFLARE_API_TOKEN": "synthetic-ambient"}):
+                for profile, token, tty in ((first, SECRET, True), (second, "synthetic-second", False)):
+                    with (patch.object(sys.stdin, "isatty", return_value=tty),
+                          patch.object(accounts.subprocess, "run", side_effect=[
+                              result(output="  --env-file  Path to an env file"), result()]) as runner):
+                        self.assertEqual(self.registry.invoke("cloudflare", profile, argv), 0)
+                    probe, operation = runner.call_args_list
+                    self.assertNotIn("CLOUDFLARE_API_TOKEN", probe.kwargs["env"])
+                    self.assertEqual(operation.args[0], ["wrangler", *argv, "--env-file=/dev/null"])
+                    self.assertEqual(operation.kwargs["env"]["CLOUDFLARE_API_TOKEN"], token)
+                    self.assertTrue(set(forbidden).isdisjoint(operation.kwargs["env"]))
+                    self.assertIsNone(operation.kwargs["stdin"])
+                    self.assertIsNone(operation.kwargs["cwd"])
+                    self.assertFalse(operation.kwargs["capture_output"])
+            with patch.object(accounts.subprocess, "run") as runner:
+                for args in (["auth", "token", "--json"], ["--cwd=fixture", "auth", "token"],
+                             ["login"], ["logout"], ["rollback", "--envFile=fixture"],
+                             ["versions", "list", "--profile=fixture"], ["deploy"], ["dev"],
+                             ["versions", "upload"], ["pages", "dev"]):
+                    with self.subTest(args=args), self.assertRaisesRegex(ValueError, "WRANGLER_PROFILE_"):
+                        self.registry.invoke("cloudflare", first, args)
+                runner.assert_not_called()
+            api.assert_not_called()
+
+    def test_cloudflare_wrangler_empty_env_file_blocks_project_credentials(self):
+        with patch.object(accounts, "cloudflare_api", side_effect=self.cloudflare_response):
+            profile = self.connect_cloudflare()
         project = self.home / "project"
         project.mkdir()
         for name in (".env", ".env.local", ".env.preview", ".env.preview.local"):
             (project / name).write_text("CLOUDFLARE_API_TOKEN=synthetic-project-token\n")
-        # Wrangler 4.171.0 uses explicit files in place of the default ordered
-        # list, merges the environment, then prefers API token to OAuth.
         wrangler = self.home / "wrangler"
         wrangler.write_text(f"""#!{sys.executable}
-import json, os, sys
+import os, sys
 from pathlib import Path
 args = sys.argv[1:]
 if args == ["--help"]:
-    print("  --env-file  Path to an .env file to load")
+    print("  --env-file  Path to an env file")
 else:
-    stage = args[args.index("--env") + 1]
-    paths = [arg.split("=", 1)[1] for arg in args if arg.startswith("--env-file=")]
-    paths = paths or [".env", ".env.local", ".env." + stage, ".env." + stage + ".local"]
+    assert args == ["versions", "list", "--env", "preview", "--env-file=/dev/null"]
+    assert Path.cwd().name == "project"
+    explicit = [a.partition("=")[2] for a in args if a.startswith("--env-file=")]
     env = dict(os.environ)
-    for name in paths:
-        if Path(name).exists():
-            env.update(line.split("=", 1) for line in Path(name).read_text().splitlines())
-    print(json.dumps([os.getcwd(), stage, env.get("CLOUDFLARE_API_TOKEN", "profile-oauth")]))
+    for path in explicit or [".env", ".env.local", ".env.preview", ".env.preview.local"]:
+        for line in Path(path).read_text().splitlines():
+            key, value = line.split("=", 1)
+            env[key] = value
+    assert env["CLOUDFLARE_API_TOKEN"] == {SECRET!r}
 """)
         wrangler.chmod(0o700)
-        argv = [str(wrangler), "whoami", "--json", "--env", "preview"]
-        before = Path.cwd()
-        try:
-            os.chdir(project)
-            baseline = subprocess.check_output(argv, text=True)
-            self.assertEqual(json.loads(baseline)[-1], "synthetic-project-token")
-            # Capture the operational subprocess without changing the 'capture'
-            # flag of child(), which deliberately verifies in the profile home.
-            run = subprocess.run
-
-            def capture(command, **kwargs):
-                return run(command, **{**kwargs, "capture_output": True, "text": True})
-
-            with patch.object(accounts.subprocess, "run", side_effect=capture):
-                selected = accounts.child(argv, "cloudflare", home)
-                self.assertEqual(json.loads(selected.stdout), [str(project), "preview", "profile-oauth"])
-                with self.assertRaisesRegex(ValueError, "WRANGLER_PROFILE_ENV_FILE"):
-                    accounts.child([*argv, "--envFile=.env.preview"], "cloudflare", home)
-            wrangler.write_text(f"#!{sys.executable}\nprint('CLI sin opción dotenv')\n")
-            with self.assertRaisesRegex(ValueError, "WRANGLER_ENV_FILE_REQUIRED"):
-                accounts.child(argv, "cloudflare", home)
-        finally:
-            os.chdir(before)
+        cwd = Path.cwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(project)
+        with patch.dict(os.environ, PATH=str(self.home) + os.pathsep + os.environ["PATH"]):
+            self.assertEqual(self.registry.invoke("cloudflare", profile, ["versions", "list", "--env", "preview"]), 0)
 
     def test_profile_tui_reports_resend_native_states_and_local_failures(self):
         with patch.object(accounts, "child", side_effect=self.native):

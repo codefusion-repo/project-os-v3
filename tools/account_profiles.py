@@ -4,6 +4,7 @@ import configparser
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 import uuid
 
@@ -26,7 +28,7 @@ ACCOUNTS = {
     "codex": ("Codex", "Codex", ("login",), ("login", "status")),
     "supabase": ("Supabase", "Supabase", ("login",), ("projects", "list", "--output", "json")),
     "vercel": ("Vercel", "Vercel", ("login",), ("whoami",)),
-    "cloudflare": ("Cloudflare", "Cloudflare", ("login", "--use-keyring=false"), ("whoami", "--json")),
+    "cloudflare": ("Cloudflare", "Cloudflare", (), ()),
     "netlify": ("Netlify", "Netlify", ("login",), ("api", "getCurrentUser")),
     "firebase": ("Firebase", "Firebase", ("login", "--no-localhost"), ("projects:list", "--non-interactive")),
     "infisical": ("Infisical", "Infisical", ("login", "--save-as", "account"), ("login", "status", "--json")),
@@ -90,6 +92,124 @@ RESEND_VERIFICATION = {
     "credentials_rejected": "Resend rechazó las credenciales.",
     "unconfirmed": "Acceso de Resend sin confirmar.",
 }
+
+
+CLOUDFLARE_TOKEN_FILE = ".cloudflare-api-token"
+CLOUDFLARE_VERIFICATION = {
+    "cloudflare_token_required": "Falta el API token de Cloudflare. Usa Reconectar con un API token en Integraciones.",
+    "cloudflare_expired": "El API token de Cloudflare expiró. Usa Reconectar.",
+    "cloudflare_rejected": "Cloudflare rechazó el API token o lo devolvió deshabilitado. Usa Reconectar.",
+    "cloudflare_restricted": "Cloudflare restringió la consulta. Comprueba el ámbito y los permisos del token.",
+    "cloudflare_identity_restricted": "API token activo. La consulta de identidad está restringida.",
+    "cloudflare_unconfirmed": "Cloudflare sin confirmar. Comprueba la conexión y vuelve a verificar.",
+}
+
+
+def valid_cloudflare_token(token):
+    return (isinstance(token, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,2048}", token)
+            and not token.startswith(("cfoat_", "cfort_")))
+
+
+def read_cloudflare_token(home, method):
+    if method != "api-token":
+        return None, None
+    try:
+        fd = os.open(home / CLOUDFLARE_TOKEN_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > 4096):
+                return None, None
+            data = json.loads(stream.read(4096))
+        token, account = data["token"], data["account"]
+        if valid_cloudflare_token(token) and (account is None or ID.fullmatch(account)):
+            return token, account
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None, None
+
+
+def cloudflare_api(endpoint, token):
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    request = urllib.request.Request("https://api.cloudflare.com/client/v4" + endpoint,
+                                     headers={"Authorization": "Bearer " + token,
+                                              "Accept": "application/json"})
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=15) as response:
+            data = json.loads(response.read(65536))
+        if data.get("success") is True and isinstance(data.get("result"), dict):
+            return data["result"], None
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        exc.close()
+        if code == 401:
+            return None, "cloudflare_rejected"
+        if code == 403:
+            return None, "cloudflare_restricted"
+    except (OSError, ValueError, AttributeError, http.client.HTTPException):
+        pass
+    return None, "cloudflare_unconfirmed"
+
+
+def verify_cloudflare(home, method):
+    token, account = read_cloudflare_token(home, method)
+    if not token:
+        return False, None, "cloudflare_token_required"
+    endpoint = f"/accounts/{account}/tokens/verify" if account else "/user/tokens/verify"
+    result, diagnostic = cloudflare_api(endpoint, token)
+    if diagnostic:
+        return False, None, diagnostic
+    status = result.get("status")
+    if status == "expired":
+        return False, None, "cloudflare_expired"
+    if status == "disabled":
+        return False, None, "cloudflare_rejected"
+    if status != "active":
+        return False, None, "cloudflare_unconfirmed"
+    if account:
+        # The official endpoint confirms the account scope. Its result.id is the token ID.
+        return True, account, None
+    holder, diagnostic = cloudflare_api("/user", token)
+    if diagnostic == "cloudflare_restricted":
+        return True, None, "cloudflare_identity_restricted"
+    if diagnostic:
+        return False, None, diagnostic
+    identity = safe_identity(holder.get("email")) or safe_identity(holder.get("id"))
+    return True, identity if identity and token not in identity else None, None
+
+
+def wrangler_profile_command(args):
+    # Inspect only the command path and Wrangler's credential-related global flags.
+    # Commands with project execution (such as deploy, upload and dev) can hand
+    # their environment to build hooks. Keep them outside token dispatch.
+    flags = {"--cwd", "--config", "-c", "--env", "-e"}
+    blocked = {"--profile", "--no-profile", "--env-file", "--envFile", "--no-env-file", "--no-envFile",
+               "--install-skills", "--installSkills"}
+    if any(arg.partition("=")[0] in blocked for arg in args):
+        raise ValueError("WRANGLER_PROFILE_OVERRIDE")
+    if args in ([], ["--help"], ["-h"], ["--version"], ["-v"]):
+        return False
+    words = iter(args)
+    path = []
+    for arg in words:
+        flag, equals, _ = arg.partition("=")
+        if flag in flags:
+            if not equals:
+                next(words, None)
+        elif arg.startswith("-"):
+            break
+        else:
+            path.append(arg)
+            if len(path) == 2:
+                break
+    if path[:1] == ["rollback"] or tuple(path) in {
+            ("versions", "list"), ("versions", "view"), ("versions", "deploy"),
+            ("deployments", "list"), ("deployments", "status")}:
+        return True
+    raise ValueError("WRANGLER_PROFILE_COMMAND")
 
 
 def netlify_has_session(home):
@@ -172,13 +292,12 @@ def child(command, key, home, *, setup=False, capture=False, extra=None):
                                      capture_output=True, text=True, timeout=15)
         if help_result.returncode or not re.search(r"(?m)^\s*--env-file\s", help_result.stdout):
             raise ValueError("WRANGLER_ENV_FILE_REQUIRED")
-        if any(arg.partition("=")[0] in {"--env-file", "--envFile", "--no-env-file", "--no-envFile"}
-               for arg in command[1:]):
-            raise ValueError("WRANGLER_PROFILE_ENV_FILE")
-        # An explicit empty file replaces .env, .env.local and their --env variants.
-        command = [command[0], "--env-file=/dev/null", *command[1:]]
+        # An explicit empty file replaces the default dotenv files. Put the
+        # array flag last so Wrangler's parser does not consume the command.
+        end = command.index("--") if "--" in command else len(command)
+        command = [*command[:end], "--env-file=/dev/null", *command[end:]]
     if extra:
-        env.update(extra)
+        env = {**env, **extra}
     return subprocess.run(command, cwd=home if setup or capture else None, env=env,
                           umask=0o077, check=False, capture_output=capture,
                           text=capture, stdin=subprocess.DEVNULL if capture else None,
@@ -439,6 +558,8 @@ class Profiles:
         return {"INFISICAL_DOMAIN": domain, "INFISICAL_TOKEN": token}
 
     def verify(self, key, home, method=None):
+        if key == "cloudflare":
+            return verify_cloudflare(home, method)
         machine = key == "infisical" and method == "machine"
         extra = self.infisical_machine_env(home) if machine else None
         result = child(self.command(key, ACCOUNTS[key][3], admin=True), key, home, capture=True, extra=extra)
@@ -476,9 +597,6 @@ class Profiles:
             if key == "netlify":
                 info = json.loads(output)
                 return bool(info.get("id")), safe_identity(info.get("email") or info.get("id"))
-            if key == "cloudflare":
-                info = json.loads(output)
-                return bool(info.get("loggedIn")), safe_identity(info.get("email"))
             if key == "infisical":
                 sessions = json.loads(output)["sessions"]
                 kind = "machine-identity" if machine else "user"
@@ -516,8 +634,13 @@ class Profiles:
         create = profile is None
         profile = uuid.uuid4().hex if create else profile
         with self.open(key, profile, edit=True, create=create) as path:
-            previous, expected, _, label = (None, None, None, None) if create else self.read(path)
-            if not create and expected is None:
+            previous, expected, previous_method, label = (None, None, None, None) if create else self.read(path)
+            if key == "cloudflare" and not create and previous_method != "api-token":
+                if not ui.confirm("Reconectar Cloudflare con API token", [
+                        "Esta sesión de perfil usa un método anterior.",
+                        "Se reemplazará únicamente si Cloudflare confirma la nueva credencial."]):
+                    return None
+            elif not create and expected is None:
                 if not label or not ui.confirm("Reconectar " + label, [
                         "El proveedor no confirma el titular. Confirma que quieres reemplazar la sesión de este perfil.",
                         "Para guardar otra credencial por separado, usa Conectar una cuenta."]):
@@ -528,6 +651,19 @@ class Profiles:
             keep = False
             try:
                 args = ACCOUNTS[key][2]
+                if key == "cloudflare":
+                    token = ui.entry("API token de Cloudflare (vacío cancela)", secret=True)
+                    if not token:
+                        return None
+                    if not valid_cloudflare_token(token):
+                        return "cloudflare_rejected"
+                    account = ui.entry("ID de cuenta para token de cuenta (vacío para token de usuario)")
+                    if account and not ID.fullmatch(account):
+                        return False
+                    method = "api-token"
+                    fd = os.open(home / CLOUDFLARE_TOKEN_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    with os.fdopen(fd, "w") as stream:
+                        json.dump({"token": token, "account": account or None}, stream)
                 if key in {"aws", "infisical"}:
                     options = ([("sso", "IAM Identity Center"), ("keys", "Credenciales AWS existentes")]
                                if key == "aws" else [("user", "Usuario / SSO"), ("machine", "Machine Identity")])
@@ -576,7 +712,7 @@ class Profiles:
                         "Responde No a la generación de claves e indica la ruta absoluta de la clave privada existente.",
                         "La clave pública correspondiente debe estar autorizada para ese usuario en OCI."]):
                     return None
-                if method not in {"machine", "keys"}:
+                if method not in {"machine", "keys", "api-token"}:
                     result = child(self.command(key, args, admin=True), key, home, setup=True)
                     if result.returncode in (-2, 130):
                         return None
@@ -587,16 +723,20 @@ class Profiles:
                 ok, identity, diagnostic = self.verify(key, home, method)
                 if not ok:
                     return diagnostic or False
-                if not create and not same_identity(key, expected, identity):
+                if not create and not same_identity(key, expected, identity) and not (
+                        key == "cloudflare" and expected is None):
                     ui.show(ACCOUNTS[key][0], [
                         "La identidad cambió o quedó sin confirmar. Se conservó la sesión anterior.",
                         "Usa Conectar una cuenta para dar de alta otra credencial."])
                     return False
-                if create and (identity is None or any(
-                        same_identity(key, identity, other_identity) for _, other_identity in self.list(key, identities=True))):
+                if (create or (key == "cloudflare" and not label)) and (identity is None or any(
+                        other != profile and same_identity(key, identity, other_identity)
+                        for other, other_identity in self.list(key, identities=True))):
                     label = self.ask_label(ui)
                     if label is None:
                         return None
+                if key == "cloudflare" and label and token in label:
+                    return False
                 self.write(path, home, identity, method, label)
                 keep = True
                 if previous is not None:
@@ -629,6 +769,10 @@ class Profiles:
             return None
         with self.open(key, profile, edit=True) as path:
             home, identity, method, _ = self.read(path)
+            if key == "cloudflare":
+                token, _ = read_cloudflare_token(home, method)
+                if token and token in label:
+                    return False
             self.write(path, home, identity, method, label)
         return True
 
@@ -640,7 +784,10 @@ class Profiles:
     def verification(self, key, home, expected, method):
         ok, identity, diagnostic = self.verify(key, home, method)
         ok = ok and ((expected is None and key != "infisical") or same_identity(key, expected, identity))
-        message = RESEND_VERIFICATION.get(diagnostic)
+        message = (RESEND_VERIFICATION | CLOUDFLARE_VERIFICATION).get(diagnostic)
+        if key == "cloudflare" and expected is not None and identity != expected and (
+                diagnostic is None or diagnostic == "cloudflare_identity_restricted"):
+            return False, "Identidad de Cloudflare distinta o sin confirmar."
         if message is None:
             message = ("Comprobación nativa correcta. Identidad sin confirmar." if identity is None
                        else "Perfil verificado.") if ok else "Verificación sin confirmar."
@@ -679,6 +826,15 @@ class Profiles:
                 extra = self.infisical_machine_env(home)
             elif key == "gcloud" and expected:
                 extra = {"CLOUDSDK_CORE_ACCOUNT": expected}
+            elif key == "cloudflare":
+                token, _ = read_cloudflare_token(home, method)
+                if not token:
+                    print(CLOUDFLARE_VERIFICATION["cloudflare_token_required"], file=sys.stderr)
+                    return 1
+                if wrangler_profile_command(args):
+                    if any(token in arg for arg in args):
+                        raise ValueError("WRANGLER_PROFILE_OVERRIDE")
+                    extra = {"CLOUDFLARE_API_TOKEN": token, "WRANGLER_WRITE_LOGS": "false"}
             command = args if key == "github" and args[:1] == ["git"] else self.command(key, args)
             return child(command, key, home, extra=extra).returncode
 
@@ -711,6 +867,10 @@ def cli(providers, kit, argv):
         if str(exc) == "WRANGLER_ENV_FILE_REQUIRED":
             print("La CLI Wrangler en PATH es incompatible con perfiles. Usa una versión con --env-file.",
                   file=sys.stderr)
+            return 1
+        if str(exc) in {"WRANGLER_PROFILE_COMMAND", "WRANGLER_PROFILE_OVERRIDE"}:
+            print("Comando u opción no admitidos con el API token del perfil Cloudflare. "
+                  "Usa --verify para verificar el perfil.", file=sys.stderr)
             return 1
         print("Perfil u operación no disponible. Comprueba el ID explícito, la sesión y el uso concurrente.", file=sys.stderr)
         return 1
