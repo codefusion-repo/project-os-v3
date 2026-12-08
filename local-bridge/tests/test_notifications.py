@@ -272,7 +272,7 @@ class NotificationTests(unittest.TestCase):
             profiles = accounts.Profiles(provider_setup, kit)
             homes = {}
             for key, profile in (("codex", "c" * 32), ("drive", "d" * 32)):
-                with profiles.open(key, profile, edit=True, create=True) as path:
+                with profiles.open(key, profile, edit=True, create=True) as (path, _):
                     home = path / ("a" * 32)
                     home.mkdir(mode=0o700)
                     profiles.write(path, home, None, None, "fixture")

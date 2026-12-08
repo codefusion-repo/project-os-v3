@@ -332,8 +332,9 @@ def vercel_has_session(home):
         return False
 
 
-def child(command, key, home, *, setup=False, capture=False, extra=None, publication=None):
+def child(command, key, home, *, lock=None, setup=False, capture=False, extra=None, publication=None):
     env = process_env(key, home)
+    pass_fds = () if lock is None else (lock,)
     if key in {"codex", "drive"} and not setup and not capture and os.environ.get("PROJECT_OS_JOB_EVIDENCE"):
         env["PROJECT_OS_JOB_EVIDENCE"] = os.environ["PROJECT_OS_JOB_EVIDENCE"]
         if key == "drive":
@@ -364,7 +365,7 @@ def child(command, key, home, *, setup=False, capture=False, extra=None, publica
     if key == "cloudflare":
         if publication is None:
             help_result = subprocess.run([command[0], "--help"], cwd=home, env=env,
-                                         capture_output=True, text=True, timeout=15)
+                                         capture_output=True, text=True, timeout=15, pass_fds=pass_fds)
             if help_result.returncode or not re.search(r"(?m)^\s*--env-file\s", help_result.stdout):
                 raise ValueError("WRANGLER_ENV_FILE_REQUIRED")
         # An explicit empty file replaces the default dotenv files. Put the
@@ -382,7 +383,7 @@ def child(command, key, home, *, setup=False, capture=False, extra=None, publica
     return subprocess.run(command, cwd=home if setup or capture else None, env=env,
                           umask=0o077, check=False, capture_output=capture,
                           text=capture, stdin=subprocess.DEVNULL if capture else None,
-                          timeout=45 if capture else None)
+                          timeout=45 if capture else None, pass_fds=pass_fds)
 
 
 def install_cloud(key, providers, ui):
@@ -589,7 +590,9 @@ class Profiles:
             actual = path.lstat()
             if (actual.st_dev, actual.st_ino) != (info.st_dev, info.st_ino):
                 raise PermissionError("PROFILE_DIRECTORY_CHANGED")
-            yield path
+            # The direct CLI inherits this open file description. Closing our
+            # copy must leave the flock held until its last copy closes.
+            yield path, fd
         finally:
             os.close(fd)
 
@@ -646,12 +649,12 @@ class Profiles:
         domain, token = self.providers.infisical_access(values=values)
         return {"INFISICAL_DOMAIN": domain, "INFISICAL_TOKEN": token}
 
-    def verify(self, key, home, method=None):
+    def verify(self, key, home, method, *, lock):
         if key == "cloudflare":
             return verify_cloudflare(home, method)
         machine = key == "infisical" and method == "machine"
         extra = self.infisical_machine_env(home) if machine else None
-        result = child(self.command(key, ACCOUNTS[key][3], admin=True), key, home, capture=True, extra=extra)
+        result = child(self.command(key, ACCOUNTS[key][3], admin=True), key, home, lock=lock, capture=True, extra=extra)
         if key == "resend":
             try:
                 state = json.loads(result.stdout).get("verification")
@@ -660,16 +663,16 @@ class Profiles:
             if state in ("query_allowed", "query_restricted") and result.returncode == 0:
                 return True, None, state
             return False, None, "credentials_rejected" if state == "credentials_rejected" else "unconfirmed"
-        ok, identity = self.verified_identity(key, home, result, machine)
+        ok, identity = self.verified_identity(key, home, result, machine, lock=lock)
         return ok, identity, None
 
-    def verified_identity(self, key, home, result, machine):
+    def verified_identity(self, key, home, result, machine, *, lock):
         if result.returncode:
             return False, None
         output = result.stdout.strip()
         try:
             if key == "gcloud":
-                refreshed = child(self.command(key, ("auth", "print-access-token")), key, home, capture=True)
+                refreshed = child(self.command(key, ("auth", "print-access-token")), key, home, lock=lock, capture=True)
                 if refreshed.returncode or not refreshed.stdout.strip():
                     return False, None
             if key in {"github", "gcloud", "vercel"}:
@@ -706,7 +709,7 @@ class Profiles:
                 data = json.loads(output)
                 return True, safe_identity(data.get("identity"))
             if key == "firebase":
-                account = child(self.command(key, ("login:list", "--json")), key, home, capture=True)
+                account = child(self.command(key, ("login:list", "--json")), key, home, lock=lock, capture=True)
                 if account.returncode == 0:
                     rows = json.loads(account.stdout).get("result", [])
                     if len(rows) == 1:
@@ -722,7 +725,7 @@ class Profiles:
             return False
         create = profile is None
         profile = uuid.uuid4().hex if create else profile
-        with self.open(key, profile, edit=True, create=create) as path:
+        with self.open(key, profile, edit=True, create=create) as (path, lock):
             previous, expected, previous_method, label = (None, None, None, None) if create else self.read(path)
             if key == "cloudflare" and not create and previous_method != "api-token":
                 if not ui.confirm("Reconectar Cloudflare con API token", [
@@ -786,7 +789,7 @@ class Profiles:
                         return None
                     args = (*args, "--client-json", str(source), "--import-home", str(directory.parents[2]))
                 if key == "infisical" and method == "user":
-                    result = child(self.command(key, ("vault", "set", "file")), key, home, capture=True)
+                    result = child(self.command(key, ("vault", "set", "file")), key, home, lock=lock, capture=True)
                     if result.returncode:
                         return False
                 if key == "codex":
@@ -801,14 +804,14 @@ class Profiles:
                         "La clave pública correspondiente debe estar autorizada para ese usuario en OCI."]):
                     return None
                 if method not in {"machine", "keys", "api-token"}:
-                    result = child(self.command(key, args, admin=True), key, home, setup=True)
+                    result = child(self.command(key, args, admin=True), key, home, lock=lock, setup=True)
                     if result.returncode in (-2, 130):
                         return None
                     if result.returncode:
                         return False
                     if key == "oci" and not (home / ".oci/config").is_file():
                         return None
-                ok, identity, diagnostic = self.verify(key, home, method)
+                ok, identity, diagnostic = self.verify(key, home, method, lock=lock)
                 if not ok:
                     return diagnostic or False
                 if not create and not same_identity(key, expected, identity) and not (
@@ -879,7 +882,7 @@ class Profiles:
         label = self.ask_label(ui)
         if label is None:
             return None
-        with self.open(key, profile, edit=True) as path:
+        with self.open(key, profile, edit=True) as (path, _):
             home, identity, method, previous_label = self.read(path)
             if key == "cloudflare":
                 token, _ = read_cloudflare_token(home, method)
@@ -894,7 +897,7 @@ class Profiles:
         return True
 
     def disconnect(self, key, profile):
-        with self.open(key, profile, edit=True) as path:
+        with self.open(key, profile, edit=True) as (path, _):
             pointer = path / "current.json"
             try:
                 # Invalidate dispatch before touching any generation. A missing
@@ -918,8 +921,8 @@ class Profiles:
                         pass
                 return False
 
-    def verification(self, key, home, expected, method):
-        ok, identity, diagnostic = self.verify(key, home, method)
+    def verification(self, key, home, expected, method, *, lock):
+        ok, identity, diagnostic = self.verify(key, home, method, lock=lock)
         ok = ok and ((expected is None and key != "infisical") or same_identity(key, expected, identity))
         message = (RESEND_VERIFICATION | CLOUDFLARE_VERIFICATION).get(diagnostic)
         if key == "cloudflare" and expected is not None and identity != expected and (
@@ -931,15 +934,15 @@ class Profiles:
         return ok, message
 
     def check(self, key, profile):
-        with self.open(key, profile) as path:
+        with self.open(key, profile) as (path, lock):
             home, expected, method, _ = self.read(path)
-            return self.verification(key, home, expected, method)
+            return self.verification(key, home, expected, method, lock=lock)
 
     def invoke(self, key, profile, args):
-        with self.open(key, profile) as path:
+        with self.open(key, profile) as (path, lock):
             home, expected, method, _ = self.read(path)
             if args == ["--verify"]:
-                ok, message = self.verification(key, home, expected, method)
+                ok, message = self.verification(key, home, expected, method, lock=lock)
                 print(message)
                 return 0 if ok else 1
 
@@ -975,7 +978,7 @@ class Profiles:
                         raise ValueError("WRANGLER_PUBLICATION_VERSION")
                     command[0] = str(Path(executable).absolute())
                     probe = subprocess.run([command[0], "--version"], cwd=home, env=env,
-                                           capture_output=True, text=True, timeout=15)
+                                           capture_output=True, text=True, timeout=15, pass_fds=(lock,))
                     if probe.returncode or probe.stdout.strip() != "4.171.0":
                         raise ValueError("WRANGLER_PUBLICATION_VERSION")
                     if read_wrangler_publication(config) != publication[1]:
@@ -991,9 +994,9 @@ class Profiles:
                 if publication:
                     if any(token in arg for arg in command) or token.encode() in publication[1]:
                         raise ValueError("WRANGLER_PROFILE_OVERRIDE")
-                    return child(command, key, home, publication=publication, extra=extra).returncode
+                    return child(command, key, home, lock=lock, publication=publication, extra=extra).returncode
             command = args if key == "github" and args[:1] == ["git"] else self.command(key, args)
-            return child(command, key, home, extra=extra).returncode
+            return child(command, key, home, lock=lock, extra=extra).returncode
 
 
 def cli(providers, kit, argv):
