@@ -640,8 +640,7 @@ class AccountProfiles(unittest.TestCase):
             with patch.object(accounts.subprocess, "run") as runner:
                 for args in (["auth", "token", "--json"], ["--cwd=fixture", "auth", "token"],
                              ["login"], ["logout"], ["rollback", "--envFile=fixture"],
-                             ["versions", "list", "--profile=fixture"], ["deploy"], ["dev"],
-                             ["versions", "upload"], ["pages", "dev"]):
+                             ["versions", "list", "--profile=fixture"], ["dev"], ["pages", "dev"]):
                     with self.subTest(args=args), self.assertRaisesRegex(ValueError, "WRANGLER_PROFILE_"):
                         self.registry.invoke("cloudflare", first, args)
                 runner.assert_not_called()
@@ -678,6 +677,122 @@ else:
         os.chdir(project)
         with patch.dict(os.environ, PATH=str(self.home) + os.pathsep + os.environ["PATH"]):
             self.assertEqual(self.registry.invoke("cloudflare", profile, ["versions", "list", "--env", "preview"]), 0)
+
+    def test_cloudflare_precompiled_dispatch(self):
+        with patch.object(accounts, "cloudflare_api", side_effect=self.cloudflare_response):
+            profile = self.connect_cloudflare()
+        original = Path.cwd()
+        self.addCleanup(os.chdir, original)
+        os.chdir(self.home)
+        configs = self.home / "release config"
+        configs.mkdir()
+        config = configs / "publish.json"
+        for command, data, options, tail in (
+            (["deploy"], {"assets": {"directory": "../dist"}}, [], ["--no-autoconfig"]),
+            (["versions", "upload"], {"main": "../dist/worker.mjs", "env": {
+                "preview": {"vars": {"MODE": "preview"}}}}, ["--env", "preview"], ["--env=preview"]),
+        ):
+            content = json.dumps(data).encode()
+            config.write_bytes(content)
+            with (patch.object(accounts.shutil, "which", return_value="/fixture/wrangler"),
+                  patch.object(accounts.subprocess, "run", side_effect=[
+                      result(output="4.171.0\n"), result(23)]) as runner,
+                  patch.dict(os.environ, dict(CI="true", NODE_OPTIONS="--require=fixture",
+                                              CLOUDFLARE_ENV="other", CLOUDFLARE_API_TOKEN="ambient"))):
+                args = [*command, "--config", str(config.relative_to(self.home)), "--no-bundle", *options]
+                self.assertEqual(self.registry.invoke("cloudflare", profile, args), 23)
+            probe, dispatch = runner.call_args_list
+            self.assertEqual(probe.args[0], ["/fixture/wrangler", "--version"])
+            self.assertNotIn("CLOUDFLARE_API_TOKEN", probe.kwargs["env"])
+            self.assertEqual(dispatch.args[0], ["/fixture/wrangler", *command, f"--config={config}",
+                                                "--no-bundle", *tail, "--env-file=/dev/null"])
+            self.assertIsNone(dispatch.kwargs["cwd"])
+            self.assertIsNone(dispatch.kwargs["stdin"])
+            self.assertFalse(dispatch.kwargs["capture_output"])
+            self.assertEqual(dispatch.kwargs["env"]["CLOUDFLARE_API_TOKEN"], SECRET)
+            self.assertEqual(dispatch.kwargs["env"]["WRANGLER_WRITE_LOGS"], "false")
+            self.assertTrue({"CI", "NODE_OPTIONS", "CLOUDFLARE_ENV"}.isdisjoint(dispatch.kwargs["env"]))
+            self.assertEqual(config.read_bytes(), content)
+
+    def test_cloudflare_precompiled_rejects_before_cli_or_token_read(self):
+        with patch.object(accounts, "cloudflare_api", side_effect=self.cloudflare_response):
+            profile = self.connect_cloudflare()
+        config = self.home / "publish.json"
+        config_arg = f"--config={config}"
+        safe = ["deploy", config_arg, "--no-bundle"]
+        documents = [
+            '{"build":{"command":"fixture"}}',
+            '{"env":{"preview":{"build":{"command":"fixture"}}}}',
+            '{"containers":[{"image":"./Dockerfile"}]}',
+            '{"env":{"preview":{"containers":[]}}}',
+            '{"unsafe":{"capnp":{"source_schemas":["fixture"]}}}',
+            '{"site":{"bucket":"dist"}}', '{"pages_build_output_dir":"dist"}',
+            '{"build":{},"b\\u0075ild":{"command":"fixture"}}',
+            '{"env":{"preview":{},"preview":{"build":{}}}}',
+            '{"__proto__":{"build":{"command":"fixture"}}}',
+            '{"build":null}', '{"env":[]}', '{"env":{"preview":null}}',
+            '{"vars":{"number":NaN}}', '[]', '{"main":"worker.js",}', '{// comment\n}',
+        ]
+        with (patch.object(accounts, "read_cloudflare_token") as token,
+              patch.object(accounts.subprocess, "run") as runner):
+            for document in documents:
+                config.write_text(document)
+                with self.subTest(document=document), self.assertRaisesRegex(ValueError, "PUBLICATION_CONFIG"):
+                    self.registry.invoke("cloudflare", profile,
+                                         ["versions", "upload", config_arg, "--no-bundle", "--env=preview"])
+            config.write_text('{"main":"worker.mjs"}')
+            for override in ("--bundle", "--no-bundle=false", "--no-bundle", "--no-no-bundle",
+                             config_arg, "-cpublish.json", "--no-config", "--env=preview", "--env-file=fixture",
+                             "--cwd=other", "--", "--autoconfig", "--x-new-config", "--experimental-provision",
+                             "--script=other.mjs", "other.mjs", "--containers-rollout=none", "--profile=other"):
+                args = [*safe, "--env=preview", override]
+                with self.subTest(args=args), self.assertRaisesRegex(ValueError, "PUBLICATION_ARGS"):
+                    self.registry.invoke("cloudflare", profile, args)
+            for args in (["deploy", "--no-bundle"], ["deploy", config_arg],
+                         ["deploy", "-c", str(config), "--no-bundle"],
+                         ["deploy", "--config=publish.jsonc", "--no-bundle"],
+                         ["deploy", "--config", "--no-bundle"]):
+                with self.subTest(args=args), self.assertRaisesRegex(ValueError, "PUBLICATION_"):
+                    self.registry.invoke("cloudflare", profile, args)
+            token.assert_not_called()
+            runner.assert_not_called()
+
+    def test_cloudflare_precompiled_rejects_changed_config_and_unverified_cli(self):
+        with patch.object(accounts, "cloudflare_api", side_effect=self.cloudflare_response):
+            profile = self.connect_cloudflare()
+        config = self.home / "publish.json"
+        args = ["deploy", f"--config={config}", "--no-bundle"]
+        config.write_text('{"main":"worker.mjs"}')
+
+        def replaced(*_, **__):
+            config.write_text('{"build":{"command":"fixture"}}')
+            return result(output="4.171.0\n")
+
+        for probe, error in ((result(output="4.172.0\n"), "VERSION"), (replaced, "CONFIG")):
+            with (patch.object(accounts, "read_cloudflare_token") as token,
+                  patch.object(accounts.shutil, "which", return_value="/fixture/wrangler"),
+                  patch.object(accounts.subprocess, "run") as runner):
+                if callable(probe):
+                    runner.side_effect = probe
+                else:
+                    runner.return_value = probe
+                with self.assertRaisesRegex(ValueError, "PUBLICATION_" + error):
+                    self.registry.invoke("cloudflare", profile, args)
+                runner.assert_called_once()
+                token.assert_not_called()
+
+        config.write_text('{"main":"worker.mjs"}')
+
+        def replaced_during_token_read(*_, **__):
+            replaced()
+            return SECRET, None
+
+        with (patch.object(accounts, "read_cloudflare_token", side_effect=replaced_during_token_read),
+              patch.object(accounts.shutil, "which", return_value="/fixture/wrangler"),
+              patch.object(accounts.subprocess, "run", return_value=result(output="4.171.0\n")) as runner):
+            with self.assertRaisesRegex(ValueError, "PUBLICATION_CONFIG"):
+                self.registry.invoke("cloudflare", profile, args)
+            runner.assert_called_once()
 
     def test_profile_tui_reports_resend_native_states_and_local_failures(self):
         with patch.object(accounts, "child", side_effect=self.native):

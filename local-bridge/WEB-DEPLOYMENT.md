@@ -13,7 +13,7 @@ En Integraciones selecciona Vercel, Cloudflare, Netlify o Firebase y conecta cad
 | Netlify | netlify-cli@27.23.0 | >=22.13.0 | project-os-v3 accounts run netlify ID --verify |
 | Firebase | firebase-tools@15.38.1 | >=20.0.0 | `project-os-v3 accounts run firebase PERFIL --verify` |
 
-El Node LTS 24 gestionado es compatible según los metadatos de releases; no reemplaces instalaciones ajenas ni toolchains mientras existan builds. Las versiones son pins de instalación inicial, no requisitos para ejecutar una CLI existente compatible. Verifica versiones, identidad, plan y permisos efectivos antes de operar. No uses tokens como argumentos ni publiques logs sensibles.
+El Node LTS 24 gestionado es compatible según los metadatos de releases; conserva instalaciones ajenas y toolchains en uso. Las versiones son pins de instalación inicial. Para la publicación precompilada con perfil Cloudflare se comprueba Wrangler 4.171.0, la versión validada para ese recorrido. Verifica versiones, identidad, plan y permisos efectivos antes de operar. Evita pasar tokens como argumentos o publicar logs sensibles.
 
 Wrangler con perfil requiere una CLI que admita `--env-file`. El selector pasa un archivo vacío explícito, por lo que Wrangler omite `.env`, `.env.local` y sus variantes para el entorno elegido, también para las variables de proyecto que dependan de esos archivos. Conserva el directorio operativo, el entorno elegido con `--env` y las variables declaradas en la configuración de Wrangler. [Variables de Wrangler](https://developers.cloudflare.com/workers/wrangler/system-environment-variables/).
 
@@ -33,11 +33,31 @@ El prefijo explícito `project-os-v3 netlify` recupera únicamente ese secreto c
 ## Operación
 
 - Vercel: consulta proyecto/equipo y deployment ID con Connector o CLI. Usa preview con `project-os-v3 accounts run vercel PERFIL deploy` (sin `--prod`), comprueba estado/URL y protección; `project-os-v3 accounts run vercel PERFIL promote` y `project-os-v3 accounts run vercel PERFIL rollback` sobre deployment identificado, cuando la configuración lo permita. Comprueba si Git auto-deploy produce efectos al hacer push. [CLI](https://vercel.com/docs/cli) · [Promote](https://vercel.com/docs/cli/promote) · [Rollback](https://vercel.com/docs/cli/rollback).
-- Cloudflare: el selector de perfiles admite `versions list`, `versions view`, `deployments list`, `deployments status`, `versions deploy` y `rollback`. Revisa la cuenta, la configuración y los bindings del Worker. `versions deploy` activa una versión existente y `rollback` restaura una versión permitida. La carga de versiones y `deploy` quedan pendientes en el selector: Wrangler 4.171.0 puede ejecutar builds del proyecto que heredan su entorno. [Comandos](https://developers.cloudflare.com/workers/wrangler/commands/workers/) · [Rollbacks](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/).
+- Cloudflare usa el recorrido de [publicación precompilada](#publicación-precompilada-de-cloudflare) para `deploy` y `versions upload`. El selector también admite `versions list`, `versions view`, `deployments list`, `deployments status`, `versions deploy` y `rollback`. `versions deploy` activa una versión existente y `rollback` restaura una versión permitida. [Comandos](https://developers.cloudflare.com/workers/wrangler/commands/workers/) · [Rollbacks](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/).
 - Netlify: con `project-os-v3 accounts run netlify PERFIL status` identifica sitio/equipo y directorio de salida. Luego `project-os-v3 accounts run netlify PERFIL deploy --site <site-id> --dir <dir>` crea draft; no usar `--prod` para preview. Para publicar/restaurar un deploy existente consulta la operación oficial soportada por el sitio y verifica ID/estado. `--prod` puede construir/subir nuevamente: no presentarlo como promoción exacta. [CLI](https://docs.netlify.com/api-and-cli-guides/cli-guides/get-started-with-cli/) · [API](https://docs.netlify.com/api-and-cli-guides/api-guides/get-started-with-api/).
 - Firebase: `project-os-v3 accounts run firebase PERFIL projects:list`, `project-os-v3 accounts run firebase PERFIL hosting:sites:list --project <project-id>`; revisa firebase.json, sitio/target y directorio. `project-os-v3 accounts run firebase PERFIL hosting:channel:deploy <channel> --project <project-id> --only <target>` despliega preview de Hosting con target configurado; comprueba URL/caducidad y proyecto. `project-os-v3 accounts run firebase PERFIL hosting:clone <source-site>:<channel> <target-site>:live` copia una versión a live; es producción si apunta al sitio productivo. Usa rollback oficial a versión anterior o clone de una versión identificada cuando esté disponible. No desplegar Functions ni App Hosting por inferencia. [CLI](https://firebase.google.com/docs/cli) · [Canales y versiones](https://firebase.google.com/docs/hosting/manage-hosting-resources).
 
 Estos comandos son referencias operativas, no ejecución acreditada. Consulta ayuda de la versión instalada y configuración efectiva antes de usarlos. Los marcadores de destino no son comandos listos para ejecutar. Preview no implica privacidad; verifica acceso y evita datos sensibles. Antes de producción se requiere intención y destino autorizados, evidencia de revisión/artefacto y configuración, no otro motor de permisos. Si el proveedor necesita rebuild, registra una operación nueva y valida lo construido. Rollback de código no revierte bases de datos, migraciones ni recursos.
+
+## Publicación precompilada de Cloudflare
+
+Prepara el Worker y los assets con el build del proyecto fuera del selector y sin credenciales de Cloudflare. Para un Worker que usa el build de Wrangler, este ejemplo produce una salida local con la configuración de desarrollo:
+
+```bash
+env -u CLOUDFLARE_API_TOKEN -u CF_API_TOKEN -u CLOUDFLARE_API_KEY -u CF_API_KEY \
+  wrangler deploy --config=wrangler.json --env-file=/dev/null --dry-run --outdir=dist/worker
+```
+
+Revisa la salida, incluidos módulos y sourcemaps, y usa un JSON de publicación del proyecto. Declara `main` para el Worker, `assets.directory` para los archivos estáticos, o ambos. Conserva los bindings, la cuenta, las rutas y la fecha de compatibilidad que correspondan al destino. Wrangler resuelve las rutas de configuración con su semántica nativa. Ejecuta desde el directorio operativo del proyecto.
+
+```bash
+project-os-v3 accounts run cloudflare PERFIL versions upload --config=publish.json --no-bundle
+project-os-v3 accounts run cloudflare PERFIL deploy --config=publish.json --no-bundle
+```
+
+Elige `versions upload` para cargar una versión sin activarla. `deploy` también la activa y aplica la configuración de despliegue. El selector admite las opciones largas `--env`, `--dry-run`, `--outdir`, `--outfile`, `--message` y `--tag` una vez cada una después del comando. Define la entrada y los assets en el JSON. La configuración admite JSON estricto sin claves duplicadas. Excluye `build.command`, Containers, Sites y Pages del nivel superior y de las secciones `env`. Si usas Cap'n Proto, apunta a un esquema compilado con `unsafe.capnp.compiled_schema`.
+
+El selector comprueba la configuración explícita antes de leer el API token del perfil y vuelve a comparar sus bytes antes de lanzar Wrangler. Mantén la configuración y los artefactos estables hasta terminar el comando. La comparación reduce sustituciones accidentales y asume que el proyecto y los procesos del mismo usuario WSL son confiables. Wrangler conserva los prompts nativos y todavía inspecciona el formato del Worker, los módulos, los sourcemaps y los assets durante la publicación. La comprobación de versión acota la semántica validada de configuración explícita, `--no-bundle` y `--env-file=/dev/null` a 4.171.0.
 
 ## Evidencia, fallos y costos
 

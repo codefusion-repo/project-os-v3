@@ -183,8 +183,8 @@ def verify_cloudflare(home, method):
 
 def wrangler_profile_command(args):
     # Inspect only the command path and Wrangler's credential-related global flags.
-    # Commands with project execution (such as deploy, upload and dev) can hand
-    # their environment to build hooks. Keep them outside token dispatch.
+    # Publication has a separate contract; other commands with project execution
+    # stay outside token dispatch.
     flags = {"--cwd", "--config", "-c", "--env", "-e"}
     blocked = {"--profile", "--no-profile", "--env-file", "--envFile", "--no-env-file", "--no-envFile",
                "--install-skills", "--installSkills"}
@@ -210,6 +210,80 @@ def wrangler_profile_command(args):
             ("deployments", "list"), ("deployments", "status")}:
         return True
     raise ValueError("WRANGLER_PROFILE_COMMAND")
+
+
+def wrangler_publication_args(args):
+    """Accept only the native command paths and unambiguous long options."""
+    size = 1 if args[:1] == ["deploy"] else 2
+    options = {}
+    values = {"--config", "--env", "--outfile", "--outdir", "--message", "--tag"}
+    pending = iter(args[size:])
+    for arg in pending:
+        flag, equals, value = arg.partition("=")
+        if flag in options:
+            raise ValueError("WRANGLER_PUBLICATION_ARGS")
+        if flag in values:
+            if not equals:
+                value = next(pending, "")
+            if not value or (not equals and value.startswith("-")):
+                raise ValueError("WRANGLER_PUBLICATION_ARGS")
+            options[flag] = value
+        elif flag in {"--dry-run", "--no-bundle"} and not equals:
+            options[flag] = None
+        else:
+            raise ValueError("WRANGLER_PUBLICATION_ARGS")
+    if "--config" not in options or "--no-bundle" not in options:
+        raise ValueError("WRANGLER_PUBLICATION_ARGS")
+    path = Path(options["--config"]).absolute()
+    options["--config"] = str(path)
+    if size == 1:
+        options["--no-autoconfig"] = None
+    return [*args[:size], *(flag if value is None else f"{flag}={value}"
+                           for flag, value in options.items())], path
+
+
+def read_wrangler_publication(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("WRANGLER_PUBLICATION_CONFIG")
+        return stream.read()
+
+
+def validate_wrangler_publication(path):
+    def invalid(*_):
+        raise ValueError("WRANGLER_PUBLICATION_CONFIG")
+
+    def object_pairs(pairs):
+        data = dict(pairs)
+        # jsonc-parser builds JS objects via property assignment.
+        if len(pairs) != len(data) or "__proto__" in data:
+            invalid()
+        return data
+
+    if path.suffix != ".json":
+        invalid()
+    try:
+        content = read_wrangler_publication(path)
+        config = json.loads(content.decode("utf-8"), object_pairs_hook=object_pairs,
+                            parse_constant=invalid)
+    except (OSError, ValueError, RecursionError):
+        raise ValueError("WRANGLER_PUBLICATION_CONFIG") from None
+    if not isinstance(config, dict) or not isinstance(config.get("env", {}), dict):
+        invalid()
+    for section in (config, *config.get("env", {}).values()):
+        if not isinstance(section, dict) or {"containers", "site", "pages_build_output_dir"} & section.keys():
+            invalid()
+        build = section.get("build", {})
+        unsafe = section.get("unsafe", {})
+        if not isinstance(build, dict) or "command" in build or not isinstance(unsafe, dict):
+            invalid()
+        if "capnp" in unsafe:
+            schema = unsafe["capnp"]
+            if (not isinstance(schema, dict) or not isinstance(schema.get("compiled_schema"), str)
+                    or not schema["compiled_schema"] or {"base_path", "source_schemas"} & schema.keys()):
+                invalid()
+    return content
 
 
 def netlify_has_session(home):
@@ -258,7 +332,7 @@ def vercel_has_session(home):
         return False
 
 
-def child(command, key, home, *, setup=False, capture=False, extra=None):
+def child(command, key, home, *, setup=False, capture=False, extra=None, publication=None):
     env = process_env(key, home)
     if key in {"codex", "drive"} and not setup and not capture and os.environ.get("PROJECT_OS_JOB_EVIDENCE"):
         env["PROJECT_OS_JOB_EVIDENCE"] = os.environ["PROJECT_OS_JOB_EVIDENCE"]
@@ -288,16 +362,23 @@ def child(command, key, home, *, setup=False, capture=False, extra=None):
                    "-c", "credential.https://github.com.helper=!gh auth git-credential",
                    "-c", "http.extraHeader=", *command[1:]]
     if key == "cloudflare":
-        help_result = subprocess.run([command[0], "--help"], cwd=home, env=env,
-                                     capture_output=True, text=True, timeout=15)
-        if help_result.returncode or not re.search(r"(?m)^\s*--env-file\s", help_result.stdout):
-            raise ValueError("WRANGLER_ENV_FILE_REQUIRED")
+        if publication is None:
+            help_result = subprocess.run([command[0], "--help"], cwd=home, env=env,
+                                         capture_output=True, text=True, timeout=15)
+            if help_result.returncode or not re.search(r"(?m)^\s*--env-file\s", help_result.stdout):
+                raise ValueError("WRANGLER_ENV_FILE_REQUIRED")
         # An explicit empty file replaces the default dotenv files. Put the
         # array flag last so Wrangler's parser does not consume the command.
         end = command.index("--") if "--" in command else len(command)
         command = [*command[:end], "--env-file=/dev/null", *command[end:]]
     if extra:
         env = {**env, **extra}
+    if publication is not None:
+        # Keep the original location and bytes so Wrangler resolves paths normally.
+        # Detect replacement during preparation, just before launching the CLI.
+        path, validated = publication
+        if read_wrangler_publication(path) != validated:
+            raise ValueError("WRANGLER_PUBLICATION_CONFIG")
     return subprocess.run(command, cwd=home if setup or capture else None, env=env,
                           umask=0o077, check=False, capture_output=capture,
                           text=capture, stdin=subprocess.DEVNULL if capture else None,
@@ -827,14 +908,34 @@ class Profiles:
             elif key == "gcloud" and expected:
                 extra = {"CLOUDSDK_CORE_ACCOUNT": expected}
             elif key == "cloudflare":
+                publication = None
+                if args[:1] == ["deploy"] or args[:2] == ["versions", "upload"]:
+                    publish_args, config = wrangler_publication_args(args)
+                    publication = config, validate_wrangler_publication(config)
+                    command = self.command(key, publish_args)
+                    env = process_env(key, home)
+                    executable = shutil.which(command[0], path=env.get("PATH", os.defpath))
+                    if executable is None:
+                        raise ValueError("WRANGLER_PUBLICATION_VERSION")
+                    command[0] = str(Path(executable).absolute())
+                    probe = subprocess.run([command[0], "--version"], cwd=home, env=env,
+                                           capture_output=True, text=True, timeout=15)
+                    if probe.returncode or probe.stdout.strip() != "4.171.0":
+                        raise ValueError("WRANGLER_PUBLICATION_VERSION")
+                    if read_wrangler_publication(config) != publication[1]:
+                        raise ValueError("WRANGLER_PUBLICATION_CONFIG")
                 token, _ = read_cloudflare_token(home, method)
                 if not token:
                     print(CLOUDFLARE_VERIFICATION["cloudflare_token_required"], file=sys.stderr)
                     return 1
-                if wrangler_profile_command(args):
+                if publication or wrangler_profile_command(args):
                     if any(token in arg for arg in args):
                         raise ValueError("WRANGLER_PROFILE_OVERRIDE")
                     extra = {"CLOUDFLARE_API_TOKEN": token, "WRANGLER_WRITE_LOGS": "false"}
+                if publication:
+                    if any(token in arg for arg in command) or token.encode() in publication[1]:
+                        raise ValueError("WRANGLER_PROFILE_OVERRIDE")
+                    return child(command, key, home, publication=publication, extra=extra).returncode
             command = args if key == "github" and args[:1] == ["git"] else self.command(key, args)
             return child(command, key, home, extra=extra).returncode
 
@@ -867,6 +968,14 @@ def cli(providers, kit, argv):
         if str(exc) == "WRANGLER_ENV_FILE_REQUIRED":
             print("La CLI Wrangler en PATH es incompatible con perfiles. Usa una versión con --env-file.",
                   file=sys.stderr)
+            return 1
+        publication_errors = {
+            "WRANGLER_PUBLICATION_ARGS": "Usa deploy o versions upload con --config=ARCHIVO.json y --no-bundle.",
+            "WRANGLER_PUBLICATION_CONFIG": "Usa un JSON de publicación válido y sin builds, Containers, Pages ni Sites.",
+            "WRANGLER_PUBLICATION_VERSION": "La publicación precompilada admite Wrangler 4.171.0.",
+        }
+        if str(exc) in publication_errors:
+            print(publication_errors[str(exc)], file=sys.stderr)
             return 1
         if str(exc) in {"WRANGLER_PROFILE_COMMAND", "WRANGLER_PROFILE_OVERRIDE"}:
             print("Comando u opción no admitidos con el API token del perfil Cloudflare. "
