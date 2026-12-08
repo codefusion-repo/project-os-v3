@@ -210,20 +210,16 @@ def credential_path(home=None):
 def verify(credential):
     client = DrivePublisher(credential)
     try:
-        return client.owner()
+        client.owner()
     finally:
         client.close()
 
 
-def configure(path, client_path=None, *, import_home=None):
+def configure(path, client_path=None):
     if os.getuid() == 0:
         raise PermissionError("DRIVE_UNPRIVILEGED_OWNER_REQUIRED")
     if any(os.path.lexists(p / ".git") for p in (path.parent, *path.parents)):
         raise PermissionError("DRIVE_STATE_OUTSIDE_GIT_REQUIRED")
-    if client_path is not None and not path.parent.exists():
-        if not path.is_absolute() or path.parent.resolve() != path.parent:
-            raise ValueError("Canonical absolute directory required")
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     private_directory(path.parent)
     fd = os.open(path.parent / ".setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
@@ -231,7 +227,7 @@ def configure(path, client_path=None, *, import_home=None):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if client_path is not None:
             try:
-                client = secure_import(client_path) if import_home is None else secure_import(client_path, home=import_home)
+                client = secure_import(client_path)
             except (OSError, ValueError, TypeError):
                 raise DriveImportError("DRIVE_IMPORT_REJECTED") from None
         else:
@@ -251,8 +247,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("configure", "verify", "disconnect", "status"))
     parser.add_argument("--client-json", type=Path)
-    parser.add_argument("--import-home", type=Path)
-    parser.add_argument("--identity", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     path = credential_path()
@@ -264,16 +258,13 @@ def main():
             print(json.dumps({"configured": path.is_file()}))
             return
         if args.action == "verify":
-            identity = verify(path)
-            if args.identity:
-                print(json.dumps({"identity": identity}))
-                return
+            verify(path)
         elif not sys.stdin.isatty() or os.getuid() == 0:
             raise PermissionError("DRIVE_LOCAL_INTERACTIVE_OWNER_REQUIRED")
         elif args.action == "disconnect":
             path.unlink(missing_ok=True)
         else:
-            configure(path, args.client_json, import_home=args.import_home)
+            configure(path, args.client_json)
     except DriveImportError:
         parser.exit(3, "DRIVE_IMPORT_REJECTED; no OAuth attempted\n")
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, httpx.HTTPError, KeyboardInterrupt):

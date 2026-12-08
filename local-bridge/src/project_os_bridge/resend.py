@@ -81,8 +81,8 @@ def verify(key):
     return {**result, "configured": True, "verification": state, "send_verified": False}
 
 
-def session_path(home=None):
-    return (Path.home() if home is None else Path(home)) / ".config/project-os/resend/session.json"
+def session_path():
+    return Path.home() / ".config/project-os/resend/session.json"
 
 
 def timestamp(value):

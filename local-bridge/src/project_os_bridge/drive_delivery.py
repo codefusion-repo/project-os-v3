@@ -280,10 +280,7 @@ class DrivePublisher:
 def notification_preferences():
     from . import resend
     try:
-        # Profile delivery retains its own HOME for Drive credentials.
-        # Read only the existing service notification preferences, never its key.
-        service_home = os.environ.get("PROJECT_OS_NOTIFICATION_HOME")
-        prefs = resend.preferences(resend.session_path(service_home))
+        prefs = resend.preferences(resend.session_path())
         return prefs if prefs and prefs["jobs"] else None
     except (OSError, ValueError, TypeError, KeyError):
         return None

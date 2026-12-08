@@ -1,84 +1,14 @@
 import base64
 import hashlib
-import os
-import sys
-import tempfile
 import unittest
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-from unittest.mock import Mock, patch
 
-from project_os_bridge import drive_setup
 from project_os_bridge.drive_setup import authorization_url, callback_code
 from project_os_bridge.drive_delivery import SCOPE
 
 
 class DriveSetupTests(unittest.TestCase):
-    @unittest.skipIf(os.getuid() == 0, "Requires unprivileged user")
-    def test_profile_drive_setup_in_empty_home_and_failed_reconnect(self):
-        kit = Path(__file__).resolve().parents[2]
-        with patch.object(sys, "path", [str(kit / "tools"), *sys.path]):
-            import provider_setup
-        accounts = provider_setup.account_profiles()
-        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        ui = Mock()
-        with patch.dict(os.environ, {"HOME": str(home)}):
-            registry = accounts.Profiles(provider_setup, kit)
-            imported = provider_setup.drive_import_directory() / "fixture.json"
-            imported.touch(mode=0o600)
-            ui.menu.return_value = imported
-            fixture = """
-import sys
-from unittest.mock import patch
-sys.path.insert(0, sys.argv.pop(1))
-from project_os_bridge import drive_setup
-scenario = sys.argv.pop(1)
-
-def import_client(path, *, home):
-    assert path.is_file() and path == home / ".config/project-os/drive/fixture.json"
-    assert drive_setup.credential_path().parent.stat().st_mode & 0o777 == 0o700
-    return {"client_id": "fixture", "client_secret": "fixture"}
-
-def authorize(client):
-    if scenario == "fail":
-        raise drive_setup.DriveDeliveryError("FIXTURE_OAUTH_FAILED")
-    return {**client, "refresh_token": "fixture", "scope": drive_setup.SCOPE}
-
-def verify(path):
-    assert drive_setup.read_json(path)["refresh_token"] == "fixture"
-    return "fixture-permission"
-
-with patch.object(sys.stdin, "isatty", return_value=True), \\
-        patch.object(drive_setup, "secure_import", side_effect=import_client), \\
-        patch.object(drive_setup, "authorize", side_effect=authorize), \\
-        patch.object(drive_setup, "verify", side_effect=verify):
-    drive_setup.main()
-"""
-            scenario = "ok"
-
-            def command(key, args, *, admin=False):
-                self.assertEqual((key, admin), ("drive", True))
-                package_root = Path(drive_setup.__file__).resolve().parents[1]
-                return [sys.executable, "-I", "-B", "-c", fixture, str(package_root), scenario, *args]
-
-            with patch.object(registry, "command", side_effect=command), \
-                    patch.object(sys.stdin, "isatty", return_value=True):
-                self.assertTrue(registry.configure("drive", ui))
-                [(profile, _)] = registry.list("drive")
-                path = registry.directory("drive") / profile
-                first, _, _, _ = registry.read(path)
-                self.assertTrue(registry.configure("drive", ui, profile))
-                second, _, _, _ = registry.read(path)
-                self.assertNotEqual(first, second)
-                session = second / ".config/project-os/drive/session.json"
-                previous = session.read_bytes()
-                self.assertEqual(session.stat().st_mode & 0o777, 0o600)
-                scenario = "fail"
-                self.assertFalse(registry.configure("drive", ui, profile))
-                self.assertEqual(registry.read(path)[0], second)
-                self.assertEqual(session.read_bytes(), previous)
-                self.assertEqual(set(path.iterdir()), {second, path / "current.json"})
-
     @unittest.skipUnless(Path("/").stat().st_uid == 0, "Requires native root-owned directory chain")
     def test_secure_import_normalizes_only_owned_regular_json(self):
         import json
