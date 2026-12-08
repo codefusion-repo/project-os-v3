@@ -9,6 +9,7 @@ import stat
 import fcntl
 import platform
 import shutil
+import subprocess
 import re
 import sys
 import time
@@ -371,7 +372,12 @@ class Administration:
                    "Cloudflare": "Wrangler y cuenta de Workers",
                    "Netlify": "CLI y autenticación mediante Infisical",
                    "Firebase": "CLI y proyectos Google",
+                   "AWS CLI v2": "Infraestructura AWS",
+                   "OCI CLI": "Infraestructura Oracle Cloud",
+                   "Google Cloud CLI": "Infraestructura Google Cloud",
                    "ADB": "Dispositivos y emuladores autorizados"}
+        accounts = self.providers.account_profiles()
+        keys = {row[0]: key for key, row in accounts.ACCOUNTS.items()}
         focus = None
         while True:
             status = self.status()
@@ -391,10 +397,83 @@ class Administration:
                 self.toolchains()
             elif choice == "Local Bridge":
                 self.bridge()
-            elif choice in {"Google Drive", "Resend"}:
-                self.api_provider(choice)
+            elif choice in keys:
+                self.account_menu(accounts, keys[choice])
             else:
                 self.native(choice)
+
+    def account_menu(self, accounts, key):
+        name, native, _, _ = accounts.ACCOUNTS[key]
+        registry = accounts.Profiles(self.providers, self.root)
+        provider = self.providers.NATIVE.get(native)
+        focus = None
+        while True:
+            try:
+                entries = registry.list(key)
+            except (OSError, ValueError):
+                self.ui.show(name, ["El directorio de perfiles no es seguro o no está disponible."])
+                return
+            options = [("configure", "Configurar — Conectar una cuenta")]
+            options.extend((profile, clean(identity or "Cuenta") + " · " + profile[:8])
+                           for profile, identity in entries)
+            if key == "github":
+                options.append(("author", "Editar autor Git — Identidad de los commits"))
+            if key not in accounts.CLOUD_DOCS:
+                options.append(("existing", "Configuración de la instalación"))
+            guidance = list(self.providers.PROVIDER_GUIDANCE[name])
+            if key == "netlify":
+                guidance = ["Configurar conecta una cuenta con OAuth nativo.",
+                            "Configuración de la instalación conserva la referencia a Infisical."]
+            if provider:
+                guidance.insert(0, state_row("Herramienta", self.providers.native_detect(provider)))
+            choice = self.ui.menu(name, options + [("back", "Volver")], focus=focus, descriptions=guidance)
+            if choice in (None, "back"):
+                return
+            focus = choice
+            try:
+                if choice == "author":
+                    self.providers.native_setup("Git", self.providers.NATIVE["Git"], self.ui,
+                                                root=self.root, edit=True)
+                elif choice == "existing":
+                    self.api_provider(name) if provider is None else self.native(name)
+                elif choice == "configure":
+                    if provider:
+                        if key in accounts.CLOUD_DOCS and self.providers.native_detect(provider) == "Ausente":
+                            if not accounts.install_cloud(key, self.providers, self.ui):
+                                self.ui.show(name, ["Instalación pendiente."])
+                                continue
+                            self.providers.activate_native_paths(self.root)
+                        if not self.providers.prepare_native_tool(name if key != "github" else native, provider,
+                                self.ui, run=self.providers.probe, launch=self.providers.execute, which=shutil.which):
+                            continue
+                    self.account_result(name, registry.configure(key, self.ui))
+                else:
+                    self.account_actions(registry, name, key, choice)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, KeyboardInterrupt, EOFError):
+                self.account_result(name, False)
+
+    def account_result(self, name, ok):
+        getattr(self.ui, "command_result", self.ui.show)(name, [
+            "Operación confirmada." if ok else "Operación cancelada o sin confirmar."])
+
+    def account_actions(self, registry, name, key, profile):
+        while True:
+            choice = self.ui.menu(name, [
+                ("verify", "Verificar — Consultar la sesión del perfil"),
+                ("repair", "Reconectar — Autenticar nuevamente este perfil"),
+                ("disconnect", "Desconectar — Retirar este perfil local"), ("back", "Volver")],
+                descriptions=["Perfil: " + profile])
+            if choice in (None, "back"):
+                return
+            if choice == "verify":
+                self.account_result(name, registry.invoke(key, profile, ["--verify"]) == 0)
+            elif choice == "repair":
+                self.account_result(name, registry.configure(key, self.ui, profile))
+            elif self.ui.confirm("Desconectar " + name, [
+                    "Elimina la sesión local de este perfil. La revocación remota se gestiona con el proveedor."]):
+                registry.disconnect(key, profile)
+                self.account_result(name, True)
+                return
 
     def toolchains_quiescent(self):
         if not os.path.lexists(self.instance):

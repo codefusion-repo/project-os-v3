@@ -793,7 +793,8 @@ class ProductionAdministration(unittest.TestCase):
 
     def test_catalog_and_native_sessions(self):
         self.assertEqual(set(setup.INTEGRATIONS), {"Git y GitHub", "Codex", "Local Bridge",
-            "Infisical", "Resend", "Google Drive", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase", "ADB"})
+            "Infisical", "Resend", "Google Drive", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase",
+            "AWS CLI v2", "OCI CLI", "Google Cloud CLI", "ADB"})
         self.assertEqual(setup.NATIVE["Infisical"]["verify"], ("infisical", "login", "status"))
         calls = []
         ok = setup.native_setup("Codex", setup.NATIVE["Codex"], RecordingUI(), root=ROOT,

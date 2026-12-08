@@ -89,4 +89,39 @@ Si Node contiene paquetes globales fuera de npm/corepack en su propio SDK, se co
 
 Resend: Verificar distingue consulta permitida, consulta restringida (incluido HTTP 401/403 con `restricted_api_key`), credenciales rechazadas explícitamente y estado sin confirmar. No envía correos ni exige permisos administrativos. Solo un envío autorizado con destinatario explícito puede acreditar aceptación del proveedor; la recepción es independiente.
 
-- Netlify → **Configurar** utiliza exclusivamente Infisical; reutiliza una referencia ya verificada, o guía conexión Universal Auth, selección/creación de proyecto y entorno, secreto vacío sin sobrescritura y dashboard. **Verificar** actualiza la identidad observada; **Desconectar** retira solo la referencia, sin modificar sesiones externas. Consulta [despliegue web](WEB-DEPLOYMENT.md#netlify-mediante-infisical).
+- Netlify → **Configuración de la instalación** conserva Infisical; reutiliza una referencia ya verificada, o guía conexión Universal Auth, selección/creación de proyecto y entorno, secreto vacío sin sobrescritura y dashboard. **Verificar** actualiza la identidad observada; **Desconectar** retira solo la referencia, sin modificar sesiones externas. Consulta [despliegue web](WEB-DEPLOYMENT.md#netlify-mediante-infisical).
+
+
+## Perfiles de integración
+
+En **Integraciones → proveedor → Configurar** conecta una cuenta mediante el flujo local del proveedor. El perfil se registra tras verificar el acceso. Selecciona su fila para verificar, reconectar o desconectar. Si el proveedor no publica una identidad y ya hay otra cuenta, la TUI pide una etiqueta local para distinguirlas. Reconectar mantiene el ID y conserva la sesión anterior si el intento falla. Desconectar elimina la sesión local del perfil. Para revocación remota usa el proveedor. El submenú **Configuración de la instalación** conserva los flujos existentes, incluido el PAT de Netlify, los avisos automáticos de Resend y las entregas Drive configuradas previamente.
+
+El agente ejecuta estos comandos en WSL, mediante un Job local de Browser o desde Codex con el launcher en PATH. La salida del inventario contiene identificadores e identidades privadas de la instalación. Consúltala en el entorno autorizado y evita copiarla al chat, a comentarios o a evidencia pública.
+
+```sh
+project-os-v3 accounts list
+project-os-v3 accounts list aws
+project-os-v3 accounts run aws PERFIL --verify
+project-os-v3 accounts run aws PERFIL ec2 describe-instances --region REGION
+project-os-v3 accounts run oci PERFIL compute instance list --compartment-id COMPARTIMENTO
+project-os-v3 accounts run gcloud PERFIL compute instances list --project PROYECTO
+project-os-v3 accounts run github PERFIL issue list --repo OWNER/REPO
+```
+
+Selecciona el ID completo según la cuenta esperada para el recurso real. Contrasta región, tenancy, organización, equipo, proyecto o dominio con los identificadores nativos del encargo. Si hay varias identidades plausibles, resuelve el destino antes de ejecutar. El comando requiere un ID explícito incluso cuando hay un solo perfil. Si el perfil no existe, la sesión falla o una identidad verificable cambió, la operación devuelve un error. Cada proceso hereda únicamente la configuración de su perfil. Usa los argumentos de destino del proveedor y evita comandos que impriman secretos, opciones de depuración y código de terceros con acceso a la sesión local. El operador de WSL y los Jobs de ese usuario comparten el límite de confianza del sistema operativo.
+
+| ID | Configuración nativa y alcance de la verificación |
+|---|---|
+| `github` | `GH_CONFIG_DIR` privado por perfil, con host `github.com`; `gh api user` identifica la cuenta. El autor Git y el helper HTTPS de la instalación mantienen su configuración. |
+| `codex` | `CODEX_HOME` privado con almacén nativo de archivo. `codex login status` confirma sesión local y no publica su identidad. |
+| `supabase` | `SUPABASE_HOME` privado, con keyring desactivado. La lista de proyectos confirma acceso al API; no identifica al titular del token. |
+| `vercel`, `cloudflare`, `netlify`, `firebase` | Configuración de usuario aislada. Wrangler usa almacenamiento de archivo. Netlify usa OAuth con `NETLIFY_USE_LEGACY_AUTH_STORAGE=1` en el home dedicado. Firebase consulta proyectos y la cuenta guardada. Un perfil no elige un sitio ni vincula un proyecto. |
+| `infisical` | Usuario/SSO en vault de archivo nativo o Universal Auth con los inputs privados ya usados por el kit. Un token de máquina llega solo al proceso Infisical seleccionado. |
+| `resend`, `drive` | Clientes del runtime verificado de Bridge y archivos privados independientes. Resend identifica el remitente configurado; la lectura de dominios puede estar restringida, y no acredita envíos. Drive consulta el ID de usuario de Drive con el scope `drive.file`. Usa `accounts run resend PERFIL send …` o `accounts run drive PERFIL deliver …` para acciones explícitas. |
+| `aws` | AWS CLI v2 con IAM Identity Center o claves existentes, config/credenciales y caché AWS privadas. STS devuelve el ARN efectivo. |
+| `oci` | OCI CLI usa clave API existente, configuración privada y el perfil `DEFAULT` del directorio dedicado. Conserva las opciones de ruta predeterminadas del asistente nativo. Se valida acceso al namespace y se muestra el OCID del usuario del config. |
+| `gcloud` | `CLOUDSDK_CONFIG` privado. Se comprueba cuenta activa en ese directorio y la obtención de un token sin mostrarlo; puede reutilizar un token aún vigente. La verificación de permisos para el recurso sigue a cargo del comando nativo. |
+
+ADB usa transporte nativo, Git mantiene autoría separada y Local Bridge conserva la instancia, HTTPS y WorkOS de la instalación. El perfil OAuth de gcloud corresponde al CLI. Los flujos de Application Default Credentials de SDKs y service accounts externos se administran nativamente en su entorno autorizado.
+
+Si falta una CLI cloud, **Configurar** ofrece instalarla en el espacio del usuario. Se reutilizan binarios compatibles en PATH. AWS usa su instalador oficial v2, que verifica el bundle con GPG. OCI usa el paquete oficial `oci-cli` fijado en un venv y la caché de pip. gcloud usa el archivo Linux versionado y comprueba SHA-256 antes de extraerlo. La instalación no inicia sesión ni necesita root. Fuentes [AWS](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html), [OCI](https://docs.oracle.com/en-us/iaas/Content/generative-ai/setup-oci-api-auth.htm), [Google Cloud](https://docs.cloud.google.com/sdk/docs/downloads-versioned-archives).

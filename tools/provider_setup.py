@@ -1,4 +1,5 @@
 """Operator-controlled setup helpers; never execute workflows or enable services."""
+import importlib.util
 import hashlib
 import json
 import os
@@ -133,7 +134,7 @@ def guide(mode, run=probe, out=print):
     if mode not in MODES:
         raise ValueError("Modo inválido")
     out("Project OS — configuración de proveedores de la instalación")
-    for name in ("git", "gh", "python3", "codex", "infisical", "vercel", "wrangler", "netlify", "firebase", "adb", "systemctl"):
+    for name in ("git", "gh", "python3", "codex", "infisical", "vercel", "wrangler", "netlify", "firebase", "aws", "oci", "gcloud", "adb", "systemctl"):
         rc, _ = run([name, "--version"])
         out(name + ": " + ("AVAILABLE" if rc == 0 else "UNAVAILABLE_OR_FAILED"))
     if mode in ("terminal", "both"):
@@ -169,6 +170,9 @@ NATIVE = {
     "Firebase": {"tool": "firebase", "verify": ("firebase", "projects:list", "--non-interactive"),
                  "login": ("firebase", "login", "--no-localhost"), "logout": ("firebase", "logout"),
                  "package": "firebase-tools@15.38.1", "node_min": 20},
+    "AWS CLI v2": {"tool": "aws"},
+    "OCI CLI": {"tool": "oci"},
+    "Google Cloud CLI": {"tool": "gcloud"},
     "Infisical": {"tool": "infisical", "verify": ("infisical", "login", "status"),
                   "login": ("infisical", "login"), "logout": ("infisical", "logout"),
                   "package": "@infisical/cli@0.45.15", "node_min": 18},
@@ -178,7 +182,8 @@ NATIVE = {
 
 # Administrative navigation only. The terminal can use any native tool.
 INTEGRATIONS = ("Git y GitHub", "Codex", "Local Bridge", "Infisical", "Resend",
-                "Google Drive", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase", "ADB")
+                "Google Drive", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase",
+                "AWS CLI v2", "OCI CLI", "Google Cloud CLI", "ADB")
 
 
 # Operational guidance, not new actions, grants or authentication flows.
@@ -223,6 +228,15 @@ PROVIDER_GUIDANCE = {
     "Firebase": (
         "Completa el login Google de Firebase CLI con la cuenta dedicada.",
         "Verificar consulta proyectos accesibles; no crea proyectos ni activa facturación."),
+    "AWS CLI v2": (
+        "Usa IAM Identity Center o credenciales existentes mediante la CLI oficial.",
+        "Verificar consulta STS; selecciona región y recurso en cada operación."),
+    "OCI CLI": (
+        "Usa una clave API autorizada y el perfil DEFAULT del directorio dedicado.",
+        "Verificar consulta el namespace del tenancy; selecciona región y recurso en cada operación."),
+    "Google Cloud CLI": (
+        "Completa el login de gcloud en la cuenta Google autorizada.",
+        "Selecciona el proyecto de destino explícitamente en cada operación."),
     "ADB": (
         "Inicia únicamente el emulador o dispositivo autorizado y prepara el transporte nativo.",
         "Configurar admite host:puerto para TCP; vacío comprueba el transporte actual.",
@@ -234,7 +248,9 @@ def native_detect(provider, *, run=probe, which=shutil.which):
     tool = provider["tool"]
     if not which(tool):
         return "Ausente"
-    return "Instalado" if run([tool, provider.get("version", "--version")])[0] == 0 else "Incompatible"
+    code, output = run([tool, provider.get("version", "--version")])
+    compatible = code == 0 and (tool != "aws" or output.strip().startswith("aws-cli/2."))
+    return "Instalado" if compatible else "Incompatible"
 
 
 def ubuntu():
@@ -370,10 +386,10 @@ INFISICAL_MACHINE_KEYS = ("INFISICAL_DOMAIN", "INFISICAL_UNIVERSAL_AUTH_CLIENT_I
                           "INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET")
 
 
-def infisical_machine_path():
+def infisical_machine_path(home=None):
     # One private file of native CLI environment inputs, not a token cache,
     # provider policy, service, or per-project binding.
-    return Path.home() / ".config/project-os/infisical-machine.env"
+    return (Path.home() if home is None else home) / ".config/project-os/infisical-machine.env"
 
 
 def infisical_domain(value):
@@ -395,9 +411,9 @@ def infisical_credential(value):
                 and all(32 < ord(c) < 127 for c in value))
 
 
-def private_infisical_machine():
+def private_infisical_machine(*, home=None):
     """Return a safe existing path, without reading credentials."""
-    path = infisical_machine_path()
+    path = infisical_machine_path(home)
     if not os.path.lexists(path):
         return None
     if not owned_directory(path.parent) or any(os.path.lexists(p / ".git") for p in path.parents):
@@ -409,8 +425,8 @@ def private_infisical_machine():
     return path
 
 
-def read_infisical_machine():
-    path = private_infisical_machine()
+def read_infisical_machine(*, home=None):
+    path = private_infisical_machine(home=home)
     if path is None:
         return None
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -438,13 +454,13 @@ def read_infisical_machine():
     return values
 
 
-def save_infisical_machine(values):
-    path = infisical_machine_path()
+def save_infisical_machine(values, *, home=None):
+    path = infisical_machine_path(home)
     if any(os.path.lexists(p / ".git") for p in path.parents):
         raise PermissionError("Infisical configuration must be outside Git")
     if not owned_directory(path.parent, create=True):
         raise PermissionError("Unsafe Infisical configuration directory")
-    private_infisical_machine()  # Refuse unsafe metadata; explicit repair may replace malformed contents.
+    private_infisical_machine(home=home)  # Refuse unsafe metadata; explicit repair may replace malformed contents.
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                      prefix=".infisical-", delete=False) as stream:
         candidate = Path(stream.name)
@@ -565,8 +581,8 @@ def infisical_json(domain, endpoint, *, payload=None, token=None):
         raise ValueError("INFISICAL_REQUEST_FAILED") from None
 
 
-def infisical_access():
-    values = read_infisical_machine()
+def infisical_access(*, values=None):
+    values = read_infisical_machine() if values is None else values
     if not values:
         raise ValueError("INFISICAL_MACHINE_UNCONFIGURED")
     domain = values["INFISICAL_DOMAIN"]
@@ -988,7 +1004,7 @@ def activate_native_paths(kit=None):
             os.environ.pop(variable, None)
 
 
-MANAGED_TOOL_PATHS = ("node/bin", "npm/bin", "supabase", "flutter/bin", "jdk/bin",
+MANAGED_TOOL_PATHS = ("aws/bin", "oci/bin", "gcloud/bin", "node/bin", "npm/bin", "supabase", "flutter/bin", "jdk/bin",
                       "android/cmdline-tools/latest/bin", "android/platform-tools", "gradle/bin")
 TOOLCHAIN_ENV = (("JAVA_HOME", "jdk", "bin/javac"),
                  ("ANDROID_HOME", "android", "cmdline-tools/latest/bin/sdkmanager"),
@@ -1544,3 +1560,10 @@ def bridge_local_diagnostics(root, instance, section, *, run=probe):
         return result[0] if not rc and isinstance(result, list) and len(result) == 1 else None
     except ValueError:
         return None
+
+
+def account_profiles():
+    spec = importlib.util.spec_from_file_location("account_profiles", Path(__file__).with_name("account_profiles.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module

@@ -1,0 +1,500 @@
+"""Select one native credential store for one command."""
+import argparse
+import configparser
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import uuid
+
+# Commands run from the profile during setup and verification, away from
+# project-local CLI configuration. Operational commands retain the caller's cwd.
+ACCOUNTS = {
+    "github": ("Git y GitHub", "GitHub CLI",
+               ("auth", "login", "--hostname", "github.com", "--web", "--git-protocol", "https", "--insecure-storage"),
+               ("api", "--hostname", "github.com", "user", "--jq", ".login")),
+    "codex": ("Codex", "Codex", ("login",), ("login", "status")),
+    "supabase": ("Supabase", "Supabase", ("login",), ("projects", "list", "--output", "json")),
+    "vercel": ("Vercel", "Vercel", ("login",), ("whoami",)),
+    "cloudflare": ("Cloudflare", "Cloudflare", ("login", "--use-keyring=false"), ("whoami", "--json")),
+    "netlify": ("Netlify", "Netlify", ("login",), ("api", "getCurrentUser")),
+    "firebase": ("Firebase", "Firebase", ("login", "--no-localhost"), ("projects:list", "--non-interactive")),
+    "infisical": ("Infisical", "Infisical", ("login", "--save-as", "account"), ("login", "status", "--json")),
+    "resend": ("Resend", None, ("configure",), ("verify", "--identity")),
+    "drive": ("Google Drive", None, ("configure",), ("verify", "--identity")),
+    "aws": ("AWS CLI v2", "AWS CLI v2", ("configure", "sso", "--profile", "default"),
+            ("sts", "get-caller-identity", "--output", "json")),
+    "oci": ("OCI CLI", "OCI CLI", ("setup", "config"), ("os", "ns", "get")),
+    "gcloud": ("Google Cloud CLI", "Google Cloud CLI", ("auth", "login"),
+               ("auth", "list", "--filter=status:ACTIVE", "--format=value(account)")),
+}
+ID = re.compile(r"[0-9a-f]{32}\Z")
+BRIDGE_MODULES = {"drive": ("drive_setup", "drive_delivery"), "resend": ("resend", "resend")}
+CLOUD_DOCS = {
+    "aws": "https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html",
+    "oci": "https://docs.oracle.com/en-us/iaas/Content/generative-ai/setup-oci-api-auth.htm",
+    "gcloud": "https://docs.cloud.google.com/sdk/docs/downloads-versioned-archives",
+}
+GCLOUD_ARCHIVE = {
+    "x86_64": ("x86_64", "c6fdba4cb1551b0da7c1d744eb0dfaf68b59861238d6a6b5ef6bad1ba596b567"),
+    "aarch64": ("arm", "af2086c0b506282003f2392d9387d909201d0f64854900f3143f843347528814"),
+}
+
+
+def process_env(key, home):
+    # An allowlist prevents inherited authentication, debug, config and
+    # destination overrides for the selected CLI and unrelated providers.
+    env = {name: value for name, value in os.environ.items()
+           if name in {"PATH", "TERM", "LANG", "DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME",
+                       "WSL_INTEROP", "XDG_RUNTIME_DIR", "TZ", "LC_ALL", "LC_CTYPE"}}
+    env.update(DO_NOT_TRACK="1", HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+               XDG_CACHE_HOME=str(home / ".cache"), XDG_DATA_HOME=str(home / ".local/share"),
+               XDG_STATE_HOME=str(home / ".local/state"))
+    env.update({
+        "github": {"GH_CONFIG_DIR": str(home / ".config/gh"), "GH_HOST": "github.com",
+                   "GH_NO_UPDATE_NOTIFIER": "1", "GH_NO_EXTENSION_UPDATE_NOTIFIER": "1"},
+        "codex": {"CODEX_HOME": str(home / ".codex"), "HOME": str(Path.home()),
+                  **{name: str(Path.home() / suffix) for name, suffix in (
+                      ("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"),
+                      ("XDG_CACHE_HOME", ".cache"), ("XDG_STATE_HOME", ".local/state"))}},
+        "netlify": {"NETLIFY_USE_LEGACY_AUTH_STORAGE": "1"},
+        "infisical": {"INFISICAL_DISABLE_TELEMETRY": "1", "INFISICAL_PROFILE": "account"},
+        "supabase": {"SUPABASE_NO_KEY_RING": "1", "SUPABASE_HOME": str(home / ".supabase"),
+                     "SUPABASE_TELEMETRY_DISABLED": "1"},
+        "aws": {"AWS_CONFIG_FILE": str(home / ".aws/config"),
+                "AWS_SHARED_CREDENTIALS_FILE": str(home / ".aws/credentials"),
+                "AWS_PROFILE": "default", "AWS_EC2_METADATA_DISABLED": "true", "AWS_PAGER": ""},
+        "oci": {"OCI_CLI_CONFIG_FILE": str(home / ".oci/config"), "OCI_CLI_PROFILE": "DEFAULT"},
+        "gcloud": {"CLOUDSDK_CONFIG": str(home / ".config/gcloud"),
+                   "CLOUDSDK_CORE_DISABLE_USAGE_REPORTING": "true",
+                   "CLOUDSDK_CORE_DISABLE_FILE_LOGGING": "true",
+                   "CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK": "true"},
+    }.get(key, {}))
+    return env
+
+
+def child(command, key, home, *, setup=False, capture=False, extra=None):
+    env = process_env(key, home)
+    if key == "github" and not setup:
+        env["GH_PROMPT_DISABLED"] = "1"
+    if extra:
+        env.update(extra)
+    return subprocess.run(command, cwd=home if setup or capture else None, env=env,
+                          umask=0o077, check=False, capture_output=capture,
+                          text=capture, stdin=subprocess.DEVNULL if capture else None,
+                          timeout=45 if capture else None)
+
+
+def install_cloud(key, providers, ui):
+    """Optional user-local installation. The currently installed tool wins."""
+    if platform.system() != "Linux" or os.getuid() == 0:
+        return False
+    target = providers.provider_directory() / key
+    if target.exists() or target.is_symlink() or not providers.owned_directory(target.parent, create=True, private=True):
+        return False
+    if not ui.confirm("Instalar " + ACCOUNTS[key][0], [
+            "Instalación opcional en el espacio del usuario, sin configurar cuentas.",
+            CLOUD_DOCS[key]]):
+        return False
+    try:
+        target.mkdir(mode=0o700)
+    except OSError:
+        return False
+    try:
+        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+            folder = Path(tmp)
+            env = {**process_env("", Path.home()), "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
+            if key == "aws":
+                source = folder / "install.sh"
+                download("https://awscli.amazonaws.com/v2/install.sh", source)
+                # AWS verifies the signed CLI bundle with its embedded signing key.
+                env.update(XDG_DATA_HOME=str(target), XDG_BIN_HOME=str(target / "bin"))
+                command = ["bash", str(source)]
+            elif key == "oci":
+                # Venv executables have absolute shebangs, so install at the final path.
+                subprocess.run([sys.executable, "-m", "venv", str(target)], check=True, env=env)
+                command = [str(target / "bin/python"), "-m", "pip", "install", "oci-cli==3.97.1"]
+            else:
+                arch, digest = GCLOUD_ARCHIVE[platform.machine()]
+                source = folder / "gcloud.tar.gz"
+                url = ("https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/"
+                       f"google-cloud-cli-594.0.1-linux-{arch}.tar.gz")
+                download(url, source)
+                with source.open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                        raise ValueError("CLOUD_ARCHIVE_DIGEST_MISMATCH")
+                command = ["tar", "-xzf", str(source), "-C", str(folder)]
+            subprocess.run(command, cwd=folder, env=env, check=True)
+            if key == "gcloud":
+                (folder / "google-cloud-sdk").rename(target)
+            tool = providers.NATIVE[ACCOUNTS[key][1]]["tool"]
+            version = subprocess.run([str(target / "bin" / tool), "--version"],
+                                     env=process_env(key, folder), check=True, capture_output=True, text=True)
+            if key == "aws" and not version.stdout.startswith("aws-cli/2."):
+                raise ValueError("AWS_CLI_V2_REQUIRED")
+        return True
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError, KeyboardInterrupt):
+        if target.is_dir() and not target.is_symlink():
+            shutil.rmtree(target)
+        return False
+
+
+def download(url, dest):
+    with urllib.request.urlopen(url, timeout=45) as source, dest.open("xb") as target:
+        shutil.copyfileobj(source, target)
+
+
+def configure_aws_keys(home, ui):
+    # aws configure prompts for the secret with terminal echo. Write only the
+    # native credentials INI using the TUI's masked field instead.
+    access = ui.entry("AWS Access Key ID (vacío cancela)", secret=True)
+    if not access or not re.fullmatch(r"[A-Z0-9]{16,128}", access):
+        return False
+    secret = ui.entry("AWS Secret Access Key (vacío cancela)", secret=True)
+    if not secret or not re.fullmatch(r"[A-Za-z0-9/+=]{16,256}", secret):
+        return False
+    fields = {"aws_access_key_id": access, "aws_secret_access_key": secret}
+    if access.startswith("ASIA"):
+        token = ui.entry("AWS Session Token (vacío cancela)", secret=True)
+        if not token or not re.fullmatch(r"[A-Za-z0-9/+=_-]{1,8192}", token):
+            return False
+        fields["aws_session_token"] = token
+    directory = home / ".aws"
+    directory.mkdir(mode=0o700)
+    config = configparser.ConfigParser(interpolation=None)
+    config["default"] = fields
+    fd = os.open(directory / "credentials", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        config.write(stream)
+    return True
+
+
+def checked_id(value):
+    if not ID.fullmatch(value):
+        raise ValueError("PROFILE_ID_INVALID")
+    return value
+
+
+def safe_identity(value):
+    if isinstance(value, str) and 0 < len(value) <= 256 and value.isprintable():
+        return value
+    return None
+
+
+class Profiles:
+    def __init__(self, providers, kit):
+        self.providers = providers
+        self.kit = kit
+        self.root = Path.home() / ".config/project-os-v3/accounts"
+
+    def directory(self, key, create=False):
+        if key not in ACCOUNTS:
+            raise ValueError("PROVIDER_UNKNOWN")
+        path = self.root / key
+        if not create and not os.path.lexists(path):
+            return None
+        if (any(os.path.lexists(parent / ".git") for parent in path.parents)
+                or not self.providers.owned_directory(path, create=create, private=True)):
+            raise PermissionError("PROFILE_DIRECTORY_UNSAFE")
+        return path
+
+    @contextmanager
+    def open(self, key, profile, *, edit=False, create=False):
+        directory = self.directory(key, create=create)
+        checked_id(profile)
+        if directory is None:
+            raise ValueError("PROFILE_UNKNOWN")
+        path = directory / profile
+        if create:
+            path.mkdir(mode=0o700)
+        fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise PermissionError("PROFILE_DIRECTORY_UNSAFE")
+            fcntl.flock(fd, (fcntl.LOCK_EX if edit else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+            actual = path.lstat()
+            if (actual.st_dev, actual.st_ino) != (info.st_dev, info.st_ino):
+                raise PermissionError("PROFILE_DIRECTORY_CHANGED")
+            yield path
+        finally:
+            os.close(fd)
+
+    def read(self, path):
+        fd = os.open(path / "current.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_nlink != 1):
+                raise PermissionError("PROFILE_METADATA_UNSAFE")
+            data = json.loads(stream.read(4096))
+        generation = path / checked_id(data["generation"])
+        if not self.providers.owned_directory(generation, private=True):
+            raise PermissionError("PROFILE_GENERATION_UNSAFE")
+        return generation, safe_identity(data.get("identity")), data.get("method"), safe_identity(data.get("label"))
+
+    def list(self, key):
+        directory = self.directory(key)
+        profiles = []
+        if directory:
+            for path in sorted(directory.iterdir()):
+                if ID.fullmatch(path.name) and os.path.lexists(path / "current.json"):
+                    try:
+                        if not self.providers.owned_directory(path, private=True):
+                            raise PermissionError("PROFILE_DIRECTORY_UNSAFE")
+                        _, identity, _, label = self.read(path)
+                        profiles.append((path.name, identity or label))
+                    except (OSError, ValueError, KeyError, TypeError):
+                        profiles.append((path.name, None))
+        return profiles
+
+    def command(self, key, args, *, admin=False):
+        _, name, _, _ = ACCOUNTS[key]
+        if name:
+            return [self.providers.NATIVE[name]["tool"], *args]
+        python = self.providers.bridge_runtime(self.kit)
+        if not python:
+            raise ValueError("REVIEWED_BRIDGE_RUNTIME_REQUIRED")
+        module = BRIDGE_MODULES[key][0 if admin else 1]
+        return [str(python), "-I", "-m", "project_os_bridge." + module, *args]
+
+    def infisical_machine(self, home):
+        values = self.providers.read_infisical_machine(home=home)
+        if not values:
+            raise ValueError("INFISICAL_MACHINE_UNCONFIGURED")
+        domain, token = self.providers.infisical_access(values=values)
+        extra = {"INFISICAL_DOMAIN": domain, "INFISICAL_TOKEN": token}
+        status = child(self.command("infisical", ACCOUNTS["infisical"][3]), "infisical", home,
+                       capture=True, extra=extra)
+        if status.returncode:
+            raise ValueError("INFISICAL_MACHINE_UNCONFIRMED")
+        sessions = json.loads(status.stdout)["sessions"]
+        if len(sessions) != 1 or sessions[0].get("principalType") != "machine-identity":
+            raise ValueError("INFISICAL_MACHINE_UNCONFIRMED")
+        return extra, safe_identity(sessions[0].get("identity", {}).get("id"))
+
+    def verify(self, key, home, method=None):
+        if key == "infisical" and method == "machine":
+            _, identity = self.infisical_machine(home)
+            return True, identity
+        result = child(self.command(key, ACCOUNTS[key][3], admin=True), key, home, capture=True)
+        if result.returncode:
+            return False, None
+        output = result.stdout.strip()
+        try:
+            if key == "gcloud":
+                refreshed = child(self.command(key, ("auth", "print-access-token")), key, home, capture=True)
+                if refreshed.returncode or not refreshed.stdout.strip():
+                    return False, None
+            if key in {"github", "gcloud", "vercel"}:
+                identity = safe_identity(output) if "\n" not in output else None
+                return bool(identity), identity
+            if key == "aws":
+                identity = safe_identity(json.loads(output)["Arn"])
+                return bool(identity), identity
+            if key == "oci":
+                config = configparser.ConfigParser(interpolation=None)
+                config.read(home / ".oci/config")
+                identity = safe_identity(config.defaults().get("user"))
+                return bool(identity), identity
+            if key == "netlify":
+                info = json.loads(output)
+                return bool(info.get("id")), safe_identity(info.get("email") or info.get("id"))
+            if key == "cloudflare":
+                info = json.loads(output)
+                return bool(info.get("loggedIn")), safe_identity(info.get("email"))
+            if key == "infisical":
+                sessions = json.loads(output)["sessions"]
+                verified = [item for item in sessions if item.get("principalType") == "user"
+                            and item.get("status") == "authenticated"
+                            and item.get("verification", {}).get("state") == "verified"]
+                if len(verified) != 1:
+                    return False, None
+                return True, safe_identity(verified[0].get("email") or verified[0].get("userId"))
+            if key in {"drive", "resend"}:
+                data = json.loads(output)
+                return True, safe_identity(data.get("identity"))
+            if key == "firebase":
+                account = child(self.command(key, ("login:list", "--json")), key, home, capture=True)
+                if account.returncode == 0:
+                    rows = json.loads(account.stdout).get("result", [])
+                    if len(rows) == 1:
+                        return True, safe_identity(rows[0].get("user", {}).get("email"))
+                return False, None
+        except (ValueError, KeyError, TypeError, AttributeError, configparser.Error):
+            return False, None
+        # Supabase projects and Codex status do not attest a principal ID.
+        return True, None
+
+    def configure(self, key, ui, profile=None):
+        if not sys.stdin.isatty() or os.getuid() == 0:
+            return False
+        create = profile is None
+        profile = uuid.uuid4().hex if create else profile
+        with self.open(key, profile, edit=True, create=create) as path:
+            previous, _, _, label = (None, None, None, None) if create else self.read(path)
+            home = path / uuid.uuid4().hex
+            home.mkdir(mode=0o700)
+            method = None
+            keep = False
+            try:
+                args = ACCOUNTS[key][2]
+                if key in {"aws", "infisical"}:
+                    options = ([("sso", "IAM Identity Center"), ("keys", "Credenciales AWS existentes")]
+                               if key == "aws" else [("user", "Usuario / SSO"), ("machine", "Machine Identity")])
+                    method = ui.menu(ACCOUNTS[key][0], options + [("back", "Volver")])
+                    if method in (None, "back"):
+                        return False
+                    if method == "keys" and not configure_aws_keys(home, ui):
+                        return False
+                    if method == "machine":
+                        region = ui.menu("Instancia Infisical", [
+                            ("https://app.infisical.com", "Cloud US"), ("https://eu.infisical.com", "Cloud EU"),
+                            ("custom", "Instancia propia HTTPS"), ("back", "Volver")])
+                        if region in (None, "back"):
+                            return False
+                        domain = self.providers.infisical_domain(ui.entry("URL HTTPS") if region == "custom" else region)
+                        cid = ui.entry("Client ID (vacío cancela)", secret=True)
+                        secret = ui.entry("Client Secret (vacío cancela)", secret=True)
+                        if not domain or not all(map(self.providers.infisical_credential, (cid, secret))):
+                            return False
+                        values = dict(zip(self.providers.INFISICAL_MACHINE_KEYS, (domain, cid, secret)))
+                        self.providers.save_infisical_machine(values, home=home)
+                if key == "drive":
+                    directory = self.providers.drive_import_directory()
+                    if not ui.guide("Cliente OAuth Desktop", ["Copia el JSON autorizado a " + str(directory)]):
+                        return False
+                    source = ui.menu("Cliente OAuth Desktop", [
+                        (item, item.name) for item in self.providers.drive_import_candidates(directory)] +
+                        [("back", "Volver")])
+                    if source in (None, "back"):
+                        return False
+                    args = (*args, "--client-json", str(source), "--import-home", str(directory.parents[2]))
+                if key == "infisical" and method == "user":
+                    result = child(self.command(key, ("vault", "set", "file")), key, home, capture=True)
+                    if result.returncode:
+                        return False
+                if key == "codex":
+                    config = home / ".codex"
+                    config.mkdir(mode=0o700)
+                    fd = os.open(config / "config.toml", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    with os.fdopen(fd, "w") as stream:
+                        stream.write('cli_auth_credentials_store = "file"\n')
+                if method not in {"machine", "keys"}:
+                    result = child(self.command(key, args, admin=True), key, home, setup=True)
+                    if result.returncode:
+                        return False
+                if key == "github":
+                    helper = self.command(key, ("auth", "setup-git", "--hostname", "github.com"))
+                    if child(helper, key, home, capture=True).returncode:
+                        return False
+                ok, identity = self.verify(key, home, method)
+                if not ok:
+                    return False
+                if identity is None and label is None and any(other != profile for other, _ in self.list(key)):
+                    label = ui.entry("Etiqueta local para distinguir esta cuenta (sin datos privados)")
+                    if not label or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,47}", label):
+                        return False
+                with tempfile.NamedTemporaryFile(mode="w", dir=path, delete=False) as stream:
+                    candidate = Path(stream.name)
+                    try:
+                        json.dump({"generation": home.name, "identity": identity, "method": method, "label": label}, stream)
+                        stream.flush()
+                        os.replace(candidate, path / "current.json")
+                        keep = True
+                    finally:
+                        candidate.unlink(missing_ok=True)
+                if previous is not None:
+                    shutil.rmtree(previous)
+                return True
+            finally:
+                if not keep:
+                    shutil.rmtree(home)
+                    if create:
+                        path.rmdir()
+
+    def disconnect(self, key, profile):
+        with self.open(key, profile, edit=True) as path:
+            self.read(path)
+            shutil.rmtree(path)
+
+    def invoke(self, key, profile, args):
+        with self.open(key, profile) as path:
+            home, expected, method, _ = self.read(path)
+            if args == ["--verify"]:
+                ok, identity = self.verify(key, home, method)
+                ok = ok and (expected is None or expected == identity)
+                print("Perfil verificado." if ok else "Verificación sin confirmar.")
+                return 0 if ok else 1
+            check_operational_command(key, args)
+            extra = None
+            if key == "infisical" and method == "machine":
+                extra, identity = self.infisical_machine(home)
+                ok = True
+            else:
+                ok, identity = self.verify(key, home, method)
+            if not ok or (expected is not None and expected != identity):
+                raise ValueError("PROFILE_IDENTITY_UNCONFIRMED")
+            return child(self.command(key, args), key, home, extra=extra).returncode
+
+
+# The account selector is for operational commands. Native credential inspection,
+# switching and overriding the selected store belong outside that entry point.
+AUTH_COMMANDS = {
+    "github": {"auth"}, "codex": {"login", "logout"}, "supabase": {"login", "logout"},
+    "vercel": {"login", "logout", "switch"}, "cloudflare": {"login", "logout"},
+    "netlify": {"login", "logout", "switch"}, "firebase": {"login", "login:add", "login:use", "login:ci", "logout"},
+    "infisical": {"login", "logout", "vault", "profile"}, "aws": {"configure", "sso", "login", "logout"},
+    "oci": {"setup", "session"}, "gcloud": {"auth", "config", "init"},
+    "resend": {"configure", "disconnect", "notifications"},
+}
+ACCOUNT_OPTIONS = {
+    "github": {"--hostname", "--show-token"}, "codex": {"--config", "-c"},
+    "supabase": {"--profile"}, "vercel": {"--global-config", "-Q"}, "netlify": {"--auth"},
+    "firebase": {"--account"}, "infisical": {"--profile", "--domain", "--log-level", "-l"},
+    "aws": {"--profile", "--no-sign-request", "--endpoint-url"},
+    "oci": {"--profile", "--config-file", "--auth", "--endpoint", "--federation-endpoint"},
+    "gcloud": {"--account", "--configuration", "--impersonate-service-account", "--access-token-file",
+               "--log-http"},
+}
+
+
+def check_operational_command(key, args):
+    options = {"--debug", "--token", "--with-token", "--api-key", "--password"}
+    options |= ACCOUNT_OPTIONS.get(key, set())
+    if (not args or args[0].startswith("-") or args[0] in AUTH_COMMANDS.get(key, set())
+            or any(arg.partition("=")[0] in options for arg in args)):
+        raise ValueError("NATIVE_OPERATION_REQUIRED")
+
+
+def cli(providers, kit, argv):
+    parser = argparse.ArgumentParser(prog="project-os-v3 accounts")
+    commands = parser.add_subparsers(dest="action", required=True)
+    listing = commands.add_parser("list")
+    listing.add_argument("provider", choices=ACCOUNTS, nargs="?")
+    run = commands.add_parser("run")
+    run.add_argument("provider", choices=ACCOUNTS)
+    run.add_argument("profile")
+    run.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args(argv)
+    profiles = Profiles(providers, kit)
+    try:
+        if args.action == "list":
+            for key in [args.provider] if args.provider else ACCOUNTS:
+                for profile, identity in profiles.list(key):
+                    print(f"{key}\t{profile}\t{identity or 'identidad no publicada por la CLI'}")
+            return 0
+        return profiles.invoke(args.provider, args.profile, args.command)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        print("Perfil u operación no disponible. Comprueba el ID explícito, la sesión y el uso concurrente.", file=sys.stderr)
+        return 1
