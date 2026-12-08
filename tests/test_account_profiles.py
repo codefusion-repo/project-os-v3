@@ -309,8 +309,10 @@ class AccountProfiles(unittest.TestCase):
 
         def install(key, providers, ui):
             self.assertEqual(key, "aws")
+            self.assertTrue(providers.owned_directory(target.parent, create=True, private=True))
             binary = target / "bin/aws"
-            binary.parent.mkdir(parents=True)
+            target.mkdir(mode=0o700)
+            binary.parent.mkdir(mode=0o700)
             binary.write_text('#!/bin/sh\nprintf "aws-cli/2.0.0 fixture\\n"\n')
             binary.chmod(0o700)
             return True
