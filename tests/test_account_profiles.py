@@ -1,6 +1,6 @@
 """All providers use fixtures. These tests never authenticate to a service."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -12,7 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from threading import Barrier, Event
+from threading import Barrier, Event, local
 import time
 import unittest
 import urllib.error
@@ -60,6 +60,7 @@ class AccountProfiles(unittest.TestCase):
         directory = setup.drive_import_directory()
         (directory / "fixture.json").touch(mode=0o600)
         self.enterContext(patch.object(setup, "bridge_runtime", return_value=Path(sys.executable)))
+        self.enterContext(patch.object(self.registry, "drive_setup_supports", return_value=True))
 
     def native(self, command, key, home, *, lock, setup=False, capture=False, extra=None):
         if setup:
@@ -433,6 +434,108 @@ class AccountProfiles(unittest.TestCase):
             first: "fixture-read-only · fixture-user [123]",
             second: "fixture-secondary · fixture-user [123]",
         })
+
+    def test_concurrent_enrollment_labels_only_the_second_credential(self):
+        for first, cancel in ((0, False), (1, False), (1, True)):
+            with self.subTest(first=first, cancel=cancel):
+                second = 1 - first
+                uis = [Mock(), Mock()]
+                ready = Barrier(2)
+                publishing = Event()
+                competing = Event()
+                prompted = Event()
+                resume = Event()
+                holder_ids = {}
+                directory_lock = self.registry.directory_lock
+                write = self.registry.write
+
+                role = local()
+
+                def enroll(worker):
+                    role.worker = worker
+                    return self.registry.configure("github", uis[worker])
+
+                def authenticate(command, key, home, **kwargs):
+                    if key == "github" and kwargs.get("setup"):
+                        holder_ids[role.worker] = home.parent.name
+                        ready.wait(timeout=5)
+                        if role.worker == second:
+                            self.assertTrue(publishing.wait(5))
+                    return self.native(command, key, home, **kwargs)
+
+                @contextmanager
+                def lock(path, operation):
+                    if path.name == "github" and getattr(role, "worker", None) == second:
+                        competing.set()
+                    with directory_lock(path, operation) as fd:
+                        yield fd
+
+                def publish(path, *args):
+                    if path.name == holder_ids.get(first):
+                        publishing.set()
+                        self.assertTrue(competing.wait(5))
+                    write(path, *args)
+
+                def label(_):
+                    self.assertTrue((self.registry.directory("github") / holder_ids[first] / "current.json").is_file())
+                    prompted.set()
+                    self.assertTrue(resume.wait(5))
+                    return "" if cancel else "fixture-second"
+
+                uis[second].entry.side_effect = label
+                with (patch.object(accounts, "child", side_effect=authenticate),
+                      patch.object(self.registry, "directory_lock", side_effect=lock),
+                      patch.object(self.registry, "write", side_effect=publish),
+                      ThreadPoolExecutor(max_workers=2) as workers):
+                    pending = [workers.submit(enroll, worker) for worker in range(2)]
+                    try:
+                        self.assertTrue(prompted.wait(5))
+                        self.assertIs(pending[first].result(timeout=5), True)
+                        self.assertEqual(self.registry.invoke("github", holder_ids[first], ["fixture"]), 0)
+                        with patch.object(accounts, "child", side_effect=self.native):
+                            other = self.connect("vercel")
+                            self.assertTrue(self.registry.disconnect("vercel", other))
+                            with patch.dict(RESPONSES, github="other-holder [456]"):
+                                other = self.connect("github")
+                                self.assertTrue(self.registry.disconnect("github", other))
+                    finally:
+                        resume.set()
+                    self.assertIs(pending[second].result(timeout=5), None if cancel else True)
+                uis[first].entry.assert_not_called()
+                uis[second].entry.assert_called_once()
+                expected = {holder_ids[first]: RESPONSES["github"]}
+                if not cancel:
+                    expected[holder_ids[second]] = "fixture-second · " + RESPONSES["github"]
+                self.assertEqual(dict(self.registry.list("github")), expected)
+                for profile in expected:
+                    self.assertTrue(self.registry.disconnect("github", profile))
+
+    def test_drive_profile_capabilities_fail_before_native_dispatch(self):
+        with patch.object(accounts, "child", side_effect=self.native):
+            profile = self.connect("drive")
+        directory = self.registry.directory("drive")
+        previous = self.registry.read(directory / profile)
+        self.registry.drive_setup_supports.return_value = False
+        self.ui.reset_mock()
+        with (patch.object(accounts, "child") as native,
+              patch.object(self.registry, "drive_notice_supported", return_value=False)):
+            for existing in (None, profile):
+                self.assertEqual(self.registry.configure("drive", self.ui, existing),
+                                 "drive_profile_setup_unsupported")
+            self.assertEqual(self.registry.check("drive", profile),
+                             (False, accounts.DRIVE_DIAGNOSTICS["drive_profile_verify_unsupported"]))
+            self.ui.guide.assert_not_called()
+            for args in (["notify-folder", "--folder", "fixture"],
+                         ["deliver", "--notify"], ["verify-existing", "--not"]):
+                with redirect_stderr(io.StringIO()) as stderr:
+                    self.assertEqual(self.registry.invoke("drive", profile, args), 1)
+                self.assertIn(accounts.DRIVE_DIAGNOSTICS["drive_profile_notice_unsupported"], stderr.getvalue())
+            native.assert_not_called()
+            native.return_value = result()
+            self.assertEqual(self.registry.invoke("drive", profile, ["reserve"]), 0)
+            self.assertEqual(native.call_args.args[2], previous[0])
+        self.assertEqual(self.registry.read(directory / profile), previous)
+        self.assertEqual({item.name for item in directory.iterdir()}, {profile})
 
     def test_operation_dispatches_without_preflight_and_verify_is_explicit(self):
         with patch.object(accounts, "child", side_effect=self.native):
@@ -1155,6 +1258,8 @@ import time
 if sys.argv[1:{len(trigger) + 1}] != {trigger!r}:
     print({RESPONSES[key]!r})
     sys.exit(0)
+if {action == "configure"!r}:
+    (Path.home() / "test-credential").write_text({SECRET!r})
 ready = Path({str(ready)!r})
 temporary = ready.with_suffix(".tmp")
 temporary.write_text(json.dumps([os.getpid(), str(Path.home()), sys.stdin.isatty()]))
@@ -1225,6 +1330,47 @@ else:
                             if pidfd is not None:
                                 self.assertTrue(select.select([pidfd], [], [], 5)[0], "synthetic CLI did not exit")
                             selector_process.wait(timeout=5)
+                    if action == "configure":
+                        self.assertEqual((generation / "test-credential").read_text(), SECRET)
+                        other_path = self.registry.directory(key) / other
+                        other_before = self.registry.read(other_path)
+                        external = self.home / "outside"
+                        external.mkdir(mode=0o700)
+                        link = parent / ("a" * 12 + "4aaa8" + "a" * 15)
+                        link.symlink_to(external, target_is_directory=True)
+                        unrecognized = parent / ("f" * 32)
+                        unrecognized.mkdir(mode=0o700)
+                        broad = parent / ("b" * 12 + "4bbb8" + "b" * 15)
+                        broad.mkdir(mode=0o700)
+                        broad.chmod(0o755)
+                        rmtree = shutil.rmtree
+
+                        def remove(target, *args, **kwargs):
+                            if target == generation:
+                                (target / "test-credential").unlink()
+                                raise PermissionError("synthetic partial cleanup failure")
+                            return rmtree(target, *args, **kwargs)
+
+                        with (patch.object(accounts, "child", side_effect=self.native),
+                              patch.object(shutil, "rmtree", side_effect=remove)):
+                            self.assertIs(self.registry.configure(key, self.ui, profile), True)
+                        current = self.registry.read(parent)[0]
+                        self.assertNotEqual(current, original)
+                        self.assertFalse(original.exists())
+                        self.assertTrue(generation.is_dir())
+                        self.ui.show.assert_called_with(accounts.ACCOUNTS[key][0],
+                            ["Quedan entradas de perfil pendientes de limpieza local."])
+                        with patch.object(accounts, "child", side_effect=self.native):
+                            self.assertIs(self.registry.configure(key, self.ui, profile), True)
+                        active = self.registry.read(parent)[0]
+                        self.assertEqual(set(parent.iterdir()),
+                                         {parent / "current.json", active, link, unrecognized, broad})
+                        self.assertEqual((active / "test-credential").read_text(), SECRET)
+                        self.assertTrue(link.is_symlink())
+                        self.assertTrue(external.is_dir())
+                        self.assertEqual(broad.stat().st_mode & 0o777, 0o755)
+                        self.assertEqual(self.registry.read(other_path), other_before)
+                        self.assertEqual((other_before[0] / "test-credential").read_text(), SECRET)
                     self.assertTrue(self.registry.disconnect(key, profile))
                     self.assertFalse(parent.exists())
                     self.assertTrue(self.registry.disconnect(key, other))

@@ -41,6 +41,7 @@ ACCOUNTS = {
                ("auth", "list", "--filter=status:ACTIVE", "--format=value(account)")),
 }
 ID = re.compile(r"[0-9a-f]{32}\Z")
+GENERATION_ID = re.compile(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}\Z")
 BRIDGE_MODULES = {"drive": ("drive_setup", "drive_delivery"), "resend": ("resend", "resend")}
 CLOUD_DOCS = {
     "aws": "https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html",
@@ -91,6 +92,13 @@ RESEND_VERIFICATION = {
     "query_restricted": "Clave reconocida con consulta restringida. Envío y entrega no verificados.",
     "credentials_rejected": "Resend rechazó las credenciales.",
     "unconfirmed": "Acceso de Resend sin confirmar.",
+}
+
+
+DRIVE_DIAGNOSTICS = {
+    "drive_profile_setup_unsupported": "El runtime de Bridge disponible no admite conectar o reconectar perfiles Drive.",
+    "drive_profile_verify_unsupported": "El runtime de Bridge disponible no admite verificar la identidad de perfiles Drive.",
+    "drive_profile_notice_unsupported": "El runtime de Bridge disponible no admite avisos de entrega desde perfiles Drive.",
 }
 
 
@@ -573,6 +581,23 @@ class Profiles:
         return path
 
     @contextmanager
+    def directory_lock(self, path, operation):
+        fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise PermissionError("PROFILE_DIRECTORY_UNSAFE")
+            fcntl.flock(fd, operation)
+            actual = path.lstat()
+            if (actual.st_dev, actual.st_ino) != (info.st_dev, info.st_ino):
+                raise PermissionError("PROFILE_DIRECTORY_CHANGED")
+            # The direct CLI inherits the profile's open file description.
+            # Closing our copy leaves the flock held until the last copy closes.
+            yield fd
+        finally:
+            os.close(fd)
+
+    @contextmanager
     def open(self, key, profile, *, edit=False, create=False):
         directory = self.directory(key, create=create)
         checked_id(profile)
@@ -581,20 +606,8 @@ class Profiles:
         path = directory / profile
         if create:
             path.mkdir(mode=0o700)
-        fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
-        try:
-            info = os.fstat(fd)
-            if info.st_uid != os.getuid() or info.st_mode & 0o077:
-                raise PermissionError("PROFILE_DIRECTORY_UNSAFE")
-            fcntl.flock(fd, (fcntl.LOCK_EX if edit else fcntl.LOCK_SH) | fcntl.LOCK_NB)
-            actual = path.lstat()
-            if (actual.st_dev, actual.st_ino) != (info.st_dev, info.st_ino):
-                raise PermissionError("PROFILE_DIRECTORY_CHANGED")
-            # The direct CLI inherits this open file description. Closing our
-            # copy must leave the flock held until its last copy closes.
+        with self.directory_lock(path, (fcntl.LOCK_EX if edit else fcntl.LOCK_SH) | fcntl.LOCK_NB) as fd:
             yield path, fd
-        finally:
-            os.close(fd)
 
     def read(self, path):
         fd = os.open(path / "current.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -642,6 +655,17 @@ class Profiles:
         module = BRIDGE_MODULES[key][0 if admin else 1]
         return [str(python), "-I", "-m", "project_os_bridge." + module, *args]
 
+    def drive_setup_supports(self, command, *options):
+        code, output = self.providers.probe([*command, "--help"])
+        return not code and all(option in output.split() for option in options)
+
+    def drive_notice_supported(self, command):
+        # Check the installed module, including a wheel restored by rollback.
+        code, _ = self.providers.probe([
+            *command[:2], "-c", "from project_os_bridge.drive_delivery import NOTIFICATION_HOME_ENV",
+        ])
+        return not code
+
     def infisical_machine_env(self, home):
         values = self.providers.read_infisical_machine(home=home)
         if not values:
@@ -649,12 +673,21 @@ class Profiles:
         domain, token = self.providers.infisical_access(values=values)
         return {"INFISICAL_DOMAIN": domain, "INFISICAL_TOKEN": token}
 
-    def verify(self, key, home, method, *, lock):
+    def verify(self, key, home, method, *, lock, drive_command=None):
         if key == "cloudflare":
             return verify_cloudflare(home, method)
         machine = key == "infisical" and method == "machine"
         extra = self.infisical_machine_env(home) if machine else None
-        result = child(self.command(key, ACCOUNTS[key][3], admin=True), key, home, lock=lock, capture=True, extra=extra)
+        args = ACCOUNTS[key][3]
+        if key == "drive":
+            if drive_command is None:
+                drive_command = self.command(key, (), admin=True)
+                if not self.drive_setup_supports(drive_command, "--identity"):
+                    return False, None, "drive_profile_verify_unsupported"
+            command = [*drive_command, *args]
+        else:
+            command = self.command(key, args, admin=True)
+        result = child(command, key, home, lock=lock, capture=True, extra=extra)
         if key == "resend":
             try:
                 state = json.loads(result.stdout).get("verification")
@@ -723,6 +756,11 @@ class Profiles:
     def configure(self, key, ui, profile=None):
         if not sys.stdin.isatty() or os.getuid() == 0:
             return False
+        drive_command = None
+        if key == "drive":
+            drive_command = self.command(key, (), admin=True)
+            if not self.drive_setup_supports(drive_command, "--import-home", "--identity"):
+                return "drive_profile_setup_unsupported"
         create = profile is None
         profile = uuid.uuid4().hex if create else profile
         with self.open(key, profile, edit=True, create=create) as (path, lock):
@@ -804,14 +842,15 @@ class Profiles:
                         "La clave pública correspondiente debe estar autorizada para ese usuario en OCI."]):
                     return None
                 if method not in {"machine", "keys", "api-token"}:
-                    result = child(self.command(key, args, admin=True), key, home, lock=lock, setup=True)
+                    command = [*drive_command, *args] if drive_command else self.command(key, args, admin=True)
+                    result = child(command, key, home, lock=lock, setup=True)
                     if result.returncode in (-2, 130):
                         return None
                     if result.returncode:
                         return False
                     if key == "oci" and not (home / ".oci/config").is_file():
                         return None
-                ok, identity, diagnostic = self.verify(key, home, method, lock=lock)
+                ok, identity, diagnostic = self.verify(key, home, method, lock=lock, drive_command=drive_command)
                 if not ok:
                     return diagnostic or False
                 if not create and not same_identity(key, expected, identity) and not (
@@ -820,15 +859,22 @@ class Profiles:
                         "La identidad cambió o quedó sin confirmar. Se conservó la sesión anterior.",
                         "Usa Conectar una cuenta para dar de alta otra credencial."])
                     return False
-                if (create or (key == "cloudflare" and not label)) and (identity is None or any(
-                        other != profile and same_identity(key, identity, other_identity)
-                        for other, other_identity in self.list(key, identities=True))):
+                needs_distinction = create or (key == "cloudflare" and not label)
+                # Serialize the decision with every configure publication. A
+                # concurrent reconnection can otherwise replace a generation
+                # while the duplicate check is reading its pointer.
+                while True:
+                    if key == "cloudflare" and label and token in label:
+                        return False
+                    with self.directory_lock(path.parent, fcntl.LOCK_EX):
+                        if not needs_distinction or label or (identity is not None and not any(
+                                other != profile and same_identity(key, identity, other_identity)
+                                for other, other_identity in self.list(key, identities=True))):
+                            self.write(path, home, identity, method, label)
+                            break
                     label = self.ask_label(ui)
                     if label is None:
                         return None
-                if key == "cloudflare" and label and token in label:
-                    return False
-                self.write(path, home, identity, method, label)
                 return diagnostic or True
             except (KeyboardInterrupt, OSError):
                 # os.replace may have completed before the exception reached us.
@@ -840,28 +886,47 @@ class Profiles:
                     raise
                 return diagnostic or True
             finally:
-                self.clean_generations(path, home, previous)
+                if not self.clean_generations(path, home, previous):
+                    try:
+                        ui.show(ACCOUNTS[key][0], ["Quedan entradas de perfil pendientes de limpieza local."])
+                    except (OSError, KeyboardInterrupt, EOFError):
+                        pass
 
     def clean_generations(self, path, home, previous):
-        # The exclusive profile lock is held. Only remove a generation when
-        # current.json confirms which one survived, or a new profile has no pointer.
+        # Under the exclusive profile lock, the pointer decides what to keep.
+        # UUID4 directories directly inside this private profile are reserved
+        # for generations. Do not traverse other entries (including symlinks).
         try:
             try:
                 active, *_ = self.read(path)
             except FileNotFoundError:
                 if previous is not None:
-                    return
+                    return False
                 active = None
-            if active == home and previous is not None:
-                shutil.rmtree(previous)
-            elif active == previous:
-                if home.exists():
-                    shutil.rmtree(home)
-                if active is None:
-                    path.rmdir()
+            if active not in (home, previous):
+                return False
+            candidates = (path.iterdir() if active is not None else (home,))
+            clean = True
+            for candidate in candidates:
+                if candidate == active or not (candidate == previous or GENERATION_ID.fullmatch(candidate.name)):
+                    continue
+                try:
+                    candidate.lstat()
+                except FileNotFoundError:
+                    continue
+                if not self.providers.owned_directory(candidate, private=True):
+                    clean = False
+                    continue
+                try:
+                    shutil.rmtree(candidate)
+                except OSError:
+                    clean = False
+            if active is None:
+                path.rmdir()
+            return clean
         except (OSError, ValueError, KeyError, TypeError, KeyboardInterrupt):
             # Keep uncertain data. Cleanup failure cannot undo publication.
-            pass
+            return False
 
     def write(self, path, home, identity, method, label):
         with tempfile.NamedTemporaryFile(mode="w", dir=path, delete=False) as stream:
@@ -924,7 +989,7 @@ class Profiles:
     def verification(self, key, home, expected, method, *, lock):
         ok, identity, diagnostic = self.verify(key, home, method, lock=lock)
         ok = ok and ((expected is None and key != "infisical") or same_identity(key, expected, identity))
-        message = (RESEND_VERIFICATION | CLOUDFLARE_VERIFICATION).get(diagnostic)
+        message = (RESEND_VERIFICATION | CLOUDFLARE_VERIFICATION | DRIVE_DIAGNOSTICS).get(diagnostic)
         if key == "cloudflare" and expected is not None and identity != expected and (
                 diagnostic is None or diagnostic == "cloudflare_identity_restricted"):
             return False, "Identidad de Cloudflare distinta o sin confirmar."
@@ -996,7 +1061,24 @@ class Profiles:
                         raise ValueError("WRANGLER_PROFILE_OVERRIDE")
                     return child(command, key, home, lock=lock, publication=publication, extra=extra).returncode
             command = args if key == "github" and args[:1] == ["git"] else self.command(key, args)
+            if key == "drive" and drive_notice_requested(args) and not self.drive_notice_supported(command):
+                print(DRIVE_DIAGNOSTICS["drive_profile_notice_unsupported"], file=sys.stderr)
+                return 1
             return child(command, key, home, lock=lock, extra=extra).returncode
+
+
+def drive_notice_requested(args):
+    if args[:1] == ["notify-folder"]:
+        return True
+    if args[:1] not in (["deliver"], ["verify-existing"]):
+        return False
+    for arg in args[1:]:
+        if arg == "--":
+            break
+        # argparse accepts unambiguous long-option abbreviations.
+        if arg.startswith("--n") and "--notify".startswith(arg.partition("=")[0]):
+            return True
+    return False
 
 
 def cli(providers, kit, argv):

@@ -498,7 +498,7 @@ class Administration:
             message = "Operación confirmada."
         else:
             profiles = self.providers.account_profiles()
-            message = (profiles.RESEND_VERIFICATION | profiles.CLOUDFLARE_VERIFICATION).get(
+            message = (profiles.RESEND_VERIFICATION | profiles.CLOUDFLARE_VERIFICATION | profiles.DRIVE_DIAGNOSTICS).get(
                 outcome, "La operación falló o el proveedor no confirmó el acceso.")
         self.account_message(name, message)
 

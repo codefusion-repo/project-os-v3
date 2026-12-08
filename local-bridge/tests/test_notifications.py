@@ -287,6 +287,10 @@ import os, sys
 from unittest.mock import Mock, patch
 sys.path.insert(0, {str(package)!r})
 from project_os_bridge import drive_delivery, drive_setup
+if sys.argv[1:3] == ['-I', '-c']:
+    assert sys.argv[3:] == ['from project_os_bridge.drive_delivery import NOTIFICATION_HOME_ENV']
+    assert drive_delivery.NOTIFICATION_HOME_ENV == 'PROJECT_OS_NOTIFICATION_HOME'
+    sys.exit(0)
 assert not {{'CODEX_HOME', 'RESEND_API_KEY'}} & os.environ.keys()
 assert os.environ['PROJECT_OS_NOTIFICATION_HOME'] == {str(service)!r}
 path = drive_setup.credential_path()
