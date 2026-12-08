@@ -156,12 +156,18 @@ class Verifier:
         self.state_dir = state_dir
         self.jwks = jwks if jwks is not None else JWKS(issuer)
 
-    def enabled(self):
+    def access_stamp(self):
         try:
             private_directory(self.state_dir)
-            return private_file(self.state_dir / BROWSER_ACCESS).st_size == 0
-        except (OSError,ValueError):
-            return False
+            info = private_file(self.state_dir / BROWSER_ACCESS)
+            if info.st_size == 0:
+                return info.st_dev, info.st_ino, info.st_ctime_ns
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def enabled(self):
+        return self.access_stamp() is not None
 
     async def verify_token(self, token):
         if not isinstance(token,str) or not 1 <= len(token) <= 16384:

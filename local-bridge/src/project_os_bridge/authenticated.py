@@ -29,7 +29,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from .artifacts import Artifacts
-from .core import Jobs
+from .core import Jobs, SLOT_LIMIT
 from .diagnostics import Diagnostics, Section
 from .github_context import read_context
 from .maintenance import Maintenance, TERMINAL as MAINTENANCE_TERMINAL
@@ -37,7 +37,6 @@ from .methodology import installed_context, installed_receipt
 from .readiness import read_metadata, verify_metadata
 from .security import Audit, RequestGate
 from .worker import reconcile, run_pending
-from .process_owner import identity
 from .workos_auth import SCOPE, load_config, private_directory, private_file
 
 
@@ -145,12 +144,12 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
                 busy = record is not None and maintenance_state not in MAINTENANCE_TERMINAL
             except (OSError, ValueError, KeyError, TypeError):
                 maintenance_state, busy = "state_unreadable", True
-            owner_live = recovering and any(identity(saved["pid"]) == saved for saved in jobs.unconfirmed_owners())
-            scope = ("maintenance" if busy else "dispatcher" if owner_live else
+            slots_lost = recovering >= SLOT_LIMIT
+            scope = ("maintenance" if busy else "dispatcher" if slots_lost else
                      "overlapping_cwds" if recovering else "none_observed")
             return {"status": "ready" if receipt and scope == "none_observed" else "limited",
                     "version": version("project-os-local-bridge"), "receipt": receipt,
-                    "execution_ready": receipt is not None and not busy and not owner_live,
+                    "execution_ready": receipt is not None and not busy and not slots_lost,
                     "execution_scope": scope,
                     "recovery": {"unconfirmed_process_trees": recovering,
                                  "action": "reconcile_job_then_verify_effects" if recovering else None},
@@ -387,9 +386,6 @@ def serve_with_worker(server, jobs, verifier, readiness, *, notify=None):
     stop = threading.Event()
     failed = threading.Event()
 
-    def enabled():
-        return not stop.is_set() and not server.should_exit and verifier.enabled()
-
     def worker():
         try:
             while not server.started:
@@ -405,6 +401,12 @@ def serve_with_worker(server, jobs, verifier, readiness, *, notify=None):
                         raise
                     stop.wait(0.25)
             while not stop.is_set() and not server.should_exit:
+                stamp = verifier.access_stamp()
+
+                def enabled():
+                    return (stamp is not None and not stop.is_set() and not server.should_exit
+                            and verifier.access_stamp() == stamp)
+
                 if notify is None:
                     run_pending(jobs, enabled=enabled)
                 else:
@@ -462,16 +464,18 @@ def main():
             import uvicorn
             server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=8765, access_log=False, **tls))
             from .resend import poll_notifications
+            # Notification I/O must not delay claiming an eligible slot.
+            from concurrent.futures import ThreadPoolExecutor
             last_notification_poll = float("-inf")
+            notice = None
+            with ThreadPoolExecutor(max_workers=1) as notifications:
+                def notify():
+                    nonlocal last_notification_poll, notice
+                    if (notice is None or notice.done()) and time.monotonic() - last_notification_poll >= 2:
+                        last_notification_poll = time.monotonic()
+                        notice = notifications.submit(poll_notifications, jobs)
 
-            def notify():
-                nonlocal last_notification_poll
-                # Avoid rescanning history on every 250ms idle worker iteration.
-                if time.monotonic() - last_notification_poll >= 2:
-                    last_notification_poll = time.monotonic()
-                    poll_notifications(jobs)
-
-            serve_with_worker(server, jobs, verifier, readiness, notify=notify)
+                serve_with_worker(server, jobs, verifier, readiness, notify=notify)
     except (OSError, RuntimeError, ValueError):
         parser.exit(1 if stage == "worker" else 2, f"BRIDGE_STARTUP_FAILURE stage={stage}\n")
 

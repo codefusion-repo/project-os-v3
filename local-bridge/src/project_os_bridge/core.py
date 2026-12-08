@@ -20,6 +20,7 @@ LOG_LIMIT = 256 * 1024
 LOG_TRUNCATED = 1
 LOG_INCOMPLETE = 2
 QUEUE_LIMIT = 32
+SLOT_LIMIT = 7
 # A target revision must declare the same on-disk contract for maintenance.
 PRODUCTION_STATE_SCHEMA = 1
 
@@ -61,6 +62,13 @@ def terminal_input(command, cwd, stdin):
     if not isinstance(cwd, str) or not cwd.startswith("/") or len(cwd) > 4096 or "\0" in cwd:
         raise ValueError("ABSOLUTE_CWD_REQUIRED")
     return {"argv": argv, "mode": mode, "cwd": cwd, "stdin": stdin}
+
+
+def checkout_scope(directory):
+    # A linked worktree has its own .git file. Sibling subdirectories of
+    # the same checkout must not run concurrently.
+    return next((parent for parent in (directory, *directory.parents)
+                 if os.path.lexists(parent / ".git")), directory)
 
 
 class Jobs:
@@ -204,6 +212,15 @@ class Jobs:
         return {"jobs": [self.status(row) for row in rows[:limit]],
                 "next_cursor": rows[limit - 1]["sequence"] if len(rows) > limit else None}
 
+    def monitor(self, actor):
+        with self.transaction(write=False) as conn:
+            rows = conn.execute("""SELECT id AS job_id,cwd,label,state,created_at,started_at,ended_at
+                                  FROM jobs WHERE principal=?""", (actor,)).fetchall()
+            running, unconfirmed = conn.execute("""SELECT count(CASE WHEN state='RUNNING' THEN 1 END),
+                count(CASE WHEN cleanup='unconfirmed' THEN 1 END)
+                FROM jobs WHERE state='RUNNING' OR cleanup='unconfirmed'""").fetchone()
+        return [dict(row, type="terminal") for row in rows], running, unconfirmed
+
     def evidence(self, actor, ident, stream, cursor, limit):
         if not 0 <= cursor <= LOG_LIMIT or not 1 <= limit <= 16384:
             raise ValueError("INVALID_LOG_PAGE")
@@ -250,11 +267,6 @@ class Jobs:
                              "bytes_base64": base64.b64encode(data).decode("ascii")}
         return result
 
-    def unconfirmed_owners(self):
-        with self.transaction(write=False) as conn:
-            return [json.loads(row[0]) for row in conn.execute(
-                "SELECT process FROM jobs WHERE cleanup='unconfirmed' AND process IS NOT NULL")]
-
     def unconfirmed_jobs(self):
         with self.transaction(write=False) as conn:
             return conn.execute("SELECT principal,id FROM jobs WHERE state='INTERRUPTED' "
@@ -293,28 +305,31 @@ class Jobs:
                 self.event(conn, ident, "CANCEL_REQUESTED")
             return self.status(self.owned(conn, actor, ident))
 
-    def claim(self):
+    def claim(self, *, enabled=lambda: True):
         with self.transaction() as conn:
-            rows = conn.execute("SELECT * FROM jobs WHERE state='RUNNING' OR cleanup='unconfirmed'").fetchall()
-            if any(row["state"] == "RUNNING" for row in rows):
+            if not enabled():
                 return None
+            rows = conn.execute("SELECT cwd FROM jobs WHERE state='RUNNING' OR cleanup='unconfirmed'").fetchall()
+            if len(rows) >= SLOT_LIMIT:
+                return None
+            reserved = {checkout_scope(Path(row["cwd"])) for row in rows}
             for job in conn.execute("SELECT * FROM jobs WHERE state='QUEUED' ORDER BY sequence"):
-                directory = Path(job["cwd"])
-                if any(directory == Path(row["cwd"]) or directory in Path(row["cwd"]).parents
-                       or Path(row["cwd"]) in directory.parents for row in rows):
+                directory = checkout_scope(Path(job["cwd"]))
+                if (directory in reserved or any(parent in reserved for parent in directory.parents)
+                        or any(directory in other.parents for other in reserved)):
                     continue
                 conn.execute("UPDATE jobs SET state='RUNNING', started_at=? WHERE id=?", (now(), job["id"]))
                 self.event(conn, job["id"], "RUNNING")
                 return job
             return None
 
-    def attach(self, ident, process, cwd):
+    def attach(self, ident, process, cwd, *, enabled=lambda: True):
         with self.transaction() as conn:
-            row = conn.execute("SELECT state,cancel_requested FROM jobs WHERE id=?", (ident,)).fetchone()
-            if row["state"] != "RUNNING" or row["cancel_requested"]:
+            row = conn.execute("SELECT state,cancel_requested,cwd FROM jobs WHERE id=?", (ident,)).fetchone()
+            if row["state"] != "RUNNING" or row["cancel_requested"] or not enabled() or row["cwd"] != cwd:
                 return False
-            conn.execute("UPDATE jobs SET process=?,cwd=?,cleanup='pending',input=NULL WHERE id=?",
-                         (json.dumps(process), cwd, ident))
+            conn.execute("UPDATE jobs SET process=?,cleanup='pending',input=NULL WHERE id=?",
+                         (json.dumps(process), ident))
             return True
 
     def cancellation_requested(self, ident):
@@ -326,7 +341,7 @@ class Jobs:
             row = conn.execute("SELECT state,cancel_requested FROM jobs WHERE id=?", (ident,)).fetchone()
             if row["state"] != "RUNNING":
                 return
-            if row["cancel_requested"] and cleanup == "not_started" and state != "INTERRUPTED":
+            if row["cancel_requested"] and state in {"SUCCEEDED", "FAILED", "CANCELLED"}:
                 state = "CANCELLED"
             conn.execute("""UPDATE jobs SET state=?, ended_at=?, cleanup=?, input=NULL,
                             exit_code=?, signal=?, error=?, stdout_truncated=?,stderr_truncated=? WHERE id=?""",

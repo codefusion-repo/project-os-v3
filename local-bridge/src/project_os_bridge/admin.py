@@ -9,9 +9,10 @@ import subprocess
 import sys
 
 from .artifacts import Artifacts
-from .core import Jobs, STATES
+from .core import Jobs, SLOT_LIMIT, STATES, date
 from .lifecycle import exclusive_lifecycle, operate, prepared_unit, snapshot, unit_path
-from .maintenance import DiagnosticFailure, FLAG, FLAGS, Maintenance, TERMINAL, maintenance_records, revoke_browser
+from .maintenance import (DiagnosticFailure, FLAG, FLAGS, Maintenance, STATES as MAINTENANCE_STATES,
+                          TERMINAL, maintenance_records, revoke_browser)
 from .methodology import installed_receipt
 from .observability import browser_connection
 from .private_paths import private_directory, private_file
@@ -90,6 +91,10 @@ def withdraw(root, maintenance, *, stopping):
                 finally:
                     cancel_queued(state)
                 observe_stopped(state)
+                if os.path.lexists(state / "jobs.sqlite3"):
+                    jobs = Jobs(state, read_only=True)
+                    if jobs.running() or jobs.recovery_count():
+                        raise RuntimeError("LOCAL_JOB_QUIESCENCE_UNCONFIRMED")
         else:
             lock = maintenance.locked() if os.path.lexists(root / "service") else nullcontext()
             with lock:
@@ -121,6 +126,19 @@ def status(root, verifier, maintenance):
     return result
 
 
+def monitor_snapshot(state, actor, maintenance):
+    jobs, running, unconfirmed = (Jobs(state, read_only=True).monitor(actor)
+                                  if os.path.lexists(state / "jobs.sqlite3") else ([], 0, 0))
+    for record in maintenance_records(maintenance.store):
+        req = record["request"]
+        jobs.append({"job_id": req["id"], "type": "maintenance", "state": record["state"],
+                     "label": req["action"], "cwd": None, "created_at": date(record["updated_at"]),
+                     "started_at": None, "ended_at": None})
+    jobs.sort(key=lambda row: (row["created_at"], row["type"], row["job_id"]), reverse=True)
+    return {"jobs": jobs, "running": running, "unconfirmed": unconfirmed, "slots": SLOT_LIMIT,
+            "states": {"terminal": STATES, "maintenance": sorted(MAINTENANCE_STATES)}}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
@@ -143,6 +161,8 @@ def main():
     monitor.add_argument("--cursor", type=int)
     monitor.add_argument("--state", choices=STATES)
     monitor.add_argument("--job")
+    monitor.add_argument("--maintenance")
+    monitor.add_argument("--snapshot", action="store_true")
     monitor.add_argument("--stream", choices=("stdout", "stderr"))
     monitor.add_argument("--offset", type=int, default=0)
     logs = commands.add_parser("remove-logs")
@@ -202,7 +222,16 @@ def main():
                                         args.wheel, args.run, key, authorize=lambda: None)
         elif action == "jobs":
             state = root / "state"
-            if (state / "jobs.sqlite3").is_file():
+            if args.snapshot:
+                result = monitor_snapshot(state, verifier.subject, maintenance)
+            elif args.maintenance:
+                if len(args.maintenance) != 64 or any(ch not in "0123456789abcdef" for ch in args.maintenance):
+                    raise ValueError("Invalid maintenance ID")
+                record = maintenance.lookup(args.maintenance)
+                if record is None:
+                    raise ValueError("Maintenance record unavailable")
+                result = maintenance.public_status(record)
+            elif os.path.lexists(state / "jobs.sqlite3"):
                 jobs = Jobs(state, read_only=True)
                 result = (jobs.evidence(verifier.subject, args.job, args.stream, args.offset, 8192) if args.job
                           else jobs.list(verifier.subject, {"state": args.state}, args.cursor, 20))
@@ -210,9 +239,6 @@ def main():
                 raise ValueError("Database unavailable")
             else:
                 result = {"jobs": [], "next_cursor": None}
-            if not args.job and not args.cursor:
-                records = sorted(maintenance_records(maintenance.store), key=lambda record: record["updated_at"], reverse=True)
-                result["maintenance"] = [maintenance.public_status(record) for record in records[:10]]
         elif action in {"remove-logs", "remove-artifact", "remove-orphan-artifacts"}:
             if not sys.stdin.isatty() or input("Remove the selected private evidence [yes/N]? ") != "yes":
                 parser.exit(2)

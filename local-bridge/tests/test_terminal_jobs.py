@@ -1,4 +1,5 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from contextlib import contextmanager
 import errno
@@ -46,6 +47,101 @@ class TerminalJobs(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, "Job did not reach the expected condition")
             time.sleep(0.02)
 
+    def test_parallel_capacity_idempotency_and_isolated_results(self):
+        folders = [self.root / f"project-{i}" for i in range(8)]
+        for folder in folders:
+            folder.mkdir()
+        command = "printf ready > started; while [ ! -f release ]; do sleep .03; done; printf output"
+
+        def admit(i):
+            return self.jobs.submit(self.actor, command, str(folders[i]), f"parallel-{i}")["job_id"]
+
+        with ThreadPoolExecutor(max_workers=12) as admissions:
+            ids = list(admissions.map(admit, list(range(7)) * 2))
+        self.assertEqual(ids[:7], ids[7:])
+        eighth = self.jobs.submit(self.actor, "printf failure >&2; exit 9", str(folders[7]), "eighth")["job_id"]
+        active = threading.Event()
+        active.set()
+        with ThreadPoolExecutor(max_workers=1) as coordinator:
+            worker = coordinator.submit(run_pending, self.jobs, enabled=active.is_set)
+            try:
+                self.await_condition(lambda: all((folder / "started").is_file() for folder in folders[:7]))
+                self.assertEqual({row["id"] for row in self.jobs.running()}, set(ids[:7]))
+                self.assertEqual(self.status(eighth)["state"], "QUEUED")
+                cancelled = self.jobs.submit(self.actor, "false", str(folders[7]), "queued-cancel")["job_id"]
+                self.assertEqual(self.jobs.cancel(self.actor, cancelled)["state"], "CANCELLED")
+                self.jobs.cancel(self.actor, ids[0])
+                self.await_condition(lambda: self.status(eighth)["terminal"])
+                self.assertEqual(self.status(ids[0])["state"], "CANCELLED")
+                self.assertEqual(self.status(eighth)["exit_code"], 9)
+                self.assertEqual(self.jobs.evidence(self.actor, eighth, "stderr", 0, 20)["log"]["text"], "failure")
+                self.assertTrue(all(self.status(ident)["state"] == "RUNNING" for ident in ids[1:7]))
+                for folder in folders[1:7]:
+                    (folder / "release").touch()
+                worker.result(timeout=8)
+                for ident in ids[1:7]:
+                    evidence = self.jobs.evidence(self.actor, ident, "stdout", 0, 20)
+                    self.assertEqual((evidence["state"], evidence["log"]["text"]), ("SUCCEEDED", "output"))
+                    self.assertGreater(evidence["duration_seconds"], 0)
+                self.assertEqual(len(self.jobs.list(self.actor, {}, None, 50)["jobs"]), 9)
+                with self.assertRaisesRegex(ValueError, "JOB_NOT_FOUND"):
+                    self.jobs.evidence("user_other", eighth, "stderr", 0, 20)
+            finally:
+                active.clear()
+
+    def test_queue_limit_includes_running_and_keeps_idempotent_retries(self):
+        first = self.submit(["true"], "queue-first")
+        self.assertEqual(self.jobs.claim()["id"], first)
+        for index in range(31):
+            self.submit(["true"], f"queued-{index}")
+        with self.assertRaisesRegex(ValueError, "QUEUE_FULL"):
+            self.submit(["true"], "overflow")
+        self.assertEqual(self.submit(["true"], "queue-first"), first)
+        self.jobs.finish(first, "SUCCEEDED", cleanup="confirmed")
+        self.assertEqual(self.status(self.submit(["true"], "overflow"))["state"], "QUEUED")
+
+    def test_claim_skips_overlap_and_reserves_unconfirmed_capacity(self):
+        child = self.cwd / "child"
+        child.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(child, target_is_directory=True)
+        lost = self.submit("true", "lost")
+        self.jobs.claim()
+        self.jobs.attach(lost, identity(os.getpid()), str(self.cwd))
+        self.jobs.finish(lost, "INTERRUPTED", cleanup="unconfirmed")
+        blocked = self.jobs.submit(self.actor, "true", str(alias), "alias")["job_id"]
+        parent = self.jobs.submit(self.actor, "true", str(self.root), "parent")["job_id"]
+        independent = []
+        for i in range(7):
+            folder = self.root / f"independent-{i}"
+            folder.mkdir()
+            independent.append(self.jobs.submit(self.actor, "true", str(folder), f"independent-{i}")["job_id"])
+        for ident in independent[:6]:
+            self.assertEqual(self.jobs.claim()["id"], ident)
+        self.assertIsNone(self.jobs.claim())
+        self.assertEqual(self.status(independent[-1])["state"], "QUEUED")
+        self.assertEqual(self.status(blocked)["cwd"], str(child))
+        self.jobs.finish(independent[0], "SUCCEEDED", cleanup="confirmed")
+        self.assertEqual(self.jobs.claim()["id"], independent[-1])
+        self.assertEqual(self.status(parent)["state"], "QUEUED")
+
+    def test_same_checkout_subdirectories_exclude_but_linked_worktree_can_run(self):
+        subprocess.run(["git", "init", "-q", str(self.cwd)], check=True)
+        git = ["git", "-C", str(self.cwd), "-c", "user.name=Fixture",
+               "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=/dev/null"]
+        subprocess.run([*git, "commit", "--allow-empty", "-qm", "fixture"], check=True)
+        linked = self.root / "linked"
+        subprocess.run([*git, "worktree", "add", "--detach", "-q", str(linked)], check=True)
+        left, right = self.cwd / "left", self.cwd / "right"
+        left.mkdir()
+        right.mkdir()
+        ids = [self.jobs.submit(self.actor, ["true"], str(path), f"checkout-{i}")["job_id"]
+               for i, path in enumerate((left, right, linked))]
+        self.assertEqual(self.jobs.claim()["id"], ids[0])
+        self.assertEqual(self.jobs.claim()["id"], ids[2])
+        self.assertIsNone(self.jobs.claim())
+        self.assertEqual(self.status(ids[1])["state"], "QUEUED")
+
     def test_exit_signal_pagination_and_git_independent_command(self):
         ident = self.submit([sys.executable, "-c", "import sys; sys.stdout.write('x'*300000); sys.exit(7)"], "one")
         signalled = self.submit("kill -TERM $$", "two")
@@ -85,26 +181,70 @@ class TerminalJobs(unittest.TestCase):
             thread.join(10)
         self.assertFalse(thread.is_alive())
 
-    def test_worker_loss_reconciles_without_replaying_effect(self):
-        ident = self.submit("echo launched >> count; sleep 60", "one")
+    def test_worker_loss_reconciles_multiple_owners_without_replaying_effect(self):
+        folders = [self.cwd, self.root / "second"]
+        folders[1].mkdir()
+        ids = [self.jobs.submit(self.actor, "echo launched >> count; sleep 60", str(folder),
+                                f"restart-{i}")["job_id"] for i, folder in enumerate(folders)]
         code = ("from pathlib import Path; import sys; from project_os_bridge.core import Jobs; "
                 "from project_os_bridge.worker import run_pending; "
                 "run_pending(Jobs(Path(sys.argv[1])), enabled=lambda: True)")
         worker = subprocess.Popen([sys.executable, "-c", code, str(self.root)], stdin=subprocess.DEVNULL)
         try:
-            self.await_condition(lambda: (self.cwd / "count").is_file())
+            self.await_condition(lambda: all((folder / "count").is_file() for folder in folders))
             worker.kill()
             worker.wait(timeout=5)
             run_pending(self.jobs, enabled=lambda: True)
-            self.assertEqual(self.status(ident)["state"], "INTERRUPTED")
-            self.await_condition(lambda: reconcile(self.jobs, self.actor, ident)["cleanup"] == "confirmed")
-            self.assertEqual(reconcile(self.jobs, self.actor, ident)["effects"], "verification_required")
+            for ident, folder in zip(ids, folders):
+                self.assertEqual(self.status(ident)["state"], "INTERRUPTED")
+                self.await_condition(lambda: reconcile(self.jobs, self.actor, ident)["cleanup"] == "confirmed")
+                self.assertEqual(reconcile(self.jobs, self.actor, ident)["effects"], "verification_required")
+                self.assertEqual((folder / "count").read_text(), "launched\n")
             run_pending(self.jobs, enabled=lambda: True)
-            self.assertEqual((self.cwd / "count").read_text(), "launched\n")
         finally:
             if worker.poll() is None:
                 worker.kill()
                 worker.wait(timeout=5)
+
+    def test_reconnect_does_not_restore_previous_execution_generation(self):
+        from project_os_bridge.admin import marker, withdraw
+        from project_os_bridge.authenticated import serve_with_worker
+        from project_os_bridge.workos_auth import BROWSER_ACCESS, Verifier
+
+        instance = self.root / "instance"
+        state = instance / "state"
+        state.mkdir(parents=True, mode=0o700)
+        instance.chmod(0o700)
+        jobs = Jobs(state)
+        verifier = Verifier("https://fixture.authkit.app", "https://api.openai.com/v1/mcp/tunnel_fixture",
+                            self.actor, state)
+        marker(state, BROWSER_ACCESS, True)
+        folders = [self.cwd, self.root / "another"]
+        folders[1].mkdir()
+        ids = [jobs.submit(self.actor, "touch running; sleep 60", str(folder), f"generation-{i}")["job_id"]
+               for i, folder in enumerate(folders)]
+        queued = jobs.submit(self.actor, "touch unintended", str(self.cwd), "queued")["job_id"]
+
+        test = self
+
+        class Server:
+            started = should_exit = False
+
+            def run(self):
+                self.started = True
+                test.await_condition(lambda: all((folder / "running").is_file() for folder in folders))
+                result = withdraw(instance, Maintenance(instance, test.root), stopping=False)
+                test.assertTrue(result["browser_revoked"])
+                marker(state, BROWSER_ACCESS, True)
+                test.await_condition(lambda: all(jobs.get(test.actor, ident)["terminal"] for ident in ids))
+                self.should_exit = True
+
+        serve_with_worker(Server(), jobs, verifier, readiness=lambda: None)
+        for ident in ids:
+            self.assertEqual((jobs.get(self.actor, ident)["state"], jobs.get(self.actor, ident)["cleanup"]),
+                             ("INTERRUPTED", "confirmed"))
+        self.assertEqual(jobs.get(self.actor, queued)["state"], "CANCELLED")
+        self.assertFalse((self.cwd / "unintended").exists())
 
     def test_artifact_tamper_or_delivery_failure_preserves_job_result(self):
         ident = self.submit("printf hello > artifact", "one")
