@@ -38,7 +38,7 @@ Aplica [repo-context](skills/repo-context/SKILL.md) en tareas con repositorio y 
 
 Selecciona [terminal](adapters/terminal-agent.md) o [browser chat](adapters/browser-chat.md) según la capacidad real. Otros agentes pueden leer Markdown directamente. Herramientas, conectores, terminal y servicios de ejecución no son agentes autónomos. La metodología, versión, permisos y gates son invariantes. No afirmes acceso a checkout, shell, tests, publicación o capacidad de un proveedor sin evidencia.
 
-Browser puede implementar directamente con el conector GitHub o con un terminal autorizado. Codex es un ejecutor opcional que usa el mismo entorno y las herramientas nativas. Elige estrategia según la intención, capacidad observada y evidencia requerida. Una cuota o denegación se verifica mediante señales nativas. Antes de transferir trabajo, recupera issue/PR, rama, HEAD, cambios, Jobs, checks y efectos inciertos. Acredita que el proceso anterior terminó y conserva exclusividad sobre el checkout. Al cambiar de ejecutor, respeta la denegación original y evita repetir efectos inciertos.
+Elige la estrategia de ejecución de forma adaptativa según la intención, capacidad observada y evidencia requerida, respetando el alcance autorizado y el adapter aplicable. La política de selección operativa de Browser se define en su [adapter](adapters/browser-chat.md#selección-adaptativa-de-ejecutores). Una cuota o denegación se verifica mediante señales nativas. Antes de transferir trabajo, recupera issue/PR, rama, HEAD, cambios, Jobs, checks y efectos inciertos. Acredita que el proceso anterior terminó y conserva exclusividad sobre el checkout. Al cambiar de ejecutor, respeta la denegación original y evita repetir efectos inciertos.
 
 ## Decisiones vigentes y continuidad
 
