@@ -20,7 +20,7 @@ Combina vías si aportan valor; evita delegación innecesaria, cambios duplicado
 
 ### Invocación de Codex en WSL dedicado
 
-En WSL dedicado verificado, con identidad y alcance autorizados, usa acceso nativo del usuario Linux sin imponer `workspace-write` ni aprobación por comando autorizado. Aplica [modelo/esfuerzo explícitos y verificación efectiva](../PROJECT_OS.md#metodología-común-y-continuidad-de-ejecución). Ejemplo (define MODEL y EFFORT):
+En WSL dedicado verificado, usa el mismo runner con acceso nativo del usuario Linux, identidad y alcance autorizados, sin `workspace-write` ni aprobación por comando. MODEL/EFFORT explícitos, no `none` por omisión; verifica encabezado efectivo. [Regla común](../PROJECT_OS.md#metodología-común-y-continuidad-de-ejecución):
 
 ```sh
 codex --ask-for-approval never exec --sandbox danger-full-access --color never --model "$MODEL" -c "model_reasoning_effort=\"$EFFORT\"" "$PROMPT"
