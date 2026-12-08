@@ -71,6 +71,11 @@ def checkout_scope(directory):
                  if os.path.lexists(parent / ".git")), directory)
 
 
+def overlaps(directory, reserved):
+    return (directory in reserved or any(parent in reserved for parent in directory.parents)
+            or any(directory in other.parents for other in reserved))
+
+
 class Jobs:
     def __init__(self, root: Path, *, read_only=False):
         private_directory(root)
@@ -148,8 +153,13 @@ class Jobs:
                                         - datetime.fromisoformat(start)).total_seconds() if start else None)
         return result
 
-    def submit(self, actor, command, cwd, request_key, stdin=None, label=None, *, authorize=lambda: None):
+    def submit(self, actor, command, cwd, request_key, stdin=None, label=None, *, create_cwd=False,
+               authorize=lambda: None):
         payload = terminal_input(command, cwd, stdin)
+        if type(create_cwd) is not bool:
+            raise ValueError("INVALID_CREATE_CWD")
+        if create_cwd:
+            payload["create_cwd"] = True
         if not KEY.fullmatch(request_key):
             raise ValueError("INVALID_REQUEST_KEY")
         if label is not None and (not label.strip() or len(label) > 80 or not label.isprintable()):
@@ -166,9 +176,27 @@ class Jobs:
             if conn.execute("SELECT count(*) FROM jobs WHERE state IN ('QUEUED','RUNNING')").fetchone()[0] >= QUEUE_LIMIT:
                 raise ValueError("QUEUE_FULL")
             try:
-                directory = Path(cwd).resolve(strict=True)
-                if not directory.is_dir() or not os.access(directory, os.X_OK):
-                    raise ValueError("CWD_UNAVAILABLE")
+                if create_cwd:
+                    # Resolve the existing parent, never follow an entry at the new leaf.
+                    path = Path(cwd)
+                    leaf = cwd.rstrip("/").rsplit("/", 1)[-1]
+                    if leaf.casefold() in {"", ".", "..", ".git"} or ".." in path.parts:
+                        raise ValueError("CWD_UNAVAILABLE")
+                    parent = path.parent.resolve(strict=True)
+                    directory = parent / path.name
+                    if not parent.is_dir() or not os.access(parent, os.X_OK):
+                        raise ValueError("CWD_UNAVAILABLE")
+                    if os.path.lexists(directory):
+                        raise ValueError("CWD_ALREADY_EXISTS")
+                    if checkout_scope(directory) != directory:
+                        raise ValueError("CWD_INSIDE_CHECKOUT")
+                    info = parent.stat()
+                    # This is dispatch metadata, not part of the client's idempotency digest.
+                    payload["cwd_parent_identity"] = [info.st_dev, info.st_ino]
+                else:
+                    directory = Path(cwd).resolve(strict=True)
+                    if not directory.is_dir() or not os.access(directory, os.X_OK):
+                        raise ValueError("CWD_UNAVAILABLE")
             except (OSError, RuntimeError):
                 raise ValueError("CWD_UNAVAILABLE") from None
             ident = uuid.uuid4().hex
@@ -216,10 +244,15 @@ class Jobs:
         with self.transaction(write=False) as conn:
             rows = conn.execute("""SELECT id AS job_id,cwd,label,state,created_at,started_at,ended_at
                                   FROM jobs WHERE principal=?""", (actor,)).fetchall()
-            running, unconfirmed = conn.execute("""SELECT count(CASE WHEN state='RUNNING' THEN 1 END),
-                count(CASE WHEN cleanup='unconfirmed' THEN 1 END)
-                FROM jobs WHERE state='RUNNING' OR cleanup='unconfirmed'""").fetchone()
-        return [dict(row, type="terminal") for row in rows], running, unconfirmed
+            reservations = self.reservations(conn)
+            scopes = self.reservation_scopes(reservations)
+            running = sum(row["state"] == "RUNNING" for row in reservations)
+            unconfirmed = sum(row["cleanup"] == "unconfirmed" for row in reservations)
+            jobs = [dict(row, type="terminal") for row in rows]
+            for job in jobs:
+                if job["state"] == "QUEUED" and overlaps(checkout_scope(Path(job["cwd"])), scopes):
+                    job["cwd_overlap"] = True
+        return jobs, running, unconfirmed
 
     def evidence(self, actor, ident, stream, cursor, limit):
         if not 0 <= cursor <= LOG_LIMIT or not 1 <= limit <= 16384:
@@ -305,23 +338,53 @@ class Jobs:
                 self.event(conn, ident, "CANCEL_REQUESTED")
             return self.status(self.owned(conn, actor, ident))
 
+    @staticmethod
+    def reservations(conn):
+        return conn.execute("SELECT cwd,state,cleanup FROM jobs WHERE state='RUNNING' OR cleanup='unconfirmed'").fetchall()
+
+    @staticmethod
+    def reservation_scopes(rows):
+        return {checkout_scope(Path(row["cwd"])) for row in rows}
+
     def claim(self, *, enabled=lambda: True):
         with self.transaction() as conn:
             if not enabled():
                 return None
-            rows = conn.execute("SELECT cwd FROM jobs WHERE state='RUNNING' OR cleanup='unconfirmed'").fetchall()
+            rows = self.reservations(conn)
             if len(rows) >= SLOT_LIMIT:
                 return None
-            reserved = {checkout_scope(Path(row["cwd"])) for row in rows}
+            reserved = self.reservation_scopes(rows)
             for job in conn.execute("SELECT * FROM jobs WHERE state='QUEUED' ORDER BY sequence"):
                 directory = checkout_scope(Path(job["cwd"]))
-                if (directory in reserved or any(parent in reserved for parent in directory.parents)
-                        or any(directory in other.parents for other in reserved)):
+                if overlaps(directory, reserved):
                     continue
                 conn.execute("UPDATE jobs SET state='RUNNING', started_at=? WHERE id=?", (now(), job["id"]))
                 self.event(conn, job["id"], "RUNNING")
                 return job
             return None
+
+    def prepare_cwd(self, ident, directory, parent_identity, *, enabled):
+        # Serialize mkdir with cancel and claim. The reservation is already durable.
+        with self.transaction() as conn:
+            row = conn.execute("SELECT state,cancel_requested,cwd FROM jobs WHERE id=?", (ident,)).fetchone()
+            if row["state"] != "RUNNING" or row["cancel_requested"] or not enabled():
+                return None
+            if row["cwd"] != str(directory):
+                raise ValueError("CWD_UNAVAILABLE")
+            parent = os.open(directory.parent, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                info = os.fstat(parent)
+                if ([info.st_dev, info.st_ino] != parent_identity
+                        or os.readlink(f"/proc/self/fd/{parent}") != str(directory.parent)):
+                    raise ValueError("CWD_UNAVAILABLE")
+                if os.path.lexists(directory):
+                    raise ValueError("CWD_ALREADY_EXISTS")
+                if checkout_scope(directory) != directory:
+                    raise ValueError("CWD_INSIDE_CHECKOUT")
+                os.mkdir(directory.name, mode=0o700, dir_fd=parent)
+                return os.stat(directory.name, dir_fd=parent, follow_symlinks=False)
+            finally:
+                os.close(parent)
 
     def attach(self, ident, process, cwd, *, enabled=lambda: True):
         with self.transaction() as conn:

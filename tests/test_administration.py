@@ -745,9 +745,9 @@ class ProductionAdministration(unittest.TestCase):
         admin = tui.Administration(selector, providers, ui=ui)
         admin.instance = ROOT  # Only existence is probed. No real config or state is read.
         admin.project_entries = Mock(return_value=[])
-        job = {"job_id": "a" * 32, "type": "terminal", "state": "SUCCEEDED", "label": "Fixture",
+        job = {"job_id": "a" * 32, "type": "terminal", "state": "QUEUED", "label": "Fixture", "cwd_overlap": True,
                "cwd": "/synthetic/folder", "created_at": "2026-12-08T00:00:00+00:00", "started_at": None}
-        page = {"jobs": [job], "slots": 7, "running": 0, "unconfirmed": 0, "states": {"terminal": ["SUCCEEDED"], "maintenance": []}}
+        page = {"jobs": [job], "slots": 7, "running": 0, "unconfirmed": 1, "states": {"terminal": ["QUEUED"], "maintenance": []}}
         providers.bridge_query.side_effect = [page, job]
         selections = iter([(job["type"], job["job_id"]), "details", "back", "back"])
 
@@ -755,7 +755,9 @@ class ProductionAdministration(unittest.TestCase):
             choice = next(selections)
             if kwargs.get("live") and isinstance(choice, tuple):
                 descriptions, options = asyncio.run(kwargs["live"](lambda: None))
-                self.assertIn("Ocupación 0/7", descriptions[0])
+                self.assertIn("Ocupación 1/7", descriptions[0])
+                self.assertIn("Slots libres 6", descriptions[0])
+                self.assertIn("QUEUED (cwd solapado)", dict(options)[choice])
                 self.assertIn("Fixture · /synthetic/folder", dict(options)[choice])
             return choice
 

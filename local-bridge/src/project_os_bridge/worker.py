@@ -6,13 +6,14 @@ import json
 import os
 from pathlib import Path
 import selectors
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 
-from .core import LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, SLOT_LIMIT, now
+from .core import LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, SLOT_LIMIT, checkout_scope, now
 from .lifecycle import UNIT
 from .private_paths import private_directory, private_file
 from .process_owner import identity
@@ -191,6 +192,19 @@ def dispatch(jobs, job, enabled):
             env["PROJECT_OS_JOB_EVIDENCE"] = str(path)
             for key in ("INVOCATION_ID", "CONTROL_PLANE_API_KEY", "CONTROL_PLANE_TUNNEL_ID"):
                 env.pop(key, None)
+            directory = Path(job["cwd"])
+            created = None
+            if payload.get("create_cwd"):
+                try:
+                    created = jobs.prepare_cwd(ident, directory, payload["cwd_parent_identity"], enabled=enabled)
+                except ValueError as exc:
+                    jobs.finish(ident, "FAILED", cleanup="not_started", error=str(exc))
+                    return
+                if created is None:
+                    active = enabled()
+                    jobs.finish(ident, "CANCELLED" if active else "INTERRUPTED", cleanup="not_started",
+                                error=None if active else "SERVICE_STOPPED_OR_REVOKED")
+                    return
             owner = subprocess.Popen(
                 [sys.executable, "-I", str(Path(__file__).with_name("process_owner.py")),
                  str(control), str(result_path), *payload["argv"]],
@@ -204,7 +218,17 @@ def dispatch(jobs, job, enabled):
             effective_cwd = os.readlink(f"/proc/{owner.pid}/cwd") if process is not None else None
             if process is not None and enabled():
                 record_boundary(path / "boundary.json", owner.pid)
-            if (process is not None and jobs.attach(ident, process, effective_cwd, enabled=enabled)
+            cwd_matches = True
+            if created is not None and effective_cwd == str(directory):
+                try:
+                    cwd_matches = (stat.S_ISDIR(created.st_mode)
+                                   and os.path.samestat(created, os.stat(f"/proc/{owner.pid}/cwd"))
+                                   and os.path.samestat(created, directory.lstat())
+                                   and not os.path.lexists(directory / ".git")
+                                   and checkout_scope(directory) == directory)
+                except OSError:
+                    cwd_matches = False
+            if (cwd_matches and process is not None and jobs.attach(ident, process, effective_cwd, enabled=enabled)
                     and enabled() and not jobs.cancellation_requested(ident)):
                 try:
                     os.write(start, b"1")

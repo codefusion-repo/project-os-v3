@@ -49,16 +49,18 @@ class TerminalJobs(unittest.TestCase):
 
     def test_parallel_capacity_idempotency_and_isolated_results(self):
         folders = [self.root / f"project-{i}" for i in range(8)]
-        for folder in folders:
+        for folder in folders[2:]:
             folder.mkdir()
         command = "printf ready > started; while [ ! -f release ]; do sleep .03; done; printf output"
 
         def admit(i):
-            return self.jobs.submit(self.actor, command, str(folders[i]), f"parallel-{i}")["job_id"]
+            return self.jobs.submit(self.actor, command, str(folders[i]), f"parallel-{i}",
+                                    create_cwd=i < 2)["job_id"]
 
         with ThreadPoolExecutor(max_workers=12) as admissions:
             ids = list(admissions.map(admit, list(range(7)) * 2))
         self.assertEqual(ids[:7], ids[7:])
+        self.assertFalse(any(folder.exists() for folder in folders[:2]))
         eighth = self.jobs.submit(self.actor, "printf failure >&2; exit 9", str(folders[7]), "eighth")["job_id"]
         active = threading.Event()
         active.set()
@@ -83,11 +85,131 @@ class TerminalJobs(unittest.TestCase):
                     evidence = self.jobs.evidence(self.actor, ident, "stdout", 0, 20)
                     self.assertEqual((evidence["state"], evidence["log"]["text"]), ("SUCCEEDED", "output"))
                     self.assertGreater(evidence["duration_seconds"], 0)
+                started = [self.status(ident)["started_at"] for ident in ids[:7]]
+                ended = [self.status(ident)["ended_at"] for ident in ids[:7]]
+                self.assertLess(max(started), min(ended))
                 self.assertEqual(len(self.jobs.list(self.actor, {}, None, 50)["jobs"]), 9)
                 with self.assertRaisesRegex(ValueError, "JOB_NOT_FOUND"):
                     self.jobs.evidence("user_other", eighth, "stderr", 0, 20)
             finally:
                 active.clear()
+
+    def test_initialization_serializes_alias_parent_and_checkout_after_git_init(self):
+        target = self.root / "new"
+        alias = self.root / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        init = "git init -q && mkdir child && touch started; while [ ! -f release ]; do sleep .03; done"
+        first = self.jobs.submit(self.actor, init, str(alias / "new"), "init", create_cwd=True)
+        same = self.jobs.submit(self.actor, "touch unexpected", str(target), "same",
+                                create_cwd=True)["job_id"]
+        parent = self.jobs.submit(self.actor, "true", str(self.root), "parent")["job_id"]
+        # A later eligible Job clones a fixture into its own empty cwd.
+        subprocess.run(["git", "init", "-q", str(self.cwd)], check=True)
+        clone = self.root / "new-clone"
+        clone_id = self.jobs.submit(self.actor, ["git", "clone", "-q", str(self.cwd), "."],
+                                    str(clone), "clone", create_cwd=True)["job_id"]
+        self.assertEqual(first["cwd"], str(target))
+        active = threading.Event()
+        active.set()
+        with ThreadPoolExecutor(max_workers=1) as coordinator:
+            worker = coordinator.submit(run_pending, Jobs(self.root), enabled=active.is_set)
+            try:
+                self.await_condition(lambda: (target / "started").is_file()
+                                     and self.status(clone_id)["terminal"])
+                self.assertTrue((clone / ".git").is_dir())
+                self.assertEqual(self.status(clone_id)["state"], "SUCCEEDED")
+                self.assertEqual(self.status(first["job_id"])["state"], "RUNNING")
+                child = self.jobs.submit(self.actor, "true", str(target / "child"), "child")["job_id"]
+                rows, running, unconfirmed = self.jobs.monitor(self.actor)
+                self.assertEqual((running, unconfirmed), (1, 0))
+                waiting = {row["job_id"] for row in rows if row.get("cwd_overlap")}
+                self.assertEqual(waiting, {same, parent, child})
+                for ident in waiting:
+                    self.assertEqual(self.status(ident)["state"], "QUEUED")
+                with self.assertRaisesRegex(ValueError, "CWD_INSIDE_CHECKOUT"):
+                    self.jobs.submit(self.actor, "true", str(target / "missing"), "nested", create_cwd=True)
+                (target / "release").touch()
+                worker.result(timeout=8)
+            finally:
+                active.clear()
+        self.assertEqual(self.status(same)["error"], "CWD_ALREADY_EXISTS")
+        self.assertFalse((target / "unexpected").exists())
+        self.assertEqual(self.status(child)["state"], "SUCCEEDED")
+        self.assertEqual(self.status(parent)["state"], "SUCCEEDED")
+        retry = self.jobs.submit(self.actor, init, str(alias / "new"), "init", create_cwd=True)
+        self.assertEqual((retry["job_id"], retry["reused"]), (first["job_id"], True))
+        with self.assertRaisesRegex(ValueError, "REQUEST_KEY_CONFLICT"):
+            self.jobs.submit(self.actor, init, str(alias / "new"), "init")
+
+    def test_initialization_rejects_changed_paths_and_cancel_before_creation(self):
+        def submit(path, key, create=True):
+            return self.jobs.submit(self.actor, "touch unexpected", str(path), key, create_cwd=create)["job_id"]
+
+        target = self.root / "new"
+        with self.assertRaisesRegex(ValueError, "CWD_UNAVAILABLE"):
+            submit(target, "legacy", False)
+        with self.assertRaisesRegex(ValueError, "CWD_UNAVAILABLE"):
+            submit(target / "child", "no-parent")
+        with self.assertRaisesRegex(ValueError, "CWD_UNAVAILABLE"):
+            submit(self.root / ".git", "marker")
+        cancelled = submit(target, "cancelled")
+        self.jobs.cancel(self.actor, cancelled)
+        before_start = submit(target, "before-start")
+        claimed = self.jobs.claim()
+        self.jobs.cancel(self.actor, before_start)
+        dispatcher.dispatch(self.jobs, claimed, lambda: True)
+        self.assertEqual(self.status(before_start)["state"], "CANCELLED")
+        self.assertFalse(target.exists())
+
+        rebound = self.root / "rebound"
+        rebound.mkdir()
+        replaced_parent = submit(rebound / "new", "replaced-parent")
+        rebound.rename(self.root / "old-parent")
+        rebound.mkdir()
+
+        became_checkout = self.root / "became-checkout"
+        became_checkout.mkdir()
+        late_checkout = submit(became_checkout / "new", "late-checkout")
+        subprocess.run(["git", "init", "-q", str(became_checkout)], check=True)
+
+        symlink_job = submit(target, "symlink")
+        target.symlink_to(self.cwd, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "CWD_ALREADY_EXISTS"):
+            submit(target, "existing-symlink")
+        run_pending(self.jobs, enabled=lambda: True)
+        self.assertEqual(self.status(symlink_job)["error"], "CWD_ALREADY_EXISTS")
+        self.assertEqual(self.status(replaced_parent)["error"], "CWD_UNAVAILABLE")
+        self.assertEqual(self.status(late_checkout)["error"], "CWD_INSIDE_CHECKOUT")
+        self.assertFalse((rebound / "new").exists())
+        self.assertFalse((became_checkout / "new").exists())
+        self.assertFalse((self.cwd / "unexpected").exists())
+
+    def test_initialization_failure_keeps_directory_and_releases_slot(self):
+        target = self.root / "new"
+        command = "touch partial; exit 13"
+        first = self.jobs.submit(self.actor, command, str(target), "failure", create_cwd=True)["job_id"]
+        later = self.jobs.submit(self.actor, "true", str(self.root), "after-failure")["job_id"]
+        run_pending(self.jobs, enabled=lambda: True)
+        self.assertEqual((self.status(first)["exit_code"], self.status(first)["cleanup"]),
+                         (13, "confirmed"))
+        self.assertTrue((target / "partial").is_file())
+        self.assertEqual(self.status(later)["state"], "SUCCEEDED")
+
+    def test_initialization_rejects_replaced_cwd_before_owner_start(self):
+        target = self.root / "new"
+        ident = self.jobs.submit(self.actor, "touch unexpected", str(target), "replace",
+                                 create_cwd=True)["job_id"]
+
+        def replace(*_):
+            target.rename(self.root / "moved")
+            target.mkdir()
+
+        with patch.object(dispatcher, "record_boundary", side_effect=replace):
+            run_pending(self.jobs, enabled=lambda: True)
+        self.assertEqual((self.status(ident)["error"], self.status(ident)["cleanup"]),
+                         ("OWNER_OR_CWD_CHANGED_BEFORE_START", "not_started"))
+        self.assertFalse((target / "unexpected").exists())
+        self.assertFalse((self.root / "moved" / "unexpected").exists())
 
     def test_queue_limit_includes_running_and_keeps_idempotent_retries(self):
         first = self.submit(["true"], "queue-first")
@@ -183,9 +305,8 @@ class TerminalJobs(unittest.TestCase):
 
     def test_worker_loss_reconciles_multiple_owners_without_replaying_effect(self):
         folders = [self.cwd, self.root / "second"]
-        folders[1].mkdir()
         ids = [self.jobs.submit(self.actor, "echo launched >> count; sleep 60", str(folder),
-                                f"restart-{i}")["job_id"] for i, folder in enumerate(folders)]
+                                f"restart-{i}", create_cwd=i == 1)["job_id"] for i, folder in enumerate(folders)]
         code = ("from pathlib import Path; import sys; from project_os_bridge.core import Jobs; "
                 "from project_os_bridge.worker import run_pending; "
                 "run_pending(Jobs(Path(sys.argv[1])), enabled=lambda: True)")
