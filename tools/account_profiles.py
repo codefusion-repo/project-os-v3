@@ -92,14 +92,47 @@ RESEND_VERIFICATION = {
 }
 
 
+def netlify_has_session(home):
+    # Netlify 27.23.0 dev-utils fills missing top-level config keys from
+    # ~/.netlify/config.json, then selects users.<userId>.auth.token.
+    def read(path):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        if not isinstance(data, dict):
+            raise ValueError("Expected a Netlify config object")
+        return data
+
+    try:
+        legacy = read(home / ".netlify/config.json")
+    except (OSError, ValueError):
+        legacy = {}
+    try:
+        config = {**legacy, **read(home / ".config/netlify/config.json")}
+        user = config["userId"]
+        if not isinstance(user, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", user):
+            return False
+        token = config["users"][user]["auth"]["token"]
+        return isinstance(token, str) and bool(token)
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
 def child(command, key, home, *, setup=False, capture=False, extra=None):
     env = process_env(key, home)
+    if key == "netlify" and not setup and not netlify_has_session(home):
+        message = "NETLIFY_PROFILE_SESSION_REQUIRED: reconecta el perfil en Integraciones."
+        if not capture:
+            print(message, file=sys.stderr)
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr=message)
     if key == "github" and not setup:
         env["GH_PROMPT_DISABLED"] = "1"
     if key == "github" and command[0] == "git":
         # Keep Git's author, repo config and remotes. Reset all inherited helpers
         # before adding gh for the GitHub HTTPS credential context.
         env["HOME"] = str(Path.home())
+        env.pop("XDG_CONFIG_HOME")
         for name in ("XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
                      "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE"):
             if name in os.environ:
@@ -211,6 +244,10 @@ def _install_cloud(key, providers, ui, target, lock):
                     raise FileExistsError(target)
                 candidate.rename(target)
             else:
+                if key == "oci":
+                    binaries = target / "cli-bin"
+                    binaries.mkdir(mode=0o700)
+                    (binaries / tool).symlink_to("../bin/oci")
                 marker.unlink()
         return True
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, KeyboardInterrupt):

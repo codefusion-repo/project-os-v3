@@ -220,6 +220,10 @@ def configure(path, client_path=None, *, import_home=None):
         raise PermissionError("DRIVE_UNPRIVILEGED_OWNER_REQUIRED")
     if any(os.path.lexists(p / ".git") for p in (path.parent, *path.parents)):
         raise PermissionError("DRIVE_STATE_OUTSIDE_GIT_REQUIRED")
+    if client_path is not None and not path.parent.exists():
+        if not path.is_absolute() or path.parent.resolve() != path.parent:
+            raise ValueError("Canonical absolute directory required")
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     private_directory(path.parent)
     fd = os.open(path.parent / ".setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:

@@ -106,7 +106,7 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' "$body"
         paths = env["PATH"].split(os.pathsep)
         self.assertTrue(all(os.path.isabs(p) for p in paths))
         self.assertEqual(paths[-1], str(Path(sys.prefix) / "bin"))
-        for directory in ("aws/bin", "oci/bin", "gcloud/bin", "flutter/bin", "jdk/bin", "android/cmdline-tools/latest/bin", "android/platform-tools", "gradle/bin"):
+        for directory in ("aws/bin", "oci/cli-bin", "gcloud/bin", "flutter/bin", "jdk/bin", "android/cmdline-tools/latest/bin", "android/platform-tools", "gradle/bin"):
             self.assertIn(str(managed / directory), paths)
         self.assertEqual(env["JAVA_HOME"], str(managed / "jdk"))
         self.assertEqual(env["ANDROID_HOME"], str(managed / "android"))
@@ -120,6 +120,12 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' "$body"
         self.executable(managed / "npm/bin/codex", '#!/usr/bin/env node\n')
         for executable in ("aws/bin/aws", "oci/bin/oci", "gcloud/bin/gcloud"):
             self.executable(managed / executable, "#!/bin/sh\nprintf 'fixture cloud CLI\\n'\n")
+        (managed / "oci/cli-bin").mkdir()
+        (managed / "oci/cli-bin/oci").symlink_to("../bin/oci")
+        for executable in ("python", "python3", "pip"):
+            self.executable(managed / "oci/bin" / executable, "#!/bin/sh\nexit 99\n")
+            if executable != "python3":
+                self.executable(native / executable, "#!/bin/sh\nexit 0\n")
         cwd = root / "workspace"
         cwd.mkdir()
         self.executable(cwd / "gh", "#!/bin/sh\nexit 99\n")
@@ -129,7 +135,7 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' "$body"
             self.assertTrue(result["issues"][1]["complete"])
             self.assertEqual(result["issues"][2]["issue"]["error"], "GH_FORBIDDEN")
             jobs = Jobs(root / "state")
-            ident = jobs.submit("user_fixture", 'npm --version && vercel && codex && owner-tool && python3 && '
+            ident = jobs.submit("user_fixture", 'npm --version && vercel && codex && owner-tool && python && python3 && pip && '
                                 'test -z "$CONTROL_PLANE_API_KEY$CONTROL_PLANE_TUNNEL_ID" && '
                                 'gh api repos/owner/repo/issues/1 && aws && oci && gcloud', str(cwd), "native-tools")["job_id"]
             run_pending(jobs, enabled=lambda: True)

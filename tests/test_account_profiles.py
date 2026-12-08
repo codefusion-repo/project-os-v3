@@ -5,7 +5,9 @@ import io
 import json
 from pathlib import Path
 import os
+import pty
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -236,6 +238,102 @@ class AccountProfiles(unittest.TestCase):
             child.assert_not_called()
             self.assertEqual(self.registry.invoke("oci", oci, ["os", "ns", "get"]), 0)
             self.assertEqual(self.registry.invoke("netlify", netlify, ["status"]), 0)
+
+    def test_netlify_missing_selected_token_blocks_implicit_oauth_on_tty(self):
+        with patch.object(accounts, "child", side_effect=self.native):
+            profile = self.connect("netlify")
+        with self.registry.open("netlify", profile) as path:
+            generation, _, _, _ = self.registry.read(path)
+        binary = self.home / "netlify"
+        binary.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, sys\n"
+            "assert os.isatty(0) and os.isatty(1) and 'CI' not in os.environ\n"
+            "assert os.environ['NETLIFY_USE_LEGACY_AUTH_STORAGE'] == '1'\n"
+            "assert 'NETLIFY_AUTH_TOKEN' not in os.environ\n"
+            "home = pathlib.Path.home()\n"
+            "store = {}\n"
+            "for path in (home / '.netlify/config.json', home / '.config/netlify/config.json'):\n"
+            "    if path.is_file():\n"
+            "        store.update(json.loads(path.read_text()))\n"
+            "token = store['users'][store['userId']]['auth'].get('token')\n"
+            "(home / 'invoked').touch()\n"
+            "assert token, 'would start interactive OAuth'\n"
+            "assert sys.argv[1:] == ['deploy', '--site', 'fixture-site']\n"
+        )
+        binary.chmod(0o700)
+        store = generation / ".config/netlify/config.json"
+        store.parent.mkdir(parents=True, mode=0o700)
+        data = {"userId": "selected", "users": {"selected": {"auth": {}},
+                                                "other": {"auth": {"token": SECRET}}}}
+        store.touch(mode=0o600)
+        store.write_text(json.dumps(data))
+        legacy = generation / ".netlify/config.json"
+        legacy.parent.mkdir(mode=0o700)
+        legacy.touch(mode=0o600)
+        legacy.write_text(json.dumps({"userId": "other", "users": data["users"]}))
+        command = [sys.executable, str(ROOT / "tools/select.py"), "accounts", "run",
+                   "netlify", profile, "deploy", "--site", "fixture-site"]
+        master, terminal = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, terminal)
+        env = {"HOME": str(self.home), "PATH": str(self.home) + ":/usr/bin:/bin",
+               "NETLIFY_AUTH_TOKEN": SECRET}
+
+        def run():
+            return subprocess.run(command, env=env, stdin=terminal, stdout=terminal,
+                                  stderr=terminal, timeout=10).returncode
+
+        self.assertEqual(run(), 1)
+        self.assertTrue(select.select([master], [], [], 5)[0])
+        self.assertIn(b"NETLIFY_PROFILE_SESSION_REQUIRED", os.read(master, 4096))
+        self.assertFalse((generation / "invoked").exists())
+        data["users"]["selected"]["auth"]["token"] = SECRET
+        store.write_text(json.dumps(data))
+        self.assertEqual(run(), 0)
+        self.assertTrue((generation / "invoked").is_file())
+        (generation / "invoked").unlink()
+        store.unlink()
+        self.assertEqual(run(), 0)
+        self.assertTrue((generation / "invoked").is_file())
+
+    def test_aws_v1_offers_v2_only_in_free_managed_destination(self):
+        native = self.home / "bin"
+        native.mkdir()
+        external = native / "aws"
+        original = '#!/bin/sh\nprintf "aws-cli/1.42.0 fixture\\n"\n'
+        external.write_text(original)
+        external.chmod(0o700)
+        target = setup.provider_directory() / "aws"
+        admin = tui.Administration(selector, setup, ui=self.ui)
+
+        def install(key, providers, ui):
+            self.assertEqual(key, "aws")
+            binary = target / "bin/aws"
+            binary.parent.mkdir(parents=True)
+            binary.write_text('#!/bin/sh\nprintf "aws-cli/2.0.0 fixture\\n"\n')
+            binary.chmod(0o700)
+            return True
+
+        for free in (True, False):
+            with self.subTest(free=free), patch.dict(os.environ, {"PATH": str(native) + ":/usr/bin:/bin"}):
+                marker = target / "owner-data"
+                if not free:
+                    shutil.rmtree(target)
+                    target.mkdir()
+                    marker.write_text("keep")
+                self.ui.menu.side_effect = ["configure", "back"]
+                with patch.object(accounts, "install_cloud", side_effect=install) as action, \
+                        patch.object(accounts.Profiles, "configure", return_value=True) as configure, \
+                        patch.object(setup, "probe", wraps=setup.probe) as probe:
+                    admin.account_menu(accounts, "aws")
+                self.assertEqual(action.call_count, int(free))
+                self.assertEqual(configure.call_count, int(free))
+                # One probe per menu render, plus a probe after PATH changes.
+                self.assertEqual(probe.call_count, 3 if free else 2)
+                self.assertEqual(external.read_text(), original)
+                if not free:
+                    self.assertEqual(marker.read_text(), "keep")
 
     def test_permissions_and_lock_do_not_touch_original_session(self):
         with patch.object(accounts, "child", side_effect=self.native):
@@ -523,10 +621,15 @@ else:
         wrong = '!f() { printf "username=wrong\\npassword=wrong\\n"; }; f'
         git("config", "--global", "credential.https://github.com.helper", wrong)
         git("config", "--local", "credential.https://github.com/owner.helper", wrong)
-        git("config", "--global", "user.name", "Fixture Local Author")
+        xdg_config = self.home / ".config/git/config"
+        xdg_config.parent.mkdir(parents=True, exist_ok=True)
+        git("config", "--file", str(xdg_config), "user.name", "Fixture XDG Default")
+        explicit_config = self.home / "custom-config/git/config"
+        explicit_config.parent.mkdir(parents=True)
+        git("config", "--file", str(explicit_config), "user.name", "Fixture XDG Explicit")
         git("config", "--local", "user.email", "fixture@example.invalid")
         git("remote", "add", "origin", "https://github.com/owner/repo.git")
-        paths = [self.home / ".gitconfig", workspace / ".git/config"]
+        paths = [self.home / ".gitconfig", workspace / ".git/config", xdg_config, explicit_config]
         before = [path.read_bytes() for path in paths]
 
         def run(profile, *args, input=None):
@@ -537,11 +640,14 @@ else:
         request = "url=https://github.com/owner/repo.git\n\n"
         self.assertIn("password=wrong", subprocess.check_output(["git", "credential", "fill"],
                       env=environment, cwd=workspace, text=True, input=request))
-        for profile, marker in ((first, "fixture-one"), (second, "fixture-two")):
+        for profile, marker, author in ((first, "fixture-one", "Fixture XDG Default"),
+                                        (second, "fixture-two", "Fixture XDG Explicit")):
+            if profile == second:
+                environment["XDG_CONFIG_HOME"] = str(explicit_config.parents[1])
             response = run(profile, "credential", "fill", input=request)
             self.assertEqual(response.returncode, 0, response.stderr)
             self.assertIn("password=" + marker, response.stdout)
-            self.assertIn("Fixture Local Author <fixture@example.invalid>", run(profile, "var", "GIT_AUTHOR_IDENT").stdout)
+            self.assertIn(f"{author} <fixture@example.invalid>", run(profile, "var", "GIT_AUTHOR_IDENT").stdout)
             self.assertEqual(run(profile, "remote", "get-url", "origin").stdout.strip(),
                              "https://github.com/owner/repo.git")
         (config / "fixture").unlink()
@@ -601,6 +707,10 @@ with patch.object(accounts, "download", side_effect=pause), patch.object(account
                         return result(output="fixture version")
                     if key == "oci" and command[1:3] == ["-m", "venv"]:
                         (target / "bin").mkdir()
+                        for name in ("python", "python3", "pip"):
+                            binary = target / "bin" / name
+                            binary.write_text("#!/bin/sh\nexit 99\n")
+                            binary.chmod(0o700)
                     elif key == "gcloud":
                         self.assertEqual(command[:2], ["tar", "-xzf"])
                         (Path(command[-1]) / "google-cloud-sdk").mkdir()
@@ -613,6 +723,9 @@ with patch.object(accounts, "download", side_effect=pause), patch.object(account
                         (target / "bin/aws").symlink_to(binary)
                     else:
                         self.assertEqual(command[-2:], ["install", "oci-cli==3.97.1"])
+                        binary = target / "bin/oci"
+                        binary.write_text(f"#!{target / 'bin/python'}\n")
+                        binary.chmod(0o700)
                     return result()
 
                 digest = accounts.hashlib.sha256(b"cloud-archive-fixture").hexdigest()
@@ -623,6 +736,24 @@ with patch.object(accounts, "download", side_effect=pause), patch.object(account
                     self.assertTrue(accounts.install_cloud(key, setup, self.ui))
                     self.assertFalse(accounts.install_cloud(key, setup, self.ui))
                 self.assertTrue(target.is_dir())
+                if key == "oci":
+                    self.assertEqual(list((target / "cli-bin").iterdir()), [target / "cli-bin/oci"])
+                    self.assertEqual((target / "cli-bin/oci").resolve(), target / "bin/oci")
+                    self.assertFalse((target / accounts.INSTALL_MARKER).exists())
+                    native = self.home / "native-bin"
+                    native.mkdir()
+                    for name in ("python", "python3", "pip"):
+                        executable = native / name
+                        executable.write_text("#!/bin/sh\nexit 0\n")
+                        executable.chmod(0o700)
+                    with patch.dict(os.environ, {"HOME": str(self.home), "PATH": f"{native}:/usr/bin:/bin"}, clear=True):
+                        resolved = subprocess.check_output(
+                            ["bash", "-c", 'source "$1/tools/native-path.sh" "$1" "$2"; command -v oci python python3 pip',
+                             "fixture", str(ROOT), str(native)], text=True).splitlines()
+                        expected = [str(target / "cli-bin/oci"), *[str(native / name) for name in ("python", "python3", "pip")]]
+                        self.assertEqual(resolved, expected)
+                        setup.activate_native_paths(ROOT)
+                        self.assertEqual([shutil.which(name) for name in ("oci", "python", "python3", "pip")], expected)
 
     def test_cloud_installer_failure_and_cancellation_use_private_destinations(self):
         external = setup.provider_directory() / "aws"

@@ -249,6 +249,8 @@ def native_detect(provider, *, run=probe, which=shutil.which):
     if not which(tool):
         return "Ausente"
     code, output = run([tool, provider.get("version", "--version")])
+    if code == 0 and tool == "aws" and output.strip().startswith("aws-cli/1."):
+        return "AWS CLI v1"
     compatible = code == 0 and (tool != "aws" or output.strip().startswith("aws-cli/2."))
     return "Instalado" if compatible else "Incompatible"
 
@@ -816,7 +818,7 @@ def activate_native_paths(kit=None):
             os.environ.pop(variable, None)
 
 
-MANAGED_TOOL_PATHS = ("aws/bin", "oci/bin", "gcloud/bin", "node/bin", "npm/bin", "supabase", "flutter/bin", "jdk/bin",
+MANAGED_TOOL_PATHS = ("aws/bin", "oci/cli-bin", "gcloud/bin", "node/bin", "npm/bin", "supabase", "flutter/bin", "jdk/bin",
                       "android/cmdline-tools/latest/bin", "android/platform-tools", "gradle/bin")
 TOOLCHAIN_ENV = (("JAVA_HOME", "jdk", "bin/javac"),
                  ("ANDROID_HOME", "android", "cmdline-tools/latest/bin/sdkmanager"),
@@ -1182,8 +1184,9 @@ def github_https_ready(run, which):
     return rc == 0 and len(values) == 2 and values[0] == "" and values[1] in expected
 
 
-def prepare_native_tool(name, provider, ui, *, run, launch, which):
-    status = native_detect(provider, run=run, which=which)
+def prepare_native_tool(name, provider, ui, *, run, launch, which, status=None):
+    if status is None:
+        status = native_detect(provider, run=run, which=which)
     ui.show(name, [status])
     if status == "Ausente":
         command = provider.get("install")

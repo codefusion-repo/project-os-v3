@@ -430,7 +430,8 @@ class Administration:
                 options.append(("service", "PAT en Infisical — Administrar referencia existente"))
             guidance = list(self.providers.PROVIDER_GUIDANCE[name])
             if provider:
-                guidance.insert(0, state_row("Herramienta", self.providers.native_detect(provider)))
+                status = self.providers.native_detect(provider, run=self.providers.probe)
+                guidance.insert(0, state_row("Herramienta", status))
             choice = self.ui.menu(name, options + [("back", "Volver")], focus=focus, descriptions=guidance)
             if choice in (None, "back"):
                 return
@@ -446,16 +447,20 @@ class Administration:
                         self.native(name)
                 elif choice == "configure":
                     if provider:
-                        if key in accounts.CLOUD_DOCS and (
-                                self.providers.native_detect(provider) == "Ausente"
-                                or (self.providers.provider_directory() / key / accounts.INSTALL_MARKER).is_file()):
-                            installed = accounts.install_cloud(key, self.providers, self.ui)
-                            if not installed:
-                                self.account_result(name, installed)
-                                continue
-                            self.providers.activate_native_paths(self.root)
+                        if key in accounts.CLOUD_DOCS:
+                            target = self.providers.provider_directory() / key
+                            if (status == "Ausente"
+                                    or (status == "AWS CLI v1" and not os.path.lexists(target))
+                                    or (target / accounts.INSTALL_MARKER).is_file()):
+                                installed = accounts.install_cloud(key, self.providers, self.ui)
+                                if not installed:
+                                    self.account_result(name, installed)
+                                    continue
+                                self.providers.activate_native_paths(self.root)
+                                status = None
                         if not self.providers.prepare_native_tool(name if key != "github" else native, provider,
-                                self.ui, run=self.providers.probe, launch=self.providers.execute, which=shutil.which):
+                                self.ui, run=self.providers.probe, launch=self.providers.execute, which=shutil.which,
+                                status=status):
                             continue
                     self.account_result(name, registry.configure(key, self.ui))
                 else:
