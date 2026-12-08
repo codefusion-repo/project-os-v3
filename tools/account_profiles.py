@@ -595,12 +595,15 @@ class Profiles:
 
     def read(self, path):
         fd = os.open(path / "current.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
+        try:
+            info = os.fstat(fd)
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                     or info.st_mode & 0o077 or info.st_nlink != 1):
                 raise PermissionError("PROFILE_METADATA_UNSAFE")
-            data = json.loads(stream.read(4096))
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                data = json.loads(stream.read(4096))
+        finally:
+            os.close(fd)
         generation = path / checked_id(data["generation"])
         if not self.providers.owned_directory(generation, private=True):
             raise PermissionError("PROFILE_GENERATION_UNSAFE")
@@ -614,15 +617,16 @@ class Profiles:
         profiles = []
         if directory:
             for path in sorted(directory.iterdir()):
-                if ID.fullmatch(path.name) and os.path.lexists(path / "current.json"):
+                if ID.fullmatch(path.name) and self.providers.owned_directory(path, private=True):
                     try:
-                        if not self.providers.owned_directory(path, private=True):
-                            raise PermissionError("PROFILE_DIRECTORY_UNSAFE")
                         _, identity, _, label = self.read(path)
-                        display = identity if identities else " · ".join(filter(None, (label, show_identity(identity)))) or None
+                        display = identity if identities else " · ".join(filter(None, (label, show_identity(identity))))
                         profiles.append((path.name, display))
                     except (OSError, ValueError, KeyError, TypeError):
-                        profiles.append((path.name, None))
+                        # Listing observes a snapshot without locking other profiles.
+                        # Actions reopen the selected directory under the appropriate lock.
+                        if self.providers.owned_directory(path, private=True):
+                            profiles.append((path.name, None))
         return profiles
 
     def command(self, key, args, *, admin=False):
@@ -876,18 +880,43 @@ class Profiles:
         if label is None:
             return None
         with self.open(key, profile, edit=True) as path:
-            home, identity, method, _ = self.read(path)
+            home, identity, method, previous_label = self.read(path)
             if key == "cloudflare":
                 token, _ = read_cloudflare_token(home, method)
                 if token and token in label:
                     return False
-            self.write(path, home, identity, method, label)
+            if label != previous_label:
+                try:
+                    self.write(path, home, identity, method, label)
+                except (KeyboardInterrupt, OSError):
+                    if self.read(path) != (home, identity, method, label):
+                        raise
         return True
 
     def disconnect(self, key, profile):
         with self.open(key, profile, edit=True) as path:
-            self.read(path)
-            shutil.rmtree(path)
+            pointer = path / "current.json"
+            try:
+                # Invalidate dispatch before touching any generation. A missing
+                # or malformed pointer must not prevent explicit local removal.
+                try:
+                    pointer.unlink(missing_ok=True)
+                except IsADirectoryError:
+                    shutil.rmtree(pointer)
+                shutil.rmtree(path)
+                return True
+            except (KeyboardInterrupt, OSError) as exc:
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    return True
+                if isinstance(exc, KeyboardInterrupt):
+                    try:
+                        if not stat.S_ISDIR(pointer.lstat().st_mode):
+                            return None
+                    except FileNotFoundError:
+                        pass
+                return False
 
     def verification(self, key, home, expected, method):
         ok, identity, diagnostic = self.verify(key, home, method)
@@ -982,7 +1011,8 @@ def cli(providers, kit, argv):
         if args.action == "list":
             for key in [args.provider] if args.provider else ACCOUNTS:
                 for profile, identity in profiles.list(key):
-                    print(f"{key}\t{profile}\t{identity or 'identidad no publicada por la CLI'}")
+                    display = "Perfil incompleto" if identity is None else identity or "identidad no publicada por la CLI"
+                    print(f"{key}\t{profile}\t{display}")
             return 0
         return profiles.invoke(args.provider, args.profile, args.command)
     except BlockingIOError:

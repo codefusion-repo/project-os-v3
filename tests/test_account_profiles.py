@@ -187,6 +187,174 @@ class AccountProfiles(unittest.TestCase):
         for generation in (active, previous):
             self.assertEqual((generation / "test-credential").read_text(), SECRET)
 
+    def test_sigint_at_profile_retirement_and_tui_retry(self):
+        admin = tui.Administration(selector, setup, ui=self.ui)
+        unlink, rmdir = Path.unlink, os.rmdir
+        with patch.object(accounts, "child", side_effect=self.native):
+            other = self.connect("github")
+        directory = self.registry.directory("github")
+        other_metadata = (directory / other / "current.json").read_bytes()
+        other_home, *_ = self.registry.read(directory / other)
+
+        for boundary in ("before_unlink", "after_unlink", "after_generation", "after_profile"):
+            with self.subTest(boundary=boundary):
+                with patch.object(accounts, "child", side_effect=self.native):
+                    profile = self.connect("github")
+                path = directory / profile
+                active, *_ = self.registry.read(path)
+                pointer = path / "current.json"
+
+                def unlink_pointer(target, **kwargs):
+                    if target == pointer and boundary == "before_unlink":
+                        os.kill(os.getpid(), signal.SIGINT)
+                    unlink(target, **kwargs)
+                    if target == pointer and boundary == "after_unlink":
+                        self.assertTrue(active.is_dir())
+                        self.assertIsNone(dict(self.registry.list("github"))[profile])
+                        with self.assertRaises(BlockingIOError):
+                            self.registry.invoke("github", profile, ["--verify"])
+                        os.kill(os.getpid(), signal.SIGINT)
+
+                def remove_dir(target, **kwargs):
+                    rmdir(target, **kwargs)
+                    if ((boundary == "after_generation" and target == active.name)
+                            or (boundary == "after_profile" and target == path)):
+                        self.assertFalse(pointer.exists())
+                        os.kill(os.getpid(), signal.SIGINT)
+
+                self.ui.menu.side_effect = [profile, "disconnect", "back"]
+                with (patch.object(setup, "native_detect", return_value="Instalado"),
+                      patch.object(Path, "unlink", autospec=True, side_effect=unlink_pointer),
+                      patch.object(os, "rmdir", side_effect=remove_dir)):
+                    admin.account_menu(accounts, "github")
+
+                if boundary == "before_unlink":
+                    self.ui.command_result.assert_called_with("Git y GitHub", ["Operación cancelada."])
+                    self.assertEqual(self.registry.read(path)[0], active)
+                elif boundary == "after_profile":
+                    self.ui.command_result.assert_called_with("Git y GitHub", ["Perfil retirado localmente."])
+                    self.assertNotIn(profile, dict(self.registry.list("github")))
+                else:
+                    self.assertIn("Retirada local incompleta", self.ui.command_result.call_args.args[1][0])
+                    self.assertIsNone(dict(self.registry.list("github"))[profile])
+                    with redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(accounts.cli(setup, ROOT, ["list", "github"]), 0)
+                    self.assertIn(f"{profile}\tPerfil incompleto", output.getvalue())
+                    with patch.object(accounts, "child") as native:
+                        for action in (lambda: self.registry.invoke("github", profile, ["--verify"]),
+                                       lambda: self.registry.configure("github", self.ui, profile),
+                                       lambda: self.registry.rename("github", profile, self.ui),
+                                       lambda: self.registry.check("github", profile)):
+                            with self.assertRaises(FileNotFoundError):
+                                action()
+                        native.assert_not_called()
+
+                if boundary != "after_profile":
+                    self.ui.menu.reset_mock()
+                    self.ui.menu.side_effect = [profile, "disconnect", "back"]
+                    with patch.object(setup, "native_detect", return_value="Instalado"):
+                        admin.account_menu(accounts, "github")
+                    if boundary != "before_unlink":
+                        self.assertEqual([row[0] for row in self.ui.menu.call_args_list[1].args[1]],
+                                         ["disconnect", "back"])
+                    self.ui.command_result.assert_called_with("Git y GitHub", ["Perfil retirado localmente."])
+                    self.assertFalse(path.exists())
+                self.assertEqual((directory / other / "current.json").read_bytes(), other_metadata)
+                self.assertEqual((other_home / "test-credential").read_text(), SECRET)
+
+    def test_disconnect_recovers_unpublished_and_invalid_metadata(self):
+        key = "github"
+        directory = self.registry.directory(key, create=True)
+        profile = "a" * 32
+        path = directory / profile
+        mkdir = Path.mkdir
+
+        def interrupt_after_mkdir(target, *args, **kwargs):
+            mkdir(target, *args, **kwargs)
+            if target == path:
+                os.kill(os.getpid(), signal.SIGINT)
+
+        with (patch.object(accounts.uuid, "uuid4", return_value=Mock(hex=profile)),
+              patch.object(Path, "mkdir", autospec=True, side_effect=interrupt_after_mkdir)):
+            with self.assertRaises(KeyboardInterrupt):
+                self.registry.configure(key, self.ui)
+        self.assertEqual(self.registry.list(key), [(profile, None)])
+        self.assertTrue(self.registry.disconnect(key, profile))
+
+        external = self.home / "external"
+        external.mkdir(mode=0o700)
+        sentinel = external / "fixture"
+        sentinel.write_text(SECRET)
+        path.symlink_to(external)
+        self.assertEqual(self.registry.list(key), [])
+        with self.assertRaises(OSError):
+            self.registry.disconnect(key, profile)
+        path.unlink()
+        path.mkdir(mode=0o755)
+        with self.assertRaises(PermissionError):
+            self.registry.disconnect(key, profile)
+        path.chmod(0o700)
+        pointer = path / "current.json"
+        pointer.symlink_to(sentinel)
+        (path / "generation").symlink_to(external)
+        with self.registry.open(key, profile):
+            with self.assertRaises(BlockingIOError):
+                self.registry.disconnect(key, profile)
+        self.assertEqual(self.registry.list(key), [(profile, None)])
+        with patch.object(Path, "unlink", side_effect=PermissionError), patch.object(shutil, "rmtree") as remove:
+            self.assertIs(self.registry.disconnect(key, profile), False)
+            remove.assert_not_called()
+        self.assertTrue(pointer.is_symlink())
+        with patch.object(shutil, "rmtree", side_effect=PermissionError):
+            self.assertIs(self.registry.disconnect(key, profile), False)
+        self.assertFalse(os.path.lexists(pointer))
+        self.assertEqual(self.registry.list(key), [(profile, None)])
+        self.assertTrue(self.registry.disconnect(key, profile))
+        self.assertEqual(sentinel.read_text(), SECRET)
+
+        for kind in ("missing_generation", "malformed", "directory"):
+            with self.subTest(kind=kind):
+                path.mkdir(mode=0o700)
+                if kind == "directory":
+                    pointer.mkdir(mode=0o700)
+                else:
+                    pointer.touch(mode=0o600)
+                    pointer.write_text('{"generation":"missing"}' if kind == "missing_generation" else "{")
+                self.assertEqual(self.registry.list(key), [(profile, None)])
+                self.assertTrue(self.registry.disconnect(key, profile))
+
+    def test_rename_reconciles_sigint_and_write_error_at_publication(self):
+        with patch.object(accounts, "child", side_effect=self.native):
+            profile = self.connect("github")
+        path = self.registry.directory("github") / profile
+        active, identity, method, _ = self.registry.read(path)
+        replace = os.replace
+        for error in (KeyboardInterrupt, OSError):
+            for published in (False, True):
+                with self.subTest(error=error, published=published):
+                    previous = self.registry.read(path)
+                    label = error.__name__
+                    self.ui.entry.return_value = label
+
+                    def fail(source, target):
+                        with self.assertRaises(BlockingIOError):
+                            self.registry.check("github", profile)
+                        if published:
+                            replace(source, target)
+                        if error is KeyboardInterrupt:
+                            os.kill(os.getpid(), signal.SIGINT)
+                        raise error
+
+                    with patch.object(os, "replace", side_effect=fail):
+                        if published:
+                            self.assertTrue(self.registry.rename("github", profile, self.ui))
+                        else:
+                            with self.assertRaises(error):
+                                self.registry.rename("github", profile, self.ui)
+                    self.assertEqual(self.registry.read(path),
+                                     (active, identity, method, label) if published else previous)
+                    self.assertEqual(set(path.iterdir()), {active, path / "current.json"})
+
     def test_explicit_selection_and_two_concurrent_processes(self):
         with patch.object(accounts, "child", side_effect=self.native):
             first, second = (self.connect("github") for _ in range(2))

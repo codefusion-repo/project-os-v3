@@ -420,7 +420,8 @@ class Administration:
                 self.ui.show(name, ["El directorio de perfiles no es seguro o no está disponible."])
                 return
             options = [("configure", "Configurar — Conectar una cuenta")]
-            options.extend((profile, clean(identity or "Cuenta") + " · " + profile[:8])
+            options.extend((profile, clean("Perfil incompleto" if identity is None else identity or "Cuenta")
+                            + " · " + profile[:8])
                            for profile, identity in entries)
             if key == "github":
                 options.append(("author", "Editar autor Git — Identidad de los commits"))
@@ -474,7 +475,7 @@ class Administration:
                             continue
                     self.account_result(name, registry.configure(key, self.ui))
                 else:
-                    self.account_actions(registry, name, key, choice)
+                    self.account_actions(registry, name, key, choice, incomplete=dict(entries)[choice] is None)
             except BlockingIOError:
                 self.account_message(name, "Perfil o instalación en uso. Intenta nuevamente cuando termine la operación.")
             except (TimeoutError, subprocess.TimeoutExpired):
@@ -501,14 +502,16 @@ class Administration:
                 outcome, "La operación falló o el proveedor no confirmó el acceso.")
         self.account_message(name, message)
 
-    def account_actions(self, registry, name, key, profile):
+    def account_actions(self, registry, name, key, profile, *, incomplete=False):
+        options = [] if incomplete else [
+            ("verify", "Verificar — Consultar la sesión del perfil"),
+            ("repair", "Reconectar — Autenticar nuevamente este perfil"),
+            ("label", "Editar etiqueta local — Distinguir credenciales"),
+        ]
+        options.extend([("disconnect", "Desconectar — Retirar este perfil local"), ("back", "Volver")])
         while True:
-            choice = self.ui.menu(name, [
-                ("verify", "Verificar — Consultar la sesión del perfil"),
-                ("repair", "Reconectar — Autenticar nuevamente este perfil"),
-                ("label", "Editar etiqueta local — Distinguir credenciales"),
-                ("disconnect", "Desconectar — Retirar este perfil local"), ("back", "Volver")],
-                descriptions=["Perfil: " + profile])
+            choice = self.ui.menu(name, options, descriptions=[
+                ("Perfil incompleto: " if incomplete else "Perfil: ") + profile])
             if choice in (None, "back"):
                 return
             if choice == "verify":
@@ -518,10 +521,18 @@ class Administration:
                 self.account_result(name, registry.configure(key, self.ui, profile))
             elif choice == "label":
                 self.account_result(name, registry.rename(key, profile, self.ui))
-            elif self.ui.confirm("Desconectar " + name, [
-                    "Elimina la sesión local de este perfil. La revocación remota se gestiona con el proveedor."]):
-                registry.disconnect(key, profile)
-                self.account_result(name, True)
+            elif choice == "disconnect":
+                if not self.ui.confirm("Desconectar " + name, [
+                        "Elimina la sesión local de este perfil. La revocación remota se gestiona con el proveedor."]):
+                    self.account_result(name, None)
+                    continue
+                outcome = registry.disconnect(key, profile)
+                if outcome is False:
+                    self.account_message(name, "Retirada local incompleta. Vuelve a seleccionar Desconectar para reintentar.")
+                elif outcome is True:
+                    self.account_message(name, "Perfil retirado localmente.")
+                else:
+                    self.account_result(name, None)
                 return
 
     def toolchains_quiescent(self):

@@ -75,7 +75,9 @@ Resend: Verificar distingue consulta permitida, consulta restringida (incluido H
 
 En **Integraciones → proveedor → Configurar** conecta una credencial mediante el flujo local del proveedor. El alta verifica identidad o acceso según lo que expone la herramienta. La TUI pide una etiqueta local desde el primer perfil si la identidad queda sin confirmar. También la pide para otra credencial del mismo titular. En la fila del perfil puedes editar la etiqueta para indicar el uso o alcance esperado, por ejemplo `lectura` o `publicación`. La etiqueta es descriptiva y los permisos efectivos se consultan en el proveedor.
 
-Reconectar comprueba la identidad antes de reemplazar la sesión. Si difiere, deja la anterior intacta y permite conectar la nueva credencial por separado desde **Configurar**. Si el proveedor carece de identidad verificable, confirma explícitamente el reemplazo del perfil por su etiqueta. También se conserva la sesión anterior si cancelas o falla la verificación. Desconectar elimina la sesión local del perfil. La revocación remota se gestiona en el proveedor.
+Reconectar comprueba la identidad antes de reemplazar la sesión. Si difiere, deja la anterior intacta y permite conectar la nueva credencial por separado desde **Configurar**. Si el proveedor carece de identidad verificable, confirma explícitamente el reemplazo del perfil por su etiqueta. Si cancelas antes de publicar la nueva sesión o falla la verificación, se conserva la sesión anterior.
+
+**Desconectar** requiere confirmación y desactiva el perfil antes de borrar su sesión local. Si quedan restos de una retirada o de un alta interrumpida, el inventario muestra **Perfil incompleto**. Ese perfil no admite uso ni reconexión. Vuelve a seleccionarlo en Integraciones y confirma **Desconectar** para eliminar los restos. La revocación remota se gestiona en el proveedor.
 
 Tras actualizar, reabre la TUI y conecta desde **Integraciones → proveedor → Configurar** solo las cuentas que se usarán con `accounts run`. Los perfiles nuevos comienzan vacíos. Las sesiones nativas previas permanecen en su ubicación y no se incorporan al inventario de perfiles.
 
