@@ -71,7 +71,7 @@ class Providers(unittest.TestCase):
                 setup.drive_import_directory(home)
 
     def test_existing_sessions_are_reused_in_common_flow(self):
-        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Cloudflare", "Firebase", "Infisical"):
+        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Firebase", "Infisical"):
             provider = setup.NATIVE[name]
             ui = RecordingUI()
             if name == "Infisical":
@@ -96,11 +96,13 @@ class Providers(unittest.TestCase):
                 self.assertEqual((provider["tool"], provider["package"], provider["node_min"]),
                                  (tool, package, minimum))
                 self.assertEqual(setup.native_detect(provider, which=lambda _: None), "Ausente")
-                if name == "Netlify":
-                    self.assertFalse({"verify", "login", "logout"} & provider.keys())
+                if name == "Cloudflare":
+                    self.assertFalse({"login", "logout", "verify"} & provider.keys())
                 else:
-                    self.assertEqual(provider["verify"], {"Cloudflare": ("wrangler", "whoami", "--json"),
-                        "Firebase": ("firebase", "projects:list", "--non-interactive")}[name])
+                    self.assertEqual(provider["verify"], {
+                        "Netlify": ("netlify", "api", "getCurrentUser"),
+                        "Firebase": ("firebase", "projects:list", "--non-interactive"),
+                    }[name])
                     self.assertFalse(setup.native_verify(name, provider, RecordingUI(), root=ROOT,
                                                          run=lambda _: (1, "private output")))
         for name, version in (("Cloudflare", "v22.11.0"), ("Netlify", "v22.12.0"), ("Firebase", "v18.20.0")):
@@ -109,8 +111,9 @@ class Providers(unittest.TestCase):
                     lambda args: (0, version), Mock(side_effect=AssertionError("No package install")),
                     lambda _: "/fixture/bin"))
                 install.assert_called_once()
-        for tool, override in (("wrangler", "CLOUDFLARE_API_TOKEN"), ("netlify", "NETLIFY_AUTH_TOKEN"),
-                               ("firebase", "FIREBASE_TOKEN")):
+        for tool, override in (("netlify", "NETLIFY_AUTH_TOKEN"), ("firebase", "FIREBASE_TOKEN"),
+                               ("codex", "CODEX_API_KEY"), ("supabase", "SUPABASE_ACCESS_TOKEN"),
+                               ("vercel", "VERCEL_TOKEN")):
             with patch.dict(os.environ, {override: "fixture", "PATH": "/fixture"}):
                 environment = setup.native_environment([tool, "--version"])
                 self.assertNotIn(override, environment)
@@ -185,12 +188,42 @@ class Providers(unittest.TestCase):
         admin = tui.Administration(selector, setup, ui=ui)
         with patch.object(setup, "native_detect", return_value="Instalado"), \
                 patch.object(setup, "netlify_status", return_value="Identidad verificada") as verify:
-            admin.native("Netlify")
+            admin.netlify_pat()
         verify.assert_called_once_with()
         ui.command_result.assert_called_once_with("PAT en Infisical", ["Identidad verificada"])
         self.assertEqual([key for key, _ in ui.menu.call_args.args[1]],
                          ["verify", "repair", "disconnect", "back"])
-        self.assertFalse(any("OAuth" in row for row in ui.menu.call_args.kwargs["descriptions"]))
+
+    def test_netlify_reconnect_uses_native_oauth_and_keeps_pat_separate(self):
+        ui = RecordingUI()
+        run = Mock(return_value=(0, '{"id":"fixture", "email":"fixture@example.invalid"}'))
+        launch = Mock(return_value=0)
+        provider = setup.NATIVE["Netlify"]
+        with (patch.object(setup, "prepare_native_tool", return_value=True),
+              patch.object(setup, "netlify_secret", side_effect=AssertionError("PAT not consulted"))):
+            self.assertTrue(setup.native_setup("Netlify", provider, ui, root=ROOT, run=run, launch=launch))
+            launch.assert_not_called()
+            self.assertTrue(setup.native_setup("Netlify", provider, ui, root=ROOT,
+                                              run=run, launch=launch, edit=True))
+        launch.assert_called_once_with(["netlify", "login", "--new"])
+        self.assertNotIn("fixture@example.invalid", str(ui.shown))
+
+    def test_netlify_tui_probes_oauth_outside_the_project(self):
+        ui = Mock()
+        ui.menu.side_effect = ["verify", "back"]
+        admin = tui.Administration(selector, setup, ui=ui)
+
+        def verify(name, provider, ui, *, root):
+            cwd = Path(root)
+            self.assertNotEqual(cwd, ROOT)
+            self.assertEqual(list(cwd.iterdir()), [])
+            return True
+
+        with (patch.object(setup, "native_detect", return_value="Instalado"),
+              patch.object(setup, "netlify_reference_path", return_value=Path("/fixture/absent")),
+              patch.object(setup, "native_verify", side_effect=verify) as action):
+            admin.native("Netlify")
+        action.assert_called_once()
 
     def test_netlify_status_requires_real_verification(self):
         reference = {"project_id": "11111111-2222-3333-4444-555555555555", "environment": "dev"}
@@ -218,20 +251,20 @@ class Providers(unittest.TestCase):
         self.assertTrue(configure.call_args.kwargs["machine_only"])
         command.assert_not_called()
 
-    def test_netlify_retirement_returns_to_profiles_without_a_remote_query(self):
+    def test_netlify_retirement_returns_to_native_menu_without_a_remote_query(self):
         ui = Mock()
         ui.confirm.return_value = True
-        ui.menu.side_effect = ["service", "disconnect", "back"]
+        ui.menu.side_effect = ["pat", "disconnect", "back"]
         admin = tui.Administration(selector, setup, ui=ui)
         with tempfile.TemporaryDirectory() as directory, patch.object(Path, "home", return_value=Path(directory)), \
                 patch.object(setup, "native_detect", return_value="Instalado"), \
                 patch.object(setup, "netlify_status") as verify:
             write_netlify_fixture({"project_id": "11111111-2222-3333-4444-555555555555", "environment": "dev"})
-            admin.account_menu(setup.account_profiles(), "netlify")
+            admin.native("Netlify")
             self.assertIsNone(setup.read_netlify_reference())
         verify.assert_not_called()
-        self.assertIn("service", dict(ui.menu.call_args_list[0].args[1]))
-        self.assertNotIn("service", dict(ui.menu.call_args_list[-1].args[1]))
+        self.assertIn("pat", dict(ui.menu.call_args_list[0].args[1]))
+        self.assertNotIn("pat", dict(ui.menu.call_args_list[-1].args[1]))
 
     def test_reused_github_session_repairs_only_https_helper_with_consent(self):
         provider = setup.NATIVE["GitHub CLI"]
@@ -258,10 +291,11 @@ class Providers(unittest.TestCase):
             lambda _: "/usr/bin/gh"))
 
     def test_native_disconnect_requires_consent_and_supported_command(self):
-        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Cloudflare", "Firebase", "Infisical"):
+        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Firebase", "Infisical"):
             provider = setup.NATIVE[name]
             launch = Mock(return_value=0)
-            with self.subTest(name=name):
+            with (self.subTest(name=name), tempfile.TemporaryDirectory() as directory,
+                  patch.object(Path, "home", return_value=Path(directory))):
                 self.assertFalse(setup.native_disconnect(name, provider, RecordingUI(False), root=ROOT,
                     run=lambda _: (0, ""), launch=launch))
                 self.assertFalse(setup.native_disconnect(name, provider, RecordingUI(), root=ROOT,

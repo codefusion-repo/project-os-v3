@@ -1,0 +1,330 @@
+"""Fixture-only coverage of optional infrastructure installation and native setup."""
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from test_administration import ROOT, setup, tui, selector
+
+
+CLOUD_NAMES = {"aws": "AWS CLI v2", "oci": "OCI CLI", "gcloud": "Google Cloud CLI"}
+
+
+def result(output=""):
+    return subprocess.CompletedProcess([], 0, stdout=output, stderr="")
+
+
+class InfrastructureSetup(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(Path, "home", return_value=self.home))
+        self.ui = Mock()
+        self.ui.confirm.return_value = True
+
+    def test_aws_v1_offers_v2_only_in_free_managed_destination(self):
+        native = self.home / "bin"
+        native.mkdir()
+        external = native / "aws"
+        original = '#!/bin/sh\nprintf "aws-cli/1.42.0 fixture\\n"\n'
+        external.write_text(original)
+        external.chmod(0o700)
+        target = setup.provider_directory() / "aws"
+        admin = tui.Administration(selector, setup, ui=self.ui)
+
+        def install(key, name, ui):
+            self.assertEqual(key, "aws")
+            self.assertTrue(setup.owned_directory(target.parent, create=True, private=True))
+            binary = target / "bin/aws"
+            target.mkdir(mode=0o700)
+            binary.parent.mkdir(mode=0o700)
+            binary.write_text('#!/bin/sh\nprintf "aws-cli/2.0.0 fixture\\n"\n')
+            binary.chmod(0o700)
+            return True
+
+        for free in (True, False):
+            with self.subTest(free=free), patch.dict(os.environ, {"PATH": str(native) + ":/usr/bin:/bin"}):
+                marker = target / "owner-data"
+                if not free:
+                    shutil.rmtree(target)
+                    target.mkdir()
+                    marker.write_text("keep")
+                self.ui.menu.side_effect = ["configure", "back"]
+                with patch.object(setup, "install_cloud", side_effect=install) as action, \
+                        patch.object(setup, "configure_aws", return_value=True) as configure, \
+                        patch.object(setup, "native_verify", return_value=False):
+                    admin.native("AWS CLI v2")
+                self.assertEqual(action.call_count, int(free))
+                self.assertEqual(configure.call_count, int(free))
+                self.assertEqual(external.read_text(), original)
+                if not free:
+                    self.assertEqual(marker.read_text(), "keep")
+
+    def test_aws_install_prerequisites_use_native_consent_before_mutating_target(self):
+        target = setup.provider_directory() / "aws"
+        self.assertTrue(setup.owned_directory(target.parent, create=True, private=True))
+        target.mkdir(mode=0o700)
+        (target / setup.INSTALL_MARKER).touch(mode=0o600)
+        sentinel = target / "partial-fixture"
+        sentinel.touch()
+        for missing, scenario, expected in (
+            ((), "present", True),
+            (("unzip",), "installed", True),
+            (("gpg",), "installed", True),
+            (("unzip", "gpg"), "installed", True),
+            (("gpg",), "cancel", None),
+            (("gpg",), "no sudo", False),
+            (("gpg",), "no apt", False),
+            (("gpg",), "apt failure", False),
+            (("gpg",), "unsupported", False),
+            (("gpg",), "still missing", False),
+        ):
+            with self.subTest(missing=missing, scenario=scenario):
+                available = {"sudo", "apt-get", "unzip", "gpg"} - set(missing)
+                if scenario in {"no sudo", "no apt"}:
+                    available.remove("sudo" if scenario == "no sudo" else "apt-get")
+                self.ui.confirm.reset_mock()
+                self.ui.confirm.side_effect = [True, scenario != "cancel"]
+
+                def apt(command):
+                    self.assertTrue(sentinel.exists())
+                    self.assertEqual(command, ["sudo", "apt-get", "install", *missing])
+                    if scenario == "installed":
+                        available.update(missing)
+                    return 1 if scenario == "apt failure" else 0
+
+                with (patch.object(shutil, "which", side_effect=lambda binary: binary if binary in available else None),
+                      patch.object(setup, "ubuntu", return_value=scenario != "unsupported"),
+                      patch.object(setup, "execute", side_effect=apt) as launch,
+                      patch.object(setup, "download", side_effect=OSError("fixture stops before download")) as download,
+                      patch.object(setup.subprocess, "run") as installer):
+                    if expected is True:
+                        with self.assertRaisesRegex(OSError, "fixture stops before download"):
+                            setup.install_cloud("aws", "AWS CLI v2", self.ui)
+                        download.assert_called_once()
+                        self.assertFalse(target.exists())
+                        target.mkdir(mode=0o700)
+                        (target / setup.INSTALL_MARKER).touch(mode=0o600)
+                        sentinel.touch()
+                    else:
+                        self.assertIs(setup.install_cloud("aws", "AWS CLI v2", self.ui), expected)
+                        download.assert_not_called()
+                        self.assertTrue(sentinel.exists())
+                    installer.assert_not_called()
+                self.assertEqual(launch.call_count, int(scenario in {"installed", "apt failure", "still missing"}))
+                if launch.called or scenario == "cancel":
+                    self.assertIn("sudo se usa solo para estos paquetes", self.ui.confirm.call_args.args[1][1])
+
+    def test_aws_tui_reuses_compatible_cli_and_offers_install_for_v1_or_retry(self):
+        admin = tui.Administration(selector, setup, ui=self.ui)
+        target = setup.provider_directory() / "aws"
+        target.mkdir(mode=0o700, parents=True)
+        (target / setup.INSTALL_MARKER).touch(mode=0o600)
+        for status, path, install in (
+            ("AWS CLI v1", "/fixture/bin/aws", True),
+            ("Ausente", None, True),
+            ("Instalado", str(target / "bin/aws"), True),
+            ("Instalado", "/fixture/bin/aws", False),
+        ):
+            with self.subTest(status=status, path=path):
+                self.ui.menu.side_effect = ["configure", "back"]
+                with (patch.object(setup, "native_detect", return_value=status),
+                      patch.object(shutil, "which", return_value=path),
+                      patch.object(setup, "install_cloud", return_value=None) as install_cloud,
+                      patch.object(setup, "configure_aws", return_value=True) as configure,
+                      patch.object(setup, "native_verify", return_value=False)):
+                    admin.native("AWS CLI v2")
+                self.assertEqual(install_cloud.call_count, int(install))
+                self.assertEqual(configure.call_count, int(not install))
+
+    def test_cloud_install_recovers_after_sigterm_with_official_command_fixtures(self):
+        self.ui.confirm.return_value = True
+        for key, tool in (("aws", "aws"), ("oci", "oci"), ("gcloud", "gcloud")):
+            with self.subTest(key=key):
+                target = setup.provider_directory() / key
+
+                # Stop a real child after the installer entered its first
+                # download or venv step. No real binaries or network are used.
+                script = """
+import sys, time
+from unittest.mock import Mock, patch
+from test_infrastructure_setup import CLOUD_NAMES, setup
+def pause(*args, **kwargs):
+    print("started", flush=True)
+    time.sleep(60)
+with (patch.object(setup, "download", side_effect=pause),
+      patch.object(setup.subprocess, "run", side_effect=pause),
+      patch.object(setup, "prepare_aws_install", return_value=True)):
+    setup.install_cloud(sys.argv[1], CLOUD_NAMES[sys.argv[1]], Mock())
+"""
+                with subprocess.Popen([sys.executable, "-B", "-c", script, key], cwd=ROOT,
+                                      env={**os.environ, "HOME": str(self.home), "PYTHONPATH": "tests"},
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as attempt:
+                    try:
+                        self.assertTrue(select.select([attempt.stdout], [], [], 8)[0])
+                        self.assertEqual(attempt.stdout.readline().strip(), "started")
+                        attempt.terminate()
+                        self.assertEqual(attempt.wait(timeout=8), -signal.SIGTERM)
+                    finally:
+                        if attempt.poll() is None:
+                            attempt.kill()
+                            attempt.wait()
+                if key == "gcloud":
+                    self.assertFalse(target.exists())
+                else:
+                    self.assertTrue((target / setup.INSTALL_MARKER).is_file())
+
+                def fake_download(url, location):
+                    self.assertTrue(url.startswith(("https://awscli.amazonaws.com/", "https://dl.google.com/")))
+                    location.write_bytes(b"cloud-archive-fixture")
+
+                def fake_run(command, **kwargs):
+                    executable = Path(command[0])
+                    self.assertNotIn("sudo", command)
+                    if command[-1] == "--version":
+                        self.assertEqual(executable, target / "bin" / tool if key != "gcloud"
+                                         else executable.parents[2] / "google-cloud-sdk/bin/gcloud")
+                        if key == "aws":
+                            self.assertTrue(executable.is_symlink())
+                            return result(output=executable.read_text())
+                        return result(output="fixture version")
+                    if key == "oci" and command[1:3] == ["-m", "venv"]:
+                        (target / "bin").mkdir()
+                        for name in ("python", "python3", "pip"):
+                            binary = target / "bin" / name
+                            binary.write_text("#!/bin/sh\nexit 99\n")
+                            binary.chmod(0o700)
+                    elif key == "gcloud":
+                        self.assertEqual(command[:2], ["tar", "-xzf"])
+                        (Path(command[-1]) / "google-cloud-sdk").mkdir()
+                    elif key == "aws":
+                        self.assertEqual(kwargs["env"]["XDG_BIN_HOME"], str(target / "bin"))
+                        binary = target / "aws-cli/v2/current/aws"
+                        binary.parent.mkdir(parents=True)
+                        binary.write_text("aws-cli/2.0.0")
+                        (target / "bin").mkdir()
+                        (target / "bin/aws").symlink_to(binary)
+                    else:
+                        self.assertEqual(command[-2:], ["install", "oci-cli==3.97.1"])
+                        binary = target / "bin/oci"
+                        binary.write_text(f"#!{target / 'bin/python'}\n")
+                        binary.chmod(0o700)
+                    return result()
+
+                digest = setup.hashlib.sha256(b"cloud-archive-fixture").hexdigest()
+                with patch.object(setup, "download", side_effect=fake_download), \
+                        patch.object(setup.subprocess, "run", side_effect=fake_run), \
+                        patch.object(setup, "prepare_aws_install", return_value=True), \
+                        patch.object(setup.platform, "machine", return_value="x86_64"), \
+                        patch.dict(setup.GCLOUD_ARCHIVE, x86_64=("x86_64", digest)):
+                    self.assertTrue(setup.install_cloud(key, CLOUD_NAMES[key], self.ui))
+                    self.assertFalse(setup.install_cloud(key, CLOUD_NAMES[key], self.ui))
+                self.assertTrue(target.is_dir())
+                if key == "oci":
+                    self.assertEqual(list((target / "cli-bin").iterdir()), [target / "cli-bin/oci"])
+                    self.assertEqual((target / "cli-bin/oci").resolve(), target / "bin/oci")
+                    self.assertFalse((target / setup.INSTALL_MARKER).exists())
+                    native = self.home / "native-bin"
+                    native.mkdir()
+                    for name in ("python", "python3", "pip"):
+                        executable = native / name
+                        executable.write_text("#!/bin/sh\nexit 0\n")
+                        executable.chmod(0o700)
+                    with patch.dict(os.environ, {"HOME": str(self.home), "PATH": f"{native}:/usr/bin:/bin"}, clear=True):
+                        resolved = subprocess.check_output(
+                            ["bash", "-c", 'source "$1/tools/native-path.sh" "$1" "$2"; command -v oci python python3 pip',
+                             "fixture", str(ROOT), str(native)], text=True).splitlines()
+                        expected = [str(target / "cli-bin/oci"), *[str(native / name) for name in ("python", "python3", "pip")]]
+                        self.assertEqual(resolved, expected)
+                        setup.activate_native_paths(ROOT)
+                        self.assertEqual([shutil.which(name) for name in ("oci", "python", "python3", "pip")], expected)
+
+    def test_cloud_installer_failure_and_cancellation_use_private_destinations(self):
+        external = setup.provider_directory() / "aws"
+        self.assertTrue(setup.owned_directory(external.parent, create=True, private=True))
+        external.mkdir(mode=0o700)
+        (external / "owner-data").write_text("keep")
+        self.assertFalse(setup.install_cloud("aws", "AWS CLI v2", self.ui))
+        self.assertEqual((external / "owner-data").read_text(), "keep")
+        for key in ("oci", "gcloud"):
+            with self.subTest(key=key):
+                with patch.object(setup, "download", side_effect=OSError), \
+                        patch.object(setup.subprocess, "run", side_effect=OSError):
+                    with self.assertRaises(OSError):
+                        setup.install_cloud(key, CLOUD_NAMES[key], self.ui)
+                self.assertFalse((setup.provider_directory() / key).exists())
+        self.ui.confirm.return_value = False
+        with patch.object(setup, "download") as download:
+            self.assertIsNone(setup.install_cloud("oci", "OCI CLI", self.ui))
+            download.assert_not_called()
+
+
+    def test_aws_existing_keys_verify_before_replacing_only_default_keys(self):
+        directory = self.home / ".aws"
+        directory.mkdir(mode=0o700)
+        path = directory / "credentials"
+        original = "[default]\naws_access_key_id = PREVIOUSFIXTURE\n[other]\nregion = eu-west-1\n"
+        path.touch(mode=0o600)
+        path.write_text(original)
+        self.ui.menu.return_value = "keys"
+        launch = Mock(side_effect=AssertionError("Native args must not contain credentials"))
+
+        def sts(candidate):
+            self.assertEqual(candidate.stat().st_mode & 0o777, 0o600)
+            self.assertIn("fixtureSessionToken", candidate.read_text())
+            self.assertIn("[other]", candidate.read_text())
+            self.assertEqual(path.read_text(), original)
+            return verdict
+
+        for verdict in ((1, ""), (0, '{"Arn":"arn:aws:iam::000000000000:user/fixture"}')):
+            self.ui.entry.side_effect = ["ASIA" + "0" * 16, "fixtureSecretNotARealCredential", "fixtureSessionToken"]
+            with patch.object(setup, "probe_aws_candidate", side_effect=sts):
+                self.assertEqual(setup.configure_aws(self.ui, launch), verdict[0] == 0)
+        self.assertTrue(all(call.kwargs["secret"] for call in self.ui.entry.call_args_list))
+        self.assertIn("fixtureSessionToken", path.read_text())
+        launch.assert_not_called()
+
+    def test_oci_uses_native_wizard_and_disconnect_keeps_key_and_other_sections(self):
+        directory = self.home / ".oci"
+        key = directory / "fixture-key"
+        config = directory / "config"
+        run = Mock(return_value=(0, '{"data":"fixture-namespace"}'))
+
+        def wizard(args):
+            self.assertEqual(args, ["oci", "setup", "config"])
+            self.assertIn("Responde No a generar claves", str(self.ui.confirm.call_args))
+            key.touch(mode=0o600)
+            config.touch(mode=0o600)
+            config.write_text("[DEFAULT]\nkey_file = fixture-key\n[other]\nregion = fixture\n")
+            return 0
+
+        provider = setup.NATIVE["OCI CLI"]
+        with patch.object(setup, "prepare_native_tool", return_value=True):
+            self.assertTrue(setup.native_setup("OCI CLI", provider, self.ui, root=ROOT,
+                                              run=run, launch=wizard, edit=True))
+        run.assert_called_once_with(list(provider["verify"]))
+        self.assertTrue(setup.native_disconnect("OCI CLI", provider, self.ui, root=ROOT, run=run))
+        self.assertNotIn("[DEFAULT]", config.read_text())
+        self.assertIn("[other]", config.read_text())
+        self.assertTrue(key.is_file())
+
+    def test_gcloud_targets_active_account_and_discards_token_output(self):
+        account = "fixture@example.invalid"
+        provider = setup.NATIVE["Google Cloud CLI"]
+        run = Mock(side_effect=[(0, account), (0, "{}"), (0, "synthetic-token")])
+        self.assertTrue(setup.native_verify("Google Cloud CLI", provider, self.ui, root=ROOT, run=run))
+        self.assertEqual(run.call_args.args[0], ["gcloud", "auth", "print-access-token", "--account", account])
+        self.assertNotIn("synthetic-token", str(self.ui.show.call_args))
+        run = Mock(side_effect=[(0, account), (0, '{"auth":{"credential_file_override":"fixture"}}')])
+        self.assertFalse(setup.native_verify("Google Cloud CLI", provider, self.ui, root=ROOT, run=run))
+        self.assertEqual(run.call_count, 2)
+        run = Mock(side_effect=[(0, account), (0, "")])
+        launch = Mock(return_value=0)
+        self.assertTrue(setup.native_disconnect("Google Cloud CLI", provider, self.ui,
+                                               root=ROOT, run=run, launch=launch))
+        launch.assert_called_once_with(["gcloud", "auth", "revoke", account])
