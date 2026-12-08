@@ -11,9 +11,21 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ProviderGuideTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home, bin_dir = root / "home", root / "bin"
+        home.mkdir()
+        bin_dir.mkdir()
+        # The guide probes every installed CLI. Test its contract without
+        # depending on the runner's tools, network, or version-probe latency.
+        git = bin_dir / "git"
+        git.write_text('#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = "--version" ]\n')
+        git.chmod(0o700)
+        self.env = {**os.environ, "HOME": str(home), "PATH": str(bin_dir)}
+
     def invoke(self, *args):
         return subprocess.run([sys.executable, str(ROOT / "tools/select.py"), *args],
-                              capture_output=True, text=True, timeout=15)
+                              capture_output=True, text=True, timeout=15, env=self.env)
 
     def test_terminal_guide(self):
         result = self.invoke("--providers", "terminal")
@@ -32,6 +44,8 @@ class ProviderGuideTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Terminal:", result.stdout)
         self.assertIn("ChatGPT:", result.stdout)
+        self.assertIn("git: AVAILABLE", result.stdout)
+        self.assertIn("gh: UNAVAILABLE_OR_FAILED", result.stdout)
 
     def test_reject_invalid_and_mixed_options(self):
         for args in (("--providers", "unknown"), ("--providers", "both", "--configure"),
