@@ -34,11 +34,13 @@ Ante una validación que provoca fricción operativa, primero evaluar si es nece
 
 Aplica [repo-context](skills/repo-context/SKILL.md) en tareas con repositorio y [github-traceability](skills/github-traceability/SKILL.md) según su contrato, incluso sin selector. Cárgalas una vez y añade solo las necesarias: [implement-change](skills/implement-change/SKILL.md) para cambios acotados; [rapid-prototype](skills/rapid-prototype/SKILL.md) para hipótesis y slice vertical; [debug](skills/debug/SKILL.md) para reproducción y causa; [testing](skills/testing/SKILL.md) para pruebas y regresiones; [code-review](skills/code-review/SKILL.md) para findings; [security-review](skills/security-review/SKILL.md) para riesgos; [documentation](skills/documentation/SKILL.md) para contratos y guías útiles. Una skill solicitada explícitamente se incorpora, sin ampliar permisos. Combina técnicas sin duplicar pasos ni construir un grafo de aprobaciones.
 
-## Invariancia de la metodología entre proveedores
+## Metodología común y continuidad de ejecución
 
-Selecciona [terminal](adapters/terminal-agent.md) o [browser chat](adapters/browser-chat.md) según la capacidad real. Otros agentes pueden leer Markdown directamente. Herramientas, conectores, terminal y servicios de ejecución no son agentes autónomos. La metodología, versión, permisos y gates son invariantes. No afirmes acceso a checkout, shell, tests, publicación o capacidad de un proveedor sin evidencia.
+Todos los agentes aplican la misma revisión central verificada, alcance autorizado, criterios de aceptación y gates, independientemente de las herramientas utilizadas. Respeta las capacidades y permisos efectivos de cada entorno. Comprueba capacidades, cuotas y denegaciones mediante evidencia nativa; no las presupongas.
 
-Elige la estrategia de ejecución de forma adaptativa según la intención, capacidad observada y evidencia requerida, respetando el alcance autorizado y el adapter aplicable. La política de selección operativa de Browser se define en su [adapter](adapters/browser-chat.md#selección-adaptativa-de-ejecutores). Una cuota o denegación se verifica mediante señales nativas. Antes de transferir trabajo, recupera issue/PR, rama, HEAD, cambios, Jobs, checks y efectos inciertos. Acredita que el proceso anterior terminó y conserva exclusividad sobre el checkout. Al cambiar de ejecutor, respeta la denegación original y evita repetir efectos inciertos.
+Elige la estrategia según intención, complejidad y evidencia requerida, aplicando el adapter de [terminal](adapters/terminal-agent.md) o [Browser Chat](adapters/browser-chat.md#selección-adaptativa-de-ejecutores). Otros agentes pueden leer Markdown directamente. Las herramientas y servicios de ejecución no son agentes autónomos.
+
+Antes de cambiar de ejecutor, confirma la finalización del proceso anterior y conserva exclusividad sobre el checkout. Recupera issue/PR, rama, HEAD, cambios, Jobs, checks y reconcilia efectos externos inciertos. Reutiliza trabajo acreditado, evita duplicaciones y respeta las restricciones y denegaciones vigentes.
 
 ## Decisiones vigentes y continuidad
 
