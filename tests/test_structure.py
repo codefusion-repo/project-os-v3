@@ -127,9 +127,9 @@ class Structure(unittest.TestCase):
         for path in ("adapters/terminal-agent.md", "adapters/browser-chat.md", "workflows/implement.md"):
             self.assertIn("#trazabilidad-github-obligatoria", (ROOT / path).read_text())
 
-    def test_provider_invariance_and_mandatory_github_templates(self):
+    def test_common_methodology_and_mandatory_github_templates(self):
         shared = (ROOT / 'PROJECT_OS.md').read_text()
-        self.assertIn('## Invariancia de la metodología entre proveedores', shared)
+        self.assertIn('## Metodología común y continuidad de ejecución', shared)
         self.assertIn('**Aplicación obligatoria en GitHub:**', shared)
         self.assertIn('Conserva sus secciones sustantivas', shared)
         self.assertNotIn('nunca formularios obligatorios', shared)
@@ -145,7 +145,7 @@ class Structure(unittest.TestCase):
         self.assertIn('secciones sustantivas', skill)
         self.assertIn('relee', skill)
         self.assertIn('template pull-request', (ROOT / 'workflows/implement.md').read_text())
-        self.assertIn('## Invariancia de la metodología', (ROOT / 'local-bridge/README.md').read_text())
+        self.assertIn('## Metodología común y continuidad de ejecución', (ROOT / 'local-bridge/README.md').read_text())
 
     def test_adaptive_execution_roles_are_distinct(self):
         product = (ROOT / 'docs/PRODUCT.md').read_text()
