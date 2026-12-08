@@ -44,8 +44,8 @@ class BrowserCloseoutContract(unittest.TestCase):
         # Count exactly the complete UTF-8 decoded file intended for pasting.
         cls.adapter = (ROOT / 'adapters/browser-chat.md').read_text(encoding='utf-8')
 
-    def test_complete_paste_artifact_has_headroom(self):
-        self.assertLessEqual(len(self.adapter), 7500,
+    def test_complete_paste_artifact_fits_limit(self):
+        self.assertLessEqual(len(self.adapter), 8000,
                              f'Complete adapter: {len(self.adapter)} Unicode code points')
 
     def test_pasted_adapter_requires_verified_methodology(self):

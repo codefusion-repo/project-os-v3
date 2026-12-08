@@ -20,13 +20,13 @@ Combina vías si aportan valor; evita delegación innecesaria, cambios duplicado
 
 ### Invocación de Codex en WSL dedicado
 
-En WSL dedicado verificado, usa el mismo runner con acceso nativo del usuario Linux, identidad y alcance autorizados, sin `workspace-write` ni aprobación por comando. MODEL/EFFORT explícitos, no `none` por omisión; verifica encabezado efectivo. [Regla común](../PROJECT_OS.md#metodología-común-y-continuidad-de-ejecución):
+Solo en WSL dedicado preparado, con entorno, identidad y encargo autorizado verificados, usa el mismo runner con acceso nativo completo del usuario Linux, sin imponer `workspace-write` ni pedir aprobación por cada comando ya autorizado. Aplica [modelo/esfuerzo explícitos y verificación efectiva](../PROJECT_OS.md#metodología-común-y-continuidad-de-ejecución): no uses `none` por omisión; comprueba el encabezado real del Job. Ejemplo CLI 0.172.0 (define MODEL y EFFORT):
 
 ```sh
 codex --ask-for-approval never exec --sandbox danger-full-access --color never --model "$MODEL" -c "model_reasoning_effort=\"$EFFORT\"" "$PROMPT"
 ```
 
-Conserva controles de confianza, autenticación, permisos Linux/proveedor, alcance, consentimiento, secretos, datos, lifecycle, protecciones de rama y gates. Acceso completo no implica autorización ilimitada; no generalices a otros entornos ni eludas denegaciones superiores. Si falta capacidad, informa y continúa lo seguro según PROJECT_OS.md. Sin wrappers, validadores ni finalizadores adicionales.
+Verifica compatibilidad instalada. Conserva controles de confianza, autenticación, permisos Linux/proveedor, alcance, consentimiento, secretos, datos, lifecycle, protecciones de rama y gates. Acceso completo no implica autorización ilimitada; no generalices a otros entornos ni eludas denegaciones superiores. Si falta capacidad, informa y continúa lo seguro según PROJECT_OS.md. Sin wrappers, validadores ni finalizadores adicionales.
 
 Para un repo o carpeta nueva, usa el [cwd del destino con `create_cwd: true`](../local-bridge/README.md#mcp). Si aún desconoces el destino, usa un cwd neutro específico para el preflight de lectura.
 
