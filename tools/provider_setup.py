@@ -223,7 +223,7 @@ PROVIDER_GUIDANCE = {
         "Autentica Wrangler con la cuenta dedicada; completa OAuth nativo.",
         "Verificar consulta la identidad; comprueba cuenta, Worker y plan antes de desplegar."),
     "Netlify": (
-        "Configura el PAT mediante Infisical. Usa project-os-v3 netlify en terminal y Bridge.",
+        "Conecta el perfil con OAuth nativo. Las referencias PAT existentes en Infisical se administran aparte.",
         "Verificar consulta la identidad real; los sitios, permisos y créditos se comprueban al desplegar."),
     "Firebase": (
         "Completa el login Google de Firebase CLI con la cuenta dedicada.",

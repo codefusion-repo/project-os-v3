@@ -22,7 +22,7 @@ import uuid
 ACCOUNTS = {
     "github": ("Git y GitHub", "GitHub CLI",
                ("auth", "login", "--hostname", "github.com", "--web", "--git-protocol", "https", "--insecure-storage"),
-               ("api", "--hostname", "github.com", "user", "--jq", ".login")),
+               ("api", "--hostname", "github.com", "user", "--jq", '"\\(.login) [\\(.id)]"')),
     "codex": ("Codex", "Codex", ("login",), ("login", "status")),
     "supabase": ("Supabase", "Supabase", ("login",), ("projects", "list", "--output", "json")),
     "vercel": ("Vercel", "Vercel", ("login",), ("whoami",)),
@@ -30,7 +30,7 @@ ACCOUNTS = {
     "netlify": ("Netlify", "Netlify", ("login",), ("api", "getCurrentUser")),
     "firebase": ("Firebase", "Firebase", ("login", "--no-localhost"), ("projects:list", "--non-interactive")),
     "infisical": ("Infisical", "Infisical", ("login", "--save-as", "account"), ("login", "status", "--json")),
-    "resend": ("Resend", None, ("configure",), ("verify", "--identity")),
+    "resend": ("Resend", None, ("configure",), ("verify",)),
     "drive": ("Google Drive", None, ("configure",), ("verify", "--identity")),
     "aws": ("AWS CLI v2", "AWS CLI v2", ("configure", "sso", "--profile", "default"),
             ("sts", "get-caller-identity", "--output", "json")),
@@ -52,8 +52,7 @@ GCLOUD_ARCHIVE = {
 
 
 def process_env(key, home):
-    # An allowlist prevents inherited authentication, debug, config and
-    # destination overrides for the selected CLI and unrelated providers.
+    # Pass terminal basics and the selected provider’s native configuration.
     env = {name: value for name, value in os.environ.items()
            if name in {"PATH", "TERM", "LANG", "DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME",
                        "WSL_INTEROP", "XDG_RUNTIME_DIR", "TZ", "LC_ALL", "LC_CTYPE"}}
@@ -67,6 +66,7 @@ def process_env(key, home):
                   **{name: str(Path.home() / suffix) for name, suffix in (
                       ("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"),
                       ("XDG_CACHE_HOME", ".cache"), ("XDG_STATE_HOME", ".local/state"))}},
+        "vercel": {"VERCEL_TOKEN_STORAGE": "file"},
         "netlify": {"NETLIFY_USE_LEGACY_AUTH_STORAGE": "1"},
         "infisical": {"INFISICAL_DISABLE_TELEMETRY": "1", "INFISICAL_PROFILE": "account"},
         "supabase": {"SUPABASE_NO_KEY_RING": "1", "SUPABASE_HOME": str(home / ".supabase"),
@@ -87,6 +87,19 @@ def child(command, key, home, *, setup=False, capture=False, extra=None):
     env = process_env(key, home)
     if key == "github" and not setup:
         env["GH_PROMPT_DISABLED"] = "1"
+    if key == "github" and command[0] == "git":
+        # Keep Git's author, repo config and remotes. Reset all inherited helpers
+        # before adding gh for the GitHub HTTPS credential context.
+        env["HOME"] = str(Path.home())
+        for name in ("XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
+                     "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE"):
+            if name in os.environ:
+                env[name] = os.environ[name]
+        env.update(GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="/bin/false", GIT_ALLOW_PROTOCOL="https")
+        command = ["git", "-c", "credential.helper=",
+                   "-c", "credential.https://github.com.username=",
+                   "-c", "credential.https://github.com.helper=!gh auth git-credential",
+                   "-c", "http.extraHeader=", *command[1:]]
     if extra:
         env.update(extra)
     return subprocess.run(command, cwd=home if setup or capture else None, env=env,
@@ -243,7 +256,7 @@ class Profiles:
             raise PermissionError("PROFILE_GENERATION_UNSAFE")
         return generation, safe_identity(data.get("identity")), data.get("method"), safe_identity(data.get("label"))
 
-    def list(self, key):
+    def list(self, key, *, identities=False):
         directory = self.directory(key)
         profiles = []
         if directory:
@@ -253,7 +266,8 @@ class Profiles:
                         if not self.providers.owned_directory(path, private=True):
                             raise PermissionError("PROFILE_DIRECTORY_UNSAFE")
                         _, identity, _, label = self.read(path)
-                        profiles.append((path.name, identity or label))
+                        display = identity if identities else " · ".join(filter(None, (label, identity))) or None
+                        profiles.append((path.name, display))
                     except (OSError, ValueError, KeyError, TypeError):
                         profiles.append((path.name, None))
         return profiles
@@ -268,26 +282,17 @@ class Profiles:
         module = BRIDGE_MODULES[key][0 if admin else 1]
         return [str(python), "-I", "-m", "project_os_bridge." + module, *args]
 
-    def infisical_machine(self, home):
+    def infisical_machine_env(self, home):
         values = self.providers.read_infisical_machine(home=home)
         if not values:
             raise ValueError("INFISICAL_MACHINE_UNCONFIGURED")
         domain, token = self.providers.infisical_access(values=values)
-        extra = {"INFISICAL_DOMAIN": domain, "INFISICAL_TOKEN": token}
-        status = child(self.command("infisical", ACCOUNTS["infisical"][3]), "infisical", home,
-                       capture=True, extra=extra)
-        if status.returncode:
-            raise ValueError("INFISICAL_MACHINE_UNCONFIRMED")
-        sessions = json.loads(status.stdout)["sessions"]
-        if len(sessions) != 1 or sessions[0].get("principalType") != "machine-identity":
-            raise ValueError("INFISICAL_MACHINE_UNCONFIRMED")
-        return extra, safe_identity(sessions[0].get("identity", {}).get("id"))
+        return {"INFISICAL_DOMAIN": domain, "INFISICAL_TOKEN": token}
 
     def verify(self, key, home, method=None):
-        if key == "infisical" and method == "machine":
-            _, identity = self.infisical_machine(home)
-            return True, identity
-        result = child(self.command(key, ACCOUNTS[key][3], admin=True), key, home, capture=True)
+        machine = key == "infisical" and method == "machine"
+        extra = self.infisical_machine_env(home) if machine else None
+        result = child(self.command(key, ACCOUNTS[key][3], admin=True), key, home, capture=True, extra=extra)
         if result.returncode:
             return False, None
         output = result.stdout.strip()
@@ -315,13 +320,17 @@ class Profiles:
                 return bool(info.get("loggedIn")), safe_identity(info.get("email"))
             if key == "infisical":
                 sessions = json.loads(output)["sessions"]
+                if machine:
+                    if len(sessions) != 1 or sessions[0].get("principalType") != "machine-identity":
+                        return False, None
+                    return True, safe_identity(sessions[0].get("identity", {}).get("id"))
                 verified = [item for item in sessions if item.get("principalType") == "user"
                             and item.get("status") == "authenticated"
                             and item.get("verification", {}).get("state") == "verified"]
                 if len(verified) != 1:
                     return False, None
                 return True, safe_identity(verified[0].get("email") or verified[0].get("userId"))
-            if key in {"drive", "resend"}:
+            if key == "drive":
                 data = json.loads(output)
                 return True, safe_identity(data.get("identity"))
             if key == "firebase":
@@ -333,7 +342,7 @@ class Profiles:
                 return False, None
         except (ValueError, KeyError, TypeError, AttributeError, configparser.Error):
             return False, None
-        # Supabase projects and Codex status do not attest a principal ID.
+        # Supabase, Codex and Resend checks do not attest a principal ID.
         return True, None
 
     def configure(self, key, ui, profile=None):
@@ -342,7 +351,12 @@ class Profiles:
         create = profile is None
         profile = uuid.uuid4().hex if create else profile
         with self.open(key, profile, edit=True, create=create) as path:
-            previous, _, _, label = (None, None, None, None) if create else self.read(path)
+            previous, expected, _, label = (None, None, None, None) if create else self.read(path)
+            if not create and expected is None:
+                if not label or not ui.confirm("Reconectar " + label, [
+                        "El proveedor no confirma el titular. Confirma que quieres reemplazar la sesión de este perfil.",
+                        "Para guardar otra credencial por separado, usa Conectar una cuenta."]):
+                    return False
             home = path / uuid.uuid4().hex
             home.mkdir(mode=0o700)
             method = None
@@ -394,26 +408,21 @@ class Profiles:
                     result = child(self.command(key, args, admin=True), key, home, setup=True)
                     if result.returncode:
                         return False
-                if key == "github":
-                    helper = self.command(key, ("auth", "setup-git", "--hostname", "github.com"))
-                    if child(helper, key, home, capture=True).returncode:
-                        return False
                 ok, identity = self.verify(key, home, method)
                 if not ok:
                     return False
-                if identity is None and label is None and any(other != profile for other, _ in self.list(key)):
-                    label = ui.entry("Etiqueta local para distinguir esta cuenta (sin datos privados)")
-                    if not label or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,47}", label):
+                if not create and expected != identity:
+                    ui.show(ACCOUNTS[key][0], [
+                        "La identidad cambió o quedó sin confirmar. Se conservó la sesión anterior.",
+                        "Usa Conectar una cuenta para dar de alta otra credencial."])
+                    return False
+                if create and (identity is None or any(
+                        identity == other_identity for _, other_identity in self.list(key, identities=True))):
+                    label = self.ask_label(ui)
+                    if label is None:
                         return False
-                with tempfile.NamedTemporaryFile(mode="w", dir=path, delete=False) as stream:
-                    candidate = Path(stream.name)
-                    try:
-                        json.dump({"generation": home.name, "identity": identity, "method": method, "label": label}, stream)
-                        stream.flush()
-                        os.replace(candidate, path / "current.json")
-                        keep = True
-                    finally:
-                        candidate.unlink(missing_ok=True)
+                self.write(path, home, identity, method, label)
+                keep = True
                 if previous is not None:
                     shutil.rmtree(previous)
                 return True
@@ -422,6 +431,30 @@ class Profiles:
                     shutil.rmtree(home)
                     if create:
                         path.rmdir()
+
+    def write(self, path, home, identity, method, label):
+        with tempfile.NamedTemporaryFile(mode="w", dir=path, delete=False) as stream:
+            candidate = Path(stream.name)
+            try:
+                json.dump({"generation": home.name, "identity": identity, "method": method, "label": label}, stream)
+                stream.flush()
+                os.replace(candidate, path / "current.json")
+            finally:
+                candidate.unlink(missing_ok=True)
+
+    def ask_label(self, ui):
+        value = ui.entry("Etiqueta local para distinguir la credencial (vacío cancela, usa un nombre sin secretos)")
+        label = safe_identity(value.strip() if value else None)
+        return label if label and len(label) <= 48 else None
+
+    def rename(self, key, profile, ui):
+        label = self.ask_label(ui)
+        if label is None:
+            return False
+        with self.open(key, profile, edit=True) as path:
+            home, identity, method, _ = self.read(path)
+            self.write(path, home, identity, method, label)
+        return True
 
     def disconnect(self, key, profile):
         with self.open(key, profile, edit=True) as path:
@@ -434,47 +467,29 @@ class Profiles:
             if args == ["--verify"]:
                 ok, identity = self.verify(key, home, method)
                 ok = ok and (expected is None or expected == identity)
-                print("Perfil verificado." if ok else "Verificación sin confirmar.")
+                if ok and identity is None:
+                    print("Comprobación nativa correcta. Identidad sin confirmar.")
+                else:
+                    print("Perfil verificado." if ok else "Verificación sin confirmar.")
                 return 0 if ok else 1
-            check_operational_command(key, args)
+
+            # These native switches replace the selected store or credential.
+            # The caller is responsible for the commands it runs as this WSL user.
+            # Vercel parses combined short flags, such as -dt TOKEN.
+            if key == "vercel" and any(re.match(r"-[^-=]*[tQ]", arg) or
+                    arg.partition("=")[0] in {"--token", "--global-config", "--api"} for arg in args):
+                raise ValueError("VERCEL_PROFILE_OVERRIDE")
+            if key == "gcloud" and any(arg.partition("=")[0] in {
+                    "--flags-file", "--account", "--configuration", "--access-token-file",
+                    "--impersonate-service-account"} for arg in args):
+                raise ValueError("GCLOUD_PROFILE_OVERRIDE")
             extra = None
             if key == "infisical" and method == "machine":
-                extra, identity = self.infisical_machine(home)
-                ok = True
-            else:
-                ok, identity = self.verify(key, home, method)
-            if not ok or (expected is not None and expected != identity):
-                raise ValueError("PROFILE_IDENTITY_UNCONFIRMED")
-            return child(self.command(key, args), key, home, extra=extra).returncode
-
-
-# The account selector is for operational commands. Native credential inspection,
-# switching and overriding the selected store belong outside that entry point.
-AUTH_COMMANDS = {
-    "github": {"auth"}, "codex": {"login", "logout"}, "supabase": {"login", "logout"},
-    "vercel": {"login", "logout", "switch"}, "cloudflare": {"login", "logout"},
-    "netlify": {"login", "logout", "switch"}, "firebase": {"login", "login:add", "login:use", "login:ci", "logout"},
-    "infisical": {"login", "logout", "vault", "profile"}, "aws": {"configure", "sso", "login", "logout"},
-    "oci": {"setup", "session"}, "gcloud": {"auth", "config", "init"},
-    "resend": {"configure", "disconnect", "notifications"},
-}
-ACCOUNT_OPTIONS = {
-    "github": {"--hostname", "--show-token"}, "codex": {"--config", "-c"},
-    "supabase": {"--profile"}, "vercel": {"--global-config", "-Q"}, "netlify": {"--auth"},
-    "firebase": {"--account"}, "infisical": {"--profile", "--domain", "--log-level", "-l"},
-    "aws": {"--profile", "--no-sign-request", "--endpoint-url"},
-    "oci": {"--profile", "--config-file", "--auth", "--endpoint", "--federation-endpoint"},
-    "gcloud": {"--account", "--configuration", "--impersonate-service-account", "--access-token-file",
-               "--log-http"},
-}
-
-
-def check_operational_command(key, args):
-    options = {"--debug", "--token", "--with-token", "--api-key", "--password"}
-    options |= ACCOUNT_OPTIONS.get(key, set())
-    if (not args or args[0].startswith("-") or args[0] in AUTH_COMMANDS.get(key, set())
-            or any(arg.partition("=")[0] in options for arg in args)):
-        raise ValueError("NATIVE_OPERATION_REQUIRED")
+                extra = self.infisical_machine_env(home)
+            elif key == "gcloud" and expected:
+                extra = {"CLOUDSDK_CORE_ACCOUNT": expected}
+            command = args if key == "github" and args[:1] == ["git"] else self.command(key, args)
+            return child(command, key, home, extra=extra).returncode
 
 
 def cli(providers, kit, argv):

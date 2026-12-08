@@ -1,5 +1,7 @@
 """All providers use fixtures. These tests never authenticate to a service."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+import io
 from pathlib import Path
 import os
 import subprocess
@@ -15,7 +17,7 @@ from test_administration import ROOT, setup, tui, selector
 accounts = setup.account_profiles()
 SECRET = "synthetic-test-credential"
 RESPONSES = {
-    "github": "fixture-user",
+    "github": "fixture-user [123]",
     "codex": "Logged in using ChatGPT",
     "supabase": "[]",
     "vercel": "fixture-user",
@@ -44,6 +46,7 @@ class AccountProfiles(unittest.TestCase):
         self.ui = Mock()
         self.ui.menu.side_effect = lambda _, rows, **kw: rows[0][0]
         self.ui.guide.return_value = True
+        self.ui.confirm.return_value = True
         self.ui.entry.return_value = "fixture-secondary"
         self.enterContext(patch.object(sys.stdin, "isatty", return_value=True))
         directory = setup.drive_import_directory()
@@ -130,19 +133,89 @@ class AccountProfiles(unittest.TestCase):
                 child.reset_mock()
                 with self.assertRaises(OSError):
                     self.registry.invoke("github", "f" * 32, ["issue", "list"])
-                with self.assertRaises(ValueError):
-                    self.registry.invoke("github", first, ["auth", "token"])
                 self.assertEqual(child.call_count, 0)
 
-    def test_failed_verification_does_not_launch_operation(self):
+    def test_reconnect_different_identity_keeps_profile_and_allows_enrollment(self):
+        with patch.object(accounts, "child", side_effect=self.native):
+            original = self.connect("github")
+        parent = self.registry.directory("github") / original
+        initial = (parent / "current.json").read_bytes()
+        initial_paths = sorted(parent.iterdir())
+
+        def other(command, key, home, **kwargs):
+            simulated = self.native(command, key, home, **kwargs)
+            return result(output="fixture-other [456]") if kwargs.get("capture") else simulated
+
+        with patch.object(accounts, "child", side_effect=other):
+            self.assertFalse(self.registry.configure("github", self.ui, original))
+            self.assertEqual((parent / "current.json").read_bytes(), initial)
+            self.assertEqual(sorted(parent.iterdir()), initial_paths)
+            self.assertNotEqual(self.connect("github"), original)
+
+    def test_unknown_identity_requires_label_and_explicit_replacement(self):
+        with patch.object(accounts, "child", side_effect=self.native) as native:
+            self.ui.entry.return_value = ""
+            self.assertFalse(self.registry.configure("codex", self.ui))
+            self.assertEqual(self.registry.list("codex"), [])
+            self.ui.entry.return_value = "fixture-label"
+            profile = self.connect("codex")
+            self.assertEqual(self.registry.list("codex"), [(profile, "fixture-label")])
+            self.ui.confirm.return_value = False
+            native.reset_mock()
+            self.assertFalse(self.registry.configure("codex", self.ui, profile))
+            native.assert_not_called()
+            self.ui.confirm.return_value = True
+            self.assertTrue(self.registry.configure("codex", self.ui, profile))
+            self.assertIn("fixture-label", self.ui.confirm.call_args.args[0])
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(self.registry.invoke("codex", profile, ["--verify"]), 0)
+            self.assertIn("Identidad sin confirmar", output.getvalue())
+
+    def test_labels_distinguish_credentials_with_the_same_principal(self):
+        with patch.object(accounts, "child", side_effect=self.native):
+            first, second = (self.connect("github") for _ in range(2))
+        self.ui.entry.return_value = "fixture-read-only"
+        self.assertTrue(self.registry.rename("github", first, self.ui))
+        self.assertEqual(dict(self.registry.list("github")), {
+            first: "fixture-read-only · fixture-user [123]",
+            second: "fixture-secondary · fixture-user [123]",
+        })
+
+    def test_operation_dispatches_without_preflight_and_verify_is_explicit(self):
         with patch.object(accounts, "child", side_effect=self.native):
             profile = self.connect("aws")
-        for verified in (result(1), result(output='{"Arn":"arn:aws:iam::000000000000:user/other"}')):
-            with patch.object(accounts, "child", return_value=verified) as child:
-                with self.assertRaises(ValueError):
-                    self.registry.invoke("aws", profile, ["s3", "ls"])
-                self.assertTrue(child.call_args.kwargs["capture"])
-                self.assertEqual(child.call_count, 1)
+        with patch.object(accounts, "child", return_value=result(7)) as child:
+            self.assertEqual(self.registry.invoke("aws", profile, ["s3", "ls"]), 7)
+            self.assertEqual(child.call_args.args[0], ["aws", "s3", "ls"])
+            self.assertEqual(child.call_count, 1)
+        with patch.object(accounts, "child", return_value=result(output='{"Arn":"fixture-other"}')) as child:
+            self.assertEqual(self.registry.invoke("aws", profile, ["--verify"]), 1)
+            self.assertTrue(child.call_args.kwargs["capture"])
+            self.assertEqual(child.call_count, 1)
+
+    def test_vercel_and_gcloud_do_not_forward_profile_overrides(self):
+        with patch.object(accounts, "child", side_effect=self.native):
+            vercel = self.connect("vercel")
+            gcloud = self.connect("gcloud")
+        with patch.object(accounts, "child", return_value=result()) as child:
+            for override in (["-t", SECRET], ["--token", SECRET], ["--token=" + SECRET],
+                             ["-t=" + SECRET], ["-t" + SECRET], ["-dt", SECRET],
+                             ["-dQ", "fixture-dir"], ["--global-config=fixture-dir"]):
+                with self.subTest(form=override[0].partition(SECRET)[0].rstrip("=")):
+                    with self.assertRaisesRegex(ValueError, "^VERCEL_PROFILE_OVERRIDE$"):
+                        self.registry.invoke("vercel", vercel, ["project", "ls", *override])
+            for override in (["--flags-file", "fixture.yaml"], ["--flags-file=fixture.yaml"],
+                             ["--account", "fixture-other@example.invalid"]):
+                with self.assertRaisesRegex(ValueError, "^GCLOUD_PROFILE_OVERRIDE$"):
+                    self.registry.invoke("gcloud", gcloud, ["projects", "list", *override])
+            child.assert_not_called()
+            self.assertEqual(self.registry.invoke("vercel", vercel, ["project", "ls", "--scope", "fixture-team"]), 0)
+            self.assertEqual(self.registry.invoke("gcloud", gcloud, ["projects", "list", "--format=json"]), 0)
+            self.assertEqual(child.call_args.kwargs["extra"], {"CLOUDSDK_CORE_ACCOUNT": RESPONSES["gcloud"]})
+        with patch.dict(os.environ, VERCEL_TOKEN=SECRET, CLOUDSDK_AUTH_ACCESS_TOKEN=SECRET):
+            self.assertNotIn("VERCEL_TOKEN", accounts.process_env("vercel", self.home))
+            self.assertEqual(accounts.process_env("vercel", self.home)["VERCEL_TOKEN_STORAGE"], "file")
+            self.assertNotIn("CLOUDSDK_AUTH_ACCESS_TOKEN", accounts.process_env("gcloud", self.home))
 
     def test_permissions_and_lock_do_not_touch_original_session(self):
         with patch.object(accounts, "child", side_effect=self.native):
@@ -195,7 +268,7 @@ class AccountProfiles(unittest.TestCase):
         self.ui.entry.side_effect = ["fixture-client", SECRET]
         status = result(output='{"sessions":[{"principalType":"machine-identity","identity":{"id":"fixture"}}]}')
         with patch.object(setup, "infisical_access", return_value=("https://app.infisical.com", SECRET)) as auth, \
-                patch.object(accounts, "child", side_effect=[status, status, result()]) as child:
+                patch.object(accounts, "child", side_effect=[status, result()]) as child:
             profile = self.connect("infisical")
             self.assertFalse(setup.infisical_machine_path().exists())
             self.assertEqual(self.registry.invoke("infisical", profile, ["secrets", "list"]), 0)
@@ -212,8 +285,21 @@ class AccountProfiles(unittest.TestCase):
         with patch.object(accounts, "child", side_effect=self.native):
             admin.account_menu(accounts, "github")
         rows = self.ui.menu.call_args_list[0].args[1]
-        self.assertIn((profile, "fixture-user · " + profile[:8]), rows)
+        self.assertIn((profile, "fixture-user [123] · " + profile[:8]), rows)
         self.assertTrue(self.ui.command_result.called)
+
+    def test_tui_exposes_installation_settings_only_when_used(self):
+        admin = tui.Administration(selector, setup, ui=self.ui)
+        self.ui.menu.side_effect = lambda *_args, **_kwargs: "back"
+        with patch.object(setup, "native_detect", return_value="Instalado"):
+            for key, expected in (("infisical", False), ("vercel", False), ("netlify", False),
+                                  ("github", True), ("codex", True), ("resend", True), ("drive", True)):
+                admin.account_menu(accounts, key)
+                self.assertEqual("service" in dict(self.ui.menu.call_args.args[1]), expected)
+            with patch.object(setup, "netlify_reference_path", return_value=self.home / "fixture.json"):
+                (self.home / "fixture.json").touch()
+                admin.account_menu(accounts, "netlify")
+                self.assertIn("service", dict(self.ui.menu.call_args.args[1]))
 
     def test_selector_account_cli_end_to_end_with_fake_gh(self):
         with patch.object(accounts, "child", side_effect=self.native):
@@ -229,7 +315,7 @@ class AccountProfiles(unittest.TestCase):
                        "GH_TOKEN": SECRET}
         command = [sys.executable, str(ROOT / "tools/select.py"), "accounts"]
         listed = subprocess.run([*command, "list", "github"], env=environment, capture_output=True, text=True)
-        self.assertEqual((listed.returncode, listed.stdout), (0, f"github\t{profile}\tfixture-user\n"))
+        self.assertEqual((listed.returncode, listed.stdout), (0, f"github\t{profile}\tfixture-user [123]\n"))
         used = subprocess.run([*command, "run", "github", profile, "issue", "list"],
                               env=environment, capture_output=True, text=True)
         self.assertEqual((used.returncode, used.stdout), (0, "fixture-issue\n"))
@@ -237,6 +323,63 @@ class AccountProfiles(unittest.TestCase):
                              env=environment, capture_output=True, text=True)
         self.assertEqual((bad.returncode, bad.stdout), (1, ""))
         self.assertNotIn(SECRET, used.stdout + used.stderr + listed.stdout + listed.stderr + bad.stderr)
+
+    def test_git_https_uses_selected_gh_helper_and_preserves_git_configuration(self):
+        with patch.object(accounts, "child", side_effect=self.native):
+            first, second = (self.connect("github") for _ in range(2))
+        for profile, marker in ((first, "fixture-one"), (second, "fixture-two")):
+            with self.registry.open("github", profile) as path:
+                home, _, _, _ = self.registry.read(path)
+                config = home / ".config/gh"
+                config.mkdir(parents=True)
+                (config / "fixture").write_text(marker)
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir()
+        helper = bin_dir / "gh"
+        helper.write_text(
+            '#!/bin/sh\n'
+            '[ "$*" = "auth git-credential get" ] && [ -z "$GH_TOKEN" ] || exit 8\n'
+            'test -f "$GH_CONFIG_DIR/fixture" || exit 9\n'
+            'printf "username=fixture\\npassword=%s\\n" "$(cat "$GH_CONFIG_DIR/fixture")"\n')
+        helper.chmod(0o700)
+        workspace = self.home / "workspace"
+        workspace.mkdir()
+        environment = {"HOME": str(self.home), "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+                       "GH_TOKEN": SECRET}
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], env=environment, cwd=workspace, text=True)
+
+        git("init", "-q")
+        wrong = '!f() { printf "username=wrong\\npassword=wrong\\n"; }; f'
+        git("config", "--global", "credential.https://github.com.helper", wrong)
+        git("config", "--local", "credential.https://github.com/owner.helper", wrong)
+        git("config", "--global", "user.name", "Fixture Local Author")
+        git("config", "--local", "user.email", "fixture@example.invalid")
+        git("remote", "add", "origin", "https://github.com/owner/repo.git")
+        paths = [self.home / ".gitconfig", workspace / ".git/config"]
+        before = [path.read_bytes() for path in paths]
+
+        def run(profile, *args, input=None):
+            return subprocess.run(
+                [sys.executable, str(ROOT / "tools/select.py"), "accounts", "run", "github", profile, "git", *args],
+                env=environment, cwd=workspace, input=input, capture_output=True, text=True, check=False)
+
+        request = "url=https://github.com/owner/repo.git\n\n"
+        self.assertIn("password=wrong", subprocess.check_output(["git", "credential", "fill"],
+                      env=environment, cwd=workspace, text=True, input=request))
+        for profile, marker in ((first, "fixture-one"), (second, "fixture-two")):
+            response = run(profile, "credential", "fill", input=request)
+            self.assertEqual(response.returncode, 0, response.stderr)
+            self.assertIn("password=" + marker, response.stdout)
+            self.assertIn("Fixture Local Author <fixture@example.invalid>", run(profile, "var", "GIT_AUTHOR_IDENT").stdout)
+            self.assertEqual(run(profile, "remote", "get-url", "origin").stdout.strip(),
+                             "https://github.com/owner/repo.git")
+        (config / "fixture").unlink()
+        missing = run(second, "credential", "fill", input=request)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual(missing.stdout, "")
+        self.assertEqual([path.read_bytes() for path in paths], before)
 
     def test_cloud_install_success_with_official_command_fixtures(self):
         self.ui.confirm.return_value = True

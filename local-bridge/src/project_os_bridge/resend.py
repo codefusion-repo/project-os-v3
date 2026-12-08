@@ -457,7 +457,6 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     for action in ("status", "configure", "verify", "disconnect", "notifications"):
         commands.add_parser(action)
-    commands.choices["verify"].add_argument("--identity", action="store_true")
     send = commands.add_parser("send")
     send.add_argument("--to", required=True)
     send.add_argument("--subject", required=True)
@@ -480,10 +479,7 @@ def main():
         elif args.action == "verify":
             # Report native scope limitations of sending-only keys. Never send a
             # message to test credentials.
-            data = config(path)
-            result = verify(data["api_key"])
-            if args.identity:
-                result["identity"] = data["sender"]
+            result = verify(config(path)["api_key"])
         elif args.action == "send":
             data = config(path)
             message = sys.stdin.read(16385)

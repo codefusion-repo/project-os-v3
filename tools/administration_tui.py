@@ -370,7 +370,7 @@ class Administration:
                    "Supabase": "CLI y acceso nativo a proyectos",
                    "Vercel": "CLI y sesión de despliegue",
                    "Cloudflare": "Wrangler y cuenta de Workers",
-                   "Netlify": "CLI y autenticación mediante Infisical",
+                   "Netlify": "CLI y sitios autorizados",
                    "Firebase": "CLI y proyectos Google",
                    "AWS CLI v2": "Infraestructura AWS",
                    "OCI CLI": "Infraestructura Oracle Cloud",
@@ -406,6 +406,12 @@ class Administration:
         name, native, _, _ = accounts.ACCOUNTS[key]
         registry = accounts.Profiles(self.providers, self.root)
         provider = self.providers.NATIVE.get(native)
+        service_settings = {
+            "github": "GitHub del runtime — Contexto y mantenimiento de Bridge",
+            "codex": "Codex del runtime — Delegación local",
+            "resend": "Resend del servicio — Credencial y preferencias de avisos",
+            "drive": "Drive del servicio — Credencial para entregas de Bridge",
+        }
         focus = None
         while True:
             try:
@@ -418,12 +424,11 @@ class Administration:
                            for profile, identity in entries)
             if key == "github":
                 options.append(("author", "Editar autor Git — Identidad de los commits"))
-            if key not in accounts.CLOUD_DOCS:
-                options.append(("existing", "Configuración de la instalación"))
+            if key in service_settings:
+                options.append(("service", service_settings[key]))
+            if key == "netlify" and self.providers.netlify_reference_path().is_file():
+                options.append(("service", "PAT en Infisical — Administrar referencia existente"))
             guidance = list(self.providers.PROVIDER_GUIDANCE[name])
-            if key == "netlify":
-                guidance = ["Configurar conecta una cuenta con OAuth nativo.",
-                            "Configuración de la instalación conserva la referencia a Infisical."]
             if provider:
                 guidance.insert(0, state_row("Herramienta", self.providers.native_detect(provider)))
             choice = self.ui.menu(name, options + [("back", "Volver")], focus=focus, descriptions=guidance)
@@ -434,7 +439,7 @@ class Administration:
                 if choice == "author":
                     self.providers.native_setup("Git", self.providers.NATIVE["Git"], self.ui,
                                                 root=self.root, edit=True)
-                elif choice == "existing":
+                elif choice == "service":
                     self.api_provider(name) if provider is None else self.native(name)
                 elif choice == "configure":
                     if provider:
@@ -461,6 +466,7 @@ class Administration:
             choice = self.ui.menu(name, [
                 ("verify", "Verificar — Consultar la sesión del perfil"),
                 ("repair", "Reconectar — Autenticar nuevamente este perfil"),
+                ("label", "Editar etiqueta local — Distinguir credenciales"),
                 ("disconnect", "Desconectar — Retirar este perfil local"), ("back", "Volver")],
                 descriptions=["Perfil: " + profile])
             if choice in (None, "back"):
@@ -469,6 +475,8 @@ class Administration:
                 self.account_result(name, registry.invoke(key, profile, ["--verify"]) == 0)
             elif choice == "repair":
                 self.account_result(name, registry.configure(key, self.ui, profile))
+            elif choice == "label":
+                self.account_result(name, registry.rename(key, profile, self.ui))
             elif self.ui.confirm("Desconectar " + name, [
                     "Elimina la sesión local de este perfil. La revocación remota se gestiona con el proveedor."]):
                 registry.disconnect(key, profile)
