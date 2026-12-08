@@ -1057,7 +1057,7 @@ class Administration:
                 return value if rc == 0 else None
 
             previous = query("update-status")
-            recovered = (previous and previous.get("archived")
+            recovered = (previous and previous["state"] == "LOCAL_RECOVERY_REQUIRED"
                          and previous.get("recovery", {}).get("state") == "LOCAL_READY")
             if not previous or (previous["state"] not in ("NOT_FOUND", "SUCCEEDED", "BLOCKED") and not recovered):
                 self.ui.show("Actualización", self.evidence(previous))

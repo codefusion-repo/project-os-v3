@@ -101,7 +101,7 @@ class GuidedActionsTests(unittest.TestCase):
         provider = self.module.NATIVE["ADB"]
         serial = "127.0.0.1:5555"
         ui = Mock()
-        ui.entry.return_value = serial
+        ui.entry.return_value = "127.0.0.1:05555"
         ui.confirm.return_value = True
         launch = Mock(return_value=0)
         which = lambda _: "/fixture/adb"

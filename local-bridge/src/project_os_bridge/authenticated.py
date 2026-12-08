@@ -451,20 +451,21 @@ def main():
         venv = Path(sys.prefix)
         stage = "receipt"
         installed_receipt()
-        stage = "tls"
-        tls = tls_options(args.tls_cert, args.tls_key)
-        private_file(args.supervised_ca)
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.load_verify_locations(cafile=str(args.supervised_ca))
-        stage = "oauth"
-        verifier = load_config(args.config, args.state_dir)
         stage = "worker"
-        readiness = lambda: verify_metadata(read_metadata(context), verifier)
-        diagnostics = Diagnostics(verifier, root, tls_context=context)
-        maintenance = Maintenance(root, venv.parents[1])
         with exclusive_http_service(args.state_dir):
             from .maintenance_guard import require_no_local_recovery
             require_no_local_recovery(root)
+            stage = "tls"
+            tls = tls_options(args.tls_cert, args.tls_key)
+            private_file(args.supervised_ca)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_verify_locations(cafile=str(args.supervised_ca))
+            stage = "oauth"
+            verifier = load_config(args.config, args.state_dir)
+            stage = "worker"
+            readiness = lambda: verify_metadata(read_metadata(context), verifier)
+            diagnostics = Diagnostics(verifier, root, tls_context=context)
+            maintenance = Maintenance(root, venv.parents[1])
             jobs = Jobs(args.state_dir)
             app = build_http_app(verifier, jobs, diagnostics=diagnostics, maintenance=maintenance)
             import uvicorn

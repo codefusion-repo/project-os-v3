@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+from runpy import run_path
 import sqlite3
 import stat
 import subprocess
@@ -304,6 +305,9 @@ def maintenance(root, bound_python, *, action, request_id=None):
         for path in (Path(f"/run/user/{os.getuid()}") / "project-os-bridge-lifecycle.lock",
                      service / "supervisor.lock", state / "http-service.lock", state / "worker.lock"):
             fds.append(stack.enter_context(lock(path)))
+        # Load the stdlib guard from the reviewed checkout, outside the venv.
+        guard = Path(__file__).resolve().parents[1] / "src/project_os_bridge/maintenance_guard.py"
+        run_path(str(guard))["require_no_local_recovery"](root)
         if action == "fence":
             unit = service / UNIT
             file_info(unit, limit=8192)

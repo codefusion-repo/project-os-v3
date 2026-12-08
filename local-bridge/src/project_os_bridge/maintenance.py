@@ -322,8 +322,15 @@ def transition_evidence(store, record, kind):
         valid = valid_diagnostic(value) if kind == "diagnostic" else valid_recovery(value)
         if set(evidence) != fields | {kind} or not valid:
             raise ValueError("Invalid maintenance evidence")
-        if all(evidence[key] == record[key] for key in fields):
-            return value
+        if any(evidence[key] != record[key] for key in fields):
+            return None
+        # A confirmed recovery must have the original failure on disk too.
+        if (kind == "recovery" and value["state"] == "LOCAL_READY"
+                and (record["state"] != "LOCAL_RECOVERY_REQUIRED" or record["stage"] != "installing"
+                     or record["request"]["action"] != "update"
+                     or transition_evidence(store, record, "diagnostic") is None)):
+            return None
+        return value
     except FileNotFoundError:
         pass
     except (OSError, ValueError, TypeError, KeyError):
@@ -629,7 +636,9 @@ class Maintenance:
                         raise ValueError("REQUEST_KEY_CONFLICT")
                     return self.public_status(existing)
                 old = self.current()
-                if old and old["state"] not in TERMINAL:
+                if (old and old["state"] not in TERMINAL
+                        and (transition_evidence(self.store, old, "recovery") or {}).get("state")
+                        != "LOCAL_READY"):
                     raise RuntimeError("MAINTENANCE_BUSY_OR_UNCONFIRMED")
                 if tui_after is not None:
                     predecessor = self.tui_predecessor(old)
@@ -677,9 +686,13 @@ class Maintenance:
         if not self.enabled():
             return {"state": "not_authorized"}
         with diagnostic_step("admission"):
-            active = self.current()
-        if active and active["state"] not in TERMINAL:
-            return {"state": "busy", "maintenance_state": active["state"]}
+            with self.locked():
+                active = self.current()
+                if (active and active["state"] not in TERMINAL
+                        and (transition_evidence(self.store, active, "recovery") or {}).get("state")
+                        != "LOCAL_READY"):
+                    return {"state": "busy", "maintenance_state": active["state"]}
+                predecessor = self.tui_predecessor(active)
         with diagnostic_step("github_run"):
             result = api("/actions/runs?head_sha=" + target + "&event=push&per_page=100", config)
             runs = result["workflow_runs"]
@@ -699,7 +712,6 @@ class Maintenance:
                        if artifact["name"].startswith(prefix)]
             if evidence["total_count"] != len(evidence["artifacts"]) or len(matches) != 1:
                 raise ValueError("Unconfirmed wheel evidence")
-            predecessor = self.tui_predecessor(active)
             after = predecessor["request"]["id"] if predecessor else "none"
             key = tui_update_key(current, target, matches[0], run["id"], after)
             req = request("update", current, target, matches[0], run["id"], request_id(key))

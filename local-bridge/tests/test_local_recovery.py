@@ -1,4 +1,4 @@
-from contextlib import nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import hashlib
 import io
@@ -15,13 +15,14 @@ from unittest.mock import patch
 
 from starlette.testclient import TestClient
 
-from project_os_bridge import admin, local_recovery as recovery, service_setup as tls
+from project_os_bridge import admin, authenticated, local_recovery as recovery, service_setup as tls
 from project_os_bridge.authenticated import build_http_app
 from project_os_bridge.core import Jobs
 from project_os_bridge.maintenance import Maintenance
 from project_os_bridge.maintenance_guard import require_no_local_recovery
 from project_os_bridge.security import Audit, MAX_AUDIT_BYTES
 from project_os_bridge.workos_auth import AuthOutcome, Verifier
+from test_upgrade import upgrade
 
 
 class LocalRecoveryTests(unittest.TestCase):
@@ -64,6 +65,27 @@ class LocalRecoveryTests(unittest.TestCase):
                 proc.join()
             proc.close()
 
+    def assert_runtime_maintenance_blocked(self):
+        bound = self.maintenance.python
+        unit = self.service / upgrade.UNIT
+        tls.write_new(unit, upgrade.unit_text(self.root, bound).encode())
+        original = unit.read_bytes()
+        lock = upgrade.lock
+
+        def fixture_lock(path):
+            return lock(self.service / "lifecycle.lock" if path.name ==
+                        "project-os-bridge-lifecycle.lock" else path)
+
+        with (patch.object(upgrade, "lock", side_effect=fixture_lock),
+              patch.object(upgrade, "check_unit") as check_unit):
+            for action in ("fence", "restore", "upgrade", "archive", "unarchive", "release", "recover-release"):
+                with (self.subTest(action=action),
+                      self.assertRaisesRegex(RuntimeError, "Unfinished local TLS or audit recovery"),
+                      upgrade.maintenance(self.root, bound, action=action)):
+                    self.fail("Coordinator admitted a runtime effect during local recovery")
+            check_unit.assert_not_called()
+        self.assertEqual(unit.read_bytes(), original)
+
     def test_expired_tls_renews_after_process_death_without_enabling_access(self):
         class Expired(datetime):
             @classmethod
@@ -86,6 +108,7 @@ class LocalRecoveryTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             require_no_local_recovery(self.root)
         self.assertTrue(tls.tls_status(self.service)["renewal_pending"])
+        self.assert_runtime_maintenance_blocked()
         with recovery.quiescent(self.maintenance):
             result = tls.renew_tls(self.service)
         self.assertTrue(result["server"]["valid_now"])
@@ -111,6 +134,60 @@ class LocalRecoveryTests(unittest.TestCase):
         self.assertEqual({name: (self.service / name).read_bytes() for name in kept}, kept)
         require_no_local_recovery(self.root)
 
+    def test_direct_http_start_uses_renewed_pair_and_ca_for_readiness(self):
+        tls.generate_tls(self.service)
+        ca, cert, key = (self.service / name for name in tls.TLS_FILES)
+        old_ca = ca.read_bytes()
+        http_lock = authenticated.exclusive_http_service
+        verifier = Verifier("https://fixture.authkit.app", "https://api.openai.com/v1/mcp/tunnel_fixture",
+                            "user_fixture", self.state)
+
+        @contextmanager
+        def renewal_before_http_lock(state):
+            with recovery.quiescent(self.maintenance):
+                tls.renew_tls(self.service)
+            with http_lock(state):
+                yield
+
+        def serve(server, jobs, configured_verifier, readiness, *, notify):
+            server.config.load()
+
+            def metadata(context):
+                with self.assertRaises(BlockingIOError), recovery.quiescent(self.maintenance):
+                    self.fail("Renewal could overlap HTTP readiness")
+                client_in, client_out, server_in, server_out = (ssl.MemoryBIO() for _ in range(4))
+                peers = (
+                    (context.wrap_bio(client_in, client_out, server_hostname="127.0.0.1"), client_out, server_in),
+                    (server.config.ssl.wrap_bio(server_in, server_out, server_side=True), server_out, client_in),
+                )
+                for _ in range(8):
+                    complete = True
+                    for peer, outbound, inbound in peers:
+                        try:
+                            peer.do_handshake()
+                        except ssl.SSLWantReadError:
+                            complete = False
+                        inbound.write(outbound.read())
+                    if complete:
+                        return {"resource": verifier.resource, "authorization_servers": [verifier.issuer]}
+                self.fail("TLS readiness handshake was not confirmed")
+
+            with patch.object(authenticated, "read_metadata", side_effect=metadata):
+                readiness()
+
+        argv = ["project-os-bridge-http", "--config", str(self.root / "oauth.json"),
+                "--state-dir", str(self.state), "--tls-cert", str(cert),
+                "--tls-key", str(key), "--supervised-ca", str(ca)]
+        previous_umask = os.umask(0o077)
+        self.addCleanup(os.umask, previous_umask)
+        with (patch.object(sys, "argv", argv), patch.object(authenticated, "installed_receipt"),
+              patch.object(authenticated, "load_config", return_value=verifier),
+              patch.object(authenticated, "exclusive_http_service", side_effect=renewal_before_http_lock),
+              patch.object(authenticated, "serve_with_worker", side_effect=serve) as worker):
+            authenticated.main()
+            worker.assert_called_once()
+        self.assertNotEqual(ca.read_bytes(), old_ca)
+
     def test_full_audit_reopens_readiness_and_admission_after_process_death(self):
         audit = Audit(self.state)
         audit.record(401, outcome=AuthOutcome.TOKEN_MISSING)
@@ -133,11 +210,14 @@ class LocalRecoveryTests(unittest.TestCase):
             recovery.archive_audit(self.maintenance)
         audit.path.chmod(0o600)
         self.assertEqual(audit.auth_path.read_bytes(), files[audit.auth_path.name])
-        self.killed_during("rename", lambda _src, dst: dst.name == audit.path.name,
+        self.killed_during("rename", lambda _src, dst: dst.name == audit.auth_path.name,
                            recovery.archive_audit, self.maintenance)
+        self.assertFalse(audit.auth_path.exists())
+        self.assertTrue(audit.path.exists())
         self.assertTrue(recovery.audit_status(self.maintenance)["archive_pending"])
         with self.assertRaises(RuntimeError):
             require_no_local_recovery(self.root)
+        self.assert_runtime_maintenance_blocked()
         with recovery.quiescent(self.maintenance):
             result = recovery.archive_audit(self.maintenance)
         self.assertEqual(result["remaining_bytes"], MAX_AUDIT_BYTES)

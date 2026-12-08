@@ -529,6 +529,95 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(self.launch.call_count, 2)
         self.assertEqual(m.read_json(history), archived)
 
+    def test_admin_reconciles_recovery_interrupted_before_archive(self):
+        with (patch.object(self.service, "archive_active", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            self.run_fixture(fail="upgrade", recovery="ready")
+
+        fresh = m.Maintenance(self.root, self.kit)
+        active = fresh.current()
+        ident = active["request"]["id"]
+        history = fresh.store / (ident + ".json")
+        self.assertFalse(history.exists())
+        recovery = fresh.store / (ident + ".recovery.json")
+        durable = m.read_json(recovery)
+        self.assertEqual(durable["recovery"], {"state": "LOCAL_READY", "diagnostic": None})
+        run = {"id": 123, "run_attempt": 1, "workflow_id": m.WORKFLOW_ID,
+               "head_sha": NEW, "event": "push", "status": "completed", "conclusion": "success"}
+        responses = {"/git/ref/heads/main": {"object": {"sha": NEW}},
+                     f"/actions/runs?head_sha={NEW}&event=push&per_page=100":
+                         {"total_count": 1, "workflow_runs": [run]},
+                     "/actions/runs/123/artifacts?per_page=100":
+                         {"total_count": 1, "artifacts": [{"name": "maintenance-wheel-1-" + WHEEL}]}}
+
+        def command(*args):
+            output = io.StringIO()
+            with (patch.object(sys, "argv", ["admin", "--root", str(self.root), *args]),
+                  redirect_stdout(output)):
+                admin.main()
+            return json.loads(output.getvalue())
+
+        def attempt(observed):
+            key = m.tui_update_key(OLD, NEW, WHEEL, 123, observed)
+            return fresh.submit("update", OLD, NEW, WHEEL, 123, key,
+                                authorize=self.authorize, tui_after=observed)
+
+        with (patch.object(admin, "Maintenance", return_value=fresh),
+              patch("project_os_bridge.workos_auth.load_config"),
+              patch.object(m, "api", side_effect=lambda path, _config: responses[path]),
+              patch.object(m, "approved_main"), patch.object(fresh, "launch") as launch,
+              patch.object(fresh, "recover_failed_update") as recover):
+            for evidence in (None, {**durable, "updated_at": "2026-01-01T00:00:00+00:00"},
+                             {**durable, "recovery": {"state": "UNCONFIRMED", "diagnostic": {
+                                 "step": "recovery_readiness", "code": "CHECK_FAILED", "exit_code": None}}}):
+                with self.subTest(evidence=evidence):
+                    if evidence is None:
+                        recovery.unlink()
+                        m.save(fresh.store / ("f" * 64 + ".recovery.json"), durable)
+                    else:
+                        m.save(recovery, evidence)
+                    status = command("update-status")
+                    self.assertFalse(status["archived"])
+                    self.assertNotEqual(status.get("recovery", {}).get("state"), "LOCAL_READY")
+                    self.assertEqual(command("update-info")["state"], "busy")
+                    with self.assertRaisesRegex(ValueError, "MAINTENANCE_REQUEST_BLOCKED_OR_UNCONFIRMED"):
+                        attempt(ident)
+            m.save(recovery, durable)
+            diagnostic = fresh.store / (ident + ".diagnostic.json")
+            original_diagnostic = m.read_json(diagnostic)
+            diagnostic.unlink()
+            self.assertEqual(command("update-info")["state"], "busy")
+            with self.assertRaisesRegex(ValueError, "MAINTENANCE_REQUEST_BLOCKED_OR_UNCONFIRMED"):
+                attempt(ident)
+            m.save(diagnostic, original_diagnostic)
+            status = command("update-status")
+            self.assertEqual(status["id"], ident)
+            self.assertEqual(status["state"], "LOCAL_RECOVERY_REQUIRED")
+            self.assertEqual(status["recovery"], durable["recovery"])
+            self.assertFalse(status["archived"])
+            info = command("update-info")
+            self.assertEqual(info["state"], "available")
+            self.assertEqual(info["after"], ident)
+            with self.assertRaisesRegex(ValueError, "MAINTENANCE_REQUEST_BLOCKED_OR_UNCONFIRMED"):
+                attempt("none")
+            self.authorize.side_effect = PermissionError("fixture denied")
+            with self.assertRaises(PermissionError):
+                attempt(ident)
+            self.authorize.side_effect = None
+            self.assertEqual(fresh.current(), active)
+            launch.assert_not_called()
+
+            args = ("update-apply", OLD, NEW, WHEEL, "123", ident)
+            accepted = command(*args)
+            self.assertEqual(accepted["state"], "ACCEPTED")
+            self.assertEqual(accepted["id"], info["request_id"])
+            self.assertEqual(command(*args), accepted)
+            self.assertEqual(command("update-status", "--id", accepted["id"]), accepted)
+            self.assertEqual(command("update-status", "--id", ident)["recovery"], durable["recovery"])
+            self.assertEqual(m.read_json(history), active)
+            launch.assert_called_once_with(accepted["id"])
+            recover.assert_not_called()
+
     def test_recovery_history_conflict_preserves_active_and_history(self):
         ident = m.request_id("request-1")
         history = self.service.store / (ident + ".json")
@@ -574,10 +663,10 @@ class MaintenanceTests(unittest.TestCase):
 
         with patch.object(m, "sync_dir", side_effect=fail_archive_sync):
             self.run_fixture(fail="upgrade", recovery="ready")
+            with self.assertRaises(ValueError):
+                self.submit("next")
         self.assertFalse(history.exists())
         self.assertEqual(self.service.current()["state"], "LOCAL_RECOVERY_REQUIRED")
-        with self.assertRaises(ValueError):
-            self.submit("next")
         self.launch.assert_called_once()
 
     def test_unconfirmed_restore_does_not_request_release(self):

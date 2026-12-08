@@ -1,4 +1,5 @@
 """Fixture-only coverage of optional infrastructure installation and native setup."""
+import configparser
 import os
 from pathlib import Path
 import select
@@ -296,7 +297,8 @@ with (patch.object(setup, "download", side_effect=pause),
         key.touch(mode=0o600)
         config = directory / "config"
         config.touch(mode=0o600)
-        original = "[DEFAULT]\nregion = before\n[other]\nregion = unchanged\n"
+        default = "[DEFAULT]\nuser = previous-user\nregion = before\n"
+        original = default + "[OTHER]\nregion = unchanged\n"
         config.write_text(original)
         run = Mock(return_value=(0, '{"data":"fixture-namespace"}'))
         provider = setup.NATIVE["OCI CLI"]
@@ -329,16 +331,35 @@ with (patch.object(setup, "download", side_effect=pause),
         with patch.object(setup, "prepare_native_tool", return_value=True):
             for cancel, verdict in ((True, 0), (False, 1), (False, 0)):
                 with self.subTest(cancel=cancel, verdict=verdict):
-                    self.assertEqual(setup.native_setup("OCI CLI", provider, self.ui, root=ROOT,
-                        run=run, launch=wizard, edit=True), not cancel and verdict == 0)
+                    self.assertFalse(setup.native_setup("OCI CLI", provider, self.ui, root=ROOT,
+                        run=run, launch=wizard, edit=True))
                     self.assertFalse(candidate.exists())
-                    if cancel or verdict:
-                        self.assertEqual(config.read_text(), original)
+                    self.assertEqual(config.read_text(), original)
+                    self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+            self.assertIn("configuración efectiva de otro perfil", str(self.ui.show.call_args))
+
+            other = ("[OTHER]\nuser = other-user\ntenancy = other-tenancy\n"
+                     f"fingerprint = other-fingerprint\nkey_file = {key}\nregion = unchanged\n")
+            expected = default + other
+            config.write_text(expected)
+            before = configparser.ConfigParser(interpolation=None)
+            before.read(config)
+            self.assertTrue(setup.native_setup("OCI CLI", provider, self.ui, root=ROOT,
+                                               run=run, launch=wizard, edit=True))
+            after = configparser.ConfigParser(interpolation=None)
+            after.read(config)
+            self.assertEqual(dict(after["OTHER"]), dict(before["OTHER"]))
             settings = setup.read_native_ini(config)
             self.assertEqual(settings["DEFAULT"]["region"], "after")
-            self.assertEqual(dict(settings["other"]), {"region": "unchanged"})
+            self.assertEqual(dict(settings["OTHER"]), dict(before["OTHER"]))
+            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
             self.assertTrue(setup.native_disconnect("OCI CLI", provider, self.ui, root=ROOT, run=run))
-            self.assertEqual(setup.read_native_ini(config).sections(), ["other"])
+            self.assertEqual(setup.read_native_ini(config).sections(), ["OTHER"])
+            expected = default
+            config.write_text(expected)
+            self.assertTrue(setup.native_setup("OCI CLI", provider, self.ui, root=ROOT,
+                                              run=run, launch=wizard, edit=True))
+            self.assertEqual(setup.read_native_ini(config)["DEFAULT"]["key_file"], str(key))
             config.unlink()
             expected = None
             self.assertTrue(setup.native_setup("OCI CLI", provider, self.ui, root=ROOT,

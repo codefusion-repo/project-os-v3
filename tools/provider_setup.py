@@ -1112,9 +1112,9 @@ def write_private_provider_file(path, write):
             candidate.unlink(missing_ok=True)
 
 
-def read_native_ini(path):
-    # OCI's DEFAULT and AWS's default are ordinary sections in their native files.
-    config = configparser.ConfigParser(interpolation=None, default_section="")
+def read_native_ini(path, *, default_section=""):
+    # Use explicit sections unless the caller needs native DEFAULT inheritance.
+    config = configparser.ConfigParser(interpolation=None, default_section=default_section)
     if private_provider_file(path):
         try:
             with path.open(encoding="utf-8") as stream:
@@ -1128,7 +1128,7 @@ def configure_oci(provider, ui, launch, *, edit):
     path = Path.home() / ".oci/config"
     if not owned_directory(path.parent, create=True) or any(os.path.lexists(p / ".git") for p in path.parents):
         raise PermissionError("Unsafe OCI configuration directory")
-    original = read_native_ini(path)
+    original = read_native_ini(path, default_section="DEFAULT")
     with tempfile.TemporaryDirectory(prefix=".oci-setup-", dir=path.parent) as folder:
         candidate = Path(folder) / ".oci/config"
         if not ui.confirm("Reconectar OCI CLI" if edit else "Configurar OCI CLI", [
@@ -1136,30 +1136,33 @@ def configure_oci(provider, ui, launch, *, edit):
                 "Responde No a generar claves y usa la ruta absoluta de la clave privada autorizada.",
                 "Si pide la frase de la clave, introdúcela en OCI y responde No a guardarla.",
                 "Solo se publicará DEFAULT tras verificar el acceso al namespace."]):
-            return False
+            return None
         login = list(provider["login"])
         env = native_environment(login)
         env.update(HOME=folder, OCI_CLI_CONFIG_FILE=str(candidate))
         try:
             if launch(login, env=env):
-                return False
-            staged = read_native_ini(candidate)
+                return None
+            staged = read_native_ini(candidate, default_section="DEFAULT")
             fields = {"user", "fingerprint", "key_file", "tenancy", "region"}
-            if staged.sections() != ["DEFAULT"] or set(staged["DEFAULT"]) != fields:
-                return False
+            if staged.sections() or set(staged.defaults()) != fields:
+                return None
             key = Path(staged["DEFAULT"]["key_file"])
             if not key.is_absolute() or Path(folder) in key.resolve(strict=True).parents:
-                return False
+                return None
             if launch([*provider["verify"], "--config-file", str(candidate)]):
-                return False
-            current = read_native_ini(path)
+                return None
+            current = read_native_ini(path, default_section="DEFAULT")
             if current != original:
                 ui.show("OCI CLI", ["La configuración cambió durante el asistente. Revisa DEFAULT antes de reintentar."])
                 return False
             current["DEFAULT"] = staged["DEFAULT"]
+            if any(current[section] != original[section] for section in current.sections()):
+                ui.show("OCI CLI", ["Cambiar DEFAULT alteraría la configuración efectiva de otro perfil. Se conservó el archivo original."])
+                return False
             write_private_provider_file(path, current.write)
         except KeyboardInterrupt:
-            return False
+            return None
     ui.show("OCI CLI", ["OCI confirmó acceso al namespace y se guardó DEFAULT."])
     return True
 
@@ -2047,9 +2050,9 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
             return True
         if name == "OCI CLI":
             ok = configure_oci(provider, ui, launch, edit=edit)
-            if not ok:
+            if ok is None:
                 ui.show(name, ["Configuración candidata sin confirmar. Se conserva DEFAULT existente."])
-            return ok
+            return bool(ok)
         if name == "AWS CLI v2":
             if not configure_aws(ui, launch):
                 return False
@@ -2070,10 +2073,11 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
     if name == "ADB":
         endpoint = ui.entry("Dispositivo TCP host:puerto (vacío para verificar USB o transporte actual)")
         if endpoint:
-            if (not re.fullmatch(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\]):[0-9]{1,5}", endpoint)
-                    or not 1 <= int(endpoint.rsplit(":", 1)[1]) <= 65535):
+            match = re.fullmatch(r"([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\]):([0-9]{1,5})", endpoint)
+            if not match or not 1 <= int(match[2]) <= 65535:
                 ui.show(name, ["Dirección TCP inválida."])
                 return False
+            endpoint = f"{match[1]}:{int(match[2])}"
             if launch(["adb", "connect", endpoint]):
                 return False
         return native_verify(name, provider, ui, root=root, run=run, which=which, adb_serial=endpoint or None)
@@ -2081,17 +2085,22 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
         accounts = firebase_accounts(run)
         if accounts is None or (accounts and not edit):
             return firebase_verify(provider, ui, run, accounts)
+        expected = accounts[0] if accounts else None
         if not ui.confirm("Reconectar Firebase" if edit else "Configurar Firebase", [
                 "Completa OAuth en el navegador con la cuenta operativa dedicada de Firebase CLI.",
-                *(["Cuenta actual: " + accounts[0]] if accounts else [])]):
+                *(["Cuenta actual: " + expected] if expected else [])]):
             return False
         login = list(provider["login"])
-        if accounts:
-            login.extend(["--reauth", "--account", accounts[0]])
+        if expected:
+            login.extend(["--reauth", "--account", expected])
         if launch(login):
             ui.show(name, ["Autenticación OAuth interrumpida o fallida."])
             return False
-        return firebase_verify(provider, ui, run, firebase_accounts(run))
+        observed = firebase_accounts(run)
+        if expected and observed and observed[0] != expected:
+            ui.show(name, [f"Firebase CLI quedó con {observed[0]}. La reconexión de {expected} sigue sin confirmarse."])
+            return False
+        return firebase_verify(provider, ui, run, observed)
     # Prepare before reading/authenticating the native session. A selected
     # setup/repair can create or tighten the directory; Verify never does.
     if name == "GitHub CLI" and not prepare_native_gh(ui, approved=True):

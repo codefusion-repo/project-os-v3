@@ -328,6 +328,18 @@ class Providers(unittest.TestCase):
                 launch.assert_called_once_with(list(provider["login"]))
                 run.assert_called_with([*provider["verify"], "--account", account])
                 self.assertNotIn("private-project-output", str(ui.shown))
+                launch.reset_mock()
+                other = "other@example.invalid"
+                changed = (0, f"Logged in as {other}\n - {account}\n")
+                run = Mock(side_effect=[logged, changed])
+                self.assertFalse(setup.native_setup("Firebase", provider, ui, root=ROOT, run=run, launch=launch, edit=True))
+                launch.assert_called_once_with([*provider["login"], "--reauth", "--account", account])
+                self.assertEqual([call.args[0] for call in run.call_args_list], [login_list, login_list])
+                self.assertIn(f"La reconexión de {account} sigue sin confirmarse.", ui.shown[-1][1][0])
+                self.assertIn(other, ui.shown[-1][1][0])
+                run = Mock(side_effect=[logged, logged, (0, "")])
+                self.assertTrue(setup.native_setup("Firebase", provider, ui, root=ROOT, run=run, launch=launch, edit=True))
+                run.assert_called_with([*provider["verify"], "--account", account])
                 run = Mock(side_effect=[logged, logged, (1, "")])
                 self.assertFalse(setup.native_setup("Firebase", provider, ui, root=ROOT, run=run, launch=launch, edit=True))
                 launch.assert_called_with([*provider["login"], "--reauth", "--account", account])
@@ -1142,9 +1154,10 @@ class ContextualBridgeMenu(unittest.TestCase):
                                 ("update-status", "--id", ident), ("update-status",)])
         self.assertIn("ACCEPTED", str(ui.shown))
         self.assertNotIn("SUCCEEDED", str(ui.shown))
-        recovered = {"state": "LOCAL_RECOVERY_REQUIRED", "id": predecessor, "archived": True,
+        recovered = {"state": "LOCAL_RECOVERY_REQUIRED", "id": predecessor, "archived": False,
                      "recovery": {"state": "LOCAL_READY"}}
         succeeded = {"state": "SUCCEEDED", "id": ident}
+        admin, ui = self.admin([])
         with (patch.object(admin, "status", return_value=self.state()),
               patch.object(admin, "python", return_value="/fixture/venv/bin/python"),
               patch.object(ui, "confirm", wraps=ui.confirm) as confirm,
