@@ -32,6 +32,7 @@ class LocalRecoveryTests(unittest.TestCase):
         self.service.mkdir(mode=0o700)
         self.state.mkdir(mode=0o700)
         self.maintenance = Maintenance(self.root, self.root / "fixture-kit")
+        self.maintenance.store.mkdir(mode=0o700)
         self.jobs = Jobs(self.state)
         self.enterContext(patch.object(recovery, "prepared_unit"))
         self.enterContext(patch.object(recovery, "require_no_installation"))
@@ -116,7 +117,7 @@ class LocalRecoveryTests(unittest.TestCase):
         with audit.path.open("ab") as stream:
             stream.truncate(MAX_AUDIT_BYTES - audit.auth_path.stat().st_size)
         history = self.maintenance.store / ("audit-" + "a" * 32)
-        history.mkdir(mode=0o700, parents=True)
+        history.mkdir(mode=0o700)
         tls.write_new(history / audit.path.name, b"earlier private fixture")
         files = {p.name: p.read_bytes() for p in (audit.path, audit.auth_path)}
         verifier = Verifier("https://fixture.authkit.app", "https://api.openai.com/v1/mcp/tunnel_fixture",
@@ -164,6 +165,8 @@ class LocalRecoveryTests(unittest.TestCase):
             self.fail("Queued Job still present")
 
     def test_local_admin_actions_work_without_an_oauth_configuration(self):
+        previous_umask = os.umask(0o077)
+        self.addCleanup(os.umask, previous_umask)
         tls.generate_tls(self.service)
         audit = Audit(self.state)
         audit.record(401, outcome=AuthOutcome.TOKEN_MISSING)
