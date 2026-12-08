@@ -239,6 +239,60 @@ class AccountProfiles(unittest.TestCase):
             self.assertEqual(self.registry.invoke("oci", oci, ["os", "ns", "get"]), 0)
             self.assertEqual(self.registry.invoke("netlify", netlify, ["status"]), 0)
 
+    def test_vercel_missing_session_blocks_tty_and_agent_without_changing_valid_dispatch(self):
+        with patch.object(accounts, "child", side_effect=self.native):
+            profile = self.connect("vercel")
+        with self.registry.open("vercel", profile) as path:
+            generation, _, _, _ = self.registry.read(path)
+        binary = self.home / "vercel"
+        binary.write_text(
+            f"#!{sys.executable}\n"
+            "import os, pathlib, sys\n"
+            "assert os.isatty(0) == os.isatty(1)\n"
+            "assert not {'CI', 'VERCEL_TOKEN', 'XDG_DATA_DIRS'} & os.environ.keys()\n"
+            "assert os.environ['VERCEL_TOKEN_STORAGE'] == 'file'\n"
+            "assert sys.argv[1:] == ['deploy', '--scope', 'fixture-team']\n"
+            "(pathlib.Path.home() / 'invoked').write_text(str(os.isatty(0)))\n"
+        )
+        binary.chmod(0o700)
+        store = generation / ".local/share/com.vercel.cli"
+        store.mkdir(parents=True, mode=0o700)
+        legacy = generation / ".now"
+        legacy.mkdir(mode=0o700)
+        (legacy / "auth.json").write_text(json.dumps({"token": SECRET}))
+        marker = generation / "invoked"
+        command = [sys.executable, str(ROOT / "tools/select.py"), "accounts", "run",
+                   "vercel", profile, "deploy", "--scope", "fixture-team"]
+        env = {"HOME": str(self.home), "PATH": str(self.home) + ":/usr/bin:/bin",
+               "VERCEL_TOKEN": SECRET, "XDG_DATA_DIRS": str(self.home)}
+        master, terminal = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, terminal)
+        for tty in (True, False):
+            with self.subTest(tty=tty):
+                auth = store / "auth.json"
+                auth.unlink(missing_ok=True)
+                streams = ({"stdin": terminal, "stdout": terminal, "stderr": terminal} if tty
+                           else {"stdin": subprocess.DEVNULL, "capture_output": True})
+                blocked = subprocess.run(command, env=env, timeout=10, **streams)
+                self.assertEqual(blocked.returncode, 1)
+                if tty:
+                    self.assertTrue(select.select([master], [], [], 5)[0])
+                diagnostic = os.read(master, 4096) if tty else blocked.stderr
+                self.assertIn(b"VERCEL_PROFILE_SESSION_REQUIRED", diagnostic)
+                self.assertFalse(marker.exists())
+                auth.write_text(json.dumps({"token": SECRET}))
+                self.assertEqual(subprocess.run(command, env=env, timeout=10, **streams).returncode, 0)
+                self.assertEqual(marker.read_text(), str(tty))
+                marker.unlink()
+        (store / "auth.json").write_text('{"token": ""}')
+        self.assertEqual(subprocess.run(command, env=env, stdin=subprocess.DEVNULL,
+                                        capture_output=True, timeout=10).returncode, 1)
+        self.assertFalse(marker.exists())
+        shutil.rmtree(store)
+        self.assertEqual(subprocess.run(command, env=env, stdin=subprocess.DEVNULL,
+                                        capture_output=True, timeout=10).returncode, 0)
+
     def test_netlify_missing_selected_token_blocks_implicit_oauth_on_tty(self):
         with patch.object(accounts, "child", side_effect=self.native):
             profile = self.connect("netlify")

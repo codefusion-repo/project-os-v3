@@ -119,15 +119,35 @@ def netlify_has_session(home):
         return False
 
 
+def vercel_has_session(home):
+    # Vercel's Linux lookup picks the first directory (excluding symlinks).
+    # process_env supplies XDG_DATA_HOME and omits XDG_DATA_DIRS.
+    directories = (home / ".local/share/com.vercel.cli", home / ".now", home / ".local/share/now")
+    directory = directories[0]
+    for candidate in directories:
+        try:
+            if stat.S_ISDIR(candidate.lstat().st_mode):
+                directory = candidate
+                break
+        except OSError:
+            continue
+    try:
+        auth = json.loads((directory / "auth.json").read_text(encoding="utf-8-sig"))
+        return isinstance(auth, dict) and isinstance(auth.get("token"), str) and bool(auth["token"])
+    except (OSError, ValueError):
+        return False
+
+
 def child(command, key, home, *, setup=False, capture=False, extra=None):
     env = process_env(key, home)
-    if key == "drive" and not setup and not capture and os.environ.get("PROJECT_OS_JOB_EVIDENCE"):
-        # Only the Job locator and the service preferences location cross the
-        # profile boundary. Drive credentials still come from the selected HOME.
+    if key in {"codex", "drive"} and not setup and not capture and os.environ.get("PROJECT_OS_JOB_EVIDENCE"):
         env["PROJECT_OS_JOB_EVIDENCE"] = os.environ["PROJECT_OS_JOB_EVIDENCE"]
-        env["PROJECT_OS_NOTIFICATION_HOME"] = str(Path.home())
-    if key == "netlify" and not setup and not netlify_has_session(home):
-        message = "NETLIFY_PROFILE_SESSION_REQUIRED: reconecta el perfil en Integraciones."
+        if key == "drive":
+            # Drive reads service preferences while retaining its selected HOME.
+            env["PROJECT_OS_NOTIFICATION_HOME"] = str(Path.home())
+    if not setup and ((key == "netlify" and not netlify_has_session(home))
+                      or (key == "vercel" and not vercel_has_session(home))):
+        message = f"{key.upper()}_PROFILE_SESSION_REQUIRED: reconecta el perfil en Integraciones."
         if not capture:
             print(message, file=sys.stderr)
         return subprocess.CompletedProcess(command, 1, stdout="", stderr=message)
