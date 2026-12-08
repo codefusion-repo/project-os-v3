@@ -40,6 +40,8 @@ Todos los agentes aplican la misma revisión central verificada, alcance autoriz
 
 Elige la estrategia según intención, complejidad y evidencia requerida, aplicando el adapter de [terminal](adapters/terminal-agent.md) o [Browser Chat](adapters/browser-chat.md#selección-adaptativa-de-ejecutores). Otros agentes pueden leer Markdown directamente. Las herramientas y servicios de ejecución no son agentes autónomos.
 
+**Delegación Codex:** el orquestador selecciona explícitamente modelo y esfuerzo de razonamiento compatibles según encargo, riesgo y decisión del PM. Como orientación proporcional: `medium` para tareas simples delegadas, `high` para implementación sustancial y debugging complejo, `xhigh` para arquitectura y reviews críticas. No uses `none` por omisión ni reduzcas el esfuerzo solicitado silenciosamente. Verifica compatibilidad con la CLI/modelo disponibles y comprueba el modelo y esfuerzo efectivos en el encabezado de la misma ejecución; distingue solicitado, observado y desconocido. Si difieren de lo requerido, no acredites la aprobación técnica: conserva evidencia válida, reconcilia efectos y decide cómo continuar sin repetir trabajo ni imponer otro motor o validador. Respeta las elecciones explícitas compatibles del PM.
+
 Antes de cambiar de ejecutor, confirma la finalización del proceso anterior y conserva exclusividad sobre el checkout. Recupera issue/PR, rama, HEAD, cambios, Jobs, checks y reconcilia efectos externos inciertos. Reutiliza trabajo acreditado, evita duplicaciones y respeta las restricciones y denegaciones vigentes.
 
 ## Decisiones vigentes y continuidad
