@@ -88,7 +88,7 @@ RESEND_VERIFICATION = {
     "query_allowed": "Consulta administrativa permitida. Envío y entrega no verificados.",
     "query_restricted": "Clave reconocida con consulta restringida. Envío y entrega no verificados.",
     "credentials_rejected": "Resend rechazó las credenciales.",
-    "unconfirmed": "Resend no confirmó el acceso.",
+    "unconfirmed": "Acceso de Resend sin confirmar.",
 }
 
 

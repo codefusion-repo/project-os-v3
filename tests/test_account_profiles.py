@@ -403,7 +403,7 @@ else:
         outcomes = [
             (result(output=RESPONSES["resend"]), "consulta restringida"),
             (result(1, '{"verification":"credentials_rejected","secret":"synthetic-private"}'), "rechazó"),
-            (result(1, "synthetic-private"), "no confirmó"),
+            (result(1, "synthetic-private"), "sin confirmar"),
             (subprocess.TimeoutExpired(["synthetic-private"], 45), "agotó"),
         ]
         for outcome, expected in outcomes:
