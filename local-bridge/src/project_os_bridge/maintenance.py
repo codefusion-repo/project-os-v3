@@ -531,18 +531,15 @@ class Maintenance:
         return None
 
     def archive_active(self, record):
-        # Caller holds the maintenance lock. Publish the unchanged record in
-        # the same directory so existing runtimes can still resolve the key.
+        # Keep the observed predecessor active until its durable replacement.
+        # A lost submission can leave an identical copy that is safe to reuse.
         history = self.store / (record["request"]["id"] + ".json")
         if os.path.lexists(history):
-            raise RuntimeError("Maintenance history conflict")
-        self.active.rename(history)
-        try:
+            if validate_record(read_json(history)) != record:
+                raise RuntimeError("Maintenance history conflict")
             sync_dir(self.store)
-        except OSError:
-            # Keep the request active if its retirement could not be synced.
-            history.rename(self.active)
-            raise
+        else:
+            save(history, record)
 
     def public_status(self, record):
         result = public(record)

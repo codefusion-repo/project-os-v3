@@ -108,6 +108,10 @@ class MaintenanceTests(unittest.TestCase):
             attempt(first["id"])
         self.service.transition(self.service.current(), "BLOCKED", "preflight")
         self.assertEqual(attempt("none")["state"], "BLOCKED")
+        # A crash after persisting the historical copy can precede publication
+        # of the next active record. Its consent predecessor must survive.
+        self.service.archive_active(self.service.current())
+        self.assertEqual(self.service.current()["request"]["id"], first["id"])
         with ThreadPoolExecutor(max_workers=2) as pool:
             attempts = [pool.submit(attempt, first["id"]) for _ in range(2)]
             second, duplicate = (future.result(timeout=5) for future in attempts)
