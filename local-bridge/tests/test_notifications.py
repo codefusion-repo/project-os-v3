@@ -287,20 +287,22 @@ import os, sys
 from unittest.mock import Mock, patch
 sys.path.insert(0, {str(package)!r})
 from project_os_bridge import drive_delivery, drive_setup
-if sys.argv[1:3] == ['-I', '-c']:
-    assert sys.argv[3:] == ['from project_os_bridge.drive_delivery import NOTIFICATION_HOME_ENV']
-    assert drive_delivery.NOTIFICATION_HOME_ENV == 'PROJECT_OS_NOTIFICATION_HOME'
-    sys.exit(0)
 assert not {{'CODEX_HOME', 'RESEND_API_KEY'}} & os.environ.keys()
 assert os.environ['PROJECT_OS_NOTIFICATION_HOME'] == {str(service)!r}
 path = drive_setup.credential_path()
 assert str(path) == {str(credential)!r}
 assert 'selected-drive' in path.read_text()
-assert sys.argv[1:4] == ['-I', '-m', 'project_os_bridge.drive_delivery']
-sys.argv = sys.argv[3:]
+assert sys.argv[1] == '-I'
+mode, target, *args = sys.argv[2:]
 with patch.object(drive_delivery, 'DrivePublisher', return_value=Mock(
         deliver=Mock(return_value={{'size': 1}}))):
-    drive_delivery.main()
+    if mode == '-c':
+        sys.argv = ['-c', *args]
+        exec(target)
+    else:
+        assert (mode, target) == ('-m', 'project_os_bridge.drive_delivery')
+        sys.argv = [target, *args]
+        drive_delivery.main()
 """)
             codex = fixture_bin / "codex"
             codex.write_text(f"""#!{sys.executable}
