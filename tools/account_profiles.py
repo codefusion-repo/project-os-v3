@@ -483,6 +483,11 @@ class Profiles:
                     "--flags-file", "--account", "--configuration", "--access-token-file",
                     "--impersonate-service-account"} for arg in args):
                 raise ValueError("GCLOUD_PROFILE_OVERRIDE")
+            # These two native options override the selected credentials directly.
+            if key == "oci" and any(arg.partition("=")[0] == "--config-file" for arg in args):
+                raise ValueError("OCI_PROFILE_OVERRIDE")
+            if key == "netlify" and any(arg.partition("=")[0] == "--auth" for arg in args):
+                raise ValueError("NETLIFY_PROFILE_OVERRIDE")
             extra = None
             if key == "infisical" and method == "machine":
                 extra = self.infisical_machine_env(home)

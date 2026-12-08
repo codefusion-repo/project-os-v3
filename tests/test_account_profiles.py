@@ -217,6 +217,21 @@ class AccountProfiles(unittest.TestCase):
             self.assertEqual(accounts.process_env("vercel", self.home)["VERCEL_TOKEN_STORAGE"], "file")
             self.assertNotIn("CLOUDSDK_AUTH_ACCESS_TOKEN", accounts.process_env("gcloud", self.home))
 
+    def test_oci_and_netlify_do_not_forward_direct_credential_overrides(self):
+        with patch.object(accounts, "child", side_effect=self.native):
+            oci = self.connect("oci")
+            netlify = self.connect("netlify")
+        with patch.object(accounts, "child", return_value=result()) as child:
+            for key, profile, command, option, value in (
+                    ("oci", oci, ["os", "ns", "get"], "--config-file", "fixture-other-config"),
+                    ("netlify", netlify, ["status"], "--auth", SECRET)):
+                for args in ([option, value], [option + "=" + value]):
+                    with self.assertRaisesRegex(ValueError, "^" + key.upper() + "_PROFILE_OVERRIDE$"):
+                        self.registry.invoke(key, profile, [*command, *args])
+            child.assert_not_called()
+            self.assertEqual(self.registry.invoke("oci", oci, ["os", "ns", "get"]), 0)
+            self.assertEqual(self.registry.invoke("netlify", netlify, ["status"]), 0)
+
     def test_permissions_and_lock_do_not_touch_original_session(self):
         with patch.object(accounts, "child", side_effect=self.native):
             profile = self.connect("github")
