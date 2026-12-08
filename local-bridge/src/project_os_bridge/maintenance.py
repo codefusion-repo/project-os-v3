@@ -518,6 +518,13 @@ class Maintenance:
     def current(self):
         return validate_record(read_json(self.active)) if os.path.lexists(self.active) else None
 
+    def tui_predecessor(self, active):
+        # A verified recovery or an interruption between archive and publish
+        # can leave only history. Keep the last observed request as the epoch.
+        return active or max(maintenance_records(self.store),
+                             key=lambda record: datetime.fromisoformat(record["updated_at"]),
+                             default=None)
+
     def lookup(self, ident):
         active = self.current()
         if active and active["request"]["id"] == ident:
@@ -531,15 +538,18 @@ class Maintenance:
         return None
 
     def archive_active(self, record):
-        # Keep the observed predecessor active until its durable replacement.
-        # A lost submission can leave an identical copy that is safe to reuse.
+        # Caller holds the maintenance lock. Publish the unchanged record in
+        # the same directory so existing runtimes can still resolve the key.
         history = self.store / (record["request"]["id"] + ".json")
         if os.path.lexists(history):
-            if validate_record(read_json(history)) != record:
-                raise RuntimeError("Maintenance history conflict")
+            raise RuntimeError("Maintenance history conflict")
+        self.active.rename(history)
+        try:
             sync_dir(self.store)
-        else:
-            save(history, record)
+        except OSError:
+            # Keep the request active if its retirement could not be synced.
+            history.rename(self.active)
+            raise
 
     def public_status(self, record):
         result = public(record)
@@ -621,8 +631,10 @@ class Maintenance:
                 old = self.current()
                 if old and old["state"] not in TERMINAL:
                     raise RuntimeError("MAINTENANCE_BUSY_OR_UNCONFIRMED")
-                if tui_after is not None and tui_after != (old["request"]["id"] if old else "none"):
-                    raise RuntimeError("MAINTENANCE_OBSERVATION_CHANGED")
+                if tui_after is not None:
+                    predecessor = self.tui_predecessor(old)
+                    if tui_after != (predecessor["request"]["id"] if predecessor else "none"):
+                        raise RuntimeError("MAINTENANCE_OBSERVATION_CHANGED")
                 previous = receipt(self.venv)
                 if previous["sha"] != expected:
                     raise ValueError("INSTALLED_SHA_MISMATCH")
@@ -687,7 +699,8 @@ class Maintenance:
                        if artifact["name"].startswith(prefix)]
             if evidence["total_count"] != len(evidence["artifacts"]) or len(matches) != 1:
                 raise ValueError("Unconfirmed wheel evidence")
-            after = active["request"]["id"] if active else "none"
+            predecessor = self.tui_predecessor(active)
+            after = predecessor["request"]["id"] if predecessor else "none"
             key = tui_update_key(current, target, matches[0], run["id"], after)
             req = request("update", current, target, matches[0], run["id"], request_id(key))
         approved_main(req, config)

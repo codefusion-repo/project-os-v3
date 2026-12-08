@@ -1142,6 +1142,15 @@ class ContextualBridgeMenu(unittest.TestCase):
                                 ("update-status", "--id", ident), ("update-status",)])
         self.assertIn("ACCEPTED", str(ui.shown))
         self.assertNotIn("SUCCEEDED", str(ui.shown))
+        recovered = {"state": "LOCAL_RECOVERY_REQUIRED", "id": predecessor, "archived": True,
+                     "recovery": {"state": "LOCAL_READY"}}
+        succeeded = {"state": "SUCCEEDED", "id": ident}
+        with (patch.object(admin, "status", return_value=self.state()),
+              patch.object(admin, "python", return_value="/fixture/venv/bin/python"),
+              patch.object(ui, "confirm", wraps=ui.confirm) as confirm,
+              patch.object(setup, "bridge_local", side_effect=[(0, recovered), (0, offered), (0, succeeded)])):
+            self.assertTrue(admin.update())
+        self.assertIn("Recuperación local anterior confirmada.", confirm.call_args.args[1])
 
     def test_disconnect_stops_service_and_never_reauthorizes(self):
         admin, ui = self.admin(["disconnect", "back"])

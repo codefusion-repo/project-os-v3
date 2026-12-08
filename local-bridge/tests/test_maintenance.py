@@ -108,10 +108,10 @@ class MaintenanceTests(unittest.TestCase):
             attempt(first["id"])
         self.service.transition(self.service.current(), "BLOCKED", "preflight")
         self.assertEqual(attempt("none")["state"], "BLOCKED")
-        # A crash after persisting the historical copy can precede publication
-        # of the next active record. Its consent predecessor must survive.
+        # A crash after archiving can leave only the predecessor in history.
         self.service.archive_active(self.service.current())
-        self.assertEqual(self.service.current()["request"]["id"], first["id"])
+        self.assertIsNone(self.service.current())
+        self.assertEqual(self.service.tui_predecessor(None)["request"]["id"], first["id"])
         with ThreadPoolExecutor(max_workers=2) as pool:
             attempts = [pool.submit(attempt, first["id"]) for _ in range(2)]
             second, duplicate = (future.result(timeout=5) for future in attempts)
@@ -514,12 +514,14 @@ class MaintenanceTests(unittest.TestCase):
         history = self.service.store / (original["id"] + ".json")
         archived = m.validate_record(m.read_json(history))
         self.assertEqual(archived["state"], "LOCAL_RECOVERY_REQUIRED")
+        self.assertEqual(self.service.tui_predecessor(None), archived)
         self.assertEqual(self.submit(), original)
         with self.assertRaises(ValueError):
             self.submit(target="5" * 40, run_id=124)
         self.launch.assert_called_once()
 
-        next_request = self.submit("next", target="5" * 40, run_id=124)
+        next_key = m.tui_update_key(OLD, NEW, WHEEL, 123, original["id"])
+        next_request = self.submit(next_key, tui_after=original["id"])
         self.assertEqual(next_request["state"], "ACCEPTED")
         self.launch.assert_called_with(next_request["id"])
         self.assertEqual(self.launch.call_count, 2)

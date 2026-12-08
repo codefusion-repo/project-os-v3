@@ -1057,7 +1057,9 @@ class Administration:
                 return value if rc == 0 else None
 
             previous = query("update-status")
-            if not previous or previous["state"] not in ("NOT_FOUND", "SUCCEEDED", "BLOCKED"):
+            recovered = (previous and previous.get("archived")
+                         and previous.get("recovery", {}).get("state") == "LOCAL_READY")
+            if not previous or (previous["state"] not in ("NOT_FOUND", "SUCCEEDED", "BLOCKED") and not recovered):
                 self.ui.show("Actualización", self.evidence(previous))
                 return False
             observed = previous.get("id", "none")
@@ -1086,6 +1088,7 @@ class Administration:
                 return False
             if self.ui.confirm("Instalar revisión integrada" if observed == "none" else "Autorizar un nuevo intento", [
                     *([f'Solicitud anterior {observed}: {previous["state"]}.'] if observed != "none" else []),
+                    *(["Recuperación local anterior confirmada."] if recovered else []),
                     "✓ CI integrado verificado por el coordinador",
                     "Actual: " + result["expected_sha"],
                     "Destino: " + result["target_sha"],

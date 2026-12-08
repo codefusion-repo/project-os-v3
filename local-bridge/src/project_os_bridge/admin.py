@@ -203,8 +203,14 @@ def main():
             if args.id is not None and not DIGEST.fullmatch(args.id):
                 raise ValueError("Invalid maintenance ID")
             with maintenance.locked():
-                record = maintenance.lookup(args.id) if args.id else maintenance.current()
-                result = maintenance.public_status(record) if record else {"state": "NOT_FOUND"}
+                if args.id:
+                    record = maintenance.lookup(args.id)
+                    result = maintenance.public_status(record) if record else {"state": "NOT_FOUND"}
+                else:
+                    active = maintenance.current()
+                    record = maintenance.tui_predecessor(active)
+                    result = ({**maintenance.public_status(record), "archived": active is None}
+                              if record else {"state": "NOT_FOUND"})
             print(json.dumps(result, ensure_ascii=True))
             return
         if action in ("tls-status", "renew-tls", "audit-status", "archive-audit"):
