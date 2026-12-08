@@ -733,6 +733,22 @@ class AuthTests(unittest.TestCase):
                 self.assertEqual(item["annotations"]["readOnlyHint"], name not in mutations)
             self.assertEqual(set(tools["github_context"]["inputSchema"]["properties"]), {"repository", "numbers"})
             self.assertEqual(tools["health"]["inputSchema"].get("properties", {}), {})
+            submit_schema = tools["submit_terminal_job"]["inputSchema"]
+            self.assertEqual(set(submit_schema["required"]), {"command", "cwd", "request_key"})
+            flag = submit_schema["properties"]["create_cwd"]
+            self.assertEqual(flag["type"], "boolean")
+            self.assertIs(flag["default"], False)
+            new = self.root / "new-cwd"
+            tool("submit_terminal_job", True, command=["true"], cwd=str(new),
+                 request_key="bad-flag", create_cwd="true")
+            created = tool("submit_terminal_job", command=["pwd"], cwd=str(new),
+                           request_key="new-cwd", create_cwd=True)
+            self.assertFalse(new.exists())
+            run_pending(jobs, enabled=self.verifier.enabled)
+            self.assertEqual(tool("get_job_status", job_id=created["job_id"])["exit_code"], 0)
+            self.assertEqual(tool("get_job_evidence", job_id=created["job_id"],
+                                  stream="stdout")["log"]["text"], str(new) + "\n")
+
             with patch("project_os_bridge.authenticated.installed_receipt", return_value={
                     "sha": "a" * 40, "wheel_sha256": "b" * 64}):
                 self.assertTrue(tool("health")["execution_ready"])

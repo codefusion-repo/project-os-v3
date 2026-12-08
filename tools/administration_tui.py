@@ -1067,8 +1067,9 @@ class Administration:
                     end = datetime.fromisoformat(job["ended_at"]) if job["ended_at"] else datetime.now(timezone.utc)
                     duration = f" · {max(0, int((end - start).total_seconds()))} s"
                 timestamp = job["created_at"][:19].replace("T", " ")
+                wait_reason = " (cwd solapado)" if job.get("cwd_overlap") else ""
                 rows.append(((job["type"], job["job_id"]),
-                             f'{job["state"]} · {types[job["type"]]} · {label} · {context}'
+                             f'{job["state"]}{wait_reason} · {types[job["type"]]} · {label} · {context}'
                              f' — {timestamp} UTC{duration} · ID {job["job_id"]}'))
             return errors + summary, nav[:-1] + rows + nav[-1:]
 

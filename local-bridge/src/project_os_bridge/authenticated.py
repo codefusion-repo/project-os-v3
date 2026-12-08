@@ -21,7 +21,7 @@ from mcp.server.auth.routes import build_resource_metadata_url
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, ValidationError
 from starlette.middleware import Middleware
 from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.middleware.cors import CORSMiddleware
@@ -167,19 +167,23 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
 
     @mcp.tool(annotations=ExternalWrite)
     async def submit_terminal_job(command: Command, cwd: StrictStr, request_key: StrictStr,
-                                  stdin: StrictStr | None = None, label: StrictStr | None = None) -> dict:
+                                  stdin: StrictStr | None = None, label: StrictStr | None = None,
+                                  create_cwd: StrictBool = False) -> dict:
         """Queue native argv or an explicit POSIX shell script. Runs as the service user.
+        Set create_cwd to create a missing directory under an existing parent when dispatched.
         Commands may affect local and remote state. Reuse the request key only for identical input.
         """
         actor = actor_for_request()
 
         def submit():
             if maintenance is None:
-                return jobs.submit(actor, command, cwd, request_key, stdin, label, authorize=principal)
+                return jobs.submit(actor, command, cwd, request_key, stdin, label,
+                                   create_cwd=create_cwd, authorize=principal)
             with maintenance.locked():
                 if maintenance_pending(maintenance):
                     raise ValueError("MAINTENANCE_BUSY_OR_UNCONFIRMED")
-                return jobs.submit(actor, command, cwd, request_key, stdin, label, authorize=principal)
+                return jobs.submit(actor, command, cwd, request_key, stdin, label,
+                                   create_cwd=create_cwd, authorize=principal)
         return await call(submit)
 
     @mcp.tool(annotations=Read)
