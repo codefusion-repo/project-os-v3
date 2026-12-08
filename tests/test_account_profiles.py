@@ -175,6 +175,28 @@ class AccountProfiles(unittest.TestCase):
                     self.registry.disconnect("github", existing)
                 self.ui.menu.side_effect = lambda _, rows, **kw: rows[0][0]
 
+    def test_profile_cleanup_reports_unknown_only_and_is_silent_when_clean(self):
+        with patch.object(accounts, "child", side_effect=self.native):
+            profile = self.connect("github")
+            parent = self.registry.directory("github") / profile
+            unknown = parent / "unrecognized"
+            for has_unknown in (False, True):
+                with self.subTest(has_unknown=has_unknown):
+                    if has_unknown:
+                        unknown.mkdir(mode=0o700)
+                    previous, *_ = self.registry.read(parent)
+                    self.ui.show.reset_mock()
+                    self.assertIs(self.registry.configure("github", self.ui, profile), True)
+                    active, *_ = self.registry.read(parent)
+                    self.assertNotEqual(previous, active)
+                    self.assertEqual(set(parent.iterdir()), {parent / "current.json", active} |
+                                     ({unknown} if has_unknown else set()))
+                    if has_unknown:
+                        self.ui.show.assert_called_once_with(accounts.ACCOUNTS["github"][0],
+                            ["Quedan entradas de perfil pendientes de limpieza local."])
+                    else:
+                        self.ui.show.assert_not_called()
+
     def test_profile_cleanup_preserves_generations_when_metadata_cannot_be_read(self):
         read = self.registry.read
         with patch.object(accounts, "child", side_effect=self.native):
@@ -510,6 +532,60 @@ class AccountProfiles(unittest.TestCase):
                 for profile in expected:
                     self.assertTrue(self.registry.disconnect("github", profile))
 
+    def test_concurrent_enrollment_rechecks_colliding_labels_and_allows_cancellation(self):
+        with patch.object(accounts, "child", side_effect=self.native):
+            original = self.connect("github")
+            ready = Barrier(2)
+            retrying = Event()
+            resume = Event()
+            initial_label = "shared-label"
+            independent_ui = Mock()
+            independent_ui.entry.return_value = initial_label
+
+            def label(prompt):
+                if "Etiqueta en uso" in prompt:
+                    retrying.set()
+                    self.assertTrue(resume.wait(5))
+                    return ""
+                ready.wait(timeout=5)
+                return initial_label
+
+            self.ui.entry.side_effect = label
+            with ThreadPoolExecutor(max_workers=3) as workers:
+                pending = [workers.submit(self.registry.configure, "github", self.ui) for _ in range(2)]
+                try:
+                    self.assertTrue(retrying.wait(5))
+                    self.assertEqual(self.registry.invoke("github", original, ["fixture"]), 0)
+                    with patch.dict(RESPONSES, github="other-holder"):
+                        independent = workers.submit(self.registry.configure, "github", independent_ui)
+                        self.assertIs(independent.result(timeout=5), True)
+                    profiles = dict(self.registry.list("github"))
+                    other = next(profile for profile, name in profiles.items() if name == "other-holder")
+                    self.assertIs(self.registry.rename("github", other, independent_ui), True)
+                finally:
+                    resume.set()
+                self.assertCountEqual([item.result(timeout=5) for item in pending], [True, None])
+            profiles = dict(self.registry.list("github"))
+            directory = self.registry.directory("github")
+            self.assertEqual(set(directory.iterdir()), {directory / profile for profile in profiles})
+            self.assertCountEqual(dict(self.registry.list("github")).values(),
+                                  [RESPONSES["github"], f"{initial_label} · {RESPONSES['github']}",
+                                   f"{initial_label} · other-holder"])
+
+    def test_rename_retries_same_holder_label_without_publishing(self):
+        with patch.object(accounts, "child", side_effect=self.native):
+            original, labeled = (self.connect("github") for _ in range(2))
+        path = self.registry.directory("github") / original
+        before = self.registry.read(path)
+        self.ui.entry.side_effect = ["fixture-secondary", ""]
+        self.assertIsNone(self.registry.rename("github", original, self.ui))
+        self.assertEqual(self.registry.read(path), before)
+        self.assertIn("Etiqueta en uso", self.ui.entry.call_args.args[0])
+        self.ui.entry.side_effect = ["fixture-secondary", "fixture-read-only"]
+        self.assertIs(self.registry.rename("github", original, self.ui), True)
+        self.assertEqual(self.registry.read(path), (*before[:3], "fixture-read-only"))
+        self.assertEqual(self.registry.read(path.parent / labeled)[3], "fixture-secondary")
+
     def test_drive_profile_capabilities_fail_before_native_dispatch(self):
         with patch.object(accounts, "child", side_effect=self.native):
             profile = self.connect("drive")
@@ -517,25 +593,84 @@ class AccountProfiles(unittest.TestCase):
         previous = self.registry.read(directory / profile)
         self.registry.drive_setup_supports.return_value = False
         self.ui.reset_mock()
-        with (patch.object(accounts, "child") as native,
-              patch.object(self.registry, "drive_notice_supported", return_value=False)):
+        with patch.object(accounts, "child") as native:
             for existing in (None, profile):
                 self.assertEqual(self.registry.configure("drive", self.ui, existing),
                                  "drive_profile_setup_unsupported")
             self.assertEqual(self.registry.check("drive", profile),
                              (False, accounts.DRIVE_DIAGNOSTICS["drive_profile_verify_unsupported"]))
             self.ui.guide.assert_not_called()
-            for args in (["notify-folder", "--folder", "fixture"],
-                         ["deliver", "--notify"], ["verify-existing", "--not"]):
-                with redirect_stderr(io.StringIO()) as stderr:
-                    self.assertEqual(self.registry.invoke("drive", profile, args), 1)
-                self.assertIn(accounts.DRIVE_DIAGNOSTICS["drive_profile_notice_unsupported"], stderr.getvalue())
             native.assert_not_called()
             native.return_value = result()
             self.assertEqual(self.registry.invoke("drive", profile, ["reserve"]), 0)
             self.assertEqual(native.call_args.args[2], previous[0])
         self.assertEqual(self.registry.read(directory / profile), previous)
         self.assertEqual({item.name for item in directory.iterdir()}, {profile})
+
+    def test_drive_notice_checks_the_module_in_the_runtime_that_dispatches(self):
+        with patch.object(accounts, "child", side_effect=self.native):
+            profile = self.connect("drive")
+        active, *_ = self.registry.read(self.registry.directory("drive") / profile)
+        runtime = self.home / "python"
+        restored = self.home / "restored-python"
+        effect = self.home / "effect.json"
+        for executable, capable in ((runtime, True), (restored, False)):
+            package = self.home / "modules" / executable.stem / "project_os_bridge"
+            package.mkdir(parents=True)
+            (package / "__init__.py").touch()
+            (package / "drive_delivery.py").write_text(
+                ("NOTIFICATION_HOME_ENV = 'PROJECT_OS_NOTIFICATION_HOME'\n" if capable else "") +
+                "import json, os, sys\nfrom pathlib import Path\n"
+                "def main():\n"
+                f"    Path({str(effect)!r}).write_text(json.dumps([sys.argv[1:], os.environ['HOME'], "
+                "os.environ.get('PROJECT_OS_NOTIFICATION_HOME')]))\n"
+                "    sys.exit(7)\n"
+                "if __name__ == '__main__': main()\n")
+            executable.write_text(
+                f"#!{sys.executable} -I\n"
+                "import runpy, sys\n"
+                f"sys.path.insert(0, {str(package.parent)!r})\n"
+                "assert sys.argv[1] == '-I'\n"
+                "mode, target, *args = sys.argv[2:]\n"
+                "sys.argv = [target, *args]\n"
+                "if mode == '-m': runpy.run_module(target, run_name='__main__')\n"
+                "else: exec(target)\n")
+            executable.chmod(0o700)
+
+        args = ["deliver", "--notify"]
+        child = accounts.child
+
+        run = subprocess.run
+        diagnostics = []
+
+        def capture(*args, **kwargs):
+            completed = run(*args, **kwargs, stderr=subprocess.PIPE)
+            diagnostics.append(completed.stderr.decode())
+            return completed
+
+        def restore_before_launch(command, *args, **kwargs):
+            restored.replace(runtime)
+            return child(command, *args, **kwargs)
+
+        with (patch.object(setup, "bridge_runtime", return_value=runtime),
+              patch.object(accounts.subprocess, "run", side_effect=capture),
+              patch.dict(os.environ, PROJECT_OS_JOB_EVIDENCE=str(self.home / "job"))):
+            self.assertEqual(self.registry.invoke("drive", profile, args), 7)
+            self.assertEqual(json.loads(effect.read_text()), [args, str(active), str(self.home)])
+            effect.unlink()
+
+            # Same path, replaced after selection and just before exec. The
+            # historical CLI accepted --notify and would call main() unchecked.
+            with patch.object(accounts, "child", side_effect=restore_before_launch):
+                self.assertEqual(self.registry.invoke("drive", profile, args), 1)
+            for notice_args in (["verify-existing", "--not"], ["notify-folder", "--folder", "fixture"]):
+                self.assertEqual(self.registry.invoke("drive", profile, notice_args), 1)
+            self.assertEqual(diagnostics, [""] + [
+                accounts.DRIVE_DIAGNOSTICS["drive_profile_notice_unsupported"] + "\n"] * 3)
+            self.assertFalse(effect.exists())
+
+            self.assertEqual(self.registry.invoke("drive", profile, ["reserve"]), 7)
+            self.assertEqual(json.loads(effect.read_text()), [["reserve"], str(active), str(self.home)])
 
     def test_operation_dispatches_without_preflight_and_verify_is_explicit(self):
         with patch.object(accounts, "child", side_effect=self.native):
@@ -897,6 +1032,32 @@ class AccountProfiles(unittest.TestCase):
             self.assertEqual(api.call_count, calls)
             self.assertEqual(service.read_bytes(), b"fixture session")
             child.assert_not_called()
+
+    def test_cloudflare_reconnect_rechecks_label_when_holder_becomes_known(self):
+        def restricted(endpoint, token):
+            if endpoint == "/user":
+                return None, "cloudflare_restricted"
+            return self.cloudflare_response(endpoint, token)
+
+        with patch.object(accounts, "cloudflare_api", side_effect=self.cloudflare_response) as api:
+            self.connect_cloudflare()
+            confirmed = self.connect_cloudflare()
+            api.side_effect = restricted
+            unknown = self.connect_cloudflare()
+            path = self.registry.directory("cloudflare") / unknown
+            previous = self.registry.read(path)
+            self.assertIsNone(previous[1])
+            self.assertEqual(previous[3], self.registry.read(path.parent / confirmed)[3])
+
+            api.side_effect = self.cloudflare_response
+            self.ui.entry.side_effect = ["synthetic-replacement", None, ""]
+            self.assertIsNone(self.registry.configure("cloudflare", self.ui, unknown))
+            self.assertEqual(self.registry.read(path), previous)
+            self.ui.entry.side_effect = ["synthetic-replacement", None, "fixture-reconnected"]
+            self.assertIs(self.registry.configure("cloudflare", self.ui, unknown), True)
+            home, identity, _, label = self.registry.read(path)
+            self.assertNotEqual(home, previous[0])
+            self.assertEqual((identity, label), ("fixture@example.invalid", "fixture-reconnected"))
 
     def test_cloudflare_legacy_requires_consent_and_missing_token_fails_closed(self):
         with (patch.object(accounts, "cloudflare_api", side_effect=self.cloudflare_response) as api,

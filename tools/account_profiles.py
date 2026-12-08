@@ -628,7 +628,7 @@ class Profiles:
             identity = safe_identity(identity)
         return generation, identity, data.get("method"), safe_identity(data.get("label"))
 
-    def list(self, key, *, identities=False):
+    def list(self, key, *, metadata=False):
         directory = self.directory(key)
         profiles = []
         if directory:
@@ -636,7 +636,7 @@ class Profiles:
                 if ID.fullmatch(path.name) and self.providers.owned_directory(path, private=True):
                     try:
                         _, identity, _, label = self.read(path)
-                        display = identity if identities else " · ".join(filter(None, (label, show_identity(identity))))
+                        display = (identity, label) if metadata else " · ".join(filter(None, (label, show_identity(identity))))
                         profiles.append((path.name, display))
                     except (OSError, ValueError, KeyError, TypeError):
                         # Listing observes a snapshot without locking other profiles.
@@ -658,13 +658,6 @@ class Profiles:
     def drive_setup_supports(self, command, *options):
         code, output = self.providers.probe([*command, "--help"])
         return not code and all(option in output.split() for option in options)
-
-    def drive_notice_supported(self, command):
-        # Check the installed module, including a wheel restored by rollback.
-        code, _ = self.providers.probe([
-            *command[:2], "-c", "from project_os_bridge.drive_delivery import NOTIFICATION_HOME_ENV",
-        ])
-        return not code
 
     def infisical_machine_env(self, home):
         values = self.providers.read_infisical_machine(home=home)
@@ -859,20 +852,19 @@ class Profiles:
                         "La identidad cambió o quedó sin confirmar. Se conservó la sesión anterior.",
                         "Usa Conectar una cuenta para dar de alta otra credencial."])
                     return False
-                needs_distinction = create or (key == "cloudflare" and not label)
-                # Serialize the decision with every configure publication. A
-                # concurrent reconnection can otherwise replace a generation
-                # while the duplicate check is reading its pointer.
+                # Cloudflare can move a previously unconfirmed profile into
+                # a confirmed holder's scope during reconnection.
+                needs_distinction = create or (key == "cloudflare" and (not label or identity != expected))
+                # Compare and publish under the same provider guard. Login and
+                # prompts stay outside it, including retries after a collision.
                 while True:
                     if key == "cloudflare" and label and token in label:
                         return False
                     with self.directory_lock(path.parent, fcntl.LOCK_EX):
-                        if not needs_distinction or label or (identity is not None and not any(
-                                other != profile and same_identity(key, identity, other_identity)
-                                for other, other_identity in self.list(key, identities=True))):
+                        if not needs_distinction or self.distinct_label(key, profile, identity, label):
                             self.write(path, home, identity, method, label)
                             break
-                    label = self.ask_label(ui)
+                    label = self.ask_label(ui, conflict=label is not None)
                     if label is None:
                         return None
                 return diagnostic or True
@@ -908,7 +900,10 @@ class Profiles:
             candidates = (path.iterdir() if active is not None else (home,))
             clean = True
             for candidate in candidates:
-                if candidate == active or not (candidate == previous or GENERATION_ID.fullmatch(candidate.name)):
+                if candidate == active or candidate.name == "current.json":
+                    continue
+                if candidate != previous and not GENERATION_ID.fullmatch(candidate.name):
+                    clean = False
                     continue
                 try:
                     candidate.lstat()
@@ -938,28 +933,50 @@ class Profiles:
             finally:
                 candidate.unlink(missing_ok=True)
 
-    def ask_label(self, ui):
-        value = ui.entry("Etiqueta local para distinguir la credencial (vacío cancela, usa un nombre sin secretos)")
+    def distinct_label(self, key, profile, identity, label):
+        # Call with the provider guard held. Unconfirmed holders are shown by
+        # label alone, so their labels must distinguish them within the provider.
+        if label is None and identity is None:
+            return False
+        for other, metadata in self.list(key, metadata=True):
+            if other == profile or metadata is None:
+                continue
+            other_identity, other_label = metadata
+            same_holder = (other_identity is None if identity is None
+                           else same_identity(key, identity, other_identity))
+            if same_holder and (label is None or label == other_label):
+                return False
+        return True
+
+    def ask_label(self, ui, *, conflict=False):
+        prefix = "Etiqueta en uso para este titular. " if conflict else ""
+        value = ui.entry(prefix + "Etiqueta local para distinguir la credencial (vacío cancela, usa un nombre sin secretos)")
         label = safe_identity(value.strip() if value else None)
         return label if label and len(label) <= 48 else None
 
     def rename(self, key, profile, ui):
-        label = self.ask_label(ui)
-        if label is None:
-            return None
-        with self.open(key, profile, edit=True) as (path, _):
-            home, identity, method, previous_label = self.read(path)
-            if key == "cloudflare":
-                token, _ = read_cloudflare_token(home, method)
-                if token and token in label:
-                    return False
-            if label != previous_label:
-                try:
-                    self.write(path, home, identity, method, label)
-                except (KeyboardInterrupt, OSError):
-                    if self.read(path) != (home, identity, method, label):
-                        raise
-        return True
+        conflict = False
+        while True:
+            label = self.ask_label(ui, conflict=conflict)
+            if label is None:
+                return None
+            with self.open(key, profile, edit=True) as (path, _):
+                home, identity, method, previous_label = self.read(path)
+                if key == "cloudflare":
+                    token, _ = read_cloudflare_token(home, method)
+                    if token and token in label:
+                        return False
+                if label == previous_label:
+                    return True
+                with self.directory_lock(path.parent, fcntl.LOCK_EX):
+                    if self.distinct_label(key, profile, identity, label):
+                        try:
+                            self.write(path, home, identity, method, label)
+                        except (KeyboardInterrupt, OSError):
+                            if self.read(path) != (home, identity, method, label):
+                                raise
+                        return True
+            conflict = True
 
     def disconnect(self, key, profile):
         with self.open(key, profile, edit=True) as (path, _):
@@ -1061,10 +1078,30 @@ class Profiles:
                         raise ValueError("WRANGLER_PROFILE_OVERRIDE")
                     return child(command, key, home, lock=lock, publication=publication, extra=extra).returncode
             command = args if key == "github" and args[:1] == ["git"] else self.command(key, args)
-            if key == "drive" and drive_notice_requested(args) and not self.drive_notice_supported(command):
-                print(DRIVE_DIAGNOSTICS["drive_profile_notice_unsupported"], file=sys.stderr)
-                return 1
+            if key == "drive" and drive_notice_requested(args):
+                command = drive_notice_command(command)
             return child(command, key, home, lock=lock, extra=extra).returncode
+
+
+def drive_notice_command(command):
+    # Resolve the capability and call the imported module in one interpreter.
+    # A concurrent wheel restore can choose either runtime but cannot swap it
+    # between the check and main(). Keep the normal CLI argv for argparse.
+    script = """
+import sys
+
+try:
+    from project_os_bridge import drive_delivery
+except ImportError:
+    drive_delivery = None
+
+if not hasattr(drive_delivery, "NOTIFICATION_HOME_ENV"):
+    print(sys.argv[1], file=sys.stderr)
+    sys.exit(1)
+sys.argv = [drive_delivery.__file__, *sys.argv[2:]]
+drive_delivery.main()
+"""
+    return [*command[:2], "-c", script, DRIVE_DIAGNOSTICS["drive_profile_notice_unsupported"], *command[4:]]
 
 
 def drive_notice_requested(args):
