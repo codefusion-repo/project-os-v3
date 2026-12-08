@@ -62,8 +62,8 @@ La retención es local. Para limpieza explícita usa `project-os-bridge-admin --
 | Configuración | Identidad OAuth, configuración de túnel y servicio, TLS y acceso general de instalación. Preferencias privadas opcionales y sesiones de proveedores independientes. El opt-in de mantenimiento protege el reemplazo del propio runtime. |
 | TUI | Integraciones, Entorno y diagnóstico, Job Monitor, Actualización y lista opcional de proyectos. |
 
-## Invariancia de la metodología
+## Metodología común y continuidad de ejecución
 
-El Bridge es un proveedor de capacidad, no un agente ni una autoridad metodológica. Browser puede implementar directamente en GitHub o mediante el terminal general; Codex es opcional y usa el mismo entorno. Todos los ejecutores aplican [PROJECT_OS.md](../PROJECT_OS.md) desde la revisión central verificada. La evidencia de un Job no sustituye la revisión del diff, los controles de integración ni la autorización del efecto solicitado.
+El Bridge ejecuta procesos y conserva evidencia; no es un agente ni una autoridad metodológica. Todos los ejecutores aplican la [metodología común y continuidad](../PROJECT_OS.md#metodología-común-y-continuidad-de-ejecución). La selección operativa corresponde al [adapter Browser](../adapters/browser-chat.md#selección-adaptativa-de-ejecutores). La evidencia de un Job no sustituye la revisión del diff, los controles de integración ni la autorización del efecto solicitado.
 
 El catálogo MCP se comprueba con el contrato HTTP de las pruebas del Bridge. Los detalles de operación y recuperación están en [Validación WSL](WSL-VALIDATION.md) y [Seguridad](SECURITY.md).

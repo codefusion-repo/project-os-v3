@@ -10,7 +10,7 @@ Antes de cualquier mutación, recupera y verifica PROJECT_OS.md desde la referen
 
 ### Selección adaptativa de ejecutores
 
-Browser recupera contexto, razona, selecciona, orquesta, verifica y revisa según [invariancia metodológica](../PROJECT_OS.md#invariancia-de-la-metodología-entre-proveedores). Respeta la vía efectiva indicada por el PM; si no, elige según alcance, complejidad, capacidad observada, evidencia y coste, sin umbrales ni gates extra. Preferencias:
+Browser recupera contexto, razona, selecciona, orquesta, verifica y revisa según [metodología común y continuidad](../PROJECT_OS.md#metodología-común-y-continuidad-de-ejecución). Respeta la vía efectiva indicada por el PM; si no, elige según alcance, complejidad, capacidad observada, evidencia y coste, sin umbrales ni gates extra. Preferencias:
 
 - **GitHub Connector:** gestión y consultas remotas (issues, PRs, comentarios, checks, review, merge protegido), cambios acotados verificables en remoto. Sin Bridge, continúa operaciones compatibles e informa límites.
 - **Terminal directo mediante Local Bridge:** Git/CLI, scripts, diagnósticos, builds, pruebas y cambios localizados. Usa `submit_terminal_job`, checkout y herramientas existentes; prototipos en carpetas autorizadas. Bridge transporta, ejecuta y conserva evidencia y lifecycle; no razona ni decide arquitectura.
