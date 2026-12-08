@@ -1184,6 +1184,35 @@ def github_https_ready(run, which):
     return rc == 0 and len(values) == 2 and values[0] == "" and values[1] in expected
 
 
+def install_apt_packages(name, command, ui, launch, *, details=()):
+    if platform.system() != "Linux" or not ubuntu():
+        return False
+    if not ui.confirm("Instalar " + name, [" ".join(command), *details]):
+        return None
+    return launch(list(command)) == 0
+
+
+def prepare_aws_install(ui):
+    required = ("unzip", "gpg")
+    missing = [binary for binary in required if not shutil.which(binary)]
+    if not missing:
+        return True
+    if not shutil.which("sudo") or not shutil.which("apt-get"):
+        ui.show("AWS CLI v2", ["Se necesitan sudo y APT para instalar: " + ", ".join(missing)])
+        return False
+    installed = install_apt_packages(
+        "prerrequisitos de AWS CLI v2", ("sudo", "apt-get", "install", *missing), ui, execute,
+        details=("sudo se usa solo para estos paquetes del sistema. AWS CLI v2 se instala sin root.",))
+    if installed is None:
+        return None
+    if not installed or any(not shutil.which(binary) for binary in required):
+        ui.show("AWS CLI v2", [
+            "Prerrequisitos pendientes: " + ", ".join(missing),
+            "La instalación con APT requiere Ubuntu. Puedes reintentar desde Configurar."])
+        return False
+    return True
+
+
 def prepare_native_tool(name, provider, ui, *, run, launch, which, status=None):
     if status is None:
         status = native_detect(provider, run=run, which=which)
@@ -1194,10 +1223,10 @@ def prepare_native_tool(name, provider, ui, *, run, launch, which, status=None):
             ok = install_npm_provider(provider, ui, run, launch, which)
         elif provider.get("release"):
             ok = install_release(provider["release"], ui, launch)
-        elif command and platform.system() == "Linux" and ubuntu():
-            if not ui.confirm("Instalar " + name, [" ".join(command)]):
+        elif command:
+            ok = install_apt_packages(name, command, ui, launch)
+            if ok is None:
                 return False
-            ok = launch(list(command)) == 0
         else:
             ok = False
         if not ok or native_detect(provider, run=run, which=which) != "Instalado":

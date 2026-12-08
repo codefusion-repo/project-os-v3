@@ -119,6 +119,74 @@ class AccountProfiles(unittest.TestCase):
         self.assertNotEqual(sorted(parent.iterdir()), before)
         self.assertIn(second, dict(self.registry.list("github")))
 
+    def test_sigint_at_profile_publication_reports_effective_tui_result(self):
+        admin = tui.Administration(selector, setup, ui=self.ui)
+        replace = os.replace
+        for create, committed in ((True, False), (True, True), (False, False), (False, True)):
+            with self.subTest(create=create, committed=committed):
+                with patch.object(accounts, "child", side_effect=self.native):
+                    profile = None if create else self.connect("github")
+                before = dict(self.registry.list("github"))
+                if profile:
+                    parent = self.registry.directory("github") / profile
+                    previous = self.registry.read(parent)[0]
+                    (previous / "test-credential").write_text("synthetic-previous")
+                    metadata = (parent / "current.json").read_bytes()
+
+                def interrupt(source, destination):
+                    self.assertEqual(destination.name, "current.json")
+                    with self.assertRaises(BlockingIOError):
+                        with self.registry.open("github", destination.parent.name):
+                            pass
+                    if committed:
+                        replace(source, destination)
+                    os.kill(os.getpid(), signal.SIGINT)
+
+                self.ui.menu.side_effect = (["configure", "back"] if create
+                                            else [profile, "repair", "back", "back"])
+                with (patch.object(accounts, "child", side_effect=self.native),
+                      patch.object(setup, "native_detect", return_value="Instalado"),
+                      patch.object(os, "replace", side_effect=interrupt) as publish):
+                    admin.account_menu(accounts, "github")
+                publish.assert_called_once()
+                self.ui.command_result.assert_called_with(
+                    "Git y GitHub", ["Operación confirmada." if committed else "Operación cancelada."])
+                after = dict(self.registry.list("github"))
+                if create and committed:
+                    self.assertEqual(len(after), len(before) + 1)
+                    profile, = after.keys() - before.keys()
+                else:
+                    self.assertEqual(after, before)
+                directory = self.registry.directory("github")
+                self.assertEqual({path.name for path in directory.iterdir()}, after.keys())
+                if profile:
+                    with self.registry.open("github", profile) as parent:
+                        active, *_ = self.registry.read(parent)
+                        self.assertEqual({item.name for item in parent.iterdir()}, {"current.json", active.name})
+                        self.assertEqual((active / "test-credential").read_text(),
+                                         SECRET if committed else "synthetic-previous")
+                        if not create:
+                            self.assertEqual(previous.exists(), not committed)
+                            if not committed:
+                                self.assertEqual((parent / "current.json").read_bytes(), metadata)
+                for existing in after:
+                    self.registry.disconnect("github", existing)
+                self.ui.menu.side_effect = lambda _, rows, **kw: rows[0][0]
+
+    def test_profile_cleanup_preserves_generations_when_metadata_cannot_be_read(self):
+        read = self.registry.read
+        with patch.object(accounts, "child", side_effect=self.native):
+            profile = self.connect("github")
+            parent = self.registry.directory("github") / profile
+            previous, *_ = read(parent)
+            with patch.object(self.registry, "read", side_effect=[read(parent), PermissionError()]):
+                self.assertIs(self.registry.configure("github", self.ui, profile), True)
+        active, *_ = read(parent)
+        self.assertNotEqual(active, previous)
+        self.assertEqual({item.name for item in parent.iterdir()}, {"current.json", active.name, previous.name})
+        for generation in (active, previous):
+            self.assertEqual((generation / "test-credential").read_text(), SECRET)
+
     def test_explicit_selection_and_two_concurrent_processes(self):
         with patch.object(accounts, "child", side_effect=self.native):
             first, second = (self.connect("github") for _ in range(2))
@@ -956,6 +1024,81 @@ else:
         self.assertEqual(missing.stdout, "")
         self.assertEqual([path.read_bytes() for path in paths], before)
 
+    def test_aws_install_prerequisites_use_native_consent_before_mutating_target(self):
+        target = setup.provider_directory() / "aws"
+        target.mkdir(mode=0o700, parents=True)
+        (target / accounts.INSTALL_MARKER).touch(mode=0o600)
+        sentinel = target / "partial-fixture"
+        sentinel.touch()
+        for missing, scenario, expected in (
+            ((), "present", True),
+            (("unzip",), "installed", True),
+            (("gpg",), "installed", True),
+            (("unzip", "gpg"), "installed", True),
+            (("gpg",), "cancel", None),
+            (("gpg",), "no sudo", False),
+            (("gpg",), "no apt", False),
+            (("gpg",), "apt failure", False),
+            (("gpg",), "unsupported", False),
+            (("gpg",), "still missing", False),
+        ):
+            with self.subTest(missing=missing, scenario=scenario):
+                available = {"sudo", "apt-get", "unzip", "gpg"} - set(missing)
+                if scenario in {"no sudo", "no apt"}:
+                    available.remove("sudo" if scenario == "no sudo" else "apt-get")
+                self.ui.confirm.reset_mock()
+                self.ui.confirm.side_effect = [True, scenario != "cancel"]
+
+                def apt(command):
+                    self.assertTrue(sentinel.exists())
+                    self.assertEqual(command, ["sudo", "apt-get", "install", *missing])
+                    if scenario == "installed":
+                        available.update(missing)
+                    return 1 if scenario == "apt failure" else 0
+
+                with (patch.object(shutil, "which", side_effect=lambda binary: binary if binary in available else None),
+                      patch.object(setup, "ubuntu", return_value=scenario != "unsupported"),
+                      patch.object(setup, "execute", side_effect=apt) as launch,
+                      patch.object(accounts, "download", side_effect=OSError("fixture stops before download")) as download,
+                      patch.object(accounts.subprocess, "run") as installer):
+                    if expected is True:
+                        with self.assertRaisesRegex(OSError, "fixture stops before download"):
+                            accounts.install_cloud("aws", setup, self.ui)
+                        download.assert_called_once()
+                        self.assertFalse(target.exists())
+                        target.mkdir(mode=0o700)
+                        (target / accounts.INSTALL_MARKER).touch(mode=0o600)
+                        sentinel.touch()
+                    else:
+                        self.assertIs(accounts.install_cloud("aws", setup, self.ui), expected)
+                        download.assert_not_called()
+                        self.assertTrue(sentinel.exists())
+                    installer.assert_not_called()
+                self.assertEqual(launch.call_count, int(scenario in {"installed", "apt failure", "still missing"}))
+                if launch.called or scenario == "cancel":
+                    self.assertIn("sudo se usa solo para estos paquetes", self.ui.confirm.call_args.args[1][1])
+
+    def test_aws_tui_reuses_compatible_cli_and_offers_install_for_v1_or_retry(self):
+        admin = tui.Administration(selector, setup, ui=self.ui)
+        target = setup.provider_directory() / "aws"
+        target.mkdir(mode=0o700, parents=True)
+        (target / accounts.INSTALL_MARKER).touch(mode=0o600)
+        for status, path, install in (
+            ("AWS CLI v1", "/fixture/bin/aws", True),
+            ("Ausente", None, True),
+            ("Instalado", str(target / "bin/aws"), True),
+            ("Instalado", "/fixture/bin/aws", False),
+        ):
+            with self.subTest(status=status, path=path):
+                self.ui.menu.side_effect = ["configure", "back"]
+                with (patch.object(setup, "native_detect", return_value=status),
+                      patch.object(shutil, "which", return_value=path),
+                      patch.object(accounts, "install_cloud", return_value=None) as install_cloud,
+                      patch.object(accounts.Profiles, "configure", return_value=True) as configure):
+                    admin.account_menu(accounts, "aws")
+                self.assertEqual(install_cloud.call_count, int(install))
+                self.assertEqual(configure.call_count, int(not install))
+
     def test_cloud_install_recovers_after_sigterm_with_official_command_fixtures(self):
         self.ui.confirm.return_value = True
         for key, tool in (("aws", "aws"), ("oci", "oci"), ("gcloud", "gcloud")):
@@ -971,7 +1114,9 @@ from test_account_profiles import accounts, setup
 def pause(*args, **kwargs):
     print("started", flush=True)
     time.sleep(60)
-with patch.object(accounts, "download", side_effect=pause), patch.object(accounts.subprocess, "run", side_effect=pause):
+with (patch.object(accounts, "download", side_effect=pause),
+      patch.object(accounts.subprocess, "run", side_effect=pause),
+      patch.object(setup, "prepare_aws_install", return_value=True)):
     accounts.install_cloud(sys.argv[1], setup, Mock())
 """
                 with subprocess.Popen([sys.executable, "-B", "-c", script, key], cwd=ROOT,
@@ -1031,6 +1176,7 @@ with patch.object(accounts, "download", side_effect=pause), patch.object(account
                 digest = accounts.hashlib.sha256(b"cloud-archive-fixture").hexdigest()
                 with patch.object(accounts, "download", side_effect=fake_download), \
                         patch.object(accounts.subprocess, "run", side_effect=fake_run), \
+                        patch.object(setup, "prepare_aws_install", return_value=True), \
                         patch.object(accounts.platform, "machine", return_value="x86_64"), \
                         patch.dict(accounts.GCLOUD_ARCHIVE, x86_64=("x86_64", digest)):
                     self.assertTrue(accounts.install_cloud(key, setup, self.ui))

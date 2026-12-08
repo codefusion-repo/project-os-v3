@@ -455,9 +455,13 @@ class Administration:
                     if provider:
                         if key in accounts.CLOUD_DOCS:
                             target = self.providers.provider_directory() / key
-                            if (status == "Ausente"
-                                    or (status == "AWS CLI v1" and not os.path.lexists(target))
-                                    or (target / accounts.INSTALL_MARKER).is_file()):
+                            needs_install = (status == "Ausente"
+                                             or (status == "AWS CLI v1" and not os.path.lexists(target))
+                                             or (target / accounts.INSTALL_MARKER).is_file())
+                            if key == "aws" and needs_install and status == "Instalado":
+                                # A working external v2 takes precedence over an unfinished managed copy.
+                                needs_install = shutil.which("aws") == str(target / "bin/aws")
+                            if needs_install:
                                 installed = accounts.install_cloud(key, self.providers, self.ui)
                                 if not installed:
                                     self.account_result(name, installed)

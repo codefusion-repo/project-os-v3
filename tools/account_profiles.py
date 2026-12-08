@@ -423,6 +423,10 @@ def _install_cloud(key, providers, ui, target, lock):
             "Instalación opcional en el espacio del usuario, sin configurar cuentas.",
             CLOUD_DOCS[key]]):
         return None
+    if key == "aws":
+        ready = providers.prepare_aws_install(ui)
+        if ready is not True:
+            return ready
     owns_target = False
     try:
         if key != "gcloud":
@@ -727,10 +731,9 @@ class Profiles:
                         "Para guardar otra credencial por separado, usa Conectar una cuenta."]):
                     return None
             home = path / uuid.uuid4().hex
-            home.mkdir(mode=0o700)
             method = None
-            keep = False
             try:
+                home.mkdir(mode=0o700)
                 args = ACCOUNTS[key][2]
                 if key == "cloudflare":
                     token = ui.entry("API token de Cloudflare (vacío cancela)", secret=True)
@@ -819,15 +822,39 @@ class Profiles:
                 if key == "cloudflare" and label and token in label:
                     return False
                 self.write(path, home, identity, method, label)
-                keep = True
-                if previous is not None:
-                    shutil.rmtree(previous)
+                return diagnostic or True
+            except (KeyboardInterrupt, OSError):
+                # os.replace may have completed before the exception reached us.
+                try:
+                    active, *_ = self.read(path)
+                except (OSError, ValueError, KeyError, TypeError):
+                    active = None
+                if active != home:
+                    raise
                 return diagnostic or True
             finally:
-                if not keep:
+                self.clean_generations(path, home, previous)
+
+    def clean_generations(self, path, home, previous):
+        # The exclusive profile lock is held. Only remove a generation when
+        # current.json confirms which one survived, or a new profile has no pointer.
+        try:
+            try:
+                active, *_ = self.read(path)
+            except FileNotFoundError:
+                if previous is not None:
+                    return
+                active = None
+            if active == home and previous is not None:
+                shutil.rmtree(previous)
+            elif active == previous:
+                if home.exists():
                     shutil.rmtree(home)
-                    if create:
-                        path.rmdir()
+                if active is None:
+                    path.rmdir()
+        except (OSError, ValueError, KeyError, TypeError, KeyboardInterrupt):
+            # Keep uncertain data. Cleanup failure cannot undo publication.
+            pass
 
     def write(self, path, home, identity, method, label):
         with tempfile.NamedTemporaryFile(mode="w", dir=path, delete=False) as stream:
