@@ -1,4 +1,7 @@
 """Administration menus for the Project OS installation."""
+import asyncio
+from collections import Counter
+from datetime import datetime, timezone
 import json
 import os
 import tempfile
@@ -36,18 +39,21 @@ def clean(value):
 
 
 class Terminal:
-    def menu(self, title, options, *, descriptions=(), multiple=False, selected=(), review_scope=False, dismiss=False, focus=None, actions=()):
+    def menu(self, title, options, *, descriptions=(), multiple=False, selected=(), review_scope=False, dismiss=False, focus=None, actions=(), live=None):
         options = list(options)
         from textwrap import wrap
-        # Preserve the status color on continuation rows, including narrow terminals.
-        detail_rows = []
-        for line in descriptions:
-            line = clean(line)
-            style = {"✓": "success", "●": "pending", "×": "error"}.get(line[:1], "hint")
-            detail_rows.extend((style, part) for part in
-                               (wrap(line, width=max(10, self.terminal_columns() - 1),
-                                     subsequent_indent="  ") or [""]))
-        descriptions = detail_rows
+        def description_rows(lines):
+            detail_rows = []
+            for line in lines:
+                line = clean(line)
+                style = {"✓": "success", "●": "pending", "×": "error"}.get(line[:1], "hint")
+                detail_rows.extend((style, part) for part in
+                                   (wrap(line, width=max(10, self.terminal_columns() - 1),
+                                         subsequent_indent="  ") or [""]))
+            return detail_rows
+
+        pinned = description_rows(descriptions[:2]) if live is not None else []
+        descriptions = description_rows(descriptions[2:] if live is not None else descriptions)
         if not options:
             return [] if multiple else None
         # Negative indices focus informational rows, never an action. Review
@@ -89,6 +95,30 @@ class Terminal:
             if multiple and index >= 0 and options[index][0] not in actions:
                 checked.symmetric_difference_update({options[index][0]})
 
+        refresh = asyncio.Event()
+
+        async def poll(app):
+            nonlocal descriptions, options, index, first_detail, pinned
+            while True:
+                refresh.clear()
+                lines, updated = await live()
+                updated = list(updated)
+                new_pinned = description_rows(lines[:2])
+                new_descriptions = description_rows(lines[2:])
+                if new_pinned != pinned or new_descriptions != descriptions or updated != options:
+                    focused = options[index][0] if index >= 0 else None
+                    if index >= 0:
+                        index = next((i for i, (key, _) in enumerate(updated) if key == focused),
+                                     min(index, len(updated) - 1))
+                    pinned, descriptions, options = new_pinned, new_descriptions, updated
+                    first_detail = -len(descriptions)
+                    index = max(index, first_detail)
+                    app.invalidate()
+                try:
+                    await asyncio.wait_for(refresh.wait(), timeout=2)
+                except asyncio.TimeoutError:
+                    pass
+
         @keys.add("enter")
         def accept(event):
             nonlocal index
@@ -96,6 +126,9 @@ class Terminal:
                 # Las instrucciones son texto, incluso al desplazar su vista.
                 return
             key = options[index][0]
+            if live is not None and key == "refresh":
+                refresh.set()
+                return
             if multiple and actions:
                 if key not in actions:
                     checked.symmetric_difference_update({key})
@@ -123,7 +156,11 @@ class Terminal:
                 if multiple and key not in actions:
                     prefix += "[✓] " if key in checked else "[ ] "
                 name, separator, description = clean(label).partition(" — ")
-                yield ("class:active" if index == row else ""), prefix + name
+                state_style = {"RUNNING": "success", "QUEUED": "pending", "FAILED": "error",
+                               "BLOCKED": "error", "LOCAL_RECOVERY_REQUIRED": "error"}
+                state = name.partition(" · ")[0]
+                tone = state_style.get(state, "") if live is not None else ""
+                yield ("class:active" if index == row else "class:" + tone if tone else ""), prefix + name
                 if separator:
                     yield "", "\n"
                     yield "class:hint", "    " + description
@@ -140,15 +177,23 @@ class Terminal:
         instructions = ("↑ ↓ mover   Espacio marcar   Enter elegir   Esc volver" if actions else
                         "↑ ↓ mover   Espacio marcar   Enter aplicar   Esc volver" if multiple else
                         "↑ ↓ mover   Enter elegir   Esc volver")
-        if descriptions:
+        if descriptions or live is not None:
             instructions += "   PgUp detalles · PgDn opciones"
         body = Window(FormattedTextControl(lambda: list(rows()), focusable=True), style="class:panel", wrap_lines=True, always_hide_cursor=True)
-        panels = [header, body, Window(FormattedTextControl([("class:footer", instructions)]),
+        panels = [header]
+        if live is not None:
+            panels.append(Window(FormattedTextControl(lambda: [("class:" + style, line + "\n")
+                                                                 for style, line in pinned]),
+                                 height=lambda: len(pinned), wrap_lines=False))
+        panels.extend([body, Window(FormattedTextControl([("class:footer", instructions)]),
                                        style="class:footer", height=lambda: min(3, max(1, (len(instructions) + max(1, self.terminal_columns()) - 1)
-                                                                // max(1, self.terminal_columns()))), wrap_lines=True)]
+                                                                // max(1, self.terminal_columns()))), wrap_lines=True)])
         try:
-            return Application(layout=Layout(HSplit(panels), focused_element=body),
-                               key_bindings=keys, style=STYLE, full_screen=True).run()
+            application = Application(layout=Layout(HSplit(panels), focused_element=body),
+                                      key_bindings=keys, style=STYLE, full_screen=True)
+            if live is not None:
+                return application.run(pre_run=lambda: application.create_background_task(poll(application)))
+            return application.run()
         finally:
             # prompt_toolkit restores the previous visible buffer on leaving the
             # alternate screen. Clear that buffer between acknowledged operations.
@@ -779,43 +824,162 @@ class Administration:
         return json.dumps(result, indent=2, ensure_ascii=True).splitlines() if result else ["Evidencia no disponible."]
 
     def monitor(self):
-        cursor, state = None, None
+        python = self.python()
+        if not python or not os.path.lexists(self.instance):
+            self.ui.show("Job Monitor", ["× Bridge no disponible. Verifica la instalación y su receipt."])
+            return
+
+        filters = dict(state=None, type=None, project=None)
+        activity = False
+        anchors = [None]
+        focus = None
+        snapshot = None
+        registry = {}
+        next_anchor = None
+        page_size = 10
+        types = {"terminal": "Terminal", "maintenance": "Mantenimiento"}
+
+        def key(job):
+            return job["created_at"], job["type"], job["job_id"]
+
+        def query(*args):
+            return self.providers.bridge_query(python, self.instance, *args)
+
+        def refresh():
+            page = query("jobs", "--snapshot")
+            try:
+                projects = {Path(entry["path"]).resolve(): entry["name"]
+                            for entry in self.project_entries(self.projects_path())}
+            except (OSError, TypeError, ValueError, RuntimeError):
+                projects = None
+            return page, projects
+
+        errors = []
+
+        def render():
+            nonlocal next_anchor
+            nav = [("refresh", "Actualizar"), ("state", "Filtrar por estado"),
+                   ("type", "Filtrar por tipo"), ("project", "Filtrar por proyecto"),
+                   ("activity", "Ver historial" if activity else "Ver actividad"),
+                   ("back", "Volver")]
+            if snapshot is None:
+                return errors or ["Consultando ejecuciones…"], nav
+
+            jobs = snapshot["jobs"]
+            counts = Counter(row["state"] for row in jobs if row["type"] == "terminal")
+            maintenance_counts = Counter(row["state"] for row in jobs if row["type"] == "maintenance")
+            slots = snapshot["slots"]
+            running, unconfirmed = snapshot["running"], snapshot["unconfirmed"]
+            reserved = running + unconfirmed
+            project = filters["project"]
+            project_name = ("Sin proyecto registrado" if project == "" else
+                            registry.get(project, str(project)) if project is not None else "Todos")
+            def totals(kind, title, values):
+                return " · ".join([f"{title} {sum(values.values())}",
+                                   *(f"{state} {values[state]}" for state in snapshot["states"][kind] if values[state])])
+
+            summary = [
+                f'Ocupación {reserved}/{slots} · Cola {counts["QUEUED"]} · Slots libres {max(0, slots - reserved)}',
+                f"En ejecución {running} · Limpieza pendiente {unconfirmed}",
+                totals("terminal", "Terminal global", counts),
+                totals("maintenance", "Mantenimiento global", maintenance_counts),
+                f'{filters["state"] or "Todos"} · {types.get(filters["type"], "Todos")} · {project_name}',
+            ]
+            matched = []
+            for job in jobs:
+                if filters["state"] and job["state"] != filters["state"]:
+                    continue
+                if filters["type"] and job["type"] != filters["type"]:
+                    continue
+                if activity and job["state"] not in {"QUEUED", "RUNNING", "ACCEPTED"}:
+                    continue
+                cwd = Path(job["cwd"]) if job["cwd"] else None
+                association = next((folder for folder in (cwd, *cwd.parents) if folder in registry),
+                                   "") if cwd is not None else ""
+                if project is None or project == association:
+                    matched.append((job, association))
+            history = [(job, association) for job, association in matched
+                       if anchors[-1] is None or key(job) < anchors[-1]]
+            next_anchor = key(history[page_size - 1][0]) if len(history) > page_size else None
+            visible = history[:page_size]
+            summary.insert(1, f'{"Actividad" if activity else "Historial"} · {len(matched)} resultados filtrados'
+                           f' · Página {len(anchors)} · {len(visible)} visibles')
+            if not visible:
+                summary.append("Sin ejecuciones para esta vista.")
+            if next_anchor:
+                nav.insert(-1, ("next", "Página siguiente"))
+            if len(anchors) > 1:
+                nav.insert(-1, ("prev", "Página anterior"))
+            rows = []
+            for job, association in visible:
+                label = job["label"] or "Ejecución"
+                context = job["cwd"] or "Global"
+                if association:
+                    context = f"{registry[association]} · {context}"
+                duration = ""
+                if job["started_at"]:
+                    start = datetime.fromisoformat(job["started_at"])
+                    end = datetime.fromisoformat(job["ended_at"]) if job["ended_at"] else datetime.now(timezone.utc)
+                    duration = f" · {max(0, int((end - start).total_seconds()))} s"
+                timestamp = job["created_at"][:19].replace("T", " ")
+                rows.append(((job["type"], job["job_id"]),
+                             f'{job["state"]} · {types[job["type"]]} · {label} · {context}'
+                             f' — {timestamp} UTC{duration} · ID {job["job_id"]}'))
+            return summary[:1] + errors + summary[1:], nav[:-1] + rows + nav[-1:]
+
+        async def refresh_async():
+            nonlocal snapshot, registry, errors
+            page, projects = await asyncio.to_thread(refresh)
+            errors = []
+            if page is None or "states" not in page:
+                errors.append("× No se pudo leer la base de Jobs o el historial de mantenimiento.")
+            else:
+                snapshot = page
+            if projects is None:
+                errors.append("× No se pudo leer el registro de proyectos.")
+            else:
+                registry = projects
+            return render()
+
         while True:
-            args = (["--cursor", str(cursor)] if cursor else []) + (["--state", state] if state else [])
-            page = self.query("jobs", *args)
-            if page is None:
-                self.ui.show("Job Monitor", ["Prepara el Bridge o verifica la base privada de esta instalación."])
-                return
-            jobs = [(j["job_id"], f'{j["state"]} · {j["label"] or j["cwd"]} · {j["job_id"][:8]}')
-                    for j in page["jobs"]]
-            maintenance = [("maintenance:" + str(i), f'Mantenimiento · {m["action"]} · {m["state"]}')
-                           for i, m in enumerate(page.get("maintenance", []))]
-            nav = [("refresh", "Actualizar — Volver a consultar ejecuciones"),
-                   ("filter", "Filtrar por estado — Seleccionar resultado"), ("back", "Volver")]
-            if page["next_cursor"]:
-                nav.insert(0, ("next", "Página siguiente — Consultar registros anteriores"))
-            summary = ["Jobs en esta página: " + str(len(jobs)),
-                       "Filtro: " + (state or "Todos"),
-                       "No hay ejecuciones registradas en esta página." if not jobs else
-                       "Selecciona una ejecución para consultar su evidencia."]
-            choice = self.ui.menu("Job Monitor", maintenance + jobs + nav, descriptions=summary)
+            descriptions, options = render()
+            choice = self.ui.menu("Job Monitor", options, descriptions=descriptions, focus=focus,
+                                  live=refresh_async)
             if choice in (None, "back"):
                 return
-            if choice == "next":
-                cursor = page["next_cursor"]
-            elif choice == "refresh":
-                cursor = None
-            elif choice == "filter":
-                values = ("QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED")
-                choice = self.ui.menu("Estado", [(s, s) for s in values] + [("all", "Todos")])
-                if choice is not None:
-                    state, cursor = (None if choice == "all" else choice), None
-            elif choice.startswith("maintenance:"):
-                self.ui.show("Mantenimiento", self.evidence(page["maintenance"][int(choice.split(":")[1])]))
-            else:
-                self.job_detail(choice)
+            focus = choice
+            if choice == "next" and next_anchor:
+                anchors.append(next_anchor)
+            elif choice == "prev":
+                anchors.pop()
+            elif choice == "activity":
+                activity = not activity
+                anchors = [None]
+            elif choice in filters:
+                if choice == "state":
+                    states = snapshot["states"] if snapshot else {}
+                    choices = list(dict.fromkeys(state for kind, values in states.items()
+                                                 if filters["type"] in (None, kind) for state in values))
+                    options = [(value, value) for value in choices]
+                elif choice == "type":
+                    options = list(types.items())
+                else:
+                    options = [("", "Sin proyecto registrado / no asociado")]
+                    options += [(folder, f"{name} — {folder}") for folder, name in registry.items()]
+                selected = self.ui.menu("Filtrar por " + {"state": "estado", "type": "tipo", "project": "proyecto"}[choice],
+                                        [("all", "Todos"), *options], focus=filters[choice] if filters[choice] is not None else "all")
+                if selected is not None:
+                    filters[choice] = None if selected == "all" else selected
+                    anchors = [None]
+            elif isinstance(choice, tuple):
+                kind, ident = choice
+                if kind == "maintenance":
+                    self.ui.show("Mantenimiento", self.evidence(query("jobs", "--maintenance", ident)))
+                else:
+                    self.job_detail(ident, query=query)
 
-    def job_detail(self, ident):
+    def job_detail(self, ident, *, query=None):
+        query = query or self.query
         while True:
             choice = self.ui.menu("Evidencia de Job", [
                 ("details", "Resultado y eventos — Estado y evidencia durable"),
@@ -825,11 +989,11 @@ class Administration:
             if choice in (None, "back"):
                 return
             if choice == "details":
-                self.ui.show("Resultado", self.evidence(self.query("jobs", "--job", ident)))
+                self.ui.show("Resultado", self.evidence(query("jobs", "--job", ident)))
                 continue
             offset = 0
             while True:
-                result = self.query("jobs", "--job", ident, "--stream", choice, "--offset", str(offset))
+                result = query("jobs", "--job", ident, "--stream", choice, "--offset", str(offset))
                 if not result:
                     self.ui.show(choice, ["Registro no disponible."])
                     break
@@ -884,11 +1048,15 @@ class Administration:
             return self.providers.execute(["sh", str(self.root / "install.sh"), target]) == 0
         return False
 
-    def projects(self):
-        # These are local preferences only. No project checkout is modified.
+    @staticmethod
+    def projects_path():
         path = Path.home() / ".config/project-os/projects.json"
         if any(os.path.lexists(parent / ".git") for parent in path.parents):
             raise PermissionError("Private preferences must be outside Git")
+        return path
+
+    def projects(self):
+        path = self.projects_path()
         while True:
             entries = self.project_entries(path)
             choice = self.ui.menu("Proyectos", [

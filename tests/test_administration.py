@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import json
 import os
@@ -823,13 +824,29 @@ class ProductionAdministration(unittest.TestCase):
 
     def test_job_monitor_reads_without_connected_browser_or_project_registry(self):
         ui = RecordingUI()
-        admin = tui.Administration(selector, setup, ui=ui)
-        job = {"job_id": "a" * 32, "state": "SUCCEEDED", "label": None, "cwd": "/synthetic/folder"}
-        admin.query = Mock(return_value={"jobs": [job], "maintenance": [], "next_cursor": None})
-        ui.menu = Mock(side_effect=[job["job_id"], "details", "back", "back"])
+        providers = Mock()
+        admin = tui.Administration(selector, providers, ui=ui)
+        admin.instance = ROOT  # Only existence is probed. No real config or state is read.
+        admin.project_entries = Mock(return_value=[])
+        job = {"job_id": "a" * 32, "type": "terminal", "state": "SUCCEEDED", "label": "Fixture",
+               "cwd": "/synthetic/folder", "created_at": "2026-12-08T00:00:00+00:00", "started_at": None}
+        page = {"jobs": [job], "slots": 7, "running": 0, "unconfirmed": 0, "states": {"terminal": ["SUCCEEDED"], "maintenance": []}}
+        providers.bridge_query.side_effect = [page, job]
+        selections = iter([(job["type"], job["job_id"]), "details", "back", "back"])
+
+        def choose(title, options, **kwargs):
+            choice = next(selections)
+            if kwargs.get("live") and isinstance(choice, tuple):
+                descriptions, options = asyncio.run(kwargs["live"]())
+                self.assertIn("Ocupación 0/7", descriptions[0])
+                self.assertIn("Fixture · /synthetic/folder", dict(options)[choice])
+            return choice
+
+        ui.menu = Mock(side_effect=choose)
         admin.monitor()
-        self.assertEqual(admin.query.call_args_list[0].args, ("jobs",))
-        self.assertEqual(admin.query.call_args_list[1].args, ("jobs", "--job", job["job_id"]))
+        calls = providers.bridge_query.call_args_list
+        self.assertEqual(calls[0].args[2:], ("jobs", "--snapshot"))
+        self.assertEqual(calls[1].args[2:], ("jobs", "--job", job["job_id"]))
 
 
 class CleanInstallRegressions(unittest.TestCase):

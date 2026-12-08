@@ -1,4 +1,5 @@
 """Single durable dispatcher. Recovery observes existing work and never replays it."""
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 import fcntl
 import json
@@ -8,9 +9,10 @@ import selectors
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
-from .core import LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, now
+from .core import LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, SLOT_LIMIT, now
 from .lifecycle import UNIT
 from .private_paths import private_directory, private_file
 from .process_owner import identity
@@ -158,18 +160,20 @@ def recover(jobs):
 def dispatch(jobs, job, enabled):
     ident = job["id"]
     path = jobs.logs / ident
-    path.mkdir(mode=0o700)
-    private_directory(path)
     payload = json.loads(job["input"])
     retained = {"stdout": 0, "stderr": 0}
     capture = dict.fromkeys(retained, 0)
     input_value = payload["stdin"]
     result_path = path / "outcome.json"
-    control, start = os.pipe()
+    control = start = None
     owner = None
     started = False
     stop_requested = None
+    capture_error = None
     try:
+        path.mkdir(mode=0o700)
+        private_directory(path)
+        control, start = os.pipe()
         with ExitStack() as resources:
             logs = {}
             for name in retained:
@@ -200,7 +204,8 @@ def dispatch(jobs, job, enabled):
             effective_cwd = os.readlink(f"/proc/{owner.pid}/cwd") if process is not None else None
             if process is not None and enabled():
                 record_boundary(path / "boundary.json", owner.pid)
-            if process is not None and enabled() and jobs.attach(ident, process, effective_cwd) and enabled():
+            if (process is not None and jobs.attach(ident, process, effective_cwd, enabled=enabled)
+                    and enabled() and not jobs.cancellation_requested(ident)):
                 try:
                     os.write(start, b"1")
                     started = True
@@ -255,39 +260,68 @@ def dispatch(jobs, job, enabled):
         if owner is None:
             jobs.finish(ident, "FAILED", cleanup="not_started", error="START_ERRNO_" + str(exc.errno))
             return
-        raise
+        # Closing control below requests cleanup even when capture failed.
+        stop_requested = "INTERRUPTED"
+        capture_error = "CAPTURE_ERRNO_" + str(exc.errno)
+        capture = {name: flags | LOG_INCOMPLETE for name, flags in capture.items()}
     finally:
         if control is not None:
             os.close(control)
         if start is not None:
             os.close(start)
+    try:
+        owner.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        pass  # A missing durable outcome keeps the launched slot reserved.
     result = outcome(result_path)
     if result is None:
         jobs.finish(ident, "INTERRUPTED", cleanup="unconfirmed" if started else "not_started", error="PROCESS_OWNER_LOST",
                     truncated=tuple(capture.values()))
         return
     code = result["exit"]
-    if not started:
-        stop_requested = ("CANCELLED" if jobs.cancellation_requested(ident) else "INTERRUPTED")
+    if not started and stop_requested is None:
+        if jobs.cancellation_requested(ident):
+            stop_requested = "CANCELLED"
+        elif not enabled():
+            stop_requested = "INTERRUPTED"
     final = stop_requested or ("SUCCEEDED" if code == 0 else "FAILED")
     error = result["error"]
     if final == "INTERRUPTED":
-        error = "SERVICE_STOPPED_OR_REVOKED"
+        error = capture_error or "SERVICE_STOPPED_OR_REVOKED"
+    elif final == "FAILED" and not started:
+        error = "OWNER_OR_CWD_CHANGED_BEFORE_START"
     jobs.finish(ident, final, cleanup="confirmed" if started else "not_started", error=error,
                 truncated=tuple(capture.values()), **recovered_result(result))
 
 
 def run_pending(jobs, *, enabled, notify=None):
+    stopped = threading.Event()
+
+    def active():
+        return not stopped.is_set() and enabled()
+
     with exclusive_worker(jobs):
         recover(jobs)
         if notify is not None:
             notify()
-        while enabled():
-            if any(identity(saved["pid"]) == saved for saved in jobs.unconfirmed_owners()):
-                return
-            job = jobs.claim()
-            if job is None:
-                return
-            dispatch(jobs, job, enabled)
-            if notify is not None:
-                notify()
+        with ThreadPoolExecutor(max_workers=SLOT_LIMIT) as owners:
+            pending = set()
+            try:
+                while True:
+                    if len(pending) < SLOT_LIMIT:
+                        for actor, ident in jobs.unconfirmed_jobs():
+                            reconcile(jobs, actor, ident, automatic=True)
+                    while len(pending) < SLOT_LIMIT and active():
+                        job = jobs.claim(enabled=active)
+                        if job is None:
+                            break
+                        pending.add(owners.submit(dispatch, jobs, job, active))
+                    if not pending:
+                        return
+                    done, pending = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        future.result()
+                    if notify is not None:
+                        notify()
+            finally:
+                stopped.set()
