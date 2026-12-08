@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Barrier, Event
+import time
 import unittest
 import urllib.error
 from unittest.mock import Mock, patch
@@ -60,7 +61,7 @@ class AccountProfiles(unittest.TestCase):
         (directory / "fixture.json").touch(mode=0o600)
         self.enterContext(patch.object(setup, "bridge_runtime", return_value=Path(sys.executable)))
 
-    def native(self, command, key, home, *, setup=False, capture=False, extra=None):
+    def native(self, command, key, home, *, lock, setup=False, capture=False, extra=None):
         if setup:
             # Profile-local simulated credential. Never access real CLI state.
             (home / "test-credential").write_text(SECRET)
@@ -160,7 +161,7 @@ class AccountProfiles(unittest.TestCase):
                 directory = self.registry.directory("github")
                 self.assertEqual({path.name for path in directory.iterdir()}, after.keys())
                 if profile:
-                    with self.registry.open("github", profile) as parent:
+                    with self.registry.open("github", profile) as (parent, _):
                         active, *_ = self.registry.read(parent)
                         self.assertEqual({item.name for item in parent.iterdir()}, {"current.json", active.name})
                         self.assertEqual((active / "test-credential").read_text(),
@@ -487,7 +488,7 @@ class AccountProfiles(unittest.TestCase):
     def test_vercel_missing_session_blocks_tty_and_agent_without_changing_valid_dispatch(self):
         with patch.object(accounts, "child", side_effect=self.native):
             profile = self.connect("vercel")
-        with self.registry.open("vercel", profile) as path:
+        with self.registry.open("vercel", profile) as (path, _):
             generation, _, _, _ = self.registry.read(path)
         binary = self.home / "vercel"
         binary.write_text(
@@ -541,7 +542,7 @@ class AccountProfiles(unittest.TestCase):
     def test_netlify_missing_selected_token_blocks_implicit_oauth_on_tty(self):
         with patch.object(accounts, "child", side_effect=self.native):
             profile = self.connect("netlify")
-        with self.registry.open("netlify", profile) as path:
+        with self.registry.open("netlify", profile) as (path, _):
             generation, _, _, _ = self.registry.read(path)
         binary = self.home / "netlify"
         binary.write_text(
@@ -675,7 +676,7 @@ class AccountProfiles(unittest.TestCase):
             profile = self.connect("aws")
         self.assertTrue(all(call.kwargs["secret"] for call in self.ui.entry.call_args_list))
         self.assertEqual(child.call_count, 1)
-        with self.registry.open("aws", profile) as path:
+        with self.registry.open("aws", profile) as (path, _):
             home, _, _, _ = self.registry.read(path)
             credentials = home / ".aws/credentials"
             self.assertEqual(credentials.stat().st_mode & 0o777, 0o600)
@@ -1127,11 +1128,117 @@ else:
         self.assertEqual((bad.returncode, bad.stdout), (1, ""))
         self.assertNotIn(SECRET, used.stdout + used.stderr + listed.stdout + listed.stderr + bad.stderr)
 
+    def test_profile_lock_survives_sigterm_to_selector_only(self):
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir()
+        environment = {**os.environ, "HOME": str(self.home),
+                       "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"]}
+        for key, executable, trigger, action in (
+                ("github", "gh", ["fixture"], "run"),
+                ("github", "gh", ["auth", "login"], "configure"),
+                ("firebase", "firebase", ["login:list"], "--verify"),
+                ("gcloud", "gcloud", ["auth", "print-access-token"], "check")):
+            with self.subTest(key=key, action=action), tempfile.TemporaryDirectory(dir=self.home) as fixture:
+                with patch.object(accounts, "child", side_effect=self.native):
+                    profile, other = (self.connect(key) for _ in range(2))
+                parent = self.registry.directory(key) / profile
+                original = self.registry.read(parent)[0]
+                ready, release = Path(fixture) / "ready", Path(fixture) / "release"
+                cli = bin_dir / executable
+                cli.write_text(f"""#!{sys.executable}
+from pathlib import Path
+import json
+import os
+import sys
+import time
+
+if sys.argv[1:{len(trigger) + 1}] != {trigger!r}:
+    print({RESPONSES[key]!r})
+    sys.exit(0)
+ready = Path({str(ready)!r})
+temporary = ready.with_suffix(".tmp")
+temporary.write_text(json.dumps([os.getpid(), str(Path.home()), sys.stdin.isatty()]))
+temporary.replace(ready)
+deadline = time.monotonic() + 10
+while not Path({str(release)!r}).exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+""")
+                cli.chmod(0o700)
+                command = [sys.executable, "-B"]
+                if action in ("configure", "check"):
+                    script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd() / "tools"))
+import account_profiles
+import provider_setup
+
+action, key, profile = sys.argv[1:]
+registry = account_profiles.Profiles(provider_setup, Path.cwd())
+if action == "configure":
+    registry.configure(key, None, profile)
+else:
+    registry.check(key, profile)
+"""
+                    command += ["-c", script, action, key, profile]
+                else:
+                    command += [str(ROOT / "tools/select.py"), "accounts", "run", key, profile, trigger[0]
+                                if action == "run" else action]
+                master, terminal = pty.openpty()
+                pidfd = None
+                try:
+                    with subprocess.Popen(command, cwd=ROOT, env=environment, stdin=terminal,
+                                          stdout=terminal, stderr=terminal) as selector_process:
+                        try:
+                            deadline = time.monotonic() + 5
+                            while not ready.exists() and selector_process.poll() is None and time.monotonic() < deadline:
+                                time.sleep(0.01)
+                            self.assertTrue(ready.exists(), "synthetic CLI did not start")
+                            pid, generation, tty = json.loads(ready.read_text())
+                            pidfd = os.pidfd_open(pid)
+                            self.assertEqual(tty, action in {"configure", "run"})
+                            generation = Path(generation)
+                            self.assertEqual(generation.parent, parent)
+                            self.assertEqual(generation == original, action != "configure")
+                            selector_process.send_signal(signal.SIGTERM)
+                            self.assertEqual(selector_process.wait(timeout=5), -signal.SIGTERM)
+                            self.assertFalse(select.select([pidfd], [], [], 0)[0])
+                            with self.assertRaises(BlockingIOError):
+                                self.registry.disconnect(key, profile)
+                            with patch.object(accounts, "child", side_effect=self.native):
+                                with self.assertRaises(BlockingIOError):
+                                    self.registry.configure(key, self.ui, profile)
+                                if action == "configure":
+                                    with self.assertRaises(BlockingIOError):
+                                        self.registry.check(key, profile)
+                            independent = subprocess.run(
+                                [sys.executable, "-B", str(ROOT / "tools/select.py"), "accounts",
+                                 "run", key, other, "independent"], env=environment, capture_output=True,
+                                text=True, timeout=5)
+                            self.assertEqual((independent.returncode, independent.stdout.strip()),
+                                             (0, RESPONSES[key]))
+                            self.assertTrue(generation.is_dir())
+                            self.assertEqual(self.registry.read(parent)[0], original)
+                            self.assertFalse(select.select([pidfd], [], [], 0)[0])
+                        finally:
+                            release.touch()
+                            if pidfd is not None:
+                                self.assertTrue(select.select([pidfd], [], [], 5)[0], "synthetic CLI did not exit")
+                            selector_process.wait(timeout=5)
+                    self.assertTrue(self.registry.disconnect(key, profile))
+                    self.assertFalse(parent.exists())
+                    self.assertTrue(self.registry.disconnect(key, other))
+                finally:
+                    if pidfd is not None:
+                        os.close(pidfd)
+                    os.close(terminal)
+                    os.close(master)
+
     def test_git_https_uses_selected_gh_helper_and_preserves_git_configuration(self):
         with patch.object(accounts, "child", side_effect=self.native):
             first, second = (self.connect("github") for _ in range(2))
         for profile, marker in ((first, "fixture-one"), (second, "fixture-two")):
-            with self.registry.open("github", profile) as path:
+            with self.registry.open("github", profile) as (path, _):
                 home, _, _, _ = self.registry.read(path)
                 config = home / ".config/gh"
                 config.mkdir(parents=True)
