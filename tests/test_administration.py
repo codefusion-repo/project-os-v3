@@ -393,6 +393,11 @@ class Providers(unittest.TestCase):
             project = Path(folder).resolve()
             checkout = project / "checkout"
             checkout.mkdir()
+            bin_dir = project / "bin"
+            bin_dir.mkdir()
+            firebase_path = bin_dir / "firebase"
+            firebase_path.write_text("#!/bin/sh\nexit 99\n")
+            firebase_path.chmod(0o700)
             (project / "firebase.json").write_text("{}")
             adc = project / "sdk-adc.json"
             adc.write_text("synthetic SDK ADC")
@@ -400,11 +405,11 @@ class Providers(unittest.TestCase):
             override_log = project / "firebase-override.log"
             project_log.write_text("project evidence")
             override_log.write_text("override evidence")
-            with (patch.dict(os.environ, {"TMPDIR": str(project), "FIREBASE_TOKEN": "synthetic",
+            with (patch.dict(os.environ, {"PATH": str(bin_dir), "TMPDIR": str(project),
+                                          "FIREBASE_TOKEN": "synthetic",
                                           "GOOGLE_APPLICATION_CREDENTIALS": str(adc),
                                           "FORCE_COLOR": "0", "FIREBASE_DEBUG_PATH": str(override_log)}),
-                  patch.object(tempfile, "tempdir", None),
-                  patch.object(setup.shutil, "which", return_value="/fixture/firebase")):
+                  patch.object(tempfile, "tempdir", None)):
                 for action, initial, oauth_account, consent, expected, message in cases:
                     with self.subTest(action=action, initial=initial, oauth=oauth_account, consent=consent):
                         ui = RecordingUI(consent)
