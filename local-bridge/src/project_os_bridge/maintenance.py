@@ -865,9 +865,15 @@ class Maintenance:
                 sync_dir(self.store)  # Persist the prior transition evidence before retirement.
                 self.archive_active(record)
                 historical = True
-            elif (record["state"] == "LOCAL_RECOVERY_REQUIRED"
-                  and transition_evidence(self.store, record, "diagnostic", strict=True) is not None):
-                # A retry after the outcome was retired can observe its result.
+            elif record["state"] == "LOCAL_RECOVERY_REQUIRED":
+                diagnostic = transition_evidence(self.store, record, "diagnostic", strict=True)
+                if diagnostic is None or (record["request"]["action"] == "update"
+                                          and record["stage"] == "installing"
+                                          and diagnostic["step"] in COORDINATOR_STEPS):
+                    # Without the preparation, a coordinator failure could
+                    # also be an interrupted restore with no LOCAL_READY.
+                    raise RuntimeError("Maintenance outcome unconfirmed")
+                # A retry after retirement can observe the persisted failure.
                 # The active record still fences admission until LOCAL_READY.
                 sync_dir(self.store)
             else:
