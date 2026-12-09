@@ -1,7 +1,7 @@
 """Disposable maintenance contract tests. No real systemd or network calls."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
 import errno
 import fcntl
 import io
@@ -55,12 +55,11 @@ class MaintenanceTests(unittest.TestCase):
         self.enterContext(patch.object(m, "native_session_stamp", return_value=("fixture",)))
         self.enterContext(patch.object(m, "native_account", return_value=(123, "fixture")))
         self.authorize = Mock()
-        self.launch = patch.object(self.service, "launch").start()
+        self.launch = self.enterContext(patch.object(self.service, "launch"))
         self.unit_state = {"Id": m.UNIT, "LoadState": "not-found", "FragmentPath": "",
                            "DropInPaths": "", "NeedDaemonReload": "no", "ActiveState": "inactive",
                            "UnitFileState": "", "Job": ""}
         self.systemctl = self.enterContext(patch.object(lifecycle, "systemctl", side_effect=self.show_unit))
-        self.addCleanup(patch.stopall)
 
     def show_unit(self, *args, timeout):
         self.assertEqual(args, ("show", "--all", *("--property=" + key for key in lifecycle.PROPERTIES), m.UNIT))
@@ -113,6 +112,34 @@ class MaintenanceTests(unittest.TestCase):
             else:
                 with self.assertRaisesRegex(ToolError, "MAINTENANCE_BUSY_OR_UNCONFIRMED"):
                     tool("submit_terminal_job", **args)
+
+    @contextmanager
+    def fail_save(self, target, point, *, match=lambda data: True):
+        save, sync_dir = m.save, m.sync_dir
+        error = OSError(errno.EIO, "fixture save failure")
+        failed = []
+
+        def fail_sync(path):
+            if point == "after_dir_sync":
+                sync_dir(path)
+            raise error
+
+        def write(path, data):
+            if path != target or failed or not match(data):
+                return save(path, data)
+            failed.append(data)
+            if point == "file_sync":
+                fault = patch.object(os, "fsync", side_effect=error)
+            elif point == "replace":
+                fault = patch.object(os, "replace", side_effect=error)
+            else:
+                fault = patch.object(m, "sync_dir", side_effect=fail_sync)
+            with fault:
+                save(path, data)
+
+        with patch.object(m, "save", side_effect=write):
+            yield failed
+        self.assertEqual(len(failed), 1)
 
     def test_admission_replay_conflict_and_revocation(self):
         self.assertEqual(self.service.status("unknown"), {"state": "NOT_FOUND"})
@@ -731,7 +758,7 @@ class MaintenanceTests(unittest.TestCase):
                     patch.object(self.service, "idle_jobs"), \
                     patch.object(self.service, "checkout", return_value=(head, "main")), \
                     patch.object(m, "approved_main"), patch.object(m, "git", return_value=NEW) as git:
-                self.assertEqual(self.service.preflight(self.service.current()), (head, "main"))
+                self.assertEqual(self.service.preflight(self.service.current()), (head, "main", [m.FLAGS[0]]))
                 ancestors = [args[3] for args, _ in git.call_args_list if args[1] == "merge-base"]
                 self.assertEqual(ancestors, [OLD] if head == OLD else [head, OLD])
 
@@ -770,7 +797,8 @@ class MaintenanceTests(unittest.TestCase):
             conn.execute("UPDATE jobs SET cleanup='confirmed'")
         self.service.idle_jobs()
 
-    def run_fixture(self, *, rollback=False, fail=None, revoke=False, recovery=None, revoke_during=None):
+    def run_fixture(self, *, rollback=False, fail=None, revoke=False, recovery=None, revoke_during=None,
+                    exercise=None):
         if rollback:
             m.save(self.service.venv / m.RECEIPT, TARGET)
             result = self.submit(action="rollback", expected=NEW, target=OLD,
@@ -798,10 +826,10 @@ class MaintenanceTests(unittest.TestCase):
             self.assertFalse(service.enabled())
 
         def preflight(record):
-            record["flags"] = flags
+            self.assertEqual(record, service.current())
             if revoke:
                 (service.state / m.FLAG).unlink()
-            return head, "main"
+            return head, "main", flags
 
         def lifecycle(action):
             events.append(action)
@@ -863,6 +891,8 @@ class MaintenanceTests(unittest.TestCase):
                 patch.object(service, "coordinator", side_effect=coordinator), \
                 patch.object(service, "readiness", side_effect=ready), \
                 patch.object(m, "git", side_effect=git):
+            if exercise is not None:
+                return exercise(result["id"], events)
             ok = service.run(result["id"])
         # Reconstruct a fresh object to simulate the service's new process.
         fresh = m.Maintenance(self.root, self.kit)
@@ -939,6 +969,186 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_update_order_and_persistence(self):
         self.run_fixture()
+
+    def test_running_write_failures_stop_at_every_update_and_rollback_transition(self):
+        for rollback in (False, True):
+            checkout = [] if rollback else ["fast-forward"]
+            fenced = ["stop", *checkout, "fence"]
+            applied = ["restore", "archive"] if rollback else ["upgrade"]
+            installation = "restoring" if rollback else "installing"
+            stages = (
+                ("accepted", "preflight", []),
+                ("preflight", "quiescing", []),
+                ("quiescing", "stopped", ["stop"]),
+                ("stopped", "fenced", fenced),
+                ("fenced", installation, fenced),
+                (installation, "starting", [*fenced, *applied, "release"]),
+            )
+            for prior, stage, effects in stages:
+                for point in ("file_sync", "replace", "dir_sync", "after_dir_sync"):
+                    with self.subTest(rollback=rollback, stage=stage, point=point), ExitStack() as stack:
+                        fixture = MaintenanceTests()
+                        stack.callback(fixture.doCleanups)
+                        fixture.setUp()
+                        fixture.run_fixture(rollback=rollback, exercise=lambda ident, events:
+                            fixture.check_running_write_failure(ident, events, prior, stage, effects, point))
+
+    def check_running_write_failure(self, ident, events, prior, stage, effects, point):
+        service = self.service
+        guard = service.venv.parent / ".venv-install.guard/active.json"
+        coordinator = service.coordinator.side_effect
+
+        def guard_effect(revision, action, *args):
+            coordinator(revision, action, *args)
+            if action == "fence":
+                guard.parent.mkdir(mode=0o700)
+                m.save(guard, {"request": ident})
+            elif action == "release":
+                guard.unlink()
+
+        installed = m.receipt(service.venv)
+        with (self.fail_save(service.active, point, match=lambda data:
+                             data["state"] == "RUNNING" and data["stage"] == stage) as attempted,
+              patch.object(service, "coordinator", side_effect=guard_effect)):
+            self.assertFalse(service.run(ident))
+        self.assertEqual(events, effects)
+        if stage == "preflight":
+            service.preflight.assert_not_called()
+        self.assertEqual(guard.exists(), "fence" in effects and "release" not in effects)
+        browser = service.state / m.FLAGS[0]
+        self.assertEqual(browser.read_bytes(), ("maintenance:" + ident + "\n").encode() if effects else b"")
+        expected_receipt = (TARGET if installed == PREVIOUS else PREVIOUS) if "release" in effects else installed
+        self.assertEqual(m.receipt(service.venv), expected_receipt)
+        fresh = m.Maintenance(self.root, self.kit)
+        status = fresh.status("request-1")
+        record = fresh.current()
+        projected = point in ("dir_sync", "after_dir_sync")
+        state = "LOCAL_RECOVERY_REQUIRED" if effects else "BLOCKED"
+        self.assertEqual((status["id"], status["state"], status["stage"]),
+                         (ident, state, stage if projected else prior))
+        self.assertEqual(record["flags"], [m.FLAGS[0]] if effects or stage == "quiescing" and projected else [])
+        self.assertEqual(status["diagnostic"], {"step": stage, "code": "IO_ERROR", "exit_code": None})
+        self.assertEqual(record["request"], attempted[0]["request"])
+        self.assertNotIn("recovery", status)
+        self.assertFalse(fresh.outcome.exists())
+        self.assertEqual(fresh.enabled(), not effects)
+        with patch.object(fresh, "enabled", return_value=True):  # Also probe the independent record fence.
+            self.assert_mcp_admission(fresh, ready=not effects, state=state, request_state=state)
+        if not effects:
+            req = record["request"]
+            self.assertEqual(self.submit(action=req["action"], expected=req["expected_sha"],
+                                         target=req["target_sha"], wheel=req["wheel_sha256"],
+                                         run_id=req["ci_run_id"]), status)
+        self.launch.assert_called_once()
+
+    def test_second_running_write_failure_keeps_fence_and_requires_exact_durable_outcome(self):
+        def exercise(ident, events):
+            service = self.service
+            with (self.fail_save(service.active, "dir_sync", match=lambda data: data["stage"] == "quiescing"),
+                  self.fail_save(service.outcome, "dir_sync"), self.assertRaises(OSError)):
+                service.run(ident)
+            self.assertEqual(events, [])
+            prior = service.current()
+            self.assertEqual((prior["state"], prior["stage"]), ("RUNNING", "quiescing"))
+            staged = m.read_json(service.outcome)
+            self.assertEqual(staged["before"], prior)
+            self.assertEqual(staged["record"]["request"]["id"], ident)
+            fresh = m.Maintenance(self.root, self.kit)
+            self.assert_mcp_admission(fresh, ready=False, state="RUNNING", request_state="RUNNING")
+            with patch.object(m, "sync_dir", side_effect=OSError(errno.EIO, "fixture repeated sync")):
+                self.admin_command("update-reconcile", ident, service=fresh, fails=True)
+            stale = {**prior, "flags": []}
+            m.save(service.active, stale)
+            self.admin_command("update-reconcile", ident, service=fresh, fails=True)
+            self.assertEqual(fresh.current(), stale)
+            self.assertEqual(m.read_json(service.outcome), staged)
+            m.save(service.active, prior)
+            result = self.admin_command("update-reconcile", ident, service=fresh)
+            self.assertEqual((result["id"], result["state"]), (ident, "BLOCKED"))
+            self.assertEqual(result["diagnostic"], {"step": "quiescing", "code": "IO_ERROR", "exit_code": None})
+            self.assertEqual(self.admin_command("update-reconcile", ident, service=fresh), result)
+            self.assertEqual(events, [])
+            self.assert_mcp_admission(fresh, ready=True, state="BLOCKED", request_state="BLOCKED")
+            self.launch.assert_called_once()
+
+        self.run_fixture(exercise=exercise)
+
+    def test_initial_runner_failure_without_staged_outcome_keeps_acceptance_uncertain(self):
+        def exercise(ident, events):
+            service = self.service
+            accepted = service.current()
+            with (self.fail_save(service.active, "file_sync"),
+                  self.fail_save(service.outcome, "replace"), self.assertRaises(OSError)):
+                service.run(ident)
+            self.assertEqual(service.current(), accepted)
+            self.assertFalse(service.outcome.exists())
+            service.preflight.assert_not_called()
+            with patch.object(m, "command", return_value=b""):
+                self.admin_command("update-reconcile", ident, fails=True)
+            self.assertNotIn("diagnostic", self.submit())
+            self.assert_mcp_admission(service, ready=False, state="ACCEPTED", request_state="ACCEPTED")
+            self.assertEqual(events, [])
+            self.launch.assert_called_once()
+
+        self.run_fixture(exercise=exercise)
+
+    def test_rollback_start_write_and_diagnostic_failure_leave_verified_restore_stopped(self):
+        def exercise(ident, events):
+            service = self.service
+            evidence = service.store / (ident + ".diagnostic.json")
+            with (self.fail_save(service.active, "after_dir_sync", match=lambda data: data["stage"] == "starting"),
+                  self.fail_save(evidence, "dir_sync"), self.assertRaises(OSError)):
+                service.run(ident)
+            self.assertEqual(events, ["stop", "fence", "restore", "archive", "release"])
+            self.assertEqual(m.receipt(service.venv), PREVIOUS)
+            self.assertFalse(service.enabled())
+            fresh = m.Maintenance(self.root, self.kit)
+            self.assertEqual((fresh.current()["state"], fresh.current()["stage"]), ("RUNNING", "starting"))
+            self.assertNotIn("diagnostic", fresh.status("request-1"))
+            with patch.object(fresh, "enabled", return_value=True):
+                self.assert_mcp_admission(fresh, ready=False, state="RUNNING", request_state="RUNNING")
+            with patch.object(m, "command") as native:
+                result = self.admin_command("update-reconcile", ident, service=fresh)
+                native.assert_not_called()
+            self.assertEqual((result["id"], result["state"], result["stage"]),
+                             (ident, "LOCAL_RECOVERY_REQUIRED", "starting"))
+            self.assertEqual(result["diagnostic"], {"step": "starting", "code": "IO_ERROR", "exit_code": None})
+            self.assertNotIn("recovery", result)
+            self.assertFalse(fresh.enabled())
+            service.lifecycle.assert_called_once_with("stop")
+            self.launch.assert_called_once()
+
+        self.run_fixture(rollback=True, exercise=exercise)
+
+    def test_runner_refuses_unexpected_visible_record_after_replace(self):
+        def exercise(ident, events):
+            service = self.service
+            replace = os.replace
+            unexpected = []
+
+            def replace_different_record(src, dst):
+                if dst == service.active:
+                    record = m.read_json(Path(src))
+                    if record["stage"] == "quiescing":
+                        record["request"]["id"] = "f" * 64
+                        Path(src).write_text(json.dumps(record))
+                        replace(src, dst)
+                        unexpected.append(record)
+                        raise OSError(errno.EIO, "fixture unexpected record")
+                replace(src, dst)
+
+            with (patch.object(os, "replace", side_effect=replace_different_record),
+                  self.assertRaises(m.TransitionUnconfirmed)):
+                service.run(ident)
+            self.assertEqual(service.current(), unexpected[0])
+            self.assertFalse(service.outcome.exists())
+            self.assertFalse((service.store / (ident + ".diagnostic.json")).exists())
+            self.admin_command("update-reconcile", ident, fails=True)
+            self.assert_mcp_admission(service, ready=False, state="RUNNING")
+            self.assertEqual(events, [])
+            self.launch.assert_called_once()
+
+        self.run_fixture(exercise=exercise)
 
     def test_interrupted_success_publication_recovers_without_installation_or_failure_rewrite(self):
         sync_dir = m.sync_dir
@@ -1099,6 +1309,86 @@ class MaintenanceTests(unittest.TestCase):
             launch.assert_not_called()
             recover.assert_not_called()
         self.assert_mcp_admission(fresh, ready=True, state="idle")
+
+    def test_reconcile_terminal_only_finishes_identical_interrupted_archive(self):
+        ident = self.submit(run_id=1)["id"]
+        self.service.transition(self.service.current(), "BLOCKED", "preflight",
+                                {"step": "preflight", "code": "IO_ERROR", "exit_code": None})
+        active = self.service.current()
+        fresh = m.Maintenance(self.root, self.kit)
+        history = fresh.history_path(ident)
+        command = lambda *args, **kw: self.admin_command(*args, service=fresh, **kw)
+        opt_in = fresh.state / m.FLAGS[0]
+        before = (opt_in.stat().st_ino, opt_in.read_bytes())
+
+        self.systemctl.reset_mock()
+        self.assertFalse(command("update-reconcile", ident)["archived"])
+        self.assertFalse(history.exists())
+        self.systemctl.assert_not_called()
+        with (self.fail_save(history, "replace"), self.assertRaises(ValueError)):
+            self.submit("new")
+        self.assertEqual(fresh.current(), active)
+        self.assertFalse(history.exists())
+        with (self.fail_save(history, "dir_sync"), self.assertRaises(ValueError)):
+            self.submit("new")
+        self.assertEqual(m.read_json(history), active)
+        self.assertTrue(command("update-status")["archive_pending"])
+
+        self.unit_state["LoadState"] = "loaded"
+        command("update-reconcile", ident, fails=True)
+        self.unit_state["LoadState"] = "not-found"
+        for conflict in ({**active, "flags": [m.FLAGS[0]]},
+                         {**active, "request": {**active["request"], "ci_run_id": True}}):
+            m.save(history, conflict)
+            command("update-reconcile", ident, fails=True)
+            self.assertEqual(fresh.current(), active)
+            self.assertEqual(m.read_json(history), conflict)
+        m.save(history, active)
+
+        with patch.object(m, "sync_dir", side_effect=OSError(errno.EIO, "fixture history sync")):
+            command("update-reconcile", ident, fails=True)
+        self.assertEqual(fresh.current(), active)
+        self.assertEqual(m.read_json(history), active)
+
+        unlink = Path.unlink
+
+        def fail_unlink(path, *args, **kw):
+            if path == fresh.active:
+                raise OSError(errno.EIO, "fixture active unlink")
+            unlink(path, *args, **kw)
+
+        with patch.object(Path, "unlink", fail_unlink):
+            command("update-reconcile", ident, fails=True)
+        self.assertEqual(fresh.current(), active)
+        self.assertEqual(m.read_json(history), active)
+        rows = admin.monitor_snapshot(fresh.state, "fixture", fresh)["jobs"]
+        self.assertEqual([(row["job_id"], row["state"]) for row in rows], [(ident, "BLOCKED")])
+        sync_dir = m.sync_dir
+
+        def fail_unlink_sync(path):
+            if path == fresh.store and not fresh.active.exists():
+                raise OSError(errno.EIO, "fixture unlink sync")
+            sync_dir(path)
+
+        with patch.object(m, "sync_dir", side_effect=fail_unlink_sync):
+            command("update-reconcile", ident, fails=True)
+            command("update-reconcile", ident, fails=True)
+        self.assertIsNone(fresh.current())
+        self.assertEqual(m.read_json(history), active)
+        # Simulate the lost, unsynced unlink reappearing after restart.
+        m.save(fresh.active, active)
+        result = command("update-reconcile", ident)
+        self.assertTrue(result["archived"])
+        self.assertEqual(result["diagnostic"], {"step": "preflight", "code": "IO_ERROR", "exit_code": None})
+        self.assertIsNone(fresh.current())
+        self.assertEqual(fresh.lookup(ident), active)
+        self.systemctl.reset_mock()
+        self.assertEqual(command("update-reconcile", ident), result)
+        self.systemctl.assert_not_called()
+        self.assertEqual((opt_in.stat().st_ino, opt_in.read_bytes()), before)
+        self.assertEqual(command("update-status"), result)
+        self.assert_mcp_admission(fresh, ready=True, state="idle", request_state="BLOCKED")
+        self.launch.assert_called_once()
 
     def test_recovered_history_survives_lost_reply_and_browser_revocation(self):
         fresh = self.interrupted_recovery()

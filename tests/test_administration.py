@@ -1349,19 +1349,25 @@ class ContextualBridgeMenu(unittest.TestCase):
         ident = "b" * 64
         for state, evidence, result in (
                 ("ACCEPTED", {}, {"state": "BLOCKED", "id": ident, "archived": False}),
+                ("RUNNING", {}, {"state": "BLOCKED", "id": ident, "archived": False}),
+                ("RUNNING", {}, None),
+                ("BLOCKED", {"archive_pending": True}, {"state": "BLOCKED", "id": ident, "archived": True}),
                 ("LOCAL_RECOVERY_REQUIRED", {"recovery": {"state": "LOCAL_READY"}},
                  {"state": "LOCAL_RECOVERY_REQUIRED", "id": ident, "archived": True})):
             for consent in (True, False):
-                with self.subTest(state=state, consent=consent):
-                    admin, _ = self.admin([], consent=consent)
+                with self.subTest(state=state, consent=consent, result=result):
+                    admin, ui = self.admin([], consent=consent)
                     pending = {"state": state, "id": ident, "archived": False, **evidence}
+                    reply = (0, result) if result is not None else (1, {})
                     with (patch.object(admin, "status", return_value=self.state()),
                           patch.object(admin, "python", return_value="/fixture/venv/bin/python"),
-                          patch.object(setup, "bridge_local", side_effect=[(0, pending), (0, result)]) as native):
+                          patch.object(setup, "bridge_local", side_effect=[(0, pending), reply]) as native):
                         self.assertFalse(admin.update())
                     calls = [("update-status",)]
                     if consent:
                         calls.append(("update-reconcile", ident))
+                        if result is None:
+                            self.assertIn("sigue sin confirmar para " + ident, str(ui.shown))
                     self.assertEqual([call.args[2:] for call in native.call_args_list], calls)
 
     def test_disconnect_stops_service_and_never_reauthorizes(self):

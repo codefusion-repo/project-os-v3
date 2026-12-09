@@ -214,6 +214,9 @@ def main():
                     record = maintenance.tui_predecessor(active)
                     result = ({**maintenance.public_status(record), "archived": active is None}
                               if record else {"state": "NOT_FOUND"})
+                    if (active and active["state"] in TERMINAL
+                            and os.path.lexists(maintenance.history_path(active["request"]["id"]))):
+                        result["archive_pending"] = True
             print(json.dumps(result, ensure_ascii=True))
             return
         if action == "update-reconcile":

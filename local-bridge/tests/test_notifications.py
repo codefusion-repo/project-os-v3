@@ -216,9 +216,11 @@ class NotificationTests(unittest.TestCase):
         self.enable(jobs=False)
         service=m.Maintenance(self.root,self.root/"kit")
         service.store.parent.mkdir(mode=0o700)
-        service.store.mkdir(mode=0o700)
         record=self.maintenance_record()
-        m.save(service.active,record)
+        ident=record["request"]["id"]
+        with service.locked():
+            m.save(service.active,record)
+            m.save(service.history_path(ident),record)
         # Host runner loads the old reviewed stdlib sender before replacing venv.
         sender=runpy.run_path(str(Path(resend.__file__)),init_globals={
             "read_json":m.read_json,"save":m.save,"private_dir":m.private_dir,
@@ -226,6 +228,10 @@ class NotificationTests(unittest.TestCase):
             "transition_evidence":m.transition_evidence})["notify_maintenance"]
         sender.__globals__["request"]=self.request
         self.assertTrue(sender(self.state,record,path=self.path))
+        self.poll()
+        with patch.object(service, "require_dispatch_slot") as slot:
+            self.assertTrue(service.reconcile_local(ident)["archived"])
+        slot.assert_called_once()
         self.poll()
         self.request.assert_called_once()
         self.assertEqual(service.public_status(record)["notification"]["outcome"],"ACCEPTED")

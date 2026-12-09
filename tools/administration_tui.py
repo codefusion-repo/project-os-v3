@@ -1070,7 +1070,8 @@ class Administration:
             recovered = (previous and previous["state"] == "LOCAL_RECOVERY_REQUIRED"
                          and previous.get("recovery", {}).get("state") == "LOCAL_READY")
             if (previous and previous.get("archived") is False
-                    and (previous["state"] == "ACCEPTED" or recovered)):
+                    and (previous["state"] in ("ACCEPTED", "RUNNING")
+                         or recovered or previous.get("archive_pending"))):
                 ident = previous["id"]
                 if self.ui.confirm("Reconciliar solicitud local", [
                         f'Solicitud {ident} · {previous["state"]}.',
