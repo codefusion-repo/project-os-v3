@@ -87,11 +87,14 @@ class BrowserCloseoutContract(unittest.TestCase):
         self.assertNotIn('CLOSEOUT PENDIENTE DE AUTORIZACIÓN', workflow)
 
     def test_codex_delegation_selects_and_verifies_effort(self):
-        for phrase in ('selecciona explícitamente modelo y esfuerzo',
+        for phrase in ('modelo y esfuerzo explícitos y compatibles',
                        '`medium`', '`high`', '`xhigh`', 'No uses `none` por omisión',
-                       'modelo y esfuerzo efectivos en el encabezado de la misma ejecución',
-                       'no acredites la aprobación técnica', 'reconcilia efectos'):
-            self.assertIn(phrase, self.shared)
+                       'modelo y esfuerzo efectivos en el encabezado del Job',
+                       'no acredites aprobación técnica', 'reconcilia efectos'):
+            self.assertIn(phrase, self.adapter)
+        self.assertNotIn('**Delegación Codex:**', self.shared)
+        self.assertNotIn('Elige la estrategia según intención', self.shared)
+        self.assertIn('Selección adaptativa de ejecutores', self.adapter)
         self.assertIn('--model "$MODEL"', self.adapter)
         self.assertIn('model_reasoning_effort=', self.adapter)
         self.assertIn('$EFFORT', self.adapter)
