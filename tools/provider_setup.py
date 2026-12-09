@@ -1,5 +1,6 @@
 """Operator-controlled setup helpers; never execute workflows or enable services."""
 import configparser
+from contextlib import contextmanager, nullcontext
 import fcntl
 import http.client
 import hashlib
@@ -69,7 +70,8 @@ def native_environment(args):
         "supabase": {"SUPABASE_ACCESS_TOKEN"},
         "vercel": {"VERCEL_TOKEN", "VERCEL_ACCESS_TOKEN", "VERCEL_API_URL"},
         "netlify": {"NETLIFY_AUTH_TOKEN", "NETLIFY_SITE_ID", "NETLIFY_API_HOST", "NETLIFY_API_URL"},
-        "firebase": {"FIREBASE_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "DEBUG"},
+        "firebase": {"FIREBASE_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
+                     "GCLOUD_PROJECT", "DEBUG", "FIREBASE_DEBUG_PATH", "FORCE_COLOR"},
     }
     if tool in credential_overrides:
         # Administrative session actions must not silently select an ambient token or destination.
@@ -79,7 +81,7 @@ def native_environment(args):
         elif tool == "firebase":
             # A stored account with unusable OAuth credentials can still fall
             # through to ADC in requireAuth. Limit only these CLI processes.
-            env.update(GOOGLE_APPLICATION_CREDENTIALS=os.devnull, FORCE_COLOR="0")
+            env.update(GOOGLE_APPLICATION_CREDENTIALS=os.devnull, NO_COLOR="1")
         return env
     if tool != "gh":
         return None
@@ -89,12 +91,26 @@ def native_environment(args):
         "GH_HOST", "GH_DEBUG", "GH_PROMPT_DISABLED"}}
 
 
+@contextmanager
+def firebase_admin_directory():
+    # Firebase searches ancestors. TMPDIR may point into a project.
+    with tempfile.TemporaryDirectory(prefix="project-os-firebase-", dir="/tmp") as folder:
+        cwd = Path(folder).resolve(strict=True)
+        if any((parent / "firebase.json").is_file() for parent in (cwd, *cwd.parents)):
+            raise OSError("Firebase project found above the session directory")
+        yield cwd
+
+
 def probe(args, timeout=10, *, cwd=None, env=None):
     """Return exit status and bounded-use output; never print raw tool output."""
     try:
-        result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
-                                text=True, timeout=timeout, check=False, cwd=cwd,
-                                env=native_environment(args) if env is None else env)
+        # Standalone administrative probes (guide, detection, session state)
+        # need the same isolation as a sequence in the integration menu.
+        with (firebase_admin_directory() if cwd is None and Path(args[0]).name == "firebase"
+              else nullcontext(cwd)) as directory:
+            result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
+                                    text=True, timeout=timeout, check=False, cwd=directory,
+                                    env=native_environment(args) if env is None else env)
         return result.returncode, result.stdout
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return 1, ""
@@ -1124,6 +1140,10 @@ def read_native_ini(path, *, default_section=""):
     return config
 
 
+def oci_profiles_unchanged(original, candidate):
+    return all(candidate[section] == original[section] for section in original.sections())
+
+
 def configure_oci(provider, ui, launch, *, edit):
     path = Path.home() / ".oci/config"
     if not owned_directory(path.parent, create=True) or any(os.path.lexists(p / ".git") for p in path.parents):
@@ -1157,7 +1177,7 @@ def configure_oci(provider, ui, launch, *, edit):
                 ui.show("OCI CLI", ["La configuración cambió durante el asistente. Revisa DEFAULT antes de reintentar."])
                 return False
             current["DEFAULT"] = staged["DEFAULT"]
-            if any(current[section] != original[section] for section in current.sections()):
+            if not oci_profiles_unchanged(original, current):
                 ui.show("OCI CLI", ["Cambiar DEFAULT alteraría la configuración efectiva de otro perfil. Se conservó el archivo original."])
                 return False
             write_private_provider_file(path, current.write)
@@ -1279,6 +1299,8 @@ def disconnect_cloud_cli(name, ui, run, launch):
         path = Path.home() / ".oci/config"
         section = "DEFAULT"
         description = "Retira DEFAULT de ~/.oci/config. Conserva las demás secciones y la clave privada."
+        config = read_native_ini(path, default_section=section)
+        configured = bool(config.defaults())
     else:
         directory = Path.home() / ".aws"
         path = directory / "credentials"
@@ -1293,14 +1315,23 @@ def disconnect_cloud_cli(name, ui, run, launch):
             ui.show(name, ["AWS confirmó la retirada de la caché SSO." if ok else "Logout AWS sin confirmar."])
             return ok
         description = "Retira las claves de default en ~/.aws/credentials y conserva las demás secciones."
-    config = read_native_ini(path)
-    if not config.has_section(section):
+        config = read_native_ini(path)
+        configured = config.has_section(section)
+    if not configured:
         ui.show(name, ["No se observó esa configuración local."])
         return False
     if not ui.confirm("Desconectar " + name, [description, "La revocación remota se gestiona en el proveedor."]):
         return False
     if name == "OCI CLI":
-        config.remove_section(section)
+        current = read_native_ini(path, default_section=section)
+        if current != config:
+            ui.show(name, ["La configuración cambió durante la confirmación. Revisa DEFAULT antes de reintentar."])
+            return False
+        current.defaults().clear()
+        if not oci_profiles_unchanged(config, current):
+            ui.show(name, ["Otro perfil depende de DEFAULT. Se conservó el archivo original."])
+            return False
+        config = current
     else:
         for key in AWS_KEY_FIELDS:
             config.remove_option(section, key)
@@ -1312,14 +1343,14 @@ def disconnect_cloud_cli(name, ui, run, launch):
     return True
 
 
-def native_session_state(name, provider, *, cwd=None):
+def native_session_state(name, provider):
     if name == "Cloudflare":
         return ("API token guardado · usa Verificar" if os.path.lexists(cloudflare_token_path()) else
                 "Sin API token configurado")
     if name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Netlify"}:
         return "Consulta el acceso nativo con Verificar."
     if name == "Firebase":
-        accounts = firebase_accounts(lambda args: probe(args, cwd=cwd))
+        accounts = firebase_accounts(probe)
         if accounts:
             return "Cuenta OAuth CLI guardada · usa Verificar."
         return "Sin cuenta OAuth CLI" if accounts == () else "Sesión OAuth CLI sin confirmar"

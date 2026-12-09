@@ -386,6 +386,8 @@ class Providers(unittest.TestCase):
             ("verify", None, None, True, [listing], "Sin cuenta OAuth de Firebase CLI."),
             ("disconnect", account_b, None, True, [listing, ("logout", account_b), listing],
              "Cuenta OAuth CLI retirada."),
+            ("verify", "failed", None, True, [listing], "No se pudo consultar la sesión OAuth"),
+            ("back", None, None, True, [], ""),
         )
         with tempfile.TemporaryDirectory() as folder:
             project = Path(folder).resolve()
@@ -394,11 +396,15 @@ class Providers(unittest.TestCase):
             (project / "firebase.json").write_text("{}")
             adc = project / "sdk-adc.json"
             adc.write_text("synthetic SDK ADC")
+            project_log = checkout / "firebase-debug.log"
+            override_log = project / "firebase-override.log"
+            project_log.write_text("project evidence")
+            override_log.write_text("override evidence")
             with (patch.dict(os.environ, {"TMPDIR": str(project), "FIREBASE_TOKEN": "synthetic",
-                                          "GOOGLE_APPLICATION_CREDENTIALS": str(adc)}),
+                                          "GOOGLE_APPLICATION_CREDENTIALS": str(adc),
+                                          "FORCE_COLOR": "0", "FIREBASE_DEBUG_PATH": str(override_log)}),
                   patch.object(tempfile, "tempdir", None),
-                  patch.object(setup, "native_detect", return_value="Instalado"),
-                  patch.object(setup, "prepare_native_tool", return_value=True)):
+                  patch.object(setup.shutil, "which", return_value="/fixture/firebase")):
                 for action, initial, oauth_account, consent, expected, message in cases:
                     with self.subTest(action=action, initial=initial, oauth=oauth_account, consent=consent):
                         ui = RecordingUI(consent)
@@ -419,15 +425,26 @@ class Providers(unittest.TestCase):
                             path = Path(cwd or Path.cwd()).resolve()
                             commands.append(tuple(flags))
                             paths.append(path)
+                            # Model the v15.38.1 logger's scoped creation and cleanup.
+                            log = Path(env.get("FIREBASE_DEBUG_PATH", path / "firebase-debug.log"))
+                            log.write_text("synthetic native log")
+                            log.unlink()
                             # The project selects A from the retained accounts. OAuth writes
                             # the global default independently of that selection.
                             in_project = any((parent / "firebase.json").is_file()
                                              for parent in (path, *path.parents))
                             selected = account_a if in_project else global_account
-                            if tuple(flags) == listing:
-                                output = (f"Logged in as {selected}\n" if selected else
-                                          'No authorized accounts, run "firebase login"\n')
-                                if selected == account_b:
+                            if flags == ["--version"]:
+                                output = "15.38.1\n"
+                            elif tuple(flags) == listing:
+                                # Colorette treats FORCE_COLOR by presence, including "0".
+                                command = "\x1b[1mfirebase login\x1b[22m" if (
+                                    "FORCE_COLOR" in env or "NO_COLOR" not in env) else "firebase login"
+                                empty = f'⚠  No authorized accounts, run "{command}"\n'
+                                if selected == "failed":
+                                    return subprocess.CompletedProcess(args, 1, stdout=empty)
+                                output = f"Logged in as {selected}\n" if selected else empty
+                                if selected == account_b and initial == account_a:
                                     output += f" - {account_a}\n"
                                 elif selected == account_a and global_account == account_b:
                                     output += f" - {account_b}\n"
@@ -437,7 +454,7 @@ class Providers(unittest.TestCase):
                                 global_account = oauth_account
                                 output = ""
                             elif flags[0] == "logout":
-                                global_account = account_a if flags[1] == account_b else account_b
+                                global_account = None
                                 output = ""
                             elif flags[0] == "projects:list":
                                 output = "synthetic projects"
@@ -447,18 +464,27 @@ class Providers(unittest.TestCase):
 
                         with patch.object(setup.subprocess, "run", side_effect=firebase):
                             admin.native("Firebase")
-                        self.assertEqual(commands, [listing, *expected, listing])
-                        self.assertEqual(len(set(paths[1:-1])), 1)
+                        version = ("--version",)
+                        action_commands = [version, *expected] if action in ("configure", "repair") else expected
+                        if action == "back":
+                            self.assertEqual(commands, [version, listing])
+                            self.assertFalse(ui.shown)
+                        else:
+                            self.assertEqual(commands, [version, listing, *action_commands, version, listing])
+                            self.assertEqual(len(set(paths[2:-2])), 1)
                         for path in paths:
                             self.assertFalse(path.is_relative_to(project))
                             self.assertFalse(path.exists())
-                        status = "Cuenta OAuth CLI guardada" if initial else "Sin cuenta OAuth CLI"
+                        status = ("Sesión OAuth CLI sin confirmar" if initial == "failed" else
+                                  "Cuenta OAuth CLI guardada" if initial else "Sin cuenta OAuth CLI")
                         self.assertIn(status, str(ui.menu.call_args_list[0].kwargs["descriptions"]))
                         if message:
                             self.assertIn(message, str(ui.shown))
-                        else:
-                            self.assertEqual(ui.shown, [])
+                        elif action == "repair":
+                            self.assertEqual(ui.shown, [("Firebase", ["Instalado"])])
             self.assertEqual(adc.read_text(), "synthetic SDK ADC")
+            self.assertEqual(project_log.read_text(), "project evidence")
+            self.assertEqual(override_log.read_text(), "override evidence")
 
     def test_firebase_tui_stops_before_using_a_temporary_directory_inside_project(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -477,10 +503,10 @@ class Providers(unittest.TestCase):
             admin = tui.Administration(selector, setup, ui=ui)
             with (patch.object(tui.tempfile, "TemporaryDirectory", side_effect=inside_project),
                   patch.object(setup, "native_detect", return_value="Instalado"),
-                  patch.object(setup, "native_session_state") as status,
+                  patch.object(setup.subprocess, "run") as run,
                   patch.object(setup, "native_setup") as configure):
                 admin.native("Firebase")
-            status.assert_not_called()
+            run.assert_not_called()
             configure.assert_not_called()
             ui.command_result.assert_called_once()
             self.assertIn("Operación sin confirmar", str(ui.command_result.call_args))

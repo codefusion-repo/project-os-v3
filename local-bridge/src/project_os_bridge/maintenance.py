@@ -77,6 +77,10 @@ class CommandFailure(RuntimeError):
         self.exit_code = exit_code
 
 
+class DispatchRejected(CommandFailure):
+    """The launch command did not reach dispatch or the manager refused it."""
+
+
 class DiagnosticFailure(ValueError):
     def __init__(self, diagnostic, rollback="none"):
         super().__init__(diagnostic["code"])
@@ -372,17 +376,25 @@ def coordinator_failure(stderr, returncode):
     return None
 
 
-def command(*args, timeout=60, coordinator=False):
+def command(*args, timeout=60, coordinator=False, dispatch=False):
     try:
         result = subprocess.run(args, env=clean_env(), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL if coordinator else subprocess.PIPE,
-                                stderr=subprocess.PIPE if coordinator else subprocess.DEVNULL,
+                                stderr=subprocess.PIPE if coordinator or dispatch else subprocess.DEVNULL,
                                 timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         raise CommandFailure("COMMAND_TIMEOUT") from None
+    except FileNotFoundError:
+        error = DispatchRejected if dispatch else CommandFailure
+        raise error("COMMAND_UNAVAILABLE") from None
     except OSError:
         raise CommandFailure("COMMAND_UNAVAILABLE") from None
     if result.returncode:
+        if dispatch and result.stderr.rstrip(b"\n") == (
+                f"Failed to start transient service unit: Unit {UNIT} "
+                "was already loaded or has a fragment file.").encode("ascii"):
+            # This reply is generated before systemd creates the transient unit.
+            raise DispatchRejected("COMMAND_FAILED", result.returncode)
         if coordinator and (diagnostic := coordinator_failure(result.stderr, result.returncode)):
             raise diagnostic
         raise CommandFailure("COMMAND_FAILED", result.returncode)
@@ -593,14 +605,24 @@ class Maintenance:
             return False
         return True
 
-    def transition(self, record, state, stage, diagnostic=None):
+    def transition(self, record, state, stage, diagnostic=None, *, require_evidence=False):
         record.update(state=state, stage=stage, updated_at=datetime.now(timezone.utc).isoformat())
         validate_record(record)
         if diagnostic is not None:
             if not valid_diagnostic(diagnostic):
                 raise ValueError("Invalid diagnostic")
-            self.write_evidence(record, "diagnostic", diagnostic)
+            if not self.write_evidence(record, "diagnostic", diagnostic) and require_evidence:
+                raise OSError("Maintenance diagnostic not durable")
         save(self.active, record)
+
+    def require_dispatch_slot(self):
+        from .lifecycle import systemctl, unit_missing, unit_properties
+
+        result, fields, pending = unit_properties(UNIT, lambda *args: systemctl(*args, timeout=5))
+        # show can return 1 with full not-found properties. A loaded service
+        # still owns the name after terminal publication and during notification.
+        if result.returncode not in (0, 1) or not unit_missing(fields, pending):
+            raise RuntimeError("Maintenance unit busy or unconfirmed")
 
     def launch(self, ident):
         # This is a transient SERVICE, never a scope of the MCP service.
@@ -621,7 +643,7 @@ class Maintenance:
                 "--property=StandardError=journal", "/usr/bin/env", "-i",
                 *(key + "=" + value for key, value in env.items()),
                 "/usr/bin/python3", "-I", "-B", str(Path(__file__)),
-                "--run", str(self.root), str(self.kit), ident, timeout=10)
+                "--run", str(self.root), str(self.kit), ident, timeout=10, dispatch=True)
 
     def submit(self, action, expected, target, wheel, run_id, key, *, authorize, tui_after=None):
         req = request(action, expected, target, wheel, run_id, request_id(key))
@@ -647,6 +669,7 @@ class Maintenance:
                 previous = receipt(self.venv)
                 if previous["sha"] != expected:
                     raise ValueError("INSTALLED_SHA_MISMATCH")
+                self.require_dispatch_slot()
                 if old:
                     self.archive_active(old)
                 record = {"request": req, "previous": previous, "flags": [],
@@ -664,6 +687,9 @@ class Maintenance:
                 # Leave ACCEPTED durable; runner or local reconciliation may resolve it.
                 try:
                     self.launch(req["id"])
+                except DispatchRejected as exc:
+                    self.transition(record, "BLOCKED", "accepted", failure("accepted", exc),
+                                    require_evidence=True)
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                     self.transition(record, "ACCEPTED", "accepted", failure("accepted", exc))
                 return self.public_status(record)

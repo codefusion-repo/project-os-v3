@@ -41,8 +41,8 @@ class LocalRecoveryTests(unittest.TestCase):
         self.snapshot = self.enterContext(patch.object(recovery, "snapshot",
             return_value={"active": "inactive", "pending_job": False}))
 
-    def killed_during(self, method, touched, action, *args):
-        original = getattr(Path, method)
+    def killed_during(self, method, touched, action, *args, owner=Path):
+        original = getattr(owner, method)
 
         def interrupt(path, target):
             result = original(path, target)
@@ -51,7 +51,7 @@ class LocalRecoveryTests(unittest.TestCase):
             return result
 
         def child():
-            with patch.object(Path, method, interrupt), recovery.quiescent(self.maintenance):
+            with patch.object(owner, method, interrupt), recovery.quiescent(self.maintenance):
                 action(*args)
 
         proc = multiprocessing.get_context("fork").Process(target=child)
@@ -86,14 +86,17 @@ class LocalRecoveryTests(unittest.TestCase):
             check_unit.assert_not_called()
         self.assertEqual(unit.read_bytes(), original)
 
-    def test_expired_tls_renews_after_process_death_without_enabling_access(self):
+    def generate_expired_tls(self, directory):
         class Expired(datetime):
             @classmethod
             def now(cls, tz=None):
                 return datetime.now(tz) - timedelta(days=100)
 
         with patch.object(tls, "datetime", Expired):
-            tls.generate_tls(self.service)
+            tls.generate_tls(directory)
+
+    def test_expired_tls_renews_after_process_death_without_enabling_access(self):
+        self.generate_expired_tls(self.service)
         old_ca = (self.service / "ca.pem").read_bytes()
         self.assertFalse(tls.tls_status(self.service)["ca"]["valid_now"])
         with self.assertRaises(ssl.SSLCertVerificationError):
@@ -119,6 +122,64 @@ class LocalRecoveryTests(unittest.TestCase):
         self.assertEqual({p.name for p in self.service.glob("*.pem")}, set(tls.TLS_FILES))
         self.assertEqual({p: p.read_bytes() for p in kept}, kept)
         self.assertFalse((self.state / "allow-browser").exists())
+
+    def test_expired_pending_candidate_recovers_after_exchange_and_partial_publication(self):
+        tls.generate_tls(self.service)
+        pending = self.service / tls.TLS_RENEWAL
+        pending.mkdir(mode=0o700)
+        self.generate_expired_tls(pending)
+        ca, cert, key = (self.service / name for name in tls.TLS_FILES)
+        old_key = key.read_bytes()
+        expired_ca = (pending / ca.name).read_bytes()
+        ca.write_bytes(expired_ca)  # earlier renewal replaced the CA only
+        with self.assertRaises(ssl.SSLCertVerificationError) as failure:
+            tls.validate_tls(pending)
+        self.assertEqual(failure.exception.verify_code, 10)
+        with self.assertRaises(RuntimeError):
+            require_no_local_recovery(self.root)
+
+        with (patch.object(tls, "exchange_tls_candidate", side_effect=OSError("fixture before exchange")),
+              recovery.quiescent(self.maintenance), self.assertRaises(OSError)):
+            tls.renew_tls(self.service)
+        self.assertEqual((pending / ca.name).read_bytes(), expired_ca)
+        self.assertEqual(ca.read_bytes(), expired_ca)
+        self.killed_during("exchange_tls_candidate", lambda _src, dst: dst == pending,
+                           tls.renew_tls, self.service, owner=tls)
+        tls.validate_tls(pending)
+        self.assertNotEqual((pending / ca.name).read_bytes(), expired_ca)
+        self.assertEqual(ca.read_bytes(), expired_ca)
+        with self.assertRaises(RuntimeError):
+            require_no_local_recovery(self.root)
+
+        self.killed_during("replace", lambda _src, dst: dst == cert, tls.renew_tls, self.service)
+        with self.assertRaises(RuntimeError):
+            require_no_local_recovery(self.root)
+        self.assert_runtime_maintenance_blocked()
+        self.assertEqual(ca.read_bytes(), (pending / ca.name).read_bytes())
+        self.assertEqual(cert.read_bytes(), (pending / cert.name).read_bytes())
+        self.assertEqual(key.read_bytes(), old_key)
+        with (recovery.quiescent(self.maintenance),
+              patch.object(tls, "generate_tls", side_effect=AssertionError("Must reuse the valid candidate"))):
+            status = tls.renew_tls(self.service)
+        self.assertFalse(status["renewal_pending"])
+        require_no_local_recovery(self.root)
+        tls.validate_tls(self.service)
+
+    def test_expired_pending_candidate_with_wrong_key_preserves_fence_and_bytes(self):
+        tls.generate_tls(self.service)
+        pending = self.service / tls.TLS_RENEWAL
+        pending.mkdir(mode=0o700)
+        self.generate_expired_tls(pending)
+        (pending / "server-key.pem").write_bytes((self.service / "server-key.pem").read_bytes())
+        paths = [directory / name for directory in (self.service, pending) for name in tls.TLS_FILES]
+        original = {path: path.read_bytes() for path in paths}
+        with (recovery.quiescent(self.maintenance),
+              patch.object(tls, "generate_tls", side_effect=AssertionError("Malformed candidate")),
+              self.assertRaisesRegex(ssl.SSLError, "KEY_VALUES_MISMATCH")):
+            tls.renew_tls(self.service)
+        self.assertEqual({path: path.read_bytes() for path in paths}, original)
+        with self.assertRaises(RuntimeError):
+            require_no_local_recovery(self.root)
 
     def test_invalid_tls_candidate_does_not_replace_installed_files(self):
         tls.generate_tls(self.service)

@@ -1,4 +1,5 @@
 """Local-only preparation of a private supervised HTTPS instance."""
+import ctypes
 import getpass
 import json
 import os
@@ -112,23 +113,48 @@ def validate_tls(directory):
     raise ssl.SSLError("Unconfirmed loopback TLS handshake")
 
 
+def exchange_tls_candidate(stage, pending):
+    # On Linux/WSL atomically exchange the complete directories. A rename via
+    # an intermediate name would briefly remove the existing start fence.
+    renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if renameat2 is None:
+        raise OSError("Atomic TLS candidate exchange unavailable")
+    renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                          ctypes.c_char_p, ctypes.c_uint)
+    at_fdcwd, rename_exchange = -100, 2
+    if renameat2(at_fdcwd, os.fsencode(stage), at_fdcwd, os.fsencode(pending), rename_exchange):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), pending)
+
+
 def renew_tls(directory):
     pending = directory / TLS_RENEWAL
     private_directory(directory)
-    if not os.path.lexists(pending):
+    resuming = os.path.lexists(pending)
+    expired = False
+    if resuming:
+        try:
+            validate_tls(pending)
+        except ssl.SSLCertVerificationError as exc:
+            if exc.verify_code != 10:  # X509_V_ERR_CERT_HAS_EXPIRED
+                raise
+            expired = True
+    else:
         for name in TLS_FILES:
             private_bytes(directory / name, TLS_LIMIT)
+    if not resuming or expired:
         with tempfile.TemporaryDirectory(prefix=".tls-stage-", dir=directory) as folder:
-            stage = Path(folder) / "candidate"
-            stage.mkdir(mode=0o700)
+            stage = Path(folder)
             generate_tls(stage)
             validate_tls(stage)
             sync_dir(stage)
-            stage.rename(pending)
+            if expired:
+                exchange_tls_candidate(stage, pending)
+            else:
+                stage.rename(pending)
             sync_dir(directory)
     # The complete candidate stays intact until all replacements are durable.
     # A killed operator leaves this directory as a start fence and replay source.
-    validate_tls(pending)
     with tempfile.TemporaryDirectory(prefix=".tls-stage-", dir=directory) as folder:
         stage = Path(folder)
         for name in TLS_FILES:
@@ -136,8 +162,9 @@ def renew_tls(directory):
             (stage / name).replace(directory / name)
         validate_tls(directory)
         sync_dir(directory)
-        # Move out of the fence path atomically before discarding staged copies.
-        pending.rename(stage / "complete")
+        # Both paths share the parent being synced. The staging directory is
+        # empty after publication and takes the candidate for scoped cleanup.
+        pending.replace(stage)
         sync_dir(directory)
     return tls_status(directory)
 

@@ -302,6 +302,10 @@ with (patch.object(setup, "download", side_effect=pause),
         config.write_text(original)
         run = Mock(return_value=(0, '{"data":"fixture-namespace"}'))
         provider = setup.NATIVE["OCI CLI"]
+        self.assertFalse(setup.native_disconnect("OCI CLI", provider, self.ui, root=ROOT, run=run))
+        self.assertEqual(config.read_bytes(), original.encode())
+        self.assertIn("depende de DEFAULT", str(self.ui.show.call_args))
+        run.assert_not_called()
         verdict = 1
         cancel = False
         expected = original
@@ -355,6 +359,7 @@ with (patch.object(setup, "download", side_effect=pause),
             self.assertEqual(config.stat().st_mode & 0o777, 0o600)
             self.assertTrue(setup.native_disconnect("OCI CLI", provider, self.ui, root=ROOT, run=run))
             self.assertEqual(setup.read_native_ini(config).sections(), ["OTHER"])
+            self.assertEqual(dict(setup.read_native_ini(config)["OTHER"]), dict(before["OTHER"]))
             expected = default
             config.write_text(expected)
             self.assertTrue(setup.native_setup("OCI CLI", provider, self.ui, root=ROOT,

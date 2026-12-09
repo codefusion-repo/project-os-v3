@@ -493,17 +493,14 @@ class Administration:
 
     @contextmanager
     def native_cwd(self, name):
-        if name not in {"Netlify", "Firebase"}:
+        if name == "Firebase":
+            with self.providers.firebase_admin_directory() as cwd:
+                yield cwd
+        elif name == "Netlify":
+            with tempfile.TemporaryDirectory(prefix="project-os-netlify-") as cwd:
+                yield cwd
+        else:
             yield self.root
-            return
-        # Firebase also searches ancestors. TMPDIR may point into a project.
-        with tempfile.TemporaryDirectory(prefix=f"project-os-{name.lower()}-",
-                                         dir="/tmp" if name == "Firebase" else None) as cwd:
-            if name == "Firebase":
-                cwd = Path(cwd).resolve(strict=True)
-                if any((parent / "firebase.json").is_file() for parent in (cwd, *cwd.parents)):
-                    raise OSError("Firebase project found above the session directory")
-            yield cwd
 
     def native(self, name):
         github = name == "Git y GitHub"
@@ -519,14 +516,7 @@ class Administration:
                 options.append(("pat", "PAT en Infisical — Administrar referencia existente"))
             info = [state_row("Herramienta", installed)]
             if installed == "Instalado" or name == "Cloudflare":
-                if name == "Firebase":
-                    try:
-                        with self.native_cwd(name) as cwd:
-                            state = self.providers.native_session_state(native_name, provider, cwd=cwd)
-                    except OSError:
-                        state = "Sesión OAuth CLI sin confirmar"
-                else:
-                    state = self.providers.native_session_state(native_name, provider)
+                state = self.providers.native_session_state(native_name, provider)
                 info.append(state_row("Estado", state))
                 options += [("verify", "Verificar — Consultar estado y sesión"),
                             ("disconnect", "Desconectar — Retirar sesión local")]

@@ -23,9 +23,9 @@ class ProviderGuideTests(unittest.TestCase):
         git.chmod(0o700)
         self.env = {**os.environ, "HOME": str(home), "PATH": str(bin_dir)}
 
-    def invoke(self, *args):
+    def invoke(self, *args, cwd=None):
         return subprocess.run([sys.executable, str(ROOT / "tools/select.py"), *args],
-                              capture_output=True, text=True, timeout=15, env=self.env)
+                              capture_output=True, text=True, timeout=15, env=self.env, cwd=cwd)
 
     def test_terminal_guide(self):
         result = self.invoke("--providers", "terminal")
@@ -46,6 +46,38 @@ class ProviderGuideTests(unittest.TestCase):
         self.assertIn("ChatGPT:", result.stdout)
         self.assertIn("git: AVAILABLE", result.stdout)
         self.assertIn("gh: UNAVAILABLE_OR_FAILED", result.stdout)
+
+    def test_firebase_version_probe_is_isolated_from_project_and_override(self):
+        home = Path(self.env["HOME"])
+        project = home.parent / "project"
+        checkout = project / "nested"
+        checkout.mkdir(parents=True)
+        (project / "firebase.json").write_text("{}")
+        logs = (checkout / "firebase-debug.log", project / "override.log")
+        for log in logs:
+            log.write_bytes(b"existing diagnostic")
+        self.env.update(TMPDIR=str(project), FIREBASE_DEBUG_PATH=str(logs[1]), FORCE_COLOR="0")
+        firebase = Path(self.env["PATH"]) / "firebase"
+        firebase.write_text("""#!/bin/sh
+[ "$#" -eq 1 ] && [ "$1" = "--version" ] || exit 1
+printf '%s' "$PWD" > "$HOME/firebase-probe-directory"
+printf '%s' "synthetic log" > "${FIREBASE_DEBUG_PATH-$PWD/firebase-debug.log}"
+[ -z "${FIREBASE_DEBUG_PATH+x}" ] && [ -z "${FORCE_COLOR+x}" ] && [ "$NO_COLOR" = 1 ] || exit 1
+parent="$PWD"
+while [ -n "$parent" ]; do
+    [ ! -f "$parent/firebase.json" ] || exit 1
+    parent="${parent%/*}"
+done
+printf '15.38.1\n'
+""")
+        firebase.chmod(0o700)
+        result = self.invoke("--providers", "both", cwd=checkout)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("firebase: AVAILABLE", result.stdout)
+        used = Path((home / "firebase-probe-directory").read_text())
+        self.assertFalse(used.is_relative_to(project))
+        self.assertFalse(used.exists())
+        self.assertEqual([log.read_bytes() for log in logs], [b"existing diagnostic"] * 2)
 
     def test_reject_invalid_and_mixed_options(self):
         for args in (("--providers", "unknown"), ("--providers", "both", "--configure"),

@@ -14,7 +14,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
-from project_os_bridge import admin
+from project_os_bridge import admin, lifecycle
 from project_os_bridge.core import Jobs
 from project_os_bridge.lifecycle import UNIT
 from project_os_bridge import maintenance as m
@@ -51,7 +51,19 @@ class MaintenanceTests(unittest.TestCase):
         self.enterContext(patch.object(m, "native_account", return_value=(123, "fixture")))
         self.authorize = Mock()
         self.launch = patch.object(self.service, "launch").start()
+        self.unit_state = {"Id": m.UNIT, "LoadState": "not-found", "FragmentPath": "",
+                           "DropInPaths": "", "NeedDaemonReload": "no", "ActiveState": "inactive",
+                           "UnitFileState": "", "Job": ""}
+        self.systemctl = self.enterContext(patch.object(lifecycle, "systemctl", side_effect=self.show_unit))
         self.addCleanup(patch.stopall)
+
+    def show_unit(self, *args, timeout):
+        self.assertEqual(args, ("show", "--all", *("--property=" + key for key in lifecycle.PROPERTIES), m.UNIT))
+        self.assertEqual(timeout, 5)
+        with (self.service.store / "lock").open() as lock, self.assertRaises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return SimpleNamespace(returncode=int(self.unit_state["LoadState"] == "not-found"),
+                               stdout="\n".join(f"{key}={value}" for key, value in self.unit_state.items()))
 
     def submit(self, key="request-1", **kw):
         args = dict(action="update", expected=OLD, target=NEW, wheel=WHEEL,
@@ -145,6 +157,73 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(self.submit("next")["state"], "ACCEPTED")
         self.launch.assert_called_once()
         self.assertEqual(self.service.status("request-1")["state"], "BLOCKED")
+
+    def test_terminal_request_retains_slot_until_unit_exits_after_notification(self):
+        first = self.submit()
+        ident = first["id"]
+        available = self.unit_state.copy()
+        self.unit_state.update(LoadState="loaded", ActiveState="active", UnitFileState="transient",
+                               FragmentPath="/run/user/1000/systemd/transient/" + m.UNIT)
+
+        def complete(_):
+            with self.service.locked():
+                self.service.transition(self.service.current(), "SUCCEEDED", "complete")
+
+        def notify(_state, record):
+            self.assertEqual(record["state"], "SUCCEEDED")
+            original = self.service.active.read_bytes()
+            for active in ("active", "inactive"):
+                self.unit_state["ActiveState"] = active  # inactive but still registered
+                with self.assertRaisesRegex(ValueError, "MAINTENANCE_REQUEST_BLOCKED_OR_UNCONFIRMED"):
+                    self.submit("next", tui_after=ident)
+                self.assertEqual(self.service.active.read_bytes(), original)
+                self.assertFalse((self.service.store / (ident + ".json")).exists())
+                self.assertEqual(self.service.status("next"), {"state": "NOT_FOUND"})
+                self.assertEqual(self.submit()["state"], "SUCCEEDED")
+            self.launch.assert_called_once()
+            return record
+
+        # The production path swallows notification exceptions. Run the
+        # assertions from a mock whose invocation and result can be observed.
+        observed = []
+        self.service.notification_sender = lambda *args: observed.append(notify(*args))
+        with patch.object(self.service, "run_request", side_effect=complete):
+            self.service.run(ident)
+        self.assertEqual(len(observed), 1)
+        self.unit_state = available
+        second = self.submit("next", tui_after=ident)
+        self.assertEqual(second["state"], "ACCEPTED")
+        self.assertEqual(self.service.lookup(ident), observed[0])
+        self.assertEqual(self.submit("next"), second)
+        self.assertEqual(self.launch.call_count, 2)
+
+    def test_unconfirmed_unit_status_does_not_admit_a_request(self):
+        self.systemctl.side_effect = subprocess.TimeoutExpired("systemctl", 5)
+        with self.assertRaisesRegex(ValueError, "MAINTENANCE_REQUEST_BLOCKED_OR_UNCONFIRMED"):
+            self.submit()
+        self.assertIsNone(self.service.current())
+        self.launch.assert_not_called()
+
+    def test_dispatch_reply_distinguishes_confirmed_rejection_from_uncertainty(self):
+        self.launch.side_effect = lambda ident: m.Maintenance.launch(self.service, ident)
+        rejection = subprocess.CompletedProcess([], 1, b"", (
+            f"Failed to start transient service unit: Unit {m.UNIT} "
+            "was already loaded or has a fragment file.\n").encode())
+        lost_reply = subprocess.CompletedProcess([], 1, b"", b"Failed to request invocation ID for unit\n")
+        with patch.object(m.subprocess, "run", side_effect=[rejection, lost_reply]) as command:
+            rejected = self.submit()
+            self.assertEqual(rejected["state"], "BLOCKED")
+            self.assertEqual(rejected["diagnostic"], {"step": "accepted", "code": "COMMAND_FAILED", "exit_code": 1})
+            self.assertEqual(self.submit(), rejected)
+            next_request = self.submit("next", tui_after=rejected["id"])
+            self.assertEqual(next_request["state"], "ACCEPTED")
+            self.assertEqual(next_request["diagnostic"], rejected["diagnostic"])
+            self.assertEqual(self.submit("next"), next_request)
+            self.assertEqual(self.service.status("request-1"), rejected)
+            self.assertTrue((self.service.store / (rejected["id"] + ".json")).is_file())
+            with self.assertRaisesRegex(ValueError, "MAINTENANCE_REQUEST_BLOCKED_OR_UNCONFIRMED"):
+                self.submit("third")
+            self.assertEqual(command.call_count, 2)
 
     def test_local_revoke_and_stop_precede_accepted_or_recovery_state(self):
         self.launch.side_effect = subprocess.TimeoutExpired("systemd", 10)

@@ -80,15 +80,15 @@ def prepared_unit(root, *, allow_fenced=False):
     return unit
 
 
-def snapshot(unit, call=systemctl, *, allow_reload=False):
-    result = call("show", "--all", *("--property=" + key for key in PROPERTIES), UNIT)
+def unit_properties(name, call):
+    result = call("show", "--all", *("--property=" + key for key in PROPERTIES), name)
     fields = {}
     for line in result.stdout.splitlines():
         key, sep, value = line.partition("=")
         if not sep or key not in PROPERTIES or key in fields:
             raise RuntimeError("Unexpected unit status")
         fields[key] = value
-    if set(fields) != set(PROPERTIES) or fields["Id"] != UNIT:
+    if set(fields) != set(PROPERTIES) or fields["Id"] != name:
         raise RuntimeError("Unconfirmed unit status")
     # systemctl v255 prints Job= when the uint32 job ID is zero.
     # --all retains this explicit empty field; a missing field is still rejected.
@@ -97,9 +97,18 @@ def snapshot(unit, call=systemctl, *, allow_reload=False):
                 or int(job) > 0xFFFFFFFF):
         raise RuntimeError("Unconfirmed systemd job status")
     pending = bool(job) and int(job) != 0
-    if (fields["LoadState"] == "not-found" and not fields["FragmentPath"]
+    return result, fields, pending
+
+
+def unit_missing(fields, pending):
+    return (fields["LoadState"] == "not-found" and not fields["FragmentPath"]
             and not fields["DropInPaths"] and fields["ActiveState"] == "inactive"
-            and fields["UnitFileState"] in ("", "not-found") and not pending):
+            and fields["UnitFileState"] in ("", "not-found") and not pending)
+
+
+def snapshot(unit, call=systemctl, *, allow_reload=False):
+    result, fields, pending = unit_properties(UNIT, call)
+    if unit_missing(fields, pending):
         return {"linked": False, "active": "inactive", "enabled": False, "pending_job": False}
     if result.returncode or fields["LoadState"] != "loaded" or not fields["FragmentPath"]:
         raise RuntimeError("Unit unavailable")
