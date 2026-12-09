@@ -7,6 +7,7 @@ operator remains responsible for recovery if the only MCP transport goes down.
 import argparse
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -37,6 +38,10 @@ KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 PATH = re.compile(r"/[A-Za-z0-9_./-]+")
 RECEIPT = ".project-os-bridge-install.json"
 UNIT = "project-os-bridge-maintenance.service"
+# Journal message IDs from systemd's sd-messages.h.
+UNIT_STARTED = "39f53479d3a045ac8e11786248231fbf"
+UNIT_START_FAILED = "be02cf6855d2428ba40df7e9d022f03d"
+UNIT_FAILURE_RESULT = "d9b373ed55a64feb8242e02dbe79a49c"
 TERMINAL = {"SUCCEEDED", "BLOCKED"}
 STAGES = {"accepted", "preflight", "quiescing", "stopped", "fenced",
           "installing", "restoring", "starting", "complete"}
@@ -79,6 +84,10 @@ class CommandFailure(RuntimeError):
 
 class DispatchRejected(CommandFailure):
     """The launch command did not reach dispatch or the manager refused it."""
+
+
+class DispatchSlotBusy(ValueError):
+    """The user manager confirmed that the unit still owns the slot."""
 
 
 class DiagnosticFailure(ValueError):
@@ -376,25 +385,19 @@ def coordinator_failure(stderr, returncode):
     return None
 
 
-def command(*args, timeout=60, coordinator=False, dispatch=False):
+def command(*args, timeout=60, coordinator=False):
     try:
         result = subprocess.run(args, env=clean_env(), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL if coordinator else subprocess.PIPE,
-                                stderr=subprocess.PIPE if coordinator or dispatch else subprocess.DEVNULL,
+                                stderr=subprocess.PIPE if coordinator else subprocess.DEVNULL,
                                 timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         raise CommandFailure("COMMAND_TIMEOUT") from None
     except FileNotFoundError:
-        error = DispatchRejected if dispatch else CommandFailure
-        raise error("COMMAND_UNAVAILABLE") from None
+        raise CommandFailure("COMMAND_UNAVAILABLE") from None
     except OSError:
         raise CommandFailure("COMMAND_UNAVAILABLE") from None
     if result.returncode:
-        if dispatch and result.stderr.rstrip(b"\n") == (
-                f"Failed to start transient service unit: Unit {UNIT} "
-                "was already loaded or has a fragment file.").encode("ascii"):
-            # This reply is generated before systemd creates the transient unit.
-            raise DispatchRejected("COMMAND_FAILED", result.returncode)
         if coordinator and (diagnostic := coordinator_failure(result.stderr, result.returncode)):
             raise diagnostic
         raise CommandFailure("COMMAND_FAILED", result.returncode)
@@ -520,22 +523,34 @@ class Maintenance:
             return False
 
     @contextmanager
-    def locked(self):
-        private_dir(self.store.parent)
-        self.store.mkdir(mode=0o700, exist_ok=True)
-        private_dir(self.store)
-        fd = os.open(self.store / "lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    def locked(self, *, read_only=False):
+        mode = os.O_RDONLY if read_only else os.O_CREAT | os.O_RDWR
+        if not read_only:
+            private_dir(self.store.parent)
+            self.store.mkdir(mode=0o700, exist_ok=True)
+        try:
+            private_dir(self.store)
+            fd = os.open(self.store / "lock", mode | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        except FileNotFoundError:
+            if not read_only:
+                raise
+            yield
+            return
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
                 raise PermissionError("Unsafe maintenance lock")
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_SH if read_only else fcntl.LOCK_EX)
             yield
         finally:
             os.close(fd)
 
     def current(self):
-        return validate_record(read_json(self.active)) if os.path.lexists(self.active) else None
+        try:
+            return validate_record(read_json(self.active))
+        except FileNotFoundError:
+            # The initial read may race the same-directory archival rename.
+            return None
 
     def tui_predecessor(self, active):
         # A verified recovery or an interruption between archive and publish
@@ -588,7 +603,7 @@ class Maintenance:
     def status(self, key):
         ident = request_id(key)
         try:
-            with self.locked():
+            with self.locked(read_only=True):
                 record = self.lookup(ident)
                 return self.public_status(record) if record else {"state": "NOT_FOUND"}
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
@@ -621,29 +636,133 @@ class Maintenance:
         result, fields, pending = unit_properties(UNIT, lambda *args: systemctl(*args, timeout=5))
         # show can return 1 with full not-found properties. A loaded service
         # still owns the name after terminal publication and during notification.
+        if result.returncode == 0 and (fields["LoadState"] == "loaded" or pending):
+            raise DispatchSlotBusy("MAINTENANCE_REQUEST_BLOCKED_OR_UNCONFIRMED")
         if result.returncode not in (0, 1) or not unit_missing(fields, pending):
             raise RuntimeError("Maintenance unit busy or unconfirmed")
 
-    def launch(self, ident):
+    def dispatch_description(self, record):
+        # A fixed unit name can have many invocations. Bind the manager's
+        # description to this installed instance and the durable acceptance.
+        identity = json.dumps([str(self.root), record["request"]["id"], record["updated_at"]])
+        return "Project OS maintenance " + hashlib.sha256(identity.encode()).hexdigest()
+
+    def launch(self, record):
         # This is a transient SERVICE, never a scope of the MCP service.
         # Host interpreter and script bytes are loaded before the venv moves.
-        for path in (self.root, self.kit, Path(__file__)):
-            if not PATH.fullmatch(str(path)) or path.resolve(strict=True) != path:
-                raise ValueError("Invalid maintenance installation path")
-        env = clean_env()
+        try:
+            for path in (self.root, self.kit, Path(__file__)):
+                if not PATH.fullmatch(str(path)) or path.resolve(strict=True) != path:
+                    raise ValueError("Invalid maintenance installation path")
+            client_env = clean_env()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise DispatchRejected(failure("accepted", exc)["code"]) from None
+        env = client_env.copy()
         # Keep the native gh session selected for preflight across the hop to
         # the transient unit. Its executable and all other subprocess inputs
         # still come from the fixed maintenance environment.
         for name in ("GH_CONFIG_DIR", "XDG_CONFIG_HOME"):
             if os.environ.get(name):
                 env[name] = os.environ[name].replace("$", "$$")  # systemd command-line expansion
-        command("/usr/bin/systemd-run", "--user", "--collect", "--no-block",
-                "--unit=" + UNIT, "--property=Type=exec", "--property=UMask=0077",
-                "--property=WorkingDirectory=/", "--property=StandardOutput=null",
-                "--property=StandardError=journal", "/usr/bin/env", "-i",
-                *(key + "=" + value for key, value in env.items()),
-                "/usr/bin/python3", "-I", "-B", str(Path(__file__)),
-                "--run", str(self.root), str(self.kit), ident, timeout=10, dispatch=True)
+        args = ("/usr/bin/systemd-run", "--user", "--collect", "--no-block",
+                "--unit=" + UNIT, "--description=" + self.dispatch_description(record),
+                "--property=Type=exec", "--property=Restart=no", "--property=UMask=0077", "--property=WorkingDirectory=/",
+                "--property=StandardOutput=null", "--property=StandardError=journal", "/usr/bin/env", "-i",
+                *(key + "=" + value for key, value in env.items()), "/usr/bin/python3", "-I", "-B",
+                str(Path(__file__)), "--run", str(self.root), str(self.kit), record["request"]["id"])
+        try:
+            client = subprocess.Popen(args, env=client_env, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        except PermissionError:
+            raise DispatchRejected("PERMISSION_DENIED") from None
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENOEXEC, errno.ELOOP, errno.E2BIG,
+                             errno.EAGAIN, errno.EMFILE, errno.ENFILE, errno.ENOMEM):
+                raise DispatchRejected("COMMAND_UNAVAILABLE") from None
+            raise
+        with client:
+            try:
+                _, stderr = client.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                client.kill()
+                raise
+        if client.returncode:
+            if stderr.rstrip(b"\n") == (
+                    f"Failed to start transient service unit: Unit {UNIT} "
+                    "was already loaded or has a fragment file.").encode("ascii"):
+                # This manager reply precedes creation of a transient unit.
+                raise DispatchRejected("COMMAND_FAILED", client.returncode)
+            raise CommandFailure("COMMAND_FAILED", client.returncode)
+
+    def dispatch_failed(self, record):
+        # No negative inference from garbage collection or missing logs.
+        # Match the manager's start-job message for this acceptance and a
+        # failed service result for that invocation, even after --collect.
+        uid = str(os.getuid())
+        manager = {"_UID": uid, "_EXE": "/usr/lib/systemd/systemd",
+                   "_SYSTEMD_UNIT": f"user@{uid}.service", "_SYSTEMD_USER_UNIT": "init.scope",
+                   "USER_UNIT": UNIT}
+        fields = (*manager, "_BOOT_ID", "INVOCATION_ID", "MESSAGE_ID", "MESSAGE",
+                  "JOB_TYPE", "JOB_RESULT", "UNIT_RESULT")
+        output = command("/usr/bin/journalctl", "--user", "--no-pager", "--quiet",
+                         "--output=json", "--output-fields=" + ",".join(fields), "--lines=32",
+                         *(f"{name}={value}" for name, value in manager.items()),
+                         *(f"MESSAGE_ID={value}" for value in (UNIT_STARTED, UNIT_START_FAILED, UNIT_FAILURE_RESULT)),
+                         timeout=5).splitlines()
+        description = self.dispatch_description(record)
+        names = (description, f"{UNIT} - {description}")
+        dispositions = {(UNIT_STARTED, "done"): {f"Started {name}." for name in names},
+                        (UNIT_START_FAILED, "failed"): {f"Failed to start {name}." for name in names}}
+        invocations, failures = set(), set()
+        for line in output:
+            entry = json.loads(line, object_pairs_hook=unique)
+            if not isinstance(entry, dict) or any(entry.get(name) != value for name, value in manager.items()):
+                return False
+            boot, invocation = entry.get("_BOOT_ID"), entry.get("INVOCATION_ID")
+            if not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value)
+                       and value != "0" * 32 for value in (boot, invocation)):
+                continue
+            identity = (boot, invocation)
+            message_id = entry.get("MESSAGE_ID")
+            if message_id == UNIT_FAILURE_RESULT and entry.get("UNIT_RESULT") in (
+                    "resources", "protocol", "exit-code", "signal", "core-dump",
+                    "timeout", "watchdog", "start-limit-hit", "oom-kill"):
+                failures.add(identity)
+            if entry.get("JOB_TYPE") == "start":
+                messages = dispositions.get((message_id, entry.get("JOB_RESULT")), ())
+                if entry.get("MESSAGE") in messages:
+                    invocations.add(identity)
+        return len(invocations) == 1 and invocations <= failures
+
+    def reconcile_local(self, ident):
+        """Resolve an exact request under the admission lock, without dispatch."""
+        if not DIGEST.fullmatch(ident):
+            raise ValueError("Invalid maintenance ID")
+        with self.locked():
+            active = self.current()
+            record = self.lookup(ident)
+            if record is None:
+                raise ValueError("Maintenance request not found")
+            historical = active != record
+            ready = (transition_evidence(self.store, record, "recovery") or {}).get("state") == "LOCAL_READY"
+            if record["state"] in TERMINAL or historical and ready:
+                # A previous process could have died after the rename.
+                sync_dir(self.store)
+                return {**self.public_status(record), "archived": historical}
+            if historical:
+                raise ValueError("Maintenance request is not active")
+            self.require_dispatch_slot()
+            if record["state"] == "ACCEPTED" and self.dispatch_failed(record):
+                diagnostic = {"step": "accepted", "code": "COMMAND_FAILED", "exit_code": None}
+                self.transition(record, "BLOCKED", "accepted", diagnostic, require_evidence=True)
+            elif ready:
+                self.verify_local_recovery(record)
+                sync_dir(self.store)  # Persist the prior transition evidence before retirement.
+                self.archive_active(record)
+                historical = True
+            else:
+                raise RuntimeError("Maintenance outcome unconfirmed")
+            return {**self.public_status(record), "archived": historical}
 
     def submit(self, action, expected, target, wheel, run_id, key, *, authorize, tui_after=None):
         req = request(action, expected, target, wheel, run_id, request_id(key))
@@ -658,9 +777,7 @@ class Maintenance:
                         raise ValueError("REQUEST_KEY_CONFLICT")
                     return self.public_status(existing)
                 old = self.current()
-                if (old and old["state"] not in TERMINAL
-                        and (transition_evidence(self.store, old, "recovery") or {}).get("state")
-                        != "LOCAL_READY"):
+                if old and old["state"] not in TERMINAL:
                     raise RuntimeError("MAINTENANCE_BUSY_OR_UNCONFIRMED")
                 if tui_after is not None:
                     predecessor = self.tui_predecessor(old)
@@ -677,22 +794,26 @@ class Maintenance:
                 self.transition(record, "ACCEPTED", "accepted")
                 try:
                     authorize()
-                    if not self.enabled():
-                        self.transition(record, "BLOCKED", "accepted")
-                        return self.public_status(record)
-                except PermissionError:
-                    self.transition(record, "BLOCKED", "accepted")
+                except PermissionError as exc:
+                    self.transition(record, "BLOCKED", "accepted", failure("accepted", exc), require_evidence=True)
                     raise
+                if not self.enabled():
+                    diagnostic = {"step": "accepted", "code": "PERMISSION_DENIED", "exit_code": None}
+                    self.transition(record, "BLOCKED", "accepted", diagnostic, require_evidence=True)
+                    return self.public_status(record)
                 # A lost reply or systemd timeout is not evidence that launch failed.
                 # Leave ACCEPTED durable; runner or local reconciliation may resolve it.
                 try:
-                    self.launch(req["id"])
+                    self.launch(record)
                 except DispatchRejected as exc:
                     self.transition(record, "BLOCKED", "accepted", failure("accepted", exc),
                                     require_evidence=True)
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                    self.transition(record, "ACCEPTED", "accepted", failure("accepted", exc))
+                    # Keep the original acceptance identity for manager evidence.
+                    self.write_evidence(record, "diagnostic", failure("accepted", exc))
                 return self.public_status(record)
+        except DispatchSlotBusy:
+            raise
         except PermissionError:
             raise PermissionError("DENIED") from None
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
@@ -712,11 +833,9 @@ class Maintenance:
         if not self.enabled():
             return {"state": "not_authorized"}
         with diagnostic_step("admission"):
-            with self.locked():
+            with self.locked(read_only=True):
                 active = self.current()
-                if (active and active["state"] not in TERMINAL
-                        and (transition_evidence(self.store, active, "recovery") or {}).get("state")
-                        != "LOCAL_READY"):
+                if active and active["state"] not in TERMINAL:
                     return {"state": "busy", "maintenance_state": active["state"]}
                 predecessor = self.tui_predecessor(active)
         with diagnostic_step("github_run"):
@@ -758,11 +877,12 @@ class Maintenance:
             raise ValueError("Unsupported maintenance branch")
         return git(self.kit, "rev-parse", "HEAD"), branch
 
-    def lifecycle(self, action):
+    def lifecycle(self, action, *, active_states=None):
         raw = command(str(self.python), "-I", "-m", "project_os_bridge.lifecycle",
                       "--root", str(self.root), action, timeout=160).decode().strip()
-        expected = "inactive" if action == "stop" else "active"
-        if raw != f"linked=True active={expected} enabled=False pending_job=False":
+        if active_states is None:
+            active_states = ("inactive",) if action == "stop" else ("active",)
+        if raw not in {f"linked=True active={state} enabled=False pending_job=False" for state in active_states}:
             raise RuntimeError("Unexpected lifecycle state")
 
     def coordinator(self, head, action, *args):
@@ -908,6 +1028,36 @@ class Maintenance:
                 conn.close()
             time.sleep(0.25)
         raise RuntimeError("Local readiness unconfirmed")
+
+    def verify_local_recovery(self, record):
+        from .maintenance_guard import require_no_installation, require_no_local_recovery
+
+        def verify_installation():
+            require_no_installation(self.python)
+            require_no_local_recovery(self.root)
+            if receipt(self.venv) != record["previous"]:
+                raise RuntimeError("Restored receipt changed")
+
+        diagnostic = transition_evidence(self.store, record, "diagnostic")
+        if (diagnostic is None or diagnostic["step"] not in COORDINATOR_STEPS
+                or FLAGS[0] not in record["flags"] or self.checkout()[0] != record["request"]["target_sha"]):
+            raise RuntimeError("Recovered installation does not match the request")
+        private_dir(self.state)
+        verify_installation()
+        stamps = {}
+        for name in (FLAG, *record["flags"]):
+            path = self.state / name
+            if os.path.lexists(path):
+                stamps[name] = marker_stamp(path, b"")
+        if FLAGS[0] in stamps:
+            self.readiness()
+        else:
+            # A later local withdrawal can already have stopped the exact
+            # restored service. Verify its binding without restoring access.
+            self.lifecycle("status", active_states=("active", "inactive"))
+        verify_installation()
+        for name, stamp in stamps.items():
+            marker_stamp(self.state / name, b"", stamp=stamp)
 
     def check_opt_ins(self, stamps, suspended, token):
         private_dir(self.state)

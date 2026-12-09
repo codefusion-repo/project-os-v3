@@ -1309,7 +1309,7 @@ class ContextualBridgeMenu(unittest.TestCase):
                                 ("update-status", "--id", ident), ("update-status",)])
         self.assertIn("ACCEPTED", str(ui.shown))
         self.assertNotIn("SUCCEEDED", str(ui.shown))
-        recovered = {"state": "LOCAL_RECOVERY_REQUIRED", "id": predecessor, "archived": False,
+        recovered = {"state": "LOCAL_RECOVERY_REQUIRED", "id": predecessor, "archived": True,
                      "recovery": {"state": "LOCAL_READY"}}
         succeeded = {"state": "SUCCEEDED", "id": ident}
         admin, ui = self.admin([])
@@ -1319,6 +1319,50 @@ class ContextualBridgeMenu(unittest.TestCase):
               patch.object(setup, "bridge_local", side_effect=[(0, recovered), (0, offered), (0, succeeded)])):
             self.assertTrue(admin.update())
         self.assertIn("Recuperación local anterior confirmada.", confirm.call_args.args[1])
+
+    def test_update_distinguishes_exact_lookup_absence_uncertainty_and_occupation(self):
+        ident = "b" * 64
+        offered = {"state": "available", "after": "none", "request_id": ident,
+                   "expected_sha": "1" * 40, "target_sha": "2" * 40, "wheel_sha256": "3" * 64, "ci_run_id": 123}
+        for applied, lookup, message in (
+                ((1, {}), (0, {"state": "NOT_FOUND"}), "Solicitud no registrada"),
+                ((1, {}), (1, {}), "Resultado sin confirmar"),
+                ((1, {}), (0, {"state": "NOT_FOUND", "id": "a" * 64}), "Resultado sin confirmar"),
+                ((0, {"state": "BUSY", "id": "a" * 64}), (0, {"state": "NOT_FOUND"}), "Solicitud no registrada"),
+                ((0, {"state": "BUSY", "id": ident}), None, "unidad de mantenimiento sigue ocupada")):
+            with self.subTest(applied=applied, lookup=lookup):
+                admin, ui = self.admin([])
+                responses = [(0, {"state": "NOT_FOUND"}), (0, offered), applied]
+                if lookup is not None:
+                    responses.append(lookup)
+                with (patch.object(admin, "status", return_value=self.state()),
+                      patch.object(admin, "python", return_value="/fixture/venv/bin/python"),
+                      patch.object(setup, "bridge_local", side_effect=responses) as native):
+                    self.assertFalse(admin.update())
+                self.assertIn(message, str(ui.shown))
+                if lookup is not None:
+                    self.assertNotIn("sigue ocupada", str(ui.shown))
+                    self.assertEqual(native.call_args.args[2:], ("update-status", "--id", ident))
+                self.assertEqual(native.call_count, len(responses))
+
+    def test_update_can_reconcile_without_requesting_another_update(self):
+        ident = "b" * 64
+        for state, evidence, result in (
+                ("ACCEPTED", {}, {"state": "BLOCKED", "id": ident, "archived": False}),
+                ("LOCAL_RECOVERY_REQUIRED", {"recovery": {"state": "LOCAL_READY"}},
+                 {"state": "LOCAL_RECOVERY_REQUIRED", "id": ident, "archived": True})):
+            for consent in (True, False):
+                with self.subTest(state=state, consent=consent):
+                    admin, _ = self.admin([], consent=consent)
+                    pending = {"state": state, "id": ident, "archived": False, **evidence}
+                    with (patch.object(admin, "status", return_value=self.state()),
+                          patch.object(admin, "python", return_value="/fixture/venv/bin/python"),
+                          patch.object(setup, "bridge_local", side_effect=[(0, pending), (0, result)]) as native):
+                        self.assertFalse(admin.update())
+                    calls = [("update-status",)]
+                    if consent:
+                        calls.append(("update-reconcile", ident))
+                    self.assertEqual([call.args[2:] for call in native.call_args_list], calls)
 
     def test_disconnect_stops_service_and_never_reauthorizes(self):
         admin, ui = self.admin(["disconnect", "back"])

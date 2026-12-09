@@ -1069,6 +1069,17 @@ class Administration:
             previous = query("update-status")
             recovered = (previous and previous["state"] == "LOCAL_RECOVERY_REQUIRED"
                          and previous.get("recovery", {}).get("state") == "LOCAL_READY")
+            if (previous and previous.get("archived") is False
+                    and (previous["state"] == "ACCEPTED" or recovered)):
+                ident = previous["id"]
+                if self.ui.confirm("Reconciliar solicitud local", [
+                        f'Solicitud {ident} · {previous["state"]}.',
+                        "Verificar la evidencia del mismo ID sin despachar otra actualización."]):
+                    result = query("update-reconcile", ident)
+                    lines = (self.evidence(result) if result and result.get("id") == ident else
+                             ["La reconciliación sigue sin confirmar para " + ident + "."])
+                    self.ui.show("Actualización", lines)
+                return False
             if not previous or (previous["state"] not in ("NOT_FOUND", "SUCCEEDED", "BLOCKED") and not recovered):
                 self.ui.show("Actualización", self.evidence(previous))
                 return False
@@ -1107,10 +1118,18 @@ class Administration:
                     "El coordinador verifica CI, receipt y quiescencia antes de cambiar el runtime."]):
                 reply = query("update-apply", result["expected_sha"], result["target_sha"],
                               result["wheel_sha256"], str(result["ci_run_id"]), observed)
-                if not reply:
-                    reply = query("update-status", "--id", result["request_id"])
-                if not reply or reply.get("id") != result["request_id"]:
-                    self.ui.show("Actualización", ["Resultado sin confirmar para " + result["request_id"] + "."])
+                ident = result["request_id"]
+                if not reply or reply.get("id") != ident:
+                    reply = query("update-status", "--id", ident)
+                    if reply == {"state": "NOT_FOUND"}:
+                        self.ui.show("Actualización", ["Solicitud no registrada para " + ident + "."])
+                        return False
+                if not reply or reply.get("id") != ident or reply.get("state") == "NOT_FOUND":
+                    self.ui.show("Actualización", ["Resultado sin confirmar para " + ident + "."])
+                    return False
+                if reply.get("state") == "BUSY":
+                    self.ui.show("Actualización", ["La unidad de mantenimiento sigue ocupada.",
+                                                   "Solicitud no registrada para " + ident + "."])
                     return False
                 self.ui.show("Actualización", self.evidence(reply))
                 return reply["state"] == "SUCCEEDED"

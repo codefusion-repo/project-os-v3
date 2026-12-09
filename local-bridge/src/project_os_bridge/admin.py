@@ -11,8 +11,9 @@ import sys
 from .artifacts import Artifacts
 from .core import Jobs, SLOT_LIMIT, STATES, date
 from .lifecycle import exclusive_lifecycle, operate, prepared_unit, snapshot, unit_path
-from .maintenance import (DiagnosticFailure, FLAG, FLAGS, Maintenance, STATES as MAINTENANCE_STATES,
-                          DIGEST, TERMINAL, maintenance_records, revoke_browser, tui_update_key)
+from .maintenance import (DiagnosticFailure, DispatchSlotBusy, FLAG, FLAGS, Maintenance,
+                          STATES as MAINTENANCE_STATES, DIGEST, TERMINAL, maintenance_records,
+                          request_id, revoke_browser, tui_update_key)
 from .methodology import installed_receipt
 from .observability import browser_connection
 from .private_paths import private_directory, private_file
@@ -158,6 +159,8 @@ def main():
     commands.add_parser("update-info")
     update_status = commands.add_parser("update-status")
     update_status.add_argument("--id")
+    reconcile = commands.add_parser("update-reconcile", help="Resolve an exact local maintenance request")
+    reconcile.add_argument("id")
     update = commands.add_parser("update-apply")
     update.add_argument("expected_sha")
     update.add_argument("target_sha")
@@ -202,7 +205,7 @@ def main():
         if action == "update-status":
             if args.id is not None and not DIGEST.fullmatch(args.id):
                 raise ValueError("Invalid maintenance ID")
-            with maintenance.locked():
+            with maintenance.locked(read_only=True):
                 if args.id:
                     record = maintenance.lookup(args.id)
                     result = maintenance.public_status(record) if record else {"state": "NOT_FOUND"}
@@ -212,6 +215,9 @@ def main():
                     result = ({**maintenance.public_status(record), "archived": active is None}
                               if record else {"state": "NOT_FOUND"})
             print(json.dumps(result, ensure_ascii=True))
+            return
+        if action == "update-reconcile":
+            print(json.dumps(maintenance.reconcile_local(args.id), ensure_ascii=True))
             return
         if action in ("tls-status", "renew-tls", "audit-status", "archive-audit"):
             from .local_recovery import archive_audit, audit_status, quiescent
@@ -255,9 +261,12 @@ def main():
             if args.after != "none" and not DIGEST.fullmatch(args.after):
                 raise ValueError("Invalid observed maintenance ID")
             key = tui_update_key(args.expected_sha, args.target_sha, args.wheel, args.run, args.after)
-            result = maintenance.submit("update", args.expected_sha, args.target_sha,
-                                        args.wheel, args.run, key, authorize=lambda: None,
-                                        tui_after=args.after)
+            try:
+                result = maintenance.submit("update", args.expected_sha, args.target_sha,
+                                            args.wheel, args.run, key, authorize=lambda: None,
+                                            tui_after=args.after)
+            except DispatchSlotBusy:
+                result = {"state": "BUSY", "id": request_id(key)}
         elif action == "jobs":
             state = root / "state"
             if args.snapshot:

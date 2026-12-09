@@ -1,6 +1,8 @@
 """Disposable maintenance contract tests. No real systemd or network calls."""
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stdout
+import errno
 import fcntl
 import io
 import json
@@ -10,11 +12,13 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
-from project_os_bridge import admin, lifecycle
+from mcp.server.mcpserver.exceptions import ToolError
+from project_os_bridge import admin, authenticated, lifecycle
 from project_os_bridge.core import Jobs
 from project_os_bridge.lifecycle import UNIT
 from project_os_bridge import maintenance as m
@@ -70,12 +74,52 @@ class MaintenanceTests(unittest.TestCase):
                     run_id=123, key=key, authorize=self.authorize)
         return self.service.submit(**{**args, **kw})
 
+    def admin_command(self, *args, service=None, fails=False):
+        output = io.StringIO()
+        with (patch.object(sys, "argv", ["admin", "--root", str(self.root), *args]),
+              patch.object(admin, "Maintenance", return_value=service or self.service),
+              redirect_stdout(output)):
+            if fails:
+                with self.assertRaises(SystemExit) as error, patch.object(sys, "stderr", io.StringIO()):
+                    admin.main()
+                self.assertEqual(error.exception.code, 1)
+                self.assertEqual(output.getvalue(), "")
+                return None
+            admin.main()
+        return json.loads(output.getvalue())
+
+    def assert_mcp_admission(self, service, *, ready, state):
+        verifier = SimpleNamespace(subject="fixture", client_id="fixture-client", enabled=service.enabled,
+                                   issuer="https://issuer.example", resource="https://bridge.example/mcp")
+        server = authenticated.build_server(verifier, Jobs(service.state), maintenance=service)
+        token = SimpleNamespace(subject=verifier.subject, client_id=verifier.client_id,
+                                scopes=[authenticated.SCOPE], expires_at=time.time() + 60)
+
+        def tool(name, **args):
+            result = asyncio.run(server.call_tool(name, args))
+            return json.loads(result.content[0].text)
+
+        with (patch.object(authenticated, "get_access_token", return_value=token),
+              patch.object(authenticated, "installed_receipt", return_value=PREVIOUS)):
+            health = tool("health")
+            self.assertEqual(health["execution_ready"], ready)
+            self.assertEqual(health["maintenance_state"], state)
+            args = {"command": ["true"], "cwd": str(self.kit), "request_key": "test-admission"}
+            if ready:
+                self.assertEqual(tool("submit_terminal_job", **args)["state"], "QUEUED")
+            else:
+                with self.assertRaisesRegex(ToolError, "MAINTENANCE_BUSY_OR_UNCONFIRMED"):
+                    tool("submit_terminal_job", **args)
+
     def test_admission_replay_conflict_and_revocation(self):
+        self.assertEqual(self.service.status("unknown"), {"state": "NOT_FOUND"})
+        self.assertEqual(self.admin_command("update-status"), {"state": "NOT_FOUND"})
+        self.assertFalse(self.service.store.exists())
         first = self.submit()
         self.assertEqual(first["state"], "ACCEPTED")
         self.assertEqual(first, self.submit())
         self.assertEqual(first, self.service.status("request-1"))
-        self.launch.assert_called_once_with(m.request_id("request-1"))
+        self.launch.assert_called_once_with(self.service.current())
         for kw in ({"key": "other"}, {"target": "5" * 40},
                    {"wheel": "../secret"}, {"run_id": True}, {"key": "../private"}):
             with self.subTest(kw=kw), self.assertRaises(ValueError):
@@ -176,6 +220,10 @@ class MaintenanceTests(unittest.TestCase):
                 self.unit_state["ActiveState"] = active  # inactive but still registered
                 with self.assertRaisesRegex(ValueError, "MAINTENANCE_REQUEST_BLOCKED_OR_UNCONFIRMED"):
                     self.submit("next", tui_after=ident)
+                next_key = m.tui_update_key(OLD, NEW, WHEEL, 123, ident)
+                with patch("project_os_bridge.workos_auth.load_config"):
+                    self.assertEqual(self.admin_command("update-apply", OLD, NEW, WHEEL, "123", ident),
+                                     {"state": "BUSY", "id": m.request_id(next_key)})
                 self.assertEqual(self.service.active.read_bytes(), original)
                 self.assertFalse((self.service.store / (ident + ".json")).exists())
                 self.assertEqual(self.service.status("next"), {"state": "NOT_FOUND"})
@@ -201,16 +249,18 @@ class MaintenanceTests(unittest.TestCase):
         self.systemctl.side_effect = subprocess.TimeoutExpired("systemctl", 5)
         with self.assertRaisesRegex(ValueError, "MAINTENANCE_REQUEST_BLOCKED_OR_UNCONFIRMED"):
             self.submit()
+        with patch("project_os_bridge.workos_auth.load_config"):
+            self.admin_command("update-apply", OLD, NEW, WHEEL, "123", "none", fails=True)
         self.assertIsNone(self.service.current())
         self.launch.assert_not_called()
 
     def test_dispatch_reply_distinguishes_confirmed_rejection_from_uncertainty(self):
-        self.launch.side_effect = lambda ident: m.Maintenance.launch(self.service, ident)
-        rejection = subprocess.CompletedProcess([], 1, b"", (
+        self.launch.side_effect = lambda record: m.Maintenance.launch(self.service, record)
+        rejection = self.dispatch_client(1, (
             f"Failed to start transient service unit: Unit {m.UNIT} "
             "was already loaded or has a fragment file.\n").encode())
-        lost_reply = subprocess.CompletedProcess([], 1, b"", b"Failed to request invocation ID for unit\n")
-        with patch.object(m.subprocess, "run", side_effect=[rejection, lost_reply]) as command:
+        lost_reply = self.dispatch_client(1, b"Failed to request invocation ID for unit\n")
+        with patch.object(m.subprocess, "Popen", side_effect=[rejection, lost_reply]) as command:
             rejected = self.submit()
             self.assertEqual(rejected["state"], "BLOCKED")
             self.assertEqual(rejected["diagnostic"], {"step": "accepted", "code": "COMMAND_FAILED", "exit_code": 1})
@@ -224,6 +274,143 @@ class MaintenanceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "MAINTENANCE_REQUEST_BLOCKED_OR_UNCONFIRMED"):
                 self.submit("third")
             self.assertEqual(command.call_count, 2)
+
+    @staticmethod
+    def dispatch_client(returncode=0, stderr=b""):
+        client = Mock(returncode=returncode)
+        client.__enter__ = Mock(return_value=client)
+        client.__exit__ = Mock(return_value=False)
+        client.communicate.return_value = (None, stderr)
+        return client
+
+    def test_dispatch_exec_errors_are_durable_but_post_exec_io_is_uncertain(self):
+        self.launch.side_effect = lambda record: m.Maintenance.launch(self.service, record)
+        popen = subprocess.Popen
+        executable = self.kit / "synthetic-systemd-run"
+        executable.write_text("not an executable format")
+        for key, mode, code in (("eacces", 0o600, "PERMISSION_DENIED"),
+                                ("enoexec", 0o700, "COMMAND_UNAVAILABLE")):
+            with self.subTest(key=key):
+                executable.chmod(mode)
+                with patch.object(m.subprocess, "Popen", side_effect=lambda args, **kwargs:
+                                  popen((str(executable), *args[1:]), **kwargs)) as dispatch:
+                    result = self.submit(key)
+                    self.assertEqual(result["state"], "BLOCKED")
+                    self.assertEqual(result["diagnostic"], {"step": "accepted", "code": code, "exit_code": None})
+                    self.assertEqual(m.Maintenance(self.root, self.kit).status(key), result)
+                    self.assertEqual(self.submit(key), result)
+                    dispatch.assert_called_once()
+        client = self.dispatch_client()
+        client.communicate.side_effect = PermissionError(errno.EACCES, "fixture communication failure")
+        with patch.object(m.subprocess, "Popen", return_value=client) as dispatch:
+            uncertain = self.submit("post-exec")
+            self.assertEqual(uncertain["state"], "ACCEPTED")
+            self.assertEqual(self.submit("post-exec"), uncertain)
+            dispatch.assert_called_once()
+
+    def test_client_timeout_can_be_followed_by_the_same_runner(self):
+        self.launch.side_effect = lambda record: m.Maintenance.launch(self.service, record)
+        client = self.dispatch_client()
+        client.communicate.side_effect = subprocess.TimeoutExpired("fixture systemd-run", 10)
+        with patch.object(m.subprocess, "Popen", return_value=client) as dispatch:
+            accepted = self.submit()
+            self.assertEqual(accepted["state"], "ACCEPTED")
+            self.assertEqual(accepted["diagnostic"]["code"], "COMMAND_TIMEOUT")
+            self.assertEqual(self.submit(), accepted)
+            dispatch.assert_called_once()
+            client.kill.assert_called_once()
+
+        def preflight(record):
+            self.assertEqual(self.service.current(), record)
+            self.assertEqual(record["state"], "RUNNING")
+            raise PermissionError("Synthetic denied preflight")
+
+        with patch.object(self.service, "preflight", side_effect=preflight):
+            self.assertFalse(self.service.run(accepted["id"]))
+        self.assertEqual(self.submit()["state"], "BLOCKED")
+        self.launch.assert_called_once()
+
+    def test_interruption_after_persisting_and_before_launch_is_never_replayed(self):
+        save = m.save
+
+        def interrupt_after_save(path, data):
+            save(path, data)
+            if path == self.service.active and data["state"] == "ACCEPTED":
+                raise KeyboardInterrupt
+
+        with patch.object(m, "save", side_effect=interrupt_after_save), self.assertRaises(KeyboardInterrupt):
+            self.submit()
+        accepted = self.service.status("request-1")
+        self.assertEqual(accepted["state"], "ACCEPTED")
+        fresh = m.Maintenance(self.root, self.kit)
+        with (patch.object(m, "command", side_effect=m.CommandFailure("COMMAND_UNAVAILABLE")),
+              patch.object(fresh, "launch") as launch):
+            self.admin_command("update-reconcile", accepted["id"], service=fresh, fails=True)
+            self.assertEqual(fresh.submit("update", OLD, NEW, WHEEL, 123, "request-1",
+                                          authorize=self.authorize), accepted)
+            launch.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_reconciliation_requires_exact_native_failure_and_never_replays(self):
+        self.launch.side_effect = lambda record: m.Maintenance.launch(self.service, record)
+        with patch.object(m.subprocess, "Popen", return_value=self.dispatch_client()) as client:
+            accepted = self.submit()
+        ident, record = accepted["id"], self.service.current()
+        description = self.service.dispatch_description(record)
+        self.assertIn("--description=" + description, client.call_args.args[0])
+        uid = os.getuid()
+        entry = {"_UID": str(uid), "_EXE": "/usr/lib/systemd/systemd",
+                 "_SYSTEMD_UNIT": f"user@{uid}.service", "_SYSTEMD_USER_UNIT": "init.scope",
+                 "USER_UNIT": m.UNIT, "_BOOT_ID": "1" * 32, "INVOCATION_ID": "2" * 32}
+        failed = {**entry, "MESSAGE_ID": m.UNIT_FAILURE_RESULT, "UNIT_RESULT": "exit-code"}
+        stale = self.service.dispatch_description({**record, "updated_at": "previous-generation"})
+        during_start = {**entry, "MESSAGE_ID": m.UNIT_START_FAILED, "MESSAGE": f"Failed to start {description}.",
+                        "JOB_TYPE": "start", "JOB_RESULT": "failed"}
+        after_exec = {**entry, "MESSAGE_ID": m.UNIT_STARTED, "MESSAGE": f"Started {description}.",
+                      "JOB_TYPE": "start", "JOB_RESULT": "done"}
+        original = self.service.active.read_bytes()
+        self.assert_mcp_admission(self.service, ready=False, state="ACCEPTED")
+        with patch.object(m, "command") as journal:
+            for events in ([], [failed], [during_start], [after_exec],
+                           [failed, {**during_start, "MESSAGE": f"Failed to start {stale}."}],
+                           [failed, {**during_start, "INVOCATION_ID": "3" * 32}],
+                           [failed, {**during_start, "_BOOT_ID": "3" * 32}],
+                           [failed, {**during_start, "_EXE": "/fixture/fake"}],
+                           [failed, during_start, {**after_exec, "INVOCATION_ID": "3" * 32}]):
+                with self.subTest(events=len(events)):
+                    journal.return_value = b"\n".join(json.dumps(event).encode() for event in events)
+                    self.admin_command("update-reconcile", ident, fails=True)
+                    self.assertEqual(self.service.active.read_bytes(), original)
+                    self.assertEqual(self.submit(), accepted)
+                    with self.assertRaises(ValueError):
+                        self.submit("new", tui_after=ident)
+            self.unit_state.update(LoadState="loaded", ActiveState="inactive")
+            journal.reset_mock()
+            self.admin_command("update-reconcile", ident, fails=True)
+            journal.assert_not_called()
+            self.unit_state["LoadState"] = "not-found"
+            journal.return_value = b"\n".join(json.dumps(event).encode() for event in (failed, during_start))
+            with patch.object(self.service, "write_evidence", return_value=False):
+                self.admin_command("update-reconcile", ident, fails=True)
+            self.assertEqual(self.service.active.read_bytes(), original)
+            self.assertTrue(self.service.dispatch_failed(record))
+            journal.return_value = b"\n".join(json.dumps(event).encode() for event in (after_exec, failed))
+            resolved = self.admin_command("update-reconcile", ident)
+            self.assertEqual(journal.call_args.args[0], "/usr/bin/journalctl")
+            self.assertIn("USER_UNIT=" + m.UNIT, journal.call_args.args)
+            self.assertEqual(journal.call_args.kwargs["timeout"], 5)
+            journal.reset_mock()
+            self.assertEqual(self.admin_command("update-reconcile", ident), resolved)
+            journal.assert_not_called()
+        self.assertEqual(resolved["state"], "BLOCKED")
+        self.assertEqual(resolved["diagnostic"], {"step": "accepted", "code": "COMMAND_FAILED", "exit_code": None})
+        self.assertEqual(self.submit(), self.service.status("request-1"))
+        self.launch.assert_called_once()
+        self.assert_mcp_admission(self.service, ready=True, state="BLOCKED")
+        with patch.object(m.subprocess, "Popen", return_value=self.dispatch_client()):
+            new = self.submit("new", tui_after=ident)
+        self.assertNotEqual(new["id"], ident)
+        self.assertEqual(self.service.lookup(ident)["state"], "BLOCKED")
 
     def test_local_revoke_and_stop_precede_accepted_or_recovery_state(self):
         self.launch.side_effect = subprocess.TimeoutExpired("systemd", 10)
@@ -602,100 +789,143 @@ class MaintenanceTests(unittest.TestCase):
         next_key = m.tui_update_key(OLD, NEW, WHEEL, 123, original["id"])
         next_request = self.submit(next_key, tui_after=original["id"])
         self.assertEqual(next_request["state"], "ACCEPTED")
-        self.launch.assert_called_with(next_request["id"])
+        self.launch.assert_called_with(self.service.current())
         self.assertEqual(self.launch.call_count, 2)
         self.assertEqual(self.submit(), original)
         self.assertEqual(self.launch.call_count, 2)
         self.assertEqual(m.read_json(history), archived)
 
-    def test_admin_reconciles_recovery_interrupted_before_archive(self):
+    def interrupted_recovery(self):
         with (patch.object(self.service, "archive_active", side_effect=KeyboardInterrupt),
               self.assertRaises(KeyboardInterrupt)):
             self.run_fixture(fail="upgrade", recovery="ready")
+        return m.Maintenance(self.root, self.kit)
 
-        fresh = m.Maintenance(self.root, self.kit)
+    def test_admin_reconciles_recovery_interrupted_before_archive(self):
+        fresh = self.interrupted_recovery()
         active = fresh.current()
         ident = active["request"]["id"]
         history = fresh.store / (ident + ".json")
-        self.assertFalse(history.exists())
         recovery = fresh.store / (ident + ".recovery.json")
-        durable = m.read_json(recovery)
+        diagnostic = fresh.store / (ident + ".diagnostic.json")
+        durable, original = m.read_json(recovery), m.read_json(diagnostic)
+        self.assertFalse(history.exists())
         self.assertEqual(durable["recovery"], {"state": "LOCAL_READY", "diagnostic": None})
-        run = {"id": 123, "run_attempt": 1, "workflow_id": m.WORKFLOW_ID,
-               "head_sha": NEW, "event": "push", "status": "completed", "conclusion": "success"}
-        responses = {"/git/ref/heads/main": {"object": {"sha": NEW}},
-                     f"/actions/runs?head_sha={NEW}&event=push&per_page=100":
-                         {"total_count": 1, "workflow_runs": [run]},
-                     "/actions/runs/123/artifacts?per_page=100":
-                         {"total_count": 1, "artifacts": [{"name": "maintenance-wheel-1-" + WHEEL}]}}
+        self.assert_mcp_admission(fresh, ready=False, state="LOCAL_RECOVERY_REQUIRED")
 
-        def command(*args):
-            output = io.StringIO()
-            with (patch.object(sys, "argv", ["admin", "--root", str(self.root), *args]),
-                  redirect_stdout(output)):
-                admin.main()
-            return json.loads(output.getvalue())
+        def command(*args, fails=False):
+            return self.admin_command(*args, service=fresh, fails=fails)
 
-        def attempt(observed):
-            key = m.tui_update_key(OLD, NEW, WHEEL, 123, observed)
-            return fresh.submit("update", OLD, NEW, WHEEL, 123, key,
-                                authorize=self.authorize, tui_after=observed)
-
-        with (patch.object(admin, "Maintenance", return_value=fresh),
-              patch("project_os_bridge.workos_auth.load_config"),
-              patch.object(m, "api", side_effect=lambda path, _config: responses[path]),
-              patch.object(m, "approved_main"), patch.object(fresh, "launch") as launch,
-              patch.object(fresh, "recover_failed_update") as recover):
-            for evidence in (None, {**durable, "updated_at": "2026-01-01T00:00:00+00:00"},
-                             {**durable, "recovery": {"state": "UNCONFIRMED", "diagnostic": {
-                                 "step": "recovery_readiness", "code": "CHECK_FAILED", "exit_code": None}}}):
-                with self.subTest(evidence=evidence):
-                    if evidence is None:
+        with (patch.object(fresh, "checkout", return_value=(NEW, "main")) as checkout,
+              patch.object(fresh, "readiness") as readiness, patch.object(fresh, "launch") as launch,
+              patch.object(fresh, "recover_failed_update") as recover,
+              patch.object(m, "api", return_value={"object": {"sha": NEW}})):
+            for value in (None, {**durable, "updated_at": "2026-01-01T00:00:00+00:00"},
+                          {**durable, "recovery": {"state": "UNCONFIRMED", "diagnostic": {
+                              "step": "recovery_readiness", "code": "CHECK_FAILED", "exit_code": None}}}):
+                with self.subTest(recovery=value):
+                    if value is None:
                         recovery.unlink()
                         m.save(fresh.store / ("f" * 64 + ".recovery.json"), durable)
                     else:
-                        m.save(recovery, evidence)
+                        m.save(recovery, value)
                     status = command("update-status")
                     self.assertFalse(status["archived"])
                     self.assertNotEqual(status.get("recovery", {}).get("state"), "LOCAL_READY")
-                    self.assertEqual(command("update-info")["state"], "busy")
-                    with self.assertRaisesRegex(ValueError, "MAINTENANCE_REQUEST_BLOCKED_OR_UNCONFIRMED"):
-                        attempt(ident)
+                    command("update-reconcile", ident, fails=True)
+                    self.assertEqual(fresh.current(), active)
             m.save(recovery, durable)
-            diagnostic = fresh.store / (ident + ".diagnostic.json")
-            original_diagnostic = m.read_json(diagnostic)
             diagnostic.unlink()
-            self.assertEqual(command("update-info")["state"], "busy")
-            with self.assertRaisesRegex(ValueError, "MAINTENANCE_REQUEST_BLOCKED_OR_UNCONFIRMED"):
-                attempt(ident)
-            m.save(diagnostic, original_diagnostic)
-            status = command("update-status")
-            self.assertEqual(status["id"], ident)
-            self.assertEqual(status["state"], "LOCAL_RECOVERY_REQUIRED")
-            self.assertEqual(status["recovery"], durable["recovery"])
-            self.assertFalse(status["archived"])
-            info = command("update-info")
-            self.assertEqual(info["state"], "available")
-            self.assertEqual(info["after"], ident)
-            with self.assertRaisesRegex(ValueError, "MAINTENANCE_REQUEST_BLOCKED_OR_UNCONFIRMED"):
-                attempt("none")
-            self.authorize.side_effect = PermissionError("fixture denied")
-            with self.assertRaises(PermissionError):
-                attempt(ident)
-            self.authorize.side_effect = None
-            self.assertEqual(fresh.current(), active)
-            launch.assert_not_called()
+            command("update-reconcile", ident, fails=True)
+            m.save(diagnostic, {**original, "diagnostic": {
+                "step": "lifecycle", "code": "CHECK_FAILED", "exit_code": None}})
+            command("update-reconcile", ident, fails=True)
+            m.save(diagnostic, original)
+            self.assertEqual(command("update-status")["recovery"], durable["recovery"])
+            command("update-reconcile", "f" * 64, fails=True)
+            with patch("project_os_bridge.workos_auth.load_config"):
+                self.assertEqual(command("update-info")["state"], "busy")
+                command("update-apply", OLD, NEW, WHEEL, "123", ident, fails=True)
 
-            args = ("update-apply", OLD, NEW, WHEEL, "123", ident)
-            accepted = command(*args)
-            self.assertEqual(accepted["state"], "ACCEPTED")
-            self.assertEqual(accepted["id"], info["request_id"])
-            self.assertEqual(command(*args), accepted)
-            self.assertEqual(command("update-status", "--id", accepted["id"]), accepted)
-            self.assertEqual(command("update-status", "--id", ident)["recovery"], durable["recovery"])
+            m.save(fresh.venv / m.RECEIPT, {**PREVIOUS, "wheel_sha256": "e" * 64})
+            command("update-reconcile", ident, fails=True)
+            m.save(fresh.venv / m.RECEIPT, PREVIOUS)
+            checkout.return_value = (OLD, "main")
+            command("update-reconcile", ident, fails=True)
+            checkout.return_value = (NEW, "main")
+            for pending in (fresh.venv.parent / ".venv-install.guard/active.json",
+                            self.root / "service/.tls-renewal", fresh.store / ".audit-archive"):
+                with self.subTest(guard=pending.name):
+                    pending.parent.mkdir(mode=0o700, exist_ok=True)
+                    pending.touch(mode=0o600)
+                    command("update-reconcile", ident, fails=True)
+                    pending.unlink()
+            self.assertEqual(fresh.current(), active)
+            readiness.assert_not_called()
+
+            readiness.side_effect = RuntimeError("unavailable runtime")
+            command("update-reconcile", ident, fails=True)
+            readiness.side_effect = None
+            sync_dir = m.sync_dir
+
+            def fail_archive_sync(path):
+                if path == fresh.store and history.exists():
+                    raise OSError("fixture archive sync failure")
+                sync_dir(path)
+
+            with patch.object(m, "sync_dir", side_effect=fail_archive_sync):
+                command("update-reconcile", ident, fails=True)
+            self.assertEqual(fresh.current(), active)
+            self.assertFalse(history.exists())
+
+            resolved = command("update-reconcile", ident)
+            self.assertTrue(resolved["archived"])
+            self.assertEqual(resolved["recovery"], durable["recovery"])
+            self.assertEqual(resolved["diagnostic"], original["diagnostic"])
             self.assertEqual(m.read_json(history), active)
-            launch.assert_called_once_with(accepted["id"])
+            self.assertIsNone(fresh.current())
+            readiness.reset_mock()
+            self.assertEqual(command("update-reconcile", ident), resolved)
+            self.assertEqual(command("update-status", "--id", ident),
+                             {key: value for key, value in resolved.items() if key != "archived"})
+            readiness.assert_not_called()
+            launch.assert_not_called()
             recover.assert_not_called()
+        self.assert_mcp_admission(fresh, ready=True, state="idle")
+
+    def test_recovered_history_survives_lost_reply_and_browser_revocation(self):
+        fresh = self.interrupted_recovery()
+        active = fresh.current()
+        ident = active["request"]["id"]
+        history = fresh.store / (ident + ".json")
+        browser = fresh.state / m.FLAGS[0]
+        token = ("maintenance:" + ident + "\n").encode()
+        with (patch.object(fresh, "checkout", return_value=(NEW, "main")),
+              patch.object(m, "command") as native):
+            browser.write_bytes(token)
+            self.admin_command("update-reconcile", ident, service=fresh, fails=True)
+            self.assertEqual(browser.read_bytes(), token)
+            native.assert_not_called()
+            m.revoke_browser(self.root)
+            native.return_value = b"linked=True active=inactive enabled=False pending_job=False"
+            sync_dir = m.sync_dir
+
+            def interrupt_after_rename(path):
+                if path == fresh.store and history.exists():
+                    raise KeyboardInterrupt
+                sync_dir(path)
+
+            with (patch.object(m, "sync_dir", side_effect=interrupt_after_rename),
+                  self.assertRaises(KeyboardInterrupt)):
+                fresh.reconcile_local(ident)
+            self.assertIsNone(fresh.current())
+            restarted = m.Maintenance(self.root, self.kit)
+            self.assertTrue(restarted.reconcile_local(ident)["archived"])
+            self.assertEqual(m.read_json(history), active)
+            self.assertFalse(browser.exists())
+            self.assertFalse(restarted.enabled())
+            native.assert_called_once_with(str(fresh.python), "-I", "-m", "project_os_bridge.lifecycle",
+                                           "--root", str(self.root), "status", timeout=160)
 
     def test_recovery_history_conflict_preserves_active_and_history(self):
         ident = m.request_id("request-1")
@@ -780,14 +1010,17 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_fixed_transient_service_command(self):
         # Inspect the real launch argv without calling the host's service manager.
-        with patch.object(m, "command") as cmd, patch.dict(os.environ, {
+        self.submit()
+        record = self.service.current()
+        with patch.object(m.subprocess, "Popen", return_value=self.dispatch_client()) as cmd, patch.dict(os.environ, {
                 "PATH": "/fixture/bin", "GH_CONFIG_DIR": "/fixture/native $gh",
                 "XDG_CONFIG_HOME": "/fixture/config", "GH_TOKEN": "fixture-only"}, clear=True):
-            m.Maintenance.launch(self.service, m.request_id("request-1"))
-        args = cmd.call_args.args
+            m.Maintenance.launch(self.service, record)
+        args = cmd.call_args.args[0]
         self.assertEqual(args[:5], ("/usr/bin/systemd-run", "--user", "--collect",
                                     "--no-block", "--unit=" + m.UNIT))
         self.assertIn("--property=Type=exec", args)
+        self.assertIn("--property=Restart=no", args)
         self.assertIn("/usr/bin/python3", args)
         self.assertIn("PATH=/usr/bin:/bin", args)
         self.assertIn("GH_CONFIG_DIR=/fixture/native $$gh", args)
