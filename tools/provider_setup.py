@@ -1300,7 +1300,8 @@ def disconnect_cloud_cli(name, ui, run, launch):
         section = "DEFAULT"
         description = "Retira DEFAULT de ~/.oci/config. Conserva las demás secciones y la clave privada."
         config = read_native_ini(path, default_section=section)
-        configured = bool(config.defaults())
+        # ConfigParser discards the empty DEFAULT header in inheritance mode.
+        configured = bool(config.defaults()) or read_native_ini(path).has_section(section)
     else:
         directory = Path.home() / ".aws"
         path = directory / "credentials"

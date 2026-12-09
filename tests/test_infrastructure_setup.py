@@ -360,6 +360,9 @@ with (patch.object(setup, "download", side_effect=pause),
             self.assertTrue(setup.native_disconnect("OCI CLI", provider, self.ui, root=ROOT, run=run))
             self.assertEqual(setup.read_native_ini(config).sections(), ["OTHER"])
             self.assertEqual(dict(setup.read_native_ini(config)["OTHER"]), dict(before["OTHER"]))
+            config.write_text("[DEFAULT]\n" + other)
+            self.assertTrue(setup.native_disconnect("OCI CLI", provider, self.ui, root=ROOT, run=run))
+            self.assertEqual(setup.read_native_ini(config).sections(), ["OTHER"])
             expected = default
             config.write_text(expected)
             self.assertTrue(setup.native_setup("OCI CLI", provider, self.ui, root=ROOT,
