@@ -10,7 +10,6 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from test_install import wheel
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('project_local_tests', ROOT / 'tools/project_local.py')
@@ -39,53 +38,6 @@ def save(root, name, github, folder='.project-os/prompts'):
 
 
 class Privacy(unittest.TestCase):
-    def test_develop_kit_with_separate_installed_checkout_and_autodetection(self):
-        with tempfile.TemporaryDirectory() as temp:
-            base = Path(temp)
-            central, development = base / 'central', base / 'development'
-            for target in (central, development):
-                subprocess.run(['git', 'clone', '--quiet', '--no-hardlinks', str(ROOT), str(target)],
-                               check=True, capture_output=True)
-            git(central, 'switch', '-C', 'main')
-            shutil.copy2(ROOT / 'install.sh', central / 'install.sh')
-            git(central, 'add', 'install.sh')
-            git(central, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
-                'commit', '--allow-empty', '-qm', 'installer fixture')
-            remote = base / 'central-remote.git'
-            subprocess.run(['git', 'clone', '--bare', '-q', str(central), str(remote)], check=True)
-            git(central, 'remote', 'set-url', 'origin', 'https://github.com/codefusion-repo/project-os-v3.git')
-            wheels = base / 'wheels'
-            wheels.mkdir()
-            wheel(wheels)
-            env = dict(os.environ, HOME=str(base), PROJECT_OS_BIN_DIR=str(base / 'bin'),
-                       PIP_NO_INDEX='1', PIP_FIND_LINKS=str(wheels), GIT_CONFIG_COUNT='1',
-                       GIT_CONFIG_KEY_0=f'url.{remote.as_uri()}.insteadOf',
-                       GIT_CONFIG_VALUE_0='https://github.com/codefusion-repo/project-os-v3.git')
-            result = subprocess.run([str(central / 'install.sh')], cwd=base, env=env,
-                                    text=True, capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            launch = base / 'bin/project-os-v3'
-            result = subprocess.run([str(launch), '--project', str(development), '--configure',
-                                     '--name', 'Project OS v3', '--repo', 'codefusion-repo/project-os-v3'],
-                                    cwd=base, env=env, text=True, capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            git(development, 'check-ignore', '.project-os/config.json')
-            result = subprocess.run([str(launch), '--workflow', 'implement', '--locator', '1',
-                                     '--objective', 'Corregir el PR'], cwd=development / 'workflows',
-                                    env=env, text=True, capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            text = next((development / '.project-os/prompts').glob('*.md')).read_text()
-            self.assertIn('**Proyecto:** Project OS v3', text)
-            self.assertIn('codefusion-repo/project-os-v3', text)
-            self.assertIn('**Versión de Project OS:** ' + git(central, 'rev-parse', 'HEAD'), text)
-            self.assertIn('instalación central', text)
-            self.assertFalse((central / '.project-os').exists())
-            result = subprocess.run([str(launch), '--project', str(central), '--configure',
-                                     '--repo', 'codefusion-repo/project-os-v3'],
-                                    cwd=base, env=env, text=True, capture_output=True)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertFalse((central / '.project-os').exists())
-
     def test_first_use_prepares_and_verifies_local_exclude(self):
         with tempfile.TemporaryDirectory() as temp:
             root = repo(Path(temp) / 'repo')

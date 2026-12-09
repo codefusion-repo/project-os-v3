@@ -12,14 +12,14 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from threading import Event
+from threading import Event, current_thread, main_thread
 import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 from mcp.server.mcpserver.exceptions import ToolError
-from project_os_bridge import admin, authenticated, lifecycle
+from project_os_bridge import admin, authenticated, lifecycle, worker
 from project_os_bridge.core import Jobs
 from project_os_bridge.lifecycle import UNIT
 from project_os_bridge import maintenance as m
@@ -654,6 +654,123 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotEqual(new["id"], ident)
         self.assertEqual(self.service.lookup(ident)["state"], "BLOCKED")
 
+    @contextmanager
+    def reconnect_fixture(self, *, active="active", linked=True):
+        service = self.service
+        life = self.root / "service/lifecycle.lock"
+        with (patch.object(admin, "installed_receipt", return_value=PREVIOUS),
+              patch.object(service, "checkout", return_value=(OLD, "main")),
+              patch.object(admin, "prepared_unit", return_value=life),
+              patch.object(admin, "snapshot", return_value={"active": active, "linked": linked, "pending_job": False}),
+              patch.object(admin, "exclusive_lifecycle", side_effect=lambda: lifecycle.exclusive_lock(life)),
+              patch.object(admin, "operate") as operate):
+            yield operate, life
+
+    def test_reconnect_defers_queued_running_and_unconfirmed_cleanup(self):
+        jobs = Jobs(self.service.state)
+        clone = self.kit.parent / "ordinary-clone"
+        clone.mkdir()
+        subprocess.run(["git", "init", "-q", str(clone)], check=True)
+        with self.service.locked():
+            first = jobs.submit("fixture", ["/usr/bin/git", "rev-parse", "--show-toplevel"],
+                                str(clone), "run-ordinary-clone", None, None)
+        worker.run_pending(jobs, enabled=self.service.enabled)
+        evidence = jobs.evidence("fixture", first["job_id"], "stdout", 0, 8192)
+        self.assertEqual(evidence["exit_code"], 0)
+        self.assertEqual(evidence["log"]["text"].strip(), str(clone))
+        with self.service.locked():
+            queued = jobs.submit("fixture", ["pwd"], str(clone), "ordinary-clone", None, None)
+        marker = self.service.state / m.FLAGS[0]
+        with self.reconnect_fixture() as (operate, _):
+            for state, cleanup in (("QUEUED", "not_started"), ("RUNNING", "not_started"),
+                                   ("INTERRUPTED", "unconfirmed")):
+                with sqlite3.connect(self.service.state / "jobs.sqlite3") as conn:
+                    conn.execute("UPDATE jobs SET state=?, cleanup=? WHERE id=?", (state, cleanup, queued["job_id"]))
+                with self.subTest(state=state):
+                    stamp = marker.stat().st_ctime_ns
+                    self.assertEqual(admin.reconnect(self.root, self.service, OLD),
+                                     {"state": "deferred", "reason": "jobs_or_cleanup_unconfirmed"})
+                    self.assertEqual(marker.stat().st_ctime_ns, stamp)
+                    self.assertTrue(self.service.enabled())
+            operate.assert_not_called()
+
+    def test_reconnect_closes_actual_mcp_admission_before_releasing_maintenance_lock(self):
+        service = self.service
+        jobs = Jobs(service.state)
+        verifier = SimpleNamespace(subject="fixture", client_id="fixture-client", enabled=service.enabled,
+                                   issuer="https://issuer.example", resource="https://bridge.example/mcp")
+        server = authenticated.build_server(verifier, jobs, maintenance=service)
+        token = SimpleNamespace(subject=verifier.subject, client_id=verifier.client_id,
+                                scopes=[authenticated.SCOPE], expires_at=time.time() + 60)
+        args = {"command": ["pwd"], "cwd": str(self.kit), "request_key": "late-admission"}
+        native = []
+        locked = service.locked
+        pending, release = Event(), Event()
+
+        @contextmanager
+        def lock(*, read_only=False):
+            if current_thread() is not main_thread():
+                pending.set()
+                if not release.wait(5):
+                    raise TimeoutError("Fixture did not release admission")
+            with locked(read_only=read_only):
+                yield
+
+        with (self.reconnect_fixture() as (operate, life), ThreadPoolExecutor(max_workers=1) as pool,
+              patch.object(service, "locked", side_effect=lock),
+              patch.object(authenticated, "get_access_token", return_value=token)):
+            admission = pool.submit(lambda: asyncio.run(server.call_tool("submit_terminal_job", args)))
+            self.assertTrue(pending.wait(5))
+
+            def check(unit, action):
+                native.append(action)
+                self.assertEqual(unit, life)
+                self.assertFalse(service.enabled())
+                with self.assertRaises(BlockingIOError), lifecycle.exclusive_lock(life):
+                    self.fail("Lifecycle lock released during reconnect")
+                if action == "stop":
+                    with service.locked():
+                        service.idle_jobs()
+                    release.set()
+                    with self.assertRaises(ToolError):
+                        admission.result(timeout=5)
+
+            operate.side_effect = check
+            try:
+                self.assertEqual(admin.reconnect(self.root, service, OLD), {"state": "reconnected"})
+            finally:
+                release.set()
+        self.assertEqual(native, ["stop", "link", "start"])
+        self.assertTrue(service.enabled())
+        service.idle_jobs()
+
+    def test_reconnect_stop_failure_and_explicit_withdrawal_prevent_start(self):
+        Jobs(self.service.state)
+        marker = self.service.state / m.FLAGS[0]
+        for withdraw in (False, True):
+            with self.subTest(withdraw=withdraw), self.reconnect_fixture() as (operate, _):
+                marker.write_bytes(b"")
+
+                def stop(_unit, action):
+                    self.assertEqual(action, "stop")
+                    if withdraw:
+                        m.revoke_browser(self.root)
+                    else:
+                        raise RuntimeError("unconfirmed stop")
+
+                operate.side_effect = stop
+                with self.assertRaises((OSError, RuntimeError)):
+                    admin.reconnect(self.root, self.service, OLD)
+                self.assertEqual([entry.args[1] for entry in operate.call_args_list], ["stop"])
+                self.assertFalse(self.service.enabled())
+
+    def test_reconnect_starts_the_never_linked_instance_without_a_job_database(self):
+        m.revoke_browser(self.root)
+        with self.reconnect_fixture(active="inactive", linked=False) as (operate, _):
+            self.assertEqual(admin.reconnect(self.root, self.service, OLD), {"state": "reconnected"})
+            self.assertEqual([entry.args[1] for entry in operate.call_args_list], ["link", "start"])
+        self.assertTrue(self.service.enabled())
+
     def test_local_revoke_and_stop_precede_accepted_or_recovery_state(self):
         self.launch.side_effect = subprocess.TimeoutExpired("systemd", 10)
         self.assertEqual(self.submit()["state"], "ACCEPTED")
@@ -877,6 +994,8 @@ class MaintenanceTests(unittest.TestCase):
 
         def git(kit, *args):
             self.assertEqual(kit, self.kit)
+            if args == ("ls-remote", "--exit-code", m.ORIGIN, "refs/heads/main"):
+                return f"{NEW}\trefs/heads/main"
             self.assertEqual(args[:3], ("merge", "--ff-only", "--no-overwrite-ignore"))
             head_now[0] = NEW
             events.append("fast-forward")

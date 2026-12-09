@@ -829,7 +829,7 @@ def select_project(explicit, interactive_mode):
         root = project_local.path(explicit)
         if not root.is_dir():
             raise InputError('La ruta del proyecto no es un directorio accesible.')
-        if root == ROOT:
+        if project_local.installation_resource(root, ROOT):
             raise InputError('Selecciona un proyecto separado de la instalación central.')
         return root, project_preferences(root), ''
     candidates = project_local.discover_projects(Path.cwd(), exclude=ROOT)
@@ -862,7 +862,7 @@ def select_project(explicit, interactive_mode):
         try:
             root = project_local.path(value)
             if value and root.is_dir():
-                if root == ROOT:
+                if project_local.installation_resource(root, ROOT):
                     print('Selecciona un proyecto separado de la instalación central.')
                     continue
                 return root, project_preferences(root), ''
@@ -919,23 +919,19 @@ def choose_sources(kit_base=None):
         SOURCE_LOCAL_AVAILABLE = True
         SOURCE_DESCRIPTION = 'base integrada explícita del kit, comprobada contra origin/main local'
         return True
+    if not project_local.distribution_path(ROOT):
+        return True  # Development preview only, with no installed revision.
     if any(os.path.lexists(bridge / name) for name in ('.venv', '.venv-install.guard', '.venv-install.rollback')):
         SOURCE_VERSION = installed_source(bridge / '.venv')
         SOURCE_LOCAL_AVAILABLE = True
         SOURCE_DESCRIPTION = 'receipt Bridge y objetos Git verificados; local_reviewed_installation_git_objects'
         return True
-    try:
-        result = project_local.git(ROOT, 'rev-parse', '--show-toplevel', check=False)
-    except project_local.ProjectError:
-        return True
-    if result.returncode == 0 and Path(os.fsdecode(result.stdout).strip()) == ROOT:
-        head = project_local.git(ROOT, 'rev-parse', '--verify', 'HEAD', check=False)
-        revision = head.stdout.decode('ascii', 'ignore').strip()
-        if re.fullmatch(r'[0-9a-f]{40}', revision):
-            SOURCE_VERSION = project_local.commit(ROOT, revision)
-            SOURCE_LOCAL_AVAILABLE = True
-            SOURCE_DESCRIPTION = f'commit {SOURCE_VERSION} disponible en Git local; instalación central; disponibilidad remota no comprobada'
-            return True
+    revision = project_local.managed_revision(ROOT)
+    if not revision:
+        raise InputError('No se pudo verificar el recibo de la distribución instalada.')
+    SOURCE_VERSION = revision
+    SOURCE_LOCAL_AVAILABLE = True
+    SOURCE_DESCRIPTION = 'recibo de distribución y objetos Git verificados; local_reviewed_installation_git_objects'
     return True
 
 
@@ -954,12 +950,14 @@ def configure_project(project, config, args):
             name, separator, location = entry.partition('=')
             if not separator:
                 raise InputError('Usa --checkout owner/repo=/ruta/local.')
-            name, location = repo_value(name), str(project_local.path(location))
+            name, location = repo_value(name), project_local.path(location)
+            if project_local.installation_resource(location, ROOT):
+                raise InputError('Selecciona un checkout separado de la instalación central.')
             for existing in paths:
                 if existing.casefold() == name.casefold():
                     name = existing
                     break
-            paths[name] = location
+            paths[name] = str(location)
         data['checkouts'] = paths
     if args.output_dir:
         folder = project_local.path(args.output_dir)
@@ -977,6 +975,9 @@ def configure_project(project, config, args):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] in (["netlify"], ["cloudflare"]):
+        if not project_local.distribution_path(ROOT):
+            print('Usa el launcher de la instalación gestionada.', file=sys.stderr)
+            return 2
         # Explicit execution of a native provider CLI, independent of prompt generation.
         spec = importlib.util.spec_from_file_location("provider_setup", ROOT / "tools/provider_setup.py")
         provider = importlib.util.module_from_spec(spec)
@@ -1017,6 +1018,8 @@ def main(argv=None):
         if args.providers:
             if any(value for key, value in vars(args).items() if key != 'providers'):
                 parser.error('--providers se ejecuta sin otras opciones')
+            if not project_local.distribution_path(ROOT):
+                parser.error('Usa el launcher de la instalación gestionada.')
             spec = importlib.util.spec_from_file_location('provider_setup', ROOT / 'tools/provider_setup.py')
             provider_setup = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(provider_setup)
@@ -1046,6 +1049,8 @@ def main(argv=None):
             parser.error('--configure no se combina con generación de prompts')
         cli = bool(args.repo or args.workflow or args.skill or args.locator or args.objective or args.feedback or args.question or args.prototype or args.adopt or args.configure)
         if not cli and sys.stdin.isatty() and sys.stdout.isatty():
+            if not project_local.distribution_path(ROOT):
+                parser.error('Usa el launcher de la instalación gestionada.')
             if terminal_prompt is None:
                 print('Falta prompt_toolkit; repara la instalación antes de usar la interfaz interactiva.', file=sys.stderr)
                 return 1

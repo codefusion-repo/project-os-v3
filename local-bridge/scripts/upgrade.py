@@ -109,8 +109,12 @@ def lock(path):
 
 
 def git(kit, *args):
-    return subprocess.check_output(["git", "-C", str(kit), *args],
-                                   stderr=subprocess.DEVNULL, text=True, timeout=30).strip()
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), "LC_ALL": "C",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+           "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0"}
+    return subprocess.check_output(["/usr/bin/git", "-C", str(kit), "-c", "core.hooksPath=/dev/null",
+                                    "-c", "core.fsmonitor=false", "-c", "http.followRedirects=false", *args],
+                                   env=env, stderr=subprocess.DEVNULL, text=True, timeout=45).strip()
 
 
 def verify_checkout(kit, sha):
@@ -119,7 +123,8 @@ def verify_checkout(kit, sha):
     directory(kit / "local-bridge", private=False)
     if not SHA.fullmatch(sha) or git(kit, "rev-parse", "HEAD") != sha:
         raise ValueError("HEAD mismatch.")
-    if git(kit, "rev-parse", "--show-toplevel") != str(kit) or git(kit, "config", "--local", "--get", "remote.origin.url") != ORIGIN:
+    if (git(kit, "rev-parse", "--show-toplevel") != str(kit)
+            or git(kit, "config", "--local", "--get-all", "remote.origin.url") != ORIGIN):
         raise ValueError("Unexpected origin.")
     if git(kit, "status", "--porcelain", "--untracked-files=normal"):
         raise ValueError("Dirty checkout; preserved.")
@@ -825,6 +830,36 @@ def initial_install(kit, sha, wheel, guard, fd, run=None):
     print("BRIDGE INSTALL PASS; TUI available; no service started.", flush=True)
 
 
+@contextmanager
+def ui_installation_lock(kit):
+    fd = os.open(kit / ".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def approved_direct_install(kit, sha, wheel, *, initial):
+    if not DIGEST.fullmatch(wheel or ""):
+        raise ValueError("Expected CI wheel SHA-256 required")
+    if kit != Path.home() / "project-os-v3":
+        raise PermissionError("Managed installation required")
+    keys = git(kit, "config", "--local", "--name-only", "--list").splitlines()
+    if any(key.startswith(("url.", "include.", "includeif.", "http.", "filter.")) for key in keys):
+        raise PermissionError("Unexpected Git transport configuration")
+    require_production_revision(kit, sha)
+    helper = run_path(str(kit / "tools/project_local.py"))
+    installed = helper["managed_revision"](kit)
+    if not installed or initial and installed != sha:
+        raise PermissionError("Managed installation receipt mismatch")
+    if helper["approved_bootstrap"](sha) != wheel:
+        raise ValueError("Unapproved CI wheel digest")
+    # The transport must independently resolve the same main as the CI API.
+    if git(kit, "ls-remote", "--exit-code", ORIGIN, "refs/heads/main") != f"{sha}\trefs/heads/main":
+        raise ValueError("Main moved")
+
+
 def check_release(kit, sha, guard, bound_python, root=None):
     if os.path.lexists(guard / ACTIVE):
         raise RuntimeError("Unresolved maintenance")
@@ -1026,7 +1061,17 @@ def main():
         stage = "coordinator_host"
         run = build_runner() if args.action in ("install", "upgrade") else None
         stage = "coordinator_guard"
-        with checkout_guard(kit) as (guard, fd):
+        with ExitStack() as stack:
+            if args.action == "install":
+                stack.enter_context(ui_installation_lock(kit))
+                verify_checkout(kit, args.reviewed_sha)
+                stage = "coordinator_install_provenance"
+                approved_direct_install(kit, args.reviewed_sha, args.expected_wheel, initial=True)
+            elif args.action == "upgrade" and args.maintenance_request is None:
+                stage = "coordinator_install_provenance"
+                approved_direct_install(kit, args.reviewed_sha, args.expected_wheel, initial=False)
+            stage = "coordinator_guard"
+            guard, fd = stack.enter_context(checkout_guard(kit))
             verify_checkout(kit, args.reviewed_sha)
             if args.action == "install":
                 if any((args.root, args.bound_python, args.previous_sha, args.previous_wheel)):
@@ -1069,6 +1114,12 @@ def main():
                 elif args.action == "upgrade":
                     if not DIGEST.fullmatch(args.expected_wheel or ""):
                         raise ValueError("Expected CI wheel SHA-256 required")
+                    if args.maintenance_request is not None:
+                        request = suspended_request(args.root, args.maintenance_request)["request"]
+                        if (request["action"] != "update" or request["expected_sha"] != args.previous_sha
+                                or request["target_sha"] != args.reviewed_sha
+                                or request["wheel_sha256"] != args.expected_wheel):
+                            raise PermissionError("Maintenance request differs from verified candidate")
                     replace(kit, args.reviewed_sha, args.expected_wheel, guard,
                             (fd, *service_fds), args.bound_python, args.previous_sha,
                             args.previous_wheel, run=run, root=args.root)

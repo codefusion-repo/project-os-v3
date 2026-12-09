@@ -143,7 +143,7 @@ PY
 )"
 if [ "$supervised" = yes ]; then
   env -i PATH=/usr/bin:/bin HOME="$HOME" LC_ALL=C PIP_CONFIG_FILE=/dev/null \
-    /bin/sh "$KIT/install.sh" --prepare-current "$1"
+    /bin/sh "$KIT/install.sh" --prepare-current "$1" "$lock_fd"
 fi
 # A receipt is evidence of this successful installation, not a signature or
 # a substitute for reviewed Git/CI and host provenance.

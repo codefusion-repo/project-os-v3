@@ -1275,7 +1275,7 @@ class CleanInstallRegressions(unittest.TestCase):
 class ContextualBridgeMenu(unittest.TestCase):
     def state(self, **overrides):
         return {"prepared": True, "browser_enabled": True, "browser_marker": True,
-                "service": {"active": "active", "pending_job": False},
+                "revision": "a" * 40, "service": {"active": "active", "pending_job": False},
                 "maintenance_enabled": True, "maintenance_state": "idle", **overrides}
 
     def admin(self, choices, *, consent=True):
@@ -1288,7 +1288,7 @@ class ContextualBridgeMenu(unittest.TestCase):
         with patch.object(admin, "status", return_value=self.state()):
             admin.bridge()
         self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
-                         ["Configurar", "Verificar", "Reconectar", "Desconectar", "Opciones avanzadas", "Volver"])
+                         ["Configurar", "Verificar", "Reconectar", "Desconectar", "Opciones avanzadas", "Actualizar estado", "Volver"])
 
     def test_update_reconciles_lost_reply_and_uses_real_state_on_restart(self):
         admin, ui = self.admin([])
@@ -1471,44 +1471,81 @@ class ContextualBridgeMenu(unittest.TestCase):
                 patch.object(admin, "action", return_value=True) as action:
             admin.bridge()
         self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
-                         ["Verificar", "Desconectar", "Volver"])
+                         ["Verificar", "Desconectar", "Actualizar estado", "Volver"])
         action.assert_called_once_with("service", "stop")
 
-    def test_reconnect_stops_before_connect_and_reuses_preparation(self):
+    def test_reconnect_calls_the_single_serialized_native_action(self):
         admin, _ = self.admin(["reconnect", "back"])
         with patch.object(admin, "status", return_value=self.state()), \
                 patch.object(admin, "action", return_value=True) as action, \
                 patch.object(admin, "prepare_bridge") as prepare:
             admin.bridge()
-        self.assertEqual([c.args for c in action.call_args_list], [("service", "stop"), ("connect",)])
+        action.assert_called_once_with("reconnect", "a" * 40)
         prepare.assert_not_called()
 
-    def test_reconnect_inactive_unlinked_service_uses_native_connect(self):
+    def test_reconnect_inactive_unlinked_service_uses_native_reconnect(self):
         admin, _ = self.admin([])
         status = self.state(browser_enabled=False, browser_marker=False,
                             service={"active": "inactive", "pending_job": False, "linked": False})
         with patch.object(admin, "status", return_value=status), \
                 patch.object(admin, "action", return_value=True) as action:
             self.assertTrue(admin.reconnect_bridge())
-        action.assert_called_once_with("connect")
+        action.assert_called_once_with("reconnect", "a" * 40)
 
     def test_reconnect_never_continues_after_unconfirmed_stop(self):
         admin, _ = self.admin([])
         with patch.object(admin, "status", return_value=self.state()), \
                 patch.object(admin, "action", return_value=False) as action:
             self.assertFalse(admin.reconnect_bridge())
-        action.assert_called_once_with("service", "stop")
+        action.assert_called_once_with("reconnect", "a" * 40)
+
+    def test_update_without_bridge_requires_integrated_ci_before_consent(self):
+        admin, ui = self.admin([])
+        ui.confirm = Mock(return_value=True)
+        current, target = "a" * 40, "b" * 40
+        with (patch.object(admin, "status", return_value={}),
+              patch.object(tui.os.path, "lexists", return_value=False),
+              patch.object(admin.local, "canonical_main", return_value=target),
+              patch.object(admin.local, "managed_revision", return_value=current),
+              patch.object(setup, "installed_revision", return_value=current),
+              patch.object(admin.local, "approved_bootstrap", return_value="c" * 64) as verify,
+              patch.object(setup, "execute", return_value=0) as execute):
+            self.assertTrue(admin.update())
+            execute.assert_called_once_with(["/bin/sh", str(admin.root / "install.sh"), target])
+            self.assertIn("CI integrado y wheel verificados.", ui.confirm.call_args.args[1])
+            verify.side_effect = admin.local.ProjectError("CI sin verificar")
+            execute.reset_mock()
+            self.assertFalse(admin.update())
+            execute.assert_not_called()
 
     def test_reconnect_rechecks_pending_and_maintenance_after_consent(self):
         for status in (self.state(maintenance_state="RUNNING"),
                        self.state(service={"active": "activating", "pending_job": True}),
+                       self.state(active_jobs=1), self.state(unconfirmed_process_trees=1),
+                       self.state(jobs_unverified=True), self.state(revision="b" * 40),
                        {"unavailable": True}):
             with self.subTest(status=status):
                 admin, _ = self.admin([])
-                with patch.object(admin, "status", return_value=status), \
+                with patch.object(admin, "status", side_effect=[self.state(), status]), \
                         patch.object(admin, "action") as action:
                     self.assertFalse(admin.reconnect_bridge())
                 action.assert_not_called()
+
+    def test_refresh_keeps_authenticated_status_separate_from_mutation_eligibility(self):
+        admin, ui = self.admin(["refresh", "back"])
+        initial = self.state(browser_connection="2026-12-09T12:00:00+00:00")
+        later = self.state(browser_connection=None)
+        with (patch.object(tui.os.path, "lexists", return_value=True),
+              patch.object(setup, "bridge_observer", return_value=(Path("/fixture/python"), "a" * 40)),
+              patch.object(setup, "bridge_query", side_effect=[initial, later]),
+              patch.object(admin, "python", side_effect=[None, Path("/fixture/python")])):
+            admin.bridge()
+        old, new = ui.menu.call_args_list
+        self.assertIn("Conexión Browser comprobada", " ".join(old.kwargs["descriptions"]))
+        self.assertIn("guardas", " ".join(old.kwargs["descriptions"]))
+        self.assertNotIn("reconnect", dict(old.args[1]))
+        self.assertIn("conexión aún no comprobada", " ".join(new.kwargs["descriptions"]))
+        self.assertIn("reconnect", dict(new.args[1]))
 
     def test_cancel_disconnect_and_reconnect_have_no_effect(self):
         admin, _ = self.admin(["disconnect", "reconnect", "back"], consent=False)
@@ -1531,7 +1568,7 @@ class ContextualBridgeMenu(unittest.TestCase):
         with patch.object(admin, "status", return_value={}), \
                 patch.object(admin, "prepare_bridge") as prepare:
             admin.bridge()
-        self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]], ["Configurar", "Verificar", "Volver"])
+        self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]], ["Configurar", "Verificar", "Actualizar estado", "Volver"])
         prepare.assert_called_once()
 
 

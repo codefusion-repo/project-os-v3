@@ -422,7 +422,8 @@ def command(*args, timeout=60, coordinator=False):
 def git(kit, *args):
     return command("/usr/bin/git", "-C", str(kit), "-c", "core.hooksPath=/dev/null",
                    "-c", "core.fsmonitor=false", "-c", "credential.helper=",
-                   "-c", "submodule.recurse=false", *args, timeout=90).decode().strip()
+                   "-c", "submodule.recurse=false", "-c", "http.followRedirects=false",
+                   *args, timeout=90).decode().strip()
 
 
 def api(path, config_dir):
@@ -1006,8 +1007,10 @@ class Maintenance:
                 "request_id": req["id"], "after": after}
 
     def checkout(self):
+        keys = git(self.kit, "config", "--local", "--name-only", "--list").splitlines()
         if (git(self.kit, "rev-parse", "--show-toplevel") != str(self.kit)
-                or git(self.kit, "config", "--local", "--get", "remote.origin.url") != ORIGIN
+                or git(self.kit, "config", "--local", "--get-all", "remote.origin.url") != ORIGIN
+                or any(key.startswith(("url.", "include.", "includeif.", "http.", "filter.")) for key in keys)
                 or git(self.kit, "status", "--porcelain", "--untracked-files=normal")
                 or any(os.path.lexists(self.kit / ".git" / name) for name in
                        ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "BISECT_LOG"))):
@@ -1300,6 +1303,11 @@ class Maintenance:
             request_arg = ("--maintenance-request", ident)
             token = ("maintenance:" + ident + "\n").encode("ascii")
             head, branch, flags = self.preflight(record)
+            if req["action"] == "update":
+                with diagnostic_step("git_fetch"):
+                    remote = git(self.kit, "ls-remote", "--exit-code", ORIGIN, "refs/heads/main")
+                    if remote != f'{req["target_sha"]}\trefs/heads/main':
+                        raise ValueError("Main moved")
             with diagnostic_step("final_admission"):
                 self.idle_jobs()
                 if not self.enabled() or receipt(self.venv) != record["previous"]:

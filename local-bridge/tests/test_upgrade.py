@@ -70,6 +70,31 @@ class UpgradeTests(unittest.TestCase):
         with upgrade.checkout_guard(self.kit):
             return upgrade.restore(self.venv, self.backup, self.active, self.sha, self.bound)
 
+    def test_direct_install_requires_managed_main_ci_digest_and_live_git(self):
+        kit = self.kit / "project-os-v3"
+        reviewed = Mock(return_value=self.wheel)
+        binding = Mock(return_value=self.sha)
+        ref = f"{self.sha}\trefs/heads/main"
+        with (patch.object(Path, "home", return_value=self.kit),
+              patch.object(upgrade, "run_path", return_value={"approved_bootstrap": reviewed,
+                                                            "managed_revision": binding}),
+              patch.object(upgrade, "git", side_effect=lambda _kit, op, *_args: ref if op == "ls-remote" else "")):
+            with self.assertRaisesRegex(ValueError, "Expected CI wheel"):
+                upgrade.approved_direct_install(kit, self.sha, None, initial=True)
+            with self.assertRaisesRegex(PermissionError, "Managed installation required"):
+                upgrade.approved_direct_install(self.kit, self.sha, self.wheel, initial=True)
+            reviewed.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "Unapproved CI wheel digest"):
+                upgrade.approved_direct_install(kit, self.sha, "f" * 64, initial=True)
+            ref = f'{"f" * 40}\trefs/heads/main'
+            with self.assertRaisesRegex(ValueError, "Main moved"):
+                upgrade.approved_direct_install(kit, self.sha, self.wheel, initial=True)
+            ref = f"{self.sha}\trefs/heads/main"
+            upgrade.approved_direct_install(kit, self.sha, self.wheel, initial=True)
+            binding.return_value = self.old_sha
+            with self.assertRaisesRegex(PermissionError, "receipt mismatch"):
+                upgrade.approved_direct_install(kit, self.sha, self.wheel, initial=True)
+
     def test_success_and_explicit_restore_at_original_path(self):
         self.replace(self.candidate)
         self.assertEqual((self.venv / "identity").read_text(), "new")
@@ -318,6 +343,7 @@ class UpgradeTests(unittest.TestCase):
                           path not in host_markers and lexists(path)), \
              patch.object(upgrade, "systemctl", side_effect=manager), \
              patch.object(upgrade, "lock", side_effect=local_lock), \
+             patch.object(upgrade, "approved_direct_install"), \
              patch.object(upgrade, "build_runner", return_value=build):
             if failed:
                 self.failed_cli_recovery(cli, git, root, unit)
@@ -920,7 +946,7 @@ class UpgradeTests(unittest.TestCase):
                     self.fail("Concurrent maintenance admitted")
 
 class WriterProcessTests(unittest.TestCase):
-    def test_parent_and_worker_death_fences_recovery_and_public_install(self):
+    def test_parent_and_worker_death_fences_recovery_and_another_install(self):
         with tempfile.TemporaryDirectory() as temp:
             kit = Path(temp)
             scripts = kit / "local-bridge/scripts"
@@ -952,7 +978,19 @@ class WriterProcessTests(unittest.TestCase):
             release = os.open(kit / "release", os.O_RDWR | os.O_NONBLOCK)
             host = Path(sys._base_executable).parent
             env = {**os.environ, "PATH": str(host) + ":/usr/bin:/bin"}
-            cmd = ["/bin/bash", str(scripts / "install.sh"), sha]
+            # The synthetic Git commit cannot enter the production gate.
+            # Run the exact worker transaction boundary as a fixture.
+            script = """
+import os, sys
+from pathlib import Path
+from runpy import run_path
+kit = Path.cwd()
+api = run_path(sys.argv[1])
+os.umask(0o077)
+with api['checkout_guard'](kit) as (guard, fd):
+    api['initial_install'](kit, sys.argv[2], None, guard, fd)
+"""
+            cmd = [str(host / "python3"), "-I", "-B", "-c", script, str(scripts / "upgrade.py"), sha]
             parent = subprocess.Popen(cmd, cwd=kit, env=env,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             group = None
@@ -966,7 +1004,7 @@ class WriterProcessTests(unittest.TestCase):
                 tx = upgrade.read_json(active)
                 group = tx["group"]
                 self.assertTrue(upgrade.group_busy(group, tx["boot"]))
-                # Real public entrypoint must reject while the first writer holds lock.
+                # Another install cannot acquire the live writer's guard.
                 other = subprocess.run(cmd, cwd=kit, env=env, capture_output=True, timeout=10)
                 self.assertNotEqual(other.returncode, 0)
                 parent.kill()

@@ -38,6 +38,10 @@ GCLOUD_ARCHIVE = {
 
 def native_environment(args):
     tool = Path(args[0]).name
+    if tool == "git" and args[1:2] == ["-C"]:
+        return {"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), "LC_ALL": "C",
+                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"}
     if tool == "infisical":
         # TUI chooses a native session explicitly; ambient tokens/passwords
         # must not silently select a different account or domain.
@@ -2198,22 +2202,36 @@ def installed_revision(root, *, run=probe):
     return sha
 
 
-def bridge_runtime(root, *, run=probe):
-    """Reuse exactly the reviewed wheel bound to this central checkout."""
+def bridge_observer(root):
+    """Find the private installed runtime without inspecting any Git worktree."""
     venv = root / "local-bridge/.venv"
     python = venv / "bin/python"
     receipt = venv / ".project-os-bridge-install.json"
     try:
-        if venv.is_symlink() or receipt.is_symlink() or not python.is_file() or receipt.stat().st_size > 1024:
+        if (venv.resolve(strict=True) != venv or python.parent.is_symlink() or not python.is_file()
+                or os.path.lexists(venv.parent / ".venv-install.guard/active.json")):
             return None
         info = receipt.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+                or info.st_nlink != 1 or info.st_size > 1024):
             return None
         installed = json.loads(receipt.read_text(encoding="utf-8"))
         sha = installed["sha"]
         if (set(installed) != {"sha", "wheel_sha256"} or not re.fullmatch(r"[0-9a-f]{40}", sha)
                 or not re.fullmatch(r"[0-9a-f]{64}", installed["wheel_sha256"])):
             return None
+        return python, sha
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def bridge_runtime(root, *, run=probe):
+    """Require the reviewed distribution and rollback compatibility for writes."""
+    runtime = bridge_observer(root)
+    if not runtime:
+        return None
+    python, sha = runtime
+    try:
         if not reviewed_checkout(root, sha, run):
             # A compatible rollback restores the wheel while retaining the
             # clean integrated Git objects needed to read their methodology.
@@ -2233,12 +2251,13 @@ def bridge_runtime(root, *, run=probe):
 
 
 def bridge_query(python, instance, *args, run=probe):
-    rc, output = run([str(python), "-I", "-m", "project_os_bridge.admin",
+    rc, output = run([str(python), "-I", "-B", "-m", "project_os_bridge.admin",
                       "--root", str(instance), *args], timeout=5 if "--snapshot" in args else 60)
     if rc:
         return None
     try:
-        return json.loads(output)
+        result = json.loads(output)
+        return result if isinstance(result, dict) else None
     except ValueError:
         return None
 
@@ -2257,7 +2276,7 @@ def bridge_local(root, instance, *args, run=probe, python=None):
     local_only = ("--local-only",) if status else ()
     rc, output = run([str(python or sys.executable), "-I", "-B", "-c", bootstrap,
                       str(root / "local-bridge/src"), "--root", str(instance), *local_only, *args],
-                     timeout=60 if python else 10 if status else None)
+                     timeout=60 if python and args[:1] != ("reconnect",) else 10 if status else None)
     try:
         result = json.loads(output)
         return rc, result if isinstance(result, dict) else {}

@@ -17,6 +17,54 @@ class ProjectError(ValueError):
     pass
 
 
+INSTALL_REF = 'refs/project-os/installed-v1'
+OFFICIAL_ORIGIN = 'https://github.com/codefusion-repo/project-os-v3.git'
+
+
+def within(location, root):
+    return location == root or root in location.parents
+
+
+def installation_resource(location, root):
+    home = Path.home()
+    return any(within(location, directory) for directory in
+               (root, home / '.project-os-bridge', home / '.local/share/project-os-v3'))
+
+
+def distribution_path(root):
+    """Identity of the UI distribution without consulting the working tree."""
+    try:
+        if root != Path.home() / 'project-os-v3' or path(root) != root:
+            return False
+        for directory in (root, root / '.git', root / '.venv'):
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                return False
+        marker = root / '.venv/.project-os-v3'
+        info = marker.lstat()
+        expected = b'project-os-v3 isolated environment\n'
+        return (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+                and not info.st_mode & 0o077 and info.st_size == len(expected)
+                and marker.read_bytes() == expected)
+    except (OSError, ValueError):
+        return False
+
+
+def managed_revision(root):
+    """The bootstrap owns one private distribution, even if other clones exist."""
+    try:
+        if not distribution_path(root):
+            return None
+        if git(root, 'rev-parse', '--show-toplevel', timeout=5).stdout.rstrip() != os.fsencode(root):
+            return None
+        if git(root, 'config', '--local', '--get-all', 'remote.origin.url', timeout=5).stdout != OFFICIAL_ORIGIN.encode() + b'\n':
+            return None
+        sha = git(root, 'show-ref', '--verify', '--hash', INSTALL_REF, timeout=5).stdout.decode('ascii').strip()
+        return commit(root, sha)
+    except (OSError, ValueError):
+        return None
+
+
 def path(value):
     value = Path(value).expanduser()
     if '..' in value.parts:
@@ -261,7 +309,7 @@ def discover_projects(start, exclude=None):
         raise ProjectError('La ruta de proyecto debe ser un directorio accesible.')
     found = []
     for candidate in (start, *start.parents):
-        if exclude is not None and candidate == exclude:
+        if exclude is not None and installation_resource(candidate, exclude):
             continue
         if (candidate / '.project-os' / 'config.json').exists():
             config = {'_blocked': True} if private_tracked(candidate / '.project-os') else read_config(candidate)
@@ -362,6 +410,26 @@ def bootstrap_wheel(revision, *, api=None):
         raise ProjectError("No se confirmó el CI integrado y el wheel de esta versión. Consulta Actualización o el estado de CI; no se instaló el runtime.") from None
 
 
+def canonical_main(*, api=None):
+    api = api or canonical_json
+    try:
+        sha = api('git/ref/heads/main')['object']['sha']
+        if not re.fullmatch(r'[0-9a-f]{40}', sha):
+            raise ValueError()
+        return sha
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ProjectError('No se confirmó main del remoto oficial.') from exc
+
+
+def approved_bootstrap(revision, *, api=None):
+    if canonical_main(api=api) != revision:
+        raise ProjectError('main cambió respecto al SHA revisado; se conserva la instalación anterior.')
+    wheel = bootstrap_wheel(revision, api=api)
+    if canonical_main(api=api) != revision:
+        raise ProjectError('main cambió durante la verificación de CI; se conserva la instalación anterior.')
+    return wheel
+
+
 def git_document(root, revision, relative):
     if not re.fullmatch(r'[a-zA-Z0-9_./-]+', relative) or '..' in Path(relative).parts:
         raise ProjectError('Ruta operativa inválida.')
@@ -410,7 +478,7 @@ def discover_checkouts(location, *, exclude=None, max_depth=4, max_directories=5
         raise ProjectError("La detección automática está limitada al home.")
     exclude = path(exclude) if exclude is not None else None
     def excluded(candidate):
-        return exclude is not None and (candidate == exclude or exclude in candidate.parents)
+        return exclude is not None and within(candidate, exclude)
     if excluded(root):
         return [], False
     if not automatic:
@@ -518,7 +586,7 @@ def adopt_checkout(root, central, revision, *, preview=False):
     """Prepare a minimal reviewable local diff, preserving the repo's own rules."""
     import tempfile
 
-    if root == central or git_root(root) != root:
+    if installation_resource(root, central) or git_root(root) != root:
         raise ProjectError("Selecciona la raíz de un checkout separado.")
     if private_tracked(root / ".project-os"):
         raise ProjectError("Hay configuración privada versionada. Requiere una corrección separada.")

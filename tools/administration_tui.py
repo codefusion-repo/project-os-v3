@@ -310,15 +310,18 @@ class Administration:
     def status(self):
         if not os.path.lexists(self.instance):
             return {}
-        python = self.python()
-        if python:
+        observer = self.providers.bridge_observer(self.root)
+        if observer:
+            python, revision = observer
             status = self.providers.bridge_query(python, self.instance, "status")
-            if status:
+            if status and status.get("revision") == revision:
+                if not self.python():
+                    status["mutation_reason"] = "distribution_unverified"
                 return status
         rc, native = self.providers.bridge_local(self.root, self.instance, "status")
         native = native if rc == 0 else {}
         return {**native, "unavailable": True, "reason": (
-            "runtime_receipt_unverified" if not python else "instance_or_service_unverified")}
+            "runtime_receipt_unverified" if not observer else "instance_or_service_unverified")}
 
     def action(self, *args):
         if args in (("disconnect",), ("service", "stop")):
@@ -339,6 +342,13 @@ class Administration:
             self.ui.show("Local Bridge", lines)
             return rc == 0 and confirmed is True
         python = self.python()
+        if python and args[0] == "reconnect":
+            rc, result = self.providers.bridge_local(self.root, self.instance, *args, python=python)
+            success = rc == 0 and result.get("state") == "reconnected"
+            message = self.reconnect_message(result.get("reason")) if result.get("state") == "deferred" else None
+            self.ui.show("Local Bridge", [message or ("Servicio y acceso restablecidos. Actualiza para verificar conexión."
+                         if success else "Reconexión sin confirmar. Comprueba la unidad y el acceso antes de reintentar.")])
+            return success
         rc = self.providers.bridge_action(python, self.instance, *args) if python else 1
         getattr(self.ui, "command_result", self.ui.show)("Local Bridge", ["Operación registrada. Consulta el estado." if rc == 0
                                                 else "Resultado sin confirmar. Consulta el diagnóstico local."])
@@ -641,15 +651,18 @@ class Administration:
                 if not prepared:
                     info.append("Instancia aún no preparada.")
             options.append(("diagnose", "Verificar — Consultar diagnóstico sin modificar el servicio"))
-            if prepared and not unavailable and not busy:
+            reconnect_reason = self.reconnect_reason(status)
+            if prepared and not reconnect_reason:
                 options.append(("reconnect", "Reconectar — Restablecer servicio y acceso Browser"))
             # Withdrawal remains available even if the installed runtime cannot
             # be trusted or the service/maintenance outcome is uncertain.
             if unavailable or status.get("browser_marker") or status.get("browser_enabled") or (
                     prepared and (service.get("active") != "inactive" or service.get("pending_job"))):
                 options.append(("disconnect", "Desconectar — Retirar acceso y detener servicio"))
-            if prepared and not unavailable:
+            if prepared and not unavailable and not status.get("mutation_reason"):
                 options.append(("advanced", "Opciones avanzadas — Administrar mantenimiento remoto"))
+            if prepared and reconnect_reason:
+                info.append(self.reconnect_message(reconnect_reason))
             if service.get("pending_job"):
                 info.append("Transición de systemd pendiente.")
             if busy:
@@ -657,7 +670,7 @@ class Administration:
             if status.get("unconfirmed_process_trees"):
                 info.append("Limpieza de procesos pendiente · revisa Job Monitor y la unidad de usuario.")
             info.extend(self.providers.PROVIDER_GUIDANCE["Local Bridge"])
-            choice = self.ui.menu("Local Bridge", options + [("back", "Volver")], descriptions=info)
+            choice = self.ui.menu("Local Bridge", options + [("refresh", "Actualizar estado"), ("back", "Volver")], descriptions=info)
             if choice in (None, "back"):
                 return
             if choice == "configure":
@@ -672,7 +685,7 @@ class Administration:
             elif choice == "advanced":
                 self.bridge_advanced()
             elif choice == "reconnect":
-                self.reconnect_bridge()
+                self.reconnect_bridge(status)
             elif choice == "disconnect":
                 if self.ui.confirm("Desconectar", [
                         "Retira el acceso de Browser y detiene el servicio local.",
@@ -680,25 +693,47 @@ class Administration:
                         "Consulta Job Monitor para comprobar los resultados."]):
                     self.action("service", "stop")
 
-    def reconnect_bridge(self):
+    @staticmethod
+    def reconnect_reason(status):
+        service = status.get("service") or {}
+        if status.get("unavailable") or not status.get("prepared") or not service:
+            return "instance_or_service_unverified"
+        if status.get("mutation_reason"):
+            return status["mutation_reason"]
+        if service.get("pending_job") or service.get("active") in ("activating", "deactivating"):
+            return "service_transition"
+        if status.get("maintenance_state") not in ("idle", "SUCCEEDED", "BLOCKED"):
+            return "maintenance_pending"
+        if status.get("active_jobs") or status.get("unconfirmed_process_trees") or status.get("jobs_unverified"):
+            return "jobs_or_cleanup_unconfirmed"
+        return None
+
+    @staticmethod
+    def reconnect_message(reason):
+        return {
+            "instance_or_service_unverified": "Instancia privada o unidad systemd sin verificar.",
+            "distribution_unverified": "El checkout de distribución no cumple las guardas para modificar el servicio.",
+            "runtime_changed": "La revisión instalada cambió. Vuelve a consultar el estado.",
+            "service_transition": "Transición de systemd pendiente. Reconexión aplazada.",
+            "maintenance_pending": "Mantenimiento en curso o sin confirmar. Reconexión aplazada.",
+            "jobs_or_cleanup_unconfirmed": "Hay Jobs pendientes o su limpieza no está confirmada. Reconexión aplazada.",
+        }.get(reason, "No se confirmó un estado apto para reconectar.")
+
+    def reconnect_bridge(self, observed=None):
+        observed = observed if observed is not None else self.status()
         if not self.ui.confirm("Reconectar", [
                 "Reutiliza la instancia HTTPS, el túnel y la identidad WorkOS configurados.",
-                "Si el servicio está activo, lo detiene y vuelve a iniciar; puede interrumpir Jobs.",
+                "Si el servicio está activo, solo lo reinicia tras confirmar que no hay Jobs pendientes.",
                 "Autoriza terminal remoto para esa identidad con los permisos del usuario WSL."]):
             return False
-        # Re-read after consent; never start on top of a pending or unverified
-        # stop. Native admin holds its own lifecycle/maintenance guards.
         status = self.status()
-        service = status.get("service") or {}
-        if (status.get("unavailable") or not status.get("prepared") or not service
-                or service.get("pending_job") or service.get("active") in ("activating", "deactivating")
-                or status.get("maintenance_state") not in (None, "idle", "SUCCEEDED", "BLOCKED")):
-            self.ui.show("Local Bridge", ["No se confirmó un estado apto para reconectar. Consulta Verificar."])
+        reason = self.reconnect_reason(status)
+        if not reason and status.get("revision") != observed.get("revision"):
+            reason = "runtime_changed"
+        if reason:
+            self.ui.show("Local Bridge", [self.reconnect_message(reason)])
             return False
-        if service.get("active") != "inactive" or status.get("browser_marker") or status.get("browser_enabled"):
-            if not self.action("service", "stop"):
-                return False
-        return self.action("connect")
+        return self.action("reconnect", status["revision"])
 
     def bridge_advanced(self):
         while True:
@@ -748,23 +783,20 @@ class Administration:
             if os.path.lexists(self.root / "local-bridge/.venv"):
                 self.ui.show("Local Bridge", ["El entorno existente se conserva. Revisa el receipt y el runbook."])
                 return
-            sha = self.providers.installed_revision(self.root)
+            sha = self.local.managed_revision(self.root)
+            if sha != self.providers.installed_revision(self.root):
+                sha = None
             if not sha:
                 self.ui.show("Local Bridge", ["Se requiere el checkout limpio de main canónico."])
                 return
             try:
-                self.local.verify_canonical(self.root, sha)
-            except (OSError, ValueError, RuntimeError):
-                self.ui.show("Local Bridge", ["main canónico sin confirmar. Revisa el remoto y el estado del checkout."])
-                return
-            try:
-                wheel = self.local.bootstrap_wheel(sha)
+                wheel = self.local.approved_bootstrap(sha)
             except (OSError, ValueError, RuntimeError):
                 self.ui.show("Local Bridge", ["Wheel de CI sin confirmar. Comprueba el run integrado, su receipt y digest."])
                 return
             if not self.ui.confirm("Instalar runtime verificado", ["Revisión " + sha]):
                 return
-            if self.providers.execute(["bash", str(self.root / "local-bridge/scripts/install.sh"), sha, wheel]):
+            if self.providers.execute(["/bin/bash", str(self.root / "local-bridge/scripts/install.sh"), sha, wheel]):
                 getattr(self.ui, "command_result", self.ui.show)("Local Bridge", ["Instalación sin confirmar. Consulta la salida y conserva los datos."])
                 return
             python = self.python()
@@ -1155,9 +1187,21 @@ class Administration:
         if status.get("unavailable") or os.path.lexists(self.root / "local-bridge/.venv"):
             self.ui.show("Actualización", ["Consulta la recuperación de la instalación existente."])
             return False
-        target = self.local.canonical_json("git/ref/heads/main")["object"]["sha"]
-        if self.ui.confirm("Actualizar metodología y TUI", ["Versión " + target]):
-            return self.providers.execute(["sh", str(self.root / "install.sh"), target]) == 0
+        current = self.local.managed_revision(self.root)
+        if not current or current != self.providers.installed_revision(self.root):
+            self.ui.show("Actualización", ["El recibo de la distribución y su checkout no coinciden."])
+            return False
+        try:
+            target = self.local.canonical_main()
+            if current == target:
+                self.ui.show("Actualización", ["Versión integrada al día."])
+                return False
+            self.local.approved_bootstrap(target)
+        except self.local.ProjectError as exc:
+            self.ui.show("Actualización", [str(exc)])
+            return False
+        if self.ui.confirm("Actualizar metodología y TUI", ["Versión " + target, "CI integrado y wheel verificados."]):
+            return self.providers.execute(["/bin/sh", str(self.root / "install.sh"), target]) == 0
         return False
 
     @staticmethod
@@ -1188,10 +1232,12 @@ class Administration:
         folder = self.local.path(folder)
         if not folder.is_dir():
             raise self.local.ProjectError("La carpeta no está disponible.")
+        if self.local.installation_resource(folder, self.root):
+            raise self.local.ProjectError("La instalación central se administra en Actualización.")
         root = self.local.git_root(folder, timeout=2)
         folder = root or folder
         central = self.local.path(self.root)
-        if folder == central or central in folder.parents:
+        if self.local.installation_resource(folder, central):
             raise self.local.ProjectError("La instalación central se administra en Actualización.")
         for registered in entries:
             if registered is previous:
