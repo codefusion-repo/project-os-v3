@@ -43,6 +43,7 @@ UNIT_STARTED = "39f53479d3a045ac8e11786248231fbf"
 UNIT_START_FAILED = "be02cf6855d2428ba40df7e9d022f03d"
 UNIT_FAILURE_RESULT = "d9b373ed55a64feb8242e02dbe79a49c"
 TERMINAL = {"SUCCEEDED", "BLOCKED"}
+OUTCOMES = TERMINAL | {"LOCAL_RECOVERY_REQUIRED"}
 STAGES = {"accepted", "preflight", "quiescing", "stopped", "fenced",
           "installing", "restoring", "starting", "complete"}
 STATES = {"ACCEPTED", "RUNNING", "SUCCEEDED", "BLOCKED", "LOCAL_RECOVERY_REQUIRED"}
@@ -510,6 +511,7 @@ class Maintenance:
         self.state = root / "state"
         self.store = root / "service" / "maintenance"
         self.active = self.store / "active.json"
+        self.outcome = self.store / ".outcome.json"
         self.venv = kit / "local-bridge/.venv"
         self.python = self.venv / "bin/python"
         self.notification_sender = None
@@ -572,18 +574,16 @@ class Maintenance:
         return None
 
     def archive_active(self, record):
-        # Caller holds the maintenance lock. Publish the unchanged record in
-        # the same directory so existing runtimes can still resolve the key.
+        # A failed copy/sync leaves active.json as the admission fence. An
+        # identical copy from an interrupted attempt can be synced again.
         history = self.store / (record["request"]["id"] + ".json")
-        if os.path.lexists(history):
+        if os.path.lexists(history) and read_json(history) != record:
             raise RuntimeError("Maintenance history conflict")
-        self.active.rename(history)
-        try:
-            sync_dir(self.store)
-        except OSError:
-            # Keep the request active if its retirement could not be synced.
-            history.rename(self.active)
-            raise
+        save(history, record)
+        self.active.unlink()
+        # Retirement already has a durable history copy. If the unlink is
+        # lost on restart, the original fence can be retired again by ID.
+        sync_dir(self.store)
 
     def public_status(self, record):
         result = public(record)
@@ -620,15 +620,51 @@ class Maintenance:
             return False
         return True
 
-    def transition(self, record, state, stage, diagnostic=None, *, require_evidence=False):
-        record.update(state=state, stage=stage, updated_at=datetime.now(timezone.utc).isoformat())
-        validate_record(record)
+    def publish_outcome(self, record, diagnostic):
+        # The outcome must already be durable under .outcome.json. Publish
+        # its matching evidence before exposing it to readers of active.json.
         if diagnostic is not None:
-            if not valid_diagnostic(diagnostic):
-                raise ValueError("Invalid diagnostic")
-            if not self.write_evidence(record, "diagnostic", diagnostic) and require_evidence:
+            if not self.write_evidence(record, "diagnostic", diagnostic):
                 raise OSError("Maintenance diagnostic not durable")
         save(self.active, record)
+        self.outcome.unlink()
+
+    def staged_outcome(self, active):
+        try:
+            staged = read_json(self.outcome)
+        except FileNotFoundError:
+            return None
+        if (not isinstance(staged, dict) or set(staged) != {"schema", "before", "record", "diagnostic"}
+                or type(staged["schema"]) is not int or staged["schema"] != 1):
+            raise ValueError("Invalid staged maintenance outcome")
+        if staged["before"] != active:
+            return None
+        record = validate_record(staged["record"])
+        diagnostic = staged["diagnostic"]
+        if (record["request"] != active["request"] or record["previous"] != active["previous"]
+                or record["state"] not in OUTCOMES
+                or diagnostic is not None and not valid_diagnostic(diagnostic)):
+            raise ValueError("Invalid staged maintenance outcome")
+        return record, diagnostic
+
+    def transition(self, record, state, stage, diagnostic=None):
+        updated = validate_record({**record, "state": state, "stage": stage,
+                                   "updated_at": datetime.now(timezone.utc).isoformat()})
+        if state in OUTCOMES:
+            before = self.current()
+            if before is None or before != {**record, "flags": before["flags"]}:
+                raise RuntimeError("Maintenance record changed before outcome")
+            if diagnostic is not None and not valid_diagnostic(diagnostic):
+                raise ValueError("Invalid diagnostic")
+            # Confirm the exact result before replacing the active fence. This
+            # also protects readers in an older runtime without lock changes.
+            save(self.outcome, {"schema": 1, "before": before, "record": updated, "diagnostic": diagnostic})
+            self.publish_outcome(updated, diagnostic)
+        else:
+            if state == "ACCEPTED":
+                sync_dir(self.store.parent)  # The store may have just been created.
+            save(self.active, updated)
+        record.update(updated)
 
     def require_dispatch_slot(self):
         from .lifecycle import systemctl, unit_missing, unit_properties
@@ -676,7 +712,7 @@ class Maintenance:
         except PermissionError:
             raise DispatchRejected("PERMISSION_DENIED") from None
         except OSError as exc:
-            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENOEXEC, errno.ELOOP, errno.E2BIG,
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENOEXEC, errno.ETXTBSY, errno.ELOOP, errno.E2BIG,
                              errno.EAGAIN, errno.EMFILE, errno.ENFILE, errno.ENOMEM):
                 raise DispatchRejected("COMMAND_UNAVAILABLE") from None
             raise
@@ -702,7 +738,7 @@ class Maintenance:
         manager = {"_UID": uid, "_EXE": "/usr/lib/systemd/systemd",
                    "_SYSTEMD_UNIT": f"user@{uid}.service", "_SYSTEMD_USER_UNIT": "init.scope",
                    "USER_UNIT": UNIT}
-        fields = (*manager, "_BOOT_ID", "INVOCATION_ID", "MESSAGE_ID", "MESSAGE",
+        fields = (*manager, "_BOOT_ID", "USER_INVOCATION_ID", "MESSAGE_ID", "MESSAGE",
                   "JOB_TYPE", "JOB_RESULT", "UNIT_RESULT")
         output = command("/usr/bin/journalctl", "--user", "--no-pager", "--quiet",
                          "--output=json", "--output-fields=" + ",".join(fields), "--lines=32",
@@ -718,20 +754,24 @@ class Maintenance:
             entry = json.loads(line, object_pairs_hook=unique)
             if not isinstance(entry, dict) or any(entry.get(name) != value for name, value in manager.items()):
                 return False
-            boot, invocation = entry.get("_BOOT_ID"), entry.get("INVOCATION_ID")
+            message_id = entry.get("MESSAGE_ID")
+            job_result, message = entry.get("JOB_RESULT"), entry.get("MESSAGE")
+            correlated = (entry.get("JOB_TYPE") == "start" and isinstance(message, str)
+                          and any((message_id, job_result) == key and message in messages
+                                  for key, messages in dispositions.items()))
+            boot, invocation = entry.get("_BOOT_ID"), entry.get("USER_INVOCATION_ID")
             if not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value)
                        and value != "0" * 32 for value in (boot, invocation)):
+                if correlated:
+                    return False
                 continue
             identity = (boot, invocation)
-            message_id = entry.get("MESSAGE_ID")
             if message_id == UNIT_FAILURE_RESULT and entry.get("UNIT_RESULT") in (
                     "resources", "protocol", "exit-code", "signal", "core-dump",
                     "timeout", "watchdog", "start-limit-hit", "oom-kill"):
                 failures.add(identity)
-            if entry.get("JOB_TYPE") == "start":
-                messages = dispositions.get((message_id, entry.get("JOB_RESULT")), ())
-                if entry.get("MESSAGE") in messages:
-                    invocations.add(identity)
+            if correlated:
+                invocations.add(identity)
         return len(invocations) == 1 and invocations <= failures
 
     def reconcile_local(self, ident):
@@ -752,9 +792,16 @@ class Maintenance:
             if historical:
                 raise ValueError("Maintenance request is not active")
             self.require_dispatch_slot()
-            if record["state"] == "ACCEPTED" and self.dispatch_failed(record):
+            staged = self.staged_outcome(record)
+            if staged is not None:
+                # A prior writer may have stopped after the rename. The exact
+                # staged outcome can be used only after a successful sync.
+                sync_dir(self.store)
+                record, diagnostic = staged
+                self.publish_outcome(record, diagnostic)
+            elif record["state"] == "ACCEPTED" and self.dispatch_failed(record):
                 diagnostic = {"step": "accepted", "code": "COMMAND_FAILED", "exit_code": None}
-                self.transition(record, "BLOCKED", "accepted", diagnostic, require_evidence=True)
+                self.transition(record, "BLOCKED", "accepted", diagnostic)
             elif ready:
                 self.verify_local_recovery(record)
                 sync_dir(self.store)  # Persist the prior transition evidence before retirement.
@@ -795,19 +842,18 @@ class Maintenance:
                 try:
                     authorize()
                 except PermissionError as exc:
-                    self.transition(record, "BLOCKED", "accepted", failure("accepted", exc), require_evidence=True)
+                    self.transition(record, "BLOCKED", "accepted", failure("accepted", exc))
                     raise
                 if not self.enabled():
                     diagnostic = {"step": "accepted", "code": "PERMISSION_DENIED", "exit_code": None}
-                    self.transition(record, "BLOCKED", "accepted", diagnostic, require_evidence=True)
+                    self.transition(record, "BLOCKED", "accepted", diagnostic)
                     return self.public_status(record)
                 # A lost reply or systemd timeout is not evidence that launch failed.
                 # Leave ACCEPTED durable; runner or local reconciliation may resolve it.
                 try:
                     self.launch(record)
                 except DispatchRejected as exc:
-                    self.transition(record, "BLOCKED", "accepted", failure("accepted", exc),
-                                    require_evidence=True)
+                    self.transition(record, "BLOCKED", "accepted", failure("accepted", exc))
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                     # Keep the original acceptance identity for manager evidence.
                     self.write_evidence(record, "diagnostic", failure("accepted", exc))
@@ -1149,7 +1195,8 @@ class Maintenance:
         # the fixed systemd service serialize requests through the outage.
         with self.locked():
             record = self.current()
-            if not record or record["request"]["id"] != ident or record["state"] != "ACCEPTED":
+            if (not record or record["request"]["id"] != ident or record["state"] != "ACCEPTED"
+                    or self.staged_outcome(record) is not None):
                 raise ValueError("Maintenance request not pending")
             self.transition(record, "RUNNING", "preflight")
         req = record["request"]
@@ -1223,8 +1270,6 @@ class Maintenance:
                 self.lifecycle("start")
             self.readiness()
             self.resume_opt_ins(record, stamps, token)
-            with self.locked():
-                self.transition(record, "SUCCEEDED", "complete")
         except Exception as exc:
             if start_attempted and not os.path.lexists(self.state / FLAGS[0]):
                 try:
@@ -1253,9 +1298,13 @@ class Maintenance:
                                 and self.public_status(record).get("diagnostic") == diagnostic):
                             try:
                                 self.archive_active(record)
-                            except (OSError, RuntimeError):
+                            except (OSError, RuntimeError, ValueError):
                                 LOG.warning("maintenance_history outcome=UNCONFIRMED")
             return False
+        # A persistence failure here leaves the last state or the staged
+        # success for reconciliation. It is not an installation failure.
+        with self.locked():
+            self.transition(record, "SUCCEEDED", "complete")
         return True
 
 
