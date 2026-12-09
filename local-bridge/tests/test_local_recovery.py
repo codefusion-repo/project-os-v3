@@ -1,5 +1,6 @@
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from datetime import datetime, timedelta, timezone
+import errno
 import hashlib
 import io
 import json
@@ -19,8 +20,8 @@ from project_os_bridge import admin, authenticated, local_recovery as recovery, 
 from project_os_bridge.authenticated import build_http_app
 from project_os_bridge.core import Jobs
 from project_os_bridge.maintenance import Maintenance
-from project_os_bridge.maintenance_guard import require_no_local_recovery
-from project_os_bridge.security import Audit, MAX_AUDIT_BYTES
+from project_os_bridge.maintenance_guard import AUDIT_ARCHIVE, require_no_local_recovery
+from project_os_bridge.security import AUDIT_NAMES, Audit, MAX_AUDIT_BYTES
 from project_os_bridge.workos_auth import AuthOutcome, Verifier
 from test_upgrade import upgrade
 
@@ -292,6 +293,187 @@ class LocalRecoveryTests(unittest.TestCase):
         with TestClient(build_http_app(verifier, self.jobs), base_url="http://127.0.0.1:8765") as client:
             self.assertEqual(client.get(metadata).status_code, 200)
             self.assertEqual(client.post("/mcp").status_code, 401)
+
+    def test_audit_retries_same_archive_across_successive_publication_and_retirement_errors(self):
+        store = self.maintenance.store
+        store.rmdir()  # The lock will create it without syncing its parent.
+        pending = store / AUDIT_ARCHIVE
+        logs = dict(zip(AUDIT_NAMES, (b"fixture primary\n", b"fixture OAuth\n")))
+        for name, raw in logs.items():
+            tls.write_new(self.state / name, raw)
+        inodes = {name: (self.state / name).stat().st_ino for name in logs}
+        error = OSError(errno.EIO, "fixture audit persistence failure")
+
+        def run_archive():
+            fresh = Maintenance(self.root, self.maintenance.kit)
+            with recovery.quiescent(fresh):
+                return recovery.archive_audit(fresh)
+
+        def failed_pending():
+            with self.assertRaisesRegex(OSError, "fixture audit persistence failure"):
+                run_archive()
+            status = recovery.audit_status(self.maintenance)
+            self.assertTrue(status["archive_pending"])
+            self.assertEqual(status["remaining_bytes"], 0)
+            with self.assertRaises(RuntimeError):
+                require_no_local_recovery(self.root)
+
+        sync_dir, sync_file, rename = recovery.sync_dir, recovery.sync_file, Path.rename
+
+        def parent_sync(path):
+            if path == self.service:
+                raise error
+            sync_dir(path)
+
+        with patch.object(recovery, "sync_dir", side_effect=parent_sync):
+            failed_pending()
+            failed_pending()
+        self.assertTrue(all((self.state / name).exists() for name in logs))
+        raw_manifest = (pending / "manifest.json").read_bytes()
+        manifest = json.loads(raw_manifest)
+        archive = store / ("audit-" + manifest["id"])
+        self.assertFalse(archive.exists())
+
+        def source_sync(path):
+            if path.parent == self.state:
+                raise error
+            sync_file(path)
+
+        with patch.object(recovery, "sync_file", side_effect=source_sync):
+            failed_pending()
+        self.assertTrue(all((self.state / name).exists() for name in logs))
+
+        for after in (False, True):
+            def publication(src, dst):
+                if dst == archive:
+                    if after:
+                        rename(src, dst)
+                    raise error
+                return rename(src, dst)
+
+            with patch.object(Path, "rename", publication):
+                failed_pending()
+            self.assertEqual(archive.exists(), after)
+            self.assertTrue(all((self.state / name).exists() for name in logs))
+        self.assertEqual((archive / "manifest.json").read_bytes(), raw_manifest)
+
+        for failed_dir in (archive, self.state, pending, store):
+            def destination_sync(path):
+                if path == failed_dir and all((archive / name).exists() for name in logs):
+                    raise error
+                sync_dir(path)
+
+            with self.subTest(failed_dir=failed_dir.name), patch.object(recovery, "sync_dir", side_effect=destination_sync):
+                failed_pending()
+                failed_pending()
+        self.assertFalse(any((self.state / name).exists() for name in logs))
+        self.assertEqual(list(store.glob("audit-*")), [archive])
+
+        def retirement(src, dst):
+            if src == pending:
+                raise error
+            return rename(src, dst)
+
+        with patch.object(Path, "rename", retirement):
+            failed_pending()
+        self.assertEqual((pending / "manifest.json").read_bytes(), raw_manifest)
+
+        # A process killed immediately after retirement has a durable archive.
+        # Reappearance of the retired guard on restart must allow the same ID.
+        self.killed_during("rename", lambda src, _dst: src == pending,
+                           recovery.archive_audit, self.maintenance)
+        require_no_local_recovery(self.root)
+        retired = next(path.parent for path in store.glob(".audit-stage-*/manifest.json"))
+        retired.rename(pending)
+
+        confirmed = []
+
+        def retirement_sync(path):
+            if path == store and not pending.exists():
+                self.assertIn(archive, confirmed)
+                self.assertEqual(confirmed[-1], store)
+                raise error
+            sync_dir(path)
+            confirmed.append(path)
+
+        with (patch.object(recovery, "sync_dir", side_effect=retirement_sync),
+              self.assertRaisesRegex(OSError, "fixture audit persistence failure")):
+            run_archive()
+        require_no_local_recovery(self.root)
+        self.assertFalse(pending.exists())
+        self.assertEqual(run_archive()["remaining_bytes"], MAX_AUDIT_BYTES)
+        self.assertEqual(list(store.glob("audit-*")), [archive])
+        for name, raw in logs.items():
+            self.assertEqual((archive / name).read_bytes(), raw)
+            self.assertEqual((archive / name).stat().st_ino, inodes[name])
+            self.assertEqual(manifest["sha256"][name], hashlib.sha256(raw).hexdigest())
+
+    def test_audit_manifest_replace_failure_keeps_original_before_guard_publication(self):
+        live = self.state / AUDIT_NAMES[0]
+        seed = b"fixture log\n"
+        tls.write_new(live, seed)
+        replace = os.replace
+        for after in (False, True):
+            def manifest_replace(src, dst):
+                self.assertEqual(dst.name, "manifest.json")
+                if after:
+                    replace(src, dst)
+                raise OSError(errno.EIO, "fixture manifest replace failure")
+
+            with (patch.object(os, "replace", manifest_replace), recovery.quiescent(self.maintenance),
+                  self.assertRaisesRegex(OSError, "fixture manifest replace failure")):
+                recovery.archive_audit(self.maintenance)
+            self.assertEqual(live.read_bytes(), seed)
+            self.assertFalse(recovery.audit_status(self.maintenance)["archive_pending"])
+            self.assertEqual(list(self.maintenance.store.glob("audit-*")), [])
+        with recovery.quiescent(self.maintenance):
+            result = recovery.archive_audit(self.maintenance)
+        self.assertEqual((self.maintenance.store / result["archive"] / live.name).read_bytes(), seed)
+
+    def test_audit_recovers_legacy_guard_and_rejects_missing_or_conflicting_evidence(self):
+        store = self.maintenance.store
+        pending = store / AUDIT_ARCHIVE
+        pending.mkdir(mode=0o700)
+        ident = "c" * 32
+        primary, supplemental = AUDIT_NAMES
+        logs = {primary: b"primary fixture\n", supplemental: b"supplemental fixture\n"}
+        raw_manifest = json.dumps({"id": ident, "sha256": {
+            name: hashlib.sha256(raw).hexdigest() for name, raw in logs.items()}}, indent=2).encode()
+        tls.write_new(pending / "manifest.json", raw_manifest)
+        tls.write_new(pending / supplemental, logs[supplemental])
+        archive = store / ("audit-" + ident)
+
+        def reject():
+            with recovery.quiescent(self.maintenance), self.assertRaises(OSError):
+                recovery.archive_audit(self.maintenance)
+            self.assertEqual((pending / supplemental).read_bytes(), logs[supplemental])
+            self.assertTrue(recovery.audit_status(self.maintenance)["archive_pending"])
+
+        reject()  # Missing primary.
+        tls.write_new(self.state / primary, logs[primary])
+        archive.mkdir(mode=0o700)
+        reject()  # Same ID without a destination manifest.
+        target = archive / "manifest.json"
+        tls.write_new(target, raw_manifest.replace(b"c" * 32, b"d" * 32))
+        reject()
+        target.write_bytes(raw_manifest)
+        target.chmod(0o644)
+        reject()
+        target.chmod(0o600)
+        tls.write_new(archive / supplemental, logs[supplemental])
+        reject()  # Duplicate bytes still conflict.
+        (archive / supplemental).unlink()
+        (self.state / primary).write_bytes(b"different fixture\n")
+        reject()
+        (self.state / primary).write_bytes(logs[primary])
+        self.assertEqual((self.state / primary).read_bytes(), logs[primary])
+        with recovery.quiescent(self.maintenance):
+            result = recovery.archive_audit(self.maintenance)
+        self.assertEqual(result["archive"], archive.name)
+        self.assertEqual(result["remaining_bytes"], MAX_AUDIT_BYTES)
+        self.assertEqual((archive / "manifest.json").read_bytes(), raw_manifest)
+        self.assertEqual({name: (archive / name).read_bytes() for name in logs}, logs)
+        require_no_local_recovery(self.root)
 
     def test_stop_alone_is_not_quiescence(self):
         self.snapshot.return_value["pending_job"] = True

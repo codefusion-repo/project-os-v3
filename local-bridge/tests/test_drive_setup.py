@@ -12,6 +12,58 @@ from project_os_bridge.drive_delivery import SCOPE
 
 
 class DriveSetupTests(unittest.TestCase):
+    def test_import_checks_existing_destination_before_oauth(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "drive/session.json"
+            path.parent.mkdir(mode=0o700)
+            client_path = path.with_name("client.json")
+            candidate = {"client_id": "fixture", "client_secret": "fixture", "refresh_token": "fixture"}
+            with (patch.object(drive_setup, "secure_import", return_value=candidate) as import_client,
+                  patch.object(drive_setup, "authorize", return_value=candidate) as authorize,
+                  patch.object(drive_setup, "verify") as verify):
+                for mode, raw in ((0o644, b"original"), (0o600, b"x" * 16385)):
+                    with self.subTest(mode=mode, size=len(raw)):
+                        path.write_bytes(raw)
+                        path.chmod(mode)
+                        with self.assertRaises(PermissionError):
+                            drive_setup.configure(path, client_path)
+                        self.assertEqual(path.read_bytes(), raw)
+                        self.assertEqual(path.stat().st_mode & 0o777, mode)
+                path.unlink()
+                for target in (path.with_name("missing.json"), path.parent):
+                    path.symlink_to(target)
+                    with self.assertRaises(OSError):
+                        drive_setup.configure(path, client_path)
+                    self.assertEqual(path.readlink(), target)
+                    path.unlink()
+                path.mkdir(mode=0o700)
+                with self.assertRaises(PermissionError):
+                    drive_setup.configure(path, client_path)
+                path.rmdir()
+                import_client.assert_not_called()
+                authorize.assert_not_called()
+                verify.assert_not_called()
+
+                drive_setup.save(path, {**candidate, "refresh_token": "old-fixture"})
+                drive_setup.configure(path, client_path)
+                import_client.assert_called_once_with(client_path)
+                authorize.assert_called_once()
+                verify.assert_called_once()
+                self.assertEqual(drive_setup.read_json(path), candidate)
+
+                def destination_changes(_client):
+                    path.chmod(0o644)
+                    return {**candidate, "refresh_token": "unpublished-fixture"}
+
+                raw = path.read_bytes()
+                authorize.side_effect = destination_changes
+                with self.assertRaises(PermissionError):
+                    drive_setup.configure(path, client_path)
+                self.assertEqual(path.read_bytes(), raw)
+                path.chmod(0o600)
+            drive_setup.disconnect(path)
+            self.assertFalse(path.exists())
+
     def test_disconnect_serializes_with_configure_and_validates_permissions(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "drive/session.json"

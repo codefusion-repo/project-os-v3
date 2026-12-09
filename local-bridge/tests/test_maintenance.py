@@ -547,7 +547,28 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(m.read_json(fresh.outcome), staged)
         self.assert_mcp_admission(fresh, ready=False, state="ACCEPTED", request_state="ACCEPTED")
         self.assertEqual(fresh.reconcile_local(ident)["state"], "BLOCKED")
+        # The retired preparation may reappear after a restart. Confirm a
+        # matching active terminal, and ignore it once a different ID is active.
+        m.save(fresh.outcome, staged)
+        self.unit_state["LoadState"] = "loaded"
+        self.admin_command("update-reconcile", ident, service=fresh, fails=True)
+        self.unit_state["LoadState"] = "not-found"
+        with patch.object(m, "save", side_effect=AssertionError("Projection was already visible")):
+            self.assertEqual(fresh.reconcile_local(ident)["state"], "BLOCKED")
+        self.assertFalse(fresh.outcome.exists())
         self.launch.assert_called_once()
+        self.launch.side_effect = None
+        next_id = self.submit("next")["id"]
+        m.save(fresh.outcome, staged)
+        self.assertTrue(fresh.reconcile_local(ident)["archived"])
+        self.assertNotIn("outcome_pending", self.admin_command("update-status", service=fresh))
+        with patch.object(fresh, "preflight", side_effect=RuntimeError("fixture preflight")) as preflight:
+            self.assertFalse(fresh.run(next_id))
+        preflight.assert_called_once()
+        self.assertEqual(fresh.current()["request"]["id"], next_id)
+        self.assertEqual(fresh.current()["state"], "BLOCKED")
+        self.assertFalse(fresh.outcome.exists())
+        self.assertEqual(self.launch.call_count, 2)
 
     def test_reconciliation_requires_exact_native_failure_and_never_replays(self):
         self.launch.side_effect = lambda record: m.Maintenance.launch(self.service, record)
@@ -1072,6 +1093,106 @@ class MaintenanceTests(unittest.TestCase):
             self.launch.assert_called_once()
 
         self.run_fixture(exercise=exercise)
+
+    def check_stopped_outcome_confirmation(self, point):
+        def exercise(ident, events):
+            service = self.service
+            sender = Mock()
+            service.notification_sender = sender
+            with (self.fail_save(service.active, "dir_sync", match=lambda data:
+                                 data["state"] == "RUNNING" and data["stage"] == "stopped"),
+                  self.fail_save(service.active, point, match=lambda data:
+                                 data["state"] == "LOCAL_RECOVERY_REQUIRED"), self.assertRaises(OSError)):
+                service.run(ident)
+            fresh = m.Maintenance(self.root, self.kit)
+            cmd = lambda *args, **kw: self.admin_command(*args, service=fresh, **kw)
+            staged = m.read_json(fresh.outcome)
+            visible = staged["record"] if point == "dir_sync" else staged["before"]
+            self.assertEqual(fresh.current(), visible)
+            self.assertEqual(events, ["stop"])
+            sender.assert_called_once_with(fresh.state, visible)
+            saved = fresh.outcome.read_bytes()
+            diagnostic = fresh.store / (ident + ".diagnostic.json")
+            original = m.read_json(diagnostic)
+            with patch.object(m, "sync_dir") as sync:
+                self.assertTrue(cmd("update-status")["outcome_pending"])
+                sync.assert_not_called()
+            self.assertEqual(fresh.outcome.read_bytes(), saved)
+            self.assertEqual(fresh.current(), visible)
+
+            self.unit_state["LoadState"] = "loaded"
+            cmd("update-reconcile", ident, fails=True)
+            self.unit_state["LoadState"] = "not-found"
+            cmd("update-reconcile", "f" * 64, fails=True)
+            m.save(fresh.outcome, {**staged, "before": {**staged["before"],
+                   "request": {**visible["request"], "id": "f" * 64}}})
+            cmd("update-reconcile", ident, fails=True)
+            m.save(fresh.outcome, staged)
+            m.save(fresh.active, {**visible, "flags": []})
+            cmd("update-reconcile", ident, fails=True)
+            m.save(fresh.active, visible)
+
+            m.save(diagnostic, {**original, "diagnostic": {**original["diagnostic"], "code": "CHECK_FAILED"}})
+            cmd("update-reconcile", ident, fails=True)
+            self.assertEqual(m.read_json(diagnostic)["diagnostic"]["code"], "CHECK_FAILED")
+            diagnostic.unlink()
+            if point == "dir_sync":
+                cmd("update-reconcile", ident, fails=True)
+                self.assertFalse(diagnostic.exists())
+                m.save(diagnostic, original)
+            self.assertEqual(fresh.current(), visible)
+            self.assertEqual(fresh.outcome.read_bytes(), saved)
+            with (patch.object(fresh, "enabled", return_value=True),
+                  patch.object(fresh, "launch") as launch,
+                  patch.object(fresh, "verify_local_recovery") as verify):
+                self.assert_mcp_admission(fresh, ready=False, state=visible["state"], request_state=visible["state"])
+                error = OSError(errno.EIO, "fixture confirmation sync failure")
+                with patch.object(m, "sync_dir", side_effect=error):
+                    cmd("update-reconcile", ident, fails=True)
+                    cmd("update-reconcile", ident, fails=True)
+                self.assertEqual(fresh.current(), visible)
+                self.assertEqual(fresh.outcome.read_bytes(), saved)
+                unlink = Path.unlink
+
+                def fail_after_cleanup(path, *args, **kwargs):
+                    unlink(path, *args, **kwargs)
+                    if path == fresh.outcome:
+                        raise error
+
+                if point == "dir_sync":
+                    with (patch.object(Path, "unlink", fail_after_cleanup),
+                          patch.object(m, "save", side_effect=AssertionError("Projection was already visible"))):
+                        cmd("update-reconcile", ident, fails=True)
+                    self.assertFalse(fresh.outcome.exists())
+                result = cmd("update-reconcile", ident)
+                self.assertEqual((result["id"], result["state"], result["archived"]),
+                                 (ident, "LOCAL_RECOVERY_REQUIRED", False))
+                self.assertEqual(result["diagnostic"], {"step": "stopped", "code": "IO_ERROR", "exit_code": None})
+                self.assertNotIn("recovery", result)
+                self.assertEqual(cmd("update-reconcile", ident), result)
+                self.assertNotIn("outcome_pending", cmd("update-status"))
+                self.assert_mcp_admission(fresh, ready=False, state=result["state"], request_state=result["state"])
+                launch.assert_not_called()
+                verify.assert_not_called()
+            self.assertEqual(fresh.current(), staged["record"])
+            self.assertEqual(m.read_json(diagnostic), original)
+            self.assertFalse(fresh.outcome.exists())
+            self.assertFalse(fresh.history_path(ident).exists())
+            rows = admin.monitor_snapshot(fresh.state, "fixture", fresh)["jobs"]
+            self.assertEqual([(row["job_id"], row["state"]) for row in rows], [(ident, result["state"])])
+            self.assertEqual(m.receipt(fresh.venv), PREVIOUS)
+            self.assertEqual((fresh.state / m.FLAGS[0]).read_bytes(), ("maintenance:" + ident + "\n").encode())
+            self.assertEqual(events, ["stop"])
+            sender.assert_called_once()
+            self.launch.assert_called_once()
+
+        self.run_fixture(exercise=exercise)
+
+    def test_double_eio_confirms_exact_stopped_outcome_already_visible(self):
+        self.check_stopped_outcome_confirmation("dir_sync")
+
+    def test_double_eio_confirms_stopped_outcome_from_exact_predecessor(self):
+        self.check_stopped_outcome_confirmation("replace")
 
     def test_initial_runner_failure_without_staged_outcome_keeps_acceptance_uncertain(self):
         def exercise(ident, events):

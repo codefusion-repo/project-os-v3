@@ -242,6 +242,8 @@ def setup_lock(path):
 def configure(path, client_path=None):
     with setup_lock(path):
         if client_path is not None:
+            if os.path.lexists(path) and private_file(path).st_size > 16384:
+                raise PermissionError("DRIVE_SESSION_TOO_LARGE")
             try:
                 client = secure_import(client_path)
             except (OSError, ValueError, TypeError):

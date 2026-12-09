@@ -1352,6 +1352,8 @@ class ContextualBridgeMenu(unittest.TestCase):
                 ("RUNNING", {}, {"state": "BLOCKED", "id": ident, "archived": False}),
                 ("RUNNING", {}, None),
                 ("BLOCKED", {"archive_pending": True}, {"state": "BLOCKED", "id": ident, "archived": True}),
+                ("LOCAL_RECOVERY_REQUIRED", {"outcome_pending": True},
+                 {"state": "LOCAL_RECOVERY_REQUIRED", "id": ident, "archived": False}),
                 ("LOCAL_RECOVERY_REQUIRED", {"recovery": {"state": "LOCAL_READY"}},
                  {"state": "LOCAL_RECOVERY_REQUIRED", "id": ident, "archived": True})):
             for consent in (True, False):
@@ -1369,6 +1371,18 @@ class ContextualBridgeMenu(unittest.TestCase):
                         if result is None:
                             self.assertIn("sigue sin confirmar para " + ident, str(ui.shown))
                     self.assertEqual([call.args[2:] for call in native.call_args_list], calls)
+
+    def test_update_shows_recovery_without_confirmable_outcome(self):
+        admin, ui = self.admin([])
+        previous = {"state": "LOCAL_RECOVERY_REQUIRED", "id": "b" * 64, "archived": False}
+        with (patch.object(admin, "status", return_value=self.state()),
+              patch.object(admin, "python", return_value="/fixture/venv/bin/python"),
+              patch.object(ui, "confirm") as confirm,
+              patch.object(setup, "bridge_local", return_value=(0, previous)) as native):
+            self.assertFalse(admin.update())
+        confirm.assert_not_called()
+        self.assertEqual([call.args[2:] for call in native.call_args_list], [("update-status",)])
+        self.assertIn("LOCAL_RECOVERY_REQUIRED", str(ui.shown))
 
     def test_disconnect_stops_service_and_never_reauthorizes(self):
         admin, ui = self.admin(["disconnect", "back"])

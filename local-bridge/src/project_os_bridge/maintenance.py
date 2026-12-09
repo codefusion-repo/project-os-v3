@@ -330,7 +330,7 @@ def maintenance_records(directory, *, strict=True):
             yield record
 
 
-def transition_evidence(store, record, kind):
+def transition_evidence(store, record, kind, *, strict=False):
     """Read only evidence bound to the exact persisted transition."""
     path = store / (record["request"]["id"] + "." + kind + ".json")
     try:
@@ -352,6 +352,8 @@ def transition_evidence(store, record, kind):
     except FileNotFoundError:
         pass
     except (OSError, ValueError, TypeError, KeyError):
+        if strict:
+            raise
         LOG.warning("maintenance_evidence outcome=UNAVAILABLE")
     return None
 
@@ -584,9 +586,13 @@ class Maintenance:
         # A failed copy/sync leaves active.json as the admission fence. An
         # identical copy from an interrupted attempt can be synced again.
         history = self.history_path(record["request"]["id"])
-        if os.path.lexists(history):
-            if validate_record(read_json(history)) != record:
-                raise RuntimeError("Maintenance history conflict")
+        existing = os.path.lexists(history)
+        if existing and validate_record(read_json(history)) != record:
+            raise RuntimeError("Maintenance history conflict")
+        staged = self.staged_outcome(record)
+        if staged is not None:
+            self.confirm_outcome(record, staged)
+        if existing:
             sync_dir(self.store)
         else:
             save(history, record)
@@ -647,15 +653,36 @@ class Maintenance:
         if (not isinstance(staged, dict) or set(staged) != {"schema", "before", "record", "diagnostic"}
                 or type(staged["schema"]) is not int or staged["schema"] != 1):
             raise ValueError("Invalid staged maintenance outcome")
-        if validate_record(staged["before"]) != active:
-            return None
+        before = validate_record(staged["before"])
         record = validate_record(staged["record"])
+        if active != before and active != record:
+            if active["request"]["id"] in (before["request"]["id"], record["request"]["id"]):
+                raise ValueError("Conflicting staged maintenance outcome")
+            return None  # A previously retired outcome can reappear after a restart.
         diagnostic = staged["diagnostic"]
-        if (record["request"] != active["request"] or record["previous"] != active["previous"]
+        if (record["request"] != before["request"] or record["previous"] != before["previous"]
+                or record["flags"] != before["flags"] or before["state"] not in {"ACCEPTED", "RUNNING"}
                 or record["state"] not in OUTCOMES
+                or record["state"] == "LOCAL_RECOVERY_REQUIRED" and (
+                    before["state"] != "RUNNING" or record["stage"] != before["stage"] or diagnostic is None)
                 or diagnostic is not None and not valid_diagnostic(diagnostic)):
             raise ValueError("Invalid staged maintenance outcome")
+        evidence = transition_evidence(self.store, record, "diagnostic", strict=True)
+        # Publication writes the correlated diagnostic before replacing active.
+        if evidence != diagnostic and (active == record or evidence is not None):
+            raise ValueError("Unconfirmed staged maintenance diagnostic")
         return record, diagnostic
+
+    def confirm_outcome(self, active, staged):
+        record, diagnostic = staged
+        # The rename of either the preparation or the projection may be visible
+        # after a failed sync. Its file was synced before the rename.
+        sync_dir(self.store)
+        if active == record:
+            self.outcome.unlink()
+        else:
+            self.publish_outcome(record, diagnostic)
+        return record
 
     def transition(self, record, state, stage, diagnostic=None, *, flags=None):
         # The caller holds the maintenance lock across comparison and publication.
@@ -812,6 +839,11 @@ class Maintenance:
             if record is None:
                 raise ValueError("Maintenance request not found")
             historical = active != record
+            staged = None if historical else self.staged_outcome(record)
+            if staged is not None:
+                self.require_dispatch_slot()
+                record = self.confirm_outcome(record, staged)
+                return {**self.public_status(record), "archived": False}
             ready = (transition_evidence(self.store, record, "recovery") or {}).get("state") == "LOCAL_READY"
             if record["state"] in TERMINAL or historical and ready:
                 if not historical and os.path.lexists(self.history_path(ident)):
@@ -825,14 +857,7 @@ class Maintenance:
             if historical:
                 raise ValueError("Maintenance request is not active")
             self.require_dispatch_slot()
-            staged = self.staged_outcome(record)
-            if staged is not None:
-                # A prior writer may have stopped after the rename. The exact
-                # staged outcome can be used only after a successful sync.
-                sync_dir(self.store)
-                record, diagnostic = staged
-                self.publish_outcome(record, diagnostic)
-            elif record["state"] == "ACCEPTED" and self.dispatch_failed(record):
+            if record["state"] == "ACCEPTED" and self.dispatch_failed(record):
                 diagnostic = {"step": "accepted", "code": "COMMAND_FAILED", "exit_code": None}
                 self.transition(record, "BLOCKED", "accepted", diagnostic)
             elif ready:
@@ -840,6 +865,11 @@ class Maintenance:
                 sync_dir(self.store)  # Persist the prior transition evidence before retirement.
                 self.archive_active(record)
                 historical = True
+            elif (record["state"] == "LOCAL_RECOVERY_REQUIRED"
+                  and transition_evidence(self.store, record, "diagnostic", strict=True) is not None):
+                # A retry after the outcome was retired can observe its result.
+                # The active record still fences admission until LOCAL_READY.
+                sync_dir(self.store)
             else:
                 raise RuntimeError("Maintenance outcome unconfirmed")
             return {**self.public_status(record), "archived": historical}

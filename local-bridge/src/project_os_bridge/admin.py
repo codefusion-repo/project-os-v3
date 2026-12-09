@@ -214,6 +214,8 @@ def main():
                     record = maintenance.tui_predecessor(active)
                     result = ({**maintenance.public_status(record), "archived": active is None}
                               if record else {"state": "NOT_FOUND"})
+                    if active and maintenance.staged_outcome(active) is not None:
+                        result["outcome_pending"] = True
                     if (active and active["state"] in TERMINAL
                             and os.path.lexists(maintenance.history_path(active["request"]["id"]))):
                         result["archive_pending"] = True
