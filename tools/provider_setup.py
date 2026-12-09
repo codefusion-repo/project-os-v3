@@ -1312,14 +1312,14 @@ def disconnect_cloud_cli(name, ui, run, launch):
     return True
 
 
-def native_session_state(name, provider):
+def native_session_state(name, provider, *, cwd=None):
     if name == "Cloudflare":
         return ("API token guardado · usa Verificar" if os.path.lexists(cloudflare_token_path()) else
                 "Sin API token configurado")
     if name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Netlify"}:
         return "Consulta el acceso nativo con Verificar."
     if name == "Firebase":
-        accounts = firebase_accounts(probe)
+        accounts = firebase_accounts(lambda args: probe(args, cwd=cwd))
         if accounts:
             return "Cuenta OAuth CLI guardada · usa Verificar."
         return "Sin cuenta OAuth CLI" if accounts == () else "Sesión OAuth CLI sin confirmar"

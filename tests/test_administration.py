@@ -364,6 +364,130 @@ class Providers(unittest.TestCase):
                 self.assertEqual(os.environ["GOOGLE_APPLICATION_CREDENTIALS"], str(adc))
             self.assertEqual(adc.read_text(), "synthetic SDK ADC")
 
+    def test_firebase_tui_uses_global_oauth_outside_project_for_all_actions(self):
+        account_a = "first@example.invalid"
+        account_b = "second@example.invalid"
+        listing = ("login:list", "--non-interactive")
+        login = ("login", "--no-localhost")
+        reauth = (*login, "--reauth", "--account", account_a)
+        projects_a = ("projects:list", "--non-interactive", "--account", account_a)
+        projects_b = ("projects:list", "--non-interactive", "--account", account_b)
+        cases = (
+            ("repair", account_a, account_b, True, [listing, reauth, listing],
+             f"La reconexión de {account_a} sigue sin confirmarse."),
+            ("repair", account_a, account_a, True, [listing, reauth, listing, projects_a],
+             "Consulta de proyectos confirmada."),
+            ("repair", account_a, None, True, [listing, reauth], "Operación cancelada."),
+            ("repair", account_a, None, False, [listing], ""),
+            ("configure", account_b, None, True, [listing, projects_b], "Consulta de proyectos confirmada."),
+            ("configure", None, account_b, True, [listing, login, listing, projects_b],
+             "Consulta de proyectos confirmada."),
+            ("verify", account_b, None, True, [listing, projects_b], "Consulta de proyectos confirmada."),
+            ("verify", None, None, True, [listing], "Sin cuenta OAuth de Firebase CLI."),
+            ("disconnect", account_b, None, True, [listing, ("logout", account_b), listing],
+             "Cuenta OAuth CLI retirada."),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder).resolve()
+            checkout = project / "checkout"
+            checkout.mkdir()
+            (project / "firebase.json").write_text("{}")
+            adc = project / "sdk-adc.json"
+            adc.write_text("synthetic SDK ADC")
+            with (patch.dict(os.environ, {"TMPDIR": str(project), "FIREBASE_TOKEN": "synthetic",
+                                          "GOOGLE_APPLICATION_CREDENTIALS": str(adc)}),
+                  patch.object(tempfile, "tempdir", None),
+                  patch.object(setup, "native_detect", return_value="Instalado"),
+                  patch.object(setup, "prepare_native_tool", return_value=True)):
+                for action, initial, oauth_account, consent, expected, message in cases:
+                    with self.subTest(action=action, initial=initial, oauth=oauth_account, consent=consent):
+                        ui = RecordingUI(consent)
+                        ui.menu = Mock(side_effect=[action, "back"])
+                        ui.command_result = ui.show
+                        admin = tui.Administration(selector, setup, ui=ui)
+                        admin.root = checkout
+                        global_account = initial
+                        commands = []
+                        paths = []
+
+                        def firebase(args, *, cwd, env, **_):
+                            nonlocal global_account
+                            tool, *flags = args
+                            self.assertEqual(tool, "firebase")
+                            self.assertEqual(env["GOOGLE_APPLICATION_CREDENTIALS"], os.devnull)
+                            self.assertNotIn("FIREBASE_TOKEN", env)
+                            path = Path(cwd or Path.cwd()).resolve()
+                            commands.append(tuple(flags))
+                            paths.append(path)
+                            # The project selects A from the retained accounts. OAuth writes
+                            # the global default independently of that selection.
+                            in_project = any((parent / "firebase.json").is_file()
+                                             for parent in (path, *path.parents))
+                            selected = account_a if in_project else global_account
+                            if tuple(flags) == listing:
+                                output = (f"Logged in as {selected}\n" if selected else
+                                          'No authorized accounts, run "firebase login"\n')
+                                if selected == account_b:
+                                    output += f" - {account_a}\n"
+                                elif selected == account_a and global_account == account_b:
+                                    output += f" - {account_b}\n"
+                            elif flags[0] == "login":
+                                if oauth_account is None:
+                                    raise KeyboardInterrupt
+                                global_account = oauth_account
+                                output = ""
+                            elif flags[0] == "logout":
+                                global_account = account_a if flags[1] == account_b else account_b
+                                output = ""
+                            elif flags[0] == "projects:list":
+                                output = "synthetic projects"
+                            else:
+                                self.fail(f"Unexpected Firebase arguments: {flags}")
+                            return subprocess.CompletedProcess(args, 0, stdout=output)
+
+                        with patch.object(setup.subprocess, "run", side_effect=firebase):
+                            admin.native("Firebase")
+                        self.assertEqual(commands, [listing, *expected, listing])
+                        self.assertEqual(len(set(paths[1:-1])), 1)
+                        for path in paths:
+                            self.assertFalse(path.is_relative_to(project))
+                            self.assertFalse(path.exists())
+                        status = "Cuenta OAuth CLI guardada" if initial else "Sin cuenta OAuth CLI"
+                        self.assertIn(status, str(ui.menu.call_args_list[0].kwargs["descriptions"]))
+                        if message:
+                            self.assertIn(message, str(ui.shown))
+                        else:
+                            self.assertEqual(ui.shown, [])
+            self.assertEqual(adc.read_text(), "synthetic SDK ADC")
+
+    def test_firebase_tui_stops_before_using_a_temporary_directory_inside_project(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder).resolve()
+            (project / "firebase.json").write_text("{}")
+            temporary_directory = tempfile.TemporaryDirectory
+            paths = []
+
+            def inside_project(*, prefix, dir):
+                temporary = temporary_directory(prefix=prefix, dir=project)
+                paths.append(Path(temporary.name))
+                return temporary
+
+            ui = Mock()
+            ui.menu.side_effect = ["repair", "back"]
+            admin = tui.Administration(selector, setup, ui=ui)
+            with (patch.object(tui.tempfile, "TemporaryDirectory", side_effect=inside_project),
+                  patch.object(setup, "native_detect", return_value="Instalado"),
+                  patch.object(setup, "native_session_state") as status,
+                  patch.object(setup, "native_setup") as configure):
+                admin.native("Firebase")
+            status.assert_not_called()
+            configure.assert_not_called()
+            ui.command_result.assert_called_once()
+            self.assertIn("Operación sin confirmar", str(ui.command_result.call_args))
+            self.assertIn("Sesión OAuth CLI sin confirmar", str(ui.menu.call_args.kwargs["descriptions"]))
+            self.assertTrue(paths)
+            self.assertFalse(any(path.exists() for path in paths))
+
     def test_native_auth_failure_is_reported_and_does_not_fabricate_verification(self):
         ui = RecordingUI()
         calls = []
