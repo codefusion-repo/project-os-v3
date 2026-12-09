@@ -333,7 +333,7 @@ def maintenance_records(directory, *, strict=True):
             yield record
 
 
-def transition_evidence(store, record, kind, *, strict=False):
+def transition_evidence(store, record, kind, *, strict=False, diagnostic=None):
     """Read only evidence bound to the exact persisted transition."""
     path = store / (record["request"]["id"] + "." + kind + ".json")
     try:
@@ -350,10 +350,11 @@ def transition_evidence(store, record, kind, *, strict=False):
             if (record["state"] != "LOCAL_RECOVERY_REQUIRED" or record["stage"] != "installing"
                     or record["request"]["action"] != "update"):
                 return None
-            original = transition_evidence(store, record, "diagnostic", strict=strict)
-            if original is None:
+            if diagnostic is None:
+                diagnostic = transition_evidence(store, record, "diagnostic", strict=strict)
+            if diagnostic is None:
                 return None
-            if original["step"] not in COORDINATOR_STEPS:
+            if diagnostic["step"] not in COORDINATOR_STEPS:
                 raise ValueError("Invalid maintenance recovery diagnostic")
         return value
     except FileNotFoundError:
@@ -608,7 +609,7 @@ class Maintenance:
         # lost on restart, the original fence can be retired again by ID.
         sync_dir(self.store)
 
-    def public_status(self, record):
+    def public_status(self, record, *, evidence=None):
         result = public(record)
         if record["state"] in {"SUCCEEDED", "BLOCKED", "LOCAL_RECOVERY_REQUIRED"} and __package__:
             from .resend import notification_status
@@ -617,8 +618,10 @@ class Maintenance:
                 result["notification"] = notice
         if record["state"] not in {"BLOCKED", "LOCAL_RECOVERY_REQUIRED", "ACCEPTED"}:
             return result
+        evidence = {} if evidence is None else evidence
         for kind in ("diagnostic", "recovery"):
-            value = transition_evidence(self.store, record, kind)
+            value = (evidence[kind] if kind in evidence else
+                     transition_evidence(self.store, record, kind, diagnostic=evidence.get("diagnostic")))
             if value is not None:
                 result[kind] = value
         return result
@@ -689,12 +692,14 @@ class Maintenance:
             self.outcome.unlink()
         else:
             self.publish_outcome(record, diagnostic)
-        return record
+        return staged
 
-    def reconciled_outcome(self, record):
-        result = {**self.public_status(record), "archived": False}
+    def reconciled_outcome(self, record, evidence):
+        result = {**self.public_status(record, evidence=evidence), "archived": False}
         if record["state"] == "LOCAL_RECOVERY_REQUIRED":
             # Confirmation establishes the failure, leaving recovery separate.
+            if result.get("diagnostic") is None:
+                raise RuntimeError("Maintenance outcome unconfirmed")
             if result.get("recovery", {}).get("state") == "LOCAL_READY":
                 del result["recovery"]
             result["outcome_confirmed"] = True
@@ -858,11 +863,17 @@ class Maintenance:
             staged = None if historical else self.staged_outcome(record)
             if staged is not None:
                 self.require_dispatch_slot()
-                record = self.confirm_outcome(record, staged)
-                return self.reconciled_outcome(record)
-            recovery = (transition_evidence(self.store, record, "recovery", strict=True)
-                        if record["state"] == "LOCAL_RECOVERY_REQUIRED" else None)
-            ready = recovery is not None and recovery["state"] == "LOCAL_READY"
+                record, diagnostic = self.confirm_outcome(record, staged)
+                return self.reconciled_outcome(record, {"diagnostic": diagnostic})
+            evidence = None
+            ready = False
+            if record["state"] == "LOCAL_RECOVERY_REQUIRED":
+                diagnostic = transition_evidence(self.store, record, "diagnostic", strict=True)
+                if diagnostic is None:
+                    raise RuntimeError("Maintenance outcome unconfirmed")
+                recovery = transition_evidence(self.store, record, "recovery", strict=True, diagnostic=diagnostic)
+                evidence = {"diagnostic": diagnostic, "recovery": recovery}
+                ready = recovery is not None and recovery["state"] == "LOCAL_READY"
             if record["state"] in TERMINAL or historical and ready:
                 if not historical and os.path.lexists(self.history_path(ident)):
                     self.require_dispatch_slot()
@@ -871,30 +882,28 @@ class Maintenance:
                 else:
                     # A previous process could have died after the rename or unlink.
                     sync_dir(self.store)
-                return {**self.public_status(record), "archived": historical}
+                return {**self.public_status(record, evidence=evidence), "archived": historical}
             if historical:
                 raise ValueError("Maintenance request is not active")
             self.require_dispatch_slot()
             if record["state"] == "ACCEPTED" and self.dispatch_failed(record):
                 diagnostic = {"step": "accepted", "code": "COMMAND_FAILED", "exit_code": None}
                 self.transition(record, "BLOCKED", "accepted", diagnostic)
+                evidence = {"diagnostic": diagnostic}
             elif ready:
-                self.verify_local_recovery(record)
+                self.verify_local_recovery(record, diagnostic)
                 sync_dir(self.store)  # Persist the prior transition evidence before retirement.
                 self.archive_active(record)
                 historical = True
             elif record["state"] == "LOCAL_RECOVERY_REQUIRED":
-                diagnostic = transition_evidence(self.store, record, "diagnostic", strict=True)
-                if diagnostic is None:
-                    raise RuntimeError("Maintenance outcome unconfirmed")
                 # Outcome publication synced both records before retirement.
                 # Confirm the directory again on retry; recovery still needs
                 # its own verified LOCAL_READY evidence before archival.
                 sync_dir(self.store)
-                return self.reconciled_outcome(record)
+                return self.reconciled_outcome(record, evidence)
             else:
                 raise RuntimeError("Maintenance outcome unconfirmed")
-            return {**self.public_status(record), "archived": historical}
+            return {**self.public_status(record, evidence=evidence), "archived": historical}
 
     def submit(self, action, expected, target, wheel, run_id, key, *, authorize, tui_after=None):
         req = request(action, expected, target, wheel, run_id, request_id(key))
@@ -1159,7 +1168,7 @@ class Maintenance:
             time.sleep(0.25)
         raise RuntimeError("Local readiness unconfirmed")
 
-    def verify_local_recovery(self, record):
+    def verify_local_recovery(self, record, diagnostic):
         from .maintenance_guard import require_no_installation, require_no_local_recovery
 
         def verify_installation():
@@ -1168,8 +1177,7 @@ class Maintenance:
             if receipt(self.venv) != record["previous"]:
                 raise RuntimeError("Restored receipt changed")
 
-        diagnostic = transition_evidence(self.store, record, "diagnostic")
-        if (diagnostic is None or diagnostic["step"] not in COORDINATOR_STEPS
+        if (diagnostic["step"] not in COORDINATOR_STEPS
                 or FLAGS[0] not in record["flags"] or self.checkout()[0] != record["request"]["target_sha"]):
             raise RuntimeError("Recovered installation does not match the request")
         private_dir(self.state)

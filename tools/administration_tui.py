@@ -1076,15 +1076,26 @@ class Administration:
                          or recovered or confirm_failure or previous.get("archive_pending")
                          or previous.get("outcome_pending"))):
                 ident = previous["id"]
-                title = "Confirmar resultado de mantenimiento" if confirm_failure else "Reconciliar solicitud local"
-                if self.ui.confirm(title, [
+                if self.ui.confirm("Reconciliar solicitud local", [
                         f'Solicitud {ident} · {previous["state"]}.',
-                        "Verificar la evidencia del mismo ID sin despachar otra actualización."]):
+                        "Confirmar el resultado y su diagnóstico, si la evidencia lo permite.",
+                        "Si aparece LOCAL_READY y supera las verificaciones locales, completar el archivo "
+                        "de la recuperación y levantar la barrera de mantenimiento.",
+                        "La reconciliación usa el mismo ID sin despachar otra actualización."]):
                     result = query("update-reconcile", ident)
-                    lines = (self.evidence(result) if result and result.get("id") == ident else
-                             ["La reconciliación sigue sin confirmar para " + ident + "."])
-                    if result and result.get("id") == ident and result.get("outcome_confirmed") is True:
-                        lines.insert(0, "Resultado y diagnóstico confirmados. La recuperación local sigue pendiente.")
+                    confirmed = result and result.get("id") == ident
+                    lines = self.evidence(result) if confirmed else []
+                    if confirmed and result.get("state") == "LOCAL_RECOVERY_REQUIRED":
+                        if (result.get("archived") is True and result.get("diagnostic")
+                                and result.get("recovery", {}).get("state") == "LOCAL_READY"):
+                            lines.insert(0, "Recuperación local verificada y archivada.")
+                        elif (result.get("outcome_confirmed") is True and result.get("archived") is False
+                              and result.get("diagnostic")):
+                            lines.insert(0, "Resultado y diagnóstico confirmados. La recuperación local sigue pendiente.")
+                        else:
+                            confirmed = False
+                    if not confirmed:
+                        lines.insert(0, "La reconciliación sigue sin confirmar para " + ident + ".")
                     self.ui.show("Actualización", lines)
                 return False
             if not previous or (previous["state"] not in ("NOT_FOUND", "SUCCEEDED", "BLOCKED") and not recovered):

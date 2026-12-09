@@ -1347,18 +1347,23 @@ class ContextualBridgeMenu(unittest.TestCase):
 
     def test_update_can_reconcile_without_requesting_another_update(self):
         ident = "b" * 64
+        diagnostic = {"step": "installer_regressions", "code": "COMMAND_FAILED", "exit_code": 49}
+        confirmation = {"state": "LOCAL_RECOVERY_REQUIRED", "id": ident, "archived": False,
+                        "outcome_confirmed": True}
+        recovery = {"state": "LOCAL_READY", "diagnostic": None}
         for state, evidence, result in (
                 ("ACCEPTED", {}, {"state": "BLOCKED", "id": ident, "archived": False}),
                 ("RUNNING", {}, {"state": "BLOCKED", "id": ident, "archived": False}),
                 ("RUNNING", {}, None),
                 ("BLOCKED", {"archive_pending": True}, {"state": "BLOCKED", "id": ident, "archived": True}),
                 ("LOCAL_RECOVERY_REQUIRED", {"outcome_pending": True},
-                 {"state": "LOCAL_RECOVERY_REQUIRED", "id": ident, "archived": False, "outcome_confirmed": True}),
-                ("LOCAL_RECOVERY_REQUIRED", {"diagnostic": {"step": "installer_regressions"}},
-                 {"state": "LOCAL_RECOVERY_REQUIRED", "id": ident, "archived": False, "outcome_confirmed": True}),
-                ("LOCAL_RECOVERY_REQUIRED", {"diagnostic": {"step": "installer_regressions"}}, None),
-                ("LOCAL_RECOVERY_REQUIRED", {"recovery": {"state": "LOCAL_READY"}},
-                 {"state": "LOCAL_RECOVERY_REQUIRED", "id": ident, "archived": True})):
+                 {**confirmation, "diagnostic": diagnostic}),
+                ("LOCAL_RECOVERY_REQUIRED", {"diagnostic": diagnostic}, {**confirmation, "diagnostic": diagnostic}),
+                ("LOCAL_RECOVERY_REQUIRED", {"diagnostic": diagnostic}, confirmation),
+                ("LOCAL_RECOVERY_REQUIRED", {"diagnostic": diagnostic}, None),
+                ("LOCAL_RECOVERY_REQUIRED", {"recovery": recovery},
+                 {"state": "LOCAL_RECOVERY_REQUIRED", "id": ident, "archived": True,
+                  "diagnostic": diagnostic, "recovery": recovery})):
             for consent in (True, False):
                 with self.subTest(state=state, consent=consent, result=result):
                     admin, ui = self.admin([], consent=consent)
@@ -1371,12 +1376,73 @@ class ContextualBridgeMenu(unittest.TestCase):
                     calls = [("update-status",)]
                     if consent:
                         calls.append(("update-reconcile", ident))
-                        if result is None:
+                        if result is None or result == confirmation:
                             self.assertIn("sigue sin confirmar para " + ident, str(ui.shown))
+                            self.assertNotIn("Resultado y diagnóstico confirmados", str(ui.shown))
                         elif result.get("outcome_confirmed"):
                             self.assertIn("Resultado y diagnóstico confirmados. La recuperación local sigue pendiente.",
                                           str(ui.shown))
+                        elif result.get("recovery") == recovery:
+                            self.assertIn("Recuperación local verificada y archivada.", str(ui.shown))
+                            self.assertNotIn("La recuperación local sigue pendiente", str(ui.shown))
                     self.assertEqual([call.args[2:] for call in native.call_args_list], calls)
+
+    def test_reconciliation_consent_covers_local_ready_arriving_during_dialog(self):
+        ident = "b" * 64
+        previous = {"state": "LOCAL_RECOVERY_REQUIRED", "id": ident, "archived": False,
+                    "diagnostic": {"step": "installer_regressions", "code": "COMMAND_FAILED", "exit_code": 49}}
+        for consent in (True, False):
+            with self.subTest(consent=consent):
+                admin, ui = self.admin([])
+                recovery = {}
+
+                def confirm(title, lines):
+                    self.assertEqual(title, "Reconciliar solicitud local")
+                    self.assertIn(ident, lines[0])
+                    description = " ".join(lines)
+                    self.assertIn("Confirmar el resultado y su diagnóstico", description)
+                    self.assertIn("LOCAL_READY y supera las verificaciones locales", description)
+                    self.assertIn("archivo de la recuperación y levantar la barrera de mantenimiento", description)
+                    recovery.update(state="LOCAL_READY", diagnostic=None)
+                    return consent
+
+                def native(_root, _instance, *args, python):
+                    if args == ("update-status",):
+                        self.assertFalse(recovery)
+                        return 0, previous
+                    self.assertEqual(args, ("update-reconcile", ident))
+                    self.assertEqual(recovery["state"], "LOCAL_READY")
+                    return 0, {**previous, "archived": True, "recovery": recovery}
+
+                with (patch.object(admin, "status", return_value=self.state()),
+                      patch.object(admin, "python", return_value="/fixture/venv/bin/python"),
+                      patch.object(ui, "confirm", side_effect=confirm) as dialog,
+                      patch.object(setup, "bridge_local", side_effect=native) as command):
+                    self.assertFalse(admin.update())
+                dialog.assert_called_once()
+                self.assertEqual(command.call_count, 2 if consent else 1)
+                if consent:
+                    self.assertIn("Recuperación local verificada y archivada.", ui.shown[0][1])
+                else:
+                    self.assertEqual(ui.shown, [])
+
+    def test_drive_disconnect_tui_reports_native_confirmation_only_after_success(self):
+        admin, ui = self.admin(["disconnect", "disconnect", "disconnect", "disconnect", "back"])
+        ui.command_result = ui.show
+        python = "/fixture/venv/bin/python"
+        with (patch.object(admin, "python", return_value=python),
+              patch.object(setup, "probe", side_effect=[(0, '{"configured":true}'),
+                                                       *[(0, '{"configured":false}')] * 4]),
+              patch.object(setup, "execute", side_effect=[1, 1, 4, 0]) as execute):
+            admin.api_provider("Google Drive")
+        self.assertEqual([call.args[0] for call in execute.call_args_list],
+                         [[python, "-I", "-m", "project_os_bridge.drive_setup", "disconnect"]] * 4)
+        self.assertEqual([lines[0] for _, lines in ui.shown], [
+            "Operación sin confirmar. Revisa el resultado nativo.",
+            "Operación sin confirmar. Revisa el resultado nativo.",
+            "Operación Drive en curso. No se confirmó el cambio de sesión.",
+            "Operación confirmada.",
+        ])
 
     def test_update_shows_recovery_without_confirmable_outcome(self):
         admin, ui = self.admin([])

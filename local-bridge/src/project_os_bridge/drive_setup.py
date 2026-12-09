@@ -265,7 +265,8 @@ def disconnect(path):
         if os.path.lexists(path):
             private_file(path)
             path.unlink()
-            sync_dir(path.parent)
+        # A prior unlink can be visible after a failed directory sync.
+        sync_dir(path.parent)
 
 
 def main():

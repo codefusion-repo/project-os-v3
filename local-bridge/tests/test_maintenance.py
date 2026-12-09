@@ -143,6 +143,21 @@ class MaintenanceTests(unittest.TestCase):
             yield failed
         self.assertEqual(len(failed), 1)
 
+    @contextmanager
+    def fail_diagnostic_read(self, target, *, after):
+        read_json = m.read_json
+        reads = []
+
+        def read(path, *args, **kwargs):
+            if path == target:
+                reads.append(path)
+                if len(reads) > after:
+                    raise OSError(errno.EIO, "fixture diagnostic read failure")
+            return read_json(path, *args, **kwargs)
+
+        with patch.object(m, "read_json", side_effect=read):
+            yield reads
+
     def test_admission_replay_conflict_and_revocation(self):
         self.assertEqual(self.service.status("unknown"), {"state": "NOT_FOUND"})
         self.assertEqual(self.admin_command("update-status"), {"state": "NOT_FOUND"})
@@ -1086,7 +1101,10 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(fresh.current(), stale)
             self.assertEqual(m.read_json(service.outcome), staged)
             m.save(service.active, prior)
-            result = self.admin_command("update-reconcile", ident, service=fresh)
+            diagnostic = fresh.store / (ident + ".diagnostic.json")
+            with self.fail_diagnostic_read(diagnostic, after=1) as reads:
+                result = self.admin_command("update-reconcile", ident, service=fresh)
+            self.assertEqual(reads, [diagnostic])
             self.assertEqual((result["id"], result["state"]), (ident, "BLOCKED"))
             self.assertEqual(result["diagnostic"], {"step": "quiescing", "code": "IO_ERROR", "exit_code": None})
             self.assertEqual(self.admin_command("update-reconcile", ident, service=fresh), result)
@@ -1148,6 +1166,11 @@ class MaintenanceTests(unittest.TestCase):
                 m.save(diagnostic, original)
             self.assertEqual(fresh.current(), visible)
             self.assertEqual(fresh.outcome.read_bytes(), saved)
+            with self.fail_diagnostic_read(diagnostic, after=0) as reads:
+                cmd("update-reconcile", ident, fails=True)
+            self.assertEqual(reads, [diagnostic])
+            self.assertEqual(fresh.current(), visible)
+            self.assertEqual(fresh.outcome.read_bytes(), saved)
             with (patch.object(fresh, "enabled", return_value=True),
                   patch.object(fresh, "launch") as launch,
                   patch.object(fresh, "verify_local_recovery") as verify):
@@ -1170,7 +1193,9 @@ class MaintenanceTests(unittest.TestCase):
                           patch.object(m, "save", side_effect=AssertionError("Projection was already visible"))):
                         cmd("update-reconcile", ident, fails=True)
                     self.assertFalse(fresh.outcome.exists())
-                result = cmd("update-reconcile", ident)
+                with self.fail_diagnostic_read(diagnostic, after=1) as reads:
+                    result = cmd("update-reconcile", ident)
+                self.assertEqual(reads, [diagnostic])
                 self.assertEqual((result["id"], result["state"], result["archived"]),
                                  (ident, "LOCAL_RECOVERY_REQUIRED", False))
                 expected_diagnostic = ({"step": "installer_regressions", "code": "COMMAND_FAILED", "exit_code": 49}
@@ -1178,7 +1203,12 @@ class MaintenanceTests(unittest.TestCase):
                 self.assertEqual(result["diagnostic"], expected_diagnostic)
                 self.assertIs(result["outcome_confirmed"], True)
                 self.assertNotIn("recovery", result)
-                self.assertEqual(cmd("update-reconcile", ident), result)
+                with self.fail_diagnostic_read(diagnostic, after=0) as reads:
+                    cmd("update-reconcile", ident, fails=True)
+                self.assertEqual(reads, [diagnostic])
+                with self.fail_diagnostic_read(diagnostic, after=1) as reads:
+                    self.assertEqual(cmd("update-reconcile", ident), result)
+                self.assertEqual(reads, [diagnostic])
                 self.assertNotIn("outcome_pending", cmd("update-status"))
                 if coordinator:
                     self.unit_state["LoadState"] = "loaded"
@@ -1473,14 +1503,25 @@ class MaintenanceTests(unittest.TestCase):
             self.assert_mcp_admission(fresh, ready=False, state="LOCAL_RECOVERY_REQUIRED",
                                       request_state="LOCAL_RECOVERY_REQUIRED")
 
-            resolved = command("update-reconcile", ident)
+            with self.fail_diagnostic_read(diagnostic, after=0) as reads:
+                command("update-reconcile", ident, fails=True)
+            self.assertEqual(reads, [diagnostic])
+            self.assertEqual(fresh.current(), active)
+            with self.fail_diagnostic_read(diagnostic, after=1) as reads:
+                resolved = command("update-reconcile", ident)
+            self.assertEqual(reads, [diagnostic])
             self.assertTrue(resolved["archived"])
             self.assertEqual(resolved["recovery"], durable["recovery"])
             self.assertEqual(resolved["diagnostic"], original["diagnostic"])
             self.assertEqual(m.read_json(history), active)
             self.assertIsNone(fresh.current())
             readiness.reset_mock()
-            self.assertEqual(command("update-reconcile", ident), resolved)
+            with self.fail_diagnostic_read(diagnostic, after=0) as reads:
+                command("update-reconcile", ident, fails=True)
+            self.assertEqual(reads, [diagnostic])
+            with self.fail_diagnostic_read(diagnostic, after=1) as reads:
+                self.assertEqual(command("update-reconcile", ident), resolved)
+            self.assertEqual(reads, [diagnostic])
             self.assertEqual(command("update-status", "--id", ident),
                              {key: value for key, value in resolved.items() if key != "archived"})
             m.save(diagnostic, {**original, "diagnostic": {
@@ -1677,7 +1718,8 @@ class MaintenanceTests(unittest.TestCase):
             self.assert_mcp_admission(fresh, ready=False, state="LOCAL_RECOVERY_REQUIRED",
                                       request_state="LOCAL_RECOVERY_REQUIRED")
             self.admin_command("update-reconcile", ident, service=fresh, fails=True)
-            verify.assert_called_once_with(fresh.current())
+            verify.assert_called_once_with(fresh.current(), {"step": "installer_regressions",
+                                                              "code": "COMMAND_FAILED", "exit_code": 49})
         self.assertFalse(history.exists())
         with patch.object(fresh, "checkout", return_value=(NEW, "main")), patch.object(fresh, "readiness"):
             recovered = fresh.reconcile_local(ident)

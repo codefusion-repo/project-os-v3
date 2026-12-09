@@ -1,5 +1,9 @@
 import base64
+from contextlib import redirect_stderr, redirect_stdout
+import errno
 import hashlib
+import io
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -93,6 +97,64 @@ class DriveSetupTests(unittest.TestCase):
             drive_setup.disconnect(path)
             self.assertFalse(path.exists())
             self.assertTrue((path.parent / ".setup.lock").is_file())
+
+    def test_disconnect_cli_confirms_only_after_directory_sync(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "drive/session.json"
+            sync_dir = drive_setup.sync_dir
+
+            def cli(exit_code):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with (patch.object(sys, "argv", ["drive_setup", "disconnect"]),
+                      redirect_stdout(stdout), redirect_stderr(stderr)):
+                    if exit_code:
+                        with self.assertRaises(SystemExit) as status:
+                            drive_setup.main()
+                        self.assertEqual(status.exception.code, exit_code)
+                        self.assertEqual(stdout.getvalue(), "")
+                        self.assertIn("DRIVE_SETUP_BUSY" if exit_code == 4 else "DRIVE_SESSION_UNAVAILABLE",
+                                      stderr.getvalue())
+                    else:
+                        drive_setup.main()
+                        self.assertEqual(stdout.getvalue().strip(), "DRIVE_OPERATION_CONFIRMED")
+
+            def fail_sync(directory):
+                self.assertEqual(directory, path.parent)
+                self.assertFalse(path.exists())
+                with self.assertRaises(drive_setup.DriveSetupBusy), drive_setup.setup_lock(path):
+                    self.fail("Directory sync must hold the setup lock")
+                raise OSError(errno.EIO, "fixture Drive directory sync failure")
+
+            with (patch.object(drive_setup, "credential_path", return_value=path),
+                  patch.object(sys.stdin, "isatty", return_value=True), patch.object(drive_setup.os, "umask"),
+                  patch.object(drive_setup, "sync_dir", side_effect=fail_sync) as sync,
+                  patch.object(drive_setup, "authorize") as authorize, patch.object(drive_setup, "verify") as verify):
+                cli(0)
+                self.assertFalse(path.parent.exists())
+                sync.assert_not_called()
+                path.parent.mkdir(mode=0o700)
+                path.touch(mode=0o600)
+                path.write_bytes(b'{"client_id":"synthetic"}')
+                config = path.with_name("client.json")
+                config.touch(mode=0o600)
+                config.write_bytes(b'{"installed":"synthetic"}')
+                with drive_setup.setup_lock(path):
+                    cli(4)
+                self.assertTrue(path.exists())
+                for _ in range(3):
+                    cli(1)
+                    self.assertFalse(path.exists())
+                self.assertEqual(sync.call_count, 3)
+                with drive_setup.setup_lock(path):
+                    cli(4)
+                self.assertEqual(sync.call_count, 3)
+                sync.side_effect = sync_dir
+                cli(0)
+                self.assertEqual(sync.call_count, 4)
+                self.assertFalse(path.exists())
+                self.assertEqual(config.read_bytes(), b'{"installed":"synthetic"}')
+                authorize.assert_not_called()
+                verify.assert_not_called()
 
     @unittest.skipUnless(Path("/").stat().st_uid == 0, "Requires native root-owned directory chain")
     def test_secure_import_normalizes_only_owned_regular_json(self):
