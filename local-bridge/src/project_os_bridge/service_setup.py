@@ -143,29 +143,41 @@ def renew_tls(directory):
         for name in TLS_FILES:
             private_bytes(directory / name, TLS_LIMIT)
     if not resuming or expired:
-        with tempfile.TemporaryDirectory(prefix=".tls-stage-", dir=directory) as folder:
-            stage = Path(folder)
+        stage = Path(tempfile.mkdtemp(prefix=".tls-stage-", dir=directory))
+        try:
             generate_tls(stage)
             validate_tls(stage)
             sync_dir(stage)
-            if expired:
-                exchange_tls_candidate(stage, pending)
-            else:
-                stage.rename(pending)
-            sync_dir(directory)
+        except BaseException:
+            shutil.rmtree(stage)
+            raise
+        if expired:
+            exchange_tls_candidate(stage, pending)
+        else:
+            stage.rename(pending)
+    # A visible guard may follow a rename whose sync failed. Confirm its
+    # link on every attempt before touching active files or an exchanged set.
+    sync_dir(directory)
+    if expired:
+        shutil.rmtree(stage)
     # The complete candidate stays intact until all replacements are durable.
     # A killed operator leaves this directory as a start fence and replay source.
-    with tempfile.TemporaryDirectory(prefix=".tls-stage-", dir=directory) as folder:
-        stage = Path(folder)
+    stage = Path(tempfile.mkdtemp(prefix=".tls-stage-", dir=directory))
+    try:
         for name in TLS_FILES:
             write_new(stage / name, private_bytes(pending / name, TLS_LIMIT))
             (stage / name).replace(directory / name)
         validate_tls(directory)
+        sync_dir(stage)
         sync_dir(directory)
-        # Both paths share the parent being synced. The staging directory is
-        # empty after publication and takes the candidate for scoped cleanup.
-        pending.replace(stage)
-        sync_dir(directory)
+    except BaseException:
+        shutil.rmtree(stage)
+        raise
+    # Keep the retired candidate intact until its rename is durable. After
+    # an interrupted sync, the guard may return under its original name.
+    pending.replace(stage)
+    sync_dir(directory)
+    shutil.rmtree(stage)
     return tls_status(directory)
 
 

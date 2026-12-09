@@ -222,7 +222,11 @@ def main():
             print(json.dumps(result, ensure_ascii=True))
             return
         if action == "update-reconcile":
-            print(json.dumps(maintenance.reconcile_local(args.id), ensure_ascii=True))
+            try:
+                result = maintenance.reconcile_local(args.id)
+            except ADMIN_ERRORS:
+                parser.exit(1, "MAINTENANCE_RECONCILIATION_UNCONFIRMED: check the request status and local evidence.\n")
+            print(json.dumps(result, ensure_ascii=True))
             return
         if action in ("tls-status", "renew-tls", "audit-status", "archive-audit"):
             from .local_recovery import archive_audit, audit_status, quiescent

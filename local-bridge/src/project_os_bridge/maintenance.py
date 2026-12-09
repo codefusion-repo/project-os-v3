@@ -161,15 +161,18 @@ def private_dir(path):
 def private_bytes(path, limit):
     private_dir(path.parent)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
+    try:
+        info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > limit):
             raise PermissionError("Unsafe maintenance file")
-        data = stream.read(limit + 1)
-        if len(data) > limit:
-            raise ValueError("Maintenance file too large")
-        return data
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(limit + 1)
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        raise ValueError("Maintenance file too large")
+    return data
 
 
 def marker_stamp(path, expected, *, stamp=None, replacement=None):
@@ -343,11 +346,15 @@ def transition_evidence(store, record, kind, *, strict=False):
         if any(evidence[key] != record[key] for key in fields):
             return None
         # A confirmed recovery must have the original failure on disk too.
-        if (kind == "recovery" and value["state"] == "LOCAL_READY"
-                and (record["state"] != "LOCAL_RECOVERY_REQUIRED" or record["stage"] != "installing"
-                     or record["request"]["action"] != "update"
-                     or transition_evidence(store, record, "diagnostic") is None)):
-            return None
+        if kind == "recovery" and value["state"] == "LOCAL_READY":
+            if (record["state"] != "LOCAL_RECOVERY_REQUIRED" or record["stage"] != "installing"
+                    or record["request"]["action"] != "update"):
+                return None
+            original = transition_evidence(store, record, "diagnostic", strict=strict)
+            if original is None:
+                return None
+            if original["step"] not in COORDINATOR_STEPS:
+                raise ValueError("Invalid maintenance recovery diagnostic")
         return value
     except FileNotFoundError:
         pass
@@ -684,6 +691,15 @@ class Maintenance:
             self.publish_outcome(record, diagnostic)
         return record
 
+    def reconciled_outcome(self, record):
+        result = {**self.public_status(record), "archived": False}
+        if record["state"] == "LOCAL_RECOVERY_REQUIRED":
+            # Confirmation establishes the failure, leaving recovery separate.
+            if result.get("recovery", {}).get("state") == "LOCAL_READY":
+                del result["recovery"]
+            result["outcome_confirmed"] = True
+        return result
+
     def transition(self, record, state, stage, diagnostic=None, *, flags=None):
         # The caller holds the maintenance lock across comparison and publication.
         updated = validate_record({**record, "state": state, "stage": stage,
@@ -843,8 +859,10 @@ class Maintenance:
             if staged is not None:
                 self.require_dispatch_slot()
                 record = self.confirm_outcome(record, staged)
-                return {**self.public_status(record), "archived": False}
-            ready = (transition_evidence(self.store, record, "recovery") or {}).get("state") == "LOCAL_READY"
+                return self.reconciled_outcome(record)
+            recovery = (transition_evidence(self.store, record, "recovery", strict=True)
+                        if record["state"] == "LOCAL_RECOVERY_REQUIRED" else None)
+            ready = recovery is not None and recovery["state"] == "LOCAL_READY"
             if record["state"] in TERMINAL or historical and ready:
                 if not historical and os.path.lexists(self.history_path(ident)):
                     self.require_dispatch_slot()
@@ -867,15 +885,13 @@ class Maintenance:
                 historical = True
             elif record["state"] == "LOCAL_RECOVERY_REQUIRED":
                 diagnostic = transition_evidence(self.store, record, "diagnostic", strict=True)
-                if diagnostic is None or (record["request"]["action"] == "update"
-                                          and record["stage"] == "installing"
-                                          and diagnostic["step"] in COORDINATOR_STEPS):
-                    # Without the preparation, a coordinator failure could
-                    # also be an interrupted restore with no LOCAL_READY.
+                if diagnostic is None:
                     raise RuntimeError("Maintenance outcome unconfirmed")
-                # A retry after retirement can observe the persisted failure.
-                # The active record still fences admission until LOCAL_READY.
+                # Outcome publication synced both records before retirement.
+                # Confirm the directory again on retry; recovery still needs
+                # its own verified LOCAL_READY evidence before archival.
                 sync_dir(self.store)
+                return self.reconciled_outcome(record)
             else:
                 raise RuntimeError("Maintenance outcome unconfirmed")
             return {**self.public_status(record), "archived": historical}

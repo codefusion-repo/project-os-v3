@@ -1353,7 +1353,10 @@ class ContextualBridgeMenu(unittest.TestCase):
                 ("RUNNING", {}, None),
                 ("BLOCKED", {"archive_pending": True}, {"state": "BLOCKED", "id": ident, "archived": True}),
                 ("LOCAL_RECOVERY_REQUIRED", {"outcome_pending": True},
-                 {"state": "LOCAL_RECOVERY_REQUIRED", "id": ident, "archived": False}),
+                 {"state": "LOCAL_RECOVERY_REQUIRED", "id": ident, "archived": False, "outcome_confirmed": True}),
+                ("LOCAL_RECOVERY_REQUIRED", {"diagnostic": {"step": "installer_regressions"}},
+                 {"state": "LOCAL_RECOVERY_REQUIRED", "id": ident, "archived": False, "outcome_confirmed": True}),
+                ("LOCAL_RECOVERY_REQUIRED", {"diagnostic": {"step": "installer_regressions"}}, None),
                 ("LOCAL_RECOVERY_REQUIRED", {"recovery": {"state": "LOCAL_READY"}},
                  {"state": "LOCAL_RECOVERY_REQUIRED", "id": ident, "archived": True})):
             for consent in (True, False):
@@ -1370,6 +1373,9 @@ class ContextualBridgeMenu(unittest.TestCase):
                         calls.append(("update-reconcile", ident))
                         if result is None:
                             self.assertIn("sigue sin confirmar para " + ident, str(ui.shown))
+                        elif result.get("outcome_confirmed"):
+                            self.assertIn("Resultado y diagnóstico confirmados. La recuperación local sigue pendiente.",
+                                          str(ui.shown))
                     self.assertEqual([call.args[2:] for call in native.call_args_list], calls)
 
     def test_update_shows_recovery_without_confirmable_outcome(self):

@@ -1067,18 +1067,24 @@ class Administration:
                 return value if rc == 0 else None
 
             previous = query("update-status")
-            recovered = (previous and previous["state"] == "LOCAL_RECOVERY_REQUIRED"
-                         and previous.get("recovery", {}).get("state") == "LOCAL_READY")
+            recovery_required = previous and previous["state"] == "LOCAL_RECOVERY_REQUIRED"
+            recovered = recovery_required and previous.get("recovery", {}).get("state") == "LOCAL_READY"
+            confirm_failure = (recovery_required and not recovered
+                               and (previous.get("outcome_pending") or previous.get("diagnostic")))
             if (previous and previous.get("archived") is False
                     and (previous["state"] in ("ACCEPTED", "RUNNING")
-                         or recovered or previous.get("archive_pending") or previous.get("outcome_pending"))):
+                         or recovered or confirm_failure or previous.get("archive_pending")
+                         or previous.get("outcome_pending"))):
                 ident = previous["id"]
-                if self.ui.confirm("Reconciliar solicitud local", [
+                title = "Confirmar resultado de mantenimiento" if confirm_failure else "Reconciliar solicitud local"
+                if self.ui.confirm(title, [
                         f'Solicitud {ident} · {previous["state"]}.',
                         "Verificar la evidencia del mismo ID sin despachar otra actualización."]):
                     result = query("update-reconcile", ident)
                     lines = (self.evidence(result) if result and result.get("id") == ident else
                              ["La reconciliación sigue sin confirmar para " + ident + "."])
+                    if result and result.get("id") == ident and result.get("outcome_confirmed") is True:
+                        lines.insert(0, "Resultado y diagnóstico confirmados. La recuperación local sigue pendiente.")
                     self.ui.show("Actualización", lines)
                 return False
             if not previous or (previous["state"] not in ("NOT_FOUND", "SUCCEEDED", "BLOCKED") and not recovered):

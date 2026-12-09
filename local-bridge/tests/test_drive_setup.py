@@ -21,14 +21,15 @@ class DriveSetupTests(unittest.TestCase):
             with (patch.object(drive_setup, "secure_import", return_value=candidate) as import_client,
                   patch.object(drive_setup, "authorize", return_value=candidate) as authorize,
                   patch.object(drive_setup, "verify") as verify):
-                for mode, raw in ((0o644, b"original"), (0o600, b"x" * 16385)):
+                for mode, raw in ((0o644, b"original"), (0o200, b"write-only"), (0o600, b"x" * 16385)):
                     with self.subTest(mode=mode, size=len(raw)):
                         path.write_bytes(raw)
                         path.chmod(mode)
                         with self.assertRaises(PermissionError):
                             drive_setup.configure(path, client_path)
-                        self.assertEqual(path.read_bytes(), raw)
                         self.assertEqual(path.stat().st_mode & 0o777, mode)
+                        path.chmod(0o600)
+                        self.assertEqual(path.read_bytes(), raw)
                 path.unlink()
                 for target in (path.with_name("missing.json"), path.parent):
                     path.symlink_to(target)
@@ -49,6 +50,9 @@ class DriveSetupTests(unittest.TestCase):
                 import_client.assert_called_once_with(client_path)
                 authorize.assert_called_once()
                 verify.assert_called_once()
+                self.assertEqual(drive_setup.read_json(path), candidate)
+                path.write_bytes(b"not JSON")
+                drive_setup.configure(path, client_path)
                 self.assertEqual(drive_setup.read_json(path), candidate)
 
                 def destination_changes(_client):

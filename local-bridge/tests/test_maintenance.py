@@ -80,10 +80,12 @@ class MaintenanceTests(unittest.TestCase):
               patch.object(admin, "Maintenance", return_value=service or self.service),
               redirect_stdout(output)):
             if fails:
-                with self.assertRaises(SystemExit) as error, patch.object(sys, "stderr", io.StringIO()):
+                with self.assertRaises(SystemExit) as error, patch.object(sys, "stderr", io.StringIO()) as stderr:
                     admin.main()
                 self.assertEqual(error.exception.code, 1)
                 self.assertEqual(output.getvalue(), "")
+                if args[0] == "update-reconcile":
+                    self.assertIn("MAINTENANCE_RECONCILIATION_UNCONFIRMED", stderr.getvalue())
                 return None
             admin.main()
         return json.loads(output.getvalue())
@@ -1094,13 +1096,15 @@ class MaintenanceTests(unittest.TestCase):
 
         self.run_fixture(exercise=exercise)
 
-    def check_stopped_outcome_confirmation(self, point):
+    def check_outcome_confirmation(self, point, *, coordinator=False):
         def exercise(ident, events):
             service = self.service
             sender = Mock()
             service.notification_sender = sender
-            with (self.fail_save(service.active, "dir_sync", match=lambda data:
-                                 data["state"] == "RUNNING" and data["stage"] == "stopped"),
+            earlier_failure = (nullcontext() if coordinator else
+                               self.fail_save(service.active, "dir_sync", match=lambda data:
+                                              data["state"] == "RUNNING" and data["stage"] == "stopped"))
+            with (earlier_failure,
                   self.fail_save(service.active, point, match=lambda data:
                                  data["state"] == "LOCAL_RECOVERY_REQUIRED"), self.assertRaises(OSError)):
                 service.run(ident)
@@ -1109,13 +1113,15 @@ class MaintenanceTests(unittest.TestCase):
             staged = m.read_json(fresh.outcome)
             visible = staged["record"] if point == "dir_sync" else staged["before"]
             self.assertEqual(fresh.current(), visible)
-            self.assertEqual(events, ["stop"])
+            expected_events = ["stop", "fast-forward", "fence", "upgrade"] if coordinator else ["stop"]
+            self.assertEqual(events, expected_events)
             sender.assert_called_once_with(fresh.state, visible)
             saved = fresh.outcome.read_bytes()
             diagnostic = fresh.store / (ident + ".diagnostic.json")
             original = m.read_json(diagnostic)
             with patch.object(m, "sync_dir") as sync:
                 self.assertTrue(cmd("update-status")["outcome_pending"])
+                self.assertNotIn("outcome_confirmed", cmd("update-status", "--id", ident))
                 sync.assert_not_called()
             self.assertEqual(fresh.outcome.read_bytes(), saved)
             self.assertEqual(fresh.current(), visible)
@@ -1159,7 +1165,7 @@ class MaintenanceTests(unittest.TestCase):
                     if path == fresh.outcome:
                         raise error
 
-                if point == "dir_sync":
+                if point == "dir_sync" and not coordinator:
                     with (patch.object(Path, "unlink", fail_after_cleanup),
                           patch.object(m, "save", side_effect=AssertionError("Projection was already visible"))):
                         cmd("update-reconcile", ident, fails=True)
@@ -1167,10 +1173,42 @@ class MaintenanceTests(unittest.TestCase):
                 result = cmd("update-reconcile", ident)
                 self.assertEqual((result["id"], result["state"], result["archived"]),
                                  (ident, "LOCAL_RECOVERY_REQUIRED", False))
-                self.assertEqual(result["diagnostic"], {"step": "stopped", "code": "IO_ERROR", "exit_code": None})
+                expected_diagnostic = ({"step": "installer_regressions", "code": "COMMAND_FAILED", "exit_code": 49}
+                                       if coordinator else {"step": "stopped", "code": "IO_ERROR", "exit_code": None})
+                self.assertEqual(result["diagnostic"], expected_diagnostic)
+                self.assertIs(result["outcome_confirmed"], True)
                 self.assertNotIn("recovery", result)
                 self.assertEqual(cmd("update-reconcile", ident), result)
                 self.assertNotIn("outcome_pending", cmd("update-status"))
+                if coordinator:
+                    self.unit_state["LoadState"] = "loaded"
+                    cmd("update-reconcile", ident, fails=True)
+                    self.unit_state["LoadState"] = "not-found"
+                    diagnostic.unlink()
+                    cmd("update-reconcile", ident, fails=True)
+                    m.save(diagnostic, {**original, "updated_at": staged["before"]["updated_at"]})
+                    cmd("update-reconcile", ident, fails=True)
+                    m.save(diagnostic, original)
+                    # A restart may restore the preparation name if its unlink
+                    # was lost. A failed retirement must leave the same result.
+                    m.save(fresh.outcome, staged)
+
+                    def fail_before_cleanup(path, *args, **kwargs):
+                        if path == fresh.outcome:
+                            raise error
+                        unlink(path, *args, **kwargs)
+
+                    with patch.object(Path, "unlink", fail_before_cleanup):
+                        cmd("update-reconcile", ident, fails=True)
+                        cmd("update-reconcile", ident, fails=True)
+                    self.assertEqual(fresh.outcome.read_bytes(), saved)
+                    with patch.object(Path, "unlink", fail_after_cleanup):
+                        cmd("update-reconcile", ident, fails=True)
+                    self.assertFalse(fresh.outcome.exists())
+                    restarted = m.Maintenance(self.root, self.kit)
+                    with patch.object(m, "sync_dir", side_effect=error):
+                        self.admin_command("update-reconcile", ident, service=restarted, fails=True)
+                    self.assertEqual(self.admin_command("update-reconcile", ident, service=restarted), result)
                 self.assert_mcp_admission(fresh, ready=False, state=result["state"], request_state=result["state"])
                 launch.assert_not_called()
                 verify.assert_not_called()
@@ -1182,17 +1220,24 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual([(row["job_id"], row["state"]) for row in rows], [(ident, result["state"])])
             self.assertEqual(m.receipt(fresh.venv), PREVIOUS)
             self.assertEqual((fresh.state / m.FLAGS[0]).read_bytes(), ("maintenance:" + ident + "\n").encode())
-            self.assertEqual(events, ["stop"])
+            self.assertEqual(events, expected_events)
             sender.assert_called_once()
             self.launch.assert_called_once()
 
-        self.run_fixture(exercise=exercise)
+        self.run_fixture(fail="upgrade" if coordinator else None,
+                         recovery="ready" if coordinator else None, exercise=exercise)
 
     def test_double_eio_confirms_exact_stopped_outcome_already_visible(self):
-        self.check_stopped_outcome_confirmation("dir_sync")
+        self.check_outcome_confirmation("dir_sync")
 
     def test_double_eio_confirms_stopped_outcome_from_exact_predecessor(self):
-        self.check_stopped_outcome_confirmation("replace")
+        self.check_outcome_confirmation("replace")
+
+    def test_coordinator_outcome_confirmation_retries_visible_projection(self):
+        self.check_outcome_confirmation("dir_sync", coordinator=True)
+
+    def test_coordinator_outcome_confirmation_retries_exact_predecessor(self):
+        self.check_outcome_confirmation("replace", coordinator=True)
 
     def test_initial_runner_failure_without_staged_outcome_keeps_acceptance_uncertain(self):
         def exercise(ident, events):
@@ -1367,8 +1412,20 @@ class MaintenanceTests(unittest.TestCase):
                     status = command("update-status")
                     self.assertFalse(status["archived"])
                     self.assertNotEqual(status.get("recovery", {}).get("state"), "LOCAL_READY")
-                    command("update-reconcile", ident, fails=True)
+                    # The failure is durable, but this evidence cannot resolve
+                    # the interrupted recovery or retire its admission fence.
+                    pending = command("update-reconcile", ident)
+                    self.assertIs(pending["outcome_confirmed"], True)
+                    self.assertEqual((pending["id"], pending["state"], pending["archived"]),
+                                     (ident, "LOCAL_RECOVERY_REQUIRED", False))
+                    self.assertEqual(pending["diagnostic"], original["diagnostic"])
+                    self.assertNotEqual(pending.get("recovery", {}).get("state"), "LOCAL_READY")
                     self.assertEqual(fresh.current(), active)
+                    self.assertFalse(history.exists())
+                    self.assert_mcp_admission(fresh, ready=False, state="LOCAL_RECOVERY_REQUIRED",
+                                              request_state="LOCAL_RECOVERY_REQUIRED")
+            checkout.assert_not_called()
+            readiness.assert_not_called()
             m.save(recovery, durable)
             diagnostic.unlink()
             command("update-reconcile", ident, fails=True)
@@ -1426,6 +1483,12 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(command("update-reconcile", ident), resolved)
             self.assertEqual(command("update-status", "--id", ident),
                              {key: value for key, value in resolved.items() if key != "archived"})
+            m.save(diagnostic, {**original, "diagnostic": {
+                "step": "lifecycle", "code": "CHECK_FAILED", "exit_code": None}})
+            self.assertNotIn("recovery", command("update-status", "--id", ident))
+            command("update-reconcile", ident, fails=True)
+            self.assertEqual(m.read_json(history), active)
+            m.save(diagnostic, original)
             readiness.assert_not_called()
             launch.assert_not_called()
             recover.assert_not_called()

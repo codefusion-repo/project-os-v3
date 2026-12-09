@@ -18,8 +18,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import httpx
 
 from .drive_delivery import SCOPE, TOKEN, DrivePublisher, DriveDeliveryError
-from .maintenance import private_bytes, unique
-from .maintenance import save, sync_dir
+from .maintenance import private_bytes, save, sync_dir, unique
 from .workos_auth import private_directory, private_file
 
 AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -242,8 +241,8 @@ def setup_lock(path):
 def configure(path, client_path=None):
     with setup_lock(path):
         if client_path is not None:
-            if os.path.lexists(path) and private_file(path).st_size > 16384:
-                raise PermissionError("DRIVE_SESSION_TOO_LARGE")
+            if os.path.lexists(path):
+                private_bytes(path, 16384)
             try:
                 client = secure_import(client_path)
             except (OSError, ValueError, TypeError):

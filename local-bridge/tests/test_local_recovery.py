@@ -144,6 +144,24 @@ class LocalRecoveryTests(unittest.TestCase):
             tls.renew_tls(self.service)
         self.assertEqual((pending / ca.name).read_bytes(), expired_ca)
         self.assertEqual(ca.read_bytes(), expired_ca)
+
+        sync_dir = tls.sync_dir
+
+        def fail_parent_sync(path):
+            if path == self.service:
+                raise OSError(errno.EIO, "fixture exchange parent sync")
+            sync_dir(path)
+
+        active = {name: (self.service / name).read_bytes() for name in tls.TLS_FILES}
+        expired_inode = pending.stat().st_ino
+        with (recovery.quiescent(self.maintenance), patch.object(tls, "sync_dir", fail_parent_sync),
+              self.assertRaises(OSError)):
+            tls.renew_tls(self.service)
+        # An unsynced exchange can return the original guard after restart.
+        retired, = (path for path in self.service.glob(".tls-stage-*") if path.stat().st_ino == expired_inode)
+        self.assertEqual((retired / ca.name).read_bytes(), expired_ca)
+        self.assertEqual({name: (self.service / name).read_bytes() for name in tls.TLS_FILES}, active)
+        tls.exchange_tls_candidate(retired, pending)
         self.killed_during("exchange_tls_candidate", lambda _src, dst: dst == pending,
                            tls.renew_tls, self.service, owner=tls)
         tls.validate_tls(pending)
@@ -165,6 +183,82 @@ class LocalRecoveryTests(unittest.TestCase):
         self.assertFalse(status["renewal_pending"])
         require_no_local_recovery(self.root)
         tls.validate_tls(self.service)
+
+    def test_tls_retries_same_candidate_until_guard_and_active_set_are_durable(self):
+        tls.generate_tls(self.service)
+        pending = self.service / tls.TLS_RENEWAL
+
+        def pem_set(directory):
+            return {name: (directory / name).read_bytes() for name in tls.TLS_FILES}
+
+        old = pem_set(self.service)
+        sync_dir = tls.sync_dir
+        error = OSError(errno.EIO, "fixture TLS parent sync")
+
+        def fail_parent_sync(path):
+            if path == self.service:
+                raise error
+            sync_dir(path)
+
+        with (recovery.quiescent(self.maintenance), patch.object(os, "fsync", side_effect=error),
+              self.assertRaises(OSError)):
+            tls.renew_tls(self.service)
+        self.assertFalse(pending.exists())
+        self.assertEqual(pem_set(self.service), old)
+
+        with (recovery.quiescent(self.maintenance), patch.object(Path, "rename", side_effect=error),
+              self.assertRaises(OSError)):
+            tls.renew_tls(self.service)
+        self.assertFalse(pending.exists())
+        self.assertEqual(pem_set(self.service), old)
+        with (recovery.quiescent(self.maintenance), patch.object(tls, "sync_dir", fail_parent_sync),
+              patch.object(tls, "generate_tls", wraps=tls.generate_tls) as generate):
+            with self.assertRaises(OSError):
+                tls.renew_tls(self.service)
+            candidate = pem_set(pending)
+            candidate_inode = pending.stat().st_ino
+            for _ in range(2):
+                self.assertEqual(pem_set(self.service), old)
+                with self.assertRaises(OSError):
+                    tls.renew_tls(self.service)
+                self.assertEqual(pem_set(pending), candidate)
+                self.assertEqual(pending.stat().st_ino, candidate_inode)
+            generate.assert_called_once()
+        self.assertEqual(pem_set(self.service), old)
+
+        def fail_active_sync(path):
+            if path == self.service and pem_set(self.service) == candidate:
+                raise error
+            sync_dir(path)
+
+        with (recovery.quiescent(self.maintenance), patch.object(tls, "sync_dir", fail_active_sync),
+              self.assertRaises(OSError)):
+            tls.renew_tls(self.service)
+        self.assertEqual(pem_set(self.service), candidate)
+        self.assertEqual(pem_set(pending), candidate)
+        with self.assertRaises(RuntimeError):
+            require_no_local_recovery(self.root)
+
+        def fail_retirement_sync(path):
+            if path == self.service and not pending.exists():
+                raise error
+            sync_dir(path)
+
+        with (recovery.quiescent(self.maintenance), patch.object(tls, "sync_dir", fail_retirement_sync),
+              self.assertRaises(OSError)):
+            tls.renew_tls(self.service)
+        self.assertFalse(pending.exists())
+        retired, = (path for path in self.service.glob(".tls-stage-*") if path.stat().st_ino == candidate_inode)
+        self.assertEqual(pem_set(retired), candidate)
+        self.assertEqual(pem_set(self.service), candidate)
+        tls.validate_tls(self.service)
+        retired.rename(pending)  # Model restart restoring the unsynced guard name.
+        with (recovery.quiescent(self.maintenance),
+              patch.object(tls, "generate_tls", side_effect=AssertionError("Must reuse the valid candidate"))):
+            status = tls.renew_tls(self.service)
+        self.assertFalse(status["renewal_pending"])
+        self.assertEqual(pem_set(self.service), candidate)
+        require_no_local_recovery(self.root)
 
     def test_expired_pending_candidate_with_wrong_key_preserves_fence_and_bytes(self):
         tls.generate_tls(self.service)
