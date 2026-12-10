@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unicodedata
 import urllib.request
@@ -305,8 +306,7 @@ NATIVE = {
                  "package": "firebase-tools@15.38.1", "node_min": 20},
     "AWS CLI v2": {"tool": "aws",
                    "verify": ("aws", "sts", "get-caller-identity", "--profile", "default", "--output", "json")},
-    "OCI CLI": {"tool": "oci", "login": ("oci", "setup", "config"),
-                "verify": ("oci", "os", "ns", "get", "--profile", "DEFAULT", "--auth", "api_key")},
+    "OCI CLI": {"tool": "oci", "login": ("oci", "setup", "config")},
     "Google Cloud CLI": {"tool": "gcloud", "login": ("gcloud", "auth", "login", "--force")},
     "Infisical": {"tool": "infisical", "verify": ("infisical", "login", "status"),
                   "login": ("infisical", "login"), "logout": ("infisical", "logout"),
@@ -1427,7 +1427,45 @@ def oci_profiles_unchanged(original, candidate):
     return all(candidate[section] == original[section] for section in original.sections())
 
 
-def configure_oci(provider, ui, launch, *, edit, cwd=None):
+@contextmanager
+def preserve_oci_terminal():
+    with open("/dev/tty", "rb", buffering=0) as terminal:
+        attributes = termios.tcgetattr(terminal)
+        try:
+            yield
+        finally:
+            termios.tcsetattr(terminal, termios.TCSANOW, attributes)
+
+
+def oci_namespace(path, ui, *, cwd, run, interactive):
+    # OCI 3.97.1 accepts /dev/null as an explicit empty RC. Without a
+    # compartment override GetNamespace uses the tenancy of the signing user.
+    args = ["oci", "os", "ns", "get", "--config-file", str(path), "--profile", "DEFAULT", "--auth", "api_key",
+            "--cli-rc-file", os.devnull, "--output", "json", "--query", "{data: data}"]
+    try:
+        with preserve_oci_terminal() if interactive and run is None else nullcontext():
+            if interactive:
+                ui.show("OCI CLI", [
+                    "OCI consultará el namespace de DEFAULT. Si la clave está cifrada, OCI pedirá su frase en la terminal."])
+            # getpass uses /dev/tty. A detached process with closed stdin cannot accept a phrase.
+            code, output, reason = cloud_probe(args, run=run, cwd=cwd, timeout=120 if interactive else 20,
+                                               detach=not interactive)
+    except (OSError, termios.error):
+        return None, "terminal interactiva no disponible o sin estado confirmado", "interaction_required"
+    if code:
+        state = ("interaction_required" if not interactive and reason.startswith("se requiere el prompt nativo")
+                 else "unconfirmed")
+        return None, reason, state
+    try:
+        namespace = json.loads(output)["data"]
+    except (ValueError, TypeError, KeyError):
+        namespace = None
+    if isinstance(namespace, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", namespace):
+        return namespace, None, "verified"
+    return None, "respuesta sin namespace confirmado", "unconfirmed"
+
+
+def configure_oci(provider, ui, launch, *, edit, cwd=None, run=None):
     path = Path.home() / ".oci/config"
     if not owned_directory(path.parent, create=True) or any(os.path.lexists(p / ".git") for p in path.parents):
         raise PermissionError("Unsafe OCI configuration directory")
@@ -1455,9 +1493,10 @@ def configure_oci(provider, ui, launch, *, edit, cwd=None):
             key = Path(staged["DEFAULT"]["key_file"])
             if not key.is_absolute() or Path(folder) in key.resolve(strict=True).parents:
                 return None
-            if not cloud_launch([*provider["verify"], "--config-file", str(candidate)], ui, "OCI CLI",
-                                "Consulta del namespace candidato", "Comprueba la clave API registrada y la región.",
-                                cwd=cwd, launch=launch):
+            namespace, reason, _ = oci_namespace(candidate, ui, cwd=cwd, run=run, interactive=True)
+            if not namespace:
+                ui.show("OCI CLI", [f"Consulta del namespace candidato: {reason}.",
+                                    "Comprueba la clave API registrada y la región."])
                 return False
             if not native_ini_unchanged({path: before}):
                 ui.show("OCI CLI", ["La configuración cambió durante el asistente. Revisa DEFAULT antes de reintentar."])
@@ -1475,9 +1514,46 @@ def configure_oci(provider, ui, launch, *, edit, cwd=None):
 
 
 AWS_KEY_FIELDS = ("aws_access_key_id", "aws_secret_access_key", "aws_session_token", "aws_security_token")
-AWS_SSO_FIELDS = {"sso_session", "sso_start_url", "sso_region", "sso_account_id", "sso_role_name"}
+AWS_SSO_PORTAL_FIELDS = {"sso_start_url", "sso_region"}
+AWS_SSO_ROLE_FIELDS = {"sso_account_id", "sso_role_name"}
+AWS_SSO_FIELDS = {"sso_session"} | AWS_SSO_PORTAL_FIELDS | AWS_SSO_ROLE_FIELDS
 AWS_OTHER_AUTH = {"credential_process", "role_arn", "web_identity_token_file", "login_session",
                   "credential_source", "source_profile"}
+AWS_AUTH_FIELDS = AWS_SSO_FIELDS | AWS_OTHER_AUTH | set(AWS_KEY_FIELDS)
+
+
+def parse_aws_ini(content):
+    # Botocore's RawConfigParser inherits [DEFAULT] into each explicit section.
+    return parse_native_ini(content, default_section=configparser.DEFAULTSECT)
+
+
+def aws_section_name(header, prefix):
+    # Botocore uses shlex for native profile and SSO session headers.
+    if header.startswith(prefix):
+        try:
+            parts = shlex.split(header)
+        except ValueError:
+            return None
+        if len(parts) == 2:
+            return parts[1]
+    return None
+
+
+def aws_sso_complete(config, settings):
+    if not all(settings.get(key) for key in AWS_SSO_ROLE_FIELDS):
+        return False
+    if "sso_session" not in settings:
+        return all(settings.get(key) for key in AWS_SSO_PORTAL_FIELDS)
+    reference = settings["sso_session"]
+    if not reference:
+        return False
+    sessions = [config[header] for header in config.sections()
+                if aws_section_name(header, "sso-session") == reference]
+    if len(sessions) != 1:
+        return False
+    session = sessions[0]
+    return (all(session.get(key) for key in AWS_SSO_PORTAL_FIELDS) and
+            all(settings.get(key, value) == value for key, value in session.items()))
 
 
 def aws_default_method(config, credentials):
@@ -1485,25 +1561,22 @@ def aws_default_method(config, credentials):
     stored = credentials["default"] if credentials.has_section("default") else {}
     keys_in_config = bool(set(AWS_KEY_FIELDS).intersection(settings))
     keys_in_credentials = bool(set(AWS_KEY_FIELDS).intersection(stored))
-    # Mixed methods may override or fall back to each other. Do not remove part of one.
-    if (aws_default_alias(config) or AWS_OTHER_AUTH.intersection(settings.keys() | stored.keys())
+    # Removing an override or adding a default section can expose inherited auth.
+    if (AWS_AUTH_FIELDS.intersection(config.defaults().keys() | credentials.defaults().keys())
+            or any(aws_section_name(header, "profile") == "default" for header in config.sections())
+            or AWS_OTHER_AUTH.intersection(settings.keys() | stored.keys())
             or AWS_SSO_FIELDS.intersection(stored) or (keys_in_config and keys_in_credentials)):
         return "unmanaged"
     if AWS_SSO_FIELDS.intersection(settings):
-        return "sso" if (not keys_in_config and not keys_in_credentials and
-                         (settings.get("sso_session") or settings.get("sso_start_url"))) else "unmanaged"
+        if keys_in_config or keys_in_credentials:
+            return "unmanaged"
+        return "sso" if aws_sso_complete(config, {**settings, **stored}) else "unmanaged"
     if keys_in_config or keys_in_credentials:
         source = settings if keys_in_config else stored
         if all(source.get(key) for key in AWS_KEY_FIELDS[:2]):
             return "config" if keys_in_config else "credentials"
         return "incomplete_credentials" if keys_in_credentials else "unmanaged"
     return "none"
-
-
-def aws_default_alias(config):
-    # Botocore also parses profile sections via shlex, including quoted names.
-    return any(re.fullmatch(r"profile\s+(?:default|'default'|\"default\")\s*", name)
-               for name in config.sections())
 
 
 def aws_files(directory):
@@ -1524,8 +1597,12 @@ def configure_aws(ui, launch, *, cwd=None):
     config_path = directory / "config"
     path = directory / "credentials"
     snapshots = aws_files(directory)
-    config, credentials = (parse_native_ini(content) for content in snapshots.values())
+    config, credentials = (parse_aws_ini(content) for content in snapshots.values())
     source = aws_default_method(config, credentials)
+    if source == "unmanaged":
+        ui.show("AWS CLI v2", [
+            "Método de default heredado, mixto, incompleto o no gestionado. Revisa los archivos nativos de AWS."])
+        return False
     method = ui.menu("AWS CLI v2", [("sso", "IAM Identity Center"), ("keys", "Credenciales AWS existentes"),
                                    ("back", "Volver")])
     if method in (None, "back"):
@@ -1597,17 +1674,22 @@ def configure_aws_sso(ui, launch, cwd, source, snapshots, path, original):
     with tempfile.TemporaryDirectory(dir=path.parent, prefix=".aws-verify-") as folder:
         candidate = Path(folder) / "config"
         credentials = Path(folder) / "credentials"
-        write_private_provider_file(candidate, original.write)
+        candidate.touch(mode=0o600)
+        candidate.write_bytes(snapshots[path] or b"")
         env = {**native_environment(command), "AWS_CONFIG_FILE": str(candidate),
                "AWS_SHARED_CREDENTIALS_FILE": str(credentials)}
         if not cloud_launch(command, ui, name, "Asistente IAM Identity Center", action,
                             cwd=cwd, launch=launch, env=env):
             return False
-        staged = read_native_ini(candidate)
-        if (aws_default_method(staged, read_native_ini(credentials)) != "sso" or credentials.exists()
+        staged = parse_aws_ini(native_ini_bytes(candidate))
+        staged_credentials = native_ini_bytes(credentials)
+        added = set(staged.sections()) - set(original.sections()) - {"default"}
+        reference = staged.get("default", "sso_session", fallback=None)
+        if (aws_default_method(staged, parse_aws_ini(staged_credentials)) != "sso" or staged_credentials is not None
+                or staged.defaults() != original.defaults()
                 or any(section != "default" and (not staged.has_section(section) or staged[section] != original[section])
                        for section in original.sections())
-                or set(staged.sections()) - set(original.sections()) - {"default", "sso-session " + staged["default"].get("sso_session", "")}):
+                or any(not reference or aws_section_name(header, "sso-session") != reference for header in added)):
             ui.show(name, ["Asistente SSO: default sin confirmar o cambios fuera de su configuración. "
                            "Revisa el nombre de sesión y los perfiles existentes."])
             return False
@@ -1692,23 +1774,25 @@ def disconnect_aws(ui, launch, cwd):
     name = "AWS CLI v2"
     directory = Path.home() / ".aws"
     snapshots = aws_files(directory)
-    config, credentials = (parse_native_ini(content) for content in snapshots.values())
+    config, credentials = (parse_aws_ini(content) for content in snapshots.values())
     source = aws_default_method(config, credentials)
     if source in ("unmanaged", "incomplete_credentials"):
-        ui.show(name, ["Método de default mixto, incompleto o no gestionado. Revisa los archivos nativos de AWS."])
+        ui.show(name, ["Método de default heredado, mixto, incompleto o no gestionado. Revisa los archivos nativos de AWS."])
         return False
     if source == "none":
         ui.show(name, ["No se observaron claves ni configuración SSO gestionables en default. Comprueba el método nativo."])
         return False
     if source == "sso":
         if not ui.confirm("Desconectar AWS CLI v2", [
-                "AWS elimina la caché local de IAM Identity Center de todas sus sesiones nativas.",
-                "Conserva los archivos de configuración. Los permisos y la revocación remota se gestionan en AWS."]):
+                "AWS elimina las cachés locales de tokens y credenciales SSO de todas sus sesiones nativas.",
+                "AWS intenta invalidar tokens de IAM Identity Center en remoto cuando la caché incluye su región.",
+                "Se conservan los archivos de configuración."]):
             return False
         if not aws_unchanged(snapshots, ui) or not cloud_launch(["aws", "sso", "logout"], ui, name,
                 "Cierre de sesión SSO", "Comprueba el estado del logout nativo de AWS.", cwd=cwd, launch=launch):
             return False
-        ui.show(name, ["AWS informó que completó el logout de la caché SSO local de sus sesiones nativas."])
+        ui.show(name, ["AWS informó que completó el logout SSO local de sus sesiones nativas.",
+                       "Invalidación remota de tokens sin confirmar."])
         return True
     if not ui.confirm("Desconectar AWS CLI v2", [
             f"Retira las claves de default en ~/.aws/{source}. Se conservan los demás ajustes y secciones.",
@@ -1722,7 +1806,7 @@ def disconnect_aws(ui, launch, cwd):
         selected.remove_section("default")
     if not write_private_provider_file(path, selected.write, before_replace=lambda: aws_unchanged(snapshots, ui)):
         return False
-    current = (parse_native_ini(content) for content in aws_files(directory).values())
+    current = (parse_aws_ini(content) for content in aws_files(directory).values())
     if aws_default_method(*current) != "none":
         ui.show(name, ["Retirada local sin confirmar. Revisa la fuente de credenciales de default en AWS."])
         return False
@@ -2303,30 +2387,11 @@ def verify_cloud_cli(name, provider, ui, *, root, run, interactive, observe, dia
             value = settings.get(field, "")
             if re.fullmatch(pattern, value):
                 context.append(f"{label}: {value}")
-        if interactive:
-            try:
-                fd = os.open("/dev/tty", os.O_RDONLY | os.O_NOCTTY)
-            except OSError:
-                return fail("Terminal de OCI", "terminal interactiva no disponible", "Repite Verificar desde una terminal.",
-                            state="interaction_required", context=context)
-            os.close(fd)
-            ui.show(name, ["OCI consultará el namespace de DEFAULT. Si la clave está cifrada, OCI pedirá su frase en la terminal."])
-        # OCI uses /dev/tty for getpass. With no controlling terminal and closed
-        # stdin the native command reports the prompt without accepting a phrase.
-        code, output, reason = cloud_probe(list(provider["verify"]), run=run, cwd=root,
-                                           timeout=120 if interactive else 20, detach=not interactive)
-        if code:
-            required = not interactive and reason.startswith("se requiere el prompt nativo")
-            action = "Usa Verificar en la TUI para responder a OCI." if required else "Revisa la clave API registrada y la región."
-            return fail("Consulta OCI del namespace", reason, action,
-                        state="interaction_required" if required else "unconfirmed", context=context)
-        try:
-            namespace = json.loads(output)["data"]
-        except (ValueError, TypeError, KeyError):
-            namespace = None
-        if not isinstance(namespace, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", namespace):
-            return fail("Consulta OCI del namespace", "respuesta sin namespace confirmado",
-                        "Comprueba la salida de la CLI para DEFAULT.", context=context)
+        namespace, reason, state = oci_namespace(path, ui, cwd=root, run=run, interactive=interactive)
+        if not namespace:
+            action = ("Usa Verificar desde una terminal para responder a OCI." if state == "interaction_required"
+                      else "Revisa la clave API registrada y la región. Usa Reconectar si necesitas cambiar DEFAULT.")
+            return fail("Consulta OCI del namespace", reason, action, state=state, context=context)
         return report("verified", [*context, "Namespace confirmado por OCI: " + namespace,
                                    "El acceso a otros recursos se verifica con su compartimento, región e identificador."])
 
@@ -2741,14 +2806,20 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
         return
     if name == "Cloudflare":
         return configure_cloudflare(ui, reconnect=edit)
-    if name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Netlify"}:
+    if name == "OCI CLI":
+        if not edit:
+            observed = []
+            if native_verify(name, provider, ui, root=root, run=native_run, interactive=True, observe=observed.append):
+                return True
+            if observed != ["not_configured"]:
+                return False
+        ok = configure_oci(provider, ui, native_launch, edit=edit, cwd=root, run=native_run)
+        if ok is None:
+            ui.show(name, ["Configuración candidata sin confirmar. Se conserva DEFAULT existente."])
+        return bool(ok)
+    if name in {"AWS CLI v2", "Google Cloud CLI", "Netlify"}:
         if not edit and native_verify(name, provider, ui, root=root, run=native_run):
             return True
-        if name == "OCI CLI":
-            ok = configure_oci(provider, ui, native_launch, edit=edit, cwd=root)
-            if ok is None:
-                ui.show(name, ["Configuración candidata sin confirmar. Se conserva DEFAULT existente."])
-            return bool(ok)
         if name == "AWS CLI v2":
             return configure_aws(ui, native_launch, cwd=root)
         if name == "Google Cloud CLI":

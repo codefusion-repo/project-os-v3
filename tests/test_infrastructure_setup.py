@@ -323,6 +323,30 @@ with (patch.object(setup, "download", side_effect=pause),
         self.assertIn("fixtureSessionToken", path.read_text())
         launch.assert_not_called()
 
+    def test_aws_inherited_auth_is_unmanaged_and_leaves_both_files_intact(self):
+        name = "AWS CLI v2"
+        directory = self.home / ".aws"
+        directory.mkdir(mode=0o700)
+        config, credentials = directory / "config", directory / "credentials"
+        inherited = b"[DEFAULT]\naws_access_key_id = fixture-key\naws_secret_access_key = fixture-secret\n"
+        for path in (config, credentials):
+            path.touch(mode=0o600)
+        config_bytes = inherited + b"[default]\nregion = fixture\n"
+        credentials_bytes = b"[default]\naws_access_key_id = explicit\naws_secret_access_key = explicit\n"
+        launch = Mock()
+        for config_data, creds_data in ((config_bytes, credentials_bytes), (credentials_bytes, config_bytes)):
+            with self.subTest(inherited_in_config=config_data == config_bytes):
+                config.write_bytes(config_data)
+                credentials.write_bytes(creds_data)
+                self.assertFalse(setup.configure_aws(self.ui, launch))
+                self.assertFalse(setup.native_disconnect(name, setup.NATIVE[name], self.ui, root=ROOT, launch=launch))
+                self.assertIn("heredado", str(self.ui.show.call_args))
+                self.assertEqual(config.read_bytes(), config_data)
+                self.assertEqual(credentials.read_bytes(), creds_data)
+        self.ui.menu.assert_not_called()
+        self.ui.confirm.assert_not_called()
+        launch.assert_not_called()
+
     def test_aws_disconnect_requires_one_managed_source_and_checks_both_files(self):
         name = "AWS CLI v2"
         provider = setup.NATIVE[name]
@@ -359,42 +383,77 @@ with (patch.object(setup, "download", side_effect=pause),
         self.assertIn("edited", credentials.read_text())
         self.assertFalse(disconnect())
         launch.assert_not_called()
-        config.write_text(base + "sso_session = fixture\n")
-        self.assertTrue(disconnect())
-        launch.assert_called_once_with(["aws", "sso", "logout"])
-        self.assertIn("todas sus sesiones", str(self.ui.confirm.call_args))
-        self.assertEqual(config.read_text(), base + "sso_session = fixture\n")
+        reference = "sso_session = fixture\n"
+        role = "sso_account_id = 000000000000\nsso_role_name = Example\n"
+        portal = "sso_start_url = https://fixture.invalid/start\nsso_region = fixture-region\n"
+        session = "[sso-session fixture]\n" + portal
+        self.ui.confirm.reset_mock()
+        for partial in (reference + role, reference + session, role + "sso_region = fixture-region\n"):
+            config.write_text(base + partial)
+            self.assertFalse(disconnect())
+            self.assertEqual(config.read_text(), base + partial)
+        self.ui.confirm.assert_not_called()
+        launch.assert_not_called()
+        for sso in (reference + role + session, role + portal):
+            config.write_text(base + sso)
+            self.ui.confirm.return_value = False
+            self.assertFalse(disconnect())
+            launch.assert_not_called()
+            consent = str(self.ui.confirm.call_args)
+            self.assertIn("todas sus sesiones", consent)
+            self.assertIn("intenta invalidar tokens de IAM Identity Center en remoto", consent)
+            self.ui.confirm.return_value = True
+            self.assertTrue(disconnect())
+            launch.assert_called_once_with(["aws", "sso", "logout"])
+            launch.reset_mock()
+            self.assertIn("logout SSO local", str(self.ui.show.call_args))
+            self.assertIn("Invalidación remota de tokens sin confirmar", str(self.ui.show.call_args))
+            self.assertEqual(config.read_text(), base + sso)
 
     def test_aws_sso_configuration_stages_default_and_preserves_interleaved_edits(self):
         directory = self.home / ".aws"
         directory.mkdir(mode=0o700)
-        config = directory / "config"
-        config.touch(mode=0o600)
-        original = "[profile other]\nregion = original\n"
-        config.write_text(original)
+        config, credentials = directory / "config", directory / "credentials"
+        originals = {
+            config: b"# Existing note\r\n[DEFAULT]\r\nretry_mode = standard\r\n"
+                    b"[profile other]\r\n# Other region\r\nregion = original\r\n",
+            credentials: b"# Unrelated credentials file\n[other]\nregion = original\n",
+        }
+        for path, original in originals.items():
+            path.touch(mode=0o600)
+            path.write_bytes(original)
         self.ui.menu.return_value = "sso"
-        session = "[default]\nsso_session = fixture\n[sso-session fixture]\nsso_region = sample-region\n"
+        session = ("[default]\nsso_session = Mi sesión\nsso_account_id = 000000000000\nsso_role_name = Example\n"
+                   "[sso-session 'Mi sesión']\nsso_start_url = https://fixture.invalid/start\nsso_region = sample-region\n")
 
         def wizard(args, *, env):
             self.assertEqual(args, ["aws", "configure", "sso", "--profile", "default"])
             candidate = Path(env["AWS_CONFIG_FILE"])
             self.assertNotEqual(candidate, config)
-            self.assertEqual(config.read_text(), original)
-            candidate.write_text(original + session)
-            if interleaved:
-                config.write_text(original + "# external edit\n")
+            self.assertEqual(candidate.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(candidate.read_bytes(), originals[config])
+            with candidate.open("ab") as stream:
+                stream.write(session.encode())
             return 0
 
-        for interleaved in (True, False):
-            with patch.object(setup, "verify_aws_candidate", return_value="arn:aws:iam::000000000000:role/fixture"):
-                self.assertEqual(setup.configure_aws(self.ui, wizard), not interleaved)
+        def sts(args, *, env, **_):
+            self.assertEqual(args, list(setup.NATIVE["AWS CLI v2"]["verify"]))
+            self.assertEqual(Path(env["AWS_CONFIG_FILE"]).read_bytes(), originals[config] + session.encode())
+            self.assertFalse(Path(env["AWS_SHARED_CREDENTIALS_FILE"]).exists())
             if interleaved:
-                self.assertEqual(config.read_text(), original + "# external edit\n")
-                config.write_text(original)
-        native = setup.read_native_ini(config)
-        self.assertEqual(native["default"]["sso_session"], "fixture")
-        self.assertEqual(native["profile other"]["region"], "original")
-        self.assertFalse((directory / "credentials").exists())
+                interleaved.write_bytes(originals[interleaved] + b"# external edit\n")
+            return 0, '{"Arn":"arn:aws:iam::000000000000:role/fixture"}', None
+
+        for interleaved in (config, credentials, None):
+            with patch.object(setup, "cloud_probe", side_effect=sts) as probe:
+                self.assertEqual(setup.configure_aws(self.ui, wizard), interleaved is None)
+                probe.assert_called_once()
+            if interleaved:
+                for path, original in originals.items():
+                    self.assertEqual(path.read_bytes(), original + (b"# external edit\n" if path == interleaved else b""))
+                interleaved.write_bytes(originals[interleaved])
+        self.assertEqual(config.read_bytes(), originals[config] + session.encode())
+        self.assertEqual(credentials.read_bytes(), originals[credentials])
 
     def test_oci_uses_native_wizard_and_disconnect_keeps_key_and_other_sections(self):
         directory = self.home / ".oci"
@@ -406,46 +465,66 @@ with (patch.object(setup, "download", side_effect=pause),
         default = "[DEFAULT]\nuser = previous-user\nregion = before\n"
         original = default + "[OTHER]\nregion = unchanged\n"
         config.write_text(original)
-        run = Mock(return_value=(0, '{"data":"fixture-namespace"}'))
+        rc = directory / "oci_cli_rc"
+        preferences = (b"[DEFAULT]\noutput = table\nquery = data\n"
+                       b"os.ns.get.compartment-id = ocid1.compartment.oc1..other\nauth = security_token\n")
+        rc.touch(mode=0o600)
+        rc.write_bytes(preferences)
+        namespace = (0, '{"data":"fixture-namespace"}')
         provider = setup.NATIVE["OCI CLI"]
-        self.assertFalse(setup.native_disconnect("OCI CLI", provider, self.ui, root=ROOT, run=run))
-        self.assertEqual(config.read_bytes(), original.encode())
-        self.assertIn("depende de DEFAULT", str(self.ui.show.call_args))
-        run.assert_not_called()
-        verdict = 1
+        verdict = namespace
         cancel = False
         expected = original
         candidate = None
 
         def wizard(args, *, env=None):
             nonlocal candidate
-            if args == ["oci", "setup", "config"]:
-                self.assertIn("Responde No a generar claves", str(self.ui.confirm.call_args))
-                candidate = Path(env["HOME"]) / ".oci/config"
-                self.assertEqual(env["OCI_CLI_CONFIG_FILE"], str(candidate))
-                self.assertFalse(candidate.exists())
-                self.assertNotEqual(candidate, config)
-                if cancel:
-                    # A canceled native wizard can exit 0 without a config.
-                    return 0
-                candidate.parent.mkdir(mode=0o700)
-                candidate.touch(mode=0o600)
-                candidate.write_text("[DEFAULT]\nuser = fixture-user\ntenancy = fixture-tenancy\n"
-                    f"fingerprint = fixture-fingerprint\nkey_file = {key}\nregion = after\n")
+            self.assertEqual(args, ["oci", "setup", "config"])
+            self.assertIn("Responde No a generar claves", str(self.ui.confirm.call_args))
+            candidate = Path(env["HOME"]) / ".oci/config"
+            self.assertEqual(env["OCI_CLI_CONFIG_FILE"], str(candidate))
+            self.assertFalse(candidate.exists())
+            self.assertNotEqual(candidate, config)
+            if cancel:
+                # A canceled native wizard can exit 0 without a config.
                 return 0
-            self.assertEqual(args, [*provider["verify"], "--config-file", str(candidate)])
-            self.assertEqual(setup.read_native_ini(candidate).sections(), ["DEFAULT"])
+            candidate.parent.mkdir(mode=0o700)
+            candidate.touch(mode=0o600)
+            candidate.write_text("[DEFAULT]\nuser = fixture-user\ntenancy = fixture-tenancy\n"
+                f"fingerprint = fixture-fingerprint\nkey_file = {key}\nregion = after\n")
+            return 0
+
+        def query(args):
+            selected = candidate if candidate is not None and candidate.exists() else config
+            self.assertEqual(args, ["oci", "os", "ns", "get", "--config-file", str(selected),
+                                    "--profile", "DEFAULT", "--auth", "api_key", "--cli-rc-file", os.devnull,
+                                    "--output", "json", "--query", "{data: data}"])
             self.assertEqual(config.read_text() if config.exists() else None, expected)
+            self.assertEqual(rc.read_bytes(), preferences)
             return verdict
 
+        run = Mock(side_effect=query)
+        self.assertFalse(setup.native_disconnect("OCI CLI", provider, self.ui, root=ROOT, run=run))
+        self.assertEqual(config.read_bytes(), original.encode())
+        self.assertIn("depende de DEFAULT", str(self.ui.show.call_args))
+        run.assert_not_called()
+        verdict = (0, '{"data":[]}')
+        self.assertFalse(setup.native_verify("OCI CLI", provider, self.ui, root=ROOT, run=run))
+        self.assertIn("respuesta sin namespace confirmado", str(self.ui.show.call_args))
+        verdict = namespace
+        self.assertTrue(setup.native_verify("OCI CLI", provider, self.ui, root=ROOT, run=run))
+        self.assertIn("fixture-namespace", str(self.ui.show.call_args))
+
         with patch.object(setup, "prepare_native_tool", return_value=True):
-            for cancel, verdict in ((True, 0), (False, 1), (False, 0)):
+            for cancel, verdict in ((True, namespace), (False, (0, '{"data":[]}')), (False, namespace)):
                 with self.subTest(cancel=cancel, verdict=verdict):
                     self.assertFalse(setup.native_setup("OCI CLI", provider, self.ui, root=ROOT,
                         run=run, launch=wizard, edit=True))
                     self.assertFalse(candidate.exists())
                     self.assertEqual(config.read_text(), original)
                     self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+                    if not cancel and verdict != namespace:
+                        self.assertIn("respuesta sin namespace confirmado", str(self.ui.show.call_args))
             self.assertIn("configuración efectiva de otro perfil", str(self.ui.show.call_args))
 
             other = ("[OTHER]\nuser = other-user\ntenancy = other-tenancy\n"
@@ -480,6 +559,7 @@ with (patch.object(setup, "download", side_effect=pause),
                                               run=run, launch=wizard))
             self.assertEqual(setup.read_native_ini(config)["DEFAULT"]["key_file"], str(key))
             self.assertTrue(key.is_file())
+            self.assertEqual(rc.read_bytes(), preferences)
 
     def test_gcloud_targets_active_account_and_discards_token_output(self):
         account = "fixture@example.invalid"
@@ -514,7 +594,7 @@ with (patch.object(setup, "download", side_effect=pause),
                 self.assertEqual(run.call_args.args[0], ["gcloud", "auth", "list", "--format=json(account,status)"])
                 self.assertIn(detail, str(self.ui.show.call_args))
 
-    def test_oci_verify_tui_allows_native_getpass_and_cli_does_not_prompt(self):
+    def test_oci_tui_reuses_native_getpass_and_restores_terminal_while_cli_stays_detached(self):
         directory = self.home / ".oci"
         directory.mkdir(mode=0o700)
         config = directory / "config"
@@ -529,16 +609,35 @@ with (patch.object(setup, "download", side_effect=pause),
         script = """
 import os
 from pathlib import Path
+import termios
 from unittest.mock import Mock, patch
 from test_administration import setup, tui, selector
 # Open the PTY as a session leader to give getpass its controlling terminal.
 os.close(os.open(os.ttyname(0), os.O_RDONLY))
+original = termios.tcgetattr(0)
 ui = Mock()
-ui.menu.side_effect = ['verify', 'back']
+ui.menu.side_effect = ['configure', 'verify', 'verify', 'back']
 ui.show.side_effect = lambda title, lines: print(*lines, sep='\\n', flush=True)
-with patch.object(setup, 'native_detect', return_value='Instalado'):
+ui.command_result.side_effect = ui.show.side_effect
+probe = setup.probe
+timeouts = iter([120, 2, 120])
+
+def limit_prompt(args, **kwargs):
+    assert kwargs['timeout'] == 120 and not kwargs['detach']
+    kwargs['timeout'] = next(timeouts)
+    return probe(args, **kwargs)
+
+with (patch.object(setup, 'native_detect', return_value='Instalado'),
+      patch.object(setup, 'configure_oci') as wizard,
+      patch.object(setup, 'probe', side_effect=limit_prompt)):
+    menus = ui.menu.side_effect
+    def next_choice(*args, **kwargs):
+        assert termios.tcgetattr(0) == original
+        return next(menus)
+    ui.menu.side_effect = next_choice
     tui.Administration(selector, setup, ui=ui).native('OCI CLI')
-assert 'Namespace confirmado' in str(ui.menu.call_args)
+    wizard.assert_not_called()
+assert termios.tcgetattr(0) == original
 assert setup.integration_verify(Path.cwd(), 'OCI CLI') == 1
 """
         master, slave = pty.openpty()
@@ -547,16 +646,22 @@ assert setup.integration_verify(Path.cwd(), 'OCI CLI') == 1
             with subprocess.Popen([sys.executable, "-B", "-c", script], stdin=slave, stdout=slave, stderr=slave,
                                   cwd=ROOT, start_new_session=True, env={**os.environ, "HOME": str(self.home),
                                   "PATH": f"{self.home}:/usr/bin:/bin", "PYTHONPATH": "tests"}) as process:
-                def read_until(fragment):
+                def read_until(fragment, start=0):
                     nonlocal output
-                    while fragment not in output:
+                    while fragment not in output[start:]:
                         self.assertTrue(select.select([master], [], [], 8)[0], output)
                         output += os.read(master, 4096)
+                    return output.index(fragment, start) + len(fragment)
 
                 try:
-                    read_until(b"Private key passphrase:")
+                    prompt = b"Private key passphrase:"
+                    first = read_until(prompt)
                     self.assertIn(b"OCI pedir", output)
                     os.write(master, b"fixture-only\n")
+                    second = read_until(prompt, first)
+                    read_until(b"tiempo de espera agotado", second)
+                    read_until(prompt, second)
+                    os.write(master, b"\x03")
                     read_until(b'"state": "interaction_required"')
                     self.assertEqual(process.wait(timeout=8), 0, output)
                 finally:
@@ -565,8 +670,9 @@ assert setup.integration_verify(Path.cwd(), 'OCI CLI') == 1
         finally:
             os.close(master)
             os.close(slave)
-        self.assertEqual(output.count(b"Private key passphrase:"), 1, output)
+        self.assertEqual(output.count(b"Private key passphrase:"), 3, output)
         self.assertIn(b"fixture-namespace", output)
+        self.assertIn("Operación cancelada".encode(), output)
         self.assertNotIn(b"fixture-only", output)
         self.assertEqual(config.read_text(), original)
 

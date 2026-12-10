@@ -2097,7 +2097,13 @@ class IntegrationDiscovery(unittest.TestCase):
                       patch.object(setup, "read_native_ini", return_value=
                                    setup.parse_native_ini(b"[DEFAULT]\nregion = fixture\n"))):
                     self.assertEqual(setup.integration_verify(ROOT, name), 0)
-                self.assertEqual(calls[0][0], list(setup.NATIVE[name]["verify"]))
+                if name == "OCI CLI":
+                    args, options, _ = calls[0]
+                    self.assertEqual(args[:6], ["oci", "os", "ns", "get", "--config-file",
+                                                str(Path.home() / ".oci/config")])
+                    self.assertTrue(options["detach"])
+                else:
+                    self.assertEqual(calls[0][0], list(setup.NATIVE[name]["verify"]))
                 self.assertNotIn("private-account", out.getvalue())
                 self.assertEqual(json.loads(out.getvalue())["state"], "verified")
         with (patch.object(setup, "bridge_runtime", return_value=Path("/fixture/python")),
