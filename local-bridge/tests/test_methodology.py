@@ -129,13 +129,13 @@ class MethodologyTests(unittest.TestCase):
         tools = self.kit / "tools"
         tools.mkdir()
         source = Path(__file__).resolve().parents[2] / "tools"
-        for name in ("select.py", "project_local.py"):
+        for name in ("select.py", "project_local.py", "bootstrap_gate.py"):
             shutil.copyfile(source / name, tools / name)
         (self.kit / "workflows/implement.md").write_text("changed workflow\n")
         (self.kit / "skills/testing/SKILL.md").write_text("changed skill\n")
         (self.kit / "templates/comment.md").write_text("changed template\n")
         newer = self.commit(self.kit)
-        self.git(self.kit, "update-ref", "refs/remotes/origin/main", newer)
+        self.git(self.kit, "update-ref", "refs/project-os/integrated-main-v1", newer)
         self.git(self.kit, "update-ref", "refs/project-os/installed-v1", newer)
         self.kit.chmod(0o700)
         (self.kit / ".git").chmod(0o700)

@@ -380,7 +380,8 @@ def clean_env():
             "XDG_RUNTIME_DIR": f"/run/user/{uid}",
             "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{uid}/bus",
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
-            "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0"}
+            "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
+            "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
 
 
 def coordinator_failure(stderr, returncode):
@@ -1020,6 +1021,34 @@ class Maintenance:
             raise ValueError("Unsupported maintenance branch")
         return git(self.kit, "rev-parse", "HEAD"), branch
 
+    def bound_checkout(self, installed):
+        """Authenticate the source checkout before loading a tracked helper."""
+        if self.kit != Path.home() / "project-os-v3" or self.kit.resolve(strict=True) != self.kit:
+            raise PermissionError("Managed distribution required")
+        for path in (self.kit, self.kit / ".git", self.kit / ".venv"):
+            private_dir(path)
+        if (private_bytes(self.kit / ".venv/.project-os-v3", 64) != b"project-os-v3 isolated environment\n"
+                or os.path.lexists(self.kit / ".git/project-os-ui-pending")):
+            raise PermissionError("Incomplete distribution")
+        head, branch = self.checkout()
+        if (git(self.kit, "show-ref", "--verify", "--hash", "refs/project-os/installed-v1") != head
+                or head not in git(self.kit, "rev-list", "--first-parent",
+                                   "refs/project-os/integrated-main-v1").splitlines()
+                or any(not row.startswith("H ") for row in git(self.kit, "ls-files", "-v").splitlines())):
+            raise PermissionError("Unverified distribution checkout")
+        from runpy import run_path
+
+        helper = self.kit / "tools/project_local.py"
+        if helper.resolve(strict=True) != helper:
+            raise PermissionError("Unverified distribution helper")
+        git(self.kit, "ls-files", "--error-unmatch", "--", "tools/project_local.py")
+        local = run_path(str(helper))
+        if (local["managed_revision"](self.kit, clean=True) != head
+                or installed["sha"] != head and not local["retained_rollback"](
+                    self.kit, installed, head, self.root)):
+            raise PermissionError("Unverified installed revision")
+        return head, branch
+
     def lifecycle(self, action, *, active_states=None):
         raw = command(str(self.python), "-I", "-m", "project_os_bridge.lifecycle",
                       "--root", str(self.root), action, timeout=160).decode().strip()
@@ -1058,14 +1087,14 @@ class Maintenance:
                 raise PermissionError("Maintenance admission changed")
             # Only the exact running, linked, disabled instance.
         with diagnostic_step("lifecycle"):
-            # Same conservative boundary as lifecycle; report the cause without a path.
             if any(os.path.lexists(path / ".git") for path in (self.root, *self.root.parents)):
                 raise DiagnosticFailure({"step": "lifecycle", "code": "INSTANCE_INSIDE_GIT", "exit_code": None})
+        with diagnostic_step("checkout"):
+            head, branch = self.bound_checkout(record["previous"])
+        with diagnostic_step("lifecycle"):
             self.lifecycle("status")
         with diagnostic_step("idle_jobs"):
             self.idle_jobs()
-        with diagnostic_step("checkout"):
-            head, branch = self.checkout()
         with diagnostic_step("install_guard"):
             if os.path.lexists(self.venv.parent / ".venv-install.guard/active.json"):
                 raise RuntimeError("Unresolved install")

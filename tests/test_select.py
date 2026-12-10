@@ -24,7 +24,7 @@ def install(root):
     root = Path(root)
     (root / 'tools').mkdir(parents=True)
     shutil.copy2(SCRIPT, root / 'tools/select.py')
-    for name in ('project_local.py', 'provider_setup.py', 'administration_tui.py'):
+    for name in ('project_local.py', 'bootstrap_gate.py', 'provider_setup.py', 'administration_tui.py'):
         shutil.copy2(ROOT / 'tools' / name, root / 'tools' / name)
     (root / 'project').mkdir()
     shutil.copy2(ROOT / 'PROJECT_OS.md', root / 'PROJECT_OS.md')

@@ -30,7 +30,10 @@ except ImportError:
     terminal_prompt = None
     Completer = object
 
+ENTRY_ROOT = Path(os.path.abspath(__file__)).parent.parent
 ROOT = Path(__file__).resolve().parent.parent
+if ENTRY_ROOT != ROOT and ENTRY_ROOT == Path.home() / 'project-os-v3':
+    raise SystemExit('La ruta de la distribución instalada contiene un alias.')
 _support_spec = importlib.util.spec_from_file_location('project_local', ROOT / 'tools/project_local.py')
 project_local = importlib.util.module_from_spec(_support_spec)
 _support_spec.loader.exec_module(project_local)
@@ -906,29 +909,32 @@ def choose_sources(kit_base=None):
     SOURCE_LOCAL_AVAILABLE = False
     SOURCE_DESCRIPTION = 'contenido local no equivalente a un SHA canónico verificado'
     bridge = ROOT / 'local-bridge'
+    installed = project_local.distribution_expected(ROOT)
+    revision = project_local.managed_revision(ROOT) if installed else None
+    if installed and not revision:
+        raise InputError('No se pudo verificar la distribución instalada. Consulta el recibo y reanuda la instalación si quedó incompleta.')
     if kit_base is not None:
         result = project_local.git(ROOT, 'rev-parse', '--show-toplevel')
         if (Path(os.fsdecode(result.stdout).strip()) != ROOT or
                 (project_local.github_origin(ROOT) or '').casefold() != 'codefusion-repo/project-os-v3'):
             raise InputError('La base explícita requiere un checkout del kit canónico.')
         revision = project_local.commit(ROOT, kit_base)
-        integrated = project_local.git(ROOT, 'rev-list', '--first-parent', 'refs/remotes/origin/main')
-        if revision.encode() not in integrated.stdout.splitlines():
+        ref = project_local.INTEGRATED_REF if installed else 'refs/remotes/origin/main'
+        if not project_local.integrated_base(ROOT, revision, ref):
             raise InputError('La base explícita debe estar integrada en main canónico verificado.')
         SOURCE_VERSION = revision
         SOURCE_LOCAL_AVAILABLE = True
-        SOURCE_DESCRIPTION = 'base integrada explícita del kit, comprobada contra origin/main local'
+        SOURCE_DESCRIPTION = 'base integrada explícita del kit, comprobada contra evidencia local de main'
         return True
-    if not project_local.distribution_path(ROOT):
-        return True  # Development preview only, with no installed revision.
+    if not installed:
+        return True
     if any(os.path.lexists(bridge / name) for name in ('.venv', '.venv-install.guard', '.venv-install.rollback')):
         SOURCE_VERSION = installed_source(bridge / '.venv')
+        if not project_local.integrated_base(ROOT, SOURCE_VERSION, project_local.INTEGRATED_REF):
+            raise InputError('El receipt de Bridge no corresponde a una revisión integrada verificada.')
         SOURCE_LOCAL_AVAILABLE = True
         SOURCE_DESCRIPTION = 'receipt Bridge y objetos Git verificados; local_reviewed_installation_git_objects'
         return True
-    revision = project_local.managed_revision(ROOT)
-    if not revision:
-        raise InputError('No se pudo verificar el recibo de la distribución instalada.')
     SOURCE_VERSION = revision
     SOURCE_LOCAL_AVAILABLE = True
     SOURCE_DESCRIPTION = 'recibo de distribución y objetos Git verificados; local_reviewed_installation_git_objects'
@@ -974,8 +980,8 @@ def configure_project(project, config, args):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv[:1] in (["netlify"], ["cloudflare"]):
-        if not project_local.distribution_path(ROOT):
+    if argv and argv[0] in ("netlify", "cloudflare", "infisical", "integrations"):
+        if not project_local.managed_revision(ROOT, clean=True):
             print('Usa el launcher de la instalación gestionada.', file=sys.stderr)
             return 2
         # Explicit execution of a native provider CLI, independent of prompt generation.
@@ -983,6 +989,14 @@ def main(argv=None):
         provider = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(provider)
         provider.activate_native_paths(ROOT)
+        if argv[0] == "integrations":
+            if argv[1:]:
+                print("Uso: project-os-v3 integrations", file=sys.stderr)
+                return 2
+            print(json.dumps(provider.integration_inventory(ROOT), ensure_ascii=False))
+            return 0
+        if argv[0] == "infisical":
+            return provider.infisical_command(argv[1:])
         if argv[0] == "cloudflare":
             return provider.cloudflare_command(argv[1:])
         if argv[1:] == ["--verify"]:
@@ -1012,7 +1026,9 @@ def main(argv=None):
     parser.add_argument('--output-dir', help='carpeta de salida explícita')
     parser.add_argument('--prototype', action='store_true', help='implement + rapid-prototype')
     parser.add_argument('--providers', choices=('terminal', 'chatgpt', 'both'), help='guía de configuración y comprobación de proveedores con consentimiento')
-    parser.epilog = 'Netlify mediante Infisical: project-os-v3 netlify --verify | <comando nativo>'
+    parser.epilog = ('Inventario: project-os-v3 integrations. '
+                     'Infisical: project-os-v3 infisical --verify machine|user. '
+                     'Netlify mediante Infisical: project-os-v3 netlify --verify | <comando nativo>.')
     args = parser.parse_args(argv)
     try:
         if args.providers:
@@ -1047,7 +1063,7 @@ def main(argv=None):
             parser.error('--configure no se combina con generación de prompts')
         cli = bool(args.repo or args.workflow or args.skill or args.locator or args.objective or args.feedback or args.question or args.prototype or args.adopt or args.configure)
         if not cli and sys.stdin.isatty() and sys.stdout.isatty():
-            if not project_local.distribution_path(ROOT):
+            if not project_local.managed_revision(ROOT, clean=True):
                 parser.error('Usa el launcher de la instalación gestionada.')
             if terminal_prompt is None:
                 print('Falta prompt_toolkit; repara la instalación antes de usar la interfaz interactiva.', file=sys.stderr)

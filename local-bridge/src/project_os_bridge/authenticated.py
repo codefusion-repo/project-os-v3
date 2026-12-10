@@ -161,7 +161,7 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
 
     @mcp.tool(annotations=Read)
     async def operational_diagnostics(section: Section) -> dict:
-        """Observe a bounded host, security, runtime, service, network, jobs or audit section."""
+        """Observe bounded host, security, runtime, service, network, jobs, audit or local integration metadata."""
         return await call(lambda: diagnostics.collect(section) if diagnostics else
                           {"section": section, "status": "unavailable"})
 

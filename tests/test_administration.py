@@ -1,4 +1,6 @@
 import asyncio
+import contextlib
+import io
 import importlib.util
 import json
 import os
@@ -790,18 +792,29 @@ printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
         self.assertFalse(setup.valid_git_email("invalid"))
 
 class ProductMenu(unittest.TestCase):
-    def test_installed_revision_checks_clean_origin_and_main(self):
+    def test_distribution_support_checks_head_ref_and_integration_before_loading(self):
+        root = ROOT.parent / "project-os-v3"
         sha = "a" * 40
-        def run(args):
-            cmd = args[3:]
-            values = {("rev-parse", "HEAD"): sha,
-                      ("rev-parse", "--show-toplevel"): str(ROOT),
-                      ("config", "--local", "--get", "remote.origin.url"): setup.ORIGIN,
-                      ("status", "--porcelain", "--untracked-files=normal"): "",
-                      ("symbolic-ref", "--quiet", "--short", "HEAD"): "main"}
-            return 0, values[tuple(cmd)]
-        self.assertEqual(setup.installed_revision(ROOT, run=run), sha)
-        self.assertIsNone(setup.installed_revision(ROOT, run=lambda _: (0, "invalid")))
+        values = {("rev-parse", "HEAD"): sha,
+                  ("config", "--local", "--name-only", "--list"): "remote.origin.url",
+                  ("ls-files", "--error-unmatch", "--", "tools/project_local.py"): "tools/project_local.py",
+                  ("rev-parse", "--show-toplevel"): str(root),
+                  ("show-ref", "--verify", "--hash", local.INSTALL_REF): sha,
+                  ("config", "--local", "--get-all", "remote.origin.url"): setup.ORIGIN,
+                  ("status", "--porcelain", "--untracked-files=all"): "",
+                  ("ls-files", "-v"): "H tools/project_local.py",
+                  ("rev-list", "--first-parent", local.INTEGRATED_REF): sha}
+        run = lambda args: (0, values[tuple(args[3:])])
+        with (patch.object(Path, "home", return_value=root.parent),
+              patch.object(setup, "__file__", str(root / "tools/provider_setup.py")),
+              patch.object(Path, "resolve", autospec=True, side_effect=lambda path, **kw: path),
+              patch("runpy.run_path", return_value={"managed_revision": Mock(return_value=sha)}) as load):
+            self.assertEqual(setup.installed_revision(root, run=run), sha)
+            load.assert_called_once_with(str(root / "tools/project_local.py"))
+            load.reset_mock()
+            values[("rev-parse", "HEAD")] = "b" * 40
+            self.assertIsNone(setup.installed_revision(root, run=run))
+            load.assert_not_called()
 
     def test_bootstrap_wheel_exact_integrated_ci(self):
         sha = "a" * 40
@@ -911,7 +924,7 @@ class ProductionAdministration(unittest.TestCase):
                 run = Mock(side_effect=[(0, json.dumps(status_result)), (0, json.dumps(stop_result)),
                                         (1, json.dumps(failure))])
 
-                with (patch.object(setup, "reviewed_checkout", return_value=True),
+                with (patch.object(setup, "reviewed_local_admin", return_value=True),
                       patch.object(setup, "bridge_local", side_effect=lambda *args: local_admin(*args, run=run)),
                       patch.object(setup, "bridge_action") as installed_action):
                     self.assertEqual(admin.status(), {**status_result, "unavailable": True, "reason": reason})
@@ -931,7 +944,8 @@ class ProductionAdministration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             instance = Path(folder).resolve()
             (instance / "state").mkdir(mode=0o700)
-            rc, result = setup.bridge_local(ROOT, instance, "status")
+            with patch.object(setup, "reviewed_local_admin", return_value=True):
+                rc, result = setup.bridge_local(ROOT, instance, "status")
         self.assertEqual(rc, 0)
         self.assertEqual(result, {"browser_marker": False, "maintenance_state": "idle", "service": None})
 
@@ -1188,7 +1202,8 @@ class CleanInstallRegressions(unittest.TestCase):
 
     @unittest.skipIf(os.getuid() == 0, "Native operator required")
     def test_host_and_network_diagnostics_without_instance_or_wheel(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(setup, "reviewed_local_admin", return_value=True)):
             missing = Path(folder) / "absent"
             for section in ("host", "runtime", "service", "network"):
                 result = setup.bridge_local_diagnostics(ROOT, missing, section)
@@ -1250,9 +1265,12 @@ class CleanInstallRegressions(unittest.TestCase):
             path.touch(mode=0o600)
             path.write_text("malformed\n")
             ui = RecordingUI()
-            with patch.object(setup, "infisical_user_verified", return_value=True):
+            ui.menu = Mock(side_effect=["machine", "user"])
+            with patch.object(setup, "infisical_user_verified", return_value=True) as user:
+                self.assertFalse(setup.native_verify("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT))
+                user.assert_not_called()
                 self.assertTrue(setup.native_verify("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT))
-            self.assertIn("configuración local no verificable", str(ui.shown))
+            self.assertIn("Autenticación sin confirmar", str(ui.shown))
             ui.menu = Mock(side_effect=["machine", "https://eu.infisical.com"])
             ui.entry = Mock(side_effect=["fixture-id", "fixture-secret"])
             with patch.object(setup, "infisical_machine_login", return_value=True):
@@ -1831,3 +1849,111 @@ class ToolchainNavigation(unittest.TestCase):
                            {"service": {"active": "active", "pending_job": False}}):
                 with patch.object(admin, "status", return_value={**state, **change}):
                     self.assertFalse(admin.toolchains_quiescent())
+
+
+class IntegrationDiscovery(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(Path, "home", return_value=self.home))
+        self.values = dict(zip(setup.INFISICAL_MACHINE_KEYS,
+                               ("https://eu.infisical.com", "fixture-id", "fixture-secret")))
+
+    def test_catalog_and_configuration_are_metadata_only(self):
+        def collect():
+            with (patch.object(setup, "probe", side_effect=AssertionError("native probe")),
+                  patch.object(setup, "read_infisical_machine", side_effect=AssertionError("private file read")),
+                  patch.object(setup, "infisical_json", side_effect=AssertionError("network")),
+                  patch.object(setup, "execute", side_effect=AssertionError("interactive CLI"))):
+                return setup.integration_inventory(self.home / "project-os-v3",
+                    which=lambda tool: "/fixture/private/location" if tool in {"git", "infisical", "node"} else None)
+
+        empty = collect()
+        self.assertEqual(set(empty["integrations"]), set(setup.INTEGRATIONS))
+        self.assertEqual(set(empty["toolchains"]), set(setup.build_toolchains().TOOLS))
+        self.assertEqual(empty["integrations"]["Git y GitHub"]["tools"], {"git": True, "gh": False})
+        self.assertFalse(empty["integrations"]["ADB"]["tools"]["adb"])
+        self.assertEqual(empty["toolchains"]["node"]["authentication"], "not_applicable")
+        absent = empty["integrations"]["Infisical"]["authentication"]
+        self.assertEqual([method["state"] for method in absent], ["not_configured", "not_configured"])
+        write_netlify_fixture({"project_id": "fixture-resource-id", "environment": "prod"})
+        partial = collect()
+        self.assertEqual(partial["integrations"]["Netlify"]["authentication"][1]["configuration"], "partial")
+        setup.save_infisical_machine(self.values)
+        user = self.home / ".infisical/infisical-config.json"
+        user.parent.mkdir(mode=0o700)
+        user.touch(mode=0o600)
+        user.write_text("fixture-user@example.invalid")
+        result = collect()
+        methods = result["integrations"]["Infisical"]["authentication"]
+        self.assertEqual([method["configuration"] for method in methods], ["configured", "unknown"])
+        self.assertEqual([method["state"] for method in methods], ["not_assessed", "not_assessed"])
+        serialized = json.dumps(result)
+        for private in ("fixture-id", "fixture-secret", "eu.infisical.com",
+                        "fixture-resource-id", "fixture-user", "/fixture/private/location"):
+            self.assertNotIn(private, serialized)
+
+    def test_selective_machine_verification_and_no_user_fallback(self):
+        setup.save_infisical_machine(self.values)
+        for response, status in (({"accessToken": "fixture-ephemeral-token"}, "verified"),
+                                 (ValueError("INFISICAL_HTTP_403"), "denied"),
+                                 (TimeoutError("fixture-secret"), "unconfirmed")):
+            with self.subTest(status=status), contextlib.redirect_stdout(io.StringIO()) as stdout:
+                kwargs = {"side_effect": response} if isinstance(response, Exception) else {"return_value": response}
+                with (patch.object(setup, "infisical_json", **kwargs) as native,
+                      patch.object(setup, "probe") as user):
+                    self.assertEqual(setup.infisical_command(["--verify", "machine"]), int(status != "verified"))
+                    native.assert_called_once()
+                    user.assert_not_called()
+                data = json.loads(stdout.getvalue())
+                self.assertEqual(data["state"], status)
+                self.assertNotIn("fixture-", stdout.getvalue())
+
+        with (contextlib.redirect_stdout(io.StringIO()) as stdout,
+              patch.object(setup, "infisical_json") as machine,
+              patch.object(setup, "probe", return_value=(0, json.dumps({"sessions": [
+                  {"principalType": "user", "status": "authenticated", "verification": {"state": "verified"},
+                   "identity": "private-user@example.invalid"}]}))) as user):
+            self.assertEqual(setup.infisical_command(["--verify", "user"]), 0)
+            self.assertEqual(json.loads(stdout.getvalue())["state"], "verified")
+            self.assertNotIn("private-user", stdout.getvalue())
+            machine.assert_not_called()
+            user.assert_called_once()
+
+    def test_native_machine_process_does_not_expose_token_or_fall_back(self):
+        setup.save_infisical_machine(self.values)
+        output = self.home / "result"
+        exe = self.home / "infisical"
+        exe.write_text(
+            "#!/usr/bin/python3\nimport os, subprocess, sys\n"
+            "assert os.environ['INFISICAL_TOKEN'] == 'fixture-ephemeral-token'\n"
+            "assert 'fixture-ephemeral-token' not in ' '.join(sys.argv)\n"
+            "assert os.environ['INFISICAL_DOMAIN'] == 'https://eu.infisical.com'\n"
+            "assert sys.argv[sys.argv.index('--domain') + 1] == 'https://eu.infisical.com'\n"
+            "assert 'INFISICAL_PROFILE' not in os.environ\n"
+            "print('fixture-ephemeral-token', flush=True)\n"
+            "sys.exit(subprocess.call(sys.argv[sys.argv.index('--') + 1:]))\n")
+        exe.chmod(0o700)
+        child = ("import os, pathlib; assert 'INFISICAL_TOKEN' not in os.environ; "
+                 f"pathlib.Path({str(output)!r}).write_text('ran')")
+        args = ["--machine", "run", "--projectId", "fixture-project", "--env", "fixture", "--",
+                "/usr/bin/python3", "-I", "-B", "-c", child]
+        with (patch.dict(os.environ, {"INFISICAL_TOKEN": "other-token", "INFISICAL_DOMAIN": "https://wrong.invalid",
+                                      "INFISICAL_PROFILE": "other-user"}),
+              patch.object(setup.shutil, "which", return_value=str(exe)),
+              patch.object(setup, "infisical_json", return_value={"accessToken": "fixture-ephemeral-token"}),
+              contextlib.redirect_stdout(io.StringIO()) as stdout):
+            self.assertEqual(setup.infisical_command(args), 0)
+            self.assertEqual(output.read_text(), "ran")
+            self.assertNotIn("fixture-ephemeral-token", stdout.getvalue())
+            self.assertEqual(os.environ["INFISICAL_TOKEN"], "other-token")
+
+        output.unlink()
+        with (patch.object(setup.shutil, "which", return_value=str(exe)),
+              patch.object(setup, "infisical_json", side_effect=ValueError("private-error-sentinel")),
+              patch.object(setup, "infisical_user_verified", return_value=True) as user,
+              contextlib.redirect_stderr(io.StringIO()) as stderr):
+            self.assertEqual(setup.infisical_command(args), 1)
+            self.assertEqual(setup.infisical_command([*args[:2], "--domain", "https://wrong.invalid", *args[2:]]), 2)
+            self.assertFalse(output.exists())
+            self.assertNotIn("private-error-sentinel", stderr.getvalue())
+            user.assert_not_called()

@@ -4,7 +4,6 @@ from contextlib import ExitStack, nullcontext
 import json
 import os
 from pathlib import Path
-from runpy import run_path
 import sqlite3
 import subprocess
 import sys
@@ -15,13 +14,14 @@ from .core import Jobs, SLOT_LIMIT, STATES, date
 from .lifecycle import exclusive_lifecycle, operate, prepared_unit, snapshot, unit_path
 from .maintenance import (DiagnosticFailure, DispatchSlotBusy, FLAG, FLAGS, Maintenance,
                           STATES as MAINTENANCE_STATES, DIGEST, TERMINAL, maintenance_records,
-                          git, marker_stamp, request_id, revoke_browser, sync_dir, tui_update_key)
+                          marker_stamp, request_id, revoke_browser, sync_dir, tui_update_key)
 from .methodology import installed_receipt
 from .observability import browser_connection
 from .private_paths import private_directory, private_file
 from .worker import exclusive_worker, recover
 
 BROWSER_ACCESS = FLAGS[0]
+RECONNECT_FENCE = b"local-reconnect\n"
 ADMIN_ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
 
 
@@ -110,26 +110,33 @@ def withdraw(root, maintenance, *, stopping):
     return result
 
 
-def reconnect(root, maintenance, expected):
+def has_reconnect_fence(path):
+    try:
+        marker_stamp(path, RECONNECT_FENCE)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def reconnect(root, maintenance, expected, *, recover_fence=False):
     from .maintenance_guard import require_no_installation, require_no_local_recovery
     from .service_setup import write_new
 
     deferred = {"state": "deferred"}
     access = maintenance.state / BROWSER_ACCESS
-    token = b"local-reconnect\n"
+    token = RECONNECT_FENCE
     with ExitStack() as lifecycle:
         with maintenance.locked():
             lifecycle.enter_context(exclusive_lifecycle())
             require_no_installation(Path(sys.executable))
             require_no_local_recovery(root)
-            if installed_receipt()["sha"] != expected:
+            installed = installed_receipt()
+            if installed["sha"] != expected:
                 return {**deferred, "reason": "runtime_changed"}
-            head, _ = maintenance.checkout()
-            if head != expected:
-                git(maintenance.kit, "merge-base", "--is-ancestor", expected, head)
-                schema = run_path(str(maintenance.kit / "local-bridge/scripts/upgrade.py"))["require_production_revision"]
-                schema(maintenance.kit, expected)
-                schema(maintenance.kit, head)
+            try:
+                maintenance.bound_checkout(installed)
+            except ADMIN_ERRORS:
+                return {**deferred, "reason": "distribution_unverified"}
             record = maintenance.current()
             if record and record["state"] not in TERMINAL:
                 return {**deferred, "reason": "maintenance_pending"}
@@ -137,14 +144,24 @@ def reconnect(root, maintenance, expected):
             before = snapshot(unit)
             if before["pending_job"] or before["active"] in ("activating", "deactivating"):
                 return {**deferred, "reason": "service_transition"}
+            fenced = has_reconnect_fence(access)
+            if fenced and not recover_fence:
+                return {**deferred, "reason": "reconnect_fenced"}
+            if recover_fence and not fenced:
+                return {**deferred, "reason": "runtime_changed"}
             try:
-                # A never-linked instance has no worker to create a database.
-                if before["linked"] or os.path.lexists(maintenance.state / "jobs.sqlite3"):
-                    maintenance.idle_jobs()
+                if (not before["linked"] and before["active"] == "inactive"
+                        and not os.path.lexists(maintenance.state / "jobs.sqlite3")
+                        and not os.path.lexists(maintenance.state / "logs")):
+                    # A never-linked legacy preparation has no job history.
+                    Jobs(maintenance.state)
+                maintenance.idle_jobs()
             except ADMIN_ERRORS:
                 return {**deferred, "reason": "jobs_or_cleanup_unconfirmed"}
             private_directory(access.parent)
-            if os.path.lexists(access):
+            if recover_fence:
+                stamp = marker_stamp(access, token)
+            elif os.path.lexists(access):
                 stamp = marker_stamp(access, b"", replacement=token)
             else:
                 # Publish a nonempty fence atomically, without replacing a grant.
@@ -156,9 +173,15 @@ def reconnect(root, maintenance, expected):
                 stamp = marker_stamp(access, token)
         # Admission rechecks the Browser marker under maintenance.locked().
         # Keep the lifecycle lock, but allow HTTP and the worker to drain.
-        if before["active"] != "inactive":
-            operate(unit, "stop")
+        if before["active"] != "inactive" or recover_fence:
+            stopped = operate(unit, "stop")
+            if recover_fence and (stopped["active"] != "inactive" or stopped["pending_job"]):
+                return {**deferred, "reason": "service_transition"}
         marker_stamp(access, token, stamp=stamp)
+        if recover_fence:
+            access.unlink()
+            sync_dir(access.parent)
+            return {"state": "fence_withdrawn"}
         operate(unit, "link")
         operate(unit, "start")
         # Explicit withdrawal removes the marker. Never recreate it here.
@@ -175,6 +198,7 @@ def status(root, verifier, maintenance):
         service = operate(prepared_unit(root, allow_fenced=True), "status")
         result.update(service=service, browser_enabled=verifier.enabled(),
                       browser_marker=os.path.lexists(verifier.state_dir / BROWSER_ACCESS),
+                      reconnect_fenced=has_reconnect_fence(verifier.state_dir / BROWSER_ACCESS),
                       browser_connection=browser_connection(verifier) if service["active"] == "active" else None,
                       maintenance_enabled=maintenance.enabled(),
                       maintenance_state=maintenance_state(maintenance))
@@ -213,6 +237,7 @@ def main():
     for action in ("connect", "disconnect"):
         commands.add_parser(action)
     commands.add_parser("reconnect").add_argument("revision")
+    commands.add_parser("recover-reconnect").add_argument("revision")
     commands.add_parser("tls-status", help="Observe local CA and server certificate expiry")
     commands.add_parser("renew-tls", help="Renew or finish TLS locally after confirmed stop and quiescence")
     commands.add_parser("audit-status", help="Observe the shared local audit budget")
@@ -318,8 +343,8 @@ def main():
         verifier = load_config(root / "oauth.json", root / "state")
         if action == "status":
             result = status(root, verifier, maintenance)
-        elif action == "reconnect":
-            result = reconnect(root, maintenance, args.revision)
+        elif action in ("reconnect", "recover-reconnect"):
+            result = reconnect(root, maintenance, args.revision, recover_fence=action == "recover-reconnect")
         elif action == "diagnostics":
             import ssl
             from .diagnostics import Diagnostics, SECTIONS

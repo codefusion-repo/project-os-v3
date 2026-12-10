@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,7 +24,8 @@ class PromptContent(unittest.TestCase):
             subprocess.run(['git', '-C', str(kit), '-c', 'user.name=Test', '-c',
                             'user.email=test@example.invalid', 'commit', '-qm', 'legacy fixture'], check=True)
             sha = subprocess.check_output(['git', '-C', str(kit), 'rev-parse', 'HEAD'], text=True).strip()
-            subprocess.run(['git', '-C', str(kit), 'update-ref', selector.project_local.INSTALL_REF, sha], check=True)
+            for ref in (selector.project_local.INSTALL_REF, selector.project_local.INTEGRATED_REF):
+                subprocess.run(['git', '-C', str(kit), 'update-ref', ref, sha], check=True)
             (project / 'AGENTS.md').write_text('codefusion-repo/project-os-v3\nProject-OS-Version: ' + sha + '\n')
             result = subprocess.run([sys.executable, str(kit / 'tools/select.py'), '--project', str(project),
                                      '--workflow', 'review_for_close', '--output-dir', str(base / 'out')],
@@ -120,7 +122,7 @@ class PromptContent(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             kit, project, _, _ = fixture(Path(temp))
             with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=kit.parent),
-                  patch.object(selector.project_local.urllib.request, 'build_opener', side_effect=AssertionError('unexpected network'))):
+                  patch.object(urllib.request, 'build_opener', side_effect=AssertionError('unexpected network'))):
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(selector.main(['--project', str(project), '--workflow', 'review_for_close']), 0)
                     token = 'ghp_' + 'K' * 36

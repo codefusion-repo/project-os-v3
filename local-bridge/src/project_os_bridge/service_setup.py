@@ -242,6 +242,14 @@ def prepare_service(root, tunnel, runtime_key):
     # Guided setup publishes the completed service as one directory; interruption
     # before publication leaves the saved OAuth instance available for retry.
     with new_service_directory(root) as target:
+        from .core import Jobs
+        state = root / "state"
+        if not os.path.lexists(state / "jobs.sqlite3"):
+            if os.path.lexists(state / "logs"):
+                raise RuntimeError("Historical jobs database unavailable")
+            Jobs(state)
+        else:
+            Jobs(state, read_only=True)
         generate_tls(target)
         runtime = {"tunnel": str(tunnel), "tunnel_id": verifier.resource.rsplit("/", 1)[-1]}
         write_new(target / "runtime.json", json.dumps(runtime).encode())

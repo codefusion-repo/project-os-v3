@@ -51,7 +51,10 @@ class Installer(unittest.TestCase):
         self.cwd.mkdir()
         (self.cwd / "AGENTS.md").write_text("original\n")
         self.bootstrap = self.home / "bootstrap.sh"
-        shutil.copy2(ROOT / "install.sh", self.bootstrap)
+        self.transport = self.home / "fixture-transport"
+        self.transport.mkdir()
+        self.bootstrap.write_text((ROOT / "install.sh").read_text().replace(
+            "        git -c core.hooksPath", f'        "{self.transport / "git"}" -c core.hooksPath'))
         shutil.copy2(self.bootstrap, self.staging / "install.sh")
         shutil.copytree(ROOT / "tools", self.staging / "tools", ignore=shutil.ignore_patterns("__pycache__"))
         for name in ("PROJECT_OS.md", "workflows", "templates", "skills", "adapters"):
@@ -64,13 +67,16 @@ class Installer(unittest.TestCase):
         shutil.copy2(ROOT / ".gitignore", self.staging / ".gitignore")
         self.evidence = self.home / "ci-evidence"
         self.set_evidence()
-        helper = self.staging / "tools/project_local.py"
-        with helper.open("a") as stream:
-            stream.write(f"""
+        helper = self.staging / "tools/bootstrap_gate.py"
+        source = helper.read_text()
+        mocked_api = f"""
 
 # Fixture GitHub metadata. The production git/HTTP gates are exercised with
 # the same SHA, repository, run, jobs and artifact response shapes.
 def canonical_json(endpoint):
+    import subprocess
+    from pathlib import Path
+
     data = json.loads(Path({str(self.evidence)!r}).read_text())
     main = subprocess.check_output(["/usr/bin/git", "--git-dir", {str(self.remote)!r},
                                    "rev-parse", "refs/heads/main"], text=True).strip()
@@ -98,7 +104,10 @@ def canonical_json(endpoint):
             "workflow_run": {{"id": 42, "repository_id": 1456935737,
                               "head_repository_id": 1456935737, "head_branch": "main", "head_sha": main}}}}]}}
     raise AssertionError(endpoint)
-""")
+"""
+        helper.write_text(source.replace('if __name__ == "__main__":', mocked_api + '\nif __name__ == "__main__":'))
+        self.gate = self.home / "bootstrap_gate.py"
+        shutil.copy2(helper, self.gate)
         self.git(self.staging, "init", "-q", "-b", "main")
         self.commit(self.staging, "initial")
         subprocess.run(["/usr/bin/git", "clone", "-q", "--bare", self.staging, self.remote], check=True)
@@ -106,14 +115,19 @@ def canonical_json(endpoint):
         self.wheels = self.home / "wheels"
         self.wheels.mkdir()
         wheel(self.wheels)
-        self.transport = self.home / "fixture-transport"
-        self.transport.mkdir()
         transport = self.transport / "git"
-        transport.write_text("#!/usr/bin/python3\nimport os, sys\n"
+        self.cut = self.home / "cut-after-ref"
+        transport.write_text("#!/usr/bin/python3\nimport os, signal, subprocess, sys\nfrom pathlib import Path\n"
                              f"args = [{str(self.remote)!r} if arg == {ORIGIN!r} and "
                              "(\"fetch\" in sys.argv or \"ls-remote\" in sys.argv) "
                              "else arg for arg in sys.argv[1:]]\n"
-                             "os.execv('/usr/bin/git', ['/usr/bin/git', *args])\n")
+                             f"cut = Path({str(self.cut)!r})\n"
+                             "if cut.is_file() and 'update-ref' in args and 'refs/project-os/installed-v1' in args:\n"
+                             "    subprocess.run(['/usr/bin/git', *args], check=True)\n"
+                             "    cut.unlink()\n"
+                             "    os.kill(os.getppid(), signal.SIGKILL)\n"
+                             "else:\n"
+                             "    os.execv('/usr/bin/git', ['/usr/bin/git', *args])\n")
         transport.chmod(0o700)
         self.env = {"HOME": str(self.home), "PATH": str(self.transport) + ":/usr/bin:/bin",
                     "PIP_NO_INDEX": "1", "PIP_FIND_LINKS": self.wheels.as_uri(), "PYTHONDONTWRITEBYTECODE": "1"}
@@ -133,8 +147,10 @@ def canonical_json(endpoint):
         self.evidence.write_text(json.dumps(changes))
 
     def install(self, *args, source=None):
-        return subprocess.run(["/bin/sh", source or self.bootstrap, *args], cwd=self.cwd,
-                              env=self.env, text=True, capture_output=True)
+        prefix = ["/bin/sh", source or self.bootstrap]
+        if source is None:
+            prefix.extend(["--gate", self.gate])
+        return subprocess.run([*prefix, *args], cwd=self.cwd, env=self.env, text=True, capture_output=True)
 
     def bootstrap_ui(self):
         result = self.install(self.sha)
@@ -142,7 +158,8 @@ def canonical_json(endpoint):
         self.assertTrue(self.launcher.is_file())
 
     def next_main(self, *, publish=True):
-        (self.staging / "version.txt").write_text("new main\n")
+        with (self.staging / "version.txt").open("a") as stream:
+            stream.write("new main\n")
         sha = self.commit(self.staging, "next")
         self.git(self.staging, "push", "-q", str(self.remote), "HEAD:" + ("main" if publish else "next"))
         return sha
@@ -223,7 +240,7 @@ def canonical_json(endpoint):
         rogue.chmod(0o700)
         result = self.install(self.sha, source=self.kit / "install.sh")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Entorno existente incompleto o incompatible", result.stderr)
+        self.assertIn("Entorno UI sin acreditar", result.stderr)
         self.assertFalse(sentinel.exists())
         self.assertTrue(rogue.exists())
 
@@ -248,6 +265,8 @@ def canonical_json(endpoint):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(self.sha, result.stdout)
         self.assertNotIn(next_sha, result.stdout)
+        self.check_prompt(self.sha)
+        self.check_prompt(next_sha)
 
     def test_rejects_foreign_destination_and_lexical_alias(self):
         self.kit.mkdir()
@@ -290,3 +309,130 @@ def canonical_json(endpoint):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("dependencia requerida", result.stderr)
         self.assertFalse(self.launcher.exists())
+
+    def test_retry_failed_dependency_from_either_entry_point(self):
+        for external in (True, False):
+            with self.subTest(external=external):
+                self.env["PIP_FIND_LINKS"] = str(self.home / "missing")
+                initial = self.install(self.sha)
+                self.assertNotEqual(initial.returncode, 0)
+                self.assertFalse(self.launcher.exists())
+                self.assertTrue((self.kit / ".git/project-os-ui-pending").is_file())
+                self.env["PIP_FIND_LINKS"] = self.wheels.as_uri()
+                result = self.install(self.sha, source=None if external else self.kit / "install.sh")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse((self.kit / ".git/project-os-ui-pending").exists())
+                self.assertTrue(self.launcher.exists())
+                shutil.rmtree(self.kit)
+                self.launcher.unlink()
+
+    def check_prompt(self, sha):
+        out = self.cwd / "prompts"
+        out.mkdir(exist_ok=True)
+        before = set(out.glob("*.md"))
+        result = subprocess.run([self.launcher, "--repo", "codefusion-repo/project-os-v3", "--kit-base", sha,
+                                 "--workflow", "implement", "--objective", "Objetivo de fixture",
+                                 "--output-dir", out], cwd=self.cwd, env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        prompt, = set(out.glob("*.md")) - before
+        body = prompt.read_text()
+        self.assertIn(sha, body)
+        self.assertIn("Objetivo de fixture", body)
+        self.assertIn("workflows/implement.md", body)
+
+    def test_binding_and_publication_after_ref_lock(self):
+        self.bootstrap_ui()
+        self.check_prompt(self.sha)
+        old = self.launcher.read_bytes()
+        target = self.next_main()
+        ref_lock = self.kit / ".git/refs/project-os/installed-v1.lock"
+        ref_lock.touch()
+        script = self.kit / "install.sh"
+        result = self.install(target, source=script)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), target)
+        self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/installed-v1"), self.sha)
+        self.assertEqual(self.launcher.read_bytes(), old)
+        blocked = subprocess.run([self.launcher, "--list"], cwd=self.cwd, env=self.env,
+                                 text=True, capture_output=True)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertEqual(blocked.stdout, "")
+        ref_lock.unlink()
+        result = self.install(target, source=script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.check_prompt(target)
+        self.check_prompt(self.sha)
+
+    def test_gate_does_not_run_fetched_module_and_ignores_cwd_executables(self):
+        module = self.staging / "tools/project_local.py"
+        sentinel = self.home / "module-executed"
+        with module.open("a") as stream:
+            stream.write(f"\nPath({str(sentinel)!r}).touch()\n")
+        candidate = self.commit(self.staging, "add sentinel")
+        self.git(self.staging, "push", "-q", str(self.remote), "HEAD:main")
+        evil = self.cwd / "python3"
+        evil.write_text(f"#!/bin/sh\ntouch {sentinel}\nexit 1\n")
+        evil.chmod(0o700)
+        self.env["PATH"] = ".:" + self.env["PATH"]
+        self.set_evidence(conclusion="failure")
+        result = self.install(candidate)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(sentinel.exists())
+        self.assertFalse(self.kit.exists())
+        self.set_evidence()
+        result = self.install(candidate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.check_prompt(candidate)
+        self.assertTrue(sentinel.exists())
+
+    def test_missing_distribution_marker_never_generates_a_prompt(self):
+        self.bootstrap_ui()
+        (self.kit / ".venv/.project-os-v3").unlink()
+        out = self.cwd / "prompts"
+        out.mkdir()
+        result = subprocess.run([self.launcher, "--repo", "example/fixture", "--workflow", "continue",
+                                 "--output-dir", out], cwd=self.cwd, env=self.env, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(out.iterdir()), [])
+
+    def test_installed_inventory_refuses_a_local_descendant_before_provider_import(self):
+        self.bootstrap_ui()
+        location = self.cwd / "tools"
+        location.mkdir()
+        (location / "provider_setup.py").write_text("raise SystemExit('workspace code executed')")
+        result = subprocess.run([self.launcher, "integrations"], cwd=self.cwd, env=self.env,
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["scope"], "local_metadata")
+        self.assertIn("Infisical", data["integrations"])
+        self.assertIn("node", data["toolchains"])
+        provider = self.kit / "tools/provider_setup.py"
+        sentinel = self.home / "unverified-provider"
+        with provider.open("a") as stream:
+            stream.write(f"\nPath({str(sentinel)!r}).touch()\n")
+        self.commit(self.kit, "unmanaged local descendant")
+        result = subprocess.run([self.launcher, "integrations"], cwd=self.cwd, env=self.env,
+                                text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(sentinel.exists())
+        self.assertEqual(result.stdout, "")
+
+    def test_launcher_reconciles_cut_after_managed_ref_even_if_main_moves(self):
+        self.bootstrap_ui()
+        target = self.next_main()
+        self.launcher.chmod(0o600)
+        self.cut.touch()
+        script = self.kit / "install.sh"
+        result = self.install(target, source=script)
+        self.assertEqual(result.returncode, -9, result.stderr)
+        pending = self.kit / ".git/project-os-ui-pending"
+        self.assertTrue(pending.exists())
+        self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/installed-v1"), target)
+        self.assertEqual(self.launcher.stat().st_mode & 0o777, 0o600)
+        self.next_main()
+        result = self.install(target, source=script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(pending.exists())
+        self.assertEqual(self.launcher.stat().st_mode & 0o777, 0o700)
+        self.check_prompt(target)

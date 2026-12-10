@@ -342,12 +342,15 @@ class Administration:
             self.ui.show("Local Bridge", lines)
             return rc == 0 and confirmed is True
         python = self.python()
-        if python and args[0] == "reconnect":
+        if python and args[0] in ("reconnect", "recover-reconnect"):
+            recovery = args[0] == "recover-reconnect"
             rc, result = self.providers.bridge_local(self.root, self.instance, *args, python=python)
-            success = rc == 0 and result.get("state") == "reconnected"
+            success = rc == 0 and result.get("state") == ("fence_withdrawn" if recovery else "reconnected")
             message = self.reconnect_message(result.get("reason")) if result.get("state") == "deferred" else None
-            self.ui.show("Local Bridge", [message or ("Servicio y acceso restablecidos. Actualiza para verificar conexión."
-                         if success else "Reconexión sin confirmar. Comprueba la unidad y el acceso antes de reintentar.")])
+            outcome = ("Parada confirmada y acceso retirado. Actualiza el estado antes de volver a consentir Reconectar."
+                       if recovery else "Servicio y acceso restablecidos. Actualiza para verificar conexión.")
+            self.ui.show("Local Bridge", [message or (outcome if success else
+                         "Resultado sin confirmar. Actualiza el estado y comprueba si quedó una barrera de reconexión.")])
             return success
         rc = self.providers.bridge_action(python, self.instance, *args) if python else 1
         getattr(self.ui, "command_result", self.ui.show)("Local Bridge", ["Operación registrada. Consulta el estado." if rc == 0
@@ -399,10 +402,11 @@ class Administration:
         while True:
             status = self.status()
             options = []
-            for name in self.providers.INTEGRATIONS:
-                provider = self.providers.NATIVE.get("GitHub CLI" if name == "Git y GitHub" else name)
-                # PATH is a cheap local observation, not authentication or version verification.
-                observed = (" · en PATH" if shutil.which(provider["tool"]) else " · fuera de PATH") if provider else ""
+            inventory = self.providers.integration_inventory(self.root)
+            for name, row in inventory["integrations"].items():
+                tools = row["tools"]
+                observed = (" · en PATH" if all(tools.values()) else
+                            " · PATH incompleto" if any(tools.values()) else " · fuera de PATH") if tools else ""
                 options.append((name, name + " — " + details[name] + observed))
             options.append(("toolchains", "Herramientas de compilación — Instalar y administrar SDKs y toolchains"))
             choice = self.ui.menu("Integraciones", options + [("back", "Volver")],
@@ -654,6 +658,8 @@ class Administration:
             reconnect_reason = self.reconnect_reason(status)
             if prepared and not reconnect_reason:
                 options.append(("reconnect", "Reconectar — Restablecer servicio y acceso Browser"))
+            elif reconnect_reason == "reconnect_fenced":
+                options.append(("recover-reconnect", "Confirmar parada y retirar la barrera de reconexión"))
             # Withdrawal remains available even if the installed runtime cannot
             # be trusted or the service/maintenance outcome is uncertain.
             if unavailable or status.get("browser_marker") or status.get("browser_enabled") or (
@@ -686,6 +692,11 @@ class Administration:
                 self.bridge_advanced()
             elif choice == "reconnect":
                 self.reconnect_bridge(status)
+            elif choice == "recover-reconnect":
+                if self.ui.confirm("Recuperar reconexión", [
+                        "Confirma la parada y retira la barrera solo si la cola y la limpieza están verificadas.",
+                        "Browser quedará desconectado hasta un nuevo consentimiento para Reconectar."]):
+                    self.action("recover-reconnect", status["revision"])
             elif choice == "disconnect":
                 if self.ui.confirm("Desconectar", [
                         "Retira el acceso de Browser y detiene el servicio local.",
@@ -706,6 +717,8 @@ class Administration:
             return "maintenance_pending"
         if status.get("active_jobs") or status.get("unconfirmed_process_trees") or status.get("jobs_unverified"):
             return "jobs_or_cleanup_unconfirmed"
+        if status.get("reconnect_fenced"):
+            return "reconnect_fenced"
         return None
 
     @staticmethod
@@ -713,7 +726,8 @@ class Administration:
         return {
             "instance_or_service_unverified": "Instancia privada o unidad systemd sin verificar.",
             "distribution_unverified": "El checkout de distribución no cumple las guardas para modificar el servicio.",
-            "runtime_changed": "La revisión instalada cambió. Vuelve a consultar el estado.",
+            "runtime_changed": "La revisión instalada o la barrera cambió. Vuelve a consultar el estado.",
+            "reconnect_fenced": "Una reconexión dejó una barrera. Confirma la parada y retírala antes de volver a consentir.",
             "service_transition": "Transición de systemd pendiente. Reconexión aplazada.",
             "maintenance_pending": "Mantenimiento en curso o sin confirmar. Reconexión aplazada.",
             "jobs_or_cleanup_unconfirmed": "Hay Jobs pendientes o su limpieza no está confirmada. Reconexión aplazada.",

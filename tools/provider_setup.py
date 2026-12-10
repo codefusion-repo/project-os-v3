@@ -1,6 +1,7 @@
 """Operator-controlled setup helpers; never execute workflows or enable services."""
 import configparser
 from contextlib import contextmanager, nullcontext
+from datetime import datetime, timezone
 import fcntl
 import http.client
 import hashlib
@@ -43,14 +44,9 @@ def native_environment(args):
                 "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                 "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"}
     if tool == "infisical":
-        # TUI chooses a native session explicitly; ambient tokens/passwords
-        # must not silently select a different account or domain.
-        excluded = {"INFISICAL_TOKEN", "INFISICAL_UNIVERSAL_AUTH_ACCESS_TOKEN",
-                    "INFISICAL_UNIVERSAL_AUTH_CLIENT_ID",
-                    "INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET", "INFISICAL_EMAIL",
-                    "INFISICAL_PASSWORD", "INFISICAL_DOMAIN", "INFISICAL_API_URL",
-                    "INFISICAL_PROFILE", "INFISICAL_LOG_LEVEL"}
-        return {key: value for key, value in os.environ.items() if key not in excluded}
+        # Method, domain and diagnostics must come from the selected route.
+        return {key: value for key, value in os.environ.items()
+                if not key.startswith("INFISICAL_") and key not in {"LOG_LEVEL", "LOG_FORMAT", "LOG_DESTINATION"}}
     if tool in {"aws", "oci", "gcloud"}:
         home = Path.home()
         prefix = {"aws": "AWS_", "oci": "OCI_", "gcloud": "CLOUDSDK_"}[tool]
@@ -124,15 +120,23 @@ def reviewed_checkout(root, sha, run=probe):
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         return False
     prefix = ["git", "-C", str(root)]
+    code, keys = run(prefix + ["config", "--local", "--name-only", "--list"])
+    if code or any(key.startswith(("url.", "include.", "includeif.", "http.", "filter."))
+                   for key in keys.lower().splitlines()):
+        return False
     for command, expected in (
         (["rev-parse", "--show-toplevel"], str(root)),
         (["rev-parse", "HEAD"], sha),
-        (["config", "--local", "--get", "remote.origin.url"], ORIGIN),
-        (["status", "--porcelain", "--untracked-files=normal"], ""),
+        (["show-ref", "--verify", "--hash", "refs/project-os/installed-v1"], sha),
+        (["config", "--local", "--get-all", "remote.origin.url"], ORIGIN),
+        (["status", "--porcelain", "--untracked-files=all"], ""),
     ):
         code, output = run(prefix + command)
         if code or output.strip() != expected:
             return False
+    code, tracked = run(prefix + ["ls-files", "-v"])
+    if code or any(not row.startswith("H ") for row in tracked.splitlines()):
+        return False
     return True
 
 
@@ -639,6 +643,76 @@ def infisical_access():
     if not isinstance(access, str) or not infisical_credential(access):
         raise ValueError("INFISICAL_AUTH_UNCONFIRMED")
     return domain, access
+
+
+def infisical_machine_access_status():
+    try:
+        if not private_infisical_machine():
+            return "not_configured"
+        infisical_access()
+        return "verified"
+    except (OSError, ValueError) as exc:
+        return "denied" if str(exc) in {"INFISICAL_HTTP_401", "INFISICAL_HTTP_403"} else "unconfirmed"
+
+
+def infisical_command(args):
+    if len(args) == 2 and args[0] == "--verify" and args[1] in {"machine", "user"}:
+        method = args[1]
+        state = (infisical_machine_access_status() if method == "machine" else
+                 "verified" if infisical_user_verified(lambda argv: probe(argv, cwd="/")) else "unconfirmed")
+        print(json.dumps({"id": "Infisical", "method": method, "state": state,
+                          "scope": "authentication", "observed_at": datetime.now(timezone.utc).isoformat()}))
+        return 0 if state == "verified" else 1
+    # Use the native run command with explicit resource selection. Accept no
+    # caller flags that can change token source, domain, scope or logging.
+    import argparse
+    flags, separator, child = args[2:], False, []
+    if "--" in flags:
+        index = flags.index("--")
+        flags, separator, child = flags[:index], True, flags[index + 1:]
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("--projectId")
+    parser.add_argument("--env")
+    parser.add_argument("--path", default="/")
+    try:
+        options, extra = parser.parse_known_args(flags)
+    except argparse.ArgumentError:
+        return 2
+    if (args[:2] != ["--machine", "run"] or not separator or not child or extra
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", options.projectId or "")
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", options.env or "")
+            or not re.fullmatch(r"/[A-Za-z0-9_./-]{0,512}", options.path)
+            or ".." in options.path.split("/")):
+        print("Uso: project-os-v3 infisical --verify machine|user | --machine run --projectId ID --env ENTORNO [--path RUTA] -- PROGRAMA",
+              file=sys.stderr)
+        return 2
+    executable = shutil.which("infisical")
+    if executable is None:
+        print("INFISICAL_CLI_UNAVAILABLE", file=sys.stderr)
+        return 1
+    try:
+        domain, token = infisical_access()
+        with tempfile.TemporaryDirectory(prefix="project-os-infisical-", dir="/tmp") as home:
+            argv = [executable, "run", "--silent", "--log-level", "error", "--domain", domain,
+                    "--projectId", options.projectId, "--env", options.env, "--path", options.path,
+                    "--include-imports=false", "--secret-overriding=false", "--expand=false", "--",
+                    "/usr/bin/env", "-u", "INFISICAL_TOKEN", "-u", "INFISICAL_UNIVERSAL_AUTH_ACCESS_TOKEN",
+                    "--", *child]
+            env = native_environment(argv)
+            env.update(HOME=home, XDG_CONFIG_HOME=home, XDG_DATA_HOME=home,
+                       INFISICAL_TOKEN=token, INFISICAL_DOMAIN=domain, INFISICAL_DISABLE_TELEMETRY="1")
+            for key in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "NODE_OPTIONS",
+                        "NODE_PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "SSLKEYLOGFILE"):
+                env.pop(key, None)
+            result = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if result.returncode == 0:
+            print("INFISICAL_MACHINE_OPERATION_SUCCEEDED")
+            return 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    print("INFISICAL_MACHINE_OPERATION_UNCONFIRMED", file=sys.stderr)
+    return 1
 
 
 def netlify_secret(reference):
@@ -1364,12 +1438,11 @@ def native_session_state(name, provider):
     if name == "GitHub CLI" and not prepare_native_gh(None, verify_only=True):
         return "Configuración privada o sesión pendiente"
     if name == "Infisical":
-        user = "Usuario verificado" if infisical_user_verified(probe) else "Usuario no confirmado"
         try:
             machine = "Machine Identity guardada" if private_infisical_machine() else "Machine Identity sin configurar"
         except OSError:
             machine = "Machine Identity no verificable"
-        return user + " · " + machine
+        return machine + " · sesión de usuario por verificar"
     return "Sesión verificada" if probe(list(provider["verify"]))[0] == 0 else "Sesión no confirmada"
 
 
@@ -1441,6 +1514,88 @@ def build_toolchains():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def integration_inventory(root, *, which=shutil.which, toolchains=None):
+    """Metadata-only observation shared by the TUI, installed launcher and MCP."""
+    home = Path.home()
+    config = home / ".config/project-os"
+    instance = home / ".project-os-bridge"
+    def configured(path, *, limit=65536):
+        try:
+            return "configured" if private_provider_file(path, limit=limit) else "not_configured"
+        except (OSError, ValueError):
+            return "unknown"
+
+    def machine(*, pat=False):
+        try:
+            identity = private_infisical_machine()
+            reference = private_netlify_reference() if pat else True
+            if identity and reference:
+                return "configured"
+            return "partial" if pat and reference else "not_configured"
+        except (OSError, ValueError):
+            return "unknown"
+
+    def user_metadata(path):
+        # Native configuration alone cannot identify a user session.
+        state = configured(path)
+        return "unknown" if state == "configured" else state
+
+    def method(name, verify, configuration="unknown", *, route=None):
+        return {"method": name, "configuration": configuration,
+                "state": "not_configured" if configuration == "not_configured" else "not_assessed",
+                "route": route or verify.split(" ", 1)[0], "verify": verify}
+
+    def available(tools):
+        return {tool: bool(which(tool)) for tool in tools}
+
+    rows = {}
+    for name in INTEGRATIONS:
+        provider = NATIVE.get(name)
+        tools = (provider["tool"],) if provider else ()
+        if name == "Git y GitHub":
+            tools = (NATIVE["Git"]["tool"], NATIVE["GitHub CLI"]["tool"])
+            methods = [method("native_github_session", "gh auth status"),
+                       method("git_author", "git var GIT_AUTHOR_IDENT")]
+        elif name == "Local Bridge":
+            tools = ("systemctl",)
+            methods = [method("workos_oauth", "health", configured(instance / "oauth.json"),
+                              route="authenticated Local Bridge")]
+        elif name == "Infisical":
+            methods = [method("universal_auth", "project-os-v3 infisical --verify machine", machine(),
+                              route="project-os-v3 infisical --machine run"),
+                       method("user_session", "project-os-v3 infisical --verify user",
+                              user_metadata(home / ".infisical/infisical-config.json"), route="infisical")]
+        elif name == "Netlify":
+            methods = [method("native_oauth", "netlify api getCurrentUser"),
+                       method("pat_via_infisical", "project-os-v3 netlify --verify", machine(pat=True), route="project-os-v3 netlify")]
+        elif name == "Cloudflare":
+            methods = [method("api_token", "project-os-v3 cloudflare --verify",
+                              configured(cloudflare_token_path(), limit=4096), route="project-os-v3 cloudflare")]
+        elif name == "Resend":
+            tools = ("project-os-resend",)
+            methods = [method("api_key", "project-os-resend verify", configured(config / "resend/session.json"))]
+        elif name == "Google Drive":
+            tools = ("project-os-drive",)
+            methods = [method("desktop_oauth", "Google Drive / Verificar (TUI)",
+                              configured(config / "drive/session.json"), route="project-os-drive")]
+        elif name == "ADB":
+            methods = [method("device_transport", "adb devices (may start ADB)")]
+        elif name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI"}:
+            native = {"AWS CLI v2": ("default_profile", "aws sts get-caller-identity"),
+                      "OCI CLI": ("default_api_key", "oci os ns get"),
+                      "Google Cloud CLI": ("native_oauth", "gcloud auth list")}
+            methods = [method(*native[name])]
+        else:
+            methods = [method("native_session", " ".join(provider["verify"]))]
+        rows[name] = {"tools": available(tools), "authentication": methods}
+    rows["Local Bridge"]["installed_runtime"] = bridge_observer(root) is not None
+    toolchains = build_toolchains() if toolchains is None else toolchains
+    return {"observed_at": datetime.now(timezone.utc).isoformat(), "scope": "local_metadata",
+            "integrations": rows, "toolchains": {
+                name: {"tools": available(executables), "authentication": "not_applicable"}
+                for name, (_, executables, _) in toolchains.TOOLS.items()}}
 
 
 def installed_tunnel(*, run=probe):
@@ -1778,18 +1933,18 @@ def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=
         ui.show(name, ["Configuración privada o sesión pendiente. Usa Configurar o Reconectar."])
         return False
     if name == "Infisical":
-        user_ok = infisical_user_verified(run)
-        try:
-            values = read_infisical_machine()
-        except (OSError, ValueError):
-            ui.show(name, ["Usuario: " + ("verificado" if user_ok else "no confirmado"),
-                           "Machine Identity: configuración local no verificable."])
-            return user_ok
-        machine_ok = values is not None and infisical_machine_login(values, root)
-        ui.show(name, ["Usuario: " + ("verificado" if user_ok else "no confirmado"),
-                       "Machine Identity: " + ("verificada" if machine_ok else
-                                                "no confirmada" if values else "sin configurar")])
-        return user_ok or machine_ok
+        choice = ui.menu("Verificar Infisical", [
+            ("machine", "Machine Identity · solicitar token efímero"),
+            ("user", "Sesión de usuario"), ("back", "Volver")])
+        if choice not in ("machine", "user"):
+            return False
+        state = (infisical_machine_access_status() if choice == "machine" else
+                 "verified" if infisical_user_verified(run) else "unconfirmed")
+        ui.show(name, [{"verified": "Autenticación verificada para el método seleccionado.",
+                        "not_configured": "Machine Identity sin configurar.",
+                        "denied": "Infisical denegó la autenticación de Machine Identity.",
+                        "unconfirmed": "Autenticación sin confirmar para el método seleccionado."}[state]])
+        return state == "verified"
     ok = run(list(provider["verify"]))[0] == 0
     ui.show(name, ["Autenticación verificada. El acceso depende del recurso nativo." if ok else
                    "No se confirmó la sesión. Edita la configuración y revisa la conectividad."])
@@ -2191,15 +2346,31 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
     return False
 
 
+def distribution_support(root, *, run=probe):
+    from runpy import run_path
+
+    if root != Path.home() / "project-os-v3" or root != Path(__file__).resolve().parents[1]:
+        raise ValueError("Distribution location changed")
+    prefix = ["git", "-C", str(root)]
+    code, value = run(prefix + ["rev-parse", "HEAD"])
+    head = value.strip()
+    if code or not reviewed_checkout(root, head, run):
+        raise ValueError("Unverified distribution checkout")
+    code, history = run(prefix + ["rev-list", "--first-parent", "refs/project-os/integrated-main-v1"])
+    if code or head not in history.splitlines():
+        raise ValueError("Unverified integrated revision")
+    helper = root / "tools/project_local.py"
+    code, _ = run(prefix + ["ls-files", "--error-unmatch", "--", "tools/project_local.py"])
+    if code or helper.resolve(strict=True) != helper:
+        raise ValueError("Unverified distribution helper")
+    return run_path(str(helper))
+
+
 def installed_revision(root, *, run=probe):
-    code, output = run(["git", "-C", str(root), "rev-parse", "HEAD"])
-    sha = output.strip()
-    if code or not reviewed_checkout(root, sha, run):
+    try:
+        return distribution_support(root, run=run)["managed_revision"](root, clean=True)
+    except (OSError, ValueError):
         return None
-    code, branch = run(["git", "-C", str(root), "symbolic-ref", "--quiet", "--short", "HEAD"])
-    if code or branch.strip() != "main":
-        return None
-    return sha
 
 
 def bridge_observer(root):
@@ -2226,25 +2397,21 @@ def bridge_observer(root):
 
 
 def bridge_runtime(root, *, run=probe):
-    """Require the reviewed distribution and rollback compatibility for writes."""
+    """Require the reviewed distribution and exact retained rollback for writes."""
     runtime = bridge_observer(root)
     if not runtime:
         return None
     python, sha = runtime
     try:
-        if not reviewed_checkout(root, sha, run):
-            # A compatible rollback restores the wheel while retaining the
-            # clean integrated Git objects needed to read their methodology.
-            prefix = ["git", "-C", str(root)]
-            code, head = run(prefix + ["rev-parse", "HEAD"])
-            if (code or not reviewed_checkout(root, head.strip(), run)
-                    or run(prefix + ["merge-base", "--is-ancestor", sha, head.strip()])[0]):
+        local = distribution_support(root, run=run)
+        head = local["managed_revision"](root, clean=True)
+        if not head:
+            return None
+        if sha != head:
+            receipt = json.loads((python.parents[1] / ".project-os-bridge-install.json").read_bytes())
+            if receipt["sha"] != sha or not local["retained_rollback"](
+                    root, receipt, head, Path.home() / ".project-os-bridge"):
                 return None
-            schema = "local-bridge/src/project_os_bridge/core.py"
-            for revision in (sha, head.strip()):
-                code, source = run(prefix + ["show", revision + ":" + schema])
-                if code or "PRODUCTION_STATE_SCHEMA = 1" not in source.splitlines():
-                    return None
         return python
     except (OSError, ValueError, KeyError, TypeError):
         return None
@@ -2267,16 +2434,53 @@ def bridge_action(python, instance, *args, launch=execute):
                    "--root", str(instance), *args])
 
 
+def reviewed_local_admin(root, *, run=probe):
+    """Permit observation or withdrawal if only the bound admin sources match."""
+    try:
+        if root != Path.home() / "project-os-v3" or root.resolve(strict=True) != root:
+            return False
+        for directory in (root, root / ".git", root / "local-bridge", root / "local-bridge/src"):
+            if directory.is_symlink() or not owned_directory(directory):
+                return False
+        prefix = ["git", "-C", str(root)]
+        code, top = run(prefix + ["rev-parse", "--show-toplevel"])
+        origin_rc, origin = run(prefix + ["config", "--local", "--get-all", "remote.origin.url"])
+        if code or top.strip() != str(root) or origin_rc or origin.strip() != ORIGIN:
+            return False
+        code, bound = run(prefix + ["show-ref", "--verify", "--hash", "refs/project-os/installed-v1"])
+        bound = bound.strip()
+        if code or not re.fullmatch(r"[0-9a-f]{40}", bound):
+            return False
+        code, history = run(prefix + ["rev-list", "--first-parent", "refs/project-os/integrated-main-v1"])
+        if code or bound not in history.splitlines():
+            return False
+        src = "local-bridge/src"
+        code, tracked = run(prefix + ["ls-files", "-v", "--", src])
+        if code or not tracked or any(not row.startswith("H ") for row in tracked.splitlines()):
+            return False
+        code, status = run(prefix + ["status", "--porcelain", "--untracked-files=all", "--", src])
+        return not code and not status and not run(
+            prefix + ["diff", "--no-ext-diff", "--quiet", bound, "--", src])[0]
+    except (OSError, ValueError):
+        return False
+
+
 def bridge_local(root, instance, *args, run=probe, python=None):
-    # Use the TUI's own interpreter and the fixed checkout source for local
-    # withdrawal. Installed-wheel checks still gate runtime operations.
-    bootstrap = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
-                 "runpy.run_module('project_os_bridge.admin', run_name='__main__')")
     status = args == ("status",)
     local_only = ("--local-only",) if status else ()
-    rc, output = run([str(python or sys.executable), "-I", "-B", "-c", bootstrap,
-                      str(root / "local-bridge/src"), "--root", str(instance), *local_only, *args],
-                     timeout=60 if python and args[:1] != ("reconnect",) else 10 if status else None)
+    native = bridge_observer(root) if python is None else None
+    if python is None and native and os.access(native[0], os.X_OK):
+        command = [str(native[0]), "-I", "-B", "-m", "project_os_bridge.admin"]
+    else:
+        if python is not None and bridge_runtime(root) != python:
+            return 1, {"state": "deferred", "reason": "distribution_unverified"}
+        if python is None and not reviewed_local_admin(root, run=run):
+            return 1, {}
+        bootstrap = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+                     "runpy.run_module('project_os_bridge.admin', run_name='__main__')")
+        command = [str(python or sys.executable), "-I", "-B", "-c", bootstrap, str(root / "local-bridge/src")]
+    rc, output = run([*command, "--root", str(instance), *local_only, *args],
+                     timeout=60 if python and args[0] not in ("reconnect", "recover-reconnect") else 10 if status else None)
     try:
         result = json.loads(output)
         return rc, result if isinstance(result, dict) else {}
@@ -2285,6 +2489,8 @@ def bridge_local(root, instance, *args, run=probe, python=None):
 
 
 def bridge_local_diagnostics(root, instance, section, *, run=probe):
+    if not reviewed_local_admin(root, run=run):
+        return None
     bootstrap = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
                  "runpy.run_module('project_os_bridge.diagnostics', run_name='__main__')")
     rc, output = run([sys.executable, "-I", "-B", "-c", bootstrap,

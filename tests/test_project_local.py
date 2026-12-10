@@ -48,6 +48,7 @@ def bind_distribution(kit, sha):
     marker.chmod(0o600)
     git(kit, 'remote', 'add', 'origin', local.OFFICIAL_ORIGIN)
     git(kit, 'update-ref', local.INSTALL_REF, sha)
+    git(kit, 'update-ref', local.INTEGRATED_REF, sha)
 
 
 class Privacy(unittest.TestCase):
@@ -358,8 +359,9 @@ class Versions(unittest.TestCase):
             newer = git(kit, 'rev-parse', 'HEAD')
             self.assertNotEqual(old, newer)
             result = subprocess.run(cmd, env=env, text=True, capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertNotIn(newer, result.stdout)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            git(kit, 'update-ref', local.INTEGRATED_REF, newer, old)
             git(kit, 'update-ref', local.INSTALL_REF, newer, old)
             result = subprocess.run(cmd, env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)

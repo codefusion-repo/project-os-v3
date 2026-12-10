@@ -5,6 +5,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+import urllib.request
 import urllib.error
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -54,7 +55,7 @@ class CanonicalSource(unittest.TestCase):
             kit, _, _, new = fixture(Path(temp))
             url = 'https://api.github.com/repos/codefusion-repo/project-os-v3/commits/' + new
             opener = fake_response(url, {'sha': new})
-            with patch.object(selector.project_local.urllib.request, 'build_opener', return_value=opener):
+            with patch.object(urllib.request, 'build_opener', return_value=opener):
                 self.assertEqual(selector.project_local.verify_canonical(kit, new), new)
             request = opener.open.call_args.args[0]
             self.assertEqual(request.full_url, url)
@@ -73,7 +74,7 @@ class CanonicalSource(unittest.TestCase):
             opener.open.side_effect = error
             out, err = io.StringIO(), io.StringIO()
             with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=kit.parent),
-                  patch.object(selector.project_local.urllib.request, 'build_opener', return_value=opener)):
+                  patch.object(urllib.request, 'build_opener', return_value=opener)):
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     status = selector.main(['--project', str(project), '--adopt', '--target-version', new])
             self.assertEqual(status, 0, err.getvalue())
@@ -92,12 +93,12 @@ class CanonicalSource(unittest.TestCase):
             kit, _, _, new = fixture(Path(temp))
             url = 'https://api.github.com/repos/codefusion-repo/project-os-v3/commits/' + new
             for opener in (fake_response(url, {'sha': 'a' * 40}), fake_response('https://other.invalid/', {'sha': new})):
-                with self.subTest(case=opener), patch.object(selector.project_local.urllib.request, 'build_opener', return_value=opener):
+                with self.subTest(case=opener), patch.object(urllib.request, 'build_opener', return_value=opener):
                     with self.assertRaises(selector.project_local.ProjectError):
                         selector.project_local.verify_canonical(kit, new)
             opener = MagicMock()
             opener.open.side_effect = TimeoutError('no network')
-            with patch.object(selector.project_local.urllib.request, 'build_opener', return_value=opener):
+            with patch.object(urllib.request, 'build_opener', return_value=opener):
                 with self.assertRaises(selector.project_local.ProjectError):
                     selector.project_local.verify_canonical(kit, new)
 
@@ -106,7 +107,7 @@ class CanonicalSource(unittest.TestCase):
             kit, project, _, _ = fixture(Path(temp))
             output = io.StringIO()
             with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=kit.parent),
-                  patch.object(selector.project_local.urllib.request, 'build_opener', side_effect=AssertionError('unexpected network'))):
+                  patch.object(urllib.request, 'build_opener', side_effect=AssertionError('unexpected network'))):
                 with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
                     status = selector.main(['--project', str(project), '--workflow', 'review_for_close'])
             self.assertEqual(status, 0)

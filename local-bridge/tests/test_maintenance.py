@@ -45,6 +45,8 @@ class MaintenanceTests(unittest.TestCase):
         self.enterContext(patch.object(os.path, "lexists", side_effect=lambda path:
             path not in host_markers and lexists(path)))
         self.service = m.Maintenance(self.root, self.kit)
+        self.bound = self.enterContext(patch.object(m.Maintenance, "bound_checkout",
+                                                    lambda service, _installed: service.checkout()))
         for path in (self.root, self.service.state, self.root / "service", self.kit,
                      self.kit / "local-bridge", self.service.venv):
             path.mkdir(mode=0o700)
@@ -770,6 +772,31 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(admin.reconnect(self.root, self.service, OLD), {"state": "reconnected"})
             self.assertEqual([entry.args[1] for entry in operate.call_args_list], ["link", "start"])
         self.assertTrue(self.service.enabled())
+
+    def test_reconnect_fence_requires_confirmed_explicit_withdrawal(self):
+        Jobs(self.service.state)
+        marker = self.service.state / m.FLAGS[0]
+        marker.write_bytes(admin.RECONNECT_FENCE)
+        with self.reconnect_fixture(active="inactive") as (operate, _):
+            self.assertEqual(admin.reconnect(self.root, self.service, OLD),
+                             {"state": "deferred", "reason": "reconnect_fenced"})
+            operate.assert_not_called()
+            operate.return_value = {"active": "deactivating", "pending_job": True}
+            self.assertEqual(admin.reconnect(self.root, self.service, OLD, recover_fence=True),
+                             {"state": "deferred", "reason": "service_transition"})
+            self.assertEqual(marker.read_bytes(), admin.RECONNECT_FENCE)
+            operate.return_value = {"active": "inactive", "pending_job": False}
+            self.assertEqual(admin.reconnect(self.root, self.service, OLD, recover_fence=True),
+                             {"state": "fence_withdrawn"})
+            self.assertEqual([call.args[1] for call in operate.call_args_list], ["stop", "stop"])
+        self.assertFalse(marker.exists())
+
+    def test_linked_missing_database_stays_blocked(self):
+        with self.reconnect_fixture(active="inactive") as (operate, _):
+            self.assertEqual(admin.reconnect(self.root, self.service, OLD),
+                             {"state": "deferred", "reason": "jobs_or_cleanup_unconfirmed"})
+            self.assertFalse((self.service.state / "jobs.sqlite3").exists())
+            operate.assert_not_called()
 
     def test_local_revoke_and_stop_precede_accepted_or_recovery_state(self):
         self.launch.side_effect = subprocess.TimeoutExpired("systemd", 10)
@@ -1901,7 +1928,8 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_preflight_failure_persists_safe_code_and_exit_status(self):
         result = self.submit()
-        with patch.object(self.service, "lifecycle", side_effect=m.CommandFailure("COMMAND_FAILED", 17)), \
+        with patch.object(self.service, "checkout", return_value=(OLD, "main")), \
+                patch.object(self.service, "lifecycle", side_effect=m.CommandFailure("COMMAND_FAILED", 17)), \
                 self.assertLogs(m.LOG, "WARNING") as logs:
             self.assertFalse(self.service.run(result["id"]))
         status = self.service.status("request-1")
@@ -1912,7 +1940,8 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_failure_does_not_disclose_exception_or_raw_command(self):
         result = self.submit()
-        with patch.object(self.service, "lifecycle", side_effect=RuntimeError("secret-fixture-payload")), \
+        with patch.object(self.service, "checkout", return_value=(OLD, "main")), \
+                patch.object(self.service, "lifecycle", side_effect=RuntimeError("secret-fixture-payload")), \
                 self.assertLogs(m.LOG, "WARNING") as logs:
             self.assertFalse(self.service.run(result["id"]))
         self.assertNotIn("secret-fixture-payload", json.dumps(self.service.status("request-1")))

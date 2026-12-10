@@ -1,4 +1,8 @@
+import hashlib
 import json
+import shutil
+import subprocess
+import sys
 import os
 import sqlite3
 import tempfile
@@ -170,6 +174,76 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertNotIn("private", json.dumps(result))
         with self.assertRaises(ValueError):
             self.diagnostics.collect("../../etc/shadow")
+
+    def test_shared_inventory_checks_distribution_and_restored_receipt_before_import(self):
+        from project_os_bridge.maintenance import Maintenance, ORIGIN, receipt
+
+        repo = Path(__file__).resolve().parents[2]
+        home = self.root / "home"
+        home.mkdir(mode=0o700)
+        kit = home / "project-os-v3"
+        kit.mkdir(mode=0o700)
+        shutil.copytree(repo / "tools", kit / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+        source = kit / "local-bridge/src/project_os_bridge"
+        source.mkdir(parents=True)
+        (source / "core.py").write_text("PRODUCTION_STATE_SCHEMA = 1\n")
+        (kit / ".gitignore").write_text(".venv/\n.venv-install.*/\n")
+        def git(*args):
+            return subprocess.check_output(["/usr/bin/git", "-C", str(kit), *args], text=True).strip()
+
+        def commit(message):
+            git("add", ".")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", message)
+            return git("rev-parse", "HEAD")
+
+        git("init", "-qb", "main")
+        (kit / ".git").chmod(0o700)
+        git("remote", "add", "origin", ORIGIN)
+        older = commit("previous")
+        (kit / "readiness.txt").write_text("integrated")
+        head = commit("integrated")
+        git("update-ref", "refs/project-os/installed-v1", head)
+        git("update-ref", "refs/project-os/integrated-main-v1", head)
+        ui = kit / ".venv"
+        ui.mkdir(mode=0o700)
+        marker = ui / ".project-os-v3"
+        marker.touch(mode=0o600)
+        marker.write_text("project-os-v3 isolated environment\n")
+        runtime = kit / "local-bridge/.venv"
+        runtime.mkdir(mode=0o700)
+        config = runtime / "pyvenv.cfg"
+        config.write_bytes(b"synthetic venv configuration")
+        source_receipt = {"sha": older, "wheel_sha256": "c" * 64}
+        receipt_file = runtime / ".project-os-bridge-install.json"
+        receipt_file.touch(mode=0o600)
+        receipt_file.write_text(json.dumps(source_receipt))
+        tx_dir = runtime.parent / (".venv-install.archive-" + head)
+        tx = tx_dir / "transaction.json"
+        with patch.object(Path, "home", return_value=home), patch.object(sys, "prefix", str(runtime)):
+            maintenance = Maintenance(self.root, kit)
+            with self.assertRaises(PermissionError):
+                maintenance.bound_checkout(receipt(runtime))
+            tx_dir.mkdir(mode=0o700)
+            tx.touch(mode=0o600)
+            tx.write_text(json.dumps({"format": 1, "phase": "restored", "root": str(self.root),
+                "path": str(runtime), "sha": head, "prior": {"reviewed": source_receipt, "identity": {
+                    "receipt": source_receipt, "dev": runtime.stat().st_dev, "ino": runtime.stat().st_ino,
+                    "config_sha256": hashlib.sha256(config.read_bytes()).hexdigest()}}}))
+            data = self.diagnostics.collect("integrations")
+            self.assertEqual(data["status"], "observed")
+            self.assertIn("Infisical", data["data"]["integrations"])
+            self.assertIn("android", data["data"]["toolchains"])
+            self.assertNotIn(str(home), json.dumps(data))
+            config.write_bytes(b"changed runtime")
+            self.assertEqual(self.diagnostics.collect("integrations")["status"], "unavailable")
+            # A descendant can carry the same state schema and still be unbound.
+            sentinel = self.root / "source-loaded"
+            (kit / "tools/provider_setup.py").write_text(
+                f"from pathlib import Path\nPath({str(sentinel)!r}).touch()\n")
+            commit("unapproved local code")
+            data = self.diagnostics.collect("integrations")
+            self.assertEqual(data["status"], "unavailable")
+            self.assertFalse(sentinel.exists())
 
     def test_service_uses_exact_unit_read_only(self):
         from unittest.mock import Mock
