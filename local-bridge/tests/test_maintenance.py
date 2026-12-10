@@ -93,6 +93,50 @@ class MaintenanceTests(unittest.TestCase):
             admin.main()
         return json.loads(output.getvalue())
 
+    def test_admin_recovers_exact_stopped_install_and_replays_confirmation(self):
+        self.kit.rename(self.kit.with_name("project-os-v3"))
+        self.kit = self.kit.with_name("project-os-v3")
+        service = self.service = m.Maintenance(self.root, self.kit)
+        (self.kit / ".git").mkdir(mode=0o700)
+        with patch.object(service, "launch"):
+            ident = self.submit()["id"]
+        with service.locked():
+            record = service.current()
+            service.transition(record, "RUNNING", "installing", flags=[m.FLAGS[0]])
+        checkout = Mock(side_effect=[(NEW, "main"), (OLD, "main"), (OLD, "main")])
+        backend = Mock()
+        ref = "refs/project-os/installed-v1"
+
+        def git(_kit, op, *args):
+            if op == "show-ref":
+                self.assertEqual(args[-1], ref)
+                return OLD
+            if op == "merge-base":
+                self.assertEqual(args, ("--is-ancestor", OLD, NEW))
+                return ""
+            self.assertEqual(op, "rev-list")
+            return NEW + "\n" + OLD if args[-1] == NEW else OLD
+
+        with (patch.object(Path, "home", return_value=self.kit.parent),
+              patch.object(service, "checkout", checkout),
+              patch.object(service, "coordinator", backend),
+              patch.object(service, "reconcile_restored_distribution", return_value=OLD),
+              patch.object(service, "lifecycle") as lifecycle_status,
+              patch.object(m, "git", side_effect=git)):
+            self.admin_command("update-recover", ident, fails=True)  # Access still present.
+            m.revoke_browser(self.root)
+            self.admin_command("update-recover", "c" * 64, fails=True)
+            backend.assert_not_called()
+            result = self.admin_command("update-recover", ident)
+            self.assertEqual(self.admin_command("update-recover", ident), result)
+        backend.assert_called_once_with(NEW, "recover", "--maintenance-request", ident)
+        lifecycle_status.assert_called_once_with("status", active_states=("active", "inactive"))
+        self.assertEqual((result["id"], result["state"], result["archived"]),
+                         (ident, "LOCAL_RECOVERY_REQUIRED", True))
+        self.assertEqual(result["recovery"], {"state": "LOCAL_READY", "diagnostic": None})
+        self.assertFalse(service.active.exists())
+        self.assertFalse((service.state / m.FLAGS[0]).exists())
+
     def assert_mcp_admission(self, service, *, ready, state, request_state=None):
         verifier = SimpleNamespace(subject="fixture", client_id="fixture-client", enabled=service.enabled,
                                    issuer="https://issuer.example", resource="https://bridge.example/mcp")
@@ -1155,7 +1199,7 @@ class MaintenanceTests(unittest.TestCase):
                 self.assertFalse(service.enabled())
                 if revoke_during:
                     self.assertFalse((service.state / m.FLAGS[0]).exists())
-                    self.assertEqual(events, ["stop", "fence", "restore", "archive", "release"])
+                    self.assertEqual(events, ["stop", "fence", "restore", "release"])
                 else:
                     self.assertEqual(events[-1], fail)
             with self.assertRaises(ValueError):
@@ -1164,7 +1208,7 @@ class MaintenanceTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(status["state"], "SUCCEEDED")
             self.assertEqual(status["readiness_basis"], "local_tls_and_anonymous_401")
-            self.assertEqual(events, ["stop", "fence", "restore", "archive", "release", "start", "readiness"]
+            self.assertEqual(events, ["stop", "fence", "restore", "release", "start", "readiness"]
                              if rollback else ["stop", "fast-forward", "fence", "upgrade",
                                                "release", "start", "readiness"])
             self.assertEqual(m.receipt(service.venv), PREVIOUS if rollback else TARGET)
@@ -1184,7 +1228,7 @@ class MaintenanceTests(unittest.TestCase):
         for rollback in (False, True):
             checkout = [] if rollback else ["fast-forward"]
             fenced = ["stop", *checkout, "fence"]
-            applied = ["restore", "archive"] if rollback else ["upgrade"]
+            applied = ["restore"] if rollback else ["upgrade"]
             installation = "restoring" if rollback else "installing"
             stages = (
                 ("accepted", "preflight", []),
@@ -1467,7 +1511,7 @@ class MaintenanceTests(unittest.TestCase):
             with (self.fail_save(service.active, "after_dir_sync", match=lambda data: data["stage"] == "starting"),
                   self.fail_save(evidence, "dir_sync"), self.assertRaises(OSError)):
                 service.run(ident)
-            self.assertEqual(events, ["stop", "fence", "restore", "archive", "release"])
+            self.assertEqual(events, ["stop", "fence", "restore", "release"])
             self.assertEqual(m.receipt(service.venv), PREVIOUS)
             self.assertFalse(service.enabled())
             fresh = m.Maintenance(self.root, self.kit)

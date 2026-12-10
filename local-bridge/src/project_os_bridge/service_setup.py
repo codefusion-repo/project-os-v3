@@ -252,13 +252,12 @@ def prepare_initial_jobs(state):
                 for table in tables & {"jobs", "job_events", "artifacts"}:
                     if conn.execute("SELECT 1 FROM " + table + " LIMIT 1").fetchone():
                         raise RuntimeError("Historical jobs preserved")
-        Jobs(state)
-    if not os.path.lexists(db):
-        raise RuntimeError("Historical jobs database unavailable")
-    jobs = Jobs(state, read_only=True)
-    jobs.verify_schema()
-    if pending:
+        Jobs(state, verify_on_create=True)
         marker.unlink()
+    else:
+        if not os.path.lexists(db):
+            raise RuntimeError("Historical jobs database unavailable")
+        Jobs(state, read_only=True).verify_schema()
     # A retry after unlink succeeded but fsync failed must confirm durability.
     sync_dir(state)
 

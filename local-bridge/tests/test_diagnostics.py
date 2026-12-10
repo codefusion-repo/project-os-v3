@@ -209,11 +209,9 @@ class DiagnosticsTests(unittest.TestCase):
         (kit / "previous-file").unlink()
         with (kit / ".gitignore").open("a") as stream:
             stream.write("previous-file\n")
-        # The candidate has a different generated launcher, as a future
-        # stable update might. Both generators remain in exact Git blobs.
-        installer = kit / "install.sh"
-        installer.write_text(installer.read_text().replace(
-            "print('bound=$('", "print('# fixture candidate launcher')\nprint('bound=$('"))
+        # Shipped installer code can change without changing the entry point.
+        with (kit / "install.sh").open("a") as stream:
+            stream.write("\n# revised installer\n")
         git("add", "-u")
         head = commit("integrated")
         git("update-ref", "refs/project-os/installed-v1", head)
@@ -260,10 +258,16 @@ class DiagnosticsTests(unittest.TestCase):
             interpreter.unlink()
             interpreter.symlink_to("/usr/bin/python3")
             # Simulate the exact early-build failure: the wheel is restored,
-            # but the previous refs were never advanced by prepare-current.
+            # but the previous refs were never advanced by the coordinator.
             git("update-ref", "refs/project-os/installed-v1", older)
             git("update-ref", "refs/project-os/integrated-main-v1", older)
             record = {"request": {"target_sha": head}, "previous": source_receipt}
+            launcher = home / ".local/bin/project-os-v3"
+            launcher.parent.mkdir(parents=True)
+            launcher.parent.chmod(0o755)
+            launcher.touch(mode=0o700)
+            launcher.write_bytes((kit / "tools/launcher.py").read_bytes())
+            original = (launcher.stat().st_ino, launcher.stat().st_mtime_ns, launcher.read_bytes())
             collision = kit / "previous-file"
             collision.write_text("ignored local bytes")
             with self.assertRaises(RuntimeError):
@@ -271,14 +275,10 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertEqual(collision.read_text(), "ignored local bytes")
             self.assertEqual(git("rev-parse", "HEAD"), head)
             collision.unlink()
-            launcher = home / ".local/bin/project-os-v3"
-            launcher.parent.mkdir(parents=True)
-            launcher.parent.chmod(0o755)
-            launcher.touch(mode=0o700)
-            launcher.write_bytes(maintenance.launcher_bytes(head))
-            self.assertNotEqual(launcher.read_bytes(), maintenance.launcher_bytes(older))
             self.assertEqual(maintenance.reconcile_restored_distribution(record, head, "main", older), older)
-            self.assertEqual(launcher.read_bytes(), maintenance.launcher_bytes(older))
+            self.assertEqual(maintenance.reconcile_restored_distribution(record, older, "main", older), older)
+            self.assertEqual((launcher.stat().st_ino, launcher.stat().st_mtime_ns, launcher.read_bytes()),
+                             original)
             maintenance.verify_launcher(older)
             launcher.parent.chmod(0o775)
             with self.assertRaises(PermissionError):

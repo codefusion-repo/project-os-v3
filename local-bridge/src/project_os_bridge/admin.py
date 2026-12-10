@@ -249,6 +249,8 @@ def main():
     update_status.add_argument("--id")
     reconcile = commands.add_parser("update-reconcile", help="Resolve an exact local maintenance request")
     reconcile.add_argument("id")
+    recover = commands.add_parser("update-recover", help="Restore the predecessor of a stopped update")
+    recover.add_argument("id")
     update = commands.add_parser("update-apply")
     update.add_argument("expected_sha")
     update.add_argument("target_sha")
@@ -321,6 +323,10 @@ def main():
                 result = maintenance.reconcile_local(args.id)
             except ADMIN_ERRORS:
                 parser.exit(1, "MAINTENANCE_RECONCILIATION_UNCONFIRMED: check the request status and local evidence.\n")
+            print(json.dumps(result, ensure_ascii=True))
+            return
+        if action == "update-recover":
+            result = maintenance.recover_local(args.id)
             print(json.dumps(result, ensure_ascii=True))
             return
         if action in ("tls-status", "renew-tls", "audit-status", "archive-audit"):

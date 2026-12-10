@@ -232,6 +232,26 @@ def canonical_json(endpoint):
         self.git(self.kit, "restore", "version.txt")
         self.assertNotEqual(self.install("--prepare-current", next_sha, source=self.kit / "install.sh").returncode, 0)
 
+    def test_update_preserves_foreign_launcher_and_requires_explicit_change_of_source(self):
+        self.bootstrap_ui()
+        before = self.launcher.read_bytes()
+        self.launcher.write_bytes(b"foreign launcher\n")
+        target = self.next_main()
+        script = self.kit / "install.sh"
+        result = self.install(target, source=script)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.launcher.read_bytes(), b"foreign launcher\n")
+        self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
+        self.launcher.write_bytes(before)
+        with (self.staging / "tools/launcher.py").open("ab") as source:
+            source.write(b"\n# Future entry point changes require explicit maintenance.\n")
+        target = self.next_main()
+        result = self.install(target, source=script)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("mantenimiento explícito", result.stderr)
+        self.assertEqual(self.launcher.read_bytes(), before)
+        self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
+
     def test_foreign_venv_is_preserved_without_execution(self):
         self.bootstrap_ui()
         shutil.rmtree(self.kit / ".venv")
@@ -454,13 +474,19 @@ def canonical_json(endpoint):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(json.loads(result.stdout)["browser_revoked"])
         self.assertFalse(marker.exists())
+        marker.touch(mode=0o600)
+        result = subprocess.run([self.launcher, "bridge-local", "stop"], env=self.env,
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 1)  # The fixture has no prepared unit.
+        self.assertTrue(json.loads(result.stdout)["browser_revoked"])
+        self.assertFalse(marker.exists())
         self.assertNotEqual(subprocess.run([self.launcher, "--list"], env=self.env,
                                           capture_output=True).returncode, 0)
 
     def test_launcher_reconciles_cut_after_managed_ref_even_if_main_moves(self):
         self.bootstrap_ui()
         target = self.next_main()
-        self.launcher.chmod(0o600)
+        before = self.launcher.stat()
         self.cut.touch()
         script = self.kit / "install.sh"
         result = self.install(target, source=script)
@@ -468,8 +494,10 @@ def canonical_json(endpoint):
         pending = self.kit / ".git/project-os-ui-pending"
         self.assertTrue(pending.exists())
         self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/installed-v1"), target)
-        # The launcher is now durable before the installed ref advances.
-        self.assertEqual(self.launcher.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.launcher.stat().st_ino, before.st_ino)
+        self.assertEqual(self.launcher.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertNotEqual(subprocess.run([self.launcher, "--list"], env=self.env,
+                                          capture_output=True).returncode, 0)
         self.next_main()
         result = self.install(target, source=script)
         self.assertEqual(result.returncode, 0, result.stderr)

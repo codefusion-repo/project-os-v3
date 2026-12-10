@@ -130,21 +130,6 @@ pip_run check
 # full suite. Here the installed HTTP entry point must import and parse help.
 stage=51
 "${clean[@]}" "$VENV/bin/python" -I -B "$VENV/bin/project-os-bridge-http" --help >/dev/null
-# Supervised updates also prepare the launcher and its mandatory isolated UI
-# runtime. This runs inside the existing recorded writer process group and
-# inherited maintenance locks, before receipt/activation. Initial standalone
-# Bridge installs do not change the owner's launcher.
-supervised="$("$host_python" -I - "$KIT/local-bridge/.venv-install.guard/active.json" <<'PY'
-import json, sys
-from pathlib import Path
-tx = json.loads(Path(sys.argv[1]).read_text())
-print("yes" if tx["root"] is not None else "no")
-PY
-)"
-if [ "$supervised" = yes ]; then
-  env -i PATH=/usr/bin:/bin HOME="$HOME" LC_ALL=C PIP_CONFIG_FILE=/dev/null \
-    /bin/sh "$KIT/install.sh" --prepare-current "$1" "$lock_fd"
-fi
 # A receipt is evidence of this successful installation, not a signature or
 # a substitute for reviewed Git/CI and host provenance.
 stage=50

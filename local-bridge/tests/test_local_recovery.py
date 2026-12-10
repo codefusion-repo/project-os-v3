@@ -79,7 +79,7 @@ class LocalRecoveryTests(unittest.TestCase):
 
         with (patch.object(upgrade, "lock", side_effect=fixture_lock),
               patch.object(upgrade, "check_unit") as check_unit):
-            for action in ("fence", "restore", "upgrade", "archive", "unarchive", "release", "recover-release"):
+            for action in ("fence", "restore", "upgrade", "release", "recover-release", "recover"):
                 with (self.subTest(action=action),
                       self.assertRaisesRegex(RuntimeError, "Unfinished local TLS or audit recovery"),
                       upgrade.maintenance(self.root, bound, action=action)):

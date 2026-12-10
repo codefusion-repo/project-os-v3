@@ -104,176 +104,76 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual((self.backup / "candidate/identity").read_text(), "new")
 
 
-    def relocate(self, sha, *, unarchive=False, root=None):
-        with upgrade.checkout_guard(self.kit) as (guard, fd):
-            upgrade.relocate_backup(self.kit, guard, sha, self.bound, root,
-                                    unarchive=unarchive)
-
-    def test_consecutive_offline_upgrades_and_reverse_rollback(self):
-        self.replace(self.candidate)
-        archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
-        before = (self.backup / upgrade.TRANSACTION).read_bytes()
-        self.relocate(self.sha)
-        self.relocate(self.sha)  # idempotent, no new copy
-        self.assertEqual((archive / upgrade.TRANSACTION).read_bytes(), before)
-        self.assertFalse(self.backup.exists())
-        with self.assertRaises(RuntimeError):
-            upgrade.check_release(self.kit, self.sha, self.guard, self.bound)
-
-        next_sha, next_wheel = "5" * 40, "6" * 64
-        def build(kit, sha, wheel, active, tx, fds):
-            self.make_venv(self.venv, "next")
-            self.write_receipt(self.venv, sha, wheel)
-        with upgrade.checkout_guard(self.kit) as (guard, fd):
-            upgrade.replace(self.kit, next_sha, next_wheel, guard, (fd,),
-                            self.bound, self.sha, self.wheel, run=build)
-        self.assertTrue(archive.is_dir())
-        upgrade.check_release(self.kit, next_sha, self.guard, self.bound)
-        with self.assertRaises(RuntimeError):
-            self.relocate(self.sha, unarchive=True)
-        with upgrade.checkout_guard(self.kit):
-            upgrade.restore(self.venv, self.backup, self.active,
-                                            next_sha, self.bound)
-        self.assertEqual((self.venv / "identity").read_text(), "new")
-        self.relocate(next_sha)
-        self.relocate(self.sha, unarchive=True)
-        self.relocate(self.sha, unarchive=True)
-        self.assertEqual((self.backup / upgrade.TRANSACTION).read_bytes(), before)
-        self.restore()
-        self.assertEqual((self.venv / "identity").read_text(), "old")
-        self.assertTrue((self.bridge / (upgrade.ARCHIVE_PREFIX + next_sha)).is_dir())
-
-    def test_return_to_same_reviewed_sha_reuses_candidate_and_preserves_chain(self):
-        self.replace(self.candidate)
-        candidate = upgrade.identity(self.venv)
-        prior = upgrade.identity(self.backup / "previous")
-        for _ in range(2):
-            self.restore()
-            self.relocate(self.sha)
-            archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
-            self.assertFalse(self.backup.exists())
-            upgrade.check_release(self.kit, self.sha, self.guard, self.bound)
-            self.assertEqual(upgrade.identity(self.venv), prior)
-            self.assertEqual(upgrade.identity(archive / "candidate"), candidate)
-            run = Mock(side_effect=AssertionError("No rebuild"))
-            self.replace(run)
-            run.assert_not_called()
-            self.assertFalse(archive.exists())
-            self.assertEqual(upgrade.identity(self.venv), candidate)
-            self.assertEqual(upgrade.identity(self.backup / "previous"), prior)
-            upgrade.check_release(self.kit, self.sha, self.guard, self.bound)
-
-    def test_return_rejects_wrong_wheel_and_changed_candidate(self):
-        self.replace(self.candidate)
-        self.restore()
-        self.relocate(self.sha)
-        archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
-        run = Mock()
-        with upgrade.checkout_guard(self.kit) as (guard, fd):
-            with self.assertRaises(ValueError):
-                upgrade.replace(self.kit, self.sha, "9"*64, guard, (fd,), self.bound,
-                                self.old_sha, self.old_wheel, run=run)
-        self.write_receipt(archive / "candidate", self.sha, "9"*64)
-        with self.assertRaises(RuntimeError):
-            self.replace(run)
-        run.assert_not_called()
-        self.assertTrue(archive.is_dir())
-        self.assertEqual((self.venv / "identity").read_text(), "old")
-
-    def test_interrupted_return_recovers_prior_without_losing_candidate(self):
-        self.replace(self.candidate)
-        self.restore()
-        self.relocate(self.sha)
-        original_move = upgrade.move
-        def fail(source, target):
-            if source == self.backup / "candidate":
-                raise OSError("synthetic interruption before candidate activation")
-            return original_move(source, target)
-        run = Mock()
-        with patch.object(upgrade, "move", side_effect=fail):
-            with self.assertRaises(upgrade.InstallFailure) as caught:
-                self.replace(run)
-        self.assertEqual(caught.exception.rollback, "restored")
-        self.assertFalse(self.active.exists())
-        self.assertEqual((self.venv / "identity").read_text(), "old")
-        archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
-        self.assertFalse(self.backup.exists())
-        self.assertEqual((archive / "candidate/identity").read_text(), "new")
-        upgrade.check_release(self.kit, self.sha, self.guard, self.bound)
-        record = {"stage": "installing", "request": {"action": "update",
-                  "target_sha": self.sha, "expected_sha": self.old_sha,
-                  "wheel_sha256": self.wheel},
-                  "previous": {"sha": self.old_sha, "wheel_sha256": self.old_wheel}}
-        with patch.object(upgrade, "suspended_request", return_value=record):
-            upgrade.verify_failed_restore(self.kit, self.sha, self.guard, self.bound, None, "fixture")
-            record["request"]["wheel_sha256"] = "9"*64
-            with self.assertRaises(RuntimeError):
-                upgrade.verify_failed_restore(self.kit, self.sha, self.guard, self.bound, None, "fixture")
-        self.replace(run)
-        run.assert_not_called()
-        self.assertEqual((self.venv / "identity").read_text(), "new")
-
-    def test_archive_refuses_active_writer_conflict_and_identity_change(self):
-        self.replace(self.candidate)
-        archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
-        upgrade.save_json(self.active, {})
-        with self.assertRaises(RuntimeError):
-            self.relocate(self.sha)
-        self.active.unlink()
-        with patch.object(upgrade, "group_busy", return_value=True):
-            with self.assertRaises(RuntimeError):
-                self.relocate(self.sha)
-        archive.mkdir(mode=0o700)
-        with self.assertRaises(RuntimeError):
-            self.relocate(self.sha)
-        archive.rmdir()
-        self.write_receipt(self.backup / "previous", self.sha, self.wheel)
-        with self.assertRaises(ValueError):
-            self.relocate(self.sha)
-        self.assertTrue(self.backup.is_dir())
-        self.assertFalse(archive.exists())
-
-    def test_upgrade_rejects_unknown_changed_or_disconnected_archive(self):
-        self.replace(self.candidate)
-        self.relocate(self.sha)
-        archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
-        next_sha, next_wheel = "5" * 40, "6" * 64
-        run = Mock()
-        def attempt(sha=next_sha):
-            with upgrade.checkout_guard(self.kit) as (guard, fd):
-                upgrade.replace(self.kit, sha, next_wheel, guard, (fd,),
-                                self.bound, self.sha, self.wheel, run=run)
-        foreign = self.bridge / (upgrade.ARCHIVE_PREFIX + "unknown")
-        foreign.mkdir(mode=0o700)
-        with self.assertRaises(ValueError):
-            attempt()
-        foreign.rmdir()
-        with self.assertRaises(ValueError):
-            attempt(self.sha)
-        tx = upgrade.read_json(archive / upgrade.TRANSACTION)
-        changed = dict(tx, candidate_identity={**tx["candidate_identity"], "ino": -1})
-        upgrade.save_json(archive / upgrade.TRANSACTION, changed)
-        with self.assertRaises(RuntimeError):
-            attempt()
-        upgrade.save_json(archive / upgrade.TRANSACTION, tx)
-        with patch.object(upgrade, "group_busy", return_value=True):
-            with self.assertRaises(RuntimeError):
-                attempt()
-        self.write_receipt(archive / "previous", self.sha, self.wheel)
-        with self.assertRaises(ValueError):
-            attempt()
-        run.assert_not_called()
-        self.assertFalse(self.active.exists())
-        self.assertFalse(self.backup.exists())
-        self.assertEqual((self.venv / "identity").read_text(), "new")
-
-    def test_public_cli_recovers_chain_without_changing_maintenance_checkout(self):
+    def test_public_cli_rolls_back_and_rebuilds_same_approved_wheel(self):
         self.public_cli_recovery()
 
-    def test_public_cli_archives_verified_failed_production_restore(self):
+    def test_public_cli_releases_verified_failed_production_restore(self):
         self.public_cli_recovery(failed=True)
 
-    def public_cli_recovery(self, *, failed=False):
+    def test_public_cli_recovers_process_cut_by_maintenance_id(self):
+        self.public_cli_recovery(cut=True)
+
+    def test_superseded_backup_rename_cut_does_not_block_rebuild(self):
+        self.replace(self.candidate)
+        self.restore()
+        old = (self.backup / upgrade.TRANSACTION).read_bytes()
+        sync = upgrade.sync_directory
+
+        def interrupted(path):
+            if path == self.bridge and not self.backup.exists():
+                raise OSError("fixture EIO after archive rename")
+            sync(path)
+
+        never_run = Mock()
+        with patch.object(upgrade, "sync_directory", side_effect=interrupted):
+            with self.assertRaises(OSError):
+                self.replace(never_run)
+        never_run.assert_not_called()
+        self.assertFalse(self.active.exists())
+        archive, = self.bridge.glob(upgrade.ARCHIVE_PREFIX + self.sha + "-*")
+        self.assertEqual((archive / upgrade.TRANSACTION).read_bytes(), old)
+        self.assertEqual((archive / "candidate/identity").read_text(), "new")
+        self.assertEqual((self.venv / "identity").read_text(), "old")
+        with self.assertRaisesRegex(ValueError, "Released runtime is unverified"):
+            upgrade.check_release(self.kit, self.sha, self.guard, self.bound)
+        rebuilt = Mock(side_effect=self.candidate)
+        self.replace(rebuilt)
+        rebuilt.assert_called_once()
+        self.assertEqual((archive / upgrade.TRANSACTION).read_bytes(), old)
+
+    def test_reapply_never_runs_partial_candidate_and_preserves_legacy_archives(self):
+        archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
+        archive.mkdir(mode=0o700)
+        (archive / "sentinel").write_text("legacy archive")
+
+        def fail(*args):
+            self.make_venv(self.venv, "partial")
+            raise subprocess.CalledProcessError(49, ["fixture"])
+
+        for _ in range(2):
+            with self.assertRaises(upgrade.InstallFailure):
+                self.replace(fail)
+        self.replace(self.candidate)
+        for archived in self.bridge.glob(upgrade.ARCHIVE_PREFIX + self.sha + "-*"):
+            self.assertEqual((archived / "candidate/identity").read_text(), "partial")
+        self.assertEqual(len(list(self.bridge.glob(upgrade.ARCHIVE_PREFIX + self.sha + "-*"))), 2)
+        self.assertEqual((archive / "sentinel").read_text(), "legacy archive")
+
+    def test_conflicting_backup_and_mount_preserve_current_runtime(self):
+        self.replace(self.candidate)
+        (self.backup / "candidate").mkdir(mode=0o700)
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            self.restore()
+        self.assertEqual((self.venv / "identity").read_text(), "new")
+        (self.backup / "candidate").rmdir()
+        mountinfo = b"1 2 0:1 / " + os.fsencode(self.backup / "previous/submount") + b" rw - tmpfs tmpfs rw\n"
+        with patch("builtins.open", unittest.mock.mock_open(read_data=mountinfo)):
+            with self.assertRaisesRegex(RuntimeError, "mount"):
+                self.restore()
+        self.assertEqual((self.venv / "identity").read_text(), "new")
+        self.assertTrue((self.backup / "previous").exists())
+
+    def public_cli_recovery(self, *, failed=False, cut=False):
         # Real CLI parser, Git identity, SQLite and filesystem/locks. Mock only
         # external host state and package building.
         def git(*args):
@@ -284,15 +184,28 @@ class UpgradeTests(unittest.TestCase):
         git("remote", "add", "origin", upgrade.ORIGIN)
         (self.kit / ".gitignore").write_text(".venv/\n.venv-install.*/\n")
         (self.kit / "tracked").write_text("first")
+        launcher_src = self.kit / "tools/launcher.py"
+        launcher_src.parent.mkdir()
+        shutil.copyfile(Path(upgrade.__file__).resolve().parents[2] / "tools/launcher.py", launcher_src)
         guard = Path("src/project_os_bridge/maintenance_guard.py")
         (self.bridge / guard).parent.mkdir(parents=True)
         shutil.copyfile(Path(upgrade.__file__).resolve().parents[1] / guard, self.bridge / guard)
         git("add", ".")
         git("commit", "-qm", "first")
+        self.old_sha = git("rev-parse", "HEAD")
+        self.write_receipt(self.venv, self.old_sha, self.old_wheel)
+        git("update-ref", upgrade.INSTALL_REF, self.old_sha)
+        git("update-ref", upgrade.INTEGRATED_REF, self.old_sha)
+        (self.kit / "tracked").write_text("second")
+        git("commit", "-qam", "second")
         self.sha = git("rev-parse", "HEAD")
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         fixture = Path(temp.name).resolve()
+        launcher = fixture / "project-os-v3-launcher"
+        shutil.copyfile(launcher_src, launcher)
+        launcher.chmod(0o700)
+        old_launcher = (launcher.stat().st_ino, launcher.stat().st_mtime_ns, launcher.read_bytes())
         root = fixture / "instance"
         root.mkdir(mode=0o700)
         # Ignore only host Git markers above the owned fixture.
@@ -325,7 +238,9 @@ class UpgradeTests(unittest.TestCase):
         def local_lock(path):
             return real_lock(root / "service/lifecycle.lock" if path.name ==
                              "project-os-bridge-lifecycle.lock" else path)
+        builds = []
         def build(kit, sha, wheel, active, tx, fds):
+            builds.append(sha)
             self.make_venv(self.venv, sha)
             if failed and sha == self.sha:
                 raise subprocess.CalledProcessError(49, ["private-fixture-argument"],
@@ -348,39 +263,74 @@ class UpgradeTests(unittest.TestCase):
             if failed:
                 self.failed_cli_recovery(cli, git, root, unit)
                 return
+            if cut:
+                self.cut_cli_recovery(cli, git, root, unit)
+                return
             cli("fence")
-            cli("upgrade", "--expected-wheel", self.wheel, "--previous-sha",
-                self.old_sha, "--previous-wheel", self.old_wheel)
-            (self.kit / "tracked").write_text("second")
-            git("commit", "-qam", "second")
-            next_sha, next_wheel = git("rev-parse", "HEAD"), "6" * 64
-            cli("archive", "--rollback-sha", self.sha)
-            with self.assertRaises(SystemExit):
-                cli("release")
-            cli("upgrade", "--expected-wheel", next_wheel, "--previous-sha",
-                self.sha, "--previous-wheel", self.wheel)
-            cli("restore")
-            cli("archive", "--rollback-sha", next_sha)
+            args = ("--expected-wheel", self.wheel, "--previous-sha", self.old_sha,
+                    "--previous-wheel", self.old_wheel)
+            cli("upgrade", *args)
             cli("release")
-            self.assertFalse(loaded)
-            self.assertFalse(self.backup.exists())  # older runtime preflight
-            cli("fence")
-            with patch.object(upgrade, "build_runner", return_value=Mock(
-                    side_effect=AssertionError("Retained runtime must not rebuild"))):
-                cli("upgrade", "--expected-wheel", next_wheel, "--previous-sha",
-                    self.sha, "--previous-wheel", self.wheel)
-            cli("release")
-            self.assertEqual(upgrade.identity(self.venv)["receipt"],
-                             {"sha": next_sha, "wheel_sha256": next_wheel})
+            self.assertEqual(git("rev-parse", upgrade.INSTALL_REF), self.sha)
+            self.assertEqual(git("rev-parse", upgrade.INTEGRATED_REF), self.sha)
             cli("fence")
             cli("restore")
-            cli("archive", "--rollback-sha", next_sha)
-            cli("unarchive", "--rollback-sha", self.sha)
-            cli("restore", "--rollback-sha", self.sha)
-            cli("release", "--rollback-sha", self.sha)
-            self.assertEqual(git("rev-parse", "HEAD"), next_sha)
-            self.assertEqual((self.venv / "identity").read_text(), "old")
+            cli("release")
+            self.assertEqual(upgrade.identity(self.venv)["receipt"]["sha"], self.old_sha)
+            self.assertEqual(git("rev-parse", "HEAD"), self.sha)
+            saved_candidate = upgrade.identity(self.backup / "candidate")
+            cli("fence")
+            cli("upgrade", *args)
+            cli("release")
+            self.assertEqual(builds, [self.sha, self.sha])
+            archive, = self.bridge.glob(upgrade.ARCHIVE_PREFIX + self.sha + "-*")
+            self.assertEqual(upgrade.identity(archive / "candidate"), saved_candidate)
+            self.assertNotEqual(upgrade.identity(self.venv)["ino"], saved_candidate["ino"])
+            self.assertEqual((launcher.stat().st_ino, launcher.stat().st_mtime_ns, launcher.read_bytes()),
+                             old_launcher)
             self.assertFalse(loaded)
+
+    def cut_cli_recovery(self, cli, git, root, unit):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        ident = "b" * 64
+        store = root / "service/maintenance"
+        store.mkdir(mode=0o700)
+        record = {"request": {"id": ident, "action": "update", "target_sha": self.sha,
+                              "expected_sha": self.old_sha, "wheel_sha256": self.wheel, "ci_run_id": 1},
+                  "previous": {"sha": self.old_sha, "wheel_sha256": self.old_wheel},
+                  "flags": [upgrade.OPT_INS[0]], "state": "LOCAL_RECOVERY_REQUIRED",
+                  "stage": "installing", "updated_at": "fixture"}
+        upgrade.save_json(store / upgrade.ACTIVE, record)
+        cli("fence")
+        # Kill the writer after the physical rename, before its directory
+        # sync. The retry uses the durable active record and the same paths.
+        pid = os.fork()
+        if pid == 0:
+            try:
+                def cut_after_rename(source, target):
+                    source.rename(target)
+                    os.kill(os.getpid(), signal.SIGKILL)
+                with patch.object(upgrade, "move", side_effect=cut_after_rename):
+                    cli("upgrade", "--expected-wheel", self.wheel, "--previous-sha",
+                        self.old_sha, "--previous-wheel", self.old_wheel)
+            finally:
+                os._exit(2)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+        self.assertTrue(self.active.exists())
+        self.assertFalse(self.venv.exists())
+        with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
+            cli("recover", "--maintenance-request", "c" * 64)
+        self.assertTrue(self.active.exists())
+        for _ in range(2):
+            cli("recover", "--maintenance-request", ident)
+            self.assertFalse(self.active.exists())
+            self.assertEqual(unit.read_text(), upgrade.unit_text(root, self.bound))
+            self.assertEqual(upgrade.identity(self.venv)["receipt"], record["previous"])
+            self.assertEqual(git("rev-parse", upgrade.INSTALL_REF), self.old_sha)
+            self.assertFalse((root / "state" / upgrade.OPT_INS[0]).exists())
 
     def test_coordinator_rejects_instance_under_polluted_temp_ancestor(self):
         (self.kit / ".git").mkdir()
@@ -445,121 +395,6 @@ class UpgradeTests(unittest.TestCase):
         cli("recover-release", *request_arg)
         self.assertEqual(unit.read_text(), upgrade.unit_text(root, self.bound))
 
-        # The previous installed runner omits --maintenance-request and
-        # selects archive by the failed SHA, on the new reviewed checkout.
-        marker.unlink()
-        (self.kit / "tracked").write_text("corrective")
-        git("commit", "-qam", "corrective")
-        sha = git("rev-parse", "HEAD")
-        cli("fence")
-        cli("archive", "--rollback-sha", self.sha)
-        cli("upgrade", "--expected-wheel", self.wheel,
-            "--previous-sha", self.old_sha, "--previous-wheel", self.old_wheel)
-        cli("release")
-        archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
-        self.assertEqual(upgrade.read_json(archive / upgrade.TRANSACTION), tx)
-
-    def test_archive_rename_interruption_reconciles_same_directory(self):
-        self.replace(self.candidate)
-        archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
-        with patch.object(upgrade, "sync_directory", side_effect=OSError("fixture")):
-            with self.assertRaises(OSError):
-                self.relocate(self.sha)
-        self.assertFalse(self.backup.exists())
-        self.assertTrue(archive.is_dir())
-        self.relocate(self.sha)
-        self.relocate(self.sha, unarchive=True)
-        self.restore()
-
-    def test_failed_archive_is_opaque_and_preserves_installed_rollback_chain(self):
-        self.replace(self.candidate)
-        self.relocate(self.sha)
-        failed_sha, failed_wheel = "5" * 40, "6" * 64
-        archived = self.bridge / (upgrade.ARCHIVE_PREFIX + failed_sha)
-
-        def partial(*_):
-            self.venv.mkdir(mode=0o700)
-            (self.venv / "partial").touch()
-            raise subprocess.CalledProcessError(49, ["fixture"])
-
-        with upgrade.checkout_guard(self.kit) as (guard, fd):
-            with self.assertRaises(upgrade.InstallFailure):
-                upgrade.replace(self.kit, failed_sha, failed_wheel, guard, (fd,), self.bound,
-                                self.sha, self.wheel, run=partial)
-        journal = (self.backup / upgrade.TRANSACTION).read_bytes()
-        self.assertIsNone(json.loads(journal)["candidate_identity"])
-        with patch.object(upgrade, "identity", wraps=upgrade.identity) as observe:
-            self.relocate(failed_sha)
-            self.relocate(failed_sha)
-            self.assertFalse(any("candidate" in args.args[0].parts for args in observe.call_args_list))
-        self.assertEqual((archived / upgrade.TRANSACTION).read_bytes(), journal)
-        self.assertTrue((archived / "candidate/partial").is_file())
-
-        def corrective(kit, sha, wheel, *_):
-            self.make_venv(self.venv, "corrective")
-            self.write_receipt(self.venv, sha, wheel)
-
-        corrected_sha = "7" * 40
-        with upgrade.checkout_guard(self.kit) as (guard, fd):
-            upgrade.replace(self.kit, corrected_sha, failed_wheel, guard, (fd,), self.bound,
-                            self.sha, self.wheel, run=corrective)
-            upgrade.check_release(self.kit, corrected_sha, guard, self.bound)
-            upgrade.restore(self.venv, self.backup, self.active, corrected_sha, self.bound)
-        self.relocate(corrected_sha)
-        self.relocate(self.sha, unarchive=True)
-        self.restore()
-        self.assertEqual((self.venv / "identity").read_text(), "old")
-
-    def test_retry_same_sha_preserves_failed_candidates_as_opaque_history(self):
-        def partial(*_):
-            self.venv.mkdir(mode=0o700)
-            (self.venv / "partial").write_text("failed fixture")
-            raise subprocess.CalledProcessError(49, ["fixture"])
-        for _ in range(2):
-            with self.assertRaises(upgrade.InstallFailure):
-                self.replace(partial)
-            self.relocate(self.sha)
-        self.replace(self.candidate)
-        failed = list(self.bridge.glob(upgrade.ARCHIVE_PREFIX + self.sha + "-failed-*"))
-        self.assertEqual(len(failed), 2)
-        for location in failed:
-            self.assertEqual((location / "candidate/partial").read_text(), "failed fixture")
-            self.assertIsNone(json.loads((location / upgrade.TRANSACTION).read_bytes())["candidate_identity"])
-        upgrade.validate_archives(self.venv, self.bound, None,
-                                  upgrade.read_json(self.backup / upgrade.TRANSACTION)["prior"]["identity"])
-
-    def test_failed_archive_rejects_unverified_restore_paths_identity_and_writers(self):
-        def fail(*_):
-            raise RuntimeError("before candidate creation")
-
-        with self.assertRaises(upgrade.InstallFailure):
-            self.replace(fail)
-        path = self.backup / upgrade.TRANSACTION
-        tx = upgrade.read_json(path)
-        for changes in ({"phase": "restoring"}, {"path": str(self.backup)}, {"sha": "a" * 40},
-                        {"prior": {**tx["prior"], "bound_identity": {}}}):
-            with self.subTest(changes=tuple(changes)):
-                upgrade.save_json(path, {**tx, **changes})
-                with self.assertRaises((RuntimeError, ValueError)):
-                    self.relocate(self.sha)
-        upgrade.save_json(path, tx)
-        with patch.object(upgrade, "group_busy", return_value=True):
-            with self.assertRaises(RuntimeError):
-                self.relocate(self.sha)
-        for name in ("previous", "candidate"):
-            ambiguous = self.backup / name
-            ambiguous.symlink_to(self.venv, target_is_directory=True)
-            with self.assertRaises((RuntimeError, ValueError)):
-                self.relocate(self.sha)
-            ambiguous.unlink()
-        mountinfo = b"1 2 0:1 / " + os.fsencode(self.backup / "candidate/submount") + b" rw - tmpfs tmpfs rw\n"
-        with patch("builtins.open", unittest.mock.mock_open(read_data=mountinfo)):
-            with self.assertRaisesRegex(RuntimeError, "mount"):
-                self.relocate(self.sha)
-        self.assertTrue(path.exists())
-        self.relocate(self.sha)
-        self.assertFalse(self.backup.exists())
-
     def test_build_failure_preserves_partial_and_restores(self):
         def fail(*args):
             self.make_venv(self.venv, "partial")
@@ -583,7 +418,7 @@ class UpgradeTests(unittest.TestCase):
     def test_rollback_conflict_or_symlink_preserves_original(self):
         self.backup.mkdir(mode=0o700)
         run = Mock()
-        with self.assertRaises(FileExistsError):
+        with self.assertRaises(FileNotFoundError):
             self.replace(run)
         run.assert_not_called()
         self.backup.rmdir()

@@ -139,37 +139,6 @@ print("INSTALL_RECEIPT_PASS")
 PY
 [ -z "$(git status --porcelain --untracked-files=normal)" ]
 echo 'CI INSTALL AND NEGATIVE CONTROLS PASS'
-# Exercise the real UI preparation used by the supervised writer, with a
-# private managed-layout fixture and the real prompt_toolkit dependency.
-ui_home="$(mktemp -d "$RUNNER_TEMP/project-os-ui.XXXXXXXX")"
-ui_kit="$ui_home/project-os-v3"
-git clone --quiet --no-local "$PWD" "$ui_kit"
-chmod 700 "$ui_kit" "$ui_kit/.git"
-git -C "$ui_kit" checkout --quiet --detach "$GITHUB_SHA"
-git -C "$ui_kit" remote set-url origin https://github.com/codefusion-repo/project-os-v3.git
-git -C "$ui_kit" update-ref refs/project-os/installed-v1 "$GITHUB_SHA"
-env -i PATH=/usr/bin:/bin HOME="$ui_home" LC_ALL=C PIP_CONFIG_FILE=/dev/null \
-  python3 -I -B - "$ui_kit" "$GITHUB_SHA" <<'PYUI'
-import json, os, sys
-from pathlib import Path
-from runpy import run_path
-kit, sha = Path(sys.argv[1]), sys.argv[2]
-os.umask(0o077)
-api = run_path(str(kit / "local-bridge/scripts/upgrade.py"))
-with api["checkout_guard"](kit) as (guard, fd):
-    (guard / "active.json").write_text(json.dumps({
-        "path": str(kit / "local-bridge/.venv"), "sha": sha, "phase": "writing",
-        "group": os.getpgrp(), "root": "fixture", "wheel": "a" * 64,
-        "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-    }))
-    os.set_inheritable(fd, True)
-    os.execv("/bin/sh", ["/bin/sh", str(kit / "install.sh"), "--prepare-current", sha, str(fd)])
-PYUI
-HOME="$ui_home" "$ui_home/.local/bin/project-os-v3" --help >/dev/null
-"$ui_kit/.venv/bin/python" -I -B -c 'import importlib.metadata as m; import prompt_toolkit; assert m.version("prompt_toolkit") == "3.0.53"'
-[ "$(git -C "$ui_kit" rev-parse HEAD)" = "$GITHUB_SHA" ]
-[ -z "$(git -C "$ui_kit" status --porcelain --untracked-files=normal)" ]
-echo 'SUPERVISED UI PREPARATION COMMAND PASS'
 # Compare installed retained source files with the exact publishing commit
 # recorded by PyPI. Data only: never import or execute downloaded source.
 upstream=191854fba83d1c69534f974564af85632372d995

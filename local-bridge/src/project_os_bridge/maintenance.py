@@ -50,7 +50,7 @@ STATES = {"ACCEPTED", "RUNNING", "SUCCEEDED", "BLOCKED", "LOCAL_RECOVERY_REQUIRE
 COORDINATOR_STEPS = frozenset({
     "coordinator_preflight", "coordinator_host", "coordinator_guard", "coordinator_install",
     "coordinator_fence", "coordinator_archive", "coordinator_unarchive", "coordinator_upgrade",
-    "coordinator_restore", "coordinator_release", "coordinator_recover_release",
+    "coordinator_restore", "coordinator_release", "coordinator_recover_release", "coordinator_recover",
     "installer_launch", "installer_preflight", "installer_venv", "installer_source",
     "installer_bootstrap", "installer_download", "installer_dependencies", "installer_wheel_build",
     "installer_wheel_verify", "installer_project_install", "installer_regressions", "installer_receipt",
@@ -355,7 +355,7 @@ def transition_evidence(store, record, kind, *, strict=False, diagnostic=None):
                 diagnostic = transition_evidence(store, record, "diagnostic", strict=strict)
             if diagnostic is None:
                 return None
-            if diagnostic["step"] not in COORDINATOR_STEPS:
+            if diagnostic["step"] not in COORDINATOR_STEPS and diagnostic["step"] != "installing":
                 raise ValueError("Invalid maintenance recovery diagnostic")
         return value
     except FileNotFoundError:
@@ -908,6 +908,54 @@ class Maintenance:
                 raise RuntimeError("Maintenance outcome unconfirmed")
             return {**self.public_status(record, evidence=evidence), "archived": historical}
 
+    def recover_local(self, ident):
+        """Restore the predecessor of an interrupted update by its existing ID."""
+        if not DIGEST.fullmatch(ident):
+            raise ValueError("Invalid maintenance ID")
+        with self.locked():
+            record = self.current()
+            if record is None or record["request"]["id"] != ident:
+                history = self.lookup(ident)
+                if history is not None and history["state"] == "LOCAL_RECOVERY_REQUIRED":
+                    status = self.public_status(history)
+                    if status.get("recovery", {}).get("state") == "LOCAL_READY":
+                        sync_dir(self.store)
+                        return {**status, "archived": True}
+            if (not record or record["request"]["id"] != ident
+                    or record["request"]["action"] != "update" or record["stage"] != "installing"
+                    or record["state"] not in ("RUNNING", "LOCAL_RECOVERY_REQUIRED")
+                    or FLAGS[0] not in record["flags"] or self.staged_outcome(record) is not None
+                    or any(os.path.lexists(self.state / name) for name in FLAGS)):
+                raise RuntimeError("Stopped update recovery is unconfirmed")
+            self.require_dispatch_slot()
+            if self.kit != Path.home() / "project-os-v3" or self.kit.resolve(strict=True) != self.kit:
+                raise RuntimeError("Recovery distribution is unverified")
+            private_dir(self.kit / ".git")
+            head, branch = self.checkout()
+            bound = git(self.kit, "show-ref", "--verify", "--hash", "refs/project-os/installed-v1")
+            target = record["request"]["target_sha"]
+            if (head not in (bound, target)
+                    or bound not in git(self.kit, "rev-list", "--first-parent",
+                                        "refs/project-os/integrated-main-v1").splitlines()
+                    or bound not in git(self.kit, "rev-list", "--first-parent", target).splitlines()
+                    or record["previous"]["sha"] not in git(self.kit, "rev-list", "--first-parent", bound).splitlines()):
+                raise RuntimeError("Recovery revision is unverified")
+            self.verify_launcher(bound)
+            if record["state"] == "RUNNING":
+                self.transition(record, "LOCAL_RECOVERY_REQUIRED", record["stage"],
+                                {"step": "coordinator_recover", "code": "CHECK_FAILED", "exit_code": None})
+            diagnostic = transition_evidence(self.store, record, "diagnostic", strict=True)
+            if diagnostic is None:
+                raise RuntimeError("Maintenance outcome unconfirmed")
+            self.coordinator(head, "recover", "--maintenance-request", ident)
+            self.reconcile_restored_distribution(record, head, branch, bound)
+            self.verify_local_recovery(record, diagnostic)
+            recovery = {"state": "LOCAL_READY", "diagnostic": None}
+            if not self.write_evidence(record, "recovery", recovery):
+                raise RuntimeError("Recovery evidence unconfirmed")
+            self.archive_active(record)
+            return {**self.public_status(record), "archived": True}
+
     def submit(self, action, expected, target, wheel, run_id, key, *, authorize, tui_after=None):
         req = request(action, expected, target, wheel, run_id, request_id(key))
         try:
@@ -1050,61 +1098,21 @@ class Maintenance:
             raise PermissionError("Unverified installed revision")
         return head, branch
 
-    def launcher_bytes(self, head):
-        if not SHA.fullmatch(head):
-            raise RuntimeError("Unverified launcher revision")
-        entry = git(self.kit, "ls-tree", head, "--", "install.sh")
-        if not entry.startswith(("100644 blob ", "100755 blob ")) or not entry.endswith("\tinstall.sh"):
-            raise RuntimeError("Unverified launcher generator")
-        blob = command("/usr/bin/git", "-C", str(self.kit), "-c", "core.fsmonitor=false",
-                       "show", head + ":install.sh")
-        expected = command("/bin/sh", "-c", blob.decode("utf-8"), "project-os-launcher",
-                           "--launcher-text", timeout=30)
-        if not expected or len(expected) > 16384:
-            raise RuntimeError("Unverified launcher generator")
-        return expected
-
-    def verify_launcher(self, head, *, restored_target=None):
-        """Check the bound launcher; repair only the exact interrupted publication."""
-        if git(self.kit, "show-ref", "--verify", "--hash",
-               "refs/project-os/installed-v1") != head:
-            raise RuntimeError("Unverified launcher revision")
-        expected = self.launcher_bytes(head)
+    def verify_launcher(self, head):
         launcher = Path.home() / ".local/bin/project-os-v3"
-        if launcher.resolve(strict=True) != launcher or launcher.lstat().st_mode & 0o777 != 0o700:
+        if launcher.resolve(strict=True) != launcher or launcher.lstat().st_mode & 0o7777 != 0o700:
             raise RuntimeError("Launcher publication incomplete")
-        # The installer permits a user-owned executable directory such as
-        # ~/.local/bin with mode 0755. Its ancestors must not permit writes
-        # by other users (root-owned sticky directories such as /tmp excepted).
         for parent in launcher.parents:
             info = parent.lstat()
             if (not stat.S_ISDIR(info.st_mode) or
                     (info.st_mode & 0o022 and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX))):
                 raise PermissionError("Unsafe launcher directory")
-        current = private_bytes(launcher, 16384, allow_parent_read=True)
-        if current != expected:
-            # Restore only bytes matching the same approved target.
-            if restored_target is None or restored_target == head:
-                raise RuntimeError("Launcher publication incomplete")
-            git(self.kit, "merge-base", "--is-ancestor", head, restored_target)
-            if current != self.launcher_bytes(restored_target):
-                raise RuntimeError("Launcher publication incomplete")
-            fd, tmp = tempfile.mkstemp(prefix=".project-os-launcher-", dir=launcher.parent)
-            try:
-                with os.fdopen(fd, "wb") as stream:
-                    stream.write(expected)
-                    stream.flush()
-                    os.fchmod(stream.fileno(), 0o700)
-                    os.fsync(stream.fileno())
-                if private_bytes(launcher, 16384, allow_parent_read=True) != current:
-                    raise RuntimeError("Launcher changed during recovery")
-                os.replace(tmp, launcher)
-            finally:
-                if os.path.lexists(tmp):
-                    os.unlink(tmp)
-        # Reconcile a preceding rename whose directory sync failed as well.
-        if restored_target is not None:
-            sync_dir(launcher.parent)
+        relative = "tools/launcher.py"
+        entry = git(self.kit, "ls-tree", head, "--", relative)
+        if not entry.startswith(("100644 blob ", "100755 blob ")) or not entry.endswith("\t" + relative):
+            raise RuntimeError("Unverified launcher source")
+        expected = command("/usr/bin/git", "-C", str(self.kit), "-c", "core.fsmonitor=false",
+                           "show", head + ":" + relative)
         if private_bytes(launcher, 16384, allow_parent_read=True) != expected:
             raise RuntimeError("Launcher publication incomplete")
 
@@ -1117,9 +1125,14 @@ class Maintenance:
             raise RuntimeError("Unexpected lifecycle state")
 
     def coordinator(self, head, action, *args):
-        command("/usr/bin/python3", "-I", "-B", str(self.kit / "local-bridge/scripts/upgrade.py"),
-                action, head, "--root", str(self.root), "--bound-python", str(self.python),
-                *args, timeout=1800, coordinator=True)
+        relative = "local-bridge/scripts/upgrade.py"
+        script = self.kit / relative
+        source = command("/usr/bin/git", "-C", str(self.kit), "-c", "core.fsmonitor=false",
+                         "show", head + ":" + relative)
+        if script.resolve(strict=True) != script or script.read_bytes() != source:
+            raise PermissionError("Unverified coordinator source")
+        command("/usr/bin/python3", "-I", "-B", str(script), action, head, "--root", str(self.root),
+                "--bound-python", str(self.python), *args, timeout=1800, coordinator=True)
 
     def rollback_tx(self):
         return read_json(self.venv.parent / ".venv-install.rollback/transaction.json")
@@ -1175,13 +1188,10 @@ class Maintenance:
                 git(self.kit, "merge-base", "--is-ancestor", head, target)
                 if head != req["expected_sha"]:
                     git(self.kit, "merge-base", "--is-ancestor", req["expected_sha"], target)
-            with diagnostic_step("rollback_identity"):
-                if os.path.lexists(self.venv.parent / ".venv-install.rollback"):
-                    tx = self.rollback_tx()
-                    if tx["sha"] == target and (tx["phase"] != "restored"
-                                                 or tx["prior"]["reviewed"] != record["previous"]
-                                                 or tx["wheel"] != req["wheel_sha256"]):
-                        raise ValueError("Retained transaction for target; reconcile locally")
+                self.verify_launcher(head)
+                if git(self.kit, "ls-tree", head, "--", "tools/launcher.py") != git(
+                        self.kit, "ls-tree", target, "--", "tools/launcher.py"):
+                    raise RuntimeError("Launcher requires explicit maintenance")
         else:
             # Do not fetch or choose an arbitrary historical revision. The
             # existing transaction identifies the only eligible predecessor.
@@ -1196,6 +1206,7 @@ class Maintenance:
                 git(self.kit, "cat-file", "-e", target + ":local-bridge/src/project_os_bridge/maintenance.py")
                 # Exact clean reviewed checkout, same coordinator as the
                 # stopped-unit restore. Reject incompatibility before quiescing.
+                self.verify_launcher(head)
                 from runpy import run_path
                 guard = run_path(str(self.kit / "local-bridge/scripts/upgrade.py"))
                 guard["require_production_revision"](self.kit, target)
@@ -1274,7 +1285,7 @@ class Maintenance:
             if head != target:
                 git(self.kit, "merge-base", "--is-ancestor", head, target)
 
-        if (diagnostic["step"] not in COORDINATOR_STEPS
+        if (diagnostic["step"] not in COORDINATOR_STEPS | {"installing"}
                 or FLAGS[0] not in record["flags"]):
             raise RuntimeError("Recovered installation does not match the request")
         private_dir(self.state)
@@ -1324,40 +1335,37 @@ class Maintenance:
             yield
 
     def reconcile_restored_distribution(self, record, head, branch, previous_head):
-        """Reconcile only the exact stopped update and its prior binding."""
+        """Align the checkout with the already verified, stable installed ref."""
         if self.kit != Path.home() / "project-os-v3" or self.kit.resolve(strict=True) != self.kit:
             raise PermissionError("Managed distribution required")
         private_dir(self.kit / ".git")
         fd = os.open(self.kit / ".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            target = record["request"]["target_sha"]
             if (self.checkout() != (head, branch)
-                    or head != record["request"]["target_sha"]
+                    or head not in (target, previous_head)
                     or receipt(self.venv) != record["previous"]
                     or any(not row.startswith("H ") for row in git(self.kit, "ls-files", "-v").splitlines())
                     or os.path.lexists(self.kit / ".git/project-os-ui-pending")):
                 raise RuntimeError("Restored distribution changed")
             bound = git(self.kit, "show-ref", "--verify", "--hash", "refs/project-os/installed-v1")
             integrated = git(self.kit, "rev-list", "--first-parent", "refs/project-os/integrated-main-v1").splitlines()
-            if bound == previous_head and previous_head != head:
-                if previous_head not in integrated:
-                    raise RuntimeError("Prior distribution unverified")
-                git(self.kit, "merge-base", "--is-ancestor", previous_head, head)
-                if branch == "main":
-                    git(self.kit, "checkout", "--no-overwrite-ignore", "-B", "main", previous_head)
-                elif branch == "HEAD":
-                    git(self.kit, "checkout", "--detach", "--no-overwrite-ignore", previous_head)
-                else:
-                    raise RuntimeError("Unsupported maintenance branch")
-                head = previous_head
-            elif bound != head:
+            if bound not in integrated or bound not in (previous_head, target):
                 raise RuntimeError("Unexpected distribution binding")
-            if self.bound_checkout(record["previous"]) != (head, branch):
+            self.verify_launcher(bound)
+            if bound != head:
+                if head != target or bound not in git(self.kit, "rev-list", "--first-parent", target).splitlines():
+                    raise RuntimeError("Prior distribution unverified")
+                if branch == "main":
+                    git(self.kit, "checkout", "--no-overwrite-ignore", "-B", "main", bound)
+                else:
+                    git(self.kit, "checkout", "--detach", "--no-overwrite-ignore", bound)
+            if self.bound_checkout(record["previous"]) != (bound, branch):
                 raise RuntimeError("Restored distribution unverified")
-            self.verify_launcher(head, restored_target=record["request"]["target_sha"])
+            return bound
         finally:
             os.close(fd)
-        return head
 
     def recover_failed_update(self, record, head, branch, stamps, token, *, previous_head):
         req = record["request"]
@@ -1372,7 +1380,6 @@ class Maintenance:
                         or os.path.lexists(self.venv.parent / ".venv-install.guard/active.json")):
                     raise RuntimeError("Restore changed after release")
                 head = self.reconcile_restored_distribution(record, head, branch, previous_head)
-                self.verify_launcher(head)
             with diagnostic_step("recovery_opt_ins"):
                 self.check_opt_ins(stamps, suspended, token)
             with diagnostic_step("recovery_start"):
@@ -1476,9 +1483,6 @@ class Maintenance:
             with self.locked():
                 self.transition(record, "RUNNING", "fenced")
             if req["action"] == "update":
-                if os.path.lexists(self.venv.parent / ".venv-install.rollback"):
-                    tx = self.rollback_tx()
-                    self.coordinator(head, "archive", *request_arg, "--rollback-sha", tx["sha"])
                 with self.locked():
                     self.transition(record, "RUNNING", "installing")
                 self.coordinator(head, "upgrade", *request_arg, "--expected-wheel", req["wheel_sha256"],
@@ -1494,9 +1498,6 @@ class Maintenance:
                 self.coordinator(head, "restore", *request_arg)
                 if (private_bytes(primary, 4 * 1024 * 1024) if primary.exists() else None) != before:
                     raise RuntimeError("Primary audit changed during restore")
-                # Free the active rollback slot before starting the older
-                # runtime. Its update preflight need not know the new protocol.
-                self.coordinator(head, "archive", *request_arg, "--rollback-sha", head)
             if receipt(self.venv) != {"sha": req["target_sha"], "wheel_sha256": req["wheel_sha256"]}:
                 raise RuntimeError("Installation receipt mismatch")
             self.coordinator(head, "release", *request_arg)

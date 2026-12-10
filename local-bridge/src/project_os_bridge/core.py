@@ -107,7 +107,7 @@ def overlaps(directory, reserved):
 
 
 class Jobs:
-    def __init__(self, root: Path, *, read_only=False):
+    def __init__(self, root: Path, *, read_only=False, verify_on_create=False):
         private_directory(root)
         self.root = root
         self.db = root / "jobs.sqlite3"
@@ -118,29 +118,37 @@ class Jobs:
             os.close(fd)
             self.logs.mkdir(mode=0o700, exist_ok=True)
             with self.transaction() as conn:
-                conn.executescript(JOBS_SCHEMA)
+                # executescript commits an existing BEGIN before running DDL.
+                # Begin inside the script so first creation is all-or-nothing.
+                conn.executescript("BEGIN IMMEDIATE;\n" + JOBS_SCHEMA)
+                if verify_on_create:
+                    self._verify_schema(conn)
         private_file(self.db)
         private_directory(self.logs)
 
     def verify_schema(self):
         """Validate the persisted v1 contract without writing historical state."""
+        with self.transaction(write=False) as conn:
+            self._verify_schema(conn)
+
+    @staticmethod
+    def _verify_schema(actual):
+        def indexes(conn, table):
+            return {row[1]: (row[2], row[3], row[4],
+                            tuple(tuple(col) for col in conn.execute(
+                                "SELECT * FROM pragma_index_xinfo(?)", (row[1],))))
+                    for row in conn.execute(f"PRAGMA index_list({table})")}
+
         with closing(sqlite3.connect(":memory:")) as expected:
             expected.executescript(JOBS_SCHEMA)
-            with self.transaction(write=False) as actual:
-                for table in ("jobs", "job_events", "artifacts"):
-                    for pragma in ("table_info", "foreign_key_list"):
-                        sql = f"PRAGMA {pragma}({table})"
-                        if [tuple(row) for row in actual.execute(sql)] != expected.execute(sql).fetchall():
-                            raise ValueError("Incompatible jobs schema")
-                    def indexes(conn):
-                        return {row[1]: (row[2], row[3], row[4],
-                                        tuple(tuple(col) for col in conn.execute(
-                                            "SELECT * FROM pragma_index_info(?)", (row[1],))))
-                                for row in conn.execute(f"PRAGMA index_list({table})")}
-                    required = indexes(expected)
-                    found = indexes(actual)
-                    if any(found.get(name) != value for name, value in required.items()):
-                        raise ValueError("Incompatible jobs indexes")
+            for table in ("jobs", "job_events", "artifacts"):
+                for pragma in ("table_info", "foreign_key_list"):
+                    sql = f"PRAGMA {pragma}({table})"
+                    if [tuple(row) for row in actual.execute(sql)] != expected.execute(sql).fetchall():
+                        raise ValueError("Incompatible jobs schema")
+                found = indexes(actual, table)
+                if any(found.get(name) != value for name, value in indexes(expected, table).items()):
+                    raise ValueError("Incompatible jobs indexes")
 
     @contextmanager
     def transaction(self, *, write=True):
@@ -188,8 +196,8 @@ class Jobs:
         fingerprint = digest([payload, label])
         with self.transaction() as conn:
             authorize()
-            existing = conn.execute("SELECT * FROM jobs WHERE principal=? AND request_key=?",
-                                    (actor, request_key)).fetchone()
+            existing = conn.execute("SELECT * FROM jobs WHERE principal COLLATE BINARY=? "
+                                    "AND request_key COLLATE BINARY=?", (actor, request_key)).fetchone()
             if existing:
                 if existing["input_digest"] != fingerprint:
                     raise ValueError("REQUEST_KEY_CONFLICT")

@@ -708,16 +708,19 @@ def infisical_native_cli():
     return str(resolved), search
 
 
+# The authorized destination keeps its PATH, with a private HOME. Reserve
+# the identity, session and startup controls at both environment inputs.
 INFISICAL_RESERVED = frozenset({
     "PATH", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
-    "DBUS_SESSION_BUS_ADDRESS", "NODE_OPTIONS", "NODE_PATH", "LD_PRELOAD",
-    "LD_LIBRARY_PATH", "SSLKEYLOGFILE", "BASH_ENV", "ENV", "PYTHONPATH",
-    "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE",
+    "DBUS_SESSION_BUS_ADDRESS", "SSLKEYLOGFILE",
+    "GLIBC_TUNABLES", "GCONV_PATH",
+    "BASH_ENV", "ENV", "BASHOPTS", "SHELLOPTS",
+    "NODE_OPTIONS", "NODE_PATH", "NODE_EXTRA_CA_CERTS", "NODE_V8_COVERAGE", "NODE_REDIRECT_WARNINGS",
 })
 
 
 def infisical_reserved(key):
-    return key.startswith("INFISICAL_") or key in INFISICAL_RESERVED
+    return key.startswith(("INFISICAL_", "LD_", "BASH_FUNC_", "PYTHON")) or key in INFISICAL_RESERVED
 
 
 def bounded_export(argv, *, env, cwd, limit=1024 * 1024, timeout=60):

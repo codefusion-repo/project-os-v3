@@ -1966,11 +1966,16 @@ class IntegrationDiscovery(unittest.TestCase):
             "assert os.environ['INFISICAL_DOMAIN'] == 'https://eu.infisical.com'\n"
             "assert sys.argv[1:4] == ['export','--format','json']\n"
             "assert sys.argv[sys.argv.index('--domain') + 1] == 'https://eu.infisical.com'\n"
-            "assert 'INFISICAL_PROFILE' not in os.environ\n"
+            "assert 'INFISICAL_PROFILE' not in os.environ and 'LD_AUDIT' not in os.environ\n"
+            "assert sys.argv[sys.argv.index('--projectId') + 1] == 'fixture-project'\n"
+            "assert sys.argv[sys.argv.index('--env') + 1] == 'fixture'\n"
+            "assert sys.argv[sys.argv.index('--path') + 1] == '/'\n"
             "print(json.dumps([{'key':'SYNTHETIC_VALUE','value':'fixture-secret-value','secretValueHidden':False}]))\n")
         exe.chmod(0o700)
         child = ("import os, pathlib; assert not any(k.startswith('INFISICAL_') for k in os.environ); "
-                 "assert all(k not in os.environ for k in ('BASH_ENV','ENV','PYTHONPATH','PYTHONHOME','NODE_OPTIONS')); "
+                 "assert all(k not in os.environ for k in ('LD_AUDIT','LD_PRELOAD','GLIBC_TUNABLES',"
+                 "'BASH_ENV','ENV','PYTHONPATH','PYTHONHOME','NODE_OPTIONS','BASH_FUNC_fixture%%')); "
+                 "assert os.environ['PATH'] == '/fixture/programs:/usr/bin:/bin'; "
                  "assert os.environ['SYNTHETIC_VALUE']=='fixture-secret-value'; "
                  f"pathlib.Path({str(output)!r}).write_text('ran')")
         args = ["--machine", "run", "--projectId", "fixture-project", "--env", "fixture", "--",
@@ -1978,7 +1983,10 @@ class IntegrationDiscovery(unittest.TestCase):
         with (patch.dict(os.environ, {"INFISICAL_TOKEN": "other-token", "INFISICAL_DOMAIN": "https://wrong.invalid",
                                       "INFISICAL_PROFILE": "other-user", "BASH_ENV": "/fixture/no-shell-start",
                                       "ENV": "/fixture/no-shell-start", "PYTHONPATH": "/fixture/no-python",
-                                      "PYTHONHOME": "/fixture/no-python-home", "NODE_OPTIONS": "fixture"}),
+                                      "PYTHONHOME": "/fixture/no-python-home", "NODE_OPTIONS": "fixture",
+                                      "LD_AUDIT": "fixture", "LD_PRELOAD": "fixture",
+                                      "GLIBC_TUNABLES": "fixture", "BASH_FUNC_fixture%%": "fixture",
+                                      "PATH": "/fixture/programs:/usr/bin:/bin"}),
               patch.object(setup, "infisical_native_cli", return_value=(str(exe), "/usr/bin:/bin")),
               patch.object(setup, "infisical_json", return_value={"accessToken": "fixture-ephemeral-token"}),
               contextlib.redirect_stdout(io.StringIO()) as stdout):
@@ -2011,7 +2019,8 @@ class IntegrationDiscovery(unittest.TestCase):
 
         # No secret that could change the target's startup environment or
         # auth identity is accepted; the CLI's output remains private.
-        for key in ("INFISICAL_TOKEN", "LD_PRELOAD", "PATH", "BASH_ENV", "PYTHONPATH", "XDG_RUNTIME_DIR"):
+        for key in ("INFISICAL_TOKEN", "LD_AUDIT", "LD_PRELOAD", "GLIBC_TUNABLES",
+                    "PATH", "BASH_ENV", "PYTHONPATH", "NODE_OPTIONS", "XDG_RUNTIME_DIR"):
             exe.write_text("#!/usr/bin/python3\nimport json\nprint(json.dumps([" +
                            repr({"key": key, "value": "fixture-secret-value", "secretValueHidden": False}) + "]))\n")
             with (patch.object(setup, "infisical_native_cli", return_value=(str(exe), "/usr/bin:/bin")),

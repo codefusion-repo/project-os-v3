@@ -335,6 +335,36 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' "$body"
                 service_setup.prepare_initial_jobs(state)
             self.assertEqual(db.read_bytes(), before)
 
+    def test_jobs_request_keys_are_case_sensitive_and_nocase_schema_is_preserved(self):
+        import sqlite3
+        from contextlib import closing
+        from project_os_bridge.core import JOBS_SCHEMA, Jobs
+        from project_os_bridge.service_setup import prepare_initial_jobs
+
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder).resolve()
+            jobs = Jobs(state)
+            upper = jobs.submit("operator", "true", folder, "Key")
+            lower = jobs.submit("operator", "true", folder, "key")
+            self.assertNotEqual(upper["job_id"], lower["job_id"])
+            self.assertEqual(jobs.submit("operator", "true", folder, "Key")["job_id"], upper["job_id"])
+            prepare_initial_jobs(state)
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder).resolve()
+            marker = state / ".jobs-initializing"
+            marker.touch(mode=0o600)
+            marker.write_bytes(b'{"format": 1}')
+            db = state / "jobs.sqlite3"
+            db.touch(mode=0o600)
+            with closing(sqlite3.connect(db)) as conn:
+                tables = JOBS_SCHEMA.split("CREATE INDEX", 1)[0]
+                conn.executescript(tables.replace("request_key TEXT", "request_key TEXT COLLATE NOCASE"))
+            before = db.read_bytes()
+            with self.assertRaisesRegex(ValueError, "Incompatible jobs indexes"):
+                prepare_initial_jobs(state)
+            self.assertEqual(db.read_bytes(), before)
+            self.assertTrue(marker.exists())
+
     def test_stop_child(self):
         import subprocess
         child=subprocess.Popen([sys.executable,"-c","import time; time.sleep(60)"])

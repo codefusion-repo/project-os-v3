@@ -92,8 +92,9 @@ def managed_revision(root, *, clean=False):
 def retained_rollback(root, installed, head, instance):
     """The coordinator's retained transaction binds the restored wheel to this HEAD."""
     bridge = root / 'local-bridge'
-    for location in (bridge / '.venv-install.rollback',
-                     bridge / ('.venv-install.archive-' + head)):
+    archived = '.venv-install.archive-' + head
+    for location in (bridge / '.venv-install.rollback', bridge / archived,
+                     *bridge.glob(archived + '-[0-9a-f]*')):
         if not os.path.lexists(location):
             continue
         try:
@@ -121,7 +122,7 @@ def retained_rollback(root, installed, head, instance):
                     return False
                 checked = run_path(str(coordinator))
                 if checked['identity'](venv) != tx['prior']['identity']:
-                    return False
+                    continue
                 revision = installed['sha']
                 schema = 'local-bridge/src/project_os_bridge/core.py'
                 return (integrated_base(root, revision, head)
