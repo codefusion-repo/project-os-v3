@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID, ExtendedKeyUsageOID
 
 from .private_paths import SAFE_PATH, checked_path, private_directory, private_file
-from .maintenance import private_bytes, sync_dir
+from .maintenance import private_bytes, save, sync_dir
 from .maintenance_guard import TLS_RENEWAL
 from .workos_auth import load_config
 
@@ -228,12 +228,14 @@ def prepare_initial_jobs(state):
     db, logs = state / "jobs.sqlite3", state / "logs"
     private_directory(state)
     if not any(os.path.lexists(path) for path in (marker, db, logs)):
-        write_new(marker, b"initial jobs v1\n")
-        sync_dir(state)
+        save(marker, {"format": 1})
     pending = os.path.lexists(marker)
     if pending:
-        if private_bytes(marker, 64) != b"initial jobs v1\n":
+        # A complete marker is published atomically. Recognize the previous
+        # complete marker format only to resume an interrupted initial creation.
+        if private_bytes(marker, 64) not in (b"initial jobs v1\n", b'{"format": 1}'):
             raise ValueError("Unverified initial jobs creation")
+        sync_dir(state)
         if os.path.lexists(logs):
             private_directory(logs)
             if any(logs.iterdir()):
@@ -254,14 +256,11 @@ def prepare_initial_jobs(state):
     if not os.path.lexists(db):
         raise RuntimeError("Historical jobs database unavailable")
     jobs = Jobs(state, read_only=True)
-    # Exercise the schema before making the unit available.
-    with jobs.transaction(write=False) as conn:
-        conn.execute("SELECT id, state, cleanup FROM jobs LIMIT 1").fetchone()
-        conn.execute("SELECT job_id, at, state FROM job_events LIMIT 1").fetchone()
-        conn.execute("SELECT id, job_id, sha256 FROM artifacts LIMIT 1").fetchone()
+    jobs.verify_schema()
     if pending:
         marker.unlink()
-        sync_dir(state)
+    # A retry after unlink succeeded but fsync failed must confirm durability.
+    sync_dir(state)
 
 
 def prepare_service(root, tunnel, runtime_key):

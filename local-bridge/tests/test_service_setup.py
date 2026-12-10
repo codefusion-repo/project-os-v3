@@ -273,9 +273,67 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' "$body"
             state = Path(folder).resolve()
             (state / "logs").mkdir(mode=0o700)
             write_new(state / "jobs.sqlite3", b"")
-            with self.assertRaises(sqlite3.Error):
+            with self.assertRaises(ValueError):
                 prepare_initial_jobs(state)
             self.assertFalse((state / ".jobs-initializing").exists())
+
+    def test_initial_jobs_marker_and_schema_are_durable_on_retry(self):
+        import errno
+        import sqlite3
+        from contextlib import closing
+        from project_os_bridge import maintenance, service_setup
+        from project_os_bridge.core import Jobs
+        for cut in ("publish", "before_db", "retire"):
+            with self.subTest(cut=cut), tempfile.TemporaryDirectory() as folder:
+                state = Path(folder).resolve()
+                marker = state / ".jobs-initializing"
+                db = state / "jobs.sqlite3"
+                if cut == "publish":
+                    with patch.object(maintenance, "sync_dir", side_effect=OSError(errno.EIO, "fixture")):
+                        with self.assertRaises(OSError):
+                            service_setup.prepare_initial_jobs(state)
+                    self.assertTrue(marker.exists())
+                    self.assertFalse(db.exists())
+                elif cut == "before_db":
+                    maintenance.save(marker, {"format": 1})
+                    with patch.object(service_setup, "sync_dir", side_effect=OSError(errno.EIO, "fixture")):
+                        with self.assertRaises(OSError):
+                            service_setup.prepare_initial_jobs(state)
+                    self.assertTrue(marker.exists())
+                    self.assertFalse(db.exists())
+                else:
+                    maintenance.save(marker, {"format": 1})
+                    original = service_setup.sync_dir
+                    def fail_retire(path):
+                        if not marker.exists():
+                            raise OSError(errno.EIO, "fixture")
+                        original(path)
+                    with patch.object(service_setup, "sync_dir", side_effect=fail_retire):
+                        with self.assertRaises(OSError):
+                            service_setup.prepare_initial_jobs(state)
+                    self.assertFalse(marker.exists())
+                    self.assertTrue(db.exists())
+                observations = []
+                def observe(path):
+                    observations.append((marker.exists(), db.exists()))
+                    maintenance.sync_dir(path)
+                with patch.object(service_setup, "sync_dir", side_effect=observe):
+                    service_setup.prepare_initial_jobs(state)
+                self.assertFalse(marker.exists())
+                if cut != "retire":
+                    self.assertEqual(observations[0], (True, False))
+                self.assertEqual(observations[-1], (False, True))
+                Jobs(state, read_only=True).verify_schema()
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder).resolve()
+            Jobs(state)
+            db = state / "jobs.sqlite3"
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute("ALTER TABLE jobs DROP COLUMN input_digest")
+            before = db.read_bytes()
+            with self.assertRaises(ValueError):
+                service_setup.prepare_initial_jobs(state)
+            self.assertEqual(db.read_bytes(), before)
 
     def test_stop_child(self):
         import subprocess

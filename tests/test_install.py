@@ -57,6 +57,8 @@ class Installer(unittest.TestCase):
             "        git -c core.hooksPath", f'        "{self.transport / "git"}" -c core.hooksPath'))
         shutil.copy2(self.bootstrap, self.staging / "install.sh")
         shutil.copytree(ROOT / "tools", self.staging / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(ROOT / "local-bridge/src", self.staging / "local-bridge/src",
+                        ignore=shutil.ignore_patterns("__pycache__"))
         for name in ("PROJECT_OS.md", "workflows", "templates", "skills", "adapters"):
             source = ROOT / name
             target = self.staging / name
@@ -432,6 +434,29 @@ def canonical_json(endpoint):
             self.assertFalse(sentinel.exists())
             path.write_bytes(before)
 
+    def test_local_recovery_uses_bound_blobs_when_checkout_is_unbound(self):
+        self.bootstrap_ui()
+        instance = self.home / ".project-os-bridge"
+        instance.mkdir(mode=0o700)
+        (instance / "state").mkdir(mode=0o700)
+        marker = instance / "state/allow-browser"
+        marker.touch(mode=0o600)
+        # HEAD is not the installed ref and the worktree source is malicious.
+        source = self.kit / "local-bridge/src/project_os_bridge/admin.py"
+        source.write_text("raise AssertionError('worktree source executed')\n")
+        self.commit(self.kit, "unbound")
+        result = subprocess.run([self.launcher, "bridge-local", "status"], env=self.env,
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)["browser_marker"])
+        result = subprocess.run([self.launcher, "bridge-local", "disconnect"], env=self.env,
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)["browser_revoked"])
+        self.assertFalse(marker.exists())
+        self.assertNotEqual(subprocess.run([self.launcher, "--list"], env=self.env,
+                                          capture_output=True).returncode, 0)
+
     def test_launcher_reconciles_cut_after_managed_ref_even_if_main_moves(self):
         self.bootstrap_ui()
         target = self.next_main()
@@ -443,7 +468,8 @@ def canonical_json(endpoint):
         pending = self.kit / ".git/project-os-ui-pending"
         self.assertTrue(pending.exists())
         self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/installed-v1"), target)
-        self.assertEqual(self.launcher.stat().st_mode & 0o777, 0o600)
+        # The launcher is now durable before the installed ref advances.
+        self.assertEqual(self.launcher.stat().st_mode & 0o777, 0o700)
         self.next_main()
         result = self.install(target, source=script)
         self.assertEqual(result.returncode, 0, result.stderr)

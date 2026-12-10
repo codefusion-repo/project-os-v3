@@ -11,10 +11,12 @@ import platform
 import re
 import shutil
 import shlex
+import selectors
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 import urllib.request
 import urllib.error
@@ -706,6 +708,46 @@ def infisical_native_cli():
     return str(resolved), search
 
 
+INFISICAL_RESERVED = frozenset({
+    "PATH", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS", "NODE_OPTIONS", "NODE_PATH", "LD_PRELOAD",
+    "LD_LIBRARY_PATH", "SSLKEYLOGFILE", "BASH_ENV", "ENV", "PYTHONPATH",
+    "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE",
+})
+
+
+def infisical_reserved(key):
+    return key.startswith("INFISICAL_") or key in INFISICAL_RESERVED
+
+
+def bounded_export(argv, *, env, cwd, limit=1024 * 1024, timeout=60):
+    """Keep the private export bounded during capture, never in a file."""
+    deadline = time.monotonic() + timeout
+    output = bytearray()
+    with subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not ready.select(remaining):
+                        raise subprocess.TimeoutExpired(argv[:1], timeout)
+                    chunk = os.read(process.stdout.fileno(), min(65536, limit + 1 - len(output)))
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+                    if len(output) > limit:
+                        raise ValueError("Unconfirmed native export")
+            if process.wait(timeout=max(0, deadline - time.monotonic())):
+                raise ValueError("Unconfirmed native export")
+            return bytes(output)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
 def infisical_command(args):
     if len(args) == 2 and args[0] == "--verify" and args[1] in {"machine", "user"}:
         method = args[1]
@@ -750,29 +792,22 @@ def infisical_command(args):
             env = {"PATH": search, "HOME": home, "XDG_CONFIG_HOME": home,
                    "XDG_DATA_HOME": home, "LC_ALL": "C", "INFISICAL_TOKEN": token,
                    "INFISICAL_DOMAIN": domain, "INFISICAL_DISABLE_TELEMETRY": "1"}
-            exported = subprocess.run(argv, env=env, cwd=home, stdin=subprocess.DEVNULL,
-                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                      timeout=60, check=False)
-            if exported.returncode or len(exported.stdout) > 1024 * 1024:
-                raise ValueError("Unconfirmed native export")
-            rows = json.loads(exported.stdout)
+            rows = json.loads(bounded_export(argv, env=env, cwd=home))
             if not isinstance(rows, list):
                 raise ValueError("Unconfirmed native export")
-            child_env = native_environment(["infisical"])
-            child_env.update(HOME=home, XDG_CONFIG_HOME=home, XDG_DATA_HOME=home)
-            for key in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "NODE_OPTIONS",
-                        "NODE_PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "SSLKEYLOGFILE"):
-                child_env.pop(key, None)
+            inherited = native_environment(["infisical"])
+            child_env = {key: value for key, value in inherited.items() if not infisical_reserved(key)}
+            # PATH is intentionally retained for the caller-authorized program,
+            # not for the CLI that receives the Universal Auth token.
+            child_env.update(PATH=inherited.get("PATH", os.defpath), HOME=home,
+                             XDG_CONFIG_HOME=home, XDG_DATA_HOME=home)
             seen = set()
             for row in rows:
                 key, value = row["key"], row["value"]
                 if (not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
-                        or key.startswith("INFISICAL_") or key in seen
+                        or infisical_reserved(key) or key in seen
                         or not isinstance(value, str) or "\0" in value
-                        or row.get("secretValueHidden") is not False
-                        or key in {"PATH", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
-                                   "LD_PRELOAD", "LD_LIBRARY_PATH", "NODE_OPTIONS", "NODE_PATH",
-                                   "SSLKEYLOGFILE", "BASH_ENV", "ENV", "PYTHONPATH", "PYTHONHOME"}):
+                        or row.get("secretValueHidden") is not False):
                     raise ValueError("Unsupported secret environment")
                 seen.add(key)
                 child_env[key] = value
@@ -1707,6 +1742,7 @@ def integration_verify(root, name):
 
     state = "unconfirmed"
     scope = "authentication_or_native_access"
+    details = {}
     try:
         if name == "Google Drive":
             python = bridge_runtime(root)
@@ -1717,17 +1753,33 @@ def integration_verify(root, name):
         elif name == "Local Bridge":
             scope = "local_status_only"
             rc, result = bridge_local(root, Path.home() / ".project-os-bridge", "status")
-            state = "observed" if rc == 0 and result else "unconfirmed"
+            if rc == 0 and isinstance(result, dict):
+                service = result.get("service")
+                if (isinstance(service, dict) and service.get("active") in
+                        ("active", "inactive", "failed", "activating", "deactivating")
+                        and all(type(service.get(key)) is bool for key in ("linked", "enabled", "pending_job"))):
+                    details["service"] = {key: service[key] for key in
+                                          ("active", "linked", "enabled", "pending_job")}
+                    state = "observed"
+                else:
+                    details["service"] = None
+                if type(result.get("browser_marker")) is bool:
+                    details["browser_marker"] = result["browser_marker"]
+                if result.get("maintenance_state") in ("idle", "ACCEPTED", "RUNNING", "SUCCEEDED",
+                                                       "BLOCKED", "LOCAL_RECOVERY_REQUIRED", "state_unreadable"):
+                    details["maintenance_state"] = result["maintenance_state"]
         else:
             scope = "git_author_configuration" if name == "Git" else scope
             with (firebase_admin_directory() if name == "Firebase" else
                   tempfile.TemporaryDirectory(prefix="project-os-netlify-", dir="/tmp")
                   if name == "Netlify" else nullcontext(root)) as cwd:
-                ok = native_verify(name, NATIVE[name], SilentVerification(), root=cwd)
-            state = "verified" if ok else "unconfirmed"
+                evidence = []
+                ok = native_verify(name, NATIVE[name], SilentVerification(), root=cwd,
+                                   observe=evidence.append)
+            state = "verified" if ok else evidence[-1] if evidence else "unconfirmed"
     except (OSError, ValueError, RuntimeError, TypeError, KeyError):
         pass
-    print(json.dumps({"id": name, "state": state, "scope": scope,
+    print(json.dumps({"id": name, "state": state, "scope": scope, **details,
                       "observed_at": datetime.now(timezone.utc).isoformat()}))
     return 0 if state in ("verified", "observed") else 1
 
@@ -1979,9 +2031,11 @@ def firebase_accounts(run):
     return None
 
 
-def firebase_verify(provider, ui, run, accounts):
+def firebase_verify(provider, ui, run, accounts, *, observe=None):
     account = accounts[0] if accounts else None
     if not account:
+        if observe is not None and accounts == ():
+            observe("not_authenticated")
         ui.show("Firebase", ["Sin cuenta OAuth de Firebase CLI." if accounts == () else
                              "No se pudo consultar la sesión OAuth de Firebase CLI."])
         return False
@@ -1991,7 +2045,7 @@ def firebase_verify(provider, ui, run, accounts):
     return ok
 
 
-def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=None):
+def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=None, observe=None):
     run = run or (lambda args: probe(args, cwd=root))
     if name == "Cloudflare":
         result = verify_cloudflare_token(*read_cloudflare_token())
@@ -2033,7 +2087,7 @@ def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=
                        "Netlify no confirmó el acceso de la sesión OAuth."])
         return ok
     if name == "Firebase":
-        return firebase_verify(provider, ui, run, firebase_accounts(run))
+        return firebase_verify(provider, ui, run, firebase_accounts(run), observe=observe)
     if name == "Git":
         name_value, email = git_identity(run)
         ok = valid_git_name(name_value) and valid_git_email(email)
@@ -2570,34 +2624,76 @@ def bridge_action(python, instance, *args, launch=execute):
 
 
 def reviewed_local_admin(root, *, run=probe):
-    """Permit observation or withdrawal if only the bound admin sources match."""
+    """Resolve the reviewed installed ref, independent of HEAD or wheel."""
     try:
         if root != Path.home() / "project-os-v3" or root.resolve(strict=True) != root:
-            return False
-        for directory in (root, root / ".git", root / "local-bridge", root / "local-bridge/src"):
-            if directory.is_symlink() or not owned_directory(directory):
-                return False
+            return None
+        for directory in (root, root / ".git"):
+            if directory.is_symlink() or not owned_directory(directory, private=True):
+                return None
         prefix = ["git", "-C", str(root)]
+        code, keys = run(prefix + ["config", "--local", "--no-includes", "--name-only", "--list"])
+        if code or any(key.startswith(("url.", "include.", "includeif.", "http.", "filter."))
+                       for key in keys.lower().splitlines()):
+            return None
         code, top = run(prefix + ["rev-parse", "--show-toplevel"])
         origin_rc, origin = run(prefix + ["config", "--local", "--get-all", "remote.origin.url"])
         if code or top.strip() != str(root) or origin_rc or origin.strip() != ORIGIN:
-            return False
+            return None
         code, bound = run(prefix + ["show-ref", "--verify", "--hash", "refs/project-os/installed-v1"])
         bound = bound.strip()
         if code or not re.fullmatch(r"[0-9a-f]{40}", bound):
-            return False
+            return None
         code, history = run(prefix + ["rev-list", "--first-parent", "refs/project-os/integrated-main-v1"])
         if code or bound not in history.splitlines():
-            return False
-        src = "local-bridge/src"
-        code, tracked = run(prefix + ["ls-files", "-v", "--", src])
-        if code or not tracked or any(not row.startswith("H ") for row in tracked.splitlines()):
-            return False
-        code, status = run(prefix + ["status", "--porcelain", "--untracked-files=all", "--", src])
-        return not code and not status and not run(
-            prefix + ["diff", "--no-ext-diff", "--quiet", bound, "--", src])[0]
+            return None
+        return bound
     except (OSError, ValueError):
-        return False
+        return None
+
+
+# Local recovery must execute the reviewed source, not cached bytecode or a
+# partially updated worktree. This loader is limited to the Bridge package.
+LOCAL_SOURCE = r"""
+import importlib.abc, importlib.machinery, importlib.util, os, re, runpy, subprocess, sys
+from pathlib import Path
+root, revision, module = Path(sys.argv.pop(1)), sys.argv.pop(1), sys.argv.pop(1)
+if not re.fullmatch(r"[0-9a-f]{40}", revision):
+    raise SystemExit(2)
+env = {"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), "LC_ALL": "C",
+       "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+       "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"}
+def git(*args):
+    return subprocess.check_output(["/usr/bin/git", "-C", str(root),
+                                    "-c", "core.fsmonitor=false", *args],
+                                   env=env, stderr=subprocess.DEVNULL, timeout=10)
+if git("show-ref", "--verify", "--hash", "refs/project-os/installed-v1").strip() != revision.encode():
+    raise SystemExit(2)
+prefix = "local-bridge/src/"
+class Loader(importlib.machinery.SourceFileLoader):
+    def get_code(self, fullname):
+        relative = Path(self.path).relative_to(root).as_posix()
+        return self.source_to_code(git("show", revision + ":" + relative), self.path)
+class Finder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname != "project_os_bridge" and not fullname.startswith("project_os_bridge."):
+            return None
+        relative = prefix + fullname.replace(".", "/")
+        for name, package in ((relative + "/__init__.py", True), (relative + ".py", False)):
+            row = git("ls-tree", "-z", revision, "--", name)
+            if (row.startswith((b"100644 blob ", b"100755 blob "))
+                    and row.endswith(b"\t" + name.encode() + b"\0")):
+                filename = str(root / name)
+                return importlib.util.spec_from_file_location(fullname, filename,
+                    loader=Loader(fullname, filename), submodule_search_locations=[] if package else None)
+        raise ModuleNotFoundError(fullname)
+sys.meta_path.insert(0, Finder())
+runpy.run_module(module, run_name="__main__")
+"""
+
+
+def local_source_command(root, revision, module, python):
+    return [str(python), "-I", "-B", "-c", LOCAL_SOURCE, str(root), revision, module]
 
 
 def bridge_local(root, instance, *args, run=probe, python=None):
@@ -2608,17 +2704,16 @@ def bridge_local(root, instance, *args, run=probe, python=None):
     # A readable receipt does not prove that the installed wheel can import.
     # Prefer the verified host-side withdrawal from the outset, rather than
     # risk repeating a possibly successful stop after an ambiguous reply.
-    local_withdrawal = withdrawal and python is None and reviewed_local_admin(root, run=run)
-    if python is None and native and os.access(native[0], os.X_OK) and not local_withdrawal:
+    revision = reviewed_local_admin(root, run=run)
+    if python is None and native and os.access(native[0], os.X_OK) and not (
+            (status or withdrawal) and revision):
         command = [str(native[0]), "-I", "-B", "-m", "project_os_bridge.admin"]
     else:
         if python is not None and bridge_runtime(root) != python:
             return 1, {"state": "deferred", "reason": "distribution_unverified"}
-        if python is None and not local_withdrawal and not reviewed_local_admin(root, run=run):
+        if not revision:
             return 1, {}
-        bootstrap = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
-                     "runpy.run_module('project_os_bridge.admin', run_name='__main__')")
-        command = [str(python or sys.executable), "-I", "-B", "-c", bootstrap, str(root / "local-bridge/src")]
+        command = local_source_command(root, revision, "project_os_bridge.admin", python or sys.executable)
     rc, output = run([*command, "--root", str(instance), *local_only, *args],
                      timeout=60 if python and args[0] not in ("reconnect", "recover-reconnect") else 10 if status else None)
     try:
@@ -2629,13 +2724,11 @@ def bridge_local(root, instance, *args, run=probe, python=None):
 
 
 def bridge_local_diagnostics(root, instance, section, *, run=probe):
-    if not reviewed_local_admin(root, run=run):
+    revision = reviewed_local_admin(root, run=run)
+    if not revision:
         return None
-    bootstrap = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
-                 "runpy.run_module('project_os_bridge.diagnostics', run_name='__main__')")
-    rc, output = run([sys.executable, "-I", "-B", "-c", bootstrap,
-                      str(root / "local-bridge/src"), "--root", str(instance),
-                      "--local-only", "--section", section], timeout=15)
+    rc, output = run([*local_source_command(root, revision, "project_os_bridge.diagnostics", sys.executable),
+                      "--root", str(instance), "--local-only", "--section", section], timeout=15)
     try:
         result = json.loads(output)
         return result[0] if not rc and isinstance(result, list) and len(result) == 1 else None

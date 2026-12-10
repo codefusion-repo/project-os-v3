@@ -1049,6 +1049,56 @@ class Maintenance:
             raise PermissionError("Unverified installed revision")
         return head, branch
 
+    def launcher_bytes(self, head):
+        if not SHA.fullmatch(head):
+            raise RuntimeError("Unverified launcher revision")
+        entry = git(self.kit, "ls-tree", head, "--", "install.sh")
+        if not entry.startswith(("100644 blob ", "100755 blob ")) or not entry.endswith("\tinstall.sh"):
+            raise RuntimeError("Unverified launcher generator")
+        blob = command("/usr/bin/git", "-C", str(self.kit), "-c", "core.fsmonitor=false",
+                       "show", head + ":install.sh")
+        expected = command("/bin/sh", "-c", blob.decode("utf-8"), "project-os-launcher",
+                           "--launcher-text", timeout=30)
+        if not expected or len(expected) > 16384:
+            raise RuntimeError("Unverified launcher generator")
+        return expected
+
+    def verify_launcher(self, head, *, restored_target=None):
+        """Check the bound launcher; repair only the exact interrupted publication."""
+        if git(self.kit, "show-ref", "--verify", "--hash",
+               "refs/project-os/installed-v1") != head:
+            raise RuntimeError("Unverified launcher revision")
+        expected = self.launcher_bytes(head)
+        launcher = Path.home() / ".local/bin/project-os-v3"
+        if launcher.resolve(strict=True) != launcher or launcher.lstat().st_mode & 0o777 != 0o700:
+            raise RuntimeError("Launcher publication incomplete")
+        current = private_bytes(launcher, 16384)
+        if current != expected:
+            # Restore only bytes matching the same approved target.
+            if restored_target is None or restored_target == head:
+                raise RuntimeError("Launcher publication incomplete")
+            git(self.kit, "merge-base", "--is-ancestor", head, restored_target)
+            if current != self.launcher_bytes(restored_target):
+                raise RuntimeError("Launcher publication incomplete")
+            fd, tmp = tempfile.mkstemp(prefix=".project-os-launcher-", dir=launcher.parent)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(expected)
+                    stream.flush()
+                    os.fchmod(stream.fileno(), 0o700)
+                    os.fsync(stream.fileno())
+                if private_bytes(launcher, 16384) != current:
+                    raise RuntimeError("Launcher changed during recovery")
+                os.replace(tmp, launcher)
+            finally:
+                if os.path.lexists(tmp):
+                    os.unlink(tmp)
+        # Reconcile a preceding rename whose directory sync failed as well.
+        if restored_target is not None:
+            sync_dir(launcher.parent)
+        if private_bytes(launcher, 16384) != expected:
+            raise RuntimeError("Launcher publication incomplete")
+
     def lifecycle(self, action, *, active_states=None):
         raw = command(str(self.python), "-I", "-m", "project_os_bridge.lifecycle",
                       "--root", str(self.root), action, timeout=160).decode().strip()
@@ -1120,7 +1170,8 @@ class Maintenance:
                 if os.path.lexists(self.venv.parent / ".venv-install.rollback"):
                     tx = self.rollback_tx()
                     if tx["sha"] == target and (tx["phase"] != "restored"
-                                                 or tx["candidate_identity"] is None):
+                                                 or tx["prior"]["reviewed"] != record["previous"]
+                                                 or tx["wheel"] != req["wheel_sha256"]):
                         raise ValueError("Retained transaction for target; reconcile locally")
         else:
             # Do not fetch or choose an arbitrary historical revision. The
@@ -1209,6 +1260,7 @@ class Maintenance:
             if receipt(self.venv) != record["previous"]:
                 raise RuntimeError("Restored receipt changed")
             head, _ = self.bound_checkout(record["previous"])
+            self.verify_launcher(head)
             target = record["request"]["target_sha"]
             if head != target:
                 git(self.kit, "merge-base", "--is-ancestor", head, target)
@@ -1283,7 +1335,7 @@ class Maintenance:
                     raise RuntimeError("Prior distribution unverified")
                 git(self.kit, "merge-base", "--is-ancestor", previous_head, head)
                 if branch == "main":
-                    git(self.kit, "reset", "--keep", previous_head)
+                    git(self.kit, "checkout", "--no-overwrite-ignore", "-B", "main", previous_head)
                 elif branch == "HEAD":
                     git(self.kit, "checkout", "--detach", "--no-overwrite-ignore", previous_head)
                 else:
@@ -1293,6 +1345,7 @@ class Maintenance:
                 raise RuntimeError("Unexpected distribution binding")
             if self.bound_checkout(record["previous"]) != (head, branch):
                 raise RuntimeError("Restored distribution unverified")
+            self.verify_launcher(head, restored_target=record["request"]["target_sha"])
         finally:
             os.close(fd)
         return head
@@ -1310,6 +1363,7 @@ class Maintenance:
                         or os.path.lexists(self.venv.parent / ".venv-install.guard/active.json")):
                     raise RuntimeError("Restore changed after release")
                 head = self.reconcile_restored_distribution(record, head, branch, previous_head)
+                self.verify_launcher(head)
             with diagnostic_step("recovery_opt_ins"):
                 self.check_opt_ins(stamps, suspended, token)
             with diagnostic_step("recovery_start"):
@@ -1321,6 +1375,7 @@ class Maintenance:
                 if (receipt(self.venv) != record["previous"]
                         or self.bound_checkout(record["previous"]) != (head, branch)):
                     raise RuntimeError("Restored binding changed")
+                self.verify_launcher(head)
             with diagnostic_step("recovery_opt_ins"):
                 self.resume_opt_ins(record, stamps, token)
         except DiagnosticFailure as exc:

@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 
 ORIGIN = "https://github.com/codefusion-repo/project-os-v3.git"
 UNIT = "project-os-bridge.service"
@@ -754,22 +755,28 @@ def replace(kit, sha, wheel, guard, fds, bound_python,
     prior = prior_identity(venv, bound_python, previous_sha, previous_wheel)
     retained = venv.parent / (ARCHIVE_PREFIX + sha)
     if os.path.lexists(retained):
-        # A successful rollback preserves the exact approved candidate.
-        # Reuse that transaction instead of rebuilding or discarding history.
+        # Reuse a complete approved candidate; a failed one is history only.
         tx = archive_transaction(venv, retained, sha, bound_python, root)
-        if (tx["phase"] != "restored" or tx["prior"] != prior
-                or tx["wheel"] != wheel or tx["candidate_identity"] is None):
+        if tx["phase"] != "restored" or tx["prior"] != prior or tx["wheel"] != wheel:
             raise ValueError("Retained return identity mismatch")
-        relocate_backup(kit, guard, sha, bound_python, root, unarchive=True)
-        try:
-            return restore_candidate(venv, backup, active, sha, bound_python, root)
-        except InstallFailure as exc:
-            if exc.rollback == "restored":
-                try:
-                    relocate_backup(kit, guard, sha, bound_python, root)
-                except Exception:
-                    raise InstallFailure(exc.stage, exc.cause, "restore_unconfirmed") from None
-            raise
+        if tx["candidate_identity"] is None:
+            validate_archives(venv, bound_python, root, prior["identity"], selected=retained)
+            failed = retained.with_name(retained.name + "-failed-" + uuid.uuid4().hex)
+            move(retained, failed)
+            # The exact failed bytes and journal stay in the existing archive
+            # namespace; never execute them or mistake them for a candidate.
+            archive_transaction(venv, failed, sha, bound_python, root)
+        else:
+            relocate_backup(kit, guard, sha, bound_python, root, unarchive=True)
+            try:
+                return restore_candidate(venv, backup, active, sha, bound_python, root)
+            except InstallFailure as exc:
+                if exc.rollback == "restored":
+                    try:
+                        relocate_backup(kit, guard, sha, bound_python, root)
+                    except Exception:
+                        raise InstallFailure(exc.stage, exc.cause, "restore_unconfirmed") from None
+                raise
     validate_archives(venv, bound_python, root, prior["identity"], next_sha=sha)
     tx = new_transaction(venv, sha, wheel, prior, root)
     # Journal must be durable before the first destructive rename.
@@ -957,11 +964,18 @@ def validate_archives(venv, bound_python, root, current, *, next_sha=None, selec
     for path in venv.parent.glob(ARCHIVE_PREFIX + "*"):
         if path == selected:
             continue
-        sha = path.name[len(ARCHIVE_PREFIX):]
-        if not SHA.fullmatch(sha) or sha == next_sha:
-            raise ValueError("Unknown or conflicting archived transaction")
+        name = path.name[len(ARCHIVE_PREFIX):]
+        match = re.fullmatch(r"([0-9a-f]{40})(?:-failed-([0-9a-f]{32}))?", name)
+        if not match:
+            raise ValueError("Unknown archived transaction")
+        sha, failed = match.groups()
+        if not failed and sha == next_sha:
+            raise ValueError("Conflicting archived transaction")
         tx = archive_transaction(venv, path, sha, bound_python, root)
-        if tx["phase"] == "installed":
+        if failed:
+            if tx["phase"] != "restored" or tx["candidate_identity"] is not None:
+                raise ValueError("Invalid failed attempt archive")
+        elif tx["phase"] == "installed":
             pending.append(tx)
     while pending:
         matches = [tx for tx in pending if tx["candidate_identity"] == current]

@@ -184,6 +184,8 @@ class DiagnosticsTests(unittest.TestCase):
         kit = home / "project-os-v3"
         kit.mkdir(mode=0o700)
         shutil.copytree(repo / "tools", kit / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy2(repo / "install.sh", kit / "install.sh")
+        (kit / "previous-file").write_text("previous tracked bytes")
         source = kit / "local-bridge/src/project_os_bridge"
         source.mkdir(parents=True)
         (source / "core.py").write_text("PRODUCTION_STATE_SCHEMA = 1\n")
@@ -204,6 +206,15 @@ class DiagnosticsTests(unittest.TestCase):
         git("remote", "add", "origin", ORIGIN)
         older = commit("previous")
         (kit / "readiness.txt").write_text("integrated")
+        (kit / "previous-file").unlink()
+        with (kit / ".gitignore").open("a") as stream:
+            stream.write("previous-file\n")
+        # The candidate has a different generated launcher, as a future
+        # stable update might. Both generators remain in exact Git blobs.
+        installer = kit / "install.sh"
+        installer.write_text(installer.read_text().replace(
+            "print('bound=$('", "print('# fixture candidate launcher')\nprint('bound=$('"))
+        git("add", "-u")
         head = commit("integrated")
         git("update-ref", "refs/project-os/installed-v1", head)
         git("update-ref", "refs/project-os/integrated-main-v1", head)
@@ -253,7 +264,24 @@ class DiagnosticsTests(unittest.TestCase):
             git("update-ref", "refs/project-os/installed-v1", older)
             git("update-ref", "refs/project-os/integrated-main-v1", older)
             record = {"request": {"target_sha": head}, "previous": source_receipt}
+            collision = kit / "previous-file"
+            collision.write_text("ignored local bytes")
+            with self.assertRaises(RuntimeError):
+                maintenance.reconcile_restored_distribution(record, head, "main", older)
+            self.assertEqual(collision.read_text(), "ignored local bytes")
+            self.assertEqual(git("rev-parse", "HEAD"), head)
+            collision.unlink()
+            launcher = home / ".local/bin/project-os-v3"
+            launcher.parent.mkdir(parents=True)
+            launcher.touch(mode=0o700)
+            launcher.write_bytes(maintenance.launcher_bytes(head))
+            self.assertNotEqual(launcher.read_bytes(), maintenance.launcher_bytes(older))
             self.assertEqual(maintenance.reconcile_restored_distribution(record, head, "main", older), older)
+            self.assertEqual(launcher.read_bytes(), maintenance.launcher_bytes(older))
+            maintenance.verify_launcher(older)
+            launcher.write_text("#!/bin/sh\nexit 0\n")
+            with self.assertRaises(RuntimeError):
+                maintenance.verify_launcher(older)
             self.assertEqual(maintenance.bound_checkout(source_receipt), (older, "main"))
             git("merge", "--ff-only", head)
             git("update-ref", "refs/project-os/installed-v1", head)

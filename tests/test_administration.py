@@ -889,6 +889,24 @@ class LocalProjects(unittest.TestCase):
             self.assertIn("adapters/terminal-agent.md", instructions.read_text())
             self.assertEqual(local.git(repo, "check-ignore", ".project-os/config.json").returncode, 0)
 
+def local_admin_fixture(home):
+    kit = home / "project-os-v3"
+    kit.mkdir(mode=0o700)
+    shutil.copytree(ROOT / "local-bridge/src", kit / "local-bridge/src",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    def git(*args):
+        return subprocess.check_output(["/usr/bin/git", "-C", str(kit), *args], text=True).strip()
+    git("init", "-qb", "main")
+    (kit / ".git").chmod(0o700)
+    git("remote", "add", "origin", setup.ORIGIN)
+    git("add", ".")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    sha = git("rev-parse", "HEAD")
+    git("update-ref", local.INSTALL_REF, sha)
+    git("update-ref", local.INTEGRATED_REF, sha)
+    return kit, sha
+
+
 class ProductionAdministration(unittest.TestCase):
     def test_bridge_withdrawal_uses_local_admin_even_with_missing_or_unusable_runtime(self):
         native_service = {"linked": True, "active": "inactive", "enabled": False, "pending_job": False}
@@ -924,7 +942,7 @@ class ProductionAdministration(unittest.TestCase):
                 run = Mock(side_effect=[(0, json.dumps(status_result)), (0, json.dumps(stop_result)),
                                         (1, json.dumps(failure))])
 
-                with (patch.object(setup, "reviewed_local_admin", return_value=True),
+                with (patch.object(setup, "reviewed_local_admin", return_value="a" * 40),
                       patch.object(setup, "bridge_local", side_effect=lambda *args: local_admin(*args, run=run)),
                       patch.object(setup, "bridge_action") as installed_action):
                     self.assertEqual(admin.status(), {**status_result, "unavailable": True, "reason": reason})
@@ -936,7 +954,7 @@ class ProductionAdministration(unittest.TestCase):
                     installed_action.assert_not_called()
                 status_cmd, stop_cmd, _ = [invocation.args[0] for invocation in run.call_args_list]
                 self.assertEqual(status_cmd[:4], [sys.executable, "-I", "-B", "-c"])
-                self.assertEqual(status_cmd[5:], [str(root / "local-bridge/src"), "--root", str(admin.instance),
+                self.assertEqual(status_cmd[5:], [str(root), "a" * 40, "project_os_bridge.admin", "--root", str(admin.instance),
                                                   "--local-only", "status"])
                 self.assertEqual(stop_cmd[-2:], ["service", "stop"])
 
@@ -947,9 +965,10 @@ class ProductionAdministration(unittest.TestCase):
             state.mkdir(mode=0o700)
             marker = state / "allow-browser"
             marker.touch(mode=0o600)
-            with (patch.object(setup, "reviewed_local_admin", return_value=True),
+            kit, sha = local_admin_fixture(instance)
+            with (patch.object(setup, "reviewed_local_admin", return_value=sha),
                   patch.object(setup, "bridge_observer", return_value=(Path("/usr/bin/false"), {}))):
-                rc, result = setup.bridge_local(ROOT, instance, "disconnect")
+                rc, result = setup.bridge_local(kit, instance, "disconnect")
             self.assertEqual(rc, 0)
             self.assertTrue(result["browser_revoked"])
             self.assertFalse(marker.exists())
@@ -958,8 +977,9 @@ class ProductionAdministration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             instance = Path(folder).resolve()
             (instance / "state").mkdir(mode=0o700)
-            with patch.object(setup, "reviewed_local_admin", return_value=True):
-                rc, result = setup.bridge_local(ROOT, instance, "status")
+            kit, sha = local_admin_fixture(instance)
+            with patch.object(setup, "reviewed_local_admin", return_value=sha):
+                rc, result = setup.bridge_local(kit, instance, "status")
         self.assertEqual(rc, 0)
         self.assertEqual(result, {"browser_marker": False, "maintenance_state": "idle", "service": None})
 
@@ -1216,16 +1236,18 @@ class CleanInstallRegressions(unittest.TestCase):
 
     @unittest.skipIf(os.getuid() == 0, "Native operator required")
     def test_host_and_network_diagnostics_without_instance_or_wheel(self):
-        with (tempfile.TemporaryDirectory() as folder,
-              patch.object(setup, "reviewed_local_admin", return_value=True)):
-            missing = Path(folder) / "absent"
-            for section in ("host", "runtime", "service", "network"):
-                result = setup.bridge_local_diagnostics(ROOT, missing, section)
-                self.assertEqual(result["scope"], "local")
-                self.assertEqual(result["status"], "observed", section)
-            jobs = setup.bridge_local_diagnostics(ROOT, missing, "jobs")
-            self.assertEqual(jobs["reason"], "reviewed_runtime_required")
-            self.assertFalse(missing.exists())
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            kit, sha = local_admin_fixture(home)
+            missing = home / "absent"
+            with patch.object(setup, "reviewed_local_admin", return_value=sha):
+                for section in ("host", "runtime", "service", "network"):
+                    result = setup.bridge_local_diagnostics(kit, missing, section)
+                    self.assertEqual(result["scope"], "local")
+                    self.assertEqual(result["status"], "observed", section)
+                jobs = setup.bridge_local_diagnostics(kit, missing, "jobs")
+                self.assertEqual(jobs["reason"], "reviewed_runtime_required")
+                self.assertFalse(missing.exists())
 
 
     def test_github_configure_repairs_without_permission_instruction_or_extra_confirmation(self):
@@ -1948,12 +1970,15 @@ class IntegrationDiscovery(unittest.TestCase):
             "print(json.dumps([{'key':'SYNTHETIC_VALUE','value':'fixture-secret-value','secretValueHidden':False}]))\n")
         exe.chmod(0o700)
         child = ("import os, pathlib; assert not any(k.startswith('INFISICAL_') for k in os.environ); "
+                 "assert all(k not in os.environ for k in ('BASH_ENV','ENV','PYTHONPATH','PYTHONHOME','NODE_OPTIONS')); "
                  "assert os.environ['SYNTHETIC_VALUE']=='fixture-secret-value'; "
                  f"pathlib.Path({str(output)!r}).write_text('ran')")
         args = ["--machine", "run", "--projectId", "fixture-project", "--env", "fixture", "--",
                 "/usr/bin/python3", "-I", "-B", "-c", child]
         with (patch.dict(os.environ, {"INFISICAL_TOKEN": "other-token", "INFISICAL_DOMAIN": "https://wrong.invalid",
-                                      "INFISICAL_PROFILE": "other-user"}),
+                                      "INFISICAL_PROFILE": "other-user", "BASH_ENV": "/fixture/no-shell-start",
+                                      "ENV": "/fixture/no-shell-start", "PYTHONPATH": "/fixture/no-python",
+                                      "PYTHONHOME": "/fixture/no-python-home", "NODE_OPTIONS": "fixture"}),
               patch.object(setup, "infisical_native_cli", return_value=(str(exe), "/usr/bin:/bin")),
               patch.object(setup, "infisical_json", return_value={"accessToken": "fixture-ephemeral-token"}),
               contextlib.redirect_stdout(io.StringIO()) as stdout):
@@ -1986,7 +2011,7 @@ class IntegrationDiscovery(unittest.TestCase):
 
         # No secret that could change the target's startup environment or
         # auth identity is accepted; the CLI's output remains private.
-        for key in ("INFISICAL_TOKEN", "LD_PRELOAD", "PATH"):
+        for key in ("INFISICAL_TOKEN", "LD_PRELOAD", "PATH", "BASH_ENV", "PYTHONPATH", "XDG_RUNTIME_DIR"):
             exe.write_text("#!/usr/bin/python3\nimport json\nprint(json.dumps([" +
                            repr({"key": key, "value": "fixture-secret-value", "secretValueHidden": False}) + "]))\n")
             with (patch.object(setup, "infisical_native_cli", return_value=(str(exe), "/usr/bin:/bin")),
@@ -1995,6 +2020,34 @@ class IntegrationDiscovery(unittest.TestCase):
                 self.assertEqual(setup.infisical_command(args), 1)
                 self.assertFalse(output.exists())
                 self.assertNotIn("fixture-secret-value", stderr.getvalue())
+
+    def test_native_export_is_bounded_during_capture(self):
+        argv = [sys.executable, "-I", "-B", "-c",
+                "import sys; sys.stdout.buffer.write(b'x' * 65536)"]
+        with self.assertRaises(ValueError):
+            setup.bounded_export(argv, env={}, cwd=self.home, limit=1024)
+        self.assertEqual(setup.bounded_export(
+            [sys.executable, "-I", "-B", "-c", "print('ok')"],
+            env={}, cwd=self.home, limit=3), b"ok\n")
+
+    def test_selective_verification_preserves_evidence_and_local_state(self):
+        for code, output, expected in (
+                (0, 'No authorized accounts, run "firebase login"', "not_authenticated"),
+                (1, "", "unconfirmed")):
+            with (patch.object(setup, "probe", return_value=(code, output)),
+                  contextlib.redirect_stdout(io.StringIO()) as out):
+                self.assertEqual(setup.integration_verify(ROOT, "Firebase"), 1)
+            self.assertEqual(json.loads(out.getvalue())["state"], expected)
+        for service in (None, {"active": "active", "linked": True, "enabled": False, "pending_job": False},
+                        {"active": "inactive", "linked": True, "enabled": False, "pending_job": False}):
+            with (patch.object(setup, "bridge_local", return_value=(0, {
+                    "browser_marker": False, "maintenance_state": "idle", "service": service,
+                    "private": "never exported"})), contextlib.redirect_stdout(io.StringIO()) as out):
+                self.assertEqual(setup.integration_verify(ROOT, "Local Bridge"), int(service is None))
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["service"], service)
+            self.assertEqual(result["state"], "observed" if service else "unconfirmed")
+            self.assertNotIn("private", result)
 
     def test_user_status_distinguishes_absence_denial_and_unreachable(self):
         for code, sessions, expected in (

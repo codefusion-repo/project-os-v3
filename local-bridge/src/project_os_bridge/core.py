@@ -23,6 +23,36 @@ QUEUE_LIMIT = 32
 SLOT_LIMIT = 7
 # A target revision must declare the same on-disk contract for maintenance.
 PRODUCTION_STATE_SCHEMA = 1
+JOBS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE, principal TEXT NOT NULL,
+    request_key TEXT NOT NULL, input_digest TEXT NOT NULL,
+    cwd TEXT NOT NULL, input TEXT, mode TEXT NOT NULL,
+    stdin_bytes INTEGER NOT NULL, label TEXT,
+    state TEXT NOT NULL, created_at TEXT NOT NULL,
+    started_at TEXT, ended_at TEXT, last_observed_at TEXT,
+    process TEXT, cleanup TEXT NOT NULL DEFAULT 'not_started',
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    exit_code INTEGER, signal INTEGER, error TEXT,
+    stdout_truncated INTEGER NOT NULL DEFAULT 0,
+    stderr_truncated INTEGER NOT NULL DEFAULT 0,
+    logs_removed INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(principal, request_key)
+);
+CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state, sequence);
+CREATE TABLE IF NOT EXISTS job_events (
+    job_id TEXT NOT NULL REFERENCES jobs(id),
+    at TEXT NOT NULL, state TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS job_events_job ON job_events(job_id);
+CREATE TABLE IF NOT EXISTS artifacts (
+    id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id),
+    name TEXT NOT NULL, label TEXT, size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL, created_at TEXT NOT NULL,
+    UNIQUE(job_id, sha256, name, label)
+);
+"""
 
 
 def now():
@@ -88,38 +118,29 @@ class Jobs:
             os.close(fd)
             self.logs.mkdir(mode=0o700, exist_ok=True)
             with self.transaction() as conn:
-                conn.executescript("""
-                    CREATE TABLE IF NOT EXISTS jobs (
-                        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-                        id TEXT NOT NULL UNIQUE, principal TEXT NOT NULL,
-                        request_key TEXT NOT NULL, input_digest TEXT NOT NULL,
-                        cwd TEXT NOT NULL, input TEXT, mode TEXT NOT NULL,
-                        stdin_bytes INTEGER NOT NULL, label TEXT,
-                        state TEXT NOT NULL, created_at TEXT NOT NULL,
-                        started_at TEXT, ended_at TEXT, last_observed_at TEXT,
-                        process TEXT, cleanup TEXT NOT NULL DEFAULT 'not_started',
-                        cancel_requested INTEGER NOT NULL DEFAULT 0,
-                        exit_code INTEGER, signal INTEGER, error TEXT,
-                        stdout_truncated INTEGER NOT NULL DEFAULT 0,
-                        stderr_truncated INTEGER NOT NULL DEFAULT 0,
-                        logs_removed INTEGER NOT NULL DEFAULT 0,
-                        UNIQUE(principal, request_key)
-                    );
-                    CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state, sequence);
-                    CREATE TABLE IF NOT EXISTS job_events (
-                        job_id TEXT NOT NULL REFERENCES jobs(id),
-                        at TEXT NOT NULL, state TEXT NOT NULL
-                    );
-                    CREATE INDEX IF NOT EXISTS job_events_job ON job_events(job_id);
-                    CREATE TABLE IF NOT EXISTS artifacts (
-                        id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id),
-                        name TEXT NOT NULL, label TEXT, size INTEGER NOT NULL,
-                        sha256 TEXT NOT NULL, created_at TEXT NOT NULL,
-                        UNIQUE(job_id, sha256, name, label)
-                    );
-                """)
+                conn.executescript(JOBS_SCHEMA)
         private_file(self.db)
         private_directory(self.logs)
+
+    def verify_schema(self):
+        """Validate the persisted v1 contract without writing historical state."""
+        with closing(sqlite3.connect(":memory:")) as expected:
+            expected.executescript(JOBS_SCHEMA)
+            with self.transaction(write=False) as actual:
+                for table in ("jobs", "job_events", "artifacts"):
+                    for pragma in ("table_info", "foreign_key_list"):
+                        sql = f"PRAGMA {pragma}({table})"
+                        if [tuple(row) for row in actual.execute(sql)] != expected.execute(sql).fetchall():
+                            raise ValueError("Incompatible jobs schema")
+                    def indexes(conn):
+                        return {row[1]: (row[2], row[3], row[4],
+                                        tuple(tuple(col) for col in conn.execute(
+                                            "SELECT * FROM pragma_index_info(?)", (row[1],))))
+                                for row in conn.execute(f"PRAGMA index_list({table})")}
+                    required = indexes(expected)
+                    found = indexes(actual)
+                    if any(found.get(name) != value for name, value in required.items()):
+                        raise ValueError("Incompatible jobs indexes")
 
     @contextmanager
     def transaction(self, *, write=True):

@@ -337,6 +337,15 @@ class Versions(unittest.TestCase):
             (project / 'AGENTS.md').write_text('codefusion-repo/project-os-v3\nProject-OS-Version: ' + old + '\n')
             cmd = [sys.executable, str(kit / 'tools/select.py'), '--project', str(project), '--workflow', 'review_for_close']
             env = {**os.environ, 'HOME': temp}
+            # The installed central tree must not depend on project PATH.
+            shim = base / "bin"
+            shim.mkdir()
+            fake = shim / "git"
+            fake.write_text("#!/usr/bin/python3\nimport os, sys\n"
+                            f"if {str(kit)!r} in sys.argv and any(x in sys.argv for x in ('ls-tree','show')): sys.exit(71)\n"
+                            "os.execv('/usr/bin/git', ['/usr/bin/git', *sys.argv[1:]])\n")
+            fake.chmod(0o700)
+            env["PATH"] = str(shim) + ":/usr/bin:/bin"
             (kit / 'unrelated.txt').write_text('cambio ajeno')
             clean_operational = subprocess.run(cmd, env=env, text=True, capture_output=True)
             self.assertEqual(clean_operational.returncode, 0, clean_operational.stderr)

@@ -10,7 +10,7 @@ command -v git >/dev/null 2>&1 || { printf '%s\n' 'Falta Git.' >&2; exit 1; }
 # Offer only missing Ubuntu prerequisites in an interactive first installation.
 # Maintenance and noninteractive execution never request sudo.
 if ! command -v python3 >/dev/null 2>&1 || ! python3 -I -c 'import venv, ensurepip' >/dev/null 2>&1; then
-    if [ "${1-}" != '--project-os-internal' ] && [ "${1-}" != '--prepare-current' ] &&
+    if [ "${1-}" != '--project-os-internal' ] && [ "${1-}" != '--prepare-current' ] && [ "${1-}" != '--launcher-text' ] &&
        [ -t 0 ] && [ -t 1 ] && [ "$(id -u)" -ne 0 ] &&
        grep -Eq '^ID="?ubuntu"?$' /etc/os-release && command -v sudo >/dev/null 2>&1; then
         packages=python3-venv
@@ -24,6 +24,79 @@ command -v python3 >/dev/null 2>&1 || { printf '%s\n' 'Falta Python 3.9 o superi
 python3 -I -B -c 'import sys; sys.exit(sys.version_info < (3, 9))' || { printf '%s\n' 'Se requiere Python 3.9 o superior.' >&2; exit 1; }
 SOURCE=$(python3 -I -B -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$0")
 KIT_DIR=${HOME:?}/project-os-v3
+# One canonical launcher body, reused by installation and recovery.
+launcher_text() {
+    python3 -I -B - "$KIT_DIR" "$1" <<'PY_LAUNCHER'
+import hashlib, os, pathlib, shlex, sys
+kit, version = pathlib.Path(sys.argv[1]), sys.argv[2]
+kit_id = hashlib.sha256(os.fsencode(kit)).hexdigest()
+quote = shlex.quote
+git = ('/usr/bin/env -i PATH=/usr/bin:/bin HOME=' + quote(str(kit.parent)) +
+       ' LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null'
+       ' GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 /usr/bin/git -C ' + quote(str(kit)) +
+       ' -c core.fsmonitor=false')
+selector = quote(str(kit / 'tools/select.py'))
+python = quote(str(kit / '.venv/bin/python'))
+print('#!/bin/sh\n# project-os-v3 launcher\n# kit-id: ' + kit_id + '\nset -eu')
+if version == 'current':
+    # Explicit local recovery is independent of HEAD, the UI and the wheel.
+    recovery = """
+import os, stat, sys, subprocess, re, types, json
+from pathlib import Path
+kit = Path(sys.argv.pop(1))
+if kit != Path.home() / "project-os-v3" or kit.resolve(strict=True) != kit:
+    raise SystemExit(2)
+for folder in (kit, kit / ".git"):
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise SystemExit(2)
+env = {"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), "LC_ALL": "C",
+       "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+       "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"}
+def git(*args):
+    return subprocess.check_output(["/usr/bin/git", "-C", str(kit), "-c", "core.fsmonitor=false", *args],
+                                   env=env, stderr=subprocess.DEVNULL, timeout=10)
+keys = git("config", "--local", "--no-includes", "--name-only", "--list").lower().splitlines()
+if (any(k.startswith((b"url.", b"include.", b"includeif.", b"http.", b"filter.")) for k in keys)
+        or git("rev-parse", "--show-toplevel").strip() != os.fsencode(kit)
+        or git("config", "--local", "--get-all", "remote.origin.url").strip()
+        != b"https://github.com/codefusion-repo/project-os-v3.git"):
+    raise SystemExit(2)
+bound = git("show-ref", "--verify", "--hash", "refs/project-os/installed-v1").strip()
+if not re.fullmatch(b"[0-9a-f]{40}", bound) or bound not in git(
+        "rev-list", "--first-parent", "refs/project-os/integrated-main-v1").splitlines():
+    raise SystemExit(2)
+revision = bound.decode("ascii")
+relative = "tools/provider_setup.py"
+entry = git("ls-tree", "-z", revision, "--", relative)
+if not entry.startswith((b"100644 blob ", b"100755 blob ")) or not entry.endswith(b"\\t" + relative.encode() + b"\\0"):
+    raise SystemExit(2)
+action = sys.argv[1:]
+routes = {("status",): ("status",), ("disconnect",): ("disconnect",), ("stop",): ("service", "stop")}
+if tuple(action) not in routes:
+    raise SystemExit("Uso: project-os-v3 bridge-local status|disconnect|stop")
+provider = types.ModuleType("provider_setup")
+provider.__file__ = str(kit / relative)
+exec(compile(git("show", revision + ":" + relative), provider.__file__, "exec"), provider.__dict__)
+rc, result = provider.bridge_local(kit, Path.home() / ".project-os-bridge", *routes[tuple(action)])
+print(json.dumps(result))
+raise SystemExit(rc)
+"""
+    print('if [ "${1-}" = bridge-local ]; then')
+    print('    shift')
+    print('    exec /usr/bin/python3 -I -B -c ' + quote(recovery) + ' ' + quote(str(kit)) + ' "$@"')
+    print('fi')
+print('bound=$(' + git + ' show-ref --verify --hash refs/project-os/installed-v1)')
+print(git + ' show "$bound:tools/select.py" | /usr/bin/cmp -s ' + selector + ' - || exit 2')
+print('exec ' + python + ' -I -B ' + selector + ' "$@"')
+PY_LAUNCHER
+}
+if [ "${1-}" = '--launcher-text' ]; then
+    [ "$#" -eq 1 ] || exit 2
+    launcher_text current
+    exit
+fi
+
 if [ "${1-}" != '--project-os-internal' ]; then
     # Load the script before a fast-forward can replace this file on disk.
     exec /bin/sh -c "$(cat -- "$SOURCE")" project-os-install --project-os-internal "$SOURCE" "$@"
@@ -173,25 +246,10 @@ with tempfile.TemporaryDirectory(prefix='.project-os-check-', dir=sys.argv[1]) a
 PY
 LAUNCHER=$BIN_DIR/project-os-v3
 KIT_ID=$(python3 -I -B -c 'import hashlib,os,sys; print(hashlib.sha256(os.fsencode(sys.argv[1])).hexdigest())' "$KIT_DIR")
-# One canonical launcher body, reused to validate and publish the binding.
-LAUNCHER_TEXT=$(python3 -I -B - "$KIT_DIR" "$KIT_ID" <<'PY'
-import pathlib, shlex, sys
-kit, kit_id = pathlib.Path(sys.argv[1]), sys.argv[2]
-quote = shlex.quote
-git = ('/usr/bin/env -i PATH=/usr/bin:/bin HOME=' + quote(str(kit.parent)) +
-       ' LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null'
-       ' GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 /usr/bin/git -C ' + quote(str(kit)) +
-       ' -c core.fsmonitor=false')
-selector = quote(str(kit / 'tools/select.py'))
-python = quote(str(kit / '.venv/bin/python'))
-print('#!/bin/sh\n# project-os-v3 launcher\n# kit-id: ' + kit_id + '\nset -eu')
-print('bound=$(' + git + ' show-ref --verify --hash refs/project-os/installed-v1)')
-print(git + ' show "$bound:tools/select.py" | /usr/bin/cmp -s ' + selector + ' - || exit 2')
-print('exec ' + python + ' -I -B ' + selector + ' "$@"')
-PY
-)
+LAUNCHER_TEXT=$(launcher_text current)
+LAUNCHER_PREVIOUS=$(launcher_text legacy)
 validate_launcher() {
-    python3 -I -B - "$KIT_DIR" "$LAUNCHER" "$KIT_ID" "$1" "$LAUNCHER_TEXT" <<'PY'
+    python3 -I -B - "$KIT_DIR" "$LAUNCHER" "$KIT_ID" "$1" "$LAUNCHER_TEXT" "$LAUNCHER_PREVIOUS" <<'PY'
 import os, pathlib, shlex, stat, sys
 kit, launcher, kit_id = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 gitdir = pathlib.Path(sys.argv[4]) / '.git'
@@ -212,7 +270,7 @@ if launcher.exists():
     suffix = ' ' + shlex.quote(str(kit / 'tools/select.py')) + ' "$@"\n'
     allowed = {prefix + shlex.quote(python) + flags + suffix
                for python in ('python3', str(kit / '.venv/bin/python')) for flags in ('', ' -I -B')}
-    allowed.add(sys.argv[5] + '\n')
+    allowed.update((sys.argv[5] + '\n', sys.argv[6] + '\n'))
     if launcher.read_text(encoding='utf-8', errors='replace') not in allowed:
         raise SystemExit('Launcher ajeno o modificado; se conserva.')
 PY
@@ -413,9 +471,6 @@ if [ "$PREPARE_CURRENT" = no ] && ! git -C "$KIT_DIR" merge --ff-only --no-overw
     exit 1
 fi
 [ "$(git -C "$KIT_DIR" rev-parse HEAD)" = "$TARGET" ] || { rm -- "$TEMP_LAUNCHER"; printf '%s\n' 'No se pudo verificar la versión instalada.' >&2; exit 1; }
-if [ "$BOUND" != "$TARGET" ]; then
-    git -C "$KIT_DIR" update-ref "$INSTALL_REF" "$TARGET" "$BOUND"
-fi
 validate_launcher "$KIT_DIR"
 if [ ! -e "$LAUNCHER" ]; then
     mv -nT -- "$TEMP_LAUNCHER" "$LAUNCHER"
@@ -426,6 +481,11 @@ elif cmp -s "$TEMP_LAUNCHER" "$LAUNCHER" && [ "$(stat -c %a "$LAUNCHER")" = 700 
 else
     mv -fT -- "$TEMP_LAUNCHER" "$LAUNCHER"
     sync -f "$BIN_DIR"
+fi
+# The launcher must be durable before the managed ref is published.
+sync -f "$BIN_DIR"
+if [ "$BOUND" != "$TARGET" ]; then
+    git -C "$KIT_DIR" update-ref "$INSTALL_REF" "$TARGET" "$BOUND"
 fi
 printf '%s\n' "Launcher instalado: $LAUNCHER"
 if [ "$PREPARE_CURRENT" = no ]; then

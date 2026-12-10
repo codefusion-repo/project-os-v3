@@ -510,6 +510,24 @@ class UpgradeTests(unittest.TestCase):
         self.restore()
         self.assertEqual((self.venv / "identity").read_text(), "old")
 
+    def test_retry_same_sha_preserves_failed_candidates_as_opaque_history(self):
+        def partial(*_):
+            self.venv.mkdir(mode=0o700)
+            (self.venv / "partial").write_text("failed fixture")
+            raise subprocess.CalledProcessError(49, ["fixture"])
+        for _ in range(2):
+            with self.assertRaises(upgrade.InstallFailure):
+                self.replace(partial)
+            self.relocate(self.sha)
+        self.replace(self.candidate)
+        failed = list(self.bridge.glob(upgrade.ARCHIVE_PREFIX + self.sha + "-failed-*"))
+        self.assertEqual(len(failed), 2)
+        for location in failed:
+            self.assertEqual((location / "candidate/partial").read_text(), "failed fixture")
+            self.assertIsNone(json.loads((location / upgrade.TRANSACTION).read_bytes())["candidate_identity"])
+        upgrade.validate_archives(self.venv, self.bound, None,
+                                  upgrade.read_json(self.backup / upgrade.TRANSACTION)["prior"]["identity"])
+
     def test_failed_archive_rejects_unverified_restore_paths_identity_and_writers(self):
         def fail(*_):
             raise RuntimeError("before candidate creation")

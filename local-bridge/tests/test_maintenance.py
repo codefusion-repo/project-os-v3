@@ -47,6 +47,7 @@ class MaintenanceTests(unittest.TestCase):
         self.service = m.Maintenance(self.root, self.kit)
         self.bound = self.enterContext(patch.object(m.Maintenance, "bound_checkout",
                                                     lambda service, _installed: service.checkout()))
+        self.launcher_check = self.enterContext(patch.object(m.Maintenance, "verify_launcher"))
         for path in (self.root, self.service.state, self.root / "service", self.kit,
                      self.kit / "local-bridge", self.service.venv):
             path.mkdir(mode=0o700)

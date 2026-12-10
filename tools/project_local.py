@@ -412,7 +412,7 @@ def canonical_json(endpoint):
 
 def verify_canonical(root, revision):
     """Verify the exact local commit is retrievable from the canonical GitHub repo."""
-    revision = commit(root, revision)
+    revision = commit(root, revision, isolated=True)
     data = canonical_json('commits/' + revision)
     if not isinstance(data, dict) or data.get('sha') != revision:
         raise ProjectError('El repositorio canónico no confirmó el SHA solicitado.')
@@ -455,8 +455,8 @@ DISCOVERY_EXCLUDED = frozenset({
 })
 
 
-def github_origin(root, *, timeout=None):
-    raw = git(root, "config", "--local", "--get-all", "remote.origin.url", check=False, timeout=timeout)
+def github_origin(root, *, timeout=None, isolated=False):
+    raw = git(root, "config", "--local", "--get-all", "remote.origin.url", check=False, timeout=timeout, isolated=isolated)
     urls = os.fsdecode(raw.stdout).splitlines()
     if len(urls) != 1:
         return None

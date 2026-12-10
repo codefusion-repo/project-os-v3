@@ -213,7 +213,7 @@ def source(path):
     try:
         relative = path.relative_to(ROOT).as_posix()
         if SOURCE_VERSION and SOURCE_LOCAL_AVAILABLE:
-            document = project_local.git_document(ROOT, SOURCE_VERSION, relative)
+            document = project_local.git_document(ROOT, SOURCE_VERSION, relative, isolated=True)
             if TRACK_SOURCE:
                 try:
                     directory = project_local.open_directory(path.parent)
@@ -238,7 +238,7 @@ def source(path):
 def discover():
     operations, skills, templates = {}, {}, {}
     if SOURCE_VERSION and SOURCE_LOCAL_AVAILABLE:
-        tree = project_local.git(ROOT, 'ls-tree', '-r', '--name-only', SOURCE_VERSION, '--', 'workflows', 'skills', 'templates')
+        tree = project_local.git(ROOT, 'ls-tree', '-r', '--name-only', SOURCE_VERSION, '--', 'workflows', 'skills', 'templates', isolated=True)
         for entry in tree.stdout.decode('utf-8').splitlines():
             parts = Path(entry).parts
             if len(parts) == 2 and parts[0] == 'workflows' and entry.endswith('.md') and Path(entry).stem in ORDER:
@@ -485,7 +485,7 @@ def render(operation, selected, context, locator, operations, skills, templates,
 def adoption_prompt(revision, repositories=None, scope=None, project_name=''):
     if not revision:
         raise InputError('No hay un SHA verificable del kit para preparar la adopción.')
-    project_local.commit(ROOT, revision)
+    project_local.commit(ROOT, revision, isolated=True)
     try:
         project_local.verify_canonical(ROOT, revision)
         verified = True
@@ -961,7 +961,7 @@ def installed_source(venv):
         result = subprocess.run([str(python), '-I', '-B', '-c', check, str(venv)],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=30, check=True)
-        return project_local.commit(ROOT, result.stdout.decode('ascii').strip())
+        return project_local.commit(ROOT, result.stdout.decode('ascii').strip(), isolated=True)
     except (OSError, UnicodeError, subprocess.SubprocessError, project_local.ProjectError):
         raise InputError('No se pudo verificar la metodología del Bridge instalado. Consulta su receipt y la recuperación local.') from None
 
@@ -977,11 +977,11 @@ def choose_sources(kit_base=None):
     if installed and not revision:
         raise InputError('No se pudo verificar la distribución instalada. Consulta el recibo y reanuda la instalación si quedó incompleta.')
     if kit_base is not None:
-        result = project_local.git(ROOT, 'rev-parse', '--show-toplevel')
+        result = project_local.git(ROOT, 'rev-parse', '--show-toplevel', isolated=True)
         if (Path(os.fsdecode(result.stdout).strip()) != ROOT or
-                (project_local.github_origin(ROOT) or '').casefold() != 'codefusion-repo/project-os-v3'):
+                (project_local.github_origin(ROOT, isolated=True) or '').casefold() != 'codefusion-repo/project-os-v3'):
             raise InputError('La base explícita requiere un checkout del kit canónico.')
-        revision = project_local.commit(ROOT, kit_base)
+        revision = project_local.commit(ROOT, kit_base, isolated=True)
         ref = project_local.INTEGRATED_REF if installed else 'refs/remotes/origin/main'
         if not project_local.integrated_base(ROOT, revision, ref):
             raise InputError('La base explícita debe estar integrada en main canónico verificado.')
