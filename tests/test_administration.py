@@ -1280,7 +1280,7 @@ class CleanInstallRegressions(unittest.TestCase):
             path.write_text("malformed\n")
             ui = RecordingUI()
             ui.menu = Mock(side_effect=["machine", "user"])
-            with patch.object(setup, "infisical_user_verified", return_value=True) as user:
+            with patch.object(setup, "infisical_user_status", return_value="verified") as user:
                 self.assertFalse(setup.native_verify("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT))
                 user.assert_not_called()
                 self.assertTrue(setup.native_verify("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT))

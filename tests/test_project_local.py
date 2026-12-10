@@ -370,7 +370,8 @@ class Versions(unittest.TestCase):
             self.assertNotIn('CAMBIO_LOCAL_NO_OFICIAL', text)
             fixture_spec = importlib.util.spec_from_file_location('selector_version_fixture', kit / 'tools/select.py')
             fixture = importlib.util.module_from_spec(fixture_spec)
-            fixture_spec.loader.exec_module(fixture)
+            with patch.object(Path, 'home', return_value=base):
+                fixture_spec.loader.exec_module(fixture)
             with (patch.object(fixture.project_local, 'verify_canonical', side_effect=fixture.project_local.commit) as verify,
                   patch.object(Path, 'home', return_value=base)):
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
