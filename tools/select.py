@@ -992,14 +992,24 @@ def choose_sources(kit_base=None):
     if not installed:
         return True
     guard = bridge / '.venv-install.guard'
-    if os.path.lexists(guard):
+    pending = False
+    try:
         info = guard.lstat()
+    except FileNotFoundError:
+        pass
+    else:
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
                 or info.st_mode & 0o077 or guard.resolve(strict=True) != guard):
             raise InputError('Guarda de instalación Bridge insegura. Consulta la recuperación local.')
+        try:
+            (guard / 'active.json').lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            pending = True
     # The private guard also retains retired initial installs. Only pending
     # work or evidence of a runtime requires the Bridge's own receipt.
-    if (any(os.path.lexists(path) for path in (bridge / '.venv', guard / 'active.json',
+    if (pending or any(os.path.lexists(path) for path in (bridge / '.venv',
             bridge / '.venv-install.rollback', Path.home() / '.project-os-bridge'))
             or any(bridge.glob('.venv-install.archive-*'))):
         SOURCE_VERSION = installed_source(bridge / '.venv')

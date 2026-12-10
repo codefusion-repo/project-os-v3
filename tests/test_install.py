@@ -333,6 +333,11 @@ def canonical_json(endpoint):
         active.touch(mode=0o600)
         active.write_bytes(before)
         self.assertEqual(selector().returncode, 1)
+        guard.chmod(0o600)
+        try:
+            self.assertEqual(selector().returncode, 1, "inaccessible journal must not be treated as absent")
+        finally:
+            guard.chmod(0o700)
         self.assertEqual(active.read_bytes(), before)
         active.unlink()
         guard.chmod(0o755)
