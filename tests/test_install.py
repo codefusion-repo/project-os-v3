@@ -319,6 +319,31 @@ def canonical_json(endpoint):
         self.assertEqual(updated.returncode, 0, updated.stderr)
         self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), target)
         self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/installed-v1"), target)
+
+        def selector():
+            return subprocess.run([self.launcher, "--workflow", "continue", "--repo", "-"],
+                                  cwd=self.cwd, env=self.env, text=True, capture_output=True)
+
+        prompt = selector()
+        self.assertEqual(prompt.returncode, 0, prompt.stderr)
+        self.assertIn(f"**Versión de Project OS:** {target}", prompt.stdout)
+        self.assertIn("recibo de distribución y objetos Git verificados", prompt.stdout)
+
+        # History is not a pending installation, but an active journal still is.
+        active.touch(mode=0o600)
+        active.write_bytes(before)
+        self.assertEqual(selector().returncode, 1)
+        self.assertEqual(active.read_bytes(), before)
+        active.unlink()
+        guard.chmod(0o755)
+        self.assertEqual(selector().returncode, 1)
+        guard.chmod(0o700)
+        # A retained rollback is runtime evidence, not an initial archive.
+        backup = bridge / ".venv-install.rollback"
+        backup.mkdir(mode=0o700)
+        self.assertEqual(selector().returncode, 1)
+        backup.rmdir()
+        self.assertEqual(selector().returncode, 0)
         self.assertEqual(journal.read_bytes(), before)
         self.assertEqual((candidate / "partial").read_bytes(), partial_bytes)
         self.assertEqual((candidate / receipt.name).read_bytes(), receipt_bytes)

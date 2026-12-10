@@ -991,7 +991,17 @@ def choose_sources(kit_base=None):
         return True
     if not installed:
         return True
-    if any(os.path.lexists(bridge / name) for name in ('.venv', '.venv-install.guard', '.venv-install.rollback')):
+    guard = bridge / '.venv-install.guard'
+    if os.path.lexists(guard):
+        info = guard.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or guard.resolve(strict=True) != guard):
+            raise InputError('Guarda de instalación Bridge insegura. Consulta la recuperación local.')
+    # The private guard also retains retired initial installs. Only pending
+    # work or evidence of a runtime requires the Bridge's own receipt.
+    if (any(os.path.lexists(path) for path in (bridge / '.venv', guard / 'active.json',
+            bridge / '.venv-install.rollback', Path.home() / '.project-os-bridge'))
+            or any(bridge.glob('.venv-install.archive-*'))):
         SOURCE_VERSION = installed_source(bridge / '.venv')
         if not project_local.integrated_base(ROOT, SOURCE_VERSION, project_local.INTEGRATED_REF):
             raise InputError('El receipt de Bridge no corresponde a una revisión integrada verificada.')
