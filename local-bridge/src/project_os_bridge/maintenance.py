@@ -65,13 +65,11 @@ DIAGNOSTIC_STEPS = COORDINATOR_STEPS | frozenset({
 DIAGNOSTIC_CODES = frozenset(["INSTANCE_INSIDE_GIT", "CHECK_FAILED","PERMISSION_DENIED","COMMAND_FAILED","COMMAND_TIMEOUT","COMMAND_UNAVAILABLE","GITHUB_HTTP_ERROR","GITHUB_RATE_LIMIT","GITHUB_AUTH_REQUIRED","GITHUB_CONFIG_UNAVAILABLE","GITHUB_EVIDENCE_INVALID","GITHUB_TRANSPORT_FAILED","INTERNAL_ERROR","IO_ERROR","INVALID_DATA"])
 LOG = logging.getLogger("project_os.maintenance")
 # Host Python -I runs this installed script outside the venv interpreter.
-# Load only fixed sibling stdlib modules; do not change sys.path.
+# Load only the fixed sibling stdlib module; do not change sys.path.
 if __package__:
-    from .core import verify_jobs_schema
     from .github_transport import gh_request, native_account, native_session_stamp
 else:
     from runpy import run_path
-    verify_jobs_schema = run_path(str(Path(__file__).with_name("core.py")))["verify_jobs_schema"]
     transport = run_path(str(Path(__file__).with_name("github_transport.py")))
     gh_request = transport["gh_request"]
     native_account = transport["native_account"]
@@ -1157,6 +1155,10 @@ class Maintenance:
             conn.execute("PRAGMA query_only=ON")
             conn.execute("BEGIN")
             if check_schema:
+                if __package__:
+                    from .core import verify_jobs_schema
+                else:
+                    verify_jobs_schema = run_path(str(Path(__file__).with_name("core.py")))["verify_jobs_schema"]
                 verify_jobs_schema(conn)
             if conn.execute("SELECT 1 FROM jobs WHERE state IN ('QUEUED','RUNNING') "
                             "OR cleanup='unconfirmed' LIMIT 1").fetchone():
