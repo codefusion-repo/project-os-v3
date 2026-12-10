@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -17,7 +18,7 @@ class MethodologyTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        self.kit = self.root / "kit"
+        self.kit = self.root / "project-os-v3"
         self.project = self.root / "project"
         self.init(self.kit, CANONICAL)
         self.init(self.project, "example/demo")
@@ -135,6 +136,14 @@ class MethodologyTests(unittest.TestCase):
         (self.kit / "templates/comment.md").write_text("changed template\n")
         newer = self.commit(self.kit)
         self.git(self.kit, "update-ref", "refs/remotes/origin/main", newer)
+        self.git(self.kit, "update-ref", "refs/project-os/installed-v1", newer)
+        self.kit.chmod(0o700)
+        (self.kit / ".git").chmod(0o700)
+        ui = self.kit / ".venv"
+        ui.mkdir(mode=0o700)
+        marker = ui / ".project-os-v3"
+        marker.write_text("project-os-v3 isolated environment\n")
+        marker.chmod(0o600)
         script = tools / "select.py"
         common = ["--repo", CANONICAL, "--workflow", "implement", "--skill", "testing"]
 
@@ -144,7 +153,8 @@ class MethodologyTests(unittest.TestCase):
                        "urllib.request.build_opener = lambda *a: (_ for _ in ()).throw(OSError('offline fixture')); "
                        "sys.argv.pop(0); runpy.run_path(sys.argv[0],run_name='__main__')")
             return subprocess.run([sys.executable, "-B", "-c", offline, str(script), *args], cwd=self.kit,
-                                  timeout=15, capture_output=True, text=True)
+                                  env={**os.environ, "HOME": str(self.root)}, timeout=15,
+                                  capture_output=True, text=True)
 
         self.assertIn("Versión de Project OS:** " + newer, invoke(*common).stdout)
         installed = self.kit / "local-bridge/.venv"
