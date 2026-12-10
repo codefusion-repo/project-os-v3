@@ -1,5 +1,6 @@
 import contextlib
 import io
+import os
 import subprocess
 import sys
 import tempfile
@@ -22,10 +23,11 @@ class PromptContent(unittest.TestCase):
             subprocess.run(['git', '-C', str(kit), '-c', 'user.name=Test', '-c',
                             'user.email=test@example.invalid', 'commit', '-qm', 'legacy fixture'], check=True)
             sha = subprocess.check_output(['git', '-C', str(kit), 'rev-parse', 'HEAD'], text=True).strip()
+            subprocess.run(['git', '-C', str(kit), 'update-ref', selector.project_local.INSTALL_REF, sha], check=True)
             (project / 'AGENTS.md').write_text('codefusion-repo/project-os-v3\nProject-OS-Version: ' + sha + '\n')
             result = subprocess.run([sys.executable, str(kit / 'tools/select.py'), '--project', str(project),
                                      '--workflow', 'review_for_close', '--output-dir', str(base / 'out')],
-                                    text=True, capture_output=True)
+                                    text=True, capture_output=True, env={**os.environ, 'HOME': temp})
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('no está disponible en la versión aplicable', result.stderr)
             self.assertFalse((base / 'out').exists())
@@ -41,7 +43,7 @@ class PromptContent(unittest.TestCase):
                     '--objective', 'Reporte uno\n\nReporte dos',
                     '--feedback', 'Comentario uno\n\nComentario dos', '--question', 'Pregunta uno\nPregunta dos',
                     '--output-dir', str(folder)]
-            result = subprocess.run(args, text=True, capture_output=True)
+            result = subprocess.run(args, text=True, capture_output=True, env={**os.environ, 'HOME': temp})
             self.assertEqual(result.returncode, 0, result.stderr)
             text = outputs(folder)[0].read_text()
             self.assertIn('**Versión de Project OS:** ' + central, text)
@@ -82,7 +84,7 @@ class PromptContent(unittest.TestCase):
                                      '--project', str(project), '--workflow', 'continue',
                                      '--locator', '#42', '--objective', request,
                                      '--feedback', feedback, '--output-dir', str(folder)],
-                                    text=True, capture_output=True)
+                                    text=True, capture_output=True, env={**os.environ, 'HOME': temp})
             self.assertEqual(result.returncode, 0, result.stderr)
             text = outputs(folder)[0].read_text()
             self.assertIn(request, text)
@@ -98,7 +100,7 @@ class PromptContent(unittest.TestCase):
             entries = ['review_for_close', 'testing', 'Solicitud', '#42', 'Nota', 'Pregunta', 'g', 's']
             result = subprocess.run([sys.executable, str(kit / 'tools/select.py'), '--project', str(project),
                                      '--output-dir', str(dest)], input='\n'.join(entries) + '\n',
-                                    text=True, capture_output=True)
+                                    text=True, capture_output=True, env={**os.environ, 'HOME': temp})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn('/autocontenido', result.stdout)
             self.assertNotIn('/compacto', result.stdout)
@@ -117,7 +119,8 @@ class PromptContent(unittest.TestCase):
     def test_prompt_works_offline_and_rejects_sensitive_input(self):
         with tempfile.TemporaryDirectory() as temp:
             kit, project, _, _ = fixture(Path(temp))
-            with patch.object(selector, 'ROOT', kit), patch.object(selector.project_local.urllib.request, 'build_opener', side_effect=AssertionError('unexpected network')):
+            with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=kit.parent),
+                  patch.object(selector.project_local.urllib.request, 'build_opener', side_effect=AssertionError('unexpected network'))):
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(selector.main(['--project', str(project), '--workflow', 'review_for_close']), 0)
                     token = 'ghp_' + 'K' * 36

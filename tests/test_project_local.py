@@ -37,6 +37,19 @@ def save(root, name, github, folder='.project-os/prompts'):
     local.save_config(root, {'version': 2, 'name': name, 'repositories': [github], 'prompt_dir': folder})
 
 
+def bind_distribution(kit, sha):
+    """Set up the receipt boundary for tests of installed selector behavior."""
+    kit.chmod(0o700)
+    (kit / '.git').chmod(0o700)
+    venv = kit / '.venv'
+    venv.mkdir(mode=0o700)
+    marker = venv / '.project-os-v3'
+    marker.write_text('project-os-v3 isolated environment\n')
+    marker.chmod(0o600)
+    git(kit, 'remote', 'add', 'origin', local.OFFICIAL_ORIGIN)
+    git(kit, 'update-ref', local.INSTALL_REF, sha)
+
+
 class Privacy(unittest.TestCase):
     def test_first_use_prepares_and_verifies_local_exclude(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -283,14 +296,24 @@ class Versions(unittest.TestCase):
                 local.commit(kit, 'a' * 40)
 
     def test_legacy_project_pins_do_not_select_methodology(self):
-        sha = git(ROOT, 'rev-parse', 'HEAD')
-        for legacy in ('a' * 40, 'main', sha, None):
-            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as temp:
-                root = repo(Path(temp) / 'repo')
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            kit = repo(home / 'project-os-v3')
+            for name in ('tools', 'workflows', 'skills', 'templates'):
+                shutil.copytree(ROOT / name, kit / name, ignore=shutil.ignore_patterns('__pycache__'))
+            shutil.copy2(ROOT / 'PROJECT_OS.md', kit / 'PROJECT_OS.md')
+            git(kit, 'add', '.')
+            git(kit, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture')
+            sha = git(kit, 'rev-parse', 'HEAD')
+            bind_distribution(kit, sha)
+            root = repo(home / 'repo')
+            for legacy in ('a' * 40, 'main', sha, None):
                 save(root, 'a', 'org/a')
                 (root / 'AGENTS.md').write_text('codefusion-repo/project-os-v3\n' +
                     ('Project-OS-Version: ' + legacy + '\n' if legacy else ''))
-                result = execute('--project', root, '--workflow', 'continue')
+                result = subprocess.run([sys.executable, str(kit / 'tools/select.py'), '--project', str(root),
+                                         '--workflow', 'continue'], env={**os.environ, 'HOME': temp},
+                                        text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 text = next((root / '.project-os/prompts').glob('*.md')).read_text()
                 self.assertIn('**Versión de Project OS:** ' + sha, text)
@@ -299,7 +322,7 @@ class Versions(unittest.TestCase):
     def test_full_prompt_uses_central_tree_after_kit_changes(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
-            kit = repo(base / 'kit')
+            kit = repo(base / 'project-os-v3')
             for name in ('tools', 'workflows', 'skills', 'templates'):
                 shutil.copytree(ROOT / name, kit / name, ignore=shutil.ignore_patterns('__pycache__'))
             shutil.copy2(ROOT / 'PROJECT_OS.md', kit / 'PROJECT_OS.md')
@@ -307,12 +330,14 @@ class Versions(unittest.TestCase):
             git(kit, 'add', '.')
             git(kit, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'one')
             old = git(kit, 'rev-parse', 'HEAD')
+            bind_distribution(kit, old)
             project = repo(base / 'project')
             save(project, 'a', 'org/a')
             (project / 'AGENTS.md').write_text('codefusion-repo/project-os-v3\nProject-OS-Version: ' + old + '\n')
             cmd = [sys.executable, str(kit / 'tools/select.py'), '--project', str(project), '--workflow', 'review_for_close']
+            env = {**os.environ, 'HOME': temp}
             (kit / 'unrelated.txt').write_text('cambio ajeno')
-            clean_operational = subprocess.run(cmd, text=True, capture_output=True)
+            clean_operational = subprocess.run(cmd, env=env, text=True, capture_output=True)
             self.assertEqual(clean_operational.returncode, 0, clean_operational.stderr)
             self.assertNotIn('Documentos locales distintos de la referencia', next((project / '.project-os/prompts').glob('*.md')).read_text())
             with (kit / 'PROJECT_OS.md').open('a') as stream:
@@ -320,18 +345,23 @@ class Versions(unittest.TestCase):
             extra = kit / 'skills/untracked'
             extra.mkdir()
             (extra / 'SKILL.md').write_text('# Skill: untracked')
-            result = subprocess.run(cmd, text=True, capture_output=True)
+            result = subprocess.run(cmd, env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             text = next((project / '.project-os/prompts').glob('*.md')).read_text()
             self.assertIn(old, text)
             self.assertNotIn('CAMBIO_LOCAL_NO_OFICIAL', text)
             self.assertIn('Documentos locales distintos de la referencia:** PROJECT_OS.md', text)
-            self.assertNotEqual(subprocess.run(cmd + ['--skill', 'untracked'], capture_output=True).returncode, 0)
+            self.assertNotEqual(subprocess.run(cmd + ['--skill', 'untracked'], env=env,
+                                               capture_output=True).returncode, 0)
             git(kit, 'add', 'PROJECT_OS.md')
             git(kit, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'two')
             newer = git(kit, 'rev-parse', 'HEAD')
             self.assertNotEqual(old, newer)
-            result = subprocess.run(cmd, text=True, capture_output=True)
+            result = subprocess.run(cmd, env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn(newer, result.stdout)
+            git(kit, 'update-ref', local.INSTALL_REF, newer, old)
+            result = subprocess.run(cmd, env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             text = next((project / '.project-os/prompts').glob('*.md')).read_text()
             self.assertIn(newer, text)
@@ -339,7 +369,8 @@ class Versions(unittest.TestCase):
             fixture_spec = importlib.util.spec_from_file_location('selector_version_fixture', kit / 'tools/select.py')
             fixture = importlib.util.module_from_spec(fixture_spec)
             fixture_spec.loader.exec_module(fixture)
-            with patch.object(fixture.project_local, 'verify_canonical', side_effect=fixture.project_local.commit) as verify:
+            with (patch.object(fixture.project_local, 'verify_canonical', side_effect=fixture.project_local.commit) as verify,
+                  patch.object(Path, 'home', return_value=base)):
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     status = fixture.main(['--project', str(project), '--adopt', '--target-version', newer])
                 self.assertEqual(status, 0)

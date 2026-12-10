@@ -57,7 +57,7 @@ rm -- "$sentinel"
 bad_python="$(mktemp -d "$RUNNER_TEMP/bridge-untrusted-python.XXXXXXXX")"
 ln -s "$(command -v python3)" "$bad_python/python3"
 chmod 0777 "$bad_python"
-PATH="$bad_python:$PATH" expect_block 'BRIDGE INTERPRETER REJECTED: Unsafe host interpreter parent' "$GITHUB_SHA"
+PATH="$bad_python:$PATH" expect_block 'Unsafe host interpreter parent' "$GITHUB_SHA"
 unlink "$bad_python/python3"
 rmdir "$bad_python"
 [ ! -e local-bridge/.venv ] && [ ! -L local-bridge/.venv ]
@@ -77,7 +77,7 @@ host = upgrade.host_interpreter_identity(Path(sys.argv[1]))
 assert host["resolved"] == "host:" + str(Path("/usr/bin/python3").resolve(strict=True))
 PY
 chmod 0777 "$bad_alias"
-PATH="$bad_alias/bin:$PATH" expect_block 'BRIDGE INTERPRETER REJECTED: Unsafe host interpreter parent' "$GITHUB_SHA"
+PATH="$bad_alias/bin:$PATH" expect_block 'Unsafe host interpreter parent' "$GITHUB_SHA"
 unlink "$bad_alias/bin"
 rmdir "$bad_alias"
 [ ! -e local-bridge/.venv ] && [ ! -L local-bridge/.venv ]

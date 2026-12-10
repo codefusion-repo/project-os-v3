@@ -825,16 +825,16 @@ class Parser(argparse.ArgumentParser):
 
 
 def select_project(explicit, interactive_mode):
+    installation = Path.home() / 'project-os-v3'
     if explicit:
         root = project_local.path(explicit)
         if not root.is_dir():
             raise InputError('La ruta del proyecto no es un directorio accesible.')
-        if project_local.installation_resource(root, ROOT):
+        if project_local.installation_resource(root, installation):
             raise InputError('Selecciona un proyecto separado de la instalación central.')
         return root, project_preferences(root), ''
-    candidates = project_local.discover_projects(Path.cwd(), exclude=ROOT)
-    # The installation is not a persistent project profile.
-    candidates = [(root, project_preferences(root)) for root, _ in candidates if root != ROOT]
+    candidates = project_local.discover_projects(Path.cwd(), exclude=installation)
+    candidates = [(root, project_preferences(root)) for root, _ in candidates]
     if any(data.get('_blocked') for _, data in candidates):
         print('Hay archivos privados bajo seguimiento Git; no se leerá esa configuración.', file=sys.stderr)
     if candidates:
@@ -862,7 +862,7 @@ def select_project(explicit, interactive_mode):
         try:
             root = project_local.path(value)
             if value and root.is_dir():
-                if project_local.installation_resource(root, ROOT):
+                if project_local.installation_resource(root, installation):
                     print('Selecciona un proyecto separado de la instalación central.')
                     continue
                 return root, project_preferences(root), ''
@@ -951,7 +951,7 @@ def configure_project(project, config, args):
             if not separator:
                 raise InputError('Usa --checkout owner/repo=/ruta/local.')
             name, location = repo_value(name), project_local.path(location)
-            if project_local.installation_resource(location, ROOT):
+            if project_local.installation_resource(location, Path.home() / 'project-os-v3'):
                 raise InputError('Selecciona un checkout separado de la instalación central.')
             for existing in paths:
                 if existing.casefold() == name.casefold():
@@ -1018,8 +1018,6 @@ def main(argv=None):
         if args.providers:
             if any(value for key, value in vars(args).items() if key != 'providers'):
                 parser.error('--providers se ejecuta sin otras opciones')
-            if not project_local.distribution_path(ROOT):
-                parser.error('Usa el launcher de la instalación gestionada.')
             spec = importlib.util.spec_from_file_location('provider_setup', ROOT / 'tools/provider_setup.py')
             provider_setup = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(provider_setup)

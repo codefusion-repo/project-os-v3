@@ -234,6 +234,7 @@ def canonical_json(endpoint):
         self.assertEqual(result.returncode, 0, result.stderr)
         bridge = self.kit / "local-bridge"
         venv = bridge / ".venv"
+        venv.mkdir(parents=True, mode=0o700)
         subprocess.run(["/usr/bin/python3", "-I", "-B", "-m", "venv", "--without-pip", venv],
                        env=self.env, check=True)
         packages = next(venv.glob("lib/python*/site-packages"))
