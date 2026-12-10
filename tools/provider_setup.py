@@ -691,14 +691,19 @@ def infisical_command(args):
         print("INFISICAL_CLI_UNAVAILABLE", file=sys.stderr)
         return 1
     try:
+        executable_path = Path(executable).resolve(strict=True)
+        info = executable_path.stat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022
+                or any(os.path.lexists(parent / ".git") for parent in executable_path.parents)):
+            raise PermissionError("Unverified native CLI")
         domain, token = infisical_access()
         with tempfile.TemporaryDirectory(prefix="project-os-infisical-", dir="/tmp") as home:
-            argv = [executable, "run", "--silent", "--log-level", "error", "--domain", domain,
+            argv = [str(executable_path), "run", "--silent", "--log-level", "error", "--domain", domain,
                     "--projectId", options.projectId, "--env", options.env, "--path", options.path,
                     "--include-imports=false", "--secret-overriding=false", "--expand=false", "--",
                     "/usr/bin/env", "-u", "INFISICAL_TOKEN", "-u", "INFISICAL_UNIVERSAL_AUTH_ACCESS_TOKEN",
                     "--", *child]
-            env = native_environment(argv)
+            env = native_environment(["infisical"])
             env.update(HOME=home, XDG_CONFIG_HOME=home, XDG_DATA_HOME=home,
                        INFISICAL_TOKEN=token, INFISICAL_DOMAIN=domain, INFISICAL_DISABLE_TELEMETRY="1")
             for key in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "NODE_OPTIONS",

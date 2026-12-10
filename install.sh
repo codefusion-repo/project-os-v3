@@ -360,6 +360,10 @@ if venv_marker "$READY" 'project-os-v3 isolated environment'; then
     [ -x "$PYTHON" ] && [ "$(readlink -f "$PYTHON")" = "$(readlink -f /usr/bin/python3)" ] &&
         ui_dependency >/dev/null 2>&1 ||
         { echo 'Entorno UI acreditado, pero incompatible; se conserva.' >&2; exit 1; }
+    if venv_marker "$BUILDING" "project-os-v3 UI venv at $VENV"; then
+        rm -f -- "$BUILDING"
+        sync -f "$VENV"
+    fi
 elif venv_marker "$BUILDING" "project-os-v3 UI venv at $VENV"; then
     find "$VENV" -mindepth 1 -maxdepth 1 ! -name .project-os-v3-building -exec rm -rf -- {} +
     if python3 -I -B -m venv "$VENV" &&

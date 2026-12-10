@@ -798,6 +798,30 @@ class MaintenanceTests(unittest.TestCase):
             self.assertFalse((self.service.state / "jobs.sqlite3").exists())
             operate.assert_not_called()
 
+    def test_first_service_prepares_jobs_before_publishing_unit(self):
+        from project_os_bridge import service_setup
+
+        root = self.kit.parent / "new-instance"
+        root.mkdir(mode=0o700)
+        state = root / "state"
+        state.mkdir(mode=0o700)
+        service = root / "service"
+        lock = root / "lifecycle.lock"
+
+        def tls_stub(_target):
+            self.assertFalse(service.exists())
+            Jobs(state, read_only=True)
+            with self.assertRaises(BlockingIOError), lifecycle.exclusive_lock(lock):
+                self.fail("Jobs schema initialized outside lifecycle lock")
+
+        with (patch.object(lifecycle, "exclusive_lifecycle", side_effect=lambda: lifecycle.exclusive_lock(lock)),
+              patch.object(service_setup, "load_config", return_value=SimpleNamespace(resource="https://fixture/tunnel")),
+              patch.object(service_setup, "generate_tls", side_effect=tls_stub),
+              patch.object(sys, "prefix", str(root / "fixture-venv"))):
+            self.assertEqual(service_setup.prepare_service(root, Path("/usr/bin/true"), "synthetic-runtime-key"), service)
+        self.assertTrue((service / UNIT).is_file())
+        Jobs(state, read_only=True)
+
     def test_local_revoke_and_stop_precede_accepted_or_recovery_state(self):
         self.launch.side_effect = subprocess.TimeoutExpired("systemd", 10)
         self.assertEqual(self.submit()["state"], "ACCEPTED")

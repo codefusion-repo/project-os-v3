@@ -1957,3 +1957,13 @@ class IntegrationDiscovery(unittest.TestCase):
             self.assertFalse(output.exists())
             self.assertNotIn("private-error-sentinel", stderr.getvalue())
             user.assert_not_called()
+
+        workspace = self.home / "workspace"
+        workspace.mkdir()
+        (workspace / ".git").mkdir()
+        candidate = workspace / "infisical"
+        candidate.hardlink_to(exe)
+        with (patch.object(setup.shutil, "which", return_value=str(candidate)),
+              patch.object(setup, "infisical_json") as machine, contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(setup.infisical_command(args), 1)
+            machine.assert_not_called()
