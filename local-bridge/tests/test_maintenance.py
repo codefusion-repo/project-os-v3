@@ -1616,10 +1616,12 @@ class MaintenanceTests(unittest.TestCase):
                   patch.object(fresh, "lifecycle") as verify_unit):
                 self.admin_command("update-recover", ident, service=fresh, fails=True)
                 m.revoke_browser(self.root)
-                recovered = self.admin_command("update-recover", ident, service=fresh)
+                with patch.object(fresh, "archive_active", side_effect=OSError("fixture interruption")):
+                    self.admin_command("update-recover", ident, service=fresh, fails=True)
+                recovered = self.admin_command("update-reconcile", ident, service=fresh)
                 self.assertEqual(self.admin_command("update-recover", ident, service=fresh), recovered)
             coordinator.assert_called_once_with(NEW, "recover", "--maintenance-request", ident)
-            verify_unit.assert_called_once_with("status", active_states=("inactive",))
+            self.assertEqual(verify_unit.call_args_list, [call("status", active_states=("inactive",))] * 2)
             self.assertEqual(recovered["recovery"]["state"], "LOCAL_READY")
             self.assertEqual(recovered["diagnostic"], result["diagnostic"])
             self.assertTrue(recovered["archived"])

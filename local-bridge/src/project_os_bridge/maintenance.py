@@ -259,13 +259,6 @@ def receipt(venv):
     return data
 
 
-def restored_receipt(record):
-    req = record["request"]
-    if req["action"] == "rollback":
-        return {"sha": req["target_sha"], "wheel_sha256": req["wheel_sha256"]}
-    return record["previous"]
-
-
 def request_id(key):
     if not isinstance(key, str) or not KEY.fullmatch(key):
         raise ValueError("INVALID_MAINTENANCE_REQUEST")
@@ -900,7 +893,7 @@ class Maintenance:
                 self.transition(record, "BLOCKED", "accepted", diagnostic)
                 evidence = {"diagnostic": diagnostic}
             elif ready:
-                self.verify_local_recovery(record, stopped=record["request"]["action"] == "rollback")
+                self.verify_local_recovery(record)
                 sync_dir(self.store)  # Persist the prior transition evidence before retirement.
                 self.archive_active(record)
                 historical = True
@@ -1300,17 +1293,19 @@ class Maintenance:
     def verify_local_recovery(self, record, *, stopped=False):
         from .maintenance_guard import require_no_installation, require_no_local_recovery
 
+        req = record["request"]
+        target = req["target_sha"]
+        rollback = req["action"] == "rollback"
+        restored = {"sha": target, "wheel_sha256": req["wheel_sha256"]} if rollback else record["previous"]
+
         def verify_installation():
             require_no_installation(self.python)
             require_no_local_recovery(self.root)
-            restored = restored_receipt(record)
             if receipt(self.venv) != restored:
                 raise RuntimeError("Restored receipt changed")
             head, _ = self.bound_checkout(restored)
             self.verify_launcher(head)
-            req = record["request"]
-            target = req["target_sha"]
-            if req["action"] == "rollback":
+            if rollback:
                 if head != req["expected_sha"]:
                     raise RuntimeError("Restored rollback checkout changed")
             elif head != target:
@@ -1323,7 +1318,7 @@ class Maintenance:
             path = self.state / name
             if os.path.lexists(path):
                 stamps[name] = marker_stamp(path, b"")
-        if stopped:
+        if stopped or rollback:
             self.lifecycle("status", active_states=("inactive",))
             if any(os.path.lexists(self.state / name) for name in FLAGS):
                 raise RuntimeError("Recovered access is not withdrawn")
