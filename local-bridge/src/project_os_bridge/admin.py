@@ -155,7 +155,7 @@ def reconnect(root, maintenance, expected, *, recover_fence=False):
                         and not os.path.lexists(maintenance.state / "logs")):
                     # A never-linked legacy preparation has no job history.
                     Jobs(maintenance.state)
-                maintenance.idle_jobs()
+                maintenance.idle_jobs(check_schema=True)
             except ADMIN_ERRORS:
                 return {**deferred, "reason": "jobs_or_cleanup_unconfirmed"}
             private_directory(access.parent)
@@ -423,6 +423,7 @@ def main():
                     from .maintenance_guard import require_no_installation, require_no_local_recovery
                     require_no_installation(Path(sys.executable))
                     require_no_local_recovery(root)
+                    Jobs(verifier.state_dir, read_only=True).verify_schema()
                 if action == "connect":
                     operate(unit, "link")
                     operate(unit, "start")

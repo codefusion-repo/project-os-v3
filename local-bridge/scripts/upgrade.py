@@ -268,6 +268,8 @@ def check_jobs(state):
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
         conn.execute("PRAGMA query_only=ON")
         conn.execute("BEGIN")
+        core = Path(__file__).resolve().parents[1] / "src/project_os_bridge/core.py"
+        run_path(str(core))["verify_jobs_schema"](conn)
         marks = ",".join("?" for _ in STATES)
         if conn.execute(f"SELECT count(*) FROM jobs WHERE state IS NULL OR state NOT IN ({marks})",
                         STATES).fetchone()[0]:
@@ -916,7 +918,7 @@ def distribution_refs(kit, target):
 def local_restore(kit, guard, bound_python, root, request_id):
     record = private_json(root / "service/maintenance/active.json", 16384)
     req = record["request"]
-    if (record["state"] != "LOCAL_RECOVERY_REQUIRED" or record["stage"] != "installing"
+    if (record["state"] != "LOCAL_RECOVERY_REQUIRED" or OPT_INS[0] not in record["flags"]
             or req["action"] != "update" or req["id"] != request_id
             or req["expected_sha"] != record["previous"]["sha"]):
         raise PermissionError("Unexpected local recovery request")
@@ -943,8 +945,7 @@ def local_restore(kit, guard, bound_python, root, request_id):
             raise ValueError("Another installation is unfinished")
         else:
             validate_completed(venv, backup, tx["sha"], bound_python, root)
-    validate_receipt(venv, req["expected_sha"], record["previous"]["wheel_sha256"])
-    identity(venv)
+    prior_identity(venv, bound_python, req["expected_sha"], record["previous"]["wheel_sha256"])
     sync_directory(venv.parent)
 
 

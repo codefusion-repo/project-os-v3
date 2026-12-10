@@ -65,11 +65,13 @@ DIAGNOSTIC_STEPS = COORDINATOR_STEPS | frozenset({
 DIAGNOSTIC_CODES = frozenset(["INSTANCE_INSIDE_GIT", "CHECK_FAILED","PERMISSION_DENIED","COMMAND_FAILED","COMMAND_TIMEOUT","COMMAND_UNAVAILABLE","GITHUB_HTTP_ERROR","GITHUB_RATE_LIMIT","GITHUB_AUTH_REQUIRED","GITHUB_CONFIG_UNAVAILABLE","GITHUB_EVIDENCE_INVALID","GITHUB_TRANSPORT_FAILED","INTERNAL_ERROR","IO_ERROR","INVALID_DATA"])
 LOG = logging.getLogger("project_os.maintenance")
 # Host Python -I runs this installed script outside the venv interpreter.
-# Load only the fixed sibling stdlib module; do not change sys.path.
+# Load only fixed sibling stdlib modules; do not change sys.path.
 if __package__:
+    from .core import verify_jobs_schema
     from .github_transport import gh_request, native_account, native_session_stamp
 else:
     from runpy import run_path
+    verify_jobs_schema = run_path(str(Path(__file__).with_name("core.py")))["verify_jobs_schema"]
     transport = run_path(str(Path(__file__).with_name("github_transport.py")))
     gh_request = transport["gh_request"]
     native_account = transport["native_account"]
@@ -348,14 +350,14 @@ def transition_evidence(store, record, kind, *, strict=False, diagnostic=None):
             return None
         # A confirmed recovery must have the original failure on disk too.
         if kind == "recovery" and value["state"] == "LOCAL_READY":
-            if (record["state"] != "LOCAL_RECOVERY_REQUIRED" or record["stage"] != "installing"
-                    or record["request"]["action"] != "update"):
+            if (record["state"] != "LOCAL_RECOVERY_REQUIRED" or record["request"]["action"] != "update"
+                    or FLAGS[0] not in record["flags"]):
                 return None
             if diagnostic is None:
                 diagnostic = transition_evidence(store, record, "diagnostic", strict=strict)
             if diagnostic is None:
                 return None
-            if diagnostic["step"] not in COORDINATOR_STEPS and diagnostic["step"] != "installing":
+            if diagnostic["step"] not in COORDINATOR_STEPS and diagnostic["step"] != record["stage"]:
                 raise ValueError("Invalid maintenance recovery diagnostic")
         return value
     except FileNotFoundError:
@@ -894,7 +896,7 @@ class Maintenance:
                 self.transition(record, "BLOCKED", "accepted", diagnostic)
                 evidence = {"diagnostic": diagnostic}
             elif ready:
-                self.verify_local_recovery(record, diagnostic)
+                self.verify_local_recovery(record)
                 sync_dir(self.store)  # Persist the prior transition evidence before retirement.
                 self.archive_active(record)
                 historical = True
@@ -922,7 +924,7 @@ class Maintenance:
                         sync_dir(self.store)
                         return {**status, "archived": True}
             if (not record or record["request"]["id"] != ident
-                    or record["request"]["action"] != "update" or record["stage"] != "installing"
+                    or record["request"]["action"] != "update"
                     or record["state"] not in ("RUNNING", "LOCAL_RECOVERY_REQUIRED")
                     or FLAGS[0] not in record["flags"] or self.staged_outcome(record) is not None
                     or any(os.path.lexists(self.state / name) for name in FLAGS)):
@@ -945,11 +947,17 @@ class Maintenance:
                 self.transition(record, "LOCAL_RECOVERY_REQUIRED", record["stage"],
                                 {"step": "coordinator_recover", "code": "CHECK_FAILED", "exit_code": None})
             diagnostic = transition_evidence(self.store, record, "diagnostic", strict=True)
-            if diagnostic is None:
+            if diagnostic is None or (diagnostic["step"] not in COORDINATOR_STEPS
+                                      and diagnostic["step"] != record["stage"]):
                 raise RuntimeError("Maintenance outcome unconfirmed")
+            audit = {path: private_bytes(path, 4 * 1024 * 1024) if os.path.lexists(path) else None
+                     for path in (self.state / "security-audit.jsonl", self.state / "oauth-audit.jsonl")}
             self.coordinator(head, "recover", "--maintenance-request", ident)
             self.reconcile_restored_distribution(record, head, branch, bound)
-            self.verify_local_recovery(record, diagnostic)
+            self.verify_local_recovery(record, stopped=True)
+            for path, before in audit.items():
+                if (private_bytes(path, 4 * 1024 * 1024) if os.path.lexists(path) else None) != before:
+                    raise RuntimeError("Audit changed during recovery")
             recovery = {"state": "LOCAL_READY", "diagnostic": None}
             if not self.write_evidence(record, "recovery", recovery):
                 raise RuntimeError("Recovery evidence unconfirmed")
@@ -1137,7 +1145,7 @@ class Maintenance:
     def rollback_tx(self):
         return read_json(self.venv.parent / ".venv-install.rollback/transaction.json")
 
-    def idle_jobs(self):
+    def idle_jobs(self, *, check_schema=False):
         # Early read-only check to avoid a predictable service outage. The
         # existing coordinator repeats the authoritative check after stop.
         db = self.state / "jobs.sqlite3"
@@ -1148,6 +1156,8 @@ class Maintenance:
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
             conn.execute("PRAGMA query_only=ON")
             conn.execute("BEGIN")
+            if check_schema:
+                verify_jobs_schema(conn)
             if conn.execute("SELECT 1 FROM jobs WHERE state IN ('QUEUED','RUNNING') "
                             "OR cleanup='unconfirmed' LIMIT 1").fetchone():
                 raise RuntimeError("Pending local process or unconfirmed cleanup")
@@ -1166,7 +1176,7 @@ class Maintenance:
         with diagnostic_step("lifecycle"):
             self.lifecycle("status")
         with diagnostic_step("idle_jobs"):
-            self.idle_jobs()
+            self.idle_jobs(check_schema=True)
         with diagnostic_step("install_guard"):
             if os.path.lexists(self.venv.parent / ".venv-install.guard/active.json"):
                 raise RuntimeError("Unresolved install")
@@ -1271,7 +1281,7 @@ class Maintenance:
             time.sleep(0.25)
         raise RuntimeError("Local readiness unconfirmed")
 
-    def verify_local_recovery(self, record, diagnostic):
+    def verify_local_recovery(self, record, *, stopped=False):
         from .maintenance_guard import require_no_installation, require_no_local_recovery
 
         def verify_installation():
@@ -1285,9 +1295,6 @@ class Maintenance:
             if head != target:
                 git(self.kit, "merge-base", "--is-ancestor", head, target)
 
-        if (diagnostic["step"] not in COORDINATOR_STEPS | {"installing"}
-                or FLAGS[0] not in record["flags"]):
-            raise RuntimeError("Recovered installation does not match the request")
         private_dir(self.state)
         verify_installation()
         stamps = {}
@@ -1295,7 +1302,11 @@ class Maintenance:
             path = self.state / name
             if os.path.lexists(path):
                 stamps[name] = marker_stamp(path, b"")
-        if FLAGS[0] in stamps:
+        if stopped:
+            self.lifecycle("status", active_states=("inactive",))
+            if any(os.path.lexists(self.state / name) for name in FLAGS):
+                raise RuntimeError("Recovered access is not withdrawn")
+        elif FLAGS[0] in stamps:
             self.readiness()
         else:
             # A later local withdrawal can already have stopped the exact

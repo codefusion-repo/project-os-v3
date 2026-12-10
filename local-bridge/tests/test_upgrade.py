@@ -6,12 +6,14 @@ import sys
 import signal
 import time
 from pathlib import Path
-import sqlite3
 import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+
+from project_os_bridge.core import Jobs
+from project_os_bridge import maintenance as m
 
 spec = importlib.util.spec_from_file_location(
     "upgrade", Path(__file__).resolve().parents[1] / "scripts/upgrade.py")
@@ -23,7 +25,8 @@ class UpgradeTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.kit = Path(temp.name)
+        self.kit = Path(temp.name).resolve() / "project-os-v3"
+        self.kit.mkdir(mode=0o700)
         self.bridge = self.kit / "local-bridge"
         self.bridge.mkdir(mode=0o700)
         self.venv = self.bridge / ".venv"
@@ -113,6 +116,12 @@ class UpgradeTests(unittest.TestCase):
     def test_public_cli_recovers_process_cut_by_maintenance_id(self):
         self.public_cli_recovery(cut=True)
 
+    def test_public_cli_recovers_fenced_update_with_intact_predecessor(self):
+        self.public_cli_recovery(interrupted_stage="fenced")
+
+    def test_public_cli_recovers_after_updated_runtime_fails_readiness(self):
+        self.public_cli_recovery(interrupted_stage="starting")
+
     def test_superseded_backup_rename_cut_does_not_block_rebuild(self):
         self.replace(self.candidate)
         self.restore()
@@ -173,23 +182,31 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual((self.venv / "identity").read_text(), "new")
         self.assertTrue((self.backup / "previous").exists())
 
-    def public_cli_recovery(self, *, failed=False, cut=False):
+    def public_cli_recovery(self, *, failed=False, cut=False, interrupted_stage=None):
         # Real CLI parser, Git identity, SQLite and filesystem/locks. Mock only
         # external host state and package building.
         def git(*args):
             return upgrade.git(self.kit, *args)
-        git("init", "-q")
+        git("init", "-q", "-b", "main")
+        (self.kit / ".git").chmod(0o700)
         git("config", "user.email", "fixture@example.invalid")
         git("config", "user.name", "fixture")
         git("remote", "add", "origin", upgrade.ORIGIN)
         (self.kit / ".gitignore").write_text(".venv/\n.venv-install.*/\n")
         (self.kit / "tracked").write_text("first")
+        source = Path(upgrade.__file__).resolve().parents[2]
         launcher_src = self.kit / "tools/launcher.py"
         launcher_src.parent.mkdir()
-        shutil.copyfile(Path(upgrade.__file__).resolve().parents[2] / "tools/launcher.py", launcher_src)
-        guard = Path("src/project_os_bridge/maintenance_guard.py")
-        (self.bridge / guard).parent.mkdir(parents=True)
-        shutil.copyfile(Path(upgrade.__file__).resolve().parents[1] / guard, self.bridge / guard)
+        for relative in ("tools/launcher.py", "tools/project_local.py", "local-bridge/scripts/upgrade.py",
+                         *(f"local-bridge/src/project_os_bridge/{name}.py"
+                           for name in ("core", "private_paths", "maintenance_guard"))):
+            dest = self.kit / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / relative, dest)
+        (self.kit / ".venv").mkdir(mode=0o700)
+        marker = self.kit / ".venv/.project-os-v3"
+        marker.touch(mode=0o600)
+        marker.write_bytes(b"project-os-v3 isolated environment\n")
         git("add", ".")
         git("commit", "-qm", "first")
         self.old_sha = git("rev-parse", "HEAD")
@@ -202,7 +219,8 @@ class UpgradeTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         fixture = Path(temp.name).resolve()
-        launcher = fixture / "project-os-v3-launcher"
+        launcher = self.kit.parent / ".local/bin/project-os-v3"
+        launcher.parent.mkdir(parents=True)
         shutil.copyfile(launcher_src, launcher)
         launcher.chmod(0o700)
         old_launcher = (launcher.stat().st_ino, launcher.stat().st_mtime_ns, launcher.read_bytes())
@@ -213,10 +231,7 @@ class UpgradeTests(unittest.TestCase):
         lexists = os.path.lexists
         for name in ("service", "state"):
             (root / name).mkdir(mode=0o700)
-        db = root / "state/jobs.sqlite3"
-        db.touch(mode=0o600)
-        with sqlite3.connect(db) as conn:
-            conn.executescript("CREATE TABLE jobs(state TEXT, cleanup TEXT);")
+        Jobs(root / "state")
         unit = root / "service" / upgrade.UNIT
         unit.touch(mode=0o600)
         unit.write_text(upgrade.unit_text(root, self.bound))
@@ -254,6 +269,7 @@ class UpgradeTests(unittest.TestCase):
                 upgrade.main()
         with patch.object(upgrade, "__file__", str(self.bridge / "scripts/upgrade.py")), \
              patch.object(upgrade.sys, "prefix", sys.base_prefix), \
+             patch.object(Path, "home", return_value=self.kit.parent), \
              patch.object(os.path, "lexists", side_effect=lambda path:
                           path not in host_markers and lexists(path)), \
              patch.object(upgrade, "systemctl", side_effect=manager), \
@@ -265,6 +281,12 @@ class UpgradeTests(unittest.TestCase):
                 return
             if cut:
                 self.cut_cli_recovery(cli, git, root, unit)
+                return
+            if interrupted_stage:
+                self.stopped_cli_recovery(cli, git, root, unit, builds, interrupted_stage)
+                self.assertEqual((launcher.stat().st_ino, launcher.stat().st_mtime_ns, launcher.read_bytes()),
+                                 old_launcher)
+                self.assertFalse(loaded)
                 return
             cli("fence")
             args = ("--expected-wheel", self.wheel, "--previous-sha", self.old_sha,
@@ -289,6 +311,66 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual((launcher.stat().st_ino, launcher.stat().st_mtime_ns, launcher.read_bytes()),
                              old_launcher)
             self.assertFalse(loaded)
+
+    def stopped_cli_recovery(self, cli, git, root, unit, builds, stage):
+        service = m.Maintenance(root, self.kit)
+        ident = "d" * 64
+        previous = upgrade.identity(self.venv)
+        record = {"request": m.request("update", self.old_sha, self.sha, self.wheel, 1, ident),
+                  "previous": previous["receipt"], "state": "RUNNING", "stage": stage,
+                  "flags": list(m.FLAGS), "updated_at": "fixture"}
+        cli("fence")
+        if stage == "starting":
+            cli("upgrade", "--expected-wheel", self.wheel, "--previous-sha", self.old_sha,
+                "--previous-wheel", self.old_wheel)
+            cli("release")
+            candidate = upgrade.identity(self.venv)
+            self.assertEqual(candidate["receipt"]["sha"], self.sha)
+        audit = (service.state / "security-audit.jsonl", service.state / "oauth-audit.jsonl")
+        for idx, path in enumerate(audit):
+            path.touch(mode=0o600)
+            path.write_bytes(f"fixture audit {idx}\n".encode())
+        paths = (*audit, service.state / "jobs.sqlite3", service.state / m.FLAG)
+        (service.state / m.FLAG).touch(mode=0o600)
+        before = {path: (path.stat().st_ino, path.read_bytes()) for path in paths}
+        with service.locked():
+            m.save(service.active, record)
+            if stage == "starting":
+                diagnostic = m.failure(stage, RuntimeError("fixture readiness failure"))
+                service.transition(record, "LOCAL_RECOVERY_REQUIRED", stage, diagnostic)
+
+        def lifecycle(action, *, active_states):
+            self.assertEqual((action, active_states), ("status", ("inactive",)))
+            upgrade.check_unit(root, self.bound)
+
+        with (patch.object(service, "require_dispatch_slot"),
+              patch.object(service, "coordinator", side_effect=lambda _head, *args: cli(*args)) as coordinator,
+              patch.object(service, "lifecycle", side_effect=lifecycle)):
+            if stage == "starting":
+                pending = service.reconcile_local(ident)
+                self.assertTrue(pending["outcome_confirmed"])
+                self.assertFalse(pending["archived"])
+            result = service.recover_local(ident)
+            self.assertEqual(service.recover_local(ident), result)
+            self.assertEqual(service.reconcile_local(ident), result)
+            coordinator.assert_called_once_with(self.sha, "recover", "--maintenance-request", ident)
+        self.assertEqual((result["id"], result["stage"], result["archived"]), (ident, stage, True))
+        self.assertEqual(result["recovery"], {"state": "LOCAL_READY", "diagnostic": None})
+        self.assertEqual(result["diagnostic"]["step"], "starting" if stage == "starting" else "coordinator_recover")
+        self.assertIsNone(service.current())
+        self.assertEqual(service.lookup(ident)["previous"], previous["receipt"])
+        self.assertEqual(upgrade.identity(self.venv), previous)
+        self.assertEqual(unit.read_text(), upgrade.unit_text(root, self.bound))
+        self.assertEqual({path: (path.stat().st_ino, path.read_bytes()) for path in paths}, before)
+        self.assertFalse((service.state / m.FLAGS[0]).exists())
+        if stage == "starting":
+            self.assertEqual(builds, [self.sha])
+            self.assertEqual(git("rev-parse", "HEAD"), self.sha)
+            self.assertEqual(upgrade.identity(self.backup / "candidate"), candidate)
+        else:
+            self.assertEqual(builds, [])
+            self.assertEqual(git("rev-parse", "HEAD"), self.old_sha)
+            self.assertFalse(self.backup.exists())
 
     def cut_cli_recovery(self, cli, git, root, unit):
         from contextlib import redirect_stderr
@@ -387,11 +469,13 @@ class UpgradeTests(unittest.TestCase):
         authority.touch(mode=0o600)
         with patch.object(upgrade, "group_busy", return_value=True):
             blocked()
-        with sqlite3.connect(root / "state/jobs.sqlite3") as conn:
-            conn.execute("INSERT INTO jobs VALUES ('INTERRUPTED','unconfirmed')")
+        jobs = Jobs(root / "state")
+        jobs.submit("operator", ["false"], str(root), "fixture")
+        with jobs.transaction() as conn:
+            conn.execute("UPDATE jobs SET state='INTERRUPTED', cleanup='unconfirmed'")
         blocked()
-        with sqlite3.connect(root / "state/jobs.sqlite3") as conn:
-            conn.execute("DELETE FROM jobs WHERE cleanup='unconfirmed'")
+        with jobs.transaction() as conn:
+            conn.execute("UPDATE jobs SET cleanup='confirmed'")
         cli("recover-release", *request_arg)
         self.assertEqual(unit.read_text(), upgrade.unit_text(root, self.bound))
 
@@ -761,23 +845,21 @@ class UpgradeTests(unittest.TestCase):
             upgrade.check_unit(root, python, Mock())
 
     def test_pending_jobs_and_cleanup_are_checked_read_only(self):
-        db = self.kit / "jobs.sqlite3"
-        db.touch(mode=0o600)
-        with sqlite3.connect(db) as conn:
-            conn.executescript("CREATE TABLE jobs(state TEXT, cleanup TEXT);"
-                               "INSERT INTO jobs(state) VALUES('SUCCEEDED');")
+        jobs = Jobs(self.kit)
+        db = jobs.db
+        jobs.submit("operator", ["false"], str(self.kit), "fixture")
+        with jobs.transaction() as conn:
+            conn.execute("UPDATE jobs SET state='SUCCEEDED'")
         before = db.read_bytes()
         upgrade.check_jobs(self.kit)
         self.assertEqual(before, db.read_bytes())
-        for state in ("RUNNING", "QUEUED", "unexpected", None):
-            with sqlite3.connect(db) as conn:
-                conn.execute("INSERT INTO jobs(state) VALUES(?)", (state,))
+        for state in ("RUNNING", "QUEUED", "unexpected"):
+            with jobs.transaction() as conn:
+                conn.execute("UPDATE jobs SET state=?", (state,))
             with self.assertRaises(RuntimeError):
                 upgrade.check_jobs(self.kit)
-            with sqlite3.connect(db) as conn:
-                conn.execute("DELETE FROM jobs WHERE state IS NOT 'SUCCEEDED'")
-        with sqlite3.connect(db) as conn:
-            conn.execute("INSERT INTO jobs VALUES('INTERRUPTED','unconfirmed')")
+        with jobs.transaction() as conn:
+            conn.execute("UPDATE jobs SET state='INTERRUPTED', cleanup='unconfirmed'")
         before = db.read_bytes()
         with self.assertRaises(RuntimeError):
             upgrade.check_jobs(self.kit)

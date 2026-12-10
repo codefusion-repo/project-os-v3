@@ -4,6 +4,7 @@ import fcntl
 import stat
 from contextlib import contextmanager
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -202,9 +203,12 @@ def main():
                 from .maintenance_guard import require_no_installation, require_no_local_recovery
                 require_no_installation(Path(sys.executable))
                 require_no_local_recovery(args.root)
+                if args.action == "start":
+                    from .core import Jobs
+                    Jobs(args.root / "state", read_only=True).verify_schema()
             state = operate(unit, args.action)
         print(f"linked={state['linked']} active={state['active']} enabled={state['enabled']} pending_job={state['pending_job']}")
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
         print("LIFECYCLE_BLOCKED_OR_UNCONFIRMED; inspect local status", file=sys.stderr)
         raise SystemExit(1)
 

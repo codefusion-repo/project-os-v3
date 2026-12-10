@@ -466,7 +466,7 @@ def main():
             readiness = lambda: verify_metadata(read_metadata(context), verifier)
             diagnostics = Diagnostics(verifier, root, tls_context=context)
             maintenance = Maintenance(root, venv.parents[1])
-            jobs = Jobs(args.state_dir)
+            jobs = Jobs(args.state_dir, create=False)
             app = build_http_app(verifier, jobs, diagnostics=diagnostics, maintenance=maintenance)
             import uvicorn
             server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=8765, access_log=False, **tls))
@@ -483,7 +483,7 @@ def main():
                         notice = notifications.submit(poll_notifications, jobs)
 
                 serve_with_worker(server, jobs, verifier, readiness, notify=notify)
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError, sqlite3.Error):
         parser.exit(1 if stage == "worker" else 2, f"BRIDGE_STARTUP_FAILURE stage={stage}\n")
 
 

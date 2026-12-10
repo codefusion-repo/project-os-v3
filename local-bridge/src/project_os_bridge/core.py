@@ -10,7 +10,14 @@ import re
 import sqlite3
 import uuid
 
-from .private_paths import private_directory, private_file
+if __package__:
+    from .private_paths import private_directory, private_file
+else:
+    # The stopped-unit coordinator also checks the queue with host Python.
+    from runpy import run_path
+    private_paths = run_path(str(Path(__file__).with_name("private_paths.py")))
+    private_directory = private_paths["private_directory"]
+    private_file = private_paths["private_file"]
 
 STATES = ("QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED")
 TERMINAL = frozenset(STATES[2:])
@@ -106,49 +113,54 @@ def overlaps(directory, reserved):
             or any(directory in other.parents for other in reserved))
 
 
+def verify_jobs_schema(actual):
+    def indexes(conn, table):
+        return {row[1]: (row[2], row[3], row[4],
+                        tuple(tuple(col) for col in conn.execute(
+                            "SELECT * FROM pragma_index_xinfo(?)", (row[1],))))
+                for row in conn.execute(f"PRAGMA index_list({table})")}
+
+    with closing(sqlite3.connect(":memory:")) as expected:
+        expected.executescript(JOBS_SCHEMA)
+        for table in ("jobs", "job_events", "artifacts"):
+            for pragma in ("table_info", "foreign_key_list"):
+                sql = f"PRAGMA {pragma}({table})"
+                if [tuple(row) for row in actual.execute(sql)] != expected.execute(sql).fetchall():
+                    raise ValueError("Incompatible jobs schema")
+            found = indexes(actual, table)
+            if any(found.get(name) != value for name, value in indexes(expected, table).items()):
+                raise ValueError("Incompatible jobs indexes")
+
+
 class Jobs:
-    def __init__(self, root: Path, *, read_only=False, verify_on_create=False):
+    def __init__(self, root: Path, *, read_only=False, create=True, verify_on_create=False):
         private_directory(root)
         self.root = root
         self.db = root / "jobs.sqlite3"
         self.logs = root / "logs"
         self.read_only = read_only
         if not read_only:
-            fd = os.open(self.db, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-            os.close(fd)
-            self.logs.mkdir(mode=0o700, exist_ok=True)
-            with self.transaction() as conn:
-                # executescript commits an existing BEGIN before running DDL.
-                # Begin inside the script so first creation is all-or-nothing.
-                conn.executescript("BEGIN IMMEDIATE;\n" + JOBS_SCHEMA)
-                if verify_on_create:
-                    self._verify_schema(conn)
+            if verify_on_create or (create and not os.path.lexists(self.db)):
+                mode = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
+                if not verify_on_create:
+                    mode |= os.O_EXCL
+                fd = os.open(self.db, mode, 0o600)
+                os.close(fd)
+                self.logs.mkdir(mode=0o700, exist_ok=True)
+                with self.transaction() as conn:
+                    # Begin inside the script so first creation is all-or-nothing.
+                    conn.executescript("BEGIN IMMEDIATE;\n" + JOBS_SCHEMA)
+                    if verify_on_create:
+                        verify_jobs_schema(conn)
+            else:
+                self.verify_schema()
         private_file(self.db)
         private_directory(self.logs)
 
     def verify_schema(self):
         """Validate the persisted v1 contract without writing historical state."""
         with self.transaction(write=False) as conn:
-            self._verify_schema(conn)
-
-    @staticmethod
-    def _verify_schema(actual):
-        def indexes(conn, table):
-            return {row[1]: (row[2], row[3], row[4],
-                            tuple(tuple(col) for col in conn.execute(
-                                "SELECT * FROM pragma_index_xinfo(?)", (row[1],))))
-                    for row in conn.execute(f"PRAGMA index_list({table})")}
-
-        with closing(sqlite3.connect(":memory:")) as expected:
-            expected.executescript(JOBS_SCHEMA)
-            for table in ("jobs", "job_events", "artifacts"):
-                for pragma in ("table_info", "foreign_key_list"):
-                    sql = f"PRAGMA {pragma}({table})"
-                    if [tuple(row) for row in actual.execute(sql)] != expected.execute(sql).fetchall():
-                        raise ValueError("Incompatible jobs schema")
-                found = indexes(actual, table)
-                if any(found.get(name) != value for name, value in indexes(expected, table).items()):
-                    raise ValueError("Incompatible jobs indexes")
+            verify_jobs_schema(conn)
 
     @contextmanager
     def transaction(self, *, write=True):

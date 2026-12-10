@@ -20,7 +20,7 @@ from unittest.mock import Mock, call, patch
 
 from mcp.server.mcpserver.exceptions import ToolError
 from project_os_bridge import admin, authenticated, lifecycle, worker
-from project_os_bridge.core import Jobs
+from project_os_bridge.core import JOBS_SCHEMA, Jobs
 from project_os_bridge.lifecycle import UNIT
 from project_os_bridge import maintenance as m
 from project_os_bridge.service_setup import render_unit
@@ -130,7 +130,7 @@ class MaintenanceTests(unittest.TestCase):
             result = self.admin_command("update-recover", ident)
             self.assertEqual(self.admin_command("update-recover", ident), result)
         backend.assert_called_once_with(NEW, "recover", "--maintenance-request", ident)
-        lifecycle_status.assert_called_once_with("status", active_states=("active", "inactive"))
+        lifecycle_status.assert_called_once_with("status", active_states=("inactive",))
         self.assertEqual((result["id"], result["state"], result["archived"]),
                          (ident, "LOCAL_RECOVERY_REQUIRED", True))
         self.assertEqual(result["recovery"], {"state": "LOCAL_READY", "diagnostic": None})
@@ -842,6 +842,36 @@ class MaintenanceTests(unittest.TestCase):
                              {"state": "deferred", "reason": "jobs_or_cleanup_unconfirmed"})
             self.assertFalse((self.service.state / "jobs.sqlite3").exists())
             operate.assert_not_called()
+
+    def test_linked_nocase_queue_is_rejected_before_start_or_admission(self):
+        service = self.service
+        (service.state / "logs").mkdir(mode=0o700)
+        db = service.state / "jobs.sqlite3"
+        db.touch(mode=0o600)
+        with sqlite3.connect(db) as conn:
+            conn.executescript(JOBS_SCHEMA.replace("request_key TEXT", "request_key TEXT COLLATE NOCASE"))
+            conn.execute("""INSERT INTO jobs (id, principal, request_key, input_digest, cwd, mode,
+                            stdin_bytes, state, created_at) VALUES
+                            ('fixture','operator','historical','digest',?,'argv',0,'SUCCEEDED','fixture')""",
+                         (str(self.kit),))
+        before = db.read_bytes()
+        marker = service.state / m.FLAGS[0]
+        grant = marker.stat().st_ino, marker.read_bytes()
+        with self.reconnect_fixture(active="inactive") as (operate, _):
+            self.assertEqual(admin.reconnect(self.root, service, OLD),
+                             {"state": "deferred", "reason": "jobs_or_cleanup_unconfirmed"})
+            operate.assert_not_called()
+            ident = self.submit()["id"]
+            with (patch.object(service, "lifecycle"), patch.object(m, "approved_main") as approved,
+                  self.assertRaises(m.DiagnosticFailure) as error):
+                service.preflight(service.lookup(ident))
+            self.assertEqual(error.exception.diagnostic["step"], "idle_jobs")
+            approved.assert_not_called()
+        for key, create in (("Case", True), ("case", False)):
+            with self.assertRaisesRegex(ValueError, "Incompatible jobs indexes"):
+                Jobs(service.state, create=create).submit("operator", ["false"], str(self.kit), key)
+        self.assertEqual(db.read_bytes(), before)
+        self.assertEqual((marker.stat().st_ino, marker.read_bytes()), grant)
 
     def test_first_service_prepares_jobs_before_publishing_unit(self):
         from project_os_bridge import service_setup
@@ -1934,8 +1964,7 @@ class MaintenanceTests(unittest.TestCase):
             self.assert_mcp_admission(fresh, ready=False, state="LOCAL_RECOVERY_REQUIRED",
                                       request_state="LOCAL_RECOVERY_REQUIRED")
             self.admin_command("update-reconcile", ident, service=fresh, fails=True)
-            verify.assert_called_once_with(fresh.current(), {"step": "installer_regressions",
-                                                              "code": "COMMAND_FAILED", "exit_code": 49})
+            verify.assert_called_once_with(fresh.current())
         self.assertFalse(history.exists())
         with patch.object(fresh, "checkout", return_value=(NEW, "main")), patch.object(fresh, "readiness"):
             recovered = fresh.reconcile_local(ident)
