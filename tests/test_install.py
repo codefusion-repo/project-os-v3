@@ -317,7 +317,7 @@ def canonical_json(endpoint):
         self.assertNotEqual(self.install(candidate).returncode, 0)
         self.assertFalse(self.kit.exists())
 
-    def test_launcher_symlink_and_failed_dependency_preserved(self):
+    def test_launcher_symlink_preserved(self):
         self.launcher.parent.mkdir(parents=True)
         foreign = self.home / "foreign"
         foreign.write_text("keep")
@@ -325,12 +325,7 @@ def canonical_json(endpoint):
         result = self.install(self.sha)
         self.assertNotEqual(result.returncode, 0, result.stderr)
         self.assertEqual(foreign.read_text(), "keep")
-        self.launcher.unlink()
-        self.env["PIP_FIND_LINKS"] = str(self.home / "missing")
-        result = self.install(self.sha, source=self.kit / "install.sh" if self.kit.exists() else None)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("dependencia requerida", result.stderr)
-        self.assertFalse(self.launcher.exists())
+        self.assertTrue(self.launcher.is_symlink())
 
     def test_retry_failed_dependency_from_either_entry_point(self):
         for external in (True, False):
@@ -338,6 +333,7 @@ def canonical_json(endpoint):
                 self.env["PIP_FIND_LINKS"] = str(self.home / "missing")
                 initial = self.install(self.sha)
                 self.assertNotEqual(initial.returncode, 0)
+                self.assertIn("dependencia requerida", initial.stderr)
                 self.assertFalse(self.launcher.exists())
                 self.assertTrue((self.kit / ".git/project-os-ui-pending").is_file())
                 self.env["PIP_FIND_LINKS"] = self.wheels.as_uri()

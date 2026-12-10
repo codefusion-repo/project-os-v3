@@ -520,6 +520,8 @@ class Administration:
         github = name == "Git y GitHub"
         provider = self.providers.NATIVE["GitHub CLI" if github else name]
         native_name = "GitHub CLI" if github else name
+        cloud = native_name in self.providers.CLOUD_VERIFY_SCOPE
+        last_verification = None
         while True:
             installed = self.providers.native_detect(provider)
             options = [("configure", "Configurar — Preparar herramienta y reutilizar sesión"),
@@ -530,14 +532,17 @@ class Administration:
                 options.append(("pat", "PAT en Infisical — Administrar referencia existente"))
             info = [state_row("Herramienta", installed)]
             if installed == "Instalado" or name == "Cloudflare":
-                state = self.providers.native_session_state(native_name, provider)
-                info.append(state_row("Estado", state))
+                if last_verification:
+                    info.append(state_row("Última verificación", last_verification))
+                else:
+                    info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
                 options += [("verify", "Verificar — Consultar estado y sesión"),
                             ("disconnect", "Desconectar — Retirar sesión local")]
             info.extend(self.providers.PROVIDER_GUIDANCE[name])
             choice = self.ui.menu(name, options + [("back", "Volver")], descriptions=info)
             if choice in (None, "back"):
                 return
+            last_verification = None
             try:
                 with self.native_cwd(name) as cwd:
                     if choice in ("configure", "repair"):
@@ -550,17 +555,36 @@ class Administration:
                     elif choice == "author":
                         self.providers.native_setup("Git", self.providers.NATIVE["Git"], self.ui, root=cwd, edit=True)
                     elif choice == "verify":
-                        self.providers.native_verify(native_name, provider, self.ui, root=cwd)
+                        if cloud:
+                            evidence = []
+                            self.providers.native_verify(native_name, provider, self.ui, root=cwd,
+                                                         interactive=True, observe=evidence.append)
+                            if evidence:
+                                last_verification = {
+                                    "verified": "Identidad STS confirmada" if name == "AWS CLI v2" else "Namespace confirmado",
+                                    "token_available": "Token de gcloud disponible · acceso a proyecto sin evaluar",
+                                    "interaction_required": "Interacción en terminal requerida",
+                                    "not_configured": "DEFAULT sin configurar",
+                                }.get(evidence[-1], "Acceso sin confirmar")
+                        else:
+                            self.providers.native_verify(native_name, provider, self.ui, root=cwd)
                         if github:
                             self.providers.native_verify("Git", self.providers.NATIVE["Git"], self.ui, root=cwd)
                     else:
                         self.providers.native_disconnect(native_name, provider, self.ui, root=cwd)
             except (KeyboardInterrupt, EOFError):
                 self.ui.command_result(name, ["Operación cancelada."])
-            except (BlockingIOError, subprocess.TimeoutExpired):
-                self.ui.command_result(name, ["Operación ocupada o tiempo de espera agotado."])
-            except (OSError, ValueError, subprocess.SubprocessError):
-                self.ui.command_result(name, ["Operación sin confirmar. Comprueba la configuración nativa."])
+            except (BlockingIOError, subprocess.TimeoutExpired) as exc:
+                message = "Operación ocupada." if isinstance(exc, BlockingIOError) else "Tiempo de espera agotado."
+                self.ui.command_result(name, [message])
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                if cloud:
+                    stage = {"configure": "Preparación", "repair": "Reconexión",
+                             "verify": "Verificación", "disconnect": "Retirada"}[choice]
+                    self.ui.command_result(name, [f"{stage}: {self.providers.subprocess_failure(exc)}.",
+                                                  "Revisa el acceso a la configuración nativa y vuelve a intentarlo."])
+                else:
+                    self.ui.command_result(name, ["Operación sin confirmar. Comprueba la configuración nativa."])
 
     def api_provider(self, name):
         python = self.python()

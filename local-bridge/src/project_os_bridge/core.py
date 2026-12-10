@@ -113,7 +113,7 @@ def overlaps(directory, reserved):
             or any(directory in other.parents for other in reserved))
 
 
-def verify_jobs_schema(actual):
+def verify_jobs_schema(actual, *, initializing=False):
     def indexes(conn, table):
         return {row[1]: (row[2], row[3], row[4],
                         tuple(tuple(col) for col in conn.execute(
@@ -123,12 +123,20 @@ def verify_jobs_schema(actual):
     with closing(sqlite3.connect(":memory:")) as expected:
         expected.executescript(JOBS_SCHEMA)
         for table in ("jobs", "job_events", "artifacts"):
+            if initializing and not actual.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                continue
             for pragma in ("table_info", "foreign_key_list"):
                 sql = f"PRAGMA {pragma}({table})"
                 if [tuple(row) for row in actual.execute(sql)] != expected.execute(sql).fetchall():
                     raise ValueError("Incompatible jobs schema")
             found = indexes(actual, table)
-            if any(found.get(name) != value for name, value in indexes(expected, table).items()):
+            required = indexes(expected, table)
+            if table == "jobs" and ({name for name, value in found.items() if value[0]} !=
+                                    {name for name, value in required.items() if value[0]}):
+                raise ValueError("Incompatible jobs indexes")
+            if any(found.get(name) != value for name, value in required.items()
+                   if name in found or not initializing or value[0]):
                 raise ValueError("Incompatible jobs indexes")
 
 

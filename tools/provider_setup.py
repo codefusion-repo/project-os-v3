@@ -33,6 +33,7 @@ CLOUD_DOCS = {
     "gcloud": "https://docs.cloud.google.com/sdk/docs/downloads-versioned-archives",
 }
 INSTALL_MARKER = ".project-os-installing"
+GCLOUD_VERSION = "594.0.1"
 GCLOUD_ARCHIVE = {
     "x86_64": ("x86_64", "c6fdba4cb1551b0da7c1d744eb0dfaf68b59861238d6a6b5ef6bad1ba596b567"),
     "aarch64": ("arm", "af2086c0b506282003f2392d9387d909201d0f64854900f3143f843347528814"),
@@ -103,7 +104,7 @@ def firebase_admin_directory():
         yield cwd
 
 
-def probe(args, timeout=10, *, cwd=None, env=None):
+def probe(args, timeout=10, *, cwd=None, env=None, diagnostic=None, detach=False):
     """Return exit status and bounded-use output; never print raw tool output."""
     try:
         # Standalone administrative probes (guide, detection, session state)
@@ -112,10 +113,57 @@ def probe(args, timeout=10, *, cwd=None, env=None):
               else nullcontext(cwd)) as directory:
             result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
                                     text=True, timeout=timeout, check=False, cwd=directory,
-                                    env=native_environment(args) if env is None else env)
+                                    env=native_environment(args) if env is None else env,
+                                    start_new_session=detach)
+        if diagnostic and result.returncode:
+            diagnostic(native_failure(result.returncode, result.stderr))
         return result.returncode, result.stdout
-    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
+        if diagnostic:
+            diagnostic(subprocess_failure(exc))
         return 1, ""
+
+
+def native_failure(code, stderr=""):
+    # Only fixed categories leave this boundary. Native errors can contain credentials.
+    categories = (
+        (r"private key passphrase:|missingprivatekeypassphrase", "se requiere el prompt nativo de la clave"),
+        (r"could not connect to the endpoint|connectionerror|connection refused|name resolution|ssl validation failed|certificate verify failed",
+         "error de red o TLS informado por la CLI"),
+        (r"readtimeout|connect timeout|connection timed out|read timed out", "la CLI informó un tiempo de espera agotado"),
+        (r"throttlingexception|toomanyrequests|resource_exhausted|quota.exceeded", "límite o cuota informados por la CLI"),
+        (r"accessdenied|permission.denied|notauthorizedornotfound|forbidden", "acceso denegado o recurso no visible"),
+        (r"expiredtoken|invalidclienttokenid|unrecognizedclient|notauthenticated|invalid_grant|unauthenticated|sso session.*expired|unauthorizedssotoken",
+         "sesión o credencial rechazada por la CLI"),
+        (r"unable to locate credentials|partialcredentials|invalidconfig|invalid configuration|invalidprivatekey|invalid key file|profilenotfound",
+         "la CLI indicó un problema de configuración o clave"),
+    )
+    message = stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr or ""
+    category = next((label for pattern, label in categories if re.search(pattern, message, re.I)),
+                    "fallo nativo sin categoría confirmada")
+    return f"{category} (exit {code})"
+
+
+def subprocess_failure(exc):
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return "tiempo de espera agotado"
+    if isinstance(exc, subprocess.CalledProcessError):
+        return native_failure(exc.returncode, exc.stderr)
+    if isinstance(exc, FileNotFoundError):
+        return "archivo o ejecutable requerido no encontrado"
+    if isinstance(exc, PermissionError):
+        return "permiso local denegado"
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"descarga rechazada por el servidor (HTTP {exc.code})"
+    if isinstance(exc, urllib.error.URLError):
+        return "falló la comunicación con el origen"
+    return "operación sin confirmar"
+
+
+def cloud_probe(args, *, run=None, **options):
+    diagnostics = []
+    code, output = run(args) if run else probe(args, diagnostic=diagnostics.append, **options)
+    return code, output, diagnostics[0] if diagnostics else native_failure(code) if code else None
 
 
 def reviewed_checkout(root, sha, run=probe):
@@ -142,10 +190,28 @@ def reviewed_checkout(root, sha, run=probe):
     return True
 
 
-def execute(args, *, cwd=None, env=None):
-    # Interactive local process: no shell, no capture or persistence of credentials.
-    return subprocess.run(args, check=False, cwd=cwd,
-                          env=native_environment(args) if env is None else env).returncode
+def execute(args, *, cwd=None, env=None, diagnostic=None):
+    # Keep native prompts on the terminal. Optional stderr classification stays in memory.
+    result = subprocess.run(args, check=False, cwd=cwd, text=bool(diagnostic),
+                            stderr=subprocess.PIPE if diagnostic else None,
+                            env=native_environment(args) if env is None else env)
+    if diagnostic and result.returncode:
+        diagnostic(native_failure(result.returncode, result.stderr))
+    return result.returncode
+
+
+def cloud_launch(args, ui, name, stage, next_step, *, cwd=None, launch=None, **options):
+    diagnostics = []
+    try:
+        code = (launch(args, **options) if launch else
+                execute(args, cwd=cwd, diagnostic=diagnostics.append, **options))
+        if not code:
+            return True
+        reason = diagnostics[0] if diagnostics else native_failure(code)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        reason = subprocess_failure(exc)
+    ui.show(name, [f"{stage}: {reason}.", next_step])
+    return False
 
 
 def drive_import_directory(home=None):
@@ -298,14 +364,14 @@ PROVIDER_GUIDANCE = {
         "Completa el login Google de Firebase CLI con la cuenta dedicada.",
         "Verificar consulta proyectos accesibles; no crea proyectos ni activa facturación."),
     "AWS CLI v2": (
-        "Usa IAM Identity Center o credenciales existentes mediante la CLI oficial.",
-        "Verificar consulta STS; selecciona región y recurso en cada operación."),
+        "IAM Identity Center requiere habilitación, URL de inicio o issuer, región SSO y una cuenta y rol asignados.",
+        "Puedes usar claves autorizadas existentes. Verificar consulta STS para default; elige región y recurso aparte."),
     "OCI CLI": (
-        "Usa una clave API autorizada y el perfil DEFAULT de ~/.oci/config.",
-        "En el asistente responde No a generar claves y elige la ruta absoluta de tu clave privada existente."),
+        "Prepara los OCID de usuario y tenancy, región y una clave pública de firma registrada en OCI.",
+        "Usa la clave privada existente en DEFAULT. Verificar consulta el namespace; OCI puede pedir la frase."),
     "Google Cloud CLI": (
-        "Completa el login de gcloud en la cuenta Google autorizada.",
-        "Selecciona el proyecto de destino explícitamente en cada operación."),
+        "Completa el login de la cuenta autorizada. Si WSL no abre el navegador, usa la URL que muestra gcloud.",
+        "Verificar comprueba el token de gcloud. Para un proyecto elegido: gcloud projects describe ID --account CUENTA."),
     "ADB": (
         "Inicia únicamente el emulador o dispositivo autorizado y prepara el transporte nativo.",
         "Configurar admite host:puerto para TCP; vacío comprueba el transporte actual.",
@@ -1318,7 +1384,7 @@ def private_provider_file(path, *, limit=65536):
     return True
 
 
-def write_private_provider_file(path, write):
+def write_private_provider_file(path, write, *, before_replace=None):
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                      prefix=".provider-", delete=False) as stream:
         candidate = Path(stream.name)
@@ -1326,32 +1392,47 @@ def write_private_provider_file(path, write):
             write(stream)
             stream.flush()
             os.fsync(stream.fileno())
+            if before_replace and not before_replace():
+                return False
             os.replace(candidate, path)
+            return True
         finally:
             candidate.unlink(missing_ok=True)
 
 
 def read_native_ini(path, *, default_section=""):
+    return parse_native_ini(native_ini_bytes(path), default_section=default_section)
+
+
+def native_ini_bytes(path):
+    return path.read_bytes() if private_provider_file(path) else None
+
+
+def parse_native_ini(content, *, default_section=""):
     # Use explicit sections unless the caller needs native DEFAULT inheritance.
     config = configparser.ConfigParser(interpolation=None, default_section=default_section)
-    if private_provider_file(path):
+    if content is not None:
         try:
-            with path.open(encoding="utf-8") as stream:
-                config.read_file(stream)
-        except configparser.Error:
+            config.read_string(content.decode("utf-8"))
+        except (configparser.Error, UnicodeError):
             raise ValueError("Invalid native configuration") from None
     return config
+
+
+def native_ini_unchanged(snapshots):
+    return all(native_ini_bytes(path) == before for path, before in snapshots.items())
 
 
 def oci_profiles_unchanged(original, candidate):
     return all(candidate[section] == original[section] for section in original.sections())
 
 
-def configure_oci(provider, ui, launch, *, edit):
+def configure_oci(provider, ui, launch, *, edit, cwd=None):
     path = Path.home() / ".oci/config"
     if not owned_directory(path.parent, create=True) or any(os.path.lexists(p / ".git") for p in path.parents):
         raise PermissionError("Unsafe OCI configuration directory")
-    original = read_native_ini(path, default_section="DEFAULT")
+    before = native_ini_bytes(path)
+    original = parse_native_ini(before, default_section="DEFAULT")
     with tempfile.TemporaryDirectory(prefix=".oci-setup-", dir=path.parent) as folder:
         candidate = Path(folder) / ".oci/config"
         if not ui.confirm("Reconectar OCI CLI" if edit else "Configurar OCI CLI", [
@@ -1364,8 +1445,9 @@ def configure_oci(provider, ui, launch, *, edit):
         env = native_environment(login)
         env.update(HOME=folder, OCI_CLI_CONFIG_FILE=str(candidate))
         try:
-            if launch(login, env=env):
-                return None
+            if not cloud_launch(login, ui, "OCI CLI", "Asistente de configuración", "Revisa los datos de DEFAULT.",
+                                cwd=cwd, launch=launch, env=env):
+                return False
             staged = read_native_ini(candidate, default_section="DEFAULT")
             fields = {"user", "fingerprint", "key_file", "tenancy", "region"}
             if staged.sections() or set(staged.defaults()) != fields:
@@ -1373,12 +1455,14 @@ def configure_oci(provider, ui, launch, *, edit):
             key = Path(staged["DEFAULT"]["key_file"])
             if not key.is_absolute() or Path(folder) in key.resolve(strict=True).parents:
                 return None
-            if launch([*provider["verify"], "--config-file", str(candidate)]):
-                return None
-            current = read_native_ini(path, default_section="DEFAULT")
-            if current != original:
+            if not cloud_launch([*provider["verify"], "--config-file", str(candidate)], ui, "OCI CLI",
+                                "Consulta del namespace candidato", "Comprueba la clave API registrada y la región.",
+                                cwd=cwd, launch=launch):
+                return False
+            if not native_ini_unchanged({path: before}):
                 ui.show("OCI CLI", ["La configuración cambió durante el asistente. Revisa DEFAULT antes de reintentar."])
                 return False
+            current = parse_native_ini(before, default_section="DEFAULT")
             current["DEFAULT"] = staged["DEFAULT"]
             if not oci_profiles_unchanged(original, current):
                 ui.show("OCI CLI", ["Cambiar DEFAULT alteraría la configuración efectiva de otro perfil. Se conservó el archivo original."])
@@ -1390,74 +1474,162 @@ def configure_oci(provider, ui, launch, *, edit):
     return True
 
 
-AWS_KEY_FIELDS = ("aws_access_key_id", "aws_secret_access_key", "aws_session_token")
-AWS_SSO_FIELDS = {"sso_session", "sso_start_url"}
+AWS_KEY_FIELDS = ("aws_access_key_id", "aws_secret_access_key", "aws_session_token", "aws_security_token")
+AWS_SSO_FIELDS = {"sso_session", "sso_start_url", "sso_region", "sso_account_id", "sso_role_name"}
 AWS_OTHER_AUTH = {"credential_process", "role_arn", "web_identity_token_file", "login_session",
-                  "credential_source", "source_profile", *AWS_KEY_FIELDS, *AWS_SSO_FIELDS}
+                  "credential_source", "source_profile"}
 
 
-def configure_aws(ui, launch):
+def aws_default_method(config, credentials):
+    settings = config["default"] if config.has_section("default") else {}
+    stored = credentials["default"] if credentials.has_section("default") else {}
+    keys_in_config = bool(set(AWS_KEY_FIELDS).intersection(settings))
+    keys_in_credentials = bool(set(AWS_KEY_FIELDS).intersection(stored))
+    # Mixed methods may override or fall back to each other. Do not remove part of one.
+    if (aws_default_alias(config) or AWS_OTHER_AUTH.intersection(settings.keys() | stored.keys())
+            or AWS_SSO_FIELDS.intersection(stored) or (keys_in_config and keys_in_credentials)):
+        return "unmanaged"
+    if AWS_SSO_FIELDS.intersection(settings):
+        return "sso" if (not keys_in_config and not keys_in_credentials and
+                         (settings.get("sso_session") or settings.get("sso_start_url"))) else "unmanaged"
+    if keys_in_config or keys_in_credentials:
+        source = settings if keys_in_config else stored
+        if all(source.get(key) for key in AWS_KEY_FIELDS[:2]):
+            return "config" if keys_in_config else "credentials"
+        return "incomplete_credentials" if keys_in_credentials else "unmanaged"
+    return "none"
+
+
+def aws_default_alias(config):
+    # Botocore also parses profile sections via shlex, including quoted names.
+    return any(re.fullmatch(r"profile\s+(?:default|'default'|\"default\")\s*", name)
+               for name in config.sections())
+
+
+def aws_files(directory):
+    return {path: native_ini_bytes(path) for path in (directory / "config", directory / "credentials")}
+
+
+def aws_unchanged(snapshots, ui):
+    if native_ini_unchanged(snapshots):
+        return True
+    ui.show("AWS CLI v2", ["AWS config o credentials cambió durante la operación. Revisa default antes de reintentar."])
+    return False
+
+
+def configure_aws(ui, launch, *, cwd=None):
     directory = Path.home() / ".aws"
     if not owned_directory(directory, create=True) or any(os.path.lexists(p / ".git") for p in directory.parents):
         raise PermissionError("Unsafe AWS configuration directory")
-    config = read_native_ini(directory / "config")
+    config_path = directory / "config"
     path = directory / "credentials"
-    credentials = read_native_ini(path)
-    settings = config["default"] if config.has_section("default") else {}
+    snapshots = aws_files(directory)
+    config, credentials = (parse_native_ini(content) for content in snapshots.values())
+    source = aws_default_method(config, credentials)
     method = ui.menu("AWS CLI v2", [("sso", "IAM Identity Center"), ("keys", "Credenciales AWS existentes"),
                                    ("back", "Volver")])
     if method in (None, "back"):
         return None
     if method == "sso":
-        if credentials.has_section("default") or AWS_OTHER_AUTH.difference(AWS_SSO_FIELDS).intersection(settings):
+        if source not in ("none", "sso"):
             ui.show("AWS CLI v2", ["Retira primero la credencial de otro método del perfil nativo default."])
             return False
-        command = ["aws", "sso", "login", "--profile", "default"] if AWS_SSO_FIELDS.intersection(settings) else [
-            "aws", "configure", "sso", "--profile", "default"]
-        if not ui.confirm("Conectar AWS IAM Identity Center", [
-                "Selecciona la cuenta y el rol autorizados y conserva el perfil nativo default."]):
-            return None
-        return launch(command) == 0
-    if AWS_OTHER_AUTH.intersection(settings):
-        ui.show("AWS CLI v2", ["Retira primero el método de autenticación de default en ~/.aws/config."])
+        return configure_aws_sso(ui, launch, cwd, source, snapshots, config_path, config)
+    # Preserve the existing key replacement path for a partial credentials entry.
+    if source not in ("none", "credentials", "incomplete_credentials"):
+        ui.show("AWS CLI v2", ["Revisa primero el método de autenticación de default en los archivos nativos de AWS."])
         return False
     if not ui.confirm("Guardar credenciales AWS", [
             "Configura la credencial de default en ~/.aws/credentials. Se conservan las demás secciones."]):
         return None
     access = ui.entry("AWS Access Key ID (vacío cancela)", secret=True)
     if not access or not re.fullmatch(r"[A-Z0-9]{16,128}", access):
-        return False
+        return None if not access else aws_input_error(ui, "ID de la clave")
     secret = ui.entry("AWS Secret Access Key (vacío cancela)", secret=True)
     if not secret or not re.fullmatch(r"[A-Za-z0-9/+=]{16,256}", secret):
-        return False
+        return None if not secret else aws_input_error(ui, "clave secreta")
     fields = dict(zip(AWS_KEY_FIELDS, (access, secret)))
     if access.startswith("ASIA"):
         token = ui.entry("AWS Session Token (vacío cancela)", secret=True)
         if not token or not re.fullmatch(r"[A-Za-z0-9/+=_-]{1,8192}", token):
-            return False
+            return None if not token else aws_input_error(ui, "token de sesión")
         fields["aws_session_token"] = token
     # Select the method by explicit native profile and verify the candidate without printing credentials.
     with tempfile.TemporaryDirectory(dir=directory, prefix=".aws-verify-") as folder:
         candidate = Path(folder) / "credentials"
+        config_candidate = Path(folder) / "config"
+        write_private_provider_file(config_candidate, config.write)
         if not credentials.has_section("default"):
             credentials.add_section("default")
         for key in AWS_KEY_FIELDS:
             credentials.remove_option("default", key)
         credentials["default"].update(fields)
         write_private_provider_file(candidate, credentials.write)
-        # Override only the native credential file for the verification subprocess.
-        if not aws_identity(probe_aws_candidate(candidate)):
-            ui.show("AWS CLI v2", ["STS no confirmó la credencial; se conservó el archivo anterior."])
+        identity = verify_aws_candidate(ui, config_candidate, candidate)
+        if not identity or not aws_unchanged(snapshots, ui):
             return False
-        private_provider_file(path)
         os.replace(candidate, path)
+    ui.show("AWS CLI v2", ["Claves guardadas en ~/.aws/credentials (default).", "Identidad STS: " + identity,
+                           "El acceso al recurso se verifica con la región y el destino elegidos."])
     return True
 
 
-def probe_aws_candidate(path):
+def aws_input_error(ui, field):
+    ui.show("AWS CLI v2", [f"Entrada de credencial: formato inválido para {field}. Revisa el valor autorizado."])
+    return False
+
+
+def configure_aws_sso(ui, launch, cwd, source, snapshots, path, original):
+    name = "AWS CLI v2"
+    if not ui.confirm("Conectar AWS IAM Identity Center", [
+            "Prepara la URL de inicio o issuer y región de IAM Identity Center y el scope sso:account:access.",
+            "Selecciona la cuenta y el rol del permission set asignado. Conserva default.",
+            "Si WSL no abre el navegador, consulta el flujo de código de dispositivo de la guía."]):
+        return None
+    command = ["aws", "sso", "login"] if source == "sso" else ["aws", "configure", "sso"]
+    command.extend(["--profile", "default"])
+    action = "Comprueba el portal, la región SSO y la asignación de cuenta y rol."
+    if source == "sso":
+        return (aws_unchanged(snapshots, ui) and
+                cloud_launch(command, ui, name, "Inicio de sesión SSO", action, cwd=cwd, launch=launch) and
+                aws_unchanged(snapshots, ui) and
+                native_verify(name, NATIVE[name], ui, root=cwd))
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".aws-verify-") as folder:
+        candidate = Path(folder) / "config"
+        credentials = Path(folder) / "credentials"
+        write_private_provider_file(candidate, original.write)
+        env = {**native_environment(command), "AWS_CONFIG_FILE": str(candidate),
+               "AWS_SHARED_CREDENTIALS_FILE": str(credentials)}
+        if not cloud_launch(command, ui, name, "Asistente IAM Identity Center", action,
+                            cwd=cwd, launch=launch, env=env):
+            return False
+        staged = read_native_ini(candidate)
+        if (aws_default_method(staged, read_native_ini(credentials)) != "sso" or credentials.exists()
+                or any(section != "default" and (not staged.has_section(section) or staged[section] != original[section])
+                       for section in original.sections())
+                or set(staged.sections()) - set(original.sections()) - {"default", "sso-session " + staged["default"].get("sso_session", "")}):
+            ui.show(name, ["Asistente SSO: default sin confirmar o cambios fuera de su configuración. "
+                           "Revisa el nombre de sesión y los perfiles existentes."])
+            return False
+        identity = verify_aws_candidate(ui, candidate, credentials)
+        if not identity or not aws_unchanged(snapshots, ui):
+            return False
+        os.replace(candidate, path)
+    ui.show(name, ["IAM Identity Center configurado en default.", "Identidad STS: " + identity,
+                   "El acceso al recurso se verifica con la región y el destino elegidos."])
+    return True
+
+
+def verify_aws_candidate(ui, config, credentials):
     args = list(NATIVE["AWS CLI v2"]["verify"])
-    env = native_environment(args)
-    return probe(args, timeout=20, env={**env, "AWS_SHARED_CREDENTIALS_FILE": str(path)})
+    env = {**native_environment(args), "AWS_CONFIG_FILE": str(config),
+           "AWS_SHARED_CREDENTIALS_FILE": str(credentials)}
+    code, output, reason = cloud_probe(args, timeout=20, env=env)
+    arn = aws_identity((code, output))
+    if not arn:
+        ui.show("AWS CLI v2", [f"STS del candidato: {reason or 'respuesta sin ARN confirmado'}.",
+                               "Comprueba la credencial, la región y la conectividad antes de reintentar."])
+    return arn
 
 
 def aws_identity(result):
@@ -1473,76 +1645,115 @@ def aws_identity(result):
 
 
 GCLOUD_ACCOUNT = ("gcloud", "auth", "list", "--filter=status:ACTIVE", "--format=value(account)")
+GCLOUD_ACCOUNTS = ("gcloud", "auth", "list", "--format=json(account,status)")
+GCLOUD_EMAIL = re.compile(r"[A-Za-z0-9_.+%-]+@[A-Za-z0-9.-]+")
 
 
-def gcloud_account(run):
-    rc, output = run(list(GCLOUD_ACCOUNT))
+def gcloud_account(output):
     account = output.strip()
-    return account if rc == 0 and re.fullmatch(r"[A-Za-z0-9_.+%-]+@[A-Za-z0-9.-]+", account) else None
+    return account if GCLOUD_EMAIL.fullmatch(account) else None
 
 
-def disconnect_cloud_cli(name, ui, run, launch):
+def disconnect_gcloud(ui, run, launch, cwd):
+    name = "Google Cloud CLI"
+    _, output, reason = cloud_probe(list(GCLOUD_ACCOUNT), run=run, cwd=cwd)
+    account = gcloud_account(output) if not reason else None
+    if not account:
+        ui.show(name, [f"Cuenta activa: {reason or 'sin identidad confirmada'}. Revisa gcloud auth list."])
+        return False
+    if not ui.confirm("Desconectar Google Cloud CLI", [
+            "Revoca la cuenta activa de gcloud: " + account, "Las credenciales ADC se administran aparte."]):
+        return False
+    cloud_launch(["gcloud", "auth", "revoke", account], ui, name, "Revocación nativa",
+                 "Se comprobará si la cuenta sigue almacenada en gcloud.", cwd=cwd, launch=launch)
+    code, output, reason = cloud_probe(list(GCLOUD_ACCOUNTS), run=run, cwd=cwd)
+    try:
+        accounts = json.loads(output) if code == 0 else None
+    except ValueError:
+        accounts = None
+    if not isinstance(accounts, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("account"), str) or not row["account"].strip()
+            for row in accounts):
+        ui.show(name, [f"Retirada de {account} sin confirmar. Consulta de cuentas almacenadas: "
+                       f"{reason or 'respuesta no reconocida'}. Comprueba gcloud auth list."])
+        return False
+    if any(row["account"].strip().casefold() == account.casefold() for row in accounts):
+        ui.show(name, [f"La cuenta {account} sigue almacenada en gcloud. Revisa la revocación nativa."])
+        return False
+    details = [f"La cuenta {account} ya no figura en las cuentas almacenadas de gcloud."]
+    active = [gcloud_account(row["account"]) for row in accounts if row.get("status") == "ACTIVE"]
+    if len(active) == 1 and active[0]:
+        details.append("Otra cuenta figura como activa: " + active[0])
+    ui.show(name, details)
+    return True
+
+
+def disconnect_aws(ui, launch, cwd):
+    name = "AWS CLI v2"
+    directory = Path.home() / ".aws"
+    snapshots = aws_files(directory)
+    config, credentials = (parse_native_ini(content) for content in snapshots.values())
+    source = aws_default_method(config, credentials)
+    if source in ("unmanaged", "incomplete_credentials"):
+        ui.show(name, ["Método de default mixto, incompleto o no gestionado. Revisa los archivos nativos de AWS."])
+        return False
+    if source == "none":
+        ui.show(name, ["No se observaron claves ni configuración SSO gestionables en default. Comprueba el método nativo."])
+        return False
+    if source == "sso":
+        if not ui.confirm("Desconectar AWS CLI v2", [
+                "AWS elimina la caché local de IAM Identity Center de todas sus sesiones nativas.",
+                "Conserva los archivos de configuración. Los permisos y la revocación remota se gestionan en AWS."]):
+            return False
+        if not aws_unchanged(snapshots, ui) or not cloud_launch(["aws", "sso", "logout"], ui, name,
+                "Cierre de sesión SSO", "Comprueba el estado del logout nativo de AWS.", cwd=cwd, launch=launch):
+            return False
+        ui.show(name, ["AWS informó que completó el logout de la caché SSO local de sus sesiones nativas."])
+        return True
+    if not ui.confirm("Desconectar AWS CLI v2", [
+            f"Retira las claves de default en ~/.aws/{source}. Se conservan los demás ajustes y secciones.",
+            "La revocación remota se gestiona en AWS."]):
+        return False
+    path = directory / source
+    selected = config if source == "config" else credentials
+    for key in AWS_KEY_FIELDS:
+        selected.remove_option("default", key)
+    if not selected["default"]:
+        selected.remove_section("default")
+    if not write_private_provider_file(path, selected.write, before_replace=lambda: aws_unchanged(snapshots, ui)):
+        return False
+    current = (parse_native_ini(content) for content in aws_files(directory).values())
+    if aws_default_method(*current) != "none":
+        ui.show(name, ["Retirada local sin confirmar. Revisa la fuente de credenciales de default en AWS."])
+        return False
+    ui.show(name, [f"Claves de default retiradas de ~/.aws/{source}. La revocación remota se gestiona en AWS."])
+    return True
+
+
+def disconnect_cloud_cli(name, ui, run, launch, cwd):
     if name == "Google Cloud CLI":
-        account = gcloud_account(run)
-        if not account:
-            ui.show(name, ["No se observó una cuenta activa."])
-            return False
-        if not ui.confirm("Desconectar Google Cloud CLI", [
-                "Revoca la cuenta activa de gcloud: " + account, "Las credenciales ADC se administran aparte."]):
-            return False
-        ok = launch(["gcloud", "auth", "revoke", account]) == 0
-        active = gcloud_account(run) if ok else account
-        removed = active != account
-        details = ["Cuenta retirada de gcloud." if removed else "Retirada de gcloud sin confirmar."]
-        if removed and active:
-            details.append("Otra cuenta figura como activa: " + active)
-        ui.show(name, details)
-        return removed
-    if name == "OCI CLI":
-        path = Path.home() / ".oci/config"
-        section = "DEFAULT"
-        description = "Retira DEFAULT de ~/.oci/config. Conserva las demás secciones y la clave privada."
-        config = read_native_ini(path, default_section=section)
-        # ConfigParser discards the empty DEFAULT header in inheritance mode.
-        configured = bool(config.defaults()) or read_native_ini(path).has_section(section)
-    else:
-        directory = Path.home() / ".aws"
-        path = directory / "credentials"
-        section = "default"
-        settings = read_native_ini(directory / "config")
-        if settings.has_section(section) and AWS_SSO_FIELDS.intersection(settings[section]):
-            if not ui.confirm("Desconectar AWS CLI v2", [
-                    "AWS elimina la caché local de IAM Identity Center de todas sus sesiones nativas.",
-                    "Conserva los archivos de configuración; revisa los permisos y revocación en AWS."]):
-                return False
-            ok = launch(["aws", "sso", "logout"]) == 0
-            ui.show(name, ["AWS confirmó la retirada de la caché SSO." if ok else "Logout AWS sin confirmar."])
-            return ok
-        description = "Retira las claves de default en ~/.aws/credentials y conserva las demás secciones."
-        config = read_native_ini(path)
-        configured = config.has_section(section)
-    if not configured:
+        return disconnect_gcloud(ui, run, launch, cwd)
+    if name == "AWS CLI v2":
+        return disconnect_aws(ui, launch, cwd)
+    path = Path.home() / ".oci/config"
+    before = native_ini_bytes(path)
+    if not parse_native_ini(before).has_section("DEFAULT"):
         ui.show(name, ["No se observó esa configuración local."])
         return False
-    if not ui.confirm("Desconectar " + name, [description, "La revocación remota se gestiona en el proveedor."]):
+    if not ui.confirm("Desconectar " + name, [
+            "Retira DEFAULT de ~/.oci/config. Conserva las demás secciones y la clave privada.",
+            "La revocación remota se gestiona en OCI."]):
         return False
-    if name == "OCI CLI":
-        current = read_native_ini(path, default_section=section)
-        if current != config:
-            ui.show(name, ["La configuración cambió durante la confirmación. Revisa DEFAULT antes de reintentar."])
-            return False
-        current.defaults().clear()
-        if not oci_profiles_unchanged(config, current):
-            ui.show(name, ["Otro perfil depende de DEFAULT. Se conservó el archivo original."])
-            return False
-        config = current
-    else:
-        for key in AWS_KEY_FIELDS:
-            config.remove_option(section, key)
-        if not config[section]:
-            config.remove_section(section)
-    private_provider_file(path)
-    write_private_provider_file(path, config.write)
+    original = parse_native_ini(before, default_section="DEFAULT")
+    current = parse_native_ini(before, default_section="DEFAULT")
+    current.defaults().clear()
+    if not oci_profiles_unchanged(original, current):
+        ui.show(name, ["Otro perfil depende de DEFAULT. Se conservó el archivo original."])
+        return False
+    if not native_ini_unchanged({path: before}):
+        ui.show(name, ["La configuración cambió durante la confirmación. Revisa DEFAULT antes de reintentar."])
+        return False
+    write_private_provider_file(path, current.write)
     ui.show(name, ["Configuración local retirada."])
     return True
 
@@ -1777,14 +1988,18 @@ def integration_verify(root, name):
                   tempfile.TemporaryDirectory(prefix="project-os-netlify-", dir="/tmp")
                   if name == "Netlify" else nullcontext(root)) as cwd:
                 evidence = []
+                diagnostics = []
                 ok = native_verify(name, NATIVE[name], SilentVerification(), root=cwd,
-                                   observe=evidence.append)
-            state = "verified" if ok else evidence[-1] if evidence else "unconfirmed"
+                                   observe=evidence.append, diagnose=diagnostics.append)
+            scope = CLOUD_VERIFY_SCOPE.get(name, scope)
+            state = evidence[-1] if evidence else "verified" if ok else "unconfirmed"
+            if diagnostics:
+                details["diagnostic"] = diagnostics[-1]
     except (OSError, ValueError, RuntimeError, TypeError, KeyError):
         pass
     print(json.dumps({"id": name, "state": state, "scope": scope, **details,
                       "observed_at": datetime.now(timezone.utc).isoformat()}))
-    return 0 if state in ("verified", "observed") else 1
+    return 0 if state in ("verified", "observed", "token_available") else 1
 
 
 def installed_tunnel(*, run=probe):
@@ -2048,37 +2263,104 @@ def firebase_verify(provider, ui, run, accounts, *, observe=None):
     return ok
 
 
-def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=None, observe=None):
+CLOUD_VERIFY_SCOPE = {"AWS CLI v2": "sts_caller_identity", "OCI CLI": "default_object_storage_namespace",
+                      "Google Cloud CLI": "cli_account_token_only"}
+
+
+def verify_cloud_cli(name, provider, ui, *, root, run, interactive, observe, diagnose):
+    def report(state, lines, *, failure=None):
+        if observe:
+            observe(state)
+        if failure and diagnose:
+            diagnose(failure)
+        ui.show(name, lines)
+        return state in ("verified", "token_available")
+
+    def fail(stage, reason, action, *, state="unconfirmed", context=()):
+        message = f"{stage}: {reason}. {action}"
+        return report(state, [*context, message], failure=message)
+
+    if name == "AWS CLI v2":
+        code, output, reason = cloud_probe(list(provider["verify"]), run=run, cwd=root, timeout=20)
+        arn = aws_identity((code, output))
+        if not arn:
+            return fail("Identidad STS de default", reason or "respuesta sin ARN confirmado",
+                        "Revisa la sesión, configuración y conectividad.")
+        return report("verified", ["Identidad STS de default: " + arn,
+                                   "Verifica el acceso por separado con la región y el recurso elegidos."])
+    if name == "OCI CLI":
+        path = Path.home() / ".oci/config"
+        try:
+            config = read_native_ini(path)
+        except (OSError, ValueError) as exc:
+            return fail("Configuración local de OCI", subprocess_failure(exc), "Revisa el archivo de DEFAULT.")
+        if not config.has_section("DEFAULT"):
+            return fail("Configuración local de OCI", "DEFAULT sin configurar", "Usa Configurar.", state="not_configured")
+        settings = config["DEFAULT"]
+        context = ["Perfil consultado: DEFAULT (firma API)."]
+        for field, label, pattern in (("user", "Usuario configurado", r"ocid1\.user\.[A-Za-z0-9_.-]{1,250}"),
+                                      ("region", "Región configurada", r"[a-z0-9-]{1,50}")):
+            value = settings.get(field, "")
+            if re.fullmatch(pattern, value):
+                context.append(f"{label}: {value}")
+        if interactive:
+            try:
+                fd = os.open("/dev/tty", os.O_RDONLY | os.O_NOCTTY)
+            except OSError:
+                return fail("Terminal de OCI", "terminal interactiva no disponible", "Repite Verificar desde una terminal.",
+                            state="interaction_required", context=context)
+            os.close(fd)
+            ui.show(name, ["OCI consultará el namespace de DEFAULT. Si la clave está cifrada, OCI pedirá su frase en la terminal."])
+        # OCI uses /dev/tty for getpass. With no controlling terminal and closed
+        # stdin the native command reports the prompt without accepting a phrase.
+        code, output, reason = cloud_probe(list(provider["verify"]), run=run, cwd=root,
+                                           timeout=120 if interactive else 20, detach=not interactive)
+        if code:
+            required = not interactive and reason.startswith("se requiere el prompt nativo")
+            action = "Usa Verificar en la TUI para responder a OCI." if required else "Revisa la clave API registrada y la región."
+            return fail("Consulta OCI del namespace", reason, action,
+                        state="interaction_required" if required else "unconfirmed", context=context)
+        try:
+            namespace = json.loads(output)["data"]
+        except (ValueError, TypeError, KeyError):
+            namespace = None
+        if not isinstance(namespace, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", namespace):
+            return fail("Consulta OCI del namespace", "respuesta sin namespace confirmado",
+                        "Comprueba la salida de la CLI para DEFAULT.", context=context)
+        return report("verified", [*context, "Namespace confirmado por OCI: " + namespace,
+                                   "El acceso a otros recursos se verifica con su compartimento, región e identificador."])
+
+    context = ["Acceso a proyecto o recurso sin evaluar. Elige un destino para una lectura nativa."]
+    _, output, reason = cloud_probe(list(GCLOUD_ACCOUNT), run=run, cwd=root)
+    account = gcloud_account(output) if not reason else None
+    if not account:
+        return fail("Cuenta activa de gcloud", reason or "sin identidad confirmada", "Revisa gcloud auth list.", context=context)
+    context.insert(0, "Cuenta activa de gcloud: " + account)
+    _, output, reason = cloud_probe(["gcloud", "config", "list", "--format=json"], run=run, cwd=root)
+    try:
+        auth = json.loads(output).get("auth", {}) if not reason else None
+    except (ValueError, AttributeError):
+        auth = None
+    unverified = {"access_token_file", "credential_file_override", "impersonate_service_account"}
+    if not isinstance(auth, dict) or unverified.intersection(auth):
+        return fail("Configuración de gcloud", reason or "respuesta no reconocida o credencial sobrescrita",
+                    "Revisa la configuración nativa de la cuenta elegida.", context=context)
+    _, token, reason = cloud_probe(["gcloud", "auth", "print-access-token", "--account", account], run=run, cwd=root)
+    if reason or not token.strip():
+        return fail("Token de gcloud", reason or "respuesta sin token", "Usa Reconectar si la cuenta necesita login.", context=context)
+    return report("token_available", [context[0], "Token disponible en gcloud (puede estar en caché).", context[1]])
+
+
+def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=None, observe=None,
+                  interactive=False, diagnose=None):
+    if name in CLOUD_VERIFY_SCOPE:
+        return verify_cloud_cli(name, provider, ui, root=root, run=run, interactive=interactive,
+                                observe=observe, diagnose=diagnose)
     run = run or (lambda args: probe(args, cwd=root))
     if name == "Cloudflare":
         result = verify_cloudflare_token(*read_cloudflare_token())
         ui.show(name, [cloudflare_verification(result)])
         return result[0]
-    if name == "AWS CLI v2":
-        arn = aws_identity(run(list(provider["verify"])))
-        ui.show(name, ["Identidad devuelta por STS: " + arn if arn else "STS no confirmó el acceso."])
-        return arn is not None
-    if name == "OCI CLI":
-        config = read_native_ini(Path.home() / ".oci/config")
-        ok = config.has_section("DEFAULT") and run(list(provider["verify"]))[0] == 0
-        ui.show(name, ["OCI confirmó acceso al namespace del tenancy de DEFAULT." if ok else
-                       "Acceso al namespace de DEFAULT sin confirmar."])
-        return ok
-    if name == "Google Cloud CLI":
-        account = gcloud_account(run)
-        # gcloud configuration can override the credential even with an explicit account.
-        code, output = run(["gcloud", "config", "list", "--format=json"]) if account else (1, "")
-        try:
-            auth = json.loads(output).get("auth", {}) if code == 0 else None
-        except (ValueError, AttributeError):
-            auth = None
-        unverified = {"access_token_file", "credential_file_override", "impersonate_service_account"}
-        # Capture and discard the native token. An access token may already be cached.
-        ok = isinstance(auth, dict) and not unverified.intersection(auth) and run(
-            ["gcloud", "auth", "print-access-token", "--account", account])[0] == 0
-        ui.show(name, ["Cuenta activa con token disponible: " + account if ok else
-                       "No se confirmó un token para la cuenta activa."])
-        return ok
     if name == "Netlify":
         code, output = run(list(provider["verify"]))
         try:
@@ -2144,6 +2426,8 @@ def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=
 
 
 def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
+    if name in CLOUD_VERIFY_SCOPE:
+        return disconnect_cloud_cli(name, ui, run, launch, root)
     run = run or (lambda args: probe(args, cwd=root))
     launch = launch or (lambda args: execute(args, cwd=root))
     if name == "Cloudflare":
@@ -2157,8 +2441,6 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
         path.unlink(missing_ok=True)
         ui.show(name, ["API token retirado."])
         return True
-    if name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI"}:
-        return disconnect_cloud_cli(name, ui, run, launch)
     if name == "Firebase":
         accounts = firebase_accounts(run)
         if not accounts:
@@ -2271,9 +2553,11 @@ def prepare_aws_install(ui):
 def install_cloud(key, name, ui):
     """Optional user-local installation. The currently installed tool wins."""
     if platform.system() != "Linux" or os.getuid() == 0:
+        ui.show(name, ["Prerrequisitos del instalador: usa Linux/WSL con un usuario sin privilegios."])
         return False
     target = provider_directory() / key
     if not owned_directory(target.parent, create=True, private=True):
+        ui.show(name, ["Destino de instalación: directorio privado no disponible. Revisa el prefijo gestionado."])
         return False
     fd = os.open(target.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
     try:
@@ -2310,7 +2594,13 @@ def _install_cloud(key, name, ui, target, lock):
         ready = prepare_aws_install(ui)
         if ready is not True:
             return ready
+    archive = GCLOUD_ARCHIVE.get(platform.machine()) if key == "gcloud" else None
+    if key == "gcloud" and archive is None:
+        ui.show(name, ["Arquitectura de instalación no admitida. Los archivos fijados requieren x86_64 o aarch64."])
+        return False
     owns_target = False
+    stage = "Preparación del destino privado"
+    reason = None
     try:
         if key != "gcloud":
             if retry:
@@ -2322,35 +2612,53 @@ def _install_cloud(key, name, ui, target, lock):
             folder = Path(tmp)
             env = {**installer_environment(Path.home()), "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
             # Keep the lock with the installer if the TUI dies while it runs.
-            run_options = {"cwd": folder, "env": env, "check": True, "pass_fds": (lock,)}
+            run_options = {"cwd": folder, "env": env, "check": True, "pass_fds": (lock,),
+                           "capture_output": True, "text": True, "errors": "replace"}
             candidate = target
             if key == "aws":
+                stage = "Descarga del instalador AWS"
                 source = folder / "install.sh"
                 download("https://awscli.amazonaws.com/v2/install.sh", source)
                 # AWS verifies the signed CLI bundle with its embedded signing key.
                 env.update(XDG_DATA_HOME=str(target), XDG_BIN_HOME=str(target / "bin"))
                 command = ["bash", str(source)]
+                stage = "Instalador oficial AWS"
             elif key == "oci":
+                stage = "Preparación del venv OCI"
                 subprocess.run([sys.executable, "-m", "venv", str(target)], **run_options)
                 command = [str(target / "bin/python"), "-m", "pip", "install", "oci-cli==3.97.1"]
+                stage = "Instalación del paquete OCI"
             else:
-                arch, digest = GCLOUD_ARCHIVE[platform.machine()]
+                arch, digest = archive
                 source = folder / "gcloud.tar.gz"
                 url = ("https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/"
-                       f"google-cloud-cli-594.0.1-linux-{arch}.tar.gz")
+                       f"google-cloud-cli-{GCLOUD_VERSION}-linux-{arch}.tar.gz")
+                stage = "Descarga del archivo de gcloud"
                 download(url, source)
+                stage = "Integridad SHA-256 de gcloud"
+                checksum = hashlib.sha256()
                 with source.open("rb") as stream:
-                    if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
-                        raise ValueError("CLOUD_ARCHIVE_DIGEST_MISMATCH")
+                    for block in iter(lambda: stream.read(1024 * 1024), b""):
+                        checksum.update(block)
+                if checksum.hexdigest() != digest:
+                    reason = "el archivo no coincide con el digest fijado"
+                    raise ValueError
                 candidate = folder / "google-cloud-sdk"
                 command = ["tar", "-xzf", str(source), "-C", str(folder)]
+                stage = "Extracción del archivo de gcloud"
             subprocess.run(command, **run_options)
             tool = key
+            stage = "Comprobación de versión"
             version = subprocess.run([str(candidate / "bin" / tool), "--version"],
                                      env=installer_environment(folder), check=True, capture_output=True, text=True,
-                                     pass_fds=(lock,), timeout=45)
+                                     pass_fds=(lock,), timeout=45, errors="replace")
             if key == "aws" and not (version.stdout or version.stderr).startswith("aws-cli/2."):
-                raise ValueError("AWS_CLI_V2_REQUIRED")
+                reason = "se requiere AWS CLI v2"
+                raise ValueError
+            if key == "gcloud" and version.stdout.splitlines()[:1] != [f"Google Cloud SDK {GCLOUD_VERSION}"]:
+                reason = "el binario no informó la versión fijada de gcloud"
+                raise ValueError
+            stage = "Publicación del binario verificado"
             if key == "gcloud":
                 if os.path.lexists(target):
                     raise FileExistsError(target)
@@ -2362,10 +2670,14 @@ def _install_cloud(key, name, ui, target, lock):
                     (binaries / tool).symlink_to("../bin/oci")
                 marker.unlink()
         return True
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError, KeyboardInterrupt):
+    except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
         if owns_target and owned_directory(target, private=True):
             shutil.rmtree(target)
-        raise
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        ui.show(name, [f"{stage}: {reason or subprocess_failure(exc)}.",
+                       "Revisa el requisito de esa etapa y vuelve a Configurar para reintentar."])
+        return False
 
 
 def download(url, dest):
@@ -2419,6 +2731,7 @@ def prepare_native_tool(name, provider, ui, *, run, launch, which, status=None):
 
 
 def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None, edit=False, reconnect=None):
+    native_run, native_launch = run, launch
     if run is None:
         run = lambda args: probe(args, cwd=root)
     if launch is None:
@@ -2429,21 +2742,28 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
     if name == "Cloudflare":
         return configure_cloudflare(ui, reconnect=edit)
     if name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Netlify"}:
-        if not edit and native_verify(name, provider, ui, root=root, run=run):
+        if not edit and native_verify(name, provider, ui, root=root, run=native_run):
             return True
         if name == "OCI CLI":
-            ok = configure_oci(provider, ui, launch, edit=edit)
+            ok = configure_oci(provider, ui, native_launch, edit=edit, cwd=root)
             if ok is None:
                 ui.show(name, ["Configuración candidata sin confirmar. Se conserva DEFAULT existente."])
             return bool(ok)
         if name == "AWS CLI v2":
-            if not configure_aws(ui, launch):
+            return configure_aws(ui, native_launch, cwd=root)
+        if name == "Google Cloud CLI":
+            if not ui.confirm("Reconectar " + name if edit else "Configurar " + name, [
+                    "Autentica la cuenta dedicada. Si WSL no abre el navegador, abre la URL en un navegador de confianza."]):
+                return None
+            if not cloud_launch(list(provider["login"]), ui, name, "Login de gcloud", "Revisa la autorización en el navegador.",
+                                cwd=root, launch=native_launch):
                 return False
+            return native_verify(name, provider, ui, root=root, run=native_run)
         else:
             if not ui.confirm("Reconectar " + name if edit else "Configurar " + name,
                               ["Completa la autenticación nativa con la cuenta dedicada."]):
                 return None
-            login = [*provider["login"], "--new"] if name == "Netlify" and edit else list(provider["login"])
+            login = [*provider["login"], "--new"] if edit else list(provider["login"])
             if launch(login):
                 ui.show(name, ["La configuración nativa quedó sin confirmar."])
                 return False

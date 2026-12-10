@@ -221,7 +221,7 @@ def new_service_directory(root):
 
 def prepare_initial_jobs(state):
     """Resume only a recorded first creation, before publishing the unit."""
-    from .core import Jobs
+    from .core import Jobs, verify_jobs_schema
     import sqlite3
 
     marker = state / ".jobs-initializing"
@@ -252,6 +252,7 @@ def prepare_initial_jobs(state):
                 for table in tables & {"jobs", "job_events", "artifacts"}:
                     if conn.execute("SELECT 1 FROM " + table + " LIMIT 1").fetchone():
                         raise RuntimeError("Historical jobs preserved")
+                verify_jobs_schema(conn, initializing=True)
         Jobs(state, verify_on_create=True)
         marker.unlink()
     else:

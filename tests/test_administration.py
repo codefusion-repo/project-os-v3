@@ -2080,7 +2080,7 @@ class IntegrationDiscovery(unittest.TestCase):
             ("AWS CLI v2", {"AWS_ACCESS_KEY_ID": "sentinel"}, {"AWS_PROFILE": "default"},
              (0, '{"Arn":"arn:aws:iam::123456789012:user/private-account"}')),
             ("OCI CLI", {"OCI_CLI_AUTH": "sentinel"}, {"OCI_CLI_AUTH": "api_key", "OCI_CLI_PROFILE": "DEFAULT"},
-             (0, "private-account")),
+             (0, '{"data":"private-account"}')),
         )
         for name, overrides, required, response in cases:
             with self.subTest(name=name), contextlib.redirect_stdout(io.StringIO()) as out:
@@ -2094,7 +2094,8 @@ class IntegrationDiscovery(unittest.TestCase):
                         self.assertNotIn(key, env)
                     return response
                 with (patch.dict(os.environ, overrides), patch.object(setup, "probe", side_effect=fake_probe),
-                      patch.object(setup, "read_native_ini", return_value=Mock(has_section=lambda _: True))):
+                      patch.object(setup, "read_native_ini", return_value=
+                                   setup.parse_native_ini(b"[DEFAULT]\nregion = fixture\n"))):
                     self.assertEqual(setup.integration_verify(ROOT, name), 0)
                 self.assertEqual(calls[0][0], list(setup.NATIVE[name]["verify"]))
                 self.assertNotIn("private-account", out.getvalue())
@@ -2105,8 +2106,10 @@ class IntegrationDiscovery(unittest.TestCase):
             self.assertEqual(setup.integration_verify(ROOT, "Google Drive"), 0)
             self.assertEqual(probe.call_args.args[0][-3:], ["-m", "project_os_bridge.drive_setup", "verify"])
             self.assertNotIn("private-account", out.getvalue())
-        with (patch.object(setup, "gcloud_account", return_value="private@example.invalid"),
-              patch.object(setup, "probe", side_effect=[(0, '{"auth":{}}'), (1, "")]),
-              contextlib.redirect_stdout(io.StringIO()) as out):
-            self.assertEqual(setup.integration_verify(ROOT, "Google Cloud CLI"), 1)
-            self.assertEqual(json.loads(out.getvalue())["state"], "unconfirmed")
+        for token, state in (("", "unconfirmed"), ("private-token", "token_available")):
+            with (patch.object(setup, "probe", side_effect=[(0, "private@example.invalid"), (0, '{"auth":{}}'), (0, token)]),
+                  contextlib.redirect_stdout(io.StringIO()) as out):
+                self.assertEqual(setup.integration_verify(ROOT, "Google Cloud CLI"), int(not token))
+                self.assertEqual(json.loads(out.getvalue())["state"], state)
+                self.assertEqual(json.loads(out.getvalue())["scope"], "cli_account_token_only")
+                self.assertNotIn("private-", out.getvalue())

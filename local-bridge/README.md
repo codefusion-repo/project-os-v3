@@ -46,7 +46,7 @@ Al generar prompts, el selector con Bridge usa el mismo receipt y los objetos Gi
 
 El Job se ejecuta fuera de la petición MCP y usa el cwd observado y las herramientas nativas. Un coordinador admite hasta 32 Jobs activos o pendientes y reserva hasta siete slots en la misma cola SQLite. Despacha por orden de admisión entre los Jobs elegibles. El cwd canónico excluye alias y rutas iguales, padres o hijas de un Job activo. Worktrees separados pueden avanzar en paralelo. El operador y los agentes coordinan las refs Git y los recursos externos compartidos.
 
-Al abrir una cola histórica para escritura, el Bridge verifica el esquema v1, incluida la colación binaria de la clave idempotente. Una incompatibilidad bloquea el arranque, la reconexión y el mantenimiento del runtime antes de admitir trabajo. La base y el historial se conservan para recuperación.
+Al abrir una cola histórica para escritura, el Bridge verifica el esquema v1, incluida la colación binaria de la clave idempotente y el conjunto exacto de índices únicos de `jobs`. Los índices auxiliares no únicos son compatibles. Una incompatibilidad bloquea el arranque, la reconexión y el mantenimiento del runtime antes de admitir trabajo. La base y el historial se conservan para recuperación.
 
 Para inicializar un destino conocido y todavía inexistente, indica su ruta absoluta como cwd y envía el booleano opcional `create_cwd: true`. El padre debe existir y el destino debe quedar fuera de un checkout existente. Bridge resuelve los alias del padre, reserva el destino canónico y crea únicamente ese directorio al despachar, antes de soltar el comando. El comando empieza en el directorio creado.
 

@@ -873,6 +873,26 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(db.read_bytes(), before)
         self.assertEqual((marker.stat().st_ino, marker.read_bytes()), grant)
 
+    def test_linked_queue_rejects_extra_unique_index_but_allows_nonunique_auxiliary(self):
+        service = self.service
+        jobs = Jobs(service.state)
+        with jobs.transaction() as conn:
+            conn.execute("CREATE INDEX jobs_auxiliary ON jobs(principal, request_key COLLATE NOCASE)")
+        Jobs(service.state).submit("operator", ["true"], str(self.kit), "Historical")
+        with jobs.transaction() as conn:
+            conn.execute("CREATE UNIQUE INDEX jobs_incompatible ON jobs(principal, request_key COLLATE NOCASE)")
+        before = jobs.db.read_bytes()
+        marker = service.state / m.FLAGS[0]
+        grant = marker.stat().st_ino, marker.read_bytes()
+        with self.reconnect_fixture(active="inactive") as (operate, _):
+            self.assertEqual(admin.reconnect(self.root, service, OLD),
+                             {"state": "deferred", "reason": "jobs_or_cleanup_unconfirmed"})
+            operate.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "Incompatible jobs indexes"):
+            Jobs(service.state).submit("operator", ["true"], str(self.kit), "historical")
+        self.assertEqual(jobs.db.read_bytes(), before)
+        self.assertEqual((marker.stat().st_ino, marker.read_bytes()), grant)
+
     def test_first_service_prepares_jobs_before_publishing_unit(self):
         from project_os_bridge import service_setup
 

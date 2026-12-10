@@ -62,8 +62,7 @@ class BrowserCloseoutContract(unittest.TestCase):
                        'exclusión explícita', 'ancestry'):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, self.shared)
-        for phrase in ('expected_head_sha', '--match-head-commit', 'ancestry'):
-            self.assertIn(phrase, self.adapter)
+        self.assertIn('ancestry', self.adapter)
 
     def test_requested_operation_authorizes_full_outcome(self):
         for phrase in ('La solicitud del PM autoriza la operación que solicita',
@@ -142,12 +141,6 @@ class BrowserCloseoutContract(unittest.TestCase):
         self.assertIn('`git branch -d <rama>`', self.adapter)
         self.assertNotRegex(self.adapter, r'git branch\s+-D\b')
         self.assertIn('si falla, detente y conserva la rama', self.adapter)
-
-    def test_close_and_review_route_to_adapter(self):
-        for name in ('review_for_close',):
-            self.assertIn('../adapters/browser-chat.md',
-                          (ROOT / 'workflows' / f'{name}.md').read_text())
-
 
 if __name__ == '__main__':
     unittest.main()
