@@ -18,7 +18,9 @@ jobs:
       - name: Test selector with required terminal dependency
         run: |
           python3 -m venv /tmp/project-os-ci-venv
-          /tmp/project-os-ci-venv/bin/python -m pip install 'prompt_toolkit==3.0.53'
+          env -i PATH="$PATH" HOME=/tmp/project-os-ci-venv PIP_CONFIG_FILE=/dev/null \
+            /tmp/project-os-ci-venv/bin/python -I -m pip --isolated --no-input --disable-pip-version-check \
+            install --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r tools/requirements-ui.lock
           /tmp/project-os-ci-venv/bin/python -m unittest discover -s tests -v
 
   probe:

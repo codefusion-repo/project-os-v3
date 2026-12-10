@@ -19,7 +19,7 @@ El canal de publicación requiere una CLI que admita `--env-file`. El selector p
 
 ## Netlify mediante Infisical
 
-Para instalaciones con una referencia PAT existente, **Integraciones → Netlify → PAT en Infisical** permite verificar el PAT a pedido, reconectar la Machine Identity y retirar la referencia local. Universal Auth recupera el PAT asociado a esa referencia privada. Tras retirarla, el menú desaparece y el prefijo de instalación deja de operar. Configurar usa OAuth nativo con almacenamiento de archivo. En un WSL sin keychain usa `NETLIFY_USE_LEGACY_AUTH_STORAGE=1` al invocar la CLI para elegir el mismo almacén que la TUI.
+Para instalaciones con una referencia PAT existente, **Integraciones → Netlify → PAT en Infisical** permite verificar el PAT a pedido, reconectar la Machine Identity y retirar la referencia local. Universal Auth recupera el PAT asociado a esa referencia privada después de confirmar que Netlify y su intérprete proceden del prefijo gestionado o del sistema. El proceso recibe un entorno restringido. Tras retirarla, el menú desaparece y el prefijo de instalación deja de operar. Configurar usa OAuth nativo con almacenamiento de archivo. En un WSL sin keychain usa `NETLIFY_USE_LEGACY_AUTH_STORAGE=1` al invocar la CLI para elegir el mismo almacén que la TUI.
 
 Desde Bash o un Job de Bridge en una carpeta autorizada:
 
@@ -61,7 +61,7 @@ project-os-v3 cloudflare deploy --config=publish.json --no-bundle
 
 Elige `versions upload` para cargar una versión sin activarla. `deploy` también la activa y aplica la configuración de despliegue. El comando admite las opciones largas `--env`, `--dry-run`, `--outdir`, `--outfile`, `--message` y `--tag` una vez cada una después del comando. Define la entrada y los assets en el JSON. La configuración admite JSON estricto sin claves duplicadas. Excluye `build.command`, Containers, Sites y Pages del nivel superior y de las secciones `env`. Si usas Cap'n Proto, apunta a un esquema compilado con `unsafe.capnp.compiled_schema`.
 
-El comando comprueba la configuración explícita antes de leer el API token y vuelve a comparar sus bytes antes de lanzar Wrangler. Mantén la configuración y los artefactos estables hasta terminar el comando. La comparación reduce sustituciones accidentales y asume que el proyecto y los procesos del mismo usuario WSL son confiables. Wrangler conserva los prompts nativos y todavía inspecciona el formato del Worker, los módulos, los sourcemaps y los assets durante la publicación. La comprobación de versión acota la semántica validada de configuración explícita, `--no-bundle` y `--env-file=/dev/null` a 4.171.0.
+El comando comprueba la configuración explícita y resuelve Wrangler y su intérprete desde el prefijo gestionado o el sistema antes de leer el API token. Vuelve a comparar los bytes de la configuración antes de lanzar Wrangler con un entorno restringido. Mantén la configuración y los artefactos estables hasta terminar el comando. La comparación reduce sustituciones accidentales y asume que el proyecto y los procesos del mismo usuario WSL son confiables. Wrangler conserva los prompts nativos y todavía inspecciona el formato del Worker, los módulos, los sourcemaps y los assets durante la publicación. La comprobación de versión acota la semántica validada de configuración explícita, `--no-bundle` y `--env-file=/dev/null` a 4.171.0.
 
 ## Evidencia, fallos y costos
 

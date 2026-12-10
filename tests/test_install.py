@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def wheel(directory):
+def wheel(directory, *, alternative=False):
     # Controlled test wheel: validates installer isolation and launcher wiring without network.
     files = {
         'prompt_toolkit/__init__.py': b'def prompt(*a, **k): return input(a[0])\n',
@@ -22,6 +22,8 @@ def wheel(directory):
         'prompt_toolkit-3.0.53.dist-info/METADATA': b'Metadata-Version: 2.1\nName: prompt_toolkit\nVersion: 3.0.53\n',
         'prompt_toolkit-3.0.53.dist-info/WHEEL': b'Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n',
     }
+    if alternative:
+        files['prompt_toolkit/__init__.py'] += b'# different wheel, same version\n'
     record = io.StringIO(newline='')
     writer = csv.writer(record)
     for name, data in files.items():
@@ -33,6 +35,7 @@ def wheel(directory):
     with zipfile.ZipFile(name, 'w') as archive:
         for path, data in files.items():
             archive.writestr(path, data)
+    return name
 
 
 ORIGIN = "https://github.com/codefusion-repo/project-os-v3.git"
@@ -53,10 +56,17 @@ class Installer(unittest.TestCase):
         self.bootstrap = self.home / "bootstrap.sh"
         self.transport = self.home / "fixture-transport"
         self.transport.mkdir()
+        self.wheels = self.home / "wheels"
+        self.wheels.mkdir()
+        self.ui_wheel = wheel(self.wheels)
+        self.approved_wheel = self.ui_wheel.read_bytes()
         self.bootstrap.write_text((ROOT / "install.sh").read_text().replace(
-            "        git -c core.hooksPath", f'        "{self.transport / "git"}" -c core.hooksPath'))
+            "        git -c core.hooksPath", f'        "{self.transport / "git"}" -c core.hooksPath').replace(
+            "--index-url https://pypi.org/simple", f'--no-index --find-links "{self.wheels}"'))
         shutil.copy2(self.bootstrap, self.staging / "install.sh")
         shutil.copytree(ROOT / "tools", self.staging / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+        (self.staging / "tools/requirements-ui.lock").write_text(
+            f"prompt-toolkit==3.0.53 --hash=sha256:{hashlib.sha256(self.approved_wheel).hexdigest()}\n")
         shutil.copytree(ROOT / "local-bridge/src", self.staging / "local-bridge/src",
                         ignore=shutil.ignore_patterns("__pycache__"))
         for name in ("PROJECT_OS.md", "workflows", "templates", "skills", "adapters"):
@@ -114,9 +124,6 @@ def canonical_json(endpoint):
         self.commit(self.staging, "initial")
         subprocess.run(["/usr/bin/git", "clone", "-q", "--bare", self.staging, self.remote], check=True)
         self.sha = self.git(self.staging, "rev-parse", "HEAD")
-        self.wheels = self.home / "wheels"
-        self.wheels.mkdir()
-        wheel(self.wheels)
         transport = self.transport / "git"
         self.cut = self.home / "cut-after-ref"
         transport.write_text("#!/usr/bin/python3\nimport os, signal, subprocess, sys\nfrom pathlib import Path\n"
@@ -132,7 +139,7 @@ def canonical_json(endpoint):
                              "    os.execv('/usr/bin/git', ['/usr/bin/git', *args])\n")
         transport.chmod(0o700)
         self.env = {"HOME": str(self.home), "PATH": str(self.transport) + ":/usr/bin:/bin",
-                    "PIP_NO_INDEX": "1", "PIP_FIND_LINKS": self.wheels.as_uri(), "PYTHONDONTWRITEBYTECODE": "1"}
+                    "PYTHONDONTWRITEBYTECODE": "1"}
         self.launcher = self.home / ".local/bin/project-os-v3"
 
     def git(self, root, *args):
@@ -328,15 +335,24 @@ def canonical_json(endpoint):
         self.assertTrue(self.launcher.is_symlink())
 
     def test_retry_failed_dependency_from_either_entry_point(self):
+        alternate = self.home / "alternative-wheels"
+        alternate.mkdir()
+        self.env["PIP_FIND_LINKS"] = alternate.as_uri()
+        self.env["PIP_REQUIRE_HASHES"] = "false"
+        self.env["PIP_CONFIG_FILE"] = str(self.home / "pip.conf")
+        Path(self.env["PIP_CONFIG_FILE"]).write_text(f"[global]\nfind-links = {alternate.as_uri()}\n")
         for external in (True, False):
             with self.subTest(external=external):
-                self.env["PIP_FIND_LINKS"] = str(self.home / "missing")
+                wheel(self.wheels, alternative=True)
+                # The exact approved bytes are available only from an inherited override.
+                (alternate / self.ui_wheel.name).write_bytes(self.approved_wheel)
                 initial = self.install(self.sha)
                 self.assertNotEqual(initial.returncode, 0)
+                self.assertIn("DO NOT MATCH THE HASHES", initial.stderr)
                 self.assertIn("dependencia requerida", initial.stderr)
                 self.assertFalse(self.launcher.exists())
                 self.assertTrue((self.kit / ".git/project-os-ui-pending").is_file())
-                self.env["PIP_FIND_LINKS"] = self.wheels.as_uri()
+                self.ui_wheel.write_bytes(self.approved_wheel)
                 result = self.install(self.sha, source=None if external else self.kit / "install.sh")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertFalse((self.kit / ".git/project-os-ui-pending").exists())

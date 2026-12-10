@@ -24,6 +24,12 @@ class CloudflareSetup(unittest.TestCase):
         self.ui.confirm.return_value = True
         self.config = self.home / "publish.json"
         self.config.write_text('{"main":"dist/index.js"}')
+        managed = setup.provider_directory()
+        self.assertTrue(setup.owned_directory(managed, create=True, private=True))
+        self.wrangler = managed / "npm/bin/wrangler"
+        self.wrangler.parent.mkdir(parents=True)
+        self.wrangler.write_text("#!/bin/sh\n")
+        self.wrangler.chmod(0o700)
 
     def test_token_rotation_keeps_previous_on_failure_and_disconnect_leaves_oauth_alone(self):
         session = self.home / ".config/.wrangler/config/default.toml"
@@ -69,20 +75,35 @@ class CloudflareSetup(unittest.TestCase):
             self.assertEqual(options["env"]["WRANGLER_WRITE_LOGS"], "false")
             return subprocess.CompletedProcess(args, 0)
 
-        with (patch.dict(os.environ, {"CF_API_TOKEN": "ambient-fixture"}),
-              patch.object(setup.shutil, "which", return_value="/fixture/bin/wrangler"),
+        with (patch.dict(os.environ, {"CF_API_TOKEN": "ambient-fixture", "PATH": str(self.home)}),
               patch.object(setup.subprocess, "run", side_effect=wrangler) as run,
               patch.object(setup, "read_cloudflare_token", return_value=(TOKEN, None))):
             self.assertEqual(setup.cloudflare_command(["deploy", f"--config={self.config}", "--no-bundle"]), 0)
+            self.assertEqual(os.environ["PATH"], str(self.home))
         self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            self.assertEqual(call.args[0][0], str(self.wrangler))
+            self.assertNotIn(str(self.home), call.kwargs["env"]["PATH"].split(os.pathsep))
+
+    def test_unverified_wrangler_never_receives_the_token(self):
+        workspace = self.home / "project"
+        workspace.mkdir()
+        executable = workspace / "wrangler"
+        self.wrangler.rename(executable)
+        self.wrangler.symlink_to(executable)
+        with (patch.dict(os.environ, {"PATH": str(workspace)}),
+              patch.object(setup, "read_cloudflare_token", return_value=(TOKEN, None)) as token,
+              patch.object(setup.subprocess, "run") as run):
+            self.assertEqual(setup.cloudflare_command(["deploy", f"--config={self.config}", "--no-bundle"]), 1)
+        token.assert_not_called()
+        run.assert_not_called()
 
     def test_missing_token_never_launches_operation_or_falls_back_to_oauth(self):
-        with (patch.object(setup.shutil, "which", return_value="/fixture/bin/wrangler"),
-              patch.object(setup.subprocess, "run", return_value=subprocess.CompletedProcess(
+        with (patch.object(setup.subprocess, "run", return_value=subprocess.CompletedProcess(
                   [], 0, "  --env-file   load path")) as run):
             self.assertEqual(setup.cloudflare_command(["versions", "list"]), 1)
         self.assertEqual(run.call_count, 1)
-        self.assertEqual(run.call_args.args[0], ["/fixture/bin/wrangler", "--help"])
+        self.assertEqual(run.call_args.args[0], [str(self.wrangler), "--help"])
 
     def test_publication_refuses_build_override_duplicate_keys_and_other_execution_routes(self):
         args = ["versions", "upload", "--no-bundle", f"--config={self.config}"]
@@ -108,8 +129,7 @@ class CloudflareSetup(unittest.TestCase):
             self.config.write_text('{"main":"changed.js"}')
             return subprocess.CompletedProcess([], 0, "4.171.0")
 
-        with (patch.object(setup.shutil, "which", return_value="/fixture/bin/wrangler"),
-              patch.object(setup, "read_cloudflare_token", return_value=(TOKEN, None)) as token,
+        with (patch.object(setup, "read_cloudflare_token", return_value=(TOKEN, None)) as token,
               patch.object(setup.subprocess, "run", return_value=subprocess.CompletedProcess(
                   [], 0, "4.170.0")) as run):
             self.assertEqual(setup.cloudflare_command(args), 1)

@@ -218,6 +218,7 @@ def check_unit(root, python, call=subprocess.run, *, fenced=False, pending_reloa
             or fields["ActiveState"] != "inactive" or fields["UnitFileState"] not in ("linked", "disabled")
             or fields["Job"] not in ("", "0") or fields["MainPID"] != "0" or fields["ControlPID"] != "0"):
         raise RuntimeError("Exact unit must be stopped, linked, disabled and quiescent")
+    return fields
 
 
 def write_unit(root, python, *, fenced):
@@ -787,25 +788,53 @@ def initial_install(kit, sha, wheel, guard, fd, run=None):
         run = build_runner()
     venv = kit / "local-bridge" / ".venv"
     active = guard / ACTIVE
-    if (os.path.lexists(active) or os.path.lexists(venv.parent / BACKUP)
-            or any(venv.parent.glob(ARCHIVE_PREFIX + "*"))):
-        raise RuntimeError("Unresolved maintenance or retained backup")
+    if os.path.lexists(venv.parent / BACKUP) or any(venv.parent.glob(ARCHIVE_PREFIX + "*")):
+        raise RuntimeError("Retained maintenance backup")
+    if os.path.lexists(active):
+        tx = private_json(active, 16384)
+        verify_transaction(tx, venv, sha)
+        if (tx["prior"] is not None or tx["wheel"] != wheel or tx["candidate_identity"] is not None
+                or tx["phase"] not in ("prepared", "writing")):
+            raise ValueError("Retry must match the original initial installation")
+        no_rollback_mounts(venv)
+        if os.path.lexists(venv):
+            directory(venv)
+            try:
+                observed = private_json(venv / RECEIPT, 1024)
+            except (FileNotFoundError, ValueError):
+                # The build may have stopped before publishing a complete receipt.
+                move(venv, guard / ("candidate-" + uuid.uuid4().hex))
+            else:
+                if observed != {"sha": sha, "wheel_sha256": wheel}:
+                    raise ValueError("Existing bridge receipt preserved")
+        # Confirm prior renames even if their fsync was interrupted.
+        sync_directory(venv.parent)
+        sync_directory(guard)
+    else:
+        tx = None
     if os.path.lexists(venv):
         observed = identity(venv)["receipt"]
         if (observed is None or observed["sha"] != sha
                 or (wheel is not None and observed["wheel_sha256"] != wheel)):
             raise ValueError("Existing bridge environment preserved.")
+        if tx is not None:
+            sync_directory(venv)
+            finish(active, tx)
         print("BRIDGE INSTALL ALREADY VERIFIED; existing runtime preserved.", flush=True)
         return
-    tx = new_transaction(venv, sha, wheel)
-    save_json(active, tx)
+    if tx is None:
+        tx = new_transaction(venv, sha, wheel)
+        save_json(active, tx)
     try:
         run(kit, sha, wheel, active, tx, (fd,))
     except Exception as exc:
         raise InstallFailure("installer_launch", exc) from None
+    no_writers(tx)
     observed = identity(venv)["receipt"]
     if observed is None or observed["sha"] != sha or (wheel is not None and observed["wheel_sha256"] != wheel):
         raise ValueError("Installation receipt mismatch")
+    sync_directory(venv)
+    sync_directory(venv.parent)
     finish(active, tx)
     print("BRIDGE INSTALL PASS; TUI available; no service started.", flush=True)
 
@@ -919,16 +948,49 @@ def local_restore(kit, guard, bound_python, root, request_id):
     record = private_json(root / "service/maintenance/active.json", 16384)
     req = record["request"]
     if (record["state"] != "LOCAL_RECOVERY_REQUIRED" or OPT_INS[0] not in record["flags"]
-            or req["action"] != "update" or req["id"] != request_id
+            or req["id"] != request_id
             or req["expected_sha"] != record["previous"]["sha"]):
         raise PermissionError("Unexpected local recovery request")
+    venv = kit / "local-bridge/.venv"
+    backup, active = venv.parent / BACKUP, guard / ACTIVE
+    if req["action"] == "rollback":
+        head = req["expected_sha"]
+        bound, _ = distribution_refs(kit, head)
+        if bound != head or git(kit, "rev-parse", "HEAD") != head:
+            raise PermissionError("Unverified rollback checkout")
+        require_production_revision(kit, req["target_sha"])
+        interrupted = os.path.lexists(active)
+        if interrupted:
+            directory(backup)
+            tx = private_json(active, 16384)
+            verify_transaction(tx, venv, head, root)
+            if tx["phase"] != "restoring" or os.path.lexists(backup / "previous"):
+                raise RuntimeError("Rollback has not physically restored its target")
+            no_rollback_mounts(venv, backup)
+            validate_prior(tx["prior"], venv, venv, bound_python)
+        else:
+            tx = validate_completed(venv, backup, head, bound_python, root)
+            if tx["phase"] != "restored":
+                raise RuntimeError("Rollback has not physically restored its target")
+        restored = {"sha": req["target_sha"], "wheel_sha256": req["wheel_sha256"]}
+        if tx["wheel"] != record["previous"]["wheel_sha256"] or tx["prior"]["reviewed"] != restored:
+            raise ValueError("Exact rollback target is unconfirmed")
+        if interrupted:
+            restore(venv, backup, active, head, bound_python, root)
+        unit = root / "service" / UNIT
+        fenced = unit.read_text(encoding="utf-8") == fenced_unit_text(root, bound_python)
+        if check_unit(root, bound_python, fenced=fenced, pending_reload=True)["NeedDaemonReload"] == "yes":
+            reload_unit(root, bound_python, fenced)
+        if fenced:
+            release_unit(root, bound_python)
+        return
+    if req["action"] != "update":
+        raise PermissionError("Unexpected local recovery action")
     bound, _ = distribution_refs(kit, req["target_sha"])
     if (git(kit, "rev-parse", "HEAD") not in (bound, req["target_sha"])
             or req["expected_sha"] not in git(kit, "rev-list", "--first-parent", bound).splitlines()):
         raise PermissionError("Unverified recovery checkout")
     require_production_revision(kit, req["expected_sha"])
-    venv = kit / "local-bridge/.venv"
-    backup, active = venv.parent / BACKUP, guard / ACTIVE
     no_rollback_mounts(venv, backup)
     fence_unit(root, bound_python)
     if os.path.lexists(active) or os.path.lexists(backup):
@@ -947,6 +1009,7 @@ def local_restore(kit, guard, bound_python, root, request_id):
             validate_completed(venv, backup, tx["sha"], bound_python, root)
     prior_identity(venv, bound_python, req["expected_sha"], record["previous"]["wheel_sha256"])
     sync_directory(venv.parent)
+    release_unit(root, bound_python)
 
 
 def main():
@@ -1026,7 +1089,6 @@ def main():
                     if any((args.expected_wheel, args.previous_sha, args.previous_wheel)):
                         raise ValueError("Recovery uses the recorded request")
                     local_restore(kit, guard, args.bound_python, args.root, args.maintenance_request)
-                    release_unit(args.root, args.bound_python)
                 elif args.action == "upgrade":
                     if not DIGEST.fullmatch(args.expected_wheel or ""):
                         raise ValueError("Expected CI wheel SHA-256 required")

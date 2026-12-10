@@ -811,12 +811,36 @@ class MaintenanceTests(unittest.TestCase):
                 self.assertEqual([entry.args[1] for entry in operate.call_args_list], ["stop"])
                 self.assertFalse(self.service.enabled())
 
-    def test_reconnect_starts_the_never_linked_instance_without_a_job_database(self):
+    def test_reconnect_does_not_create_a_missing_job_database(self):
         m.revoke_browser(self.root)
         with self.reconnect_fixture(active="inactive", linked=False) as (operate, _):
-            self.assertEqual(admin.reconnect(self.root, self.service, OLD), {"state": "reconnected"})
-            self.assertEqual([entry.args[1] for entry in operate.call_args_list], ["link", "start"])
-        self.assertTrue(self.service.enabled())
+            self.assertEqual(admin.reconnect(self.root, self.service, OLD),
+                             {"state": "deferred", "reason": "jobs_or_cleanup_unconfirmed"})
+            operate.assert_not_called()
+        self.assertFalse(self.service.enabled())
+        self.assertFalse((self.service.state / "jobs.sqlite3").exists())
+
+    def test_orphan_cleanup_requires_the_existing_queue(self):
+        from project_os_bridge import workos_auth
+
+        state = self.service.state
+        verifier = SimpleNamespace(state_dir=state, subject="fixture")
+        artifacts = state / "artifacts"
+        artifacts.mkdir(mode=0o700)
+        blob = artifacts / ("a" * 64)
+        blob.touch(mode=0o600)
+        blob.write_bytes(b"preserved fixture artifact")
+        with (patch.object(workos_auth, "load_config", return_value=verifier),
+              patch.object(sys.stdin, "isatty", return_value=True),
+              patch("builtins.input", return_value="yes")):
+            self.admin_command("remove-orphan-artifacts", fails=True)
+            self.assertEqual(blob.read_bytes(), b"preserved fixture artifact")
+            self.assertFalse((state / "jobs.sqlite3").exists())
+            self.assertFalse((state / "logs").exists())
+            Jobs(state)
+            self.assertEqual(self.admin_command("remove-orphan-artifacts"), {"observed": True})
+        self.assertFalse(blob.exists())
+        Jobs(state, read_only=True).verify_schema()
 
     def test_reconnect_fence_requires_confirmed_explicit_withdrawal(self):
         Jobs(self.service.state)
@@ -1579,6 +1603,28 @@ class MaintenanceTests(unittest.TestCase):
             self.assertFalse(fresh.enabled())
             service.lifecycle.assert_called_once_with("stop")
             self.launch.assert_called_once()
+            self.kit.rename(self.kit.with_name("project-os-v3"))
+            self.kit = self.kit.with_name("project-os-v3")
+            (self.kit / ".git").mkdir(mode=0o700)
+            fresh = m.Maintenance(self.root, self.kit)
+            archive = fresh.store / ("oauth-" + ident + ".jsonl")
+            audit = archive.read_bytes()
+            with (patch.object(Path, "home", return_value=self.kit.parent),
+                  patch.object(m, "git", return_value=NEW),
+                  patch.object(fresh, "checkout", return_value=(NEW, "main")),
+                  patch.object(fresh, "coordinator") as coordinator,
+                  patch.object(fresh, "lifecycle") as verify_unit):
+                self.admin_command("update-recover", ident, service=fresh, fails=True)
+                m.revoke_browser(self.root)
+                recovered = self.admin_command("update-recover", ident, service=fresh)
+                self.assertEqual(self.admin_command("update-recover", ident, service=fresh), recovered)
+            coordinator.assert_called_once_with(NEW, "recover", "--maintenance-request", ident)
+            verify_unit.assert_called_once_with("status", active_states=("inactive",))
+            self.assertEqual(recovered["recovery"]["state"], "LOCAL_READY")
+            self.assertEqual(recovered["diagnostic"], result["diagnostic"])
+            self.assertTrue(recovered["archived"])
+            self.assertFalse(fresh.enabled())
+            self.assertEqual(archive.read_bytes(), audit)
 
         self.run_fixture(rollback=True, exercise=exercise)
 

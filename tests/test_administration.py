@@ -124,6 +124,12 @@ class Providers(unittest.TestCase):
     def test_netlify_infisical_reference_and_child_only_access(self):
         reference = {"project_id": "11111111-2222-3333-4444-555555555555", "environment": "dev"}
         with tempfile.TemporaryDirectory() as directory, patch.object(Path, "home", return_value=Path(directory)):
+            managed = setup.provider_directory()
+            netlify = managed / "npm/bin/netlify"
+            self.assertTrue(setup.owned_directory(managed, create=True, private=True))
+            netlify.parent.mkdir(parents=True)
+            netlify.write_text("#!/bin/sh\n")
+            netlify.chmod(0o700)
             write_netlify_fixture(reference)
             self.assertEqual(setup.read_netlify_reference(), reference)
             self.assertEqual(setup.netlify_reference_path().stat().st_mode & 0o777, 0o600)
@@ -131,20 +137,37 @@ class Providers(unittest.TestCase):
             with patch.object(setup, "netlify_secret", return_value="fixture-pat"), \
                     patch.object(setup.subprocess, "run", return_value=Mock(returncode=0, stdout='{"id":"fixture"}')) as run, \
                     patch.dict(os.environ, {"NETLIFY_AUTH_TOKEN": "ambient", "INFISICAL_TOKEN": "machine",
+                                           "PATH": directory, "NODE_OPTIONS": "fixture",
                                            "NETLIFY_API_URL": "https://untrusted.invalid"}):
                 self.assertEqual(setup.netlify_command([], verify=True), 0)
                 args, kwargs = run.call_args
-                self.assertEqual(args[0], ["netlify", "api", "getCurrentUser"])
+                self.assertEqual(args[0], [str(netlify), "api", "getCurrentUser"])
                 self.assertEqual(kwargs["env"]["NETLIFY_AUTH_TOKEN"], "fixture-pat")
                 self.assertNotIn("INFISICAL_TOKEN", kwargs["env"])
                 self.assertNotIn("NETLIFY_API_URL", kwargs["env"])
+                self.assertNotIn("NODE_OPTIONS", kwargs["env"])
+                self.assertNotIn(directory, kwargs["env"]["PATH"].split(os.pathsep))
+                self.assertEqual(os.environ["PATH"], directory)
                 self.assertEqual(os.environ["NETLIFY_AUTH_TOKEN"], "ambient")
                 self.assertNotIn("fixture-pat", str(args))
                 self.assertEqual(setup.netlify_command(["api", "listSites"]), 0)
-                self.assertEqual(run.call_args.args[0], ["netlify", "api", "listSites"])
-            with patch.object(setup, "netlify_secret", side_effect=ValueError("unavailable")), \
+                self.assertEqual(run.call_args.args[0], [str(netlify), "api", "listSites"])
+            with patch.object(setup, "netlify_secret", side_effect=ValueError("unavailable")) as secret, \
                     patch.object(setup.subprocess, "run") as run:
                 self.assertEqual(setup.netlify_command([], verify=True), 1)
+                secret.assert_called_once_with(reference)
+                run.assert_not_called()
+            project_cli = Path(directory) / "netlify"
+            project_cli.write_text("#!/bin/sh\n")
+            project_cli.chmod(0o700)
+            netlify.write_text("#!/usr/bin/env node\n")
+            with (patch.object(setup.shutil, "which", return_value=str(project_cli)) as which,
+                  patch.object(setup, "netlify_secret") as secret,
+                  patch.object(setup.subprocess, "run") as run):
+                self.assertEqual(setup.netlify_command([], verify=True), 1)
+                which.side_effect = [str(netlify), str(project_cli)]
+                self.assertEqual(setup.netlify_command(["api", "listSites"]), 1)
+                secret.assert_not_called()
                 run.assert_not_called()
             self.assertTrue(setup.disconnect_netlify_reference(RecordingUI()))
             self.assertIsNone(setup.read_netlify_reference())
@@ -152,7 +175,8 @@ class Providers(unittest.TestCase):
     def test_netlify_infisical_missing_hidden_or_denied_never_verifies(self):
         reference = {"project_id": "11111111-2222-3333-4444-555555555555", "environment": "dev"}
         machine = dict(zip(setup.INFISICAL_MACHINE_KEYS, ("https://example.invalid", "fixture-id", "fixture-secret")))
-        with patch.object(setup, "read_infisical_machine", return_value=machine):
+        with (patch.object(setup, "read_infisical_machine", return_value=machine),
+              patch.object(setup, "credential_cli", return_value=("/fixture/netlify", "/usr/bin:/bin"))):
             for secret in ({}, {"secretKey": "NETLIFY_AUTH_TOKEN", "secretValue": ""},
                            {"secretKey": "NETLIFY_AUTH_TOKEN", "secretValue": "<hidden-by-infisical>"},
                            {"secretKey": "NETLIFY_AUTH_TOKEN", "secretValue": "fixture", "secretValueHidden": True}):
@@ -161,7 +185,8 @@ class Providers(unittest.TestCase):
                         setup.netlify_secret(reference)
             with patch.object(setup, "infisical_json", side_effect=ValueError("INFISICAL_HTTP_403")):
                 self.assertEqual(setup.netlify_command([], reference=reference, verify=True), 1)
-        with patch.object(setup, "netlify_secret", return_value="fixture"), \
+        with patch.object(setup, "credential_cli", return_value=("/fixture/netlify", "/usr/bin:/bin")), \
+                patch.object(setup, "netlify_secret", return_value="fixture"), \
                 patch.object(setup.subprocess, "run", return_value=Mock(returncode=0, stdout="{}")):
             self.assertEqual(setup.netlify_command([], reference=reference, verify=True), 1)
 
@@ -250,6 +275,7 @@ class Providers(unittest.TestCase):
             self.assertFalse(setup.repair_netlify_reference(ui, root=ROOT))
             prepare.assert_not_called()
             self.assertTrue(setup.repair_netlify_reference(ui, root=ROOT))
+            prepare.assert_not_called()
         self.assertTrue(configure.call_args.kwargs["machine_only"])
         command.assert_not_called()
 
@@ -1177,7 +1203,7 @@ class CleanInstallRegressions(unittest.TestCase):
             self.assertTrue(setup.native_verify("GitHub CLI", provider, RecordingUI(), root=ROOT, run=run))
             self.assertEqual(order[0], ("prepare", True))
 
-    def test_infisical_machine_private_native_inputs_and_child_only_environment(self):
+    def test_infisical_machine_private_inputs_use_only_configured_https_transport(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
             values = dict(zip(setup.INFISICAL_MACHINE_KEYS, ("https://eu.infisical.com",
                           "fixture-id", "fixture-secret")))
@@ -1185,20 +1211,20 @@ class CleanInstallRegressions(unittest.TestCase):
             ui.menu = Mock(side_effect=["machine", "https://eu.infisical.com"])
             ui.entry = Mock(side_effect=["fixture-id", "fixture-secret"])
             before = dict(os.environ)
-            with patch.object(setup.subprocess, "run", return_value=Mock(returncode=0)) as run:
-                self.assertEqual(setup.configure_infisical(ui, ROOT, Mock()), "machine")
-            call = run.call_args
-            self.assertNotIn("fixture-secret", str(call.args))
-            self.assertEqual(call.kwargs["env"]["INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET"], "fixture-secret")
-            self.assertEqual(call.kwargs["stdout"], subprocess.DEVNULL)
-            self.assertEqual(call.kwargs["stderr"], subprocess.DEVNULL)
+            with (patch.object(setup.subprocess, "run") as run,
+                  patch.object(setup, "infisical_json", return_value={"accessToken": "fixture-access"}) as https,
+                  patch.dict(os.environ, {"PATH": folder})):
+                self.assertEqual(setup.configure_infisical(ui, ROOT, run), "machine")
+                https.assert_called_once_with("https://eu.infisical.com", "/api/v1/auth/universal-auth/login",
+                                              payload={"clientId": "fixture-id", "clientSecret": "fixture-secret"})
+                run.assert_not_called()
             self.assertEqual(dict(os.environ), before)
             self.assertEqual(setup.read_infisical_machine(), values)
             self.assertEqual(setup.infisical_machine_path().stat().st_mode & 0o777, 0o600)
             self.assertNotIn("fixture-secret", str(ui.shown))
             ui.menu = Mock(side_effect=["machine", "https://app.infisical.com"])
             ui.entry = Mock(side_effect=["other", "other-secret"])
-            with patch.object(setup, "infisical_machine_login", return_value=False):
+            with patch.object(setup, "infisical_json", return_value={}):
                 self.assertIsNone(setup.configure_infisical(ui, ROOT, Mock()))
             self.assertEqual(setup.read_infisical_machine(), values)
             ui.menu = Mock(return_value="machine")
@@ -1287,7 +1313,7 @@ class CleanInstallRegressions(unittest.TestCase):
             ui = RecordingUI()
             ui.menu = Mock(side_effect=["machine", "https://eu.infisical.com"])
             ui.entry = Mock(side_effect=["fixture-id", "fixture-secret"])
-            with patch.object(setup, "infisical_machine_login", return_value=True), \
+            with patch.object(setup, "infisical_access", return_value=("https://eu.infisical.com", "fixture-access")), \
                     patch.object(setup, "infisical_user_verified", return_value=True):
                 self.assertTrue(setup.native_setup("Infisical", setup.NATIVE["Infisical"],
                     ui, root=ROOT, run=lambda _: (0, ""), which=lambda _: "/usr/bin/infisical",
@@ -1309,7 +1335,7 @@ class CleanInstallRegressions(unittest.TestCase):
             self.assertIn("Autenticación sin confirmar", str(ui.shown))
             ui.menu = Mock(side_effect=["machine", "https://eu.infisical.com"])
             ui.entry = Mock(side_effect=["fixture-id", "fixture-secret"])
-            with patch.object(setup, "infisical_machine_login", return_value=True):
+            with patch.object(setup, "infisical_access", return_value=("https://eu.infisical.com", "fixture-access")):
                 self.assertEqual(setup.configure_infisical(ui, ROOT, Mock(), reuse=True), "machine")
             self.assertEqual(setup.read_infisical_machine()["INFISICAL_DOMAIN"], "https://eu.infisical.com")
             path.chmod(0o644)
@@ -1343,6 +1369,28 @@ class ContextualBridgeMenu(unittest.TestCase):
             admin.bridge()
         self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
                          ["Configurar", "Verificar", "Reconectar", "Desconectar", "Opciones avanzadas", "Actualizar estado", "Volver"])
+
+    def test_bridge_configure_retries_initial_journal_with_partial_runtime(self):
+        admin, ui = self.admin(["configure", "back"])
+        with tempfile.TemporaryDirectory() as folder:
+            admin.root = Path(folder)
+            admin.instance = admin.root / "instance"
+            bridge = admin.root / "local-bridge"
+            (bridge / ".venv").mkdir(parents=True)
+            guard = bridge / ".venv-install.guard"
+            guard.mkdir()
+            (guard / "active.json").touch()
+            sha, wheel = "a" * 40, "b" * 64
+            with (patch.object(admin, "status", return_value={}),
+                  patch.object(admin, "python", return_value=None),
+                  patch.object(ui, "confirm", return_value=True) as consent,
+                  patch.object(admin.local, "managed_revision", return_value=sha),
+                  patch.object(admin.local, "approved_bootstrap", return_value=wheel),
+                  patch.object(setup, "installed_revision", return_value=sha),
+                  patch.object(setup, "execute", return_value=1) as execute):
+                admin.bridge()
+            consent.assert_called_once_with("Reintentar alta del runtime", ["Revisión " + sha])
+            execute.assert_called_once_with(["/bin/bash", str(bridge / "scripts/install.sh"), sha, wheel])
 
     def test_update_reconciles_lost_reply_and_uses_real_state_on_restart(self):
         admin, ui = self.admin([])
@@ -1987,7 +2035,7 @@ class IntegrationDiscovery(unittest.TestCase):
                                       "LD_AUDIT": "fixture", "LD_PRELOAD": "fixture",
                                       "GLIBC_TUNABLES": "fixture", "BASH_FUNC_fixture%%": "fixture",
                                       "PATH": "/fixture/programs:/usr/bin:/bin"}),
-              patch.object(setup, "infisical_native_cli", return_value=(str(exe), "/usr/bin:/bin")),
+              patch.object(setup, "credential_cli", return_value=(str(exe), "/usr/bin:/bin")),
               patch.object(setup, "infisical_json", return_value={"accessToken": "fixture-ephemeral-token"}),
               contextlib.redirect_stdout(io.StringIO()) as stdout):
             self.assertEqual(setup.infisical_command(args), 0)
@@ -1997,7 +2045,7 @@ class IntegrationDiscovery(unittest.TestCase):
             self.assertEqual(os.environ["INFISICAL_TOKEN"], "other-token")
 
         output.unlink()
-        with (patch.object(setup, "infisical_native_cli", return_value=(str(exe), "/usr/bin:/bin")),
+        with (patch.object(setup, "credential_cli", return_value=(str(exe), "/usr/bin:/bin")),
               patch.object(setup, "infisical_json", side_effect=ValueError("private-error-sentinel")),
               patch.object(setup, "infisical_user_verified", return_value=True) as user,
               contextlib.redirect_stderr(io.StringIO()) as stderr):
@@ -2023,7 +2071,7 @@ class IntegrationDiscovery(unittest.TestCase):
                     "PATH", "BASH_ENV", "PYTHONPATH", "NODE_OPTIONS", "XDG_RUNTIME_DIR"):
             exe.write_text("#!/usr/bin/python3\nimport json\nprint(json.dumps([" +
                            repr({"key": key, "value": "fixture-secret-value", "secretValueHidden": False}) + "]))\n")
-            with (patch.object(setup, "infisical_native_cli", return_value=(str(exe), "/usr/bin:/bin")),
+            with (patch.object(setup, "credential_cli", return_value=(str(exe), "/usr/bin:/bin")),
                   patch.object(setup, "infisical_json", return_value={"accessToken": "fixture-ephemeral-token"}),
                   contextlib.redirect_stderr(io.StringIO()) as stderr):
                 self.assertEqual(setup.infisical_command(args), 1)

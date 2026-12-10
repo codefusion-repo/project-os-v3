@@ -259,6 +259,13 @@ def receipt(venv):
     return data
 
 
+def restored_receipt(record):
+    req = record["request"]
+    if req["action"] == "rollback":
+        return {"sha": req["target_sha"], "wheel_sha256": req["wheel_sha256"]}
+    return record["previous"]
+
+
 def request_id(key):
     if not isinstance(key, str) or not KEY.fullmatch(key):
         raise ValueError("INVALID_MAINTENANCE_REQUEST")
@@ -348,8 +355,7 @@ def transition_evidence(store, record, kind, *, strict=False, diagnostic=None):
             return None
         # A confirmed recovery must have the original failure on disk too.
         if kind == "recovery" and value["state"] == "LOCAL_READY":
-            if (record["state"] != "LOCAL_RECOVERY_REQUIRED" or record["request"]["action"] != "update"
-                    or FLAGS[0] not in record["flags"]):
+            if record["state"] != "LOCAL_RECOVERY_REQUIRED" or FLAGS[0] not in record["flags"]:
                 return None
             if diagnostic is None:
                 diagnostic = transition_evidence(store, record, "diagnostic", strict=strict)
@@ -894,7 +900,7 @@ class Maintenance:
                 self.transition(record, "BLOCKED", "accepted", diagnostic)
                 evidence = {"diagnostic": diagnostic}
             elif ready:
-                self.verify_local_recovery(record)
+                self.verify_local_recovery(record, stopped=record["request"]["action"] == "rollback")
                 sync_dir(self.store)  # Persist the prior transition evidence before retirement.
                 self.archive_active(record)
                 historical = True
@@ -909,7 +915,7 @@ class Maintenance:
             return {**self.public_status(record, evidence=evidence), "archived": historical}
 
     def recover_local(self, ident):
-        """Restore the predecessor of an interrupted update by its existing ID."""
+        """Recover an update or confirm an already restored rollback by its ID."""
         if not DIGEST.fullmatch(ident):
             raise ValueError("Invalid maintenance ID")
         with self.locked():
@@ -922,22 +928,26 @@ class Maintenance:
                         sync_dir(self.store)
                         return {**status, "archived": True}
             if (not record or record["request"]["id"] != ident
-                    or record["request"]["action"] != "update"
                     or record["state"] not in ("RUNNING", "LOCAL_RECOVERY_REQUIRED")
                     or FLAGS[0] not in record["flags"] or self.staged_outcome(record) is not None
                     or any(os.path.lexists(self.state / name) for name in FLAGS)):
-                raise RuntimeError("Stopped update recovery is unconfirmed")
+                raise RuntimeError("Stopped maintenance recovery is unconfirmed")
             self.require_dispatch_slot()
             if self.kit != Path.home() / "project-os-v3" or self.kit.resolve(strict=True) != self.kit:
                 raise RuntimeError("Recovery distribution is unverified")
             private_dir(self.kit / ".git")
             head, branch = self.checkout()
             bound = git(self.kit, "show-ref", "--verify", "--hash", "refs/project-os/installed-v1")
-            target = record["request"]["target_sha"]
-            if (head not in (bound, target)
-                    or bound not in git(self.kit, "rev-list", "--first-parent",
-                                        "refs/project-os/integrated-main-v1").splitlines()
-                    or bound not in git(self.kit, "rev-list", "--first-parent", target).splitlines()
+            req = record["request"]
+            rollback = req["action"] == "rollback"
+            if bound not in git(self.kit, "rev-list", "--first-parent",
+                                "refs/project-os/integrated-main-v1").splitlines():
+                raise RuntimeError("Recovery revision is unverified")
+            if rollback:
+                if head != bound or head != req["expected_sha"] or record["stage"] not in ("restoring", "starting"):
+                    raise RuntimeError("Restored rollback is unconfirmed")
+            elif (head not in (bound, req["target_sha"])
+                    or bound not in git(self.kit, "rev-list", "--first-parent", req["target_sha"]).splitlines()
                     or record["previous"]["sha"] not in git(self.kit, "rev-list", "--first-parent", bound).splitlines()):
                 raise RuntimeError("Recovery revision is unverified")
             self.verify_launcher(bound)
@@ -948,10 +958,14 @@ class Maintenance:
             if diagnostic is None or (diagnostic["step"] not in COORDINATOR_STEPS
                                       and diagnostic["step"] != record["stage"]):
                 raise RuntimeError("Maintenance outcome unconfirmed")
+            audit_paths = [self.state / "security-audit.jsonl", self.state / "oauth-audit.jsonl"]
+            if rollback:
+                audit_paths.append(self.store / ("oauth-" + ident + ".jsonl"))
             audit = {path: private_bytes(path, 4 * 1024 * 1024) if os.path.lexists(path) else None
-                     for path in (self.state / "security-audit.jsonl", self.state / "oauth-audit.jsonl")}
+                     for path in audit_paths}
             self.coordinator(head, "recover", "--maintenance-request", ident)
-            self.reconcile_restored_distribution(record, head, branch, bound)
+            if not rollback:
+                self.reconcile_restored_distribution(record, head, branch, bound)
             self.verify_local_recovery(record, stopped=True)
             for path, before in audit.items():
                 if (private_bytes(path, 4 * 1024 * 1024) if os.path.lexists(path) else None) != before:
@@ -1289,12 +1303,17 @@ class Maintenance:
         def verify_installation():
             require_no_installation(self.python)
             require_no_local_recovery(self.root)
-            if receipt(self.venv) != record["previous"]:
+            restored = restored_receipt(record)
+            if receipt(self.venv) != restored:
                 raise RuntimeError("Restored receipt changed")
-            head, _ = self.bound_checkout(record["previous"])
+            head, _ = self.bound_checkout(restored)
             self.verify_launcher(head)
-            target = record["request"]["target_sha"]
-            if head != target:
+            req = record["request"]
+            target = req["target_sha"]
+            if req["action"] == "rollback":
+                if head != req["expected_sha"]:
+                    raise RuntimeError("Restored rollback checkout changed")
+            elif head != target:
                 git(self.kit, "merge-base", "--is-ancestor", head, target)
 
         private_dir(self.state)

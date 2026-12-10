@@ -611,21 +611,6 @@ def save_infisical_machine(values):
             candidate.unlink(missing_ok=True)
 
 
-def infisical_machine_login(values, root):
-    args = ["infisical", "login", "--method=universal-auth", "--silent", "--plain",
-            "--domain", values["INFISICAL_DOMAIN"]]
-    # The pinned CLI returns an access token on stdout. Never expose or save
-    # that output. Credentials are scoped to this one subprocess.
-    env = {**native_environment(args), **values}
-    try:
-        result = subprocess.run(args, cwd=root, env=env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                timeout=30, check=False)
-        return result.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
 # Installation-wide Netlify secret locator, not a project binding or
 # token cache. The existing Universal Auth inputs remain the only machine login.
 def netlify_reference_path():
@@ -699,8 +684,8 @@ def infisical_json(domain, endpoint, *, payload=None, token=None):
         raise ValueError("INFISICAL_REQUEST_FAILED") from None
 
 
-def infisical_access():
-    values = read_infisical_machine()
+def infisical_access(values=None):
+    values = read_infisical_machine() if values is None else values
     if not values:
         raise ValueError("INFISICAL_MACHINE_UNCONFIGURED")
     domain = values["INFISICAL_DOMAIN"]
@@ -723,8 +708,8 @@ def infisical_machine_access_status():
         return "denied" if str(exc) in {"INFISICAL_HTTP_401", "INFISICAL_HTTP_403"} else "unconfirmed"
 
 
-def infisical_native_cli():
-    """Use only installed native locations, never a project-supplied PATH."""
+def credential_cli(tool):
+    """Resolve the credential recipient and its interpreter from native installations."""
     managed = provider_directory()
     roots = [Path("/usr/bin"), Path("/usr/local")]
     paths = ["/usr/local/bin", "/usr/bin", "/bin"]
@@ -753,9 +738,9 @@ def infisical_native_cli():
                 raise PermissionError("Unsafe executable")
         return resolved
 
-    executable = shutil.which("infisical", path=search)
+    executable = shutil.which(tool, path=search)
     if not executable:
-        raise FileNotFoundError("Infisical CLI unavailable")
+        raise FileNotFoundError("Native CLI unavailable")
     resolved = checked(executable)
     with resolved.open("rb") as stream:
         first = stream.read(256)
@@ -849,7 +834,7 @@ def infisical_command(args):
               file=sys.stderr)
         return 2
     try:
-        executable, search = infisical_native_cli()
+        executable, search = credential_cli("infisical")
         domain, token = infisical_access()
         with tempfile.TemporaryDirectory(prefix="project-os-infisical-", dir="/tmp") as home:
             # The native export returns JSON through a private pipe. Unlike
@@ -918,22 +903,20 @@ def netlify_command(args, *, reference=None, verify=False):
         if not verify and (not args or args[0] in {"login", "logout", "switch"} or any(
                 arg == "--auth" or arg.startswith("--auth=") or arg == "--debug" for arg in args)):
             return 2
+        executable, search = credential_cli("netlify")
         token = netlify_secret(reference)
-        env = native_environment(["netlify"])
-        # Machine identity inputs are not needed by Netlify or its children.
-        for key in (*INFISICAL_MACHINE_KEYS, "INFISICAL_TOKEN", "INFISICAL_UNIVERSAL_AUTH_ACCESS_TOKEN"):
-            env.pop(key, None)
-        env["NETLIFY_AUTH_TOKEN"] = token
         if verify:
             # No project-local configuration, interactive prompts or raw identity output.
             with tempfile.TemporaryDirectory() as directory:
-                result = subprocess.run(["netlify", "api", "getCurrentUser"], cwd=directory,
+                env = {**installer_environment(Path(directory)), "PATH": search, "NETLIFY_AUTH_TOKEN": token}
+                result = subprocess.run([executable, "api", "getCurrentUser"], cwd=directory,
                     env={**env, "CI": "true"}, stdin=subprocess.DEVNULL,
                     capture_output=True, text=True, timeout=25, check=False)
             identity = json.loads(result.stdout) if result.returncode == 0 else None
             return 0 if isinstance(identity, dict) and bool(identity.get("id")) else 1
         # An explicit native command, not a generic shell, global injection or fallback.
-        return subprocess.run(["netlify", *args], env=env, check=False).returncode
+        env = {**installer_environment(Path.home()), "PATH": search, "NETLIFY_AUTH_TOKEN": token}
+        return subprocess.run([executable, *args], env=env, check=False).returncode
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         if not verify:
             print("NETLIFY_ACCESS_UNCONFIRMED: revisa la referencia y ejecuta project-os-v3 netlify --verify", file=sys.stderr)
@@ -964,10 +947,6 @@ def repair_netlify_reference(ui, *, root):
             + " y entorno " + reference["environment"] + ".",
             "Usa Verificar después de recuperar el PAT.",
             "Continúa solo si necesitas volver a conectar la Machine Identity usada por esta referencia."]):
-        return False
-    if not prepare_native_tool("Infisical", NATIVE["Infisical"], ui,
-                               run=lambda args: probe(args, cwd=root),
-                               launch=lambda args: execute(args, cwd=root), which=shutil.which):
         return False
     return configure_infisical(ui, root, lambda args: execute(args, cwd=root), machine_only=True) == "machine"
 
@@ -1038,9 +1017,11 @@ def configure_infisical(ui, root, launch, *, run=None, reuse=False, machine_only
         if reuse:
             try:
                 values = read_infisical_machine()
+                if values is not None:
+                    infisical_access(values)
             except ValueError:
-                values = None  # An explicitly confirmed setup can replace malformed private inputs.
-            if values is not None and infisical_machine_login(values, root):
+                values = None  # An explicitly confirmed setup can replace unconfirmed private inputs.
+            if values is not None:
                 ui.show("Infisical", ["Machine Identity existente verificada; no se modificó."])
                 return "machine"
     except OSError:
@@ -1065,11 +1046,13 @@ def configure_infisical(ui, root, launch, *, run=None, reuse=False, machine_only
         return None
     values = dict(zip(INFISICAL_MACHINE_KEYS, (domain, client_id, secret)))
     if not ui.confirm("Configurar Machine Identity", [
-            "La CLI autenticará la identidad en " + domain + ".",
+            "Project OS confirmará Universal Auth por HTTPS en " + domain + ".",
             "Si funciona, Project OS guardará únicamente los inputs nativos en un archivo 0600 del usuario.",
             "No se guarda un token ni se alteran las sesiones de usuario o el entorno global."]):
         return None
-    if not infisical_machine_login(values, root):
+    try:
+        infisical_access(values)
+    except (OSError, ValueError):
         ui.show("Infisical", ["Universal Auth no confirmado. Revisa dominio y credenciales; se conserva la configuración anterior."])
         return None
     save_infisical_machine(values)
@@ -1334,14 +1317,11 @@ def cloudflare_command(args):
         else:
             uses_token = wrangler_uses_token(args)
             command_args = args
-        executable = shutil.which("wrangler")
-        if executable is None:
-            raise FileNotFoundError
-        executable = str(Path(executable).absolute())
+        executable, search = credential_cli("wrangler")
         with tempfile.TemporaryDirectory(prefix="project-os-wrangler-") as folder:
             # No inherited credential variables, dotenv, OAuth state or project-local CLI config during probes.
             home = Path(folder)
-            env = {**installer_environment(home), "XDG_CONFIG_HOME": str(home / ".config"),
+            env = {**installer_environment(home), "PATH": search, "XDG_CONFIG_HOME": str(home / ".config"),
                    "XDG_DATA_HOME": str(home / ".local/share"), "WRANGLER_WRITE_LOGS": "false",
                    "WRANGLER_SEND_METRICS": "false"}
             def probe_wrangler(flag):

@@ -818,7 +818,9 @@ class Administration:
     def prepare_bridge(self):
         python = self.python()
         if python is None:
-            if os.path.lexists(self.root / "local-bridge/.venv"):
+            bridge = self.root / "local-bridge"
+            retry = os.path.lexists(bridge / ".venv-install.guard/active.json")
+            if os.path.lexists(bridge / ".venv") and not retry:
                 self.ui.show("Local Bridge", ["El entorno existente se conserva. Revisa el receipt y el runbook."])
                 return
             sha = self.local.managed_revision(self.root)
@@ -832,7 +834,8 @@ class Administration:
             except (OSError, ValueError, RuntimeError):
                 self.ui.show("Local Bridge", ["Wheel de CI sin confirmar. Comprueba el run integrado, su receipt y digest."])
                 return
-            if not self.ui.confirm("Instalar runtime verificado", ["Revisión " + sha]):
+            title = "Reintentar alta del runtime" if retry else "Instalar runtime verificado"
+            if not self.ui.confirm(title, ["Revisión " + sha]):
                 return
             if self.providers.execute(["/bin/bash", str(self.root / "local-bridge/scripts/install.sh"), sha, wheel]):
                 getattr(self.ui, "command_result", self.ui.show)("Local Bridge", ["Instalación sin confirmar. Consulta la salida y conserva los datos."])

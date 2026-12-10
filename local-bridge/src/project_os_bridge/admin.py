@@ -41,12 +41,12 @@ def marker(state, name, enabled):
 
 def cancel_queued(state, actor=None):
     if os.path.lexists(state / "jobs.sqlite3"):
-        Jobs(state).cancel_queued(actor)
+        Jobs(state, create=False).cancel_queued(actor)
 
 
 def observe_stopped(state):
     if (state / "jobs.sqlite3").is_file():
-        jobs = Jobs(state)
+        jobs = Jobs(state, create=False)
         with exclusive_worker(jobs):
             recover(jobs)
 
@@ -150,11 +150,6 @@ def reconnect(root, maintenance, expected, *, recover_fence=False):
             if recover_fence and not fenced:
                 return {**deferred, "reason": "runtime_changed"}
             try:
-                if (not before["linked"] and before["active"] == "inactive"
-                        and not os.path.lexists(maintenance.state / "jobs.sqlite3")
-                        and not os.path.lexists(maintenance.state / "logs")):
-                    # A never-linked legacy preparation has no job history.
-                    Jobs(maintenance.state)
                 maintenance.idle_jobs(check_schema=True)
             except ADMIN_ERRORS:
                 return {**deferred, "reason": "jobs_or_cleanup_unconfirmed"}
@@ -405,7 +400,7 @@ def main():
                 record = maintenance.current()
                 if record and record["state"] not in TERMINAL:
                     raise RuntimeError("Maintenance already in progress")
-                jobs = Jobs(verifier.state_dir)
+                jobs = Jobs(verifier.state_dir, create=False)
                 if action == "remove-logs":
                     jobs.remove_logs(verifier.subject, args.job_id)
                 elif action == "remove-artifact":

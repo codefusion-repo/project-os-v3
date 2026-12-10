@@ -314,9 +314,14 @@ if venv_marker "$READY" 'project-os-v3 isolated environment'; then
         sync -f "$VENV"
     fi
 elif venv_marker "$BUILDING" "project-os-v3 UI venv at $VENV"; then
+    UI_LOCK=$(git -C "$KIT_DIR" show "$TARGET:tools/requirements-ui.lock")
     find "$VENV" -mindepth 1 -maxdepth 1 ! -name .project-os-v3-building -exec rm -rf -- {} +
     if python3 -I -B -m venv "$VENV" &&
-       "$PYTHON" -I -B -m pip install 'prompt_toolkit==3.0.53' && ui_dependency; then
+       printf '%s\n' "$UI_LOCK" |
+           env -i PATH="$PATH" HOME="$VENV" PIP_CONFIG_FILE=/dev/null "$PYTHON" -I -B -m pip \
+               --isolated --no-input --disable-pip-version-check --no-cache-dir install \
+               --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r /dev/stdin &&
+       ui_dependency; then
         temp_ready=$(mktemp "$VENV/.project-os-ready.XXXXXXXX")
         printf '%s\n' 'project-os-v3 isolated environment' > "$temp_ready"
         sync -f "$temp_ready"
