@@ -237,6 +237,31 @@ elif [ "$HEAD" != "$BOUND" ] || [ "$SOURCE" != "$KIT_DIR/install.sh" ]; then
     exit 1
 fi
 validate_launcher "$KIT_DIR" "$PENDING_KIND"
+if [ -e "$KIT_DIR/local-bridge/.venv" ] || [ -L "$KIT_DIR/local-bridge/.venv" ] ||
+   ! python3 -I -B - "$KIT_DIR/local-bridge/.venv-install.guard" <<'BRIDGE_GUARD'
+import os, stat, sys
+from pathlib import Path
+guard = Path(sys.argv[1])
+try:
+    try:
+        info = guard.lstat()
+    except FileNotFoundError:
+        sys.exit(0)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077 or guard.resolve(strict=True) != guard):
+        sys.exit(1)
+    try:
+        (guard / 'active.json').lstat()
+    except FileNotFoundError:
+        sys.exit(0)
+except OSError:
+    pass
+sys.exit(1)
+BRIDGE_GUARD
+then
+    echo 'Actualiza la instalación completa mediante mantenimiento Bridge autorizado.' >&2
+    exit 1
+fi
 if [ "$FIRST" = no ]; then
     if [ "$SOURCE" = "$KIT_DIR/install.sh" ]; then
         verify_blob "$KIT_DIR" "$HEAD" install.sh "$SOURCE"
@@ -258,11 +283,6 @@ if [ "$FIRST" = no ]; then
         [ "$(git -C "$KIT_DIR" rev-parse --verify 'FETCH_HEAD^{commit}')" = "$TARGET" ] ||
             { echo 'main cambió respecto al SHA revisado; se conserva la instalación anterior.' >&2; exit 1; }
     fi
-fi
-if [ -e "$KIT_DIR/local-bridge/.venv" ] || [ -L "$KIT_DIR/local-bridge/.venv" ] ||
-   [ -e "$KIT_DIR/local-bridge/.venv-install.guard/active.json" ]; then
-    echo 'Actualiza la instalación completa mediante mantenimiento Bridge autorizado.' >&2
-    exit 1
 fi
 git -C "$KIT_DIR" rev-list --first-parent "$TARGET" | grep -Fxq "$HEAD" ||
     { echo 'main no avanza limpiamente; se conserva la instalación anterior.' >&2; exit 1; }

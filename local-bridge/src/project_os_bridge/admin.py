@@ -244,7 +244,7 @@ def main():
     update_status.add_argument("--id")
     reconcile = commands.add_parser("update-reconcile", help="Resolve an exact local maintenance request")
     reconcile.add_argument("id")
-    recover = commands.add_parser("update-recover", help="Restore the predecessor of a stopped update")
+    recover = commands.add_parser("update-recover", help="Recover an interrupted update or rollback with the unit stopped")
     recover.add_argument("id")
     update = commands.add_parser("update-apply")
     update.add_argument("expected_sha")

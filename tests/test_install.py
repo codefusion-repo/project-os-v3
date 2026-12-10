@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+from runpy import run_path
 import shutil
 import subprocess
 import tempfile
@@ -315,6 +316,26 @@ def canonical_json(endpoint):
         self.assertNotEqual(self.install(target, source=script).returncode, 0)
         self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
         self.set_evidence(digest="c" * 64)
+        active.touch(mode=0o600)
+        active.write_bytes(before)
+        refs = self.git(self.kit, "show-ref")
+        fetch_head = self.kit / ".git/FETCH_HEAD"
+        fetched = fetch_head.read_bytes()
+        guard.chmod(0o600)
+        try:
+            self.assertNotEqual(os.getuid(), 0)
+            with self.assertRaises(PermissionError):
+                active.lstat()
+            blocked = self.install(target, source=script)
+            self.assertEqual(blocked.returncode, 1)
+            self.assertIn("mantenimiento Bridge autorizado", blocked.stderr)
+        finally:
+            guard.chmod(0o700)
+        self.assertEqual(active.read_bytes(), before)
+        self.assertEqual(self.git(self.kit, "show-ref"), refs)
+        self.assertEqual(fetch_head.read_bytes(), fetched)
+        self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
+        active.unlink()
         updated = self.install(target, source=script)
         self.assertEqual(updated.returncode, 0, updated.stderr)
         self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), target)
@@ -352,6 +373,32 @@ def canonical_json(endpoint):
         self.assertEqual(journal.read_bytes(), before)
         self.assertEqual((candidate / "partial").read_bytes(), partial_bytes)
         self.assertEqual((candidate / receipt.name).read_bytes(), receipt_bytes)
+
+        python = venv / "bin/python"
+        python.parent.mkdir(parents=True, mode=0o700)
+        python.touch(mode=0o700)
+        receipt.touch(mode=0o600)
+        receipt.write_bytes(receipt_bytes)
+        require_no_installation = run_path(str(bridge / "src/project_os_bridge/maintenance_guard.py"))[
+            "require_no_installation"]
+        observe = run_path(str(self.kit / "tools/provider_setup.py"))["bridge_observer"]
+        require_no_installation(python)
+        self.assertEqual(observe(self.kit), (python, self.sha))
+        active.touch(mode=0o600)
+        active.write_bytes(before)
+        guard.chmod(0o600)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "Unresolved runtime installation"):
+                require_no_installation(python)
+            self.assertIsNone(observe(self.kit))
+        finally:
+            guard.chmod(0o700)
+        self.assertEqual(active.read_bytes(), before)
+        active.unlink()
+        guard.chmod(0o755)
+        with self.assertRaisesRegex(RuntimeError, "Unsafe runtime installation guard"):
+            require_no_installation(python)
+        self.assertIsNone(observe(self.kit))
 
     def test_update_preserves_foreign_launcher_and_requires_explicit_change_of_source(self):
         self.bootstrap_ui()

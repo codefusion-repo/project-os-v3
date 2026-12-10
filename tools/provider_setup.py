@@ -2948,9 +2948,23 @@ def bridge_observer(root):
     python = venv / "bin/python"
     receipt = venv / ".project-os-bridge-install.json"
     try:
-        if (venv.resolve(strict=True) != venv or python.parent.is_symlink() or not python.is_file()
-                or os.path.lexists(venv.parent / ".venv-install.guard/active.json")):
+        if venv.resolve(strict=True) != venv or python.parent.is_symlink() or not python.is_file():
             return None
+        guard = venv.parent / ".venv-install.guard"
+        try:
+            info = guard.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or guard.resolve(strict=True) != guard):
+                return None
+            try:
+                (guard / "active.json").lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                return None
         info = receipt.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
                 or info.st_nlink != 1 or info.st_size > 1024):

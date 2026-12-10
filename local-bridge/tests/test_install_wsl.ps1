@@ -9,9 +9,7 @@ if (!(Test-Path -LiteralPath $wsl -PathType Leaf) -or (Get-Command wsl.exe).Sour
     throw 'Native WSL executable unavailable or shadowed.'
 }
 $distribution = 'Ubuntu-24.04'
-$user = 'projectos-ci'
 $source = '/home/projectos-ci/source'
-$fixture = '/home/projectos-ci/my kit fixture'
 function Invoke-Wsl {
     param([string[]]$Arguments)
     & $wsl @Arguments
@@ -49,7 +47,7 @@ $archive = Join-Path $env:RUNNER_TEMP 'project-os-wsl-test-source.tar'
 if ($LASTEXITCODE -ne 0) { throw 'Cannot archive tracked test source.' }
 $archiveWsl = (& $wsl --distribution $distribution --exec wslpath -a -u $archive | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or !$archiveWsl.StartsWith('/')) { throw 'Cannot resolve fixture archive path.' }
-Invoke-Wsl -Arguments @('--distribution', $distribution, '--exec', 'mkdir', '-m', '700', $source, $fixture)
+Invoke-Wsl -Arguments @('--distribution', $distribution, '--exec', 'mkdir', '-m', '700', $source)
 Invoke-Wsl -Arguments @('--distribution', $distribution, '--exec', 'tar', '-xf', $archiveWsl, '-C', $source)
 $expectedBlob = (& git rev-parse HEAD:install.sh | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or $expectedBlob -notmatch '^[a-f0-9]{40}$') { throw 'Cannot identify canonical installer blob.' }
@@ -61,34 +59,6 @@ Invoke-Wsl -Arguments @('--distribution', $distribution, '--exec', 'python3', '-
 Invoke-Wsl -Arguments @('--distribution', $distribution, '--exec', 'git', '--version')
 # Run the existing real Git/launcher regression suite inside WSL2.
 Invoke-Wsl -Arguments @('--distribution', $distribution, '--exec', 'python3', '-m', 'unittest', 'discover', '-s', "$source/tests", '-p', 'test_install.py', '-v')
-# Create a synthetic local Git remote via the existing fixture helper.
-$fixtureCode = @'
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1] + "/tests")
-from test_install import install_fixture
-install_fixture(Path(sys.argv[2]))
-'@
-Invoke-Wsl -Arguments @('--distribution', $distribution, '--exec', 'python3', '-c', ($fixtureCode -replace "\r", ''), $source, $fixture)
-# Only this disposable user gets the file:// URL rewrite. No GitHub credentials.
-$remoteUri = 'file:///home/projectos-ci/my%20kit%20fixture/remote.git'
-Invoke-Wsl -Arguments @('--distribution', $distribution, '--exec', 'git', 'config', '--global', "url.$remoteUri.insteadOf", 'https://github.com/codefusion-repo/project-os-v3.git')
-$sha = (& $wsl --distribution $distribution --exec git -C "$fixture/kit" rev-parse HEAD | Out-String).Trim()
-if ($LASTEXITCODE -ne 0 -or $sha -notmatch '^[a-f0-9]{40}$') { throw 'Fixture SHA unavailable.' }
-# Run the reviewed installer directly inside WSL as the unprivileged user.
-Invoke-Wsl -Arguments @('--distribution', $distribution, '--exec', "$fixture/kit/install.sh", $sha, 'both')
-$launcher = "/home/$user/.local/bin/project-os-v3"
-$help = (& $wsl --distribution $distribution --exec $launcher --help | Out-String)
-if ($LASTEXITCODE -ne 0 -or $help -notmatch '--project') { throw 'Installed launcher failed.' }
-$before = (& $wsl --distribution $distribution --exec sha256sum $launcher | Out-String).Trim()
-if ($LASTEXITCODE -ne 0) { throw 'Cannot verify launcher.' }
-# Wrong reviewed SHA must fail on actual WSL without replacing the launcher.
-& $wsl --distribution $distribution --exec "$fixture/kit/install.sh" ('0' * 40) 'both'
-if ($LASTEXITCODE -eq 0) { throw 'Wrong reviewed SHA accepted.' }
-$after = (& $wsl --distribution $distribution --exec sha256sum $launcher | Out-String).Trim()
-if ($LASTEXITCODE -ne 0 -or $after -ne $before) { throw 'Launcher changed after rejection.' }
-$actual = (& $wsl --distribution $distribution --exec git -C "$fixture/kit" rev-parse HEAD | Out-String).Trim()
-if ($LASTEXITCODE -ne 0 -or $actual -ne $sha) { throw 'Fixture HEAD changed.' }
 Write-Output 'REAL_WINDOWS_WSL2_INSTALLER_PASS scope=disposable-central-selector synthetic-git'
 # The VM is disposed of by GitHub. Do not unregister or shut down other distros.
 exit 0

@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from project_os_bridge.core import Jobs
 from project_os_bridge import maintenance as m
@@ -206,7 +206,10 @@ class UpgradeTests(unittest.TestCase):
         self.public_cli_recovery()
 
     def test_public_cli_confirms_physical_rollback_before_journal_release(self):
-        self.public_cli_recovery(rollback_cut=True)
+        self.public_cli_recovery(rollback_cut="after_restore")
+
+    def test_public_cli_recovers_rollback_cut_before_archiving_oauth(self):
+        self.public_cli_recovery(rollback_cut="before_archive")
 
     def test_public_cli_releases_verified_failed_production_restore(self):
         self.public_cli_recovery(failed=True)
@@ -280,7 +283,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual((self.venv / "identity").read_text(), "new")
         self.assertTrue((self.backup / "previous").exists())
 
-    def public_cli_recovery(self, *, failed=False, cut=False, interrupted_stage=None, rollback_cut=False):
+    def public_cli_recovery(self, *, failed=False, cut=False, interrupted_stage=None, rollback_cut=None):
         # Real CLI parser, Git identity, SQLite and filesystem/locks. Mock only
         # external host state and package building.
         def git(*args):
@@ -394,7 +397,16 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual(git("rev-parse", upgrade.INSTALL_REF), self.sha)
             self.assertEqual(git("rev-parse", upgrade.INTEGRATED_REF), self.sha)
             cli("fence")
-            if rollback_cut:
+            before_archive = rollback_cut == "before_archive"
+            if before_archive:
+                sidecar = root / "state/oauth-audit.jsonl"
+                sidecar.touch(mode=0o600)
+                sidecar.write_bytes(b"fixture OAuth audit\n")
+                transaction = self.backup / upgrade.TRANSACTION
+                before = {path: (path.stat().st_ino, path.read_bytes()) for path in
+                          (sidecar, transaction, self.venv / upgrade.RECEIPT,
+                           self.backup / "previous" / upgrade.RECEIPT)}
+            elif rollback_cut:
                 with (patch.object(upgrade, "finish", side_effect=OSError("cut after physical restore")),
                       self.assertRaises(SystemExit)):
                     cli("restore")
@@ -402,7 +414,9 @@ class UpgradeTests(unittest.TestCase):
             else:
                 cli("restore")
                 cli("release")
-            self.assertEqual(upgrade.identity(self.venv)["receipt"]["sha"], self.old_sha)
+            installed_sha, installed_wheel = ((self.sha, self.wheel) if before_archive else
+                                               (self.old_sha, self.old_wheel))
+            self.assertEqual(upgrade.identity(self.venv)["receipt"]["sha"], installed_sha)
             self.assertEqual(git("rev-parse", "HEAD"), self.sha)
             service = m.Maintenance(root, self.kit)
             ident = "b" * 64
@@ -412,30 +426,58 @@ class UpgradeTests(unittest.TestCase):
                       "flags": list(m.FLAGS), "updated_at": "fixture"}
             with service.locked():
                 m.save(service.active, record)
-                service.transition(record, "LOCAL_RECOVERY_REQUIRED", record["stage"],
-                                   m.failure(record["stage"], RuntimeError("fixture interruption")))
+                if not before_archive:
+                    service.transition(record, "LOCAL_RECOVERY_REQUIRED", record["stage"],
+                                       m.failure(record["stage"], RuntimeError("fixture interruption")))
             db = service.state / "jobs.sqlite3"
             journal = db.with_name("jobs.sqlite3-journal")
             queue = db.read_bytes()
             with (patch.object(service, "require_dispatch_slot"),
                   patch.object(service, "coordinator", side_effect=lambda _head, *args: cli(*args)),
-                  patch.object(service, "lifecycle", side_effect=lambda *_args, **_kw: upgrade.check_unit(root, self.bound))):
+                  patch.object(service, "lifecycle", side_effect=lambda *_args, **_kw:
+                               upgrade.check_unit(root, self.bound)) as lifecycle):
                 journal.touch(mode=0o600)
                 with self.assertRaises(SystemExit):
                     service.recover_local(ident)
                 journal.unlink()
-                self.write_receipt(self.venv, self.old_sha, self.wheel)
+                foreign_wheel = self.old_wheel if before_archive else self.wheel
+                self.write_receipt(self.venv, installed_sha, foreign_wheel)
                 with self.assertRaises(SystemExit):
                     service.recover_local(ident)
-                self.write_receipt(self.venv, self.old_sha, self.old_wheel)
+                self.write_receipt(self.venv, installed_sha, installed_wheel)
                 self.assertFalse(service.history_path(ident).exists())
-                result = service.recover_local(ident)
+                if before_archive:
+                    with (patch.object(service, "archive_active", side_effect=OSError("fixture archive cut")),
+                          self.assertRaisesRegex(OSError, "fixture archive cut")):
+                        service.recover_local(ident)
+                    self.write_receipt(self.venv, self.old_sha, self.old_wheel)
+                    with self.assertRaises(PermissionError):
+                        service.reconcile_local(ident)
+                    self.assertFalse(service.history_path(ident).exists())
+                    self.write_receipt(self.venv, installed_sha, installed_wheel)
+                    result = service.reconcile_local(ident)
+                    self.assertEqual(service.recover_local(ident), result)
+                    self.assertEqual(lifecycle.call_args_list, [call("status", active_states=("inactive",))] * 2)
+                else:
+                    result = service.recover_local(ident)
                 self.assertEqual((result["id"], result["recovery"]["state"], result["archived"]),
                                  (ident, "LOCAL_READY", True))
             self.assertEqual(db.read_bytes(), queue)
             self.assertFalse(service.enabled())
             self.assertFalse(self.active.exists())
             self.assertEqual(service.lookup(ident)["previous"], record["previous"])
+            if before_archive:
+                self.assertEqual(result["diagnostic"]["step"], "coordinator_recover")
+                self.assertFalse(service.active.exists())
+                self.assertFalse((service.store / ("oauth-" + ident + ".jsonl")).exists())
+                self.assertFalse((self.backup / "candidate").exists())
+                for path, original in before.items():
+                    self.assertEqual((path.stat().st_ino, path.read_bytes()), original)
+                for ref in ("HEAD", upgrade.INSTALL_REF, upgrade.INTEGRATED_REF):
+                    self.assertEqual(git("rev-parse", ref), self.sha)
+                self.assertEqual(builds, [self.sha])
+                self.assertFalse(loaded)
+                return
             saved_candidate = upgrade.identity(self.backup / "candidate")
             cli("fence")
             cli("upgrade", *args)

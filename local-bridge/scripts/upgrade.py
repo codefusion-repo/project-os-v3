@@ -1009,8 +1009,17 @@ def local_restore(kit, guard, bound_python, root, request_id):
         if bound != head or git(kit, "rev-parse", "HEAD") != head:
             raise PermissionError("Unverified rollback checkout")
         require_production_revision(kit, req["target_sha"])
-        interrupted = os.path.lexists(active)
-        if interrupted:
+        try:
+            active.lstat()
+        except FileNotFoundError:
+            interrupted = False
+            tx = validate_completed(venv, backup, head, bound_python, root)
+            # The installed transaction proves both the live candidate and
+            # its untouched predecessor before any physical restore.
+            if tx["phase"] == "installed" and record["stage"] != "restoring":
+                raise RuntimeError("Rollback runtime state is unconfirmed")
+        else:
+            interrupted = True
             directory(backup)
             tx = private_json(active, 16384)
             verify_transaction(tx, venv, head, root)
@@ -1018,12 +1027,8 @@ def local_restore(kit, guard, bound_python, root, request_id):
                 raise RuntimeError("Rollback has not physically restored its target")
             no_rollback_mounts(venv, backup)
             validate_prior(tx["prior"], venv, venv, bound_python)
-        else:
-            tx = validate_completed(venv, backup, head, bound_python, root)
-            if tx["phase"] != "restored":
-                raise RuntimeError("Rollback has not physically restored its target")
-        restored = {"sha": req["target_sha"], "wheel_sha256": req["wheel_sha256"]}
-        if tx["wheel"] != record["previous"]["wheel_sha256"] or tx["prior"]["reviewed"] != restored:
+        target = {"sha": req["target_sha"], "wheel_sha256": req["wheel_sha256"]}
+        if tx["wheel"] != record["previous"]["wheel_sha256"] or tx["prior"]["reviewed"] != target:
             raise ValueError("Exact rollback target is unconfirmed")
         if interrupted:
             restore(venv, backup, active, head, bound_python, root)

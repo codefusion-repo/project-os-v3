@@ -908,7 +908,7 @@ class Maintenance:
             return {**self.public_status(record, evidence=evidence), "archived": historical}
 
     def recover_local(self, ident):
-        """Recover an update or confirm an already restored rollback by its ID."""
+        """Recover an update or confirm the stopped runtime of an interrupted rollback."""
         if not DIGEST.fullmatch(ident):
             raise ValueError("Invalid maintenance ID")
         with self.locked():
@@ -938,7 +938,7 @@ class Maintenance:
                 raise RuntimeError("Recovery revision is unverified")
             if rollback:
                 if head != bound or head != req["expected_sha"] or record["stage"] not in ("restoring", "starting"):
-                    raise RuntimeError("Restored rollback is unconfirmed")
+                    raise RuntimeError("Rollback recovery is unconfirmed")
             elif (head not in (bound, req["target_sha"])
                     or bound not in git(self.kit, "rev-list", "--first-parent", req["target_sha"]).splitlines()
                     or record["previous"]["sha"] not in git(self.kit, "rev-list", "--first-parent", bound).splitlines()):
@@ -1296,23 +1296,29 @@ class Maintenance:
         req = record["request"]
         target = req["target_sha"]
         rollback = req["action"] == "rollback"
-        restored = {"sha": target, "wheel_sha256": req["wheel_sha256"]} if rollback else record["previous"]
+        allowed = (record["previous"],)
+        if rollback:
+            allowed = ({"sha": target, "wheel_sha256": req["wheel_sha256"]},)
+            if record["stage"] == "restoring":
+                allowed += (record["previous"],)
 
-        def verify_installation():
+        def verify_installation(allowed_receipts):
             require_no_installation(self.python)
             require_no_local_recovery(self.root)
-            if receipt(self.venv) != restored:
-                raise RuntimeError("Restored receipt changed")
-            head, _ = self.bound_checkout(restored)
+            installed = receipt(self.venv)
+            if installed not in allowed_receipts:
+                raise RuntimeError("Recovery receipt changed")
+            head, _ = self.bound_checkout(installed)
             self.verify_launcher(head)
             if rollback:
                 if head != req["expected_sha"]:
-                    raise RuntimeError("Restored rollback checkout changed")
+                    raise RuntimeError("Rollback recovery checkout changed")
             elif head != target:
                 git(self.kit, "merge-base", "--is-ancestor", head, target)
+            return installed
 
         private_dir(self.state)
-        verify_installation()
+        installed = verify_installation(allowed)
         stamps = {}
         for name in (FLAG, *record["flags"]):
             path = self.state / name
@@ -1328,7 +1334,7 @@ class Maintenance:
             # A later local withdrawal can already have stopped the exact
             # restored service. Verify its binding without restoring access.
             self.lifecycle("status", active_states=("active", "inactive"))
-        verify_installation()
+        verify_installation((installed,))
         for name, stamp in stamps.items():
             marker_stamp(self.state / name, b"", stamp=stamp)
 
