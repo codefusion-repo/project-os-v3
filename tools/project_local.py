@@ -77,7 +77,7 @@ def managed_revision(root, *, clean=False):
             return None
         if os.path.lexists(root / '.git/project-os-ui-pending'):
             return None
-        sha = commit(root, run('show-ref', '--verify', '--hash', INSTALL_REF).decode('ascii'))
+        sha = commit(root, run('show-ref', '--verify', '--hash', INSTALL_REF).decode('ascii'), isolated=True)
         if run('rev-parse', 'HEAD').decode('ascii') != sha or not integrated_base(root, sha, INTEGRATED_REF):
             return None
         if clean and (run('status', '--porcelain', '--untracked-files=all')
@@ -112,25 +112,22 @@ def retained_rollback(root, installed, head, instance):
                     and tx['path'] == str(bridge / '.venv') and tx['prior']['reviewed'] == installed
                     and tx['prior']['identity']['receipt'] == installed):
                 venv = bridge / '.venv'
-                identity = tx['prior']['identity']
-                info = venv.lstat()
-                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                coordinator = root / 'local-bridge/scripts/upgrade.py'
+                if coordinator.resolve(strict=True) != coordinator:
                     return False
-                if (info.st_dev, info.st_ino) != (identity['dev'], identity['ino']):
+                blob = git(root, 'show', head + ':local-bridge/scripts/upgrade.py',
+                           isolated=True, timeout=5).stdout
+                if coordinator.read_bytes() != blob:
                     return False
-                with os.fdopen(os.open(venv / 'pyvenv.cfg',
-                                       os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
-                    config = os.fstat(stream.fileno())
-                    if not stat.S_ISREG(config.st_mode) or config.st_size > 16384:
-                        return False
-                    if hashlib.sha256(stream.read(16385)).hexdigest() != identity['config_sha256']:
-                        return False
+                checked = run_path(str(coordinator))
+                if checked['identity'](venv) != tx['prior']['identity']:
+                    return False
                 revision = installed['sha']
                 schema = 'local-bridge/src/project_os_bridge/core.py'
                 return (integrated_base(root, revision, head)
-                        and all('PRODUCTION_STATE_SCHEMA = 1' in git_document(root, sha, schema).splitlines()
+                        and all('PRODUCTION_STATE_SCHEMA = 1' in git_document(root, sha, schema, isolated=True).splitlines()
                                 for sha in (revision, head)))
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             return False
     return False
 
@@ -391,10 +388,10 @@ def discover_projects(start, exclude=None):
     return found
 
 
-def commit(root, revision):
+def commit(root, revision, *, isolated=False):
     if not re.fullmatch(r'[0-9a-f]{40}', revision):
         raise ProjectError('La referencia del kit debe ser un SHA completo.')
-    result = git(root, 'rev-parse', '--verify', revision + '^{commit}', check=False)
+    result = git(root, 'rev-parse', '--verify', revision + '^{commit}', check=False, isolated=isolated)
     if result.returncode or result.stdout.decode('ascii', 'ignore').strip() != revision:
         raise ProjectError('La revisión solicitada no está disponible localmente; no se mezclaron instrucciones.')
     return revision
@@ -434,14 +431,14 @@ def approved_bootstrap(revision, *, api=None):
     return bootstrap_gate('approved_bootstrap', revision, api=api)
 
 
-def git_document(root, revision, relative):
+def git_document(root, revision, relative, *, isolated=False):
     if not re.fullmatch(r'[a-zA-Z0-9_./-]+', relative) or '..' in Path(relative).parts:
         raise ProjectError('Ruta operativa inválida.')
-    tree = git(root, 'ls-tree', '-z', revision, '--', relative, check=False)
+    tree = git(root, 'ls-tree', '-z', revision, '--', relative, check=False, isolated=isolated)
     entry = tree.stdout.rstrip(b'\0').split(b'\t', 1)
     if tree.returncode or len(entry) != 2 or entry[1] != relative.encode('utf-8') or not entry[0].startswith((b'100644 blob ', b'100755 blob ')):
         raise ProjectError('El documento operativo no es un archivo regular de la revisión seleccionada.')
-    result = git(root, 'show', revision + ':' + relative, check=False)
+    result = git(root, 'show', revision + ':' + relative, check=False, isolated=isolated)
     object_id = hashlib.sha1(b'blob ' + str(len(result.stdout)).encode() + b'\0' + result.stdout).hexdigest()
     if result.returncode or entry[0].split()[-1] != object_id.encode():
         raise ProjectError('Falta un documento operativo en la revisión seleccionada.')

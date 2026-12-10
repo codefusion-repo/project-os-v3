@@ -8,7 +8,7 @@ import shutil
 import ssl
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import warnings
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -219,6 +219,51 @@ def new_service_directory(root):
             stage.rename(service)
 
 
+def prepare_initial_jobs(state):
+    """Resume only a recorded first creation, before publishing the unit."""
+    from .core import Jobs
+    import sqlite3
+
+    marker = state / ".jobs-initializing"
+    db, logs = state / "jobs.sqlite3", state / "logs"
+    private_directory(state)
+    if not any(os.path.lexists(path) for path in (marker, db, logs)):
+        write_new(marker, b"initial jobs v1\n")
+        sync_dir(state)
+    pending = os.path.lexists(marker)
+    if pending:
+        if private_bytes(marker, 64) != b"initial jobs v1\n":
+            raise ValueError("Unverified initial jobs creation")
+        if os.path.lexists(logs):
+            private_directory(logs)
+            if any(logs.iterdir()):
+                raise RuntimeError("Historical job logs preserved")
+        if os.path.lexists(db):
+            private_file(db)
+            # CREATE IF NOT EXISTS can resume a partial schema, never
+            # initialize over data or an unrelated database.
+            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+                tables = {row[0] for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")}
+                if tables - {"jobs", "job_events", "artifacts", "sqlite_sequence"}:
+                    raise RuntimeError("Unknown jobs database preserved")
+                for table in tables & {"jobs", "job_events", "artifacts"}:
+                    if conn.execute("SELECT 1 FROM " + table + " LIMIT 1").fetchone():
+                        raise RuntimeError("Historical jobs preserved")
+        Jobs(state)
+    if not os.path.lexists(db):
+        raise RuntimeError("Historical jobs database unavailable")
+    jobs = Jobs(state, read_only=True)
+    # Exercise the schema before making the unit available.
+    with jobs.transaction(write=False) as conn:
+        conn.execute("SELECT id, state, cleanup FROM jobs LIMIT 1").fetchone()
+        conn.execute("SELECT job_id, at, state FROM job_events LIMIT 1").fetchone()
+        conn.execute("SELECT id, job_id, sha256 FROM artifacts LIMIT 1").fetchone()
+    if pending:
+        marker.unlink()
+        sync_dir(state)
+
+
 def prepare_service(root, tunnel, runtime_key):
     if os.getuid() == 0:
         raise PermissionError("Unprivileged account required")
@@ -242,14 +287,7 @@ def prepare_service(root, tunnel, runtime_key):
     # Guided setup publishes the completed service as one directory; interruption
     # before publication leaves the saved OAuth instance available for retry.
     with new_service_directory(root) as target:
-        from .core import Jobs
-        state = root / "state"
-        if not os.path.lexists(state / "jobs.sqlite3"):
-            if os.path.lexists(state / "logs"):
-                raise RuntimeError("Historical jobs database unavailable")
-            Jobs(state)
-        else:
-            Jobs(state, read_only=True)
+        prepare_initial_jobs(root / "state")
         generate_tls(target)
         runtime = {"tunnel": str(tunnel), "tunnel_id": verifier.resource.rsplit("/", 1)[-1]}
         write_new(target / "runtime.json", json.dumps(runtime).encode())

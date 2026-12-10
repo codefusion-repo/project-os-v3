@@ -173,8 +173,25 @@ with tempfile.TemporaryDirectory(prefix='.project-os-check-', dir=sys.argv[1]) a
 PY
 LAUNCHER=$BIN_DIR/project-os-v3
 KIT_ID=$(python3 -I -B -c 'import hashlib,os,sys; print(hashlib.sha256(os.fsencode(sys.argv[1])).hexdigest())' "$KIT_DIR")
+# One canonical launcher body, reused to validate and publish the binding.
+LAUNCHER_TEXT=$(python3 -I -B - "$KIT_DIR" "$KIT_ID" <<'PY'
+import pathlib, shlex, sys
+kit, kit_id = pathlib.Path(sys.argv[1]), sys.argv[2]
+quote = shlex.quote
+git = ('/usr/bin/env -i PATH=/usr/bin:/bin HOME=' + quote(str(kit.parent)) +
+       ' LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null'
+       ' GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 /usr/bin/git -C ' + quote(str(kit)) +
+       ' -c core.fsmonitor=false')
+selector = quote(str(kit / 'tools/select.py'))
+python = quote(str(kit / '.venv/bin/python'))
+print('#!/bin/sh\n# project-os-v3 launcher\n# kit-id: ' + kit_id + '\nset -eu')
+print('bound=$(' + git + ' show-ref --verify --hash refs/project-os/installed-v1)')
+print(git + ' show "$bound:tools/select.py" | /usr/bin/cmp -s ' + selector + ' - || exit 2')
+print('exec ' + python + ' -I -B ' + selector + ' "$@"')
+PY
+)
 validate_launcher() {
-    python3 -I -B - "$KIT_DIR" "$LAUNCHER" "$KIT_ID" "$1" <<'PY'
+    python3 -I -B - "$KIT_DIR" "$LAUNCHER" "$KIT_ID" "$1" "$LAUNCHER_TEXT" <<'PY'
 import os, pathlib, shlex, stat, sys
 kit, launcher, kit_id = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 gitdir = pathlib.Path(sys.argv[4]) / '.git'
@@ -195,6 +212,7 @@ if launcher.exists():
     suffix = ' ' + shlex.quote(str(kit / 'tools/select.py')) + ' "$@"\n'
     allowed = {prefix + shlex.quote(python) + flags + suffix
                for python in ('python3', str(kit / '.venv/bin/python')) for flags in ('', ' -I -B')}
+    allowed.add(sys.argv[5] + '\n')
     if launcher.read_text(encoding='utf-8', errors='replace') not in allowed:
         raise SystemExit('Launcher ajeno o modificado; se conserva.')
 PY
@@ -383,11 +401,7 @@ else
     exit 1
 fi
 TEMP_LAUNCHER=$(mktemp "$BIN_DIR/.project-os-v3.XXXXXXXX")
-python3 -I -B - "$TEMP_LAUNCHER" "$PYTHON" "$KIT_DIR/tools/select.py" "$KIT_ID" <<'PY'
-import shlex, sys
-with open(sys.argv[1], 'w', encoding='utf-8') as f:
-    f.write('#!/bin/sh\n# project-os-v3 launcher\n# kit-id: ' + sys.argv[4] + '\nexec ' + shlex.quote(sys.argv[2]) + ' -I -B ' + shlex.quote(sys.argv[3]) + ' "$@"\n')
-PY
+printf '%s\n' "$LAUNCHER_TEXT" > "$TEMP_LAUNCHER"
 chmod 700 "$TEMP_LAUNCHER"
 # Prepare both prerequisites before exposing the new selector to the old launcher.
 if [ "$PREPARE_CURRENT" = yes ]; then

@@ -418,6 +418,20 @@ def canonical_json(endpoint):
         self.assertFalse(sentinel.exists())
         self.assertEqual(result.stdout, "")
 
+    def test_launcher_rejects_unbound_helper_and_selector_before_execution(self):
+        self.bootstrap_ui()
+        sentinel = self.home / "unverified-entry"
+        for name, args in (("project_local.py", ["--providers", "terminal"]),
+                           ("select.py", ["--list"])):
+            path = self.kit / "tools" / name
+            before = path.read_bytes()
+            path.write_bytes(f"from pathlib import Path\nPath({str(sentinel)!r}).touch()\n".encode())
+            result = subprocess.run([self.launcher, *args], cwd=self.cwd, env=self.env,
+                                    text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(sentinel.exists())
+            path.write_bytes(before)
+
     def test_launcher_reconciles_cut_after_managed_ref_even_if_main_moves(self):
         self.bootstrap_ui()
         target = self.next_main()

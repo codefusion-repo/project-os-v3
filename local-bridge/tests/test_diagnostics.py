@@ -187,6 +187,9 @@ class DiagnosticsTests(unittest.TestCase):
         source = kit / "local-bridge/src/project_os_bridge"
         source.mkdir(parents=True)
         (source / "core.py").write_text("PRODUCTION_STATE_SCHEMA = 1\n")
+        coordinator = kit / "local-bridge/scripts/upgrade.py"
+        coordinator.parent.mkdir()
+        shutil.copy2(repo / "local-bridge/scripts/upgrade.py", coordinator)
         (kit / ".gitignore").write_text(".venv/\n.venv-install.*/\n")
         def git(*args):
             return subprocess.check_output(["/usr/bin/git", "-C", str(kit), *args], text=True).strip()
@@ -213,6 +216,10 @@ class DiagnosticsTests(unittest.TestCase):
         runtime.mkdir(mode=0o700)
         config = runtime / "pyvenv.cfg"
         config.write_bytes(b"synthetic venv configuration")
+        config.chmod(0o600)
+        (runtime / "bin").mkdir(mode=0o700)
+        interpreter = runtime / "bin/python"
+        interpreter.symlink_to("/usr/bin/python3")
         source_receipt = {"sha": older, "wheel_sha256": "c" * 64}
         receipt_file = runtime / ".project-os-bridge-install.json"
         receipt_file.touch(mode=0o600)
@@ -225,15 +232,32 @@ class DiagnosticsTests(unittest.TestCase):
                 maintenance.bound_checkout(receipt(runtime))
             tx_dir.mkdir(mode=0o700)
             tx.touch(mode=0o600)
+            from runpy import run_path
+            identity = run_path(str(coordinator))["identity"](runtime)
             tx.write_text(json.dumps({"format": 1, "phase": "restored", "root": str(self.root),
-                "path": str(runtime), "sha": head, "prior": {"reviewed": source_receipt, "identity": {
-                    "receipt": source_receipt, "dev": runtime.stat().st_dev, "ino": runtime.stat().st_ino,
-                    "config_sha256": hashlib.sha256(config.read_bytes()).hexdigest()}}}))
-            data = self.diagnostics.collect("integrations")
+                "path": str(runtime), "sha": head, "prior": {"reviewed": source_receipt, "identity": identity}}))
+            with patch.object(sys, "dont_write_bytecode", False):
+                data = self.diagnostics.collect("integrations")
+            self.assertFalse(list((kit / "tools").rglob("*.pyc")))
             self.assertEqual(data["status"], "observed")
             self.assertIn("Infisical", data["data"]["integrations"])
             self.assertIn("android", data["data"]["toolchains"])
             self.assertNotIn(str(home), json.dumps(data))
+            interpreter.unlink()
+            interpreter.symlink_to("/usr/bin/true")
+            self.assertEqual(self.diagnostics.collect("integrations")["status"], "unavailable")
+            interpreter.unlink()
+            interpreter.symlink_to("/usr/bin/python3")
+            # Simulate the exact early-build failure: the wheel is restored,
+            # but the previous refs were never advanced by prepare-current.
+            git("update-ref", "refs/project-os/installed-v1", older)
+            git("update-ref", "refs/project-os/integrated-main-v1", older)
+            record = {"request": {"target_sha": head}, "previous": source_receipt}
+            self.assertEqual(maintenance.reconcile_restored_distribution(record, head, "main", older), older)
+            self.assertEqual(maintenance.bound_checkout(source_receipt), (older, "main"))
+            git("merge", "--ff-only", head)
+            git("update-ref", "refs/project-os/installed-v1", head)
+            git("update-ref", "refs/project-os/integrated-main-v1", head)
             config.write_bytes(b"changed runtime")
             self.assertEqual(self.diagnostics.collect("integrations")["status"], "unavailable")
             # A descendant can carry the same state schema and still be unbound.

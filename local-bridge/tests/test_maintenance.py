@@ -1097,6 +1097,7 @@ class MaintenanceTests(unittest.TestCase):
                 patch.object(service, "checkout", side_effect=lambda: (head_now[0], "main")), \
                 patch.object(service, "lifecycle", side_effect=lifecycle), \
                 patch.object(service, "coordinator", side_effect=coordinator), \
+                patch.object(service, "reconcile_restored_distribution", side_effect=lambda record, head, branch, prior: head), \
                 patch.object(service, "readiness", side_effect=ready), \
                 patch.object(m, "git", side_effect=git):
             if exercise is not None:

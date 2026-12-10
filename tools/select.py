@@ -2,7 +2,6 @@
 """Asistente local de prompts Project OS; no ejecuta operaciones ni usa la red."""
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 import re
@@ -34,9 +33,73 @@ ENTRY_ROOT = Path(os.path.abspath(__file__)).parent.parent
 ROOT = Path(__file__).resolve().parent.parent
 if ENTRY_ROOT != ROOT and ENTRY_ROOT == Path.home() / 'project-os-v3':
     raise SystemExit('La ruta de la distribución instalada contiene un alias.')
-_support_spec = importlib.util.spec_from_file_location('project_local', ROOT / 'tools/project_local.py')
-project_local = importlib.util.module_from_spec(_support_spec)
-_support_spec.loader.exec_module(project_local)
+def load_project_local():
+    from types import ModuleType
+
+    helper = ROOT / 'tools/project_local.py'
+    if ROOT == Path.home() / 'project-os-v3' or any(os.path.lexists(ROOT / name) for name in
+            ('.venv/.project-os-v3', '.git/refs/project-os/installed-v1', '.git/project-os-ui-pending')):
+        # The installed launcher checks select.py itself; never load a
+        # worktree helper until its exact integrated binding is established.
+        try:
+            if ROOT != Path.home() / 'project-os-v3' or ROOT != ROOT.resolve(strict=True):
+                raise ValueError()
+            for folder in (ROOT, ROOT / '.git'):
+                info = folder.lstat()
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    raise ValueError()
+            def git(*args):
+                return subprocess.check_output(
+                    ['/usr/bin/git', '-C', str(ROOT), '-c', 'core.fsmonitor=false', *args],
+                    env={'PATH': '/usr/bin:/bin', 'HOME': str(Path.home()), 'LC_ALL': 'C',
+                         'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
+                         'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_NO_LAZY_FETCH': '1',
+                         'GIT_OPTIONAL_LOCKS': '0'}, stderr=subprocess.DEVNULL, timeout=10)
+            keys = git('config', '--local', '--no-includes', '--name-only', '--list').lower().splitlines()
+            if any(key.startswith((b'url.', b'include.', b'includeif.', b'http.', b'filter.')) for key in keys):
+                raise ValueError()
+            bound = git('show-ref', '--verify', '--hash', 'refs/project-os/installed-v1').strip()
+            if (not re.fullmatch(b'[0-9a-f]{40}', bound)
+                    or git('rev-parse', '--show-toplevel').rstrip(b'\n') != os.fsencode(ROOT)
+                    or git('config', '--local', '--get-all', 'remote.origin.url').strip()
+                    != b'https://github.com/codefusion-repo/project-os-v3.git'
+                    or git('rev-parse', 'HEAD').strip() != bound
+                    or bound not in git('rev-list', '--first-parent',
+                                       'refs/project-os/integrated-main-v1').splitlines()
+                    or os.path.lexists(ROOT / '.git/project-os-ui-pending')):
+                raise ValueError()
+            source = git('show', bound.decode('ascii') + ':tools/project_local.py')
+            if helper.resolve(strict=True) != helper or helper.read_bytes() != source:
+                raise ValueError()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise SystemExit('No se pudo verificar la distribución instalada; consulta la recuperación.') from None
+    else:
+        source = helper.read_bytes()
+    module = ModuleType('project_local')
+    module.__file__ = str(helper)
+    exec(compile(source, str(helper), 'exec'), module.__dict__)
+    return module
+
+
+project_local = load_project_local()
+
+
+def load_tool(name):
+    from types import ModuleType
+
+    path = ROOT / 'tools' / (name + '.py')
+    source = path.read_bytes()
+    if project_local.distribution_expected(ROOT):
+        sha = project_local.managed_revision(ROOT, clean=True)
+        if not sha or path.resolve(strict=True) != path:
+            raise ValueError('La fuente operativa no está verificada.')
+        expected = project_local.git_document(ROOT, sha, 'tools/' + name + '.py', isolated=True).encode()
+        if source != expected:
+            raise ValueError('La fuente operativa no coincide con la revisión instalada.')
+    module = ModuleType(name)
+    module.__file__ = str(path)
+    exec(compile(source, str(path), 'exec'), module.__dict__)
+    return module
 SOURCE_VERSION = None
 SOURCE_LOCAL_AVAILABLE = False
 SOURCE_DESCRIPTION = 'contenido local no equivalente a un SHA canónico verificado'
@@ -985,13 +1048,13 @@ def main(argv=None):
             print('Usa el launcher de la instalación gestionada.', file=sys.stderr)
             return 2
         # Explicit execution of a native provider CLI, independent of prompt generation.
-        spec = importlib.util.spec_from_file_location("provider_setup", ROOT / "tools/provider_setup.py")
-        provider = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(provider)
+        provider = load_tool("provider_setup")
         provider.activate_native_paths(ROOT)
         if argv[0] == "integrations":
+            if len(argv) == 3 and argv[1] == "--verify":
+                return provider.integration_verify(ROOT, argv[2])
             if argv[1:]:
-                print("Uso: project-os-v3 integrations", file=sys.stderr)
+                print("Uso: project-os-v3 integrations [--verify PROVEEDOR]", file=sys.stderr)
                 return 2
             print(json.dumps(provider.integration_inventory(ROOT), ensure_ascii=False))
             return 0
@@ -1034,9 +1097,9 @@ def main(argv=None):
         if args.providers:
             if any(value for key, value in vars(args).items() if key != 'providers'):
                 parser.error('--providers se ejecuta sin otras opciones')
-            spec = importlib.util.spec_from_file_location('provider_setup', ROOT / 'tools/provider_setup.py')
-            provider_setup = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(provider_setup)
+            if project_local.distribution_expected(ROOT) and not project_local.managed_revision(ROOT, clean=True):
+                parser.error('Usa el launcher de la instalación gestionada.')
+            provider_setup = load_tool('provider_setup')
             return provider_setup.guide(args.providers)
         check_sensitive(args.project, args.repo, args.workflow, *args.skill, args.locator, args.objective, args.feedback, args.question, args.output_dir, args.name, args.checkout, args.target_version, args.kit_base)
         if args.kit_base is not None and (args.workflow not in ('implement', 'review_for_close') or args.list
@@ -1068,13 +1131,8 @@ def main(argv=None):
             if terminal_prompt is None:
                 print('Falta prompt_toolkit; repara la instalación antes de usar la interfaz interactiva.', file=sys.stderr)
                 return 1
-            def load(name):
-                spec = importlib.util.spec_from_file_location(name, ROOT / 'tools' / (name + '.py'))
-                module = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(module)
-                return module
-            return load('administration_tui').Administration(
-                sys.modules[__name__], load('provider_setup')).run()
+            return load_tool('administration_tui').Administration(
+                sys.modules[__name__], load_tool('provider_setup')).run()
         project, config, remote = select_project(args.project, not cli)
         if args.configure:
             configure_project(project, config, args)

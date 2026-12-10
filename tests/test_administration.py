@@ -940,6 +940,20 @@ class ProductionAdministration(unittest.TestCase):
                                                   "--local-only", "status"])
                 self.assertEqual(stop_cmd[-2:], ["service", "stop"])
 
+    def test_withdrawal_does_not_depend_on_executable_but_broken_wheel(self):
+        with tempfile.TemporaryDirectory() as folder:
+            instance = Path(folder).resolve()
+            state = instance / "state"
+            state.mkdir(mode=0o700)
+            marker = state / "allow-browser"
+            marker.touch(mode=0o600)
+            with (patch.object(setup, "reviewed_local_admin", return_value=True),
+                  patch.object(setup, "bridge_observer", return_value=(Path("/usr/bin/false"), {}))):
+                rc, result = setup.bridge_local(ROOT, instance, "disconnect")
+            self.assertEqual(rc, 0)
+            self.assertTrue(result["browser_revoked"])
+            self.assertFalse(marker.exists())
+
     def test_local_admin_status_bootstrap_runs_without_installed_bridge(self):
         with tempfile.TemporaryDirectory() as folder:
             instance = Path(folder).resolve()
@@ -1924,31 +1938,33 @@ class IntegrationDiscovery(unittest.TestCase):
         output = self.home / "result"
         exe = self.home / "infisical"
         exe.write_text(
-            "#!/usr/bin/python3\nimport os, subprocess, sys\n"
+            "#!/usr/bin/python3\nimport os, json, sys\n"
             "assert os.environ['INFISICAL_TOKEN'] == 'fixture-ephemeral-token'\n"
             "assert 'fixture-ephemeral-token' not in ' '.join(sys.argv)\n"
             "assert os.environ['INFISICAL_DOMAIN'] == 'https://eu.infisical.com'\n"
+            "assert sys.argv[1:4] == ['export','--format','json']\n"
             "assert sys.argv[sys.argv.index('--domain') + 1] == 'https://eu.infisical.com'\n"
             "assert 'INFISICAL_PROFILE' not in os.environ\n"
-            "print('fixture-ephemeral-token', flush=True)\n"
-            "sys.exit(subprocess.call(sys.argv[sys.argv.index('--') + 1:]))\n")
+            "print(json.dumps([{'key':'SYNTHETIC_VALUE','value':'fixture-secret-value','secretValueHidden':False}]))\n")
         exe.chmod(0o700)
-        child = ("import os, pathlib; assert 'INFISICAL_TOKEN' not in os.environ; "
+        child = ("import os, pathlib; assert not any(k.startswith('INFISICAL_') for k in os.environ); "
+                 "assert os.environ['SYNTHETIC_VALUE']=='fixture-secret-value'; "
                  f"pathlib.Path({str(output)!r}).write_text('ran')")
         args = ["--machine", "run", "--projectId", "fixture-project", "--env", "fixture", "--",
                 "/usr/bin/python3", "-I", "-B", "-c", child]
         with (patch.dict(os.environ, {"INFISICAL_TOKEN": "other-token", "INFISICAL_DOMAIN": "https://wrong.invalid",
                                       "INFISICAL_PROFILE": "other-user"}),
-              patch.object(setup.shutil, "which", return_value=str(exe)),
+              patch.object(setup, "infisical_native_cli", return_value=(str(exe), "/usr/bin:/bin")),
               patch.object(setup, "infisical_json", return_value={"accessToken": "fixture-ephemeral-token"}),
               contextlib.redirect_stdout(io.StringIO()) as stdout):
             self.assertEqual(setup.infisical_command(args), 0)
             self.assertEqual(output.read_text(), "ran")
             self.assertNotIn("fixture-ephemeral-token", stdout.getvalue())
+            self.assertNotIn("fixture-secret-value", stdout.getvalue())
             self.assertEqual(os.environ["INFISICAL_TOKEN"], "other-token")
 
         output.unlink()
-        with (patch.object(setup.shutil, "which", return_value=str(exe)),
+        with (patch.object(setup, "infisical_native_cli", return_value=(str(exe), "/usr/bin:/bin")),
               patch.object(setup, "infisical_json", side_effect=ValueError("private-error-sentinel")),
               patch.object(setup, "infisical_user_verified", return_value=True) as user,
               contextlib.redirect_stderr(io.StringIO()) as stderr):
@@ -1958,12 +1974,77 @@ class IntegrationDiscovery(unittest.TestCase):
             self.assertNotIn("private-error-sentinel", stderr.getvalue())
             user.assert_not_called()
 
+        # A non-Git workspace is not a trusted native installation either.
         workspace = self.home / "workspace"
         workspace.mkdir()
-        (workspace / ".git").mkdir()
         candidate = workspace / "infisical"
         candidate.hardlink_to(exe)
         with (patch.object(setup.shutil, "which", return_value=str(candidate)),
               patch.object(setup, "infisical_json") as machine, contextlib.redirect_stderr(io.StringIO())):
             self.assertEqual(setup.infisical_command(args), 1)
             machine.assert_not_called()
+
+        # No secret that could change the target's startup environment or
+        # auth identity is accepted; the CLI's output remains private.
+        for key in ("INFISICAL_TOKEN", "LD_PRELOAD", "PATH"):
+            exe.write_text("#!/usr/bin/python3\nimport json\nprint(json.dumps([" +
+                           repr({"key": key, "value": "fixture-secret-value", "secretValueHidden": False}) + "]))\n")
+            with (patch.object(setup, "infisical_native_cli", return_value=(str(exe), "/usr/bin:/bin")),
+                  patch.object(setup, "infisical_json", return_value={"accessToken": "fixture-ephemeral-token"}),
+                  contextlib.redirect_stderr(io.StringIO()) as stderr):
+                self.assertEqual(setup.infisical_command(args), 1)
+                self.assertFalse(output.exists())
+                self.assertNotIn("fixture-secret-value", stderr.getvalue())
+
+    def test_user_status_distinguishes_absence_denial_and_unreachable(self):
+        for code, sessions, expected in (
+                (0, [], "not_authenticated"),
+                (1, [], "not_authenticated"),
+                (1, [{"principalType": "user", "status": "rejected",
+                      "verification": {"state": "rejected"}}], "denied"),
+                (1, [{"principalType": "user", "status": "authenticated",
+                      "verification": {"state": "unreachable"}}], "unconfirmed"),
+                (1, [{"principalType": "user", "status": "expired",
+                      "verification": {"state": "skipped"}}], "not_authenticated")):
+            with self.subTest(expected=expected), contextlib.redirect_stdout(io.StringIO()) as out:
+                with patch.object(setup, "probe", return_value=(code, json.dumps({"sessions": sessions}))):
+                    self.assertEqual(setup.infisical_command(["--verify", "user"]), 1)
+                self.assertEqual(json.loads(out.getvalue())["state"], expected)
+
+    def test_selective_native_routes_use_existing_identity_guards(self):
+        cases = (
+            ("Netlify", {"NETLIFY_AUTH_TOKEN": "sentinel"}, {"NETLIFY_USE_LEGACY_AUTH_STORAGE": "1"},
+             (0, '{"id":"private-account"}')),
+            ("AWS CLI v2", {"AWS_ACCESS_KEY_ID": "sentinel"}, {"AWS_PROFILE": "default"},
+             (0, '{"Arn":"arn:aws:iam::123456789012:user/private-account"}')),
+            ("OCI CLI", {"OCI_CLI_AUTH": "sentinel"}, {"OCI_CLI_AUTH": "api_key", "OCI_CLI_PROFILE": "DEFAULT"},
+             (0, "private-account")),
+        )
+        for name, overrides, required, response in cases:
+            with self.subTest(name=name), contextlib.redirect_stdout(io.StringIO()) as out:
+                calls = []
+                def fake_probe(args, **kwargs):
+                    env = setup.native_environment(args)
+                    calls.append((args, kwargs, env))
+                    for key, value in required.items():
+                        self.assertEqual(env[key], value)
+                    for key in overrides.keys() - required.keys():
+                        self.assertNotIn(key, env)
+                    return response
+                with (patch.dict(os.environ, overrides), patch.object(setup, "probe", side_effect=fake_probe),
+                      patch.object(setup, "read_native_ini", return_value=Mock(has_section=lambda _: True))):
+                    self.assertEqual(setup.integration_verify(ROOT, name), 0)
+                self.assertEqual(calls[0][0], list(setup.NATIVE[name]["verify"]))
+                self.assertNotIn("private-account", out.getvalue())
+                self.assertEqual(json.loads(out.getvalue())["state"], "verified")
+        with (patch.object(setup, "bridge_runtime", return_value=Path("/fixture/python")),
+              patch.object(setup, "probe", return_value=(0, "private-account")) as probe,
+              contextlib.redirect_stdout(io.StringIO()) as out):
+            self.assertEqual(setup.integration_verify(ROOT, "Google Drive"), 0)
+            self.assertEqual(probe.call_args.args[0][-3:], ["-m", "project_os_bridge.drive_setup", "verify"])
+            self.assertNotIn("private-account", out.getvalue())
+        with (patch.object(setup, "gcloud_account", return_value="private@example.invalid"),
+              patch.object(setup, "probe", side_effect=[(0, '{"auth":{}}'), (1, "")]),
+              contextlib.redirect_stdout(io.StringIO()) as out):
+            self.assertEqual(setup.integration_verify(ROOT, "Google Cloud CLI"), 1)
+            self.assertEqual(json.loads(out.getvalue())["state"], "unconfirmed")

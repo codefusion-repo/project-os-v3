@@ -251,6 +251,32 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' "$body"
                 self.assertEqual((prepared / "project-os-bridge.service").read_bytes(), unit)
                 self.assertEqual((root / "oauth.json").read_bytes(), before)
 
+    def test_initial_jobs_resumes_cuts_without_recreating_historical_state(self):
+        from project_os_bridge.service_setup import prepare_initial_jobs
+        from project_os_bridge.core import Jobs
+        import sqlite3
+        for with_logs in (False, True):
+            with self.subTest(with_logs=with_logs), tempfile.TemporaryDirectory() as folder:
+                state = Path(folder).resolve()
+                write_new(state / ".jobs-initializing", b"initial jobs v1\n")
+                write_new(state / "jobs.sqlite3", b"")
+                if with_logs:
+                    (state / "logs").mkdir(mode=0o700)
+                prepare_initial_jobs(state)
+                self.assertFalse((state / ".jobs-initializing").exists())
+                self.assertEqual(Jobs(state, read_only=True).running(), [])
+                (state / "jobs.sqlite3").unlink()
+                with self.assertRaises(RuntimeError):
+                    prepare_initial_jobs(state)
+                self.assertFalse((state / "jobs.sqlite3").exists())
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder).resolve()
+            (state / "logs").mkdir(mode=0o700)
+            write_new(state / "jobs.sqlite3", b"")
+            with self.assertRaises(sqlite3.Error):
+                prepare_initial_jobs(state)
+            self.assertFalse((state / ".jobs-initializing").exists())
+
     def test_stop_child(self):
         import subprocess
         child=subprocess.Popen([sys.executable,"-c","import time; time.sleep(60)"])

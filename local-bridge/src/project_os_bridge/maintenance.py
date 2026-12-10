@@ -1208,9 +1208,13 @@ class Maintenance:
             require_no_local_recovery(self.root)
             if receipt(self.venv) != record["previous"]:
                 raise RuntimeError("Restored receipt changed")
+            head, _ = self.bound_checkout(record["previous"])
+            target = record["request"]["target_sha"]
+            if head != target:
+                git(self.kit, "merge-base", "--is-ancestor", head, target)
 
         if (diagnostic["step"] not in COORDINATOR_STEPS
-                or FLAGS[0] not in record["flags"] or self.checkout()[0] != record["request"]["target_sha"]):
+                or FLAGS[0] not in record["flags"]):
             raise RuntimeError("Recovered installation does not match the request")
         private_dir(self.state)
         verify_installation()
@@ -1258,7 +1262,42 @@ class Maintenance:
             self.check_opt_ins(stamps, set(record["flags"]), token)
             yield
 
-    def recover_failed_update(self, record, head, branch, stamps, token):
+    def reconcile_restored_distribution(self, record, head, branch, previous_head):
+        """Reconcile only the exact stopped update and its prior binding."""
+        if self.kit != Path.home() / "project-os-v3" or self.kit.resolve(strict=True) != self.kit:
+            raise PermissionError("Managed distribution required")
+        private_dir(self.kit / ".git")
+        fd = os.open(self.kit / ".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if (self.checkout() != (head, branch)
+                    or head != record["request"]["target_sha"]
+                    or receipt(self.venv) != record["previous"]
+                    or any(not row.startswith("H ") for row in git(self.kit, "ls-files", "-v").splitlines())
+                    or os.path.lexists(self.kit / ".git/project-os-ui-pending")):
+                raise RuntimeError("Restored distribution changed")
+            bound = git(self.kit, "show-ref", "--verify", "--hash", "refs/project-os/installed-v1")
+            integrated = git(self.kit, "rev-list", "--first-parent", "refs/project-os/integrated-main-v1").splitlines()
+            if bound == previous_head and previous_head != head:
+                if previous_head not in integrated:
+                    raise RuntimeError("Prior distribution unverified")
+                git(self.kit, "merge-base", "--is-ancestor", previous_head, head)
+                if branch == "main":
+                    git(self.kit, "reset", "--keep", previous_head)
+                elif branch == "HEAD":
+                    git(self.kit, "checkout", "--detach", "--no-overwrite-ignore", previous_head)
+                else:
+                    raise RuntimeError("Unsupported maintenance branch")
+                head = previous_head
+            elif bound != head:
+                raise RuntimeError("Unexpected distribution binding")
+            if self.bound_checkout(record["previous"]) != (head, branch):
+                raise RuntimeError("Restored distribution unverified")
+        finally:
+            os.close(fd)
+        return head
+
+    def recover_failed_update(self, record, head, branch, stamps, token, *, previous_head):
         req = record["request"]
         suspended = set(record["flags"])
         start_attempted = False
@@ -1270,6 +1309,7 @@ class Maintenance:
                 if (self.checkout() != (head, branch) or receipt(self.venv) != record["previous"]
                         or os.path.lexists(self.venv.parent / ".venv-install.guard/active.json")):
                     raise RuntimeError("Restore changed after release")
+                head = self.reconcile_restored_distribution(record, head, branch, previous_head)
             with diagnostic_step("recovery_opt_ins"):
                 self.check_opt_ins(stamps, suspended, token)
             with diagnostic_step("recovery_start"):
@@ -1278,8 +1318,9 @@ class Maintenance:
                     self.lifecycle("start")
             with diagnostic_step("recovery_readiness"):
                 self.readiness()
-                if receipt(self.venv) != record["previous"]:
-                    raise RuntimeError("Restored receipt changed")
+                if (receipt(self.venv) != record["previous"]
+                        or self.bound_checkout(record["previous"]) != (head, branch)):
+                    raise RuntimeError("Restored binding changed")
             with diagnostic_step("recovery_opt_ins"):
                 self.resume_opt_ins(record, stamps, token)
         except DiagnosticFailure as exc:
@@ -1332,6 +1373,7 @@ class Maintenance:
             request_arg = ("--maintenance-request", ident)
             token = ("maintenance:" + ident + "\n").encode("ascii")
             head, branch, flags = self.preflight(record)
+            previous_head = head
             if req["action"] == "update":
                 with diagnostic_step("git_fetch"):
                     remote = git(self.kit, "ls-remote", "--exit-code", ORIGIN, "refs/heads/main")
@@ -1420,7 +1462,8 @@ class Maintenance:
                     and isinstance(exc, DiagnosticFailure)):
                 recovery = None
                 if exc.rollback == "restored":
-                    recovery = self.recover_failed_update(record, head, branch, stamps, token)
+                    recovery = self.recover_failed_update(record, head, branch, stamps, token,
+                                                          previous_head=previous_head)
                 elif exc.rollback == "restore_unconfirmed":
                     recovery = {"state": "UNCONFIRMED", "diagnostic": {
                         "step": "coordinator_restore", "code": "CHECK_FAILED", "exit_code": None}}
