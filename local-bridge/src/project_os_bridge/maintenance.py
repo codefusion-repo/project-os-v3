@@ -150,16 +150,17 @@ def diagnostic_step(step):
         LOG.info("maintenance_check outcome=PASS step=%s", step)
 
 
-def private_dir(path):
+def private_dir(path, *, allow_read=False):
     if not path.is_absolute() or path.resolve(strict=True) != path:
         raise PermissionError("Unsafe maintenance directory")
     info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+    forbidden = 0o022 if allow_read else 0o077
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & forbidden:
         raise PermissionError("Unsafe maintenance directory")
 
 
-def private_bytes(path, limit):
-    private_dir(path.parent)
+def private_bytes(path, limit, *, allow_parent_read=False):
+    private_dir(path.parent, allow_read=allow_parent_read)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
         info = os.fstat(fd)
@@ -1072,7 +1073,15 @@ class Maintenance:
         launcher = Path.home() / ".local/bin/project-os-v3"
         if launcher.resolve(strict=True) != launcher or launcher.lstat().st_mode & 0o777 != 0o700:
             raise RuntimeError("Launcher publication incomplete")
-        current = private_bytes(launcher, 16384)
+        # The installer permits a user-owned executable directory such as
+        # ~/.local/bin with mode 0755. Its ancestors must not permit writes
+        # by other users (root-owned sticky directories such as /tmp excepted).
+        for parent in launcher.parents:
+            info = parent.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or
+                    (info.st_mode & 0o022 and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX))):
+                raise PermissionError("Unsafe launcher directory")
+        current = private_bytes(launcher, 16384, allow_parent_read=True)
         if current != expected:
             # Restore only bytes matching the same approved target.
             if restored_target is None or restored_target == head:
@@ -1087,7 +1096,7 @@ class Maintenance:
                     stream.flush()
                     os.fchmod(stream.fileno(), 0o700)
                     os.fsync(stream.fileno())
-                if private_bytes(launcher, 16384) != current:
+                if private_bytes(launcher, 16384, allow_parent_read=True) != current:
                     raise RuntimeError("Launcher changed during recovery")
                 os.replace(tmp, launcher)
             finally:
@@ -1096,7 +1105,7 @@ class Maintenance:
         # Reconcile a preceding rename whose directory sync failed as well.
         if restored_target is not None:
             sync_dir(launcher.parent)
-        if private_bytes(launcher, 16384) != expected:
+        if private_bytes(launcher, 16384, allow_parent_read=True) != expected:
             raise RuntimeError("Launcher publication incomplete")
 
     def lifecycle(self, action, *, active_states=None):

@@ -273,12 +273,17 @@ class DiagnosticsTests(unittest.TestCase):
             collision.unlink()
             launcher = home / ".local/bin/project-os-v3"
             launcher.parent.mkdir(parents=True)
+            launcher.parent.chmod(0o755)
             launcher.touch(mode=0o700)
             launcher.write_bytes(maintenance.launcher_bytes(head))
             self.assertNotEqual(launcher.read_bytes(), maintenance.launcher_bytes(older))
             self.assertEqual(maintenance.reconcile_restored_distribution(record, head, "main", older), older)
             self.assertEqual(launcher.read_bytes(), maintenance.launcher_bytes(older))
             maintenance.verify_launcher(older)
+            launcher.parent.chmod(0o775)
+            with self.assertRaises(PermissionError):
+                maintenance.verify_launcher(older)
+            launcher.parent.chmod(0o755)
             launcher.write_text("#!/bin/sh\nexit 0\n")
             with self.assertRaises(RuntimeError):
                 maintenance.verify_launcher(older)
