@@ -239,6 +239,90 @@ def canonical_json(endpoint):
         self.git(self.kit, "restore", "version.txt")
         self.assertNotEqual(self.install("--prepare-current", next_sha, source=self.kit / "install.sh").returncode, 0)
 
+    def test_retire_obsolete_initial_bridge_install_and_update_to_current_main(self):
+        relative = Path("local-bridge/scripts/upgrade.py")
+        (self.staging / relative).parent.mkdir()
+        shutil.copy2(ROOT / relative, self.staging / relative)
+        self.sha = self.commit(self.staging, "include the Bridge coordinator")
+        self.git(self.staging, "push", "-q", self.remote, "HEAD:main")
+        self.bootstrap_ui()
+        bridge = self.kit / "local-bridge"
+        venv = bridge / ".venv"
+        venv.mkdir(mode=0o700)
+        partial = venv / "partial"
+        partial.write_bytes(b"private incomplete wheel installation")
+        guard = bridge / ".venv-install.guard"
+        guard.mkdir(mode=0o700)
+        active = guard / "active.json"
+        digest = "a" * 64
+        current_boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        tx = {"format": 1, "path": str(venv), "sha": self.sha, "wheel": digest,
+              "prior": None, "candidate_identity": None, "root": None,
+              "phase": "writing", "group": os.getpgrp(), "boot": current_boot}
+        active.touch(mode=0o600)
+        active.write_text(json.dumps(tx) + "\n")
+
+        def coordinator(action, wheel_digest=digest):
+            return subprocess.run(
+                ["/usr/bin/python3", "-I", "-B", self.kit / relative, action, self.sha,
+                 "--expected-wheel", wheel_digest], cwd=self.cwd, env=self.env, text=True, capture_output=True)
+
+        self.assertEqual(coordinator("retire-initial").returncode, 1)
+        target = self.next_main()
+        script = self.kit / "install.sh"
+        retry = coordinator("install")
+        self.assertEqual(retry.returncode, 1, retry.stderr)
+        self.assertIn("coordinator_install_provenance INVALID_DATA", retry.stderr)
+        blocked = self.install(target, source=script)
+        self.assertIn("mantenimiento Bridge autorizado", blocked.stderr)
+        before = active.read_bytes()
+        live_writer = coordinator("retire-initial")
+        self.assertEqual(live_writer.returncode, 1, live_writer.stderr)
+        self.assertIn("coordinator_retire_initial CHECK_FAILED", live_writer.stderr)
+        self.assertEqual(active.read_bytes(), before)
+        self.assertTrue(partial.exists())
+
+        tx["boot"] = "00000000-0000-0000-0000-000000000000"
+        active.write_text(json.dumps(tx) + "\n")
+        before = active.read_bytes()
+        wrong_digest = coordinator("retire-initial", "b" * 64)
+        self.assertEqual(wrong_digest.returncode, 1, wrong_digest.stderr)
+        self.assertIn("coordinator_retire_initial INVALID_DATA", wrong_digest.stderr)
+        receipt = venv / ".project-os-bridge-install.json"
+        receipt.touch(mode=0o600)
+        receipt.write_text(json.dumps({"sha": self.sha, "wheel_sha256": "b" * 64}))
+        self.assertEqual(coordinator("retire-initial").returncode, 1)
+        receipt.write_text(json.dumps({"sha": self.sha, "wheel_sha256": digest}))
+        receipt_bytes = receipt.read_bytes()
+        instance = self.home / ".project-os-bridge"
+        instance.mkdir()
+        self.assertEqual(coordinator("retire-initial").returncode, 1)
+        instance.rmdir()
+        self.assertEqual(active.read_bytes(), before)
+        partial_bytes = partial.read_bytes()
+
+        for _ in range(2):
+            retired = coordinator("retire-initial")
+            self.assertEqual(retired.returncode, 0, retired.stderr)
+            self.assertFalse(active.exists())
+            self.assertFalse(venv.exists())
+        journal, = guard.glob("retired-*.json")
+        candidate, = guard.glob("candidate-*")
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual((candidate / "partial").read_bytes(), partial_bytes)
+        self.assertEqual((candidate / receipt.name).read_bytes(), receipt_bytes)
+        self.set_evidence(event="pull_request")
+        self.assertNotEqual(self.install(target, source=script).returncode, 0)
+        self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
+        self.set_evidence(digest="c" * 64)
+        updated = self.install(target, source=script)
+        self.assertEqual(updated.returncode, 0, updated.stderr)
+        self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), target)
+        self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/installed-v1"), target)
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual((candidate / "partial").read_bytes(), partial_bytes)
+        self.assertEqual((candidate / receipt.name).read_bytes(), receipt_bytes)
+
     def test_update_preserves_foreign_launcher_and_requires_explicit_change_of_source(self):
         self.bootstrap_ui()
         before = self.launcher.read_bytes()

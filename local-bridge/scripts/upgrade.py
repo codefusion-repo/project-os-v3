@@ -620,7 +620,7 @@ def launch_build(kit, sha, wheel, active, tx, fds, *, host):
                                  pass_fds=(*fds, reader))
         os.close(reader)
         reader = None
-        tx.update(group=child.pid, phase="writing")
+        tx.update(group=child.pid, boot=boot_id(), phase="writing")
         save_json(active, tx)
         os.write(writer, b"Y")
     finally:
@@ -783,35 +783,44 @@ def replace(kit, sha, wheel, guard, fds, bound_python,
     print("BRIDGE UPGRADE PASS; previous venv retained offline; unit remains fenced", flush=True)
 
 
+def initial_transaction(venv, journal, sha, wheel):
+    if os.path.lexists(venv.parent / BACKUP) or any(venv.parent.glob(ARCHIVE_PREFIX + "*")):
+        raise RuntimeError("Retained maintenance backup")
+    if not os.path.lexists(journal):
+        return None
+    tx = private_json(journal, 16384)
+    verify_transaction(tx, venv, sha)
+    if (tx["prior"] is not None or tx["wheel"] != wheel or tx["candidate_identity"] is not None
+            or tx["phase"] not in ("prepared", "writing")):
+        raise ValueError("Operation must match the original initial installation")
+    return tx
+
+
+def initial_candidate_receipt(venv, sha, wheel):
+    directory(venv)
+    try:
+        receipt = private_json(venv / RECEIPT, 1024)
+    except (FileNotFoundError, ValueError):
+        # The build may have stopped before publishing a complete receipt.
+        return None
+    if receipt != {"sha": sha, "wheel_sha256": wheel}:
+        raise ValueError("Existing bridge receipt preserved")
+    return receipt
+
+
 def initial_install(kit, sha, wheel, guard, fd, run=None):
     if run is None:
         run = build_runner()
     venv = kit / "local-bridge" / ".venv"
     active = guard / ACTIVE
-    if os.path.lexists(venv.parent / BACKUP) or any(venv.parent.glob(ARCHIVE_PREFIX + "*")):
-        raise RuntimeError("Retained maintenance backup")
-    if os.path.lexists(active):
-        tx = private_json(active, 16384)
-        verify_transaction(tx, venv, sha)
-        if (tx["prior"] is not None or tx["wheel"] != wheel or tx["candidate_identity"] is not None
-                or tx["phase"] not in ("prepared", "writing")):
-            raise ValueError("Retry must match the original initial installation")
+    tx = initial_transaction(venv, active, sha, wheel)
+    if tx is not None:
         no_rollback_mounts(venv)
-        if os.path.lexists(venv):
-            directory(venv)
-            try:
-                observed = private_json(venv / RECEIPT, 1024)
-            except (FileNotFoundError, ValueError):
-                # The build may have stopped before publishing a complete receipt.
-                move(venv, guard / ("candidate-" + uuid.uuid4().hex))
-            else:
-                if observed != {"sha": sha, "wheel_sha256": wheel}:
-                    raise ValueError("Existing bridge receipt preserved")
+        if os.path.lexists(venv) and initial_candidate_receipt(venv, sha, wheel) is None:
+            move(venv, guard / ("candidate-" + uuid.uuid4().hex))
         # Confirm prior renames even if their fsync was interrupted.
         sync_directory(venv.parent)
         sync_directory(guard)
-    else:
-        tx = None
     if os.path.lexists(venv):
         observed = identity(venv)["receipt"]
         if (observed is None or observed["sha"] != sha
@@ -837,6 +846,47 @@ def initial_install(kit, sha, wheel, guard, fd, run=None):
     sync_directory(venv.parent)
     finish(active, tx)
     print("BRIDGE INSTALL PASS; TUI available; no service started.", flush=True)
+
+
+def retire_initial_install(kit, sha, wheel, guard):
+    if not DIGEST.fullmatch(wheel or "") or kit != Path.home() / "project-os-v3":
+        raise ValueError("Managed installation and original wheel digest required")
+    local = run_path(str(kit / "tools/project_local.py"))
+    if local["managed_revision"](kit) != sha or local["canonical_main"]() == sha:
+        raise ValueError("Expected an obsolete managed installation")
+    # The managed service and its data require this instance. Its presence
+    # excludes retirement even if the runtime or unit is now unavailable.
+    if os.path.lexists(kit.parent / ".project-os-bridge"):
+        raise RuntimeError("Existing Bridge instance preserved")
+
+    venv = kit / "local-bridge/.venv"
+    active = guard / ACTIVE
+    archived = guard / f"retired-{sha}-{wheel}.json"
+    candidate = guard / f"candidate-{sha}-{wheel}"
+    pending = os.path.lexists(active)
+    if pending and os.path.lexists(archived):
+        raise ValueError("Conflicting initial journals")
+    tx = initial_transaction(venv, active if pending else archived, sha, wheel)
+    if tx is None or (tx["phase"] == "prepared") != (tx["group"] is None):
+        raise ValueError("Expected the exact initial journal")
+
+    no_rollback_mounts(venv, candidate)
+    present = os.path.lexists(venv)
+    moved = os.path.lexists(candidate)
+    if (present and (moved or not pending)) or ((present or moved) and tx["phase"] != "writing"):
+        raise ValueError("Conflicting initial candidate")
+    for path, exists in ((venv, present), (candidate, moved)):
+        if exists:
+            initial_candidate_receipt(path, sha, wheel)
+    if present:
+        move(venv, candidate)
+    else:
+        # Confirm any interrupted rename before releasing the journal barrier.
+        sync_directory(venv.parent)
+        sync_directory(guard)
+    if pending:
+        move(active, archived)
+    print("BRIDGE INITIAL INSTALL RETIRED; archived evidence preserved; update the distribution normally.")
 
 
 @contextmanager
@@ -1014,8 +1064,8 @@ def local_restore(kit, guard, bound_python, root, request_id):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("install", "fence", "upgrade", "restore", "release", "recover-release",
-                                           "recover"))
+    parser.add_argument("action", choices=("install", "retire-initial", "fence", "upgrade", "restore", "release",
+                                           "recover-release", "recover"))
     parser.add_argument("reviewed_sha")
     parser.add_argument("--root", type=Path)
     parser.add_argument("--bound-python", type=Path)
@@ -1035,14 +1085,14 @@ def main():
         if args.expected_wheel is not None and not DIGEST.fullmatch(args.expected_wheel):
             raise ValueError("Invalid expected wheel digest")
         if (args.maintenance_request is not None and
-                (not DIGEST.fullmatch(args.maintenance_request) or args.action == "install")
+                (not DIGEST.fullmatch(args.maintenance_request) or args.action in ("install", "retire-initial"))
                 or args.action in ("recover-release", "recover") and args.maintenance_request is None):
             raise ValueError("Invalid maintenance request selection")
         stage = "coordinator_host"
         run = build_runner() if args.action in ("install", "upgrade") else None
         stage = "coordinator_guard"
         with ExitStack() as stack:
-            if args.action in ("install", "upgrade", "recover"):
+            if args.action in ("install", "retire-initial", "upgrade", "recover"):
                 stack.enter_context(ui_installation_lock(kit))
                 verify_checkout(kit, args.reviewed_sha)
             if args.action == "install":
@@ -1054,11 +1104,15 @@ def main():
             stage = "coordinator_guard"
             guard, fd = stack.enter_context(checkout_guard(kit))
             verify_checkout(kit, args.reviewed_sha)
-            if args.action == "install":
+            if args.action in ("install", "retire-initial"):
                 if any((args.root, args.bound_python, args.previous_sha, args.previous_wheel)):
                     raise ValueError("Initial install has no maintenance parameters")
-                stage = "coordinator_install"
-                initial_install(kit, args.reviewed_sha, args.expected_wheel, guard, fd, run=run)
+                if args.action == "install":
+                    stage = "coordinator_install"
+                    initial_install(kit, args.reviewed_sha, args.expected_wheel, guard, fd, run=run)
+                else:
+                    stage = "coordinator_retire_initial"
+                    retire_initial_install(kit, args.reviewed_sha, args.expected_wheel, guard)
                 return
             if args.root is None or args.bound_python is None:
                 raise ValueError("Exact instance and bound Python required")

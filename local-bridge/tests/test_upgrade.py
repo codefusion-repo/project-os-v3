@@ -149,6 +149,50 @@ class UpgradeTests(unittest.TestCase):
                     if partial:
                         self.assertEqual((archived[0] / "partial").read_bytes(), b"private incomplete build")
 
+    def test_initial_retry_after_reboot_publishes_current_boot_before_worker_permit(self):
+        shutil.rmtree(self.venv)
+        self.venv.mkdir(mode=0o700)
+        (self.venv / "partial").write_bytes(b"incomplete before reboot")
+        previous_boot = "00000000-0000-0000-0000-000000000001"
+        current_boot = "00000000-0000-0000-0000-000000000002"
+        old_group, new_group = 123, 456
+        child = Mock(pid=new_group, wait=Mock(return_value=0))
+        host = dict.fromkeys(upgrade.INTERPRETER_FIELDS)
+
+        def permit(_fd, data):
+            self.assertEqual(data, b"Y")
+            published = upgrade.private_json(self.active)
+            self.assertEqual((published["group"], published["boot"], published["phase"]),
+                             (new_group, current_boot, "writing"))
+            with self.assertRaisesRegex(RuntimeError, "process group"):
+                upgrade.no_writers(published)
+            self.make_venv(self.venv, "completed")
+            self.write_receipt(self.venv, self.sha, self.wheel)
+            return len(data)
+
+        def build(*args):
+            upgrade.launch_build(*args, host=host)
+
+        with (patch.object(upgrade, "boot_id", return_value=previous_boot),
+              upgrade.checkout_guard(self.kit)):
+            tx = upgrade.new_transaction(self.venv, self.sha, self.wheel)
+            tx.update(group=old_group, phase="writing")
+            upgrade.save_json(self.active, tx)
+        with (patch.object(upgrade, "boot_id", return_value=current_boot),
+              patch.object(upgrade, "validated_host_python", return_value="/usr/bin/python3"),
+              patch.object(upgrade.subprocess, "Popen", return_value=child),
+              patch.object(upgrade.os, "killpg", side_effect=[None, ProcessLookupError(), ProcessLookupError()]) as kill,
+              patch.object(upgrade.os, "write", side_effect=permit) as release,
+              upgrade.checkout_guard(self.kit) as (guard, fd)):
+            upgrade.initial_install(self.kit, self.sha, self.wheel, guard, fd, run=build)
+        release.assert_called_once()
+        child.wait.assert_called_once()
+        self.assertEqual([attempt.args for attempt in kill.call_args_list], [(new_group, 0)] * 3)
+        self.assertFalse(self.active.exists())
+        archived, = self.guard.glob("candidate-*")
+        self.assertEqual((archived / "partial").read_bytes(), b"incomplete before reboot")
+        upgrade.validate_receipt(self.venv, self.sha, self.wheel)
+
     def test_success_and_explicit_restore_at_original_path(self):
         self.replace(self.candidate)
         self.assertEqual((self.venv / "identity").read_text(), "new")

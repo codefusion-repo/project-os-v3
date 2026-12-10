@@ -12,6 +12,7 @@ import re
 import shutil
 import shlex
 import selectors
+import ssl
 import stat
 import subprocess
 import sys
@@ -667,8 +668,13 @@ def infisical_json(domain, endpoint, *, payload=None, token=None):
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(domain + endpoint,
         data=json.dumps(payload).encode() if payload is not None else None, headers=headers)
-    opener = urllib.request.build_opener(NoRedirect())
     try:
+        # WSL uses the system CA bundle. Load it directly so caller-provided
+        # proxy settings and OpenSSL trust paths do not select the recipient.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile="/etc/ssl/certs/ca-certificates.crt")
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context), NoRedirect())
         with opener.open(request, timeout=20) as response:
             raw = response.read(65537)
         if len(raw) > 65536:

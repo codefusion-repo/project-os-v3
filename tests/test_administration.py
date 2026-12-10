@@ -1,16 +1,19 @@
 import asyncio
 import contextlib
+from email.message import Message
 import io
 import importlib.util
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.response import addinfourl
 
 from test_select import selector
 
@@ -56,6 +59,43 @@ class RecordingUI:
 
 
 class Providers(unittest.TestCase):
+    def test_infisical_https_uses_direct_system_trust_and_rejects_redirects(self):
+        domain = "https://infisical.example.invalid"
+        endpoint = "/api/v1/auth/universal-auth/login"
+        payload = {"clientId": "fixture-client", "clientSecret": "fixture-secret"}
+        redirects = False
+        requests = []
+
+        def https_open(handler, request):
+            self.assertFalse(request.has_proxy())
+            self.assertEqual(handler._context.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(handler._context.check_hostname)
+            self.assertTrue(handler._context.get_ca_certs())
+            self.assertEqual(request.full_url, domain + endpoint)
+            self.assertEqual(json.loads(request.data), payload)
+            requests.append(request.full_url)
+            headers = Message()
+            if redirects:
+                headers["Location"] = "https://other.example.invalid/"
+            response = addinfourl(io.BytesIO(b'{"accessToken":"fixture-access"}'),
+                                  headers, request.full_url, 302 if redirects else 200)
+            response.msg = "fixture response"
+            return response
+
+        overrides = {"https_proxy": "http://proxy.example.invalid:8080",
+                     "SSL_CERT_FILE": "/nonexistent-fixture-file.pem",
+                     "SSL_CERT_DIR": "/nonexistent-fixture-ca-dir"}
+        with (patch.dict(os.environ, overrides),
+              patch.object(setup.urllib.request, "getproxies", side_effect=AssertionError("inherited proxy")),
+              patch.object(setup.urllib.request.HTTPSHandler, "https_open", https_open)):
+            result = setup.infisical_json(domain, endpoint, payload=payload)
+            self.assertEqual(result, {"accessToken": "fixture-access"})
+            redirects = True
+            with self.assertRaisesRegex(ValueError, "^INFISICAL_HTTP_302$"):
+                setup.infisical_json(domain, endpoint, payload=payload)
+            self.assertEqual({key: os.environ[key] for key in overrides}, overrides)
+        self.assertEqual(requests, [domain + endpoint] * 2)
+
     @unittest.skipUnless(Path("/").stat().st_uid == 0, "Requires native root-owned directory chain")
     def test_drive_import_directory_rejects_unsafe_ancestors(self):
         with tempfile.TemporaryDirectory() as path:
