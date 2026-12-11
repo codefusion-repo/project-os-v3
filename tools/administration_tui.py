@@ -818,8 +818,15 @@ class Administration:
     def prepare_bridge(self):
         python = self.python()
         if python is None:
+            from runpy import run_path
+
             bridge = self.root / "local-bridge"
-            retry = os.path.lexists(bridge / ".venv-install.guard/active.json")
+            guard = Path(__file__).resolve().parents[1] / "local-bridge/src/project_os_bridge/maintenance_guard.py"
+            try:
+                retry = run_path(str(guard))["installation_pending"](bridge / ".venv-install.guard")
+            except (OSError, RuntimeError):
+                self.ui.show("Local Bridge", ["Estado de instalación sin confirmar. Revisa la guarda y el runbook."])
+                return
             if os.path.lexists(bridge / ".venv") and not retry:
                 self.ui.show("Local Bridge", ["El entorno existente se conserva. Revisa el receipt y el runbook."])
                 return

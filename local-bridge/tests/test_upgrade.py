@@ -211,6 +211,9 @@ class UpgradeTests(unittest.TestCase):
     def test_public_cli_recovers_rollback_cut_before_archiving_oauth(self):
         self.public_cli_recovery(rollback_cut="before_archive")
 
+    def test_public_cli_recovers_fenced_rollback_after_failed_transition(self):
+        self.public_cli_recovery(rollback_cut="before_restore")
+
     def test_public_cli_releases_verified_failed_production_restore(self):
         self.public_cli_recovery(failed=True)
 
@@ -397,8 +400,9 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual(git("rev-parse", upgrade.INSTALL_REF), self.sha)
             self.assertEqual(git("rev-parse", upgrade.INTEGRATED_REF), self.sha)
             cli("fence")
-            before_archive = rollback_cut == "before_archive"
-            if before_archive:
+            before_restore = rollback_cut == "before_restore"
+            intact = before_restore or rollback_cut == "before_archive"
+            if intact:
                 sidecar = root / "state/oauth-audit.jsonl"
                 sidecar.touch(mode=0o600)
                 sidecar.write_bytes(b"fixture OAuth audit\n")
@@ -414,7 +418,7 @@ class UpgradeTests(unittest.TestCase):
             else:
                 cli("restore")
                 cli("release")
-            installed_sha, installed_wheel = ((self.sha, self.wheel) if before_archive else
+            installed_sha, installed_wheel = ((self.sha, self.wheel) if intact else
                                                (self.old_sha, self.old_wheel))
             self.assertEqual(upgrade.identity(self.venv)["receipt"]["sha"], installed_sha)
             self.assertEqual(git("rev-parse", "HEAD"), self.sha)
@@ -422,11 +426,20 @@ class UpgradeTests(unittest.TestCase):
             ident = "b" * 64
             record = {"request": m.request("rollback", self.sha, self.old_sha, self.old_wheel, None, ident),
                       "previous": {"sha": self.sha, "wheel_sha256": self.wheel},
-                      "state": "RUNNING", "stage": "restoring" if rollback_cut else "starting",
+                      "state": "RUNNING",
+                      "stage": "fenced" if before_restore else "restoring" if rollback_cut else "starting",
                       "flags": list(m.FLAGS), "updated_at": "fixture"}
             with service.locked():
                 m.save(service.active, record)
-                if not before_archive:
+                if before_restore:
+                    with (patch.object(m, "save", side_effect=OSError("fixture transition cut")),
+                          self.assertRaises(m.DiagnosticFailure) as failed_transition):
+                        service.transition(record, "RUNNING", "restoring")
+                    service.transition(record, "LOCAL_RECOVERY_REQUIRED", "fenced",
+                                       failed_transition.exception.diagnostic)
+                    diagnostic = service.store / (ident + ".diagnostic.json")
+                    before[diagnostic] = (diagnostic.stat().st_ino, diagnostic.read_bytes())
+                elif not intact:
                     service.transition(record, "LOCAL_RECOVERY_REQUIRED", record["stage"],
                                        m.failure(record["stage"], RuntimeError("fixture interruption")))
             db = service.state / "jobs.sqlite3"
@@ -440,24 +453,36 @@ class UpgradeTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     service.recover_local(ident)
                 journal.unlink()
-                foreign_wheel = self.old_wheel if before_archive else self.wheel
+                foreign_wheel = self.old_wheel if intact else self.wheel
                 self.write_receipt(self.venv, installed_sha, foreign_wheel)
                 with self.assertRaises(SystemExit):
                     service.recover_local(ident)
                 self.write_receipt(self.venv, installed_sha, installed_wheel)
                 self.assertFalse(service.history_path(ident).exists())
-                if before_archive:
+                if before_restore:
+                    self.active.touch(mode=0o600)
+                    with self.assertRaises(SystemExit):
+                        service.recover_local(ident)
+                    self.active.unlink()
+                if intact:
                     with (patch.object(service, "archive_active", side_effect=OSError("fixture archive cut")),
                           self.assertRaisesRegex(OSError, "fixture archive cut")):
                         service.recover_local(ident)
                     self.write_receipt(self.venv, self.old_sha, self.old_wheel)
-                    with self.assertRaises(PermissionError):
+                    with self.assertRaises((PermissionError, RuntimeError)):
                         service.reconcile_local(ident)
                     self.assertFalse(service.history_path(ident).exists())
                     self.write_receipt(self.venv, installed_sha, installed_wheel)
+                    if before_restore:
+                        journal.touch(mode=0o600)
+                        with self.assertRaises(SystemExit):
+                            service.reconcile_local(ident)
+                        journal.unlink()
                     result = service.reconcile_local(ident)
                     self.assertEqual(service.recover_local(ident), result)
-                    self.assertEqual(lifecycle.call_args_list, [call("status", active_states=("inactive",))] * 2)
+                    status_checks = 3 if before_restore else 2
+                    self.assertEqual(lifecycle.call_args_list, [call("status", active_states=("inactive",))] *
+                                     status_checks)
                 else:
                     result = service.recover_local(ident)
                 self.assertEqual((result["id"], result["recovery"]["state"], result["archived"]),
@@ -466,8 +491,9 @@ class UpgradeTests(unittest.TestCase):
             self.assertFalse(service.enabled())
             self.assertFalse(self.active.exists())
             self.assertEqual(service.lookup(ident)["previous"], record["previous"])
-            if before_archive:
-                self.assertEqual(result["diagnostic"]["step"], "coordinator_recover")
+            if intact:
+                self.assertEqual(result["diagnostic"]["step"],
+                                 "restoring" if before_restore else "coordinator_recover")
                 self.assertFalse(service.active.exists())
                 self.assertFalse((service.store / ("oauth-" + ident + ".jsonl")).exists())
                 self.assertFalse((self.backup / "candidate").exists())
@@ -516,6 +542,11 @@ class UpgradeTests(unittest.TestCase):
             if stage == "starting":
                 diagnostic = m.failure(stage, RuntimeError("fixture readiness failure"))
                 service.transition(record, "LOCAL_RECOVERY_REQUIRED", stage, diagnostic)
+            else:
+                with (patch.object(m, "save", side_effect=OSError("fixture transition cut")),
+                      self.assertRaises(m.DiagnosticFailure) as failed_transition):
+                    service.transition(record, "RUNNING", "installing")
+                service.transition(record, "LOCAL_RECOVERY_REQUIRED", stage, failed_transition.exception.diagnostic)
 
         def lifecycle(action, *, active_states):
             self.assertEqual((action, active_states), ("status", ("inactive",)))
@@ -534,7 +565,7 @@ class UpgradeTests(unittest.TestCase):
             coordinator.assert_called_once_with(self.sha, "recover", "--maintenance-request", ident)
         self.assertEqual((result["id"], result["stage"], result["archived"]), (ident, stage, True))
         self.assertEqual(result["recovery"], {"state": "LOCAL_READY", "diagnostic": None})
-        self.assertEqual(result["diagnostic"]["step"], "starting" if stage == "starting" else "coordinator_recover")
+        self.assertEqual(result["diagnostic"]["step"], "starting" if stage == "starting" else "installing")
         self.assertIsNone(service.current())
         self.assertEqual(service.lookup(ident)["previous"], previous["receipt"])
         self.assertEqual(upgrade.identity(self.venv), previous)

@@ -974,6 +974,27 @@ def local_admin_fixture(home):
 
 
 class ProductionAdministration(unittest.TestCase):
+    def test_bridge_preparation_reports_unsearchable_install_guard(self):
+        with tempfile.TemporaryDirectory() as folder:
+            providers, ui = Mock(), RecordingUI()
+            providers.bridge_runtime.return_value = None
+            admin = tui.Administration(selector, providers, ui=ui)
+            admin.root = Path(folder).resolve()
+            guard = admin.root / "local-bridge/.venv-install.guard"
+            guard.mkdir(mode=0o700, parents=True)
+            journal = guard / "active.json"
+            journal.write_bytes(b"fixture install journal")
+            guard.chmod(0o600)
+            try:
+                with patch.object(admin.local, "managed_revision") as revision:
+                    admin.prepare_bridge()
+                revision.assert_not_called()
+                providers.execute.assert_not_called()
+                self.assertIn("Estado de instalación sin confirmar", ui.shown[-1][1][0])
+            finally:
+                guard.chmod(0o700)
+            self.assertEqual(journal.read_bytes(), b"fixture install journal")
+
     def test_bridge_withdrawal_uses_local_admin_even_with_missing_or_unusable_runtime(self):
         native_service = {"linked": True, "active": "inactive", "enabled": False, "pending_job": False}
         cases = (

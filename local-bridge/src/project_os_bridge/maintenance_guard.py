@@ -13,18 +13,13 @@ def require_no_local_recovery(root: Path):
         raise RuntimeError("Unfinished local TLS or audit recovery")
 
 
-def require_no_installation(executable: Path):
-    # Do not resolve the interpreter symlink: the stable venv path is the
-    # identity used in the prepared unit.
-    venv = executable.parent.parent
-    if venv.name != ".venv" or venv.parent.name != "local-bridge":
-        return
-    guard = venv.parent / ".venv-install.guard"
+def installation_pending(guard: Path):
+    """Observe the journal, raising if the guard or its contents are inaccessible."""
     try:
         try:
             info = guard.lstat()
         except FileNotFoundError:
-            return
+            return False
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
                 or info.st_mode & 0o077 or guard.resolve(strict=True) != guard):
             raise RuntimeError("Unsafe runtime installation guard")
@@ -33,7 +28,16 @@ def require_no_installation(executable: Path):
     try:
         (guard / "active.json").lstat()
     except FileNotFoundError:
-        return
+        return False
     except OSError:
-        pass
-    raise RuntimeError("Unresolved runtime installation")
+        raise RuntimeError("Unresolved runtime installation") from None
+    return True
+
+
+def require_no_installation(executable: Path):
+    # Do not resolve the interpreter symlink: the stable venv path is the
+    # identity used in the prepared unit.
+    venv = executable.parent.parent
+    if (venv.name == ".venv" and venv.parent.name == "local-bridge"
+            and installation_pending(venv.parent / ".venv-install.guard")):
+        raise RuntimeError("Unresolved runtime installation")

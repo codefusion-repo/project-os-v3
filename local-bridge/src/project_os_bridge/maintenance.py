@@ -46,6 +46,7 @@ TERMINAL = {"SUCCEEDED", "BLOCKED"}
 OUTCOMES = TERMINAL | {"LOCAL_RECOVERY_REQUIRED"}
 STAGES = {"accepted", "preflight", "quiescing", "stopped", "fenced",
           "installing", "restoring", "starting", "complete"}
+PRE_RESTORE_STAGES = ("quiescing", "stopped", "fenced")
 STATES = {"ACCEPTED", "RUNNING", "SUCCEEDED", "BLOCKED", "LOCAL_RECOVERY_REQUIRED"}
 COORDINATOR_STEPS = frozenset({
     "coordinator_preflight", "coordinator_host", "coordinator_guard", "coordinator_install",
@@ -65,15 +66,19 @@ DIAGNOSTIC_STEPS = COORDINATOR_STEPS | frozenset({
 DIAGNOSTIC_CODES = frozenset(["INSTANCE_INSIDE_GIT", "CHECK_FAILED","PERMISSION_DENIED","COMMAND_FAILED","COMMAND_TIMEOUT","COMMAND_UNAVAILABLE","GITHUB_HTTP_ERROR","GITHUB_RATE_LIMIT","GITHUB_AUTH_REQUIRED","GITHUB_CONFIG_UNAVAILABLE","GITHUB_EVIDENCE_INVALID","GITHUB_TRANSPORT_FAILED","INTERNAL_ERROR","IO_ERROR","INVALID_DATA"])
 LOG = logging.getLogger("project_os.maintenance")
 # Host Python -I runs this installed script outside the venv interpreter.
-# Load only the fixed sibling stdlib module; do not change sys.path.
+# Load only fixed sibling stdlib modules; do not change sys.path.
 if __package__:
     from .github_transport import gh_request, native_account, native_session_stamp
+    from .maintenance_guard import require_no_installation, require_no_local_recovery
 else:
     from runpy import run_path
     transport = run_path(str(Path(__file__).with_name("github_transport.py")))
     gh_request = transport["gh_request"]
     native_account = transport["native_account"]
     native_session_stamp = transport["native_session_stamp"]
+    guard = run_path(str(Path(__file__).with_name("maintenance_guard.py")))
+    require_no_installation = guard["require_no_installation"]
+    require_no_local_recovery = guard["require_no_local_recovery"]
 
 
 class CommandFailure(RuntimeError):
@@ -334,6 +339,19 @@ def maintenance_records(directory, *, strict=True):
             yield record
 
 
+def recovery_diagnostic_matches(record, diagnostic):
+    stage, step = record["stage"], diagnostic["step"]
+    if step == stage or step in COORDINATOR_STEPS:
+        return True
+    # If publishing RUNNING failed before replace, the original diagnostic
+    # names the attempted next stage and the outcome keeps the durable stage.
+    installation = "restoring" if record["request"]["action"] == "rollback" else "installing"
+    next_stage = {"quiescing": "stopped", "stopped": "fenced", "fenced": installation,
+                  installation: "starting"}.get(stage)
+    return (step == next_stage and diagnostic["exit_code"] is None
+            and diagnostic["code"] in {"IO_ERROR", "PERMISSION_DENIED", "INVALID_DATA"})
+
+
 def transition_evidence(store, record, kind, *, strict=False, diagnostic=None):
     """Read only evidence bound to the exact persisted transition."""
     path = store / (record["request"]["id"] + "." + kind + ".json")
@@ -354,7 +372,7 @@ def transition_evidence(store, record, kind, *, strict=False, diagnostic=None):
                 diagnostic = transition_evidence(store, record, "diagnostic", strict=strict)
             if diagnostic is None:
                 return None
-            if diagnostic["step"] not in COORDINATOR_STEPS and diagnostic["step"] != record["stage"]:
+            if not recovery_diagnostic_matches(record, diagnostic):
                 raise ValueError("Invalid maintenance recovery diagnostic")
         return value
     except FileNotFoundError:
@@ -894,6 +912,11 @@ class Maintenance:
                 evidence = {"diagnostic": diagnostic}
             elif ready:
                 self.verify_local_recovery(record)
+                if record["request"]["action"] == "rollback" and record["stage"] in PRE_RESTORE_STAGES:
+                    # Recheck the intact transaction under the coordinator's
+                    # locks. This path cannot perform a physical restore.
+                    self.coordinator(record["request"]["expected_sha"], "recover",
+                                     "--maintenance-request", ident)
                 sync_dir(self.store)  # Persist the prior transition evidence before retirement.
                 self.archive_active(record)
                 historical = True
@@ -937,7 +960,8 @@ class Maintenance:
                                 "refs/project-os/integrated-main-v1").splitlines():
                 raise RuntimeError("Recovery revision is unverified")
             if rollback:
-                if head != bound or head != req["expected_sha"] or record["stage"] not in ("restoring", "starting"):
+                if (head != bound or head != req["expected_sha"]
+                        or record["stage"] not in (*PRE_RESTORE_STAGES, "restoring", "starting")):
                     raise RuntimeError("Rollback recovery is unconfirmed")
             elif (head not in (bound, req["target_sha"])
                     or bound not in git(self.kit, "rev-list", "--first-parent", req["target_sha"]).splitlines()
@@ -948,8 +972,7 @@ class Maintenance:
                 self.transition(record, "LOCAL_RECOVERY_REQUIRED", record["stage"],
                                 {"step": "coordinator_recover", "code": "CHECK_FAILED", "exit_code": None})
             diagnostic = transition_evidence(self.store, record, "diagnostic", strict=True)
-            if diagnostic is None or (diagnostic["step"] not in COORDINATOR_STEPS
-                                      and diagnostic["step"] != record["stage"]):
+            if diagnostic is None or not recovery_diagnostic_matches(record, diagnostic):
                 raise RuntimeError("Maintenance outcome unconfirmed")
             audit_paths = [self.state / "security-audit.jsonl", self.state / "oauth-audit.jsonl"]
             if rollback:
@@ -1176,19 +1199,18 @@ class Maintenance:
         with diagnostic_step("admission"):
             if not self.enabled() or receipt(self.venv) != record["previous"]:
                 raise PermissionError("Maintenance admission changed")
-            # Only the exact running, linked, disabled instance.
+        with diagnostic_step("install_guard"):
+            require_no_installation(self.python)
         with diagnostic_step("lifecycle"):
             if any(os.path.lexists(path / ".git") for path in (self.root, *self.root.parents)):
                 raise DiagnosticFailure({"step": "lifecycle", "code": "INSTANCE_INSIDE_GIT", "exit_code": None})
         with diagnostic_step("checkout"):
             head, branch = self.bound_checkout(record["previous"])
         with diagnostic_step("lifecycle"):
+            # Only the exact running, linked, disabled instance.
             self.lifecycle("status")
         with diagnostic_step("idle_jobs"):
             self.idle_jobs(check_schema=True)
-        with diagnostic_step("install_guard"):
-            if os.path.lexists(self.venv.parent / ".venv-install.guard/active.json"):
-                raise RuntimeError("Unresolved install")
         with diagnostic_step("runtime_profile"):
             profile = read_json(self.root / "service/runtime.json", 65536)
             if set(profile) != {"tunnel", "tunnel_id"}:
@@ -1291,13 +1313,11 @@ class Maintenance:
         raise RuntimeError("Local readiness unconfirmed")
 
     def verify_local_recovery(self, record, *, stopped=False):
-        from .maintenance_guard import require_no_installation, require_no_local_recovery
-
         req = record["request"]
         target = req["target_sha"]
         rollback = req["action"] == "rollback"
         allowed = (record["previous"],)
-        if rollback:
+        if rollback and record["stage"] not in PRE_RESTORE_STAGES:
             allowed = ({"sha": target, "wheel_sha256": req["wheel_sha256"]},)
             if record["stage"] == "restoring":
                 allowed += (record["previous"],)
@@ -1409,8 +1429,8 @@ class Maintenance:
                 self.check_opt_ins(stamps, suspended, token)
             with diagnostic_step("recovery_release"):
                 self.coordinator(head, "recover-release", "--maintenance-request", req["id"])
-                if (self.checkout() != (head, branch) or receipt(self.venv) != record["previous"]
-                        or os.path.lexists(self.venv.parent / ".venv-install.guard/active.json")):
+                require_no_installation(self.python)
+                if self.checkout() != (head, branch) or receipt(self.venv) != record["previous"]:
                     raise RuntimeError("Restore changed after release")
                 head = self.reconcile_restored_distribution(record, head, branch, previous_head)
             with diagnostic_step("recovery_opt_ins"):

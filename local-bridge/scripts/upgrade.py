@@ -920,7 +920,11 @@ def approved_direct_install(kit, sha, wheel, *, initial):
 
 
 def check_release(kit, sha, guard, bound_python, root=None):
-    if os.path.lexists(guard / ACTIVE):
+    try:
+        (guard / ACTIVE).lstat()
+    except FileNotFoundError:
+        pass
+    else:
         raise RuntimeError("Unresolved maintenance")
     venv = kit / "local-bridge/.venv"
     backup = venv.parent / BACKUP
@@ -1004,6 +1008,10 @@ def local_restore(kit, guard, bound_python, root, request_id):
     venv = kit / "local-bridge/.venv"
     backup, active = venv.parent / BACKUP, guard / ACTIVE
     if req["action"] == "rollback":
+        stage = record["stage"]
+        before_restore = stage in ("quiescing", "stopped", "fenced")
+        if not before_restore and stage not in ("restoring", "starting"):
+            raise RuntimeError("Rollback runtime state is unconfirmed")
         head = req["expected_sha"]
         bound, _ = distribution_refs(kit, head)
         if bound != head or git(kit, "rev-parse", "HEAD") != head:
@@ -1016,9 +1024,12 @@ def local_restore(kit, guard, bound_python, root, request_id):
             tx = validate_completed(venv, backup, head, bound_python, root)
             # The installed transaction proves both the live candidate and
             # its untouched predecessor before any physical restore.
-            if tx["phase"] == "installed" and record["stage"] != "restoring":
+            if (before_restore and tx["phase"] != "installed"
+                    or stage == "starting" and tx["phase"] == "installed"):
                 raise RuntimeError("Rollback runtime state is unconfirmed")
         else:
+            if before_restore:
+                raise RuntimeError("Unexpected restore journal before rollback")
             interrupted = True
             directory(backup)
             tx = private_json(active, 16384)

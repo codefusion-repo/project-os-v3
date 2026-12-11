@@ -1087,6 +1087,35 @@ class MaintenanceTests(unittest.TestCase):
                 ancestors = [args[3] for args, _ in git.call_args_list if args[1] == "merge-base"]
                 self.assertEqual(ancestors, [OLD] if head == OLD else [head, OLD])
 
+    def test_unsearchable_install_guard_blocks_runner_before_fetch_or_stop(self):
+        result = self.submit()
+        m.save(self.root / "service/runtime.json", {"tunnel": "fixture", "tunnel_id": "fixture"})
+        guard = self.service.venv.parent / ".venv-install.guard"
+        guard.mkdir(mode=0o700)
+        journal = guard / "active.json"
+        m.save(journal, {"fixture": "preserve"})
+        before = journal.read_bytes()
+        guard.chmod(0o600)
+        try:
+            with (patch.object(self.service, "lifecycle") as lifecycle,
+                  patch.object(self.service, "idle_jobs"),
+                  patch.object(self.service, "checkout", return_value=(OLD, "main")),
+                  patch.object(self.service, "coordinator") as coordinator,
+                  patch.object(m, "approved_main"),
+                  patch.object(m, "git", side_effect=RuntimeError("unexpected Git call")) as git):
+                self.assertFalse(self.service.run(result["id"]))
+            git.assert_not_called()
+            lifecycle.assert_not_called()
+            coordinator.assert_not_called()
+            status = self.service.status("request-1")
+            self.assertEqual(status["state"], "BLOCKED")
+            self.assertEqual(status["diagnostic"]["step"], "install_guard")
+            self.assertTrue(self.service.enabled())
+        finally:
+            guard.chmod(0o700)
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual(m.receipt(self.service.venv), PREVIOUS)
+
     def test_default_deny_and_unsafe_marker(self):
         marker = self.service.state / m.FLAG
         marker.unlink()
