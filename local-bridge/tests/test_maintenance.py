@@ -2314,7 +2314,7 @@ class ApprovalTests(unittest.TestCase):
     def test_approved_and_wrong_run_check_suite_or_main(self):
         self.check(self.evidence())
         for index, field, value in ((0, "event", "pull_request"), (0, "head_sha", OLD),
-                                    (0, "conclusion", "failure"), (2, "total_count", 4),
+                                    (0, "conclusion", "failure"), (2, "total_count", 5),
                                     (5, "object", {"sha": OLD})):
             evidence = self.evidence()
             row = evidence[0]["workflow_runs"][0] if index == 0 else evidence[index]
