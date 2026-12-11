@@ -1215,14 +1215,15 @@ class Administration:
                     "Wheel SHA-256: " + result["wheel_sha256"],
                     "CI: " + str(result["ci_run_id"]),
                     "El coordinador verifica CI, receipt y quiescencia antes de cambiar el runtime."]):
-                reply = query("update-apply", result["expected_sha"], result["target_sha"],
-                              result["wheel_sha256"], str(result["ci_run_id"]), observed)
                 ident = result["request_id"]
-                if not reply or reply.get("id") != ident:
-                    reply = query("update-status", "--id", ident)
-                    if reply == {"state": "NOT_FOUND"}:
-                        self.ui.show("Actualización", ["Solicitud no registrada para " + ident + "."])
-                        return False
+                try:
+                    reply = self.local.distribution_gate("apply_bridge_update", query, result)
+                except (self.local.ProjectError, OSError, subprocess.SubprocessError):
+                    self.ui.show("Actualización", ["Consulta el estado de la solicitud " + ident + "."])
+                    return False
+                if reply == {"state": "NOT_FOUND"}:
+                    self.ui.show("Actualización", ["Solicitud no registrada para " + ident + "."])
+                    return False
                 if not reply or reply.get("id") != ident or reply.get("state") == "NOT_FOUND":
                     self.ui.show("Actualización", ["Resultado sin confirmar para " + ident + "."])
                     return False

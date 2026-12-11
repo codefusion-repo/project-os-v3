@@ -896,7 +896,7 @@ class Maintenance:
                     or any(os.path.lexists(self.state / name) for name in FLAGS)):
                 raise RuntimeError("Stopped maintenance recovery is unconfirmed")
             self.require_dispatch_slot()
-            if self.kit != Path.home() / "project-os-v3" or self.kit.resolve(strict=True) != self.kit:
+            if self.kit != distribution.managed_path() or self.kit.resolve(strict=True) != self.kit:
                 raise RuntimeError("Recovery distribution is unverified")
             private_dir(self.kit / ".git")
             head, branch = self.checkout()
@@ -1032,7 +1032,7 @@ class Maintenance:
 
     def bound_checkout(self, installed):
         """Authenticate the source checkout before loading a tracked helper."""
-        if self.kit != Path.home() / "project-os-v3" or self.kit.resolve(strict=True) != self.kit:
+        if self.kit != distribution.managed_path() or self.kit.resolve(strict=True) != self.kit:
             raise PermissionError("Managed distribution required")
         for path in (self.kit, self.kit / ".git", self.kit / ".venv"):
             private_dir(path)
@@ -1318,7 +1318,7 @@ class Maintenance:
 
     def reconcile_restored_distribution(self, record, head, branch, previous_head):
         """Align the checkout with the already verified, stable installed ref."""
-        if self.kit != Path.home() / "project-os-v3" or self.kit.resolve(strict=True) != self.kit:
+        if self.kit != distribution.managed_path() or self.kit.resolve(strict=True) != self.kit:
             raise PermissionError("Managed distribution required")
         private_dir(self.kit / ".git")
         fd = os.open(self.kit / ".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)

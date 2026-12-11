@@ -21,6 +21,10 @@ INTEGRATED_REF = 'refs/project-os/integrated-main-v1'
 OFFICIAL_ORIGIN = 'https://github.com/codefusion-repo/project-os-v3.git'
 
 
+def managed_path():
+    return Path.home() / '.local/share/luchtar'
+
+
 def within(location, root):
     return location == root or root in location.parents
 
@@ -34,7 +38,7 @@ def installation_resource(location, root):
 def distribution_path(root):
     """Identity of the UI distribution without consulting the working tree."""
     try:
-        if root != Path.home() / 'project-os-v3' or path(root) != root:
+        if root != managed_path() or path(root) != root:
             return False
         for directory in (root, root / '.git', root / '.venv'):
             info = directory.lstat()
@@ -52,7 +56,7 @@ def distribution_path(root):
 
 def distribution_expected(root):
     """An incomplete installation is still reserved, even without its UI marker."""
-    return (root == Path.home() / 'project-os-v3'
+    return (root == managed_path()
             or any(os.path.lexists(root / name) for name in
                    ('.venv/.project-os-v3', '.git/refs/project-os/installed-v1', '.git/project-os-ui-pending')))
 

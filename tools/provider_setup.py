@@ -2918,7 +2918,7 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
 def distribution_support(root, *, run=probe):
     from runpy import run_path
 
-    if root != Path.home() / "project-os-v3" or root != Path(__file__).resolve().parents[1]:
+    if root != Path.home() / ".local/share/luchtar" or root != Path(__file__).resolve().parents[1]:
         raise ValueError("Distribution location changed")
     prefix = ["git", "-C", str(root)]
     code, value = run(prefix + ["rev-parse", "HEAD"])
@@ -3020,7 +3020,7 @@ def bridge_action(python, instance, *args, launch=execute):
 def reviewed_local_admin(root, *, run=probe):
     """Resolve the reviewed installed ref, independent of HEAD or wheel."""
     try:
-        if root != Path.home() / "project-os-v3" or root.resolve(strict=True) != root:
+        if root != Path.home() / ".local/share/luchtar" or root.resolve(strict=True) != root:
             return None
         for directory in (root, root / ".git"):
             if directory.is_symlink() or not owned_directory(directory, private=True):

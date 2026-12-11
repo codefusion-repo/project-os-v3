@@ -859,7 +859,8 @@ printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
 
 class ProductMenu(unittest.TestCase):
     def test_distribution_support_checks_head_ref_and_integration_before_loading(self):
-        root = ROOT.parent / "project-os-v3"
+        home = ROOT.parent
+        root = home / ".local/share/luchtar"
         sha = "a" * 40
         values = {("rev-parse", "HEAD"): sha,
                   ("config", "--local", "--name-only", "--list"): "remote.origin.url",
@@ -871,7 +872,7 @@ class ProductMenu(unittest.TestCase):
                   ("ls-files", "-v"): "H tools/project_local.py",
                   ("rev-list", "--first-parent", local.INTEGRATED_REF): sha}
         run = lambda args: (0, values[tuple(args[3:])])
-        with (patch.object(Path, "home", return_value=root.parent),
+        with (patch.object(Path, "home", return_value=home),
               patch.object(setup, "__file__", str(root / "tools/provider_setup.py")),
               patch.object(Path, "resolve", autospec=True, side_effect=lambda path, **kw: path),
               patch("runpy.run_path", return_value={"managed_revision": Mock(return_value=sha)}) as load):
@@ -934,8 +935,8 @@ class LocalProjects(unittest.TestCase):
             self.assertEqual(local.git(repo, "check-ignore", ".project-os/config.json").returncode, 0)
 
 def local_admin_fixture(home):
-    kit = home / "project-os-v3"
-    kit.mkdir(mode=0o700)
+    kit = home / ".local/share/luchtar"
+    kit.mkdir(mode=0o700, parents=True)
     shutil.copytree(ROOT / "local-bridge/src", kit / "local-bridge/src",
                     ignore=shutil.ignore_patterns("__pycache__"))
     def git(*args):
@@ -2014,7 +2015,7 @@ class IntegrationDiscovery(unittest.TestCase):
                   patch.object(setup, "read_infisical_machine", side_effect=AssertionError("private file read")),
                   patch.object(setup, "infisical_json", side_effect=AssertionError("network")),
                   patch.object(setup, "execute", side_effect=AssertionError("interactive CLI"))):
-                return setup.integration_inventory(self.home / "project-os-v3",
+                return setup.integration_inventory(self.home / ".local/share/luchtar",
                     which=lambda tool: "/fixture/private/location" if tool in {"git", "infisical", "node"} else None)
 
         empty = collect()

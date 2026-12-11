@@ -18,7 +18,7 @@ class MethodologyTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        self.kit = self.root / "project-os-v3"
+        self.kit = self.root / ".local/share/luchtar"
         self.project = self.root / "project"
         self.init(self.kit, CANONICAL)
         self.init(self.project, "example/demo")
@@ -46,7 +46,7 @@ class MethodologyTests(unittest.TestCase):
         return subprocess.check_output(["git", "-C", str(root), *args]).decode().strip()
 
     def init(self, path, repo):
-        path.mkdir()
+        path.mkdir(parents=True)
         self.git(path, "init", "-q")
         self.git(path, "config", "user.name", "Fixture")
         self.git(path, "config", "user.email", "fixture@example.invalid")

@@ -25,8 +25,9 @@ class UpgradeTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.kit = Path(temp.name).resolve() / "project-os-v3"
-        self.kit.mkdir(mode=0o700)
+        self.home = Path(temp.name).resolve()
+        self.kit = self.home / ".local/share/luchtar"
+        self.kit.mkdir(mode=0o700, parents=True)
         self.bridge = self.kit / "local-bridge"
         self.bridge.mkdir(mode=0o700)
         self.venv = self.bridge / ".venv"
@@ -74,18 +75,18 @@ class UpgradeTests(unittest.TestCase):
             return upgrade.restore(self.venv, self.backup, self.active, self.sha, self.bound)
 
     def test_direct_install_requires_managed_main_ci_digest_and_live_git(self):
-        kit = self.kit / "project-os-v3"
+        kit = self.kit
         reviewed = Mock(return_value=self.wheel)
         binding = Mock(return_value=self.sha)
         ref = f"{self.sha}\trefs/heads/main"
-        with (patch.object(Path, "home", return_value=self.kit),
+        with (patch.object(Path, "home", return_value=self.home),
               patch.object(upgrade, "run_path", return_value={"approved_bootstrap": reviewed,
                                                             "managed_revision": binding}),
               patch.object(upgrade, "git", side_effect=lambda _kit, op, *_args: ref if op == "ls-remote" else "")):
             with self.assertRaisesRegex(ValueError, "Expected CI wheel"):
                 upgrade.approved_direct_install(kit, self.sha, None, initial=True)
             with self.assertRaisesRegex(PermissionError, "Managed installation required"):
-                upgrade.approved_direct_install(self.kit, self.sha, self.wheel, initial=True)
+                upgrade.approved_direct_install(self.home / "ordinary-clone", self.sha, self.wheel, initial=True)
             reviewed.assert_not_called()
             with self.assertRaisesRegex(ValueError, "Unapproved CI wheel digest"):
                 upgrade.approved_direct_install(kit, self.sha, "f" * 64, initial=True)
@@ -327,7 +328,7 @@ class UpgradeTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         fixture = Path(temp.name).resolve()
-        launcher = self.kit.parent / ".local/bin/project-os-v3"
+        launcher = self.home / ".local/bin/project-os-v3"
         launcher.parent.mkdir(parents=True)
         shutil.copyfile(launcher_src, launcher)
         launcher.chmod(0o700)
@@ -377,7 +378,7 @@ class UpgradeTests(unittest.TestCase):
                 upgrade.main()
         with patch.object(upgrade, "__file__", str(self.bridge / "scripts/upgrade.py")), \
              patch.object(upgrade.sys, "prefix", sys.base_prefix), \
-             patch.object(Path, "home", return_value=self.kit.parent), \
+             patch.object(Path, "home", return_value=self.home), \
              patch.object(os.path, "lexists", side_effect=lambda path:
                           path not in host_markers and lexists(path)), \
              patch.object(upgrade, "systemctl", side_effect=manager), \

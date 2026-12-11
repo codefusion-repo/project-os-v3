@@ -151,6 +151,11 @@ UI = "local-bridge/src/project_os_bridge/distribution_ui.py"
 LAUNCHER = "tools/launcher.py"
 PENDING = ".git/project-os-ui-pending"
 HOST = "/usr/bin/python3"
+MANAGED_DIRECTORY = ".local/share/luchtar"
+
+
+def managed_path():
+    return Path.home() / MANAGED_DIRECTORY
 
 
 def git(kit, *args, raw=False, lock_fd=None):
@@ -158,7 +163,7 @@ def git(kit, *args, raw=False, lock_fd=None):
         ["/usr/bin/git", "-C", str(kit), "-c", "core.hooksPath=/dev/null",
          "-c", "core.fsmonitor=false", "-c", "http.followRedirects=false",
          "-c", "fetch.fsckObjects=true", "-c", "core.fsync=reference", *args],
-        env={"PATH": "/usr/bin:/bin", "HOME": str(kit.parent), "LC_ALL": "C",
+        env={"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), "LC_ALL": "C",
              "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_REPLACE_OBJECTS": "1",
              "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"},
         stderr=subprocess.DEVNULL, timeout=120, pass_fds=() if lock_fd is None else (lock_fd,))
@@ -197,6 +202,44 @@ def private_dir(path, *, mask=0o077):
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
             or info.st_mode & mask or path.resolve(strict=True) != path):
         raise ProjectError("La ruta de instalación es ajena o insegura. Se conserva.")
+
+
+def installation_parent(kit, home, *, create=False):
+    for ancestor in reversed(home.parents):
+        info = ancestor.lstat()
+        sticky = info.st_uid == 0 and info.st_mode & stat.S_ISVTX
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid())
+                or info.st_mode & 0o022 and not sticky):
+            raise ProjectError("Un directorio padre de la instalación es inseguro. Se conserva.")
+    private_dir(home, mask=0o022)
+    for directory in (kit.parent.parent, kit.parent):
+        if create:
+            directory.mkdir(mode=0o700, exist_ok=True)
+        if not present(directory):
+            break
+        private_dir(directory, mask=0o022)
+    if any(present(parent / ".git") for parent in kit.parents):
+        raise ProjectError("La instalación debe estar fuera de un proyecto Git.")
+
+
+def reject_legacy_installation(home):
+    legacy = home / "project-os-v3"
+    if legacy.is_symlink() or not legacy.is_dir():
+        return
+    git_dir = legacy / ".git"
+    if (not git_dir.is_symlink() and git_dir.is_dir()
+            and (present(git_dir / "project-os-ui-pending")
+                 or present(git_dir / INSTALL_REF)
+                 or present(git_dir / "packed-refs") and legacy_receipt(legacy))):
+        raise ProjectError("Se detectó una distribución prototipo en ~/project-os-v3. "
+                           "Se conserva; consulta el límite de instalación en la guía de recuperación.")
+
+
+def legacy_receipt(legacy):
+    try:
+        return bool(SHA.fullmatch(git(legacy, "show-ref", "--verify", "--hash", INSTALL_REF)))
+    except subprocess.CalledProcessError:
+        return False
 
 
 def private_file(path, limit, *, mode=None):
@@ -322,6 +365,16 @@ def terminal_consent(title, lines):
     return input(title + " [s/N]: ").strip().casefold() == "s"
 
 
+def apply_bridge_update(query, update):
+    """Dispatch the consented request and look up that same ID if the reply is lost."""
+    ident = update["request_id"]
+    reply = query("update-apply", update["expected_sha"], update["target_sha"], update["wheel_sha256"],
+                  str(update["ci_run_id"]), update["after"])
+    if not reply or reply.get("id") != ident:
+        return query("update-status", "--id", ident)
+    return reply
+
+
 def bridge_update(kit, head, confirm):
     if present(kit / PENDING):
         raise ProjectError("Hay un intento de distribución pendiente. Consulta la recuperación local.")
@@ -329,7 +382,7 @@ def bridge_update(kit, head, confirm):
     if not venv.exists():
         raise ProjectError("Hay una instancia o un alta Bridge pendiente. Consulta la recuperación local.")
     provider = load_blob(kit, head, "tools/provider_setup.py")
-    instance = kit.parent / ".project-os-bridge"
+    instance = Path.home() / ".project-os-bridge"
     code, previous = provider.bridge_local(kit, instance, "update-status")
     if code or not previous:
         raise ProjectError("No se pudo comprobar el registro de mantenimiento Bridge.")
@@ -360,10 +413,7 @@ def bridge_update(kit, head, confirm):
                    ["Revisión " + target, "El mantenimiento comprueba los Jobs y detiene el servicio."]):
         return False
     ident = result["request_id"]
-    reply = query("update-apply", result["expected_sha"], target, result["wheel_sha256"],
-                  str(result["ci_run_id"]), after)
-    if reply.get("id") != ident:
-        reply = query("update-status", "--id", ident)
+    reply = apply_bridge_update(query, result)
     if reply.get("id") != ident or reply["state"] in ("BUSY", "BLOCKED", "LOCAL_RECOVERY_REQUIRED"):
         raise ProjectError("Actualización Bridge sin confirmar. Consulta la solicitud " + ident + ".")
     print("Mantenimiento Bridge " + reply["state"] + " · " + ident)
@@ -428,13 +478,13 @@ def publish_installation(kit, launcher, ui, first, bound, target, approved, lock
     print("Project OS v3 instalado · " + target)
 
 
-def install(confirm=terminal_consent):
+def install(confirm=terminal_consent, *, source=None):
     home = Path.home()
-    kit = home / "project-os-v3"
+    kit = managed_path()
     launcher = home / ".local/bin/project-os-v3"
-    private_dir(home, mask=0o022)
-    if any(os.path.lexists(parent / ".git") for parent in (home, *home.parents)):
-        raise ProjectError("La instalación debe estar fuera de un proyecto Git.")
+    if source is not None and (source == kit or source in kit.parents or kit in source.parents):
+        raise ProjectError("Ejecuta install.sh desde un clon separado de la distribución gestionada.")
+    installation_parent(kit, home)
     if os.path.lexists(kit):
         # Do not hold the Git lock across a systemd dispatch. Bridge uses its
         # own admission lock and the coordinator acquires this lock for writes.
@@ -449,6 +499,7 @@ def install(confirm=terminal_consent):
             if not managed_bridge:
                 return standalone(kit, launcher, confirm, state, lock_fd)
         return bridge_update(kit, state[1], confirm)
+    reject_legacy_installation(home)
     if os.path.lexists(home / ".project-os-bridge"):
         raise ProjectError("Existe una instancia privada sin distribución vinculada. Se conserva.")
     target = canonical_main()
@@ -456,7 +507,8 @@ def install(confirm=terminal_consent):
     if not confirm("Instalar Project OS v3", ["Revisión " + target, "Destino " + str(kit)]):
         return False
     evidence(target, expected=approved)
-    with tempfile.TemporaryDirectory(prefix=".project-os-bootstrap.", dir=home) as stage:
+    installation_parent(kit, home, create=True)
+    with tempfile.TemporaryDirectory(prefix=".project-os-bootstrap.", dir=kit.parent) as stage:
         stage = Path(stage)
         git(stage, "-c", "init.templateDir=", "init", "--quiet", "--initial-branch=main")
         git(stage, "remote", "add", "origin", ORIGIN)
@@ -475,7 +527,7 @@ def install(confirm=terminal_consent):
             if os.path.lexists(home / ".project-os-bridge"):
                 raise ProjectError("Apareció una instancia privada. Se conserva.")
             publish_new(stage, kit)
-            sync_dir(home)
+            sync_dir(kit.parent)
             # No second consent or evidence query after renaming the stage.
             ui.prepare(kit, target, lock_fd=lock_fd)
             check_git_main(kit, target)
@@ -483,12 +535,12 @@ def install(confirm=terminal_consent):
     return True
 
 
-def main():
+def main(*, source=None):
     if len(sys.argv) != 1 or sys.platform != "linux" or os.getuid() == 0 or sys.version_info[:2] < (3, 9):
         raise SystemExit("Usa la entrada oficial sin argumentos en Linux/WSL con Python y un usuario sin privilegios.")
     os.umask(0o077)
     try:
-        install()
+        install(source=source)
     except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
         message = str(exc) if isinstance(exc, ProjectError) else (
             "No se pudo completar la instalación. Conserva la evidencia y consulta la recuperación local.")

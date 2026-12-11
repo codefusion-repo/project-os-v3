@@ -36,7 +36,7 @@ class MaintenanceTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        fixture = Path(tmp.name).resolve()
+        fixture = self.home = Path(tmp.name).resolve()
         self.root = fixture / "instance"
         self.kit = fixture / "kit"
         # Keep real Git markers inside the fixture visible and exclude host ancestry.
@@ -95,8 +95,9 @@ class MaintenanceTests(unittest.TestCase):
         return json.loads(output.getvalue())
 
     def test_admin_recovers_exact_stopped_install_and_replays_confirmation(self):
-        self.kit.rename(self.kit.with_name("project-os-v3"))
-        self.kit = self.kit.with_name("project-os-v3")
+        managed = self.home / ".local/share/luchtar"
+        managed.parent.mkdir(parents=True)
+        self.kit = self.kit.rename(managed)
         service = self.service = m.Maintenance(self.root, self.kit)
         (self.kit / ".git").mkdir(mode=0o700)
         with patch.object(service, "launch"):
@@ -118,7 +119,7 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(op, "rev-list")
             return NEW + "\n" + OLD if args[-1] == NEW else OLD
 
-        with (patch.object(Path, "home", return_value=self.kit.parent),
+        with (patch.object(Path, "home", return_value=self.home),
               patch.object(service, "checkout", checkout),
               patch.object(service, "coordinator", backend),
               patch.object(service, "reconcile_restored_distribution", return_value=OLD),
@@ -1631,13 +1632,14 @@ class MaintenanceTests(unittest.TestCase):
             self.assertFalse(fresh.enabled())
             service.lifecycle.assert_called_once_with("stop")
             self.launch.assert_called_once()
-            self.kit.rename(self.kit.with_name("project-os-v3"))
-            self.kit = self.kit.with_name("project-os-v3")
+            managed = self.home / ".local/share/luchtar"
+            managed.parent.mkdir(parents=True)
+            self.kit = self.kit.rename(managed)
             (self.kit / ".git").mkdir(mode=0o700)
             fresh = m.Maintenance(self.root, self.kit)
             archive = fresh.store / ("oauth-" + ident + ".jsonl")
             audit = archive.read_bytes()
-            with (patch.object(Path, "home", return_value=self.kit.parent),
+            with (patch.object(Path, "home", return_value=self.home),
                   patch.object(m, "git", return_value=NEW),
                   patch.object(fresh, "checkout", return_value=(NEW, "main")),
                   patch.object(fresh, "coordinator") as coordinator,

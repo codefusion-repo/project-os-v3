@@ -167,7 +167,7 @@ def check_publication(kit, revision, launcher):
 
 
 def configure_bash(kit, bin_dir):
-    home = kit.parent
+    home = Path.home()
     script = shlex.quote(str(kit / "tools/native-path.sh"))
     begin = b"# Project OS v3 managed tool PATH\n"
     hook = begin + (

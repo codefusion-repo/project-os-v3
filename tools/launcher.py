@@ -15,9 +15,14 @@ ORIGIN = b"https://github.com/codefusion-repo/project-os-v3.git"
 
 
 def main():
-    kit = Path.home() / "project-os-v3"
+    home = Path.home()
+    kit = home / ".local/share/luchtar"
     if kit.resolve(strict=True) != kit:
         raise ValueError()
+    for directory in (home, home / ".local", kit.parent):
+        info = directory.lstat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError()
     for directory in (kit, kit / ".git"):
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -26,7 +31,7 @@ def main():
     def git(*args):
         return subprocess.check_output(
             ["/usr/bin/git", "-C", str(kit), "-c", "core.fsmonitor=false", *args],
-            env={"PATH": "/usr/bin:/bin", "HOME": str(kit.parent), "LC_ALL": "C",
+            env={"PATH": "/usr/bin:/bin", "HOME": str(home), "LC_ALL": "C",
                  "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                  "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"},
             stderr=subprocess.DEVNULL, timeout=10)
@@ -83,7 +88,7 @@ def main():
         provider = {"__file__": filename, "__name__": "provider_setup"}
         exec(compile(blob(relative), filename, "exec"), provider)
         argv = provider["local_source_command"](kit, revision, "project_os_bridge.admin", sys.executable)
-        os.execv(argv[0], [*argv, "--root", str(kit.parent / ".project-os-bridge"), *action])
+        os.execv(argv[0], [*argv, "--root", str(home / ".project-os-bridge"), *action])
 
     selector = kit / "tools/select.py"
     if (not bound_launcher or git("rev-parse", "HEAD").rstrip(b"\n") != bound

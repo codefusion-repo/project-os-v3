@@ -10,19 +10,17 @@ La arquitectura de producción cuenta con [aceptación operativa C01–C10](http
 
 ## Instalar y actualizar
 
-Usa Ubuntu WSL2 dedicado con systemd, Git, curl y Python 3.12 con venv. Ejecuta el mismo comando como usuario no privilegiado desde cualquier carpeta.
+Usa Ubuntu WSL2 dedicado con systemd, Git y Python 3.12 con venv. Ejecuta estos comandos como usuario sin privilegios.
 
 ```sh
-project_os_entry=$(/usr/bin/curl --disable --fail --silent --show-error --proto '=https' --max-time 30 \
-  'https://raw.githubusercontent.com/codefusion-repo/project-os-v3/b039f85e28ecaf89a6126296fd4ec1df2e897025/local-bridge/src/project_os_bridge/distribution.py') &&
-  /usr/bin/python3 -I -B -c "$project_os_entry"
+git clone https://github.com/codefusion-repo/project-os-v3.git
+cd project-os-v3
+./install.sh
 ```
 
-Abre la TUI con `"$HOME/.local/bin/project-os-v3"`. Puedes volver a ejecutar el comando anterior o elegir **Actualización** en la TUI. Si la instalación ya está al día, conserva sus refs, entornos y configuración. Si hay una revisión nueva, el instalador comprueba su CI integrado y solicita confirmación. Una actualización con Bridge usa el mantenimiento nativo e informa el ID desde el que se consulta el resultado.
+Abre una shell nueva y ejecuta `project-os-v3` para entrar a la TUI. Para actualizar, vuelve a ejecutar `./install.sh` desde el mismo clon o elige **Actualización** en la TUI. Si la instalación está al día, conserva sus refs, entornos y configuración. Con Bridge preparado, el mantenimiento nativo informa el ID de la solicitud.
 
-El punto de entrada del comando está fijado a una revisión inmutable elegida por el mantenedor. Esa es la confianza inicial que aceptas al ejecutar el comando oficial. El script acredita el HEAD exacto de main antes de ejecutar código candidato. Si main cambia, el CI no acredita esa revisión o el receipt ha vencido, conserva la instalación existente y espera a que main tenga evidencia válida. [Confianza y recuperación](local-bridge/WSL-VALIDATION.md#mantenimiento-y-recuperación)
-
-La distribución privada queda en `~/project-os-v3`. El alta de la TUI funciona sin Bridge, cuentas de proveedores ni herramientas opcionales. Configura solo las integraciones que necesites. Usa rutas distintas para tus clones de desarrollo. [Instalación opcional de Bridge](local-bridge/README.md) · [Sesiones nativas](local-bridge/WSL-VALIDATION.md#configuración-y-recuperación-de-sesiones-nativas)
+La distribución privada queda en `~/.local/share/luchtar` y el clon fuente queda intacto. El alta de la TUI funciona sin Bridge, cuentas de proveedores ni herramientas opcionales. [Instalación opcional de Bridge](local-bridge/README.md#instalación-limpia) · [Confianza y recuperación](local-bridge/WSL-VALIDATION.md#mantenimiento-y-recuperación)
 
 ## Usar la metodología
 

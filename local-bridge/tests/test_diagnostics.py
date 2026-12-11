@@ -181,8 +181,8 @@ class DiagnosticsTests(unittest.TestCase):
         repo = Path(__file__).resolve().parents[2]
         home = self.root / "home"
         home.mkdir(mode=0o700)
-        kit = home / "project-os-v3"
-        kit.mkdir(mode=0o700)
+        kit = home / ".local/share/luchtar"
+        kit.mkdir(mode=0o700, parents=True)
         shutil.copytree(repo / "tools", kit / "tools", ignore=shutil.ignore_patterns("__pycache__"))
         (kit / "previous-file").write_text("previous tracked bytes")
         source = kit / "local-bridge/src/project_os_bridge"

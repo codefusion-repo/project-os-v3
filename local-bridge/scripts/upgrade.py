@@ -849,14 +849,14 @@ def initial_install(kit, sha, wheel, guard, fd, run=None):
 
 
 def retire_initial_install(kit, sha, wheel, guard):
-    if not DIGEST.fullmatch(wheel or "") or kit != Path.home() / "project-os-v3":
+    if not DIGEST.fullmatch(wheel or "") or kit != Path.home() / ".local/share/luchtar":
         raise ValueError("Managed installation and original wheel digest required")
     local = run_path(str(kit / "tools/project_local.py"))
     if local["managed_revision"](kit) != sha or local["canonical_main"]() == sha:
         raise ValueError("Expected an obsolete managed installation")
     # The managed service and its data require this instance. Its presence
     # excludes retirement even if the runtime or unit is now unavailable.
-    if os.path.lexists(kit.parent / ".project-os-bridge"):
+    if os.path.lexists(Path.home() / ".project-os-bridge"):
         raise RuntimeError("Existing Bridge instance preserved")
 
     venv = kit / "local-bridge/.venv"
@@ -902,7 +902,7 @@ def ui_installation_lock(kit):
 def approved_direct_install(kit, sha, wheel, *, initial):
     if not DIGEST.fullmatch(wheel or ""):
         raise ValueError("Expected CI wheel SHA-256 required")
-    if kit != Path.home() / "project-os-v3":
+    if kit != Path.home() / ".local/share/luchtar":
         raise PermissionError("Managed installation required")
     keys = git(kit, "config", "--local", "--name-only", "--list").splitlines()
     if any(key.startswith(("url.", "include.", "includeif.", "http.", "filter.")) for key in keys):

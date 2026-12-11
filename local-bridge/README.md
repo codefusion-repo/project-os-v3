@@ -4,7 +4,7 @@ El Bridge conecta un operador autenticado de Browser con el usuario de un WSL de
 
 ## Instalación limpia
 
-Prepara WSL y revisa su [límite efectivo](SECURITY.md). Instala la CLI/TUI desde main integrado según el [inicio rápido](../README.md#instalar-y-actualizar). En **Integraciones → Local Bridge**:
+Prepara WSL y revisa su [límite efectivo](SECURITY.md). Instala la CLI/TUI desde main integrado según el [inicio rápido](../README.md#instalar-y-actualizar). El runtime Bridge queda en `~/.local/share/luchtar/local-bridge/.venv` y su instancia privada en `~/.project-os-bridge`. En **Integraciones → Local Bridge**:
 
 1. Tras [instalar Project OS](../README.md#instalar-y-actualizar), abre la TUI y elige **Integraciones → Local Bridge → Configurar**. La UI busca el SHA exacto acreditado de main y el digest del wheel. El coordinador verifica ambos y crea el venv con su receipt. Si el alta de Bridge se interrumpe, elige **Reintentar alta del runtime** o consulta el [procedimiento de recuperación](WSL-VALIDATION.md#mantenimiento-y-recuperación).
 2. Prepara la instancia privada, WorkOS y el cliente oficial del túnel. Introduce los valores en terminal local. La preparación de HTTPS conserva la instancia si se interrumpe.

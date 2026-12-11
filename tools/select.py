@@ -31,18 +31,19 @@ except ImportError:
 
 ENTRY_ROOT = Path(os.path.abspath(__file__)).parent.parent
 ROOT = Path(__file__).resolve().parent.parent
-if ENTRY_ROOT != ROOT and ENTRY_ROOT == Path.home() / 'project-os-v3':
+if ENTRY_ROOT != ROOT and ENTRY_ROOT == Path.home() / '.local/share/luchtar':
     raise SystemExit('La ruta de la distribución instalada contiene un alias.')
 def load_project_local():
     from types import ModuleType
 
     helper = ROOT / 'tools/project_local.py'
-    if ROOT == Path.home() / 'project-os-v3' or any(os.path.lexists(ROOT / name) for name in
+    managed = Path.home() / '.local/share/luchtar'
+    if ROOT == managed or any(os.path.lexists(ROOT / name) for name in
             ('.venv/.project-os-v3', '.git/refs/project-os/installed-v1', '.git/project-os-ui-pending')):
         # The installed launcher checks select.py itself; never load a
         # worktree helper until its exact integrated binding is established.
         try:
-            if ROOT != Path.home() / 'project-os-v3' or ROOT != ROOT.resolve(strict=True):
+            if ROOT != managed or ROOT != ROOT.resolve(strict=True):
                 raise ValueError()
             for folder in (ROOT, ROOT / '.git'):
                 info = folder.lstat()
@@ -892,7 +893,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def select_project(explicit, interactive_mode):
-    installation = Path.home() / 'project-os-v3'
+    installation = project_local.managed_path()
     if explicit:
         root = project_local.path(explicit)
         if not root.is_dir():
@@ -1041,7 +1042,7 @@ def configure_project(project, config, args):
             if not separator:
                 raise InputError('Usa --checkout owner/repo=/ruta/local.')
             name, location = repo_value(name), project_local.path(location)
-            if project_local.installation_resource(location, Path.home() / 'project-os-v3'):
+            if project_local.installation_resource(location, project_local.managed_path()):
                 raise InputError('Selecciona un checkout separado de la instalación central.')
             for existing in paths:
                 if existing.casefold() == name.casefold():
