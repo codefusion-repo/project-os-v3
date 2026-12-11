@@ -485,7 +485,13 @@ def retire_attempt(kit, launcher, snapshot, confirm, lock_fd, reason):
     if checkout(kit)[0] != (first, first, first):
         raise ProjectError("No se confirmó la revisión previa. Se conserva el intento.")
     ui.check_launcher(kit, launcher, first)
-    publish_new(kit / PENDING, kit / f".git/project-os-ui-retired-{target}")
+    archive = kit / f".git/project-os-ui-retired-{target}"
+    destination = archive
+    suffix = 0
+    while present(destination):
+        suffix += 1
+        destination = archive.with_name(f"{archive.name}-{suffix}")
+    publish_new(kit / PENDING, destination)
     sync_dir(kit / ".git")
     print("Publicación previa restaurada · " + first + ". Ejecuta de nuevo ./install.sh para actualizar.")
     return True

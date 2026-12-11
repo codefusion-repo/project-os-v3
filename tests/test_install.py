@@ -992,6 +992,41 @@ service.prepare_ui(current, target)
         self.assertFalse(sentinel.exists())
         self.assertFalse(pending.exists())
 
+    def test_repeated_retirement_of_same_revision_preserves_journals(self):
+        self.bootstrap_ui()
+        target = self.next_main()
+        pending = self.kit / ".git/project-os-ui-pending"
+        archive = pending.with_name("project-os-ui-retired-" + target)
+        occupied = archive.with_name(archive.name + "-1")
+        installed_lock = self.kit / ".git/refs/project-os/installed-v1.lock"
+        journals = []
+        for digest in ("a" * 64, "b" * 64):
+            self.set_evidence(digest=digest)
+            installed_lock.touch()
+            try:
+                cut = self.install()
+            finally:
+                installed_lock.unlink()
+            self.assertEqual(cut.returncode, 1, cut.stderr)
+            journals.append(pending.read_bytes())
+            self.assertIn(digest.encode(), journals[-1])
+            self.set_evidence(offline=True)
+            retired = self.install()
+            self.assertEqual(retired.returncode, 0, retired.stderr)
+            self.assertFalse(pending.exists())
+            for ref in ("HEAD", "refs/project-os/installed-v1", "refs/project-os/integrated-main-v1"):
+                self.assertEqual(self.git(self.kit, "rev-parse", ref), self.sha)
+            self.assertEqual(self.git(self.kit, "status", "--porcelain"), "")
+            self.check_prompt(self.sha)
+            self.assertEqual(archive.read_bytes(), journals[0])
+            if len(journals) == 1:
+                # Even a dangling symlink occupies an archive name; never replace it.
+                occupied.symlink_to("foreign-archive")
+        self.assertNotEqual(*journals)
+        self.assertTrue(occupied.is_symlink())
+        self.assertEqual(os.readlink(occupied), "foreign-archive")
+        self.assertEqual(archive.with_name(archive.name + "-2").read_bytes(), journals[1])
+
     def test_forward_publication_cut_resumes_or_retires_exact_attempt(self):
         self.bootstrap_ui()
         old_launcher = self.launcher.read_bytes()
