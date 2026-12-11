@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -IB
-"""Stable entry point for the private distribution. Ordinary updates leave it in place."""
+"""Verified launch of the UI and independent host-side Bridge recovery."""
+import hashlib
 import os
 import re
 import stat
@@ -32,7 +33,9 @@ def main():
 
     keys = git("config", "--local", "--no-includes", "--name-only", "--list").lower().splitlines()
     bound = git("show-ref", "--verify", "--hash", INSTALL_REF).rstrip(b"\n")
-    if (any(key.startswith((b"url.", b"include.", b"includeif.", b"http.", b"filter.")) for key in keys)
+    integrated = git("show-ref", "--verify", "--hash", INTEGRATED_REF).rstrip(b"\n")
+    if (not re.fullmatch(b"[0-9a-f]{40}", integrated)
+            or any(key.startswith((b"url.", b"include.", b"includeif.", b"http.", b"filter.")) for key in keys)
             or git("rev-parse", "--show-toplevel").rstrip(b"\n") != os.fsencode(kit)
             or git("config", "--local", "--get-all", "remote.origin.url").rstrip(b"\n") != ORIGIN
             or not re.fullmatch(b"[0-9a-f]{40}", bound)
@@ -40,14 +43,24 @@ def main():
         raise ValueError()
     revision = bound.decode("ascii")
 
-    def blob(relative):
-        entry = git("ls-tree", "-z", revision, "--", relative)
+    def blob(relative, sha=revision):
+        entry = git("ls-tree", "-z", sha, "--", relative)
         if not entry.startswith((b"100644 blob ", b"100755 blob ")) or not entry.endswith(
                 b"\t" + relative.encode("ascii") + b"\0"):
             raise ValueError()
-        return git("show", revision + ":" + relative)
+        source = git("show", sha + ":" + relative)
+        oid = hashlib.sha1(b"blob " + str(len(source)).encode() + b"\0" + source).hexdigest()
+        if entry.partition(b"\t")[0].split()[-1] != oid.encode():
+            raise ValueError()
+        return source
 
-    if Path(__file__).read_bytes() != blob(SOURCE):
+    launcher = Path(__file__)
+    info = launcher.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError()
+    actual = launcher.read_bytes()
+    bound_launcher = actual == blob(SOURCE)
+    if not bound_launcher and (integrated == bound or actual != blob(SOURCE, integrated.decode("ascii"))):
         raise ValueError()
 
     args = sys.argv[1:]
@@ -73,23 +86,16 @@ def main():
         os.execv(argv[0], [*argv, "--root", str(kit.parent / ".project-os-bridge"), *action])
 
     selector = kit / "tools/select.py"
-    if (git("rev-parse", "HEAD").rstrip(b"\n") != bound
+    if (not bound_launcher or git("rev-parse", "HEAD").rstrip(b"\n") != bound
             or os.path.lexists(kit / ".git/project-os-ui-pending")
             or selector.resolve(strict=True) != selector or selector.read_bytes() != blob("tools/select.py")):
         raise ValueError()
-    venv = kit / ".venv"
-    info = venv.lstat()
-    marker = venv / ".project-os-v3"
-    marker_info = marker.lstat()
-    expected_marker = b"project-os-v3 isolated environment\n"
-    python = venv / "bin/python"
-    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
-            or not stat.S_ISREG(marker_info.st_mode) or marker_info.st_uid != os.getuid()
-            or marker_info.st_nlink != 1 or marker_info.st_mode & 0o077 or marker_info.st_size != len(expected_marker)
-            or marker.read_bytes() != expected_marker
-            or (venv / "bin").is_symlink()
-            or python.resolve(strict=True) != Path("/usr/bin/python3").resolve(strict=True)):
-        raise ValueError()
+    relative = "local-bridge/src/project_os_bridge/distribution.py"
+    filename = str(kit / relative)
+    policy = {"__file__": filename, "__name__": "distribution"}
+    exec(compile(blob(relative), filename, "exec"), policy)
+    ui = policy["load_blob"](kit, revision, policy["UI"])
+    python = ui.environment(kit, revision)
     os.execv(python, [str(python), "-I", "-B", str(selector), *args])
 
 

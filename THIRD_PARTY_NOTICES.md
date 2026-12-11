@@ -16,7 +16,7 @@ Inventario de familias de licencia a partir de los metadatos de las distribucion
 | certifi | MPL-2.0 |
 | typing-extensions | PSF-2.0 |
 
-Versiones y hashes exactos: [runtime](local-bridge/requirements-linux-py312.lock), [bootstrap](local-bridge/requirements-bootstrap.lock), [build](local-bridge/requirements-build.lock), [auditoría](local-bridge/requirements-audit.lock). Las herramientas de auditoría y build no forman parte del wheel propio. El instalador del selector declara su dependencia de prompt-toolkit en [install.sh](install.sh). Consulta los archivos de licencia de cada paquete instalado para redistribuirlo, incluidos los componentes nativos de wheels y sus avisos.
+Versiones y hashes exactos: [runtime](local-bridge/requirements-linux-py312.lock), [bootstrap](local-bridge/requirements-bootstrap.lock), [build](local-bridge/requirements-build.lock), [auditoría](local-bridge/requirements-audit.lock). Las herramientas de auditoría y build no forman parte del wheel propio. El [lock UI](tools/requirements-ui.lock) fija prompt-toolkit y su dependencia transitiva. Consulta los archivos de licencia de cada paquete instalado para redistribuirlo, incluidos los componentes nativos de wheels y sus avisos.
 
 ## Herramientas e integraciones externas
 

@@ -184,10 +184,11 @@ class DiagnosticsTests(unittest.TestCase):
         kit = home / "project-os-v3"
         kit.mkdir(mode=0o700)
         shutil.copytree(repo / "tools", kit / "tools", ignore=shutil.ignore_patterns("__pycache__"))
-        shutil.copy2(repo / "install.sh", kit / "install.sh")
         (kit / "previous-file").write_text("previous tracked bytes")
         source = kit / "local-bridge/src/project_os_bridge"
         source.mkdir(parents=True)
+        policy = source / "distribution.py"
+        shutil.copy2(repo / "local-bridge/src/project_os_bridge/distribution.py", policy)
         (source / "core.py").write_text("PRODUCTION_STATE_SCHEMA = 1\n")
         coordinator = kit / "local-bridge/scripts/upgrade.py"
         coordinator.parent.mkdir()
@@ -210,7 +211,7 @@ class DiagnosticsTests(unittest.TestCase):
         with (kit / ".gitignore").open("a") as stream:
             stream.write("previous-file\n")
         # Shipped installer code can change without changing the entry point.
-        with (kit / "install.sh").open("a") as stream:
+        with policy.open("a") as stream:
             stream.write("\n# revised installer\n")
         git("add", "-u")
         head = commit("integrated")

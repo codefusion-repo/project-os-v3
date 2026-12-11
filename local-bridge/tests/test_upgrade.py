@@ -301,9 +301,10 @@ class UpgradeTests(unittest.TestCase):
         source = Path(upgrade.__file__).resolve().parents[2]
         launcher_src = self.kit / "tools/launcher.py"
         launcher_src.parent.mkdir()
-        for relative in ("tools/launcher.py", "tools/project_local.py", "local-bridge/scripts/upgrade.py",
+        for relative in ("tools/launcher.py", "tools/project_local.py", "tools/requirements-ui.lock",
+                         "local-bridge/scripts/upgrade.py",
                          *(f"local-bridge/src/project_os_bridge/{name}.py"
-                           for name in ("core", "private_paths", "maintenance_guard"))):
+                           for name in ("core", "private_paths", "maintenance_guard", "distribution", "distribution_ui"))):
             dest = self.kit / relative
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / relative, dest)
@@ -311,6 +312,9 @@ class UpgradeTests(unittest.TestCase):
         marker = self.kit / ".venv/.project-os-v3"
         marker.touch(mode=0o600)
         marker.write_bytes(b"project-os-v3 isolated environment\n")
+        bin_dir = marker.parent / "bin"
+        bin_dir.mkdir(mode=0o700)
+        (bin_dir / "python").symlink_to("/usr/bin/python3")
         git("add", ".")
         git("commit", "-qm", "first")
         self.old_sha = git("rev-parse", "HEAD")

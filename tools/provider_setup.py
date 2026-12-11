@@ -3094,13 +3094,14 @@ def bridge_local(root, instance, *args, run=probe, python=None):
     status = args == ("status",)
     local_only = ("--local-only",) if status else ()
     native = bridge_observer(root) if python is None else None
+    local_observation = status or args[:1] == ("update-status",)
     withdrawal = args in (("disconnect",), ("service", "stop"))
     # A readable receipt does not prove that the installed wheel can import.
     # Prefer the verified host-side withdrawal from the outset, rather than
     # risk repeating a possibly successful stop after an ambiguous reply.
     revision = reviewed_local_admin(root, run=run)
     if python is None and native and os.access(native[0], os.X_OK) and not (
-            (status or withdrawal) and revision):
+            (local_observation or withdrawal) and revision):
         command = [str(native[0]), "-I", "-B", "-m", "project_os_bridge.admin"]
     else:
         if python is not None and bridge_runtime(root) != python:

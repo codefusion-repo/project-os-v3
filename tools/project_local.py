@@ -398,9 +398,18 @@ def commit(root, revision, *, isolated=False):
     return revision
 
 
-def bootstrap_gate(operation, *args, **kwargs):
-    # Callers from the distribution verify its binding before using these helpers.
-    gate = run_path(str(Path(__file__).with_name('bootstrap_gate.py')))
+def distribution_gate(operation, *args, **kwargs):
+    root = Path(__file__).resolve().parents[1]
+    relative = 'local-bridge/src/project_os_bridge/distribution.py'
+    if distribution_expected(root):
+        revision = managed_revision(root, clean=True)
+        if not revision:
+            raise ProjectError('La distribución instalada no se pudo acreditar.')
+        filename = str(root / relative)
+        gate = {'__file__': filename, '__name__': 'distribution'}
+        exec(compile(git_document(root, revision, relative, isolated=True), filename, 'exec'), gate)
+    else:
+        gate = run_path(str(root / relative))
     try:
         return gate[operation](*args, **kwargs)
     except gate['ProjectError'] as exc:
@@ -408,7 +417,7 @@ def bootstrap_gate(operation, *args, **kwargs):
 
 
 def canonical_json(endpoint):
-    return bootstrap_gate('canonical_json', endpoint)
+    return distribution_gate('canonical_json', endpoint)
 
 
 def verify_canonical(root, revision):
@@ -420,16 +429,12 @@ def verify_canonical(root, revision):
     return revision
 
 
-def bootstrap_wheel(revision, *, api=None):
-    return bootstrap_gate('bootstrap_wheel', revision, api=api)
-
-
 def canonical_main(*, api=None):
-    return bootstrap_gate('canonical_main', api=api)
+    return distribution_gate('canonical_main', api=api)
 
 
 def approved_bootstrap(revision, *, api=None):
-    return bootstrap_gate('approved_bootstrap', revision, api=api)
+    return distribution_gate('approved_bootstrap', revision, api=api)
 
 
 def git_document(root, revision, relative, *, isolated=False):

@@ -882,28 +882,6 @@ class ProductMenu(unittest.TestCase):
             self.assertIsNone(setup.installed_revision(root, run=run))
             load.assert_not_called()
 
-    def test_bootstrap_wheel_exact_integrated_ci(self):
-        sha = "a" * 40
-        wheel = "b" * 64
-        repository = {"id": 1456935737}
-        run = {"id": 123, "workflow_id": 417662346, "path": ".github/workflows/selector-ci.yml",
-               "event": "push", "head_branch": "main", "head_sha": sha, "repository": repository,
-               "head_repository": repository, "run_attempt": 2, "status": "completed", "conclusion": "success"}
-        jobs = [{"name": name, "head_sha": sha, "status": "completed", "conclusion": "success"}
-                for name in ("tests", "probe", "dependency-evidence", "build-backend-evidence")]
-        artifact = {"name": "maintenance-wheel-2-" + wheel, "expired": False,
-                    "workflow_run": {"id": 123, "repository_id": repository["id"], "head_repository_id": repository["id"],
-                                     "head_branch": "main", "head_sha": sha}}
-        responses = {
-            "actions/runs?head_sha=" + sha + "&event=push&branch=main&per_page=100": {"total_count": 1, "workflow_runs": [run]},
-            "actions/runs/123/attempts/2/jobs?per_page=100": {"total_count": 4, "jobs": jobs},
-            "actions/runs/123/artifacts?per_page=100": {"total_count": 1, "artifacts": [artifact]}}
-        self.assertEqual(local.bootstrap_wheel(sha, api=responses.__getitem__), wheel)
-        for obj, key, bad in ((run, "event", "pull_request"), (run, "conclusion", "failure"),
-                              (jobs[0], "head_sha", "f" * 40), (artifact, "expired", True),
-                              (artifact, "name", "maintenance-wheel-1-" + wheel)):
-            with self.subTest(key=key), patch.dict(obj, {key: bad}), self.assertRaises(local.ProjectError):
-                local.bootstrap_wheel(sha, api=responses.__getitem__)
 
 class LocalProjects(unittest.TestCase):
     def git_repo(self, root, name, remote=None):
@@ -1696,21 +1674,17 @@ class ContextualBridgeMenu(unittest.TestCase):
     def test_update_without_bridge_requires_integrated_ci_before_consent(self):
         admin, ui = self.admin([])
         ui.confirm = Mock(return_value=True)
-        current, target = "a" * 40, "b" * 40
+        current = "a" * 40
         with (patch.object(admin, "status", return_value={}),
               patch.object(tui.os.path, "lexists", return_value=False),
-              patch.object(admin.local, "canonical_main", return_value=target),
               patch.object(admin.local, "managed_revision", return_value=current),
               patch.object(setup, "installed_revision", return_value=current),
-              patch.object(admin.local, "approved_bootstrap", return_value="c" * 64) as verify,
-              patch.object(setup, "execute", return_value=0) as execute):
+              patch.object(admin.local, "distribution_gate", return_value=True) as install):
             self.assertTrue(admin.update())
-            execute.assert_called_once_with(["/bin/sh", str(admin.root / "install.sh"), target])
-            self.assertIn("CI integrado y wheel verificados.", ui.confirm.call_args.args[1])
-            verify.side_effect = admin.local.ProjectError("CI sin verificar")
-            execute.reset_mock()
+            install.assert_called_once_with("install", confirm=ui.confirm)
+            install.side_effect = admin.local.ProjectError("CI sin verificar")
             self.assertFalse(admin.update())
-            execute.assert_not_called()
+            self.assertIn("CI sin verificar", str(ui.shown))
 
     def test_reconnect_rechecks_pending_and_maintenance_after_consent(self):
         for status in (self.state(maintenance_state="RUNNING"),

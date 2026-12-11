@@ -1241,17 +1241,14 @@ class Administration:
             self.ui.show("Actualización", ["El recibo de la distribución y su checkout no coinciden."])
             return False
         try:
-            target = self.local.canonical_main()
-            if current == target:
-                self.ui.show("Actualización", ["Versión integrada al día."])
-                return False
-            self.local.approved_bootstrap(target)
-        except self.local.ProjectError as exc:
-            self.ui.show("Actualización", [str(exc)])
+            updated = self.local.distribution_gate("install", confirm=self.ui.confirm)
+        except (self.local.ProjectError, OSError, subprocess.SubprocessError) as exc:
+            message = str(exc) if isinstance(exc, self.local.ProjectError) else "Consulta la recuperación local."
+            self.ui.show("Actualización", [message])
             return False
-        if self.ui.confirm("Actualizar metodología y TUI", ["Versión " + target, "CI integrado y wheel verificados."]):
-            return self.providers.execute(["/bin/sh", str(self.root / "install.sh"), target]) == 0
-        return False
+        self.ui.show("Actualización", ["Distribución actualizada. Reabre la TUI." if updated
+                                      else "Se conserva la versión instalada."])
+        return updated
 
     @staticmethod
     def projects_path():
