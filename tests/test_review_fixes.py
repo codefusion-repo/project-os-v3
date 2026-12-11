@@ -21,7 +21,7 @@ def git(root, *args):
 
 
 def fixture(base):
-    kit = install(base / 'project-os-v3')
+    kit = install(base / '.local/share/luchtar')
     project = (kit / 'project').rename(base / 'project')
     git(kit, 'init', '-q')
     git(kit, 'add', '.')
@@ -73,7 +73,7 @@ class CanonicalSource(unittest.TestCase):
             opener = MagicMock()
             opener.open.side_effect = error
             out, err = io.StringIO(), io.StringIO()
-            with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=kit.parent),
+            with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=Path(temp)),
                   patch.object(urllib.request, 'build_opener', return_value=opener)):
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     status = selector.main(['--project', str(project), '--adopt', '--target-version', new])
@@ -106,7 +106,7 @@ class CanonicalSource(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             kit, project, _, _ = fixture(Path(temp))
             output = io.StringIO()
-            with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=kit.parent),
+            with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=Path(temp)),
                   patch.object(urllib.request, 'build_opener', side_effect=AssertionError('unexpected network'))):
                 with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
                     status = selector.main(['--project', str(project), '--workflow', 'review_for_close'])
@@ -120,7 +120,7 @@ class WizardReviewFixes(unittest.TestCase):
             kit, project, old, new = fixture(Path(temp))
             out, err = io.StringIO(), io.StringIO()
             before = (project / 'AGENTS.md').read_bytes()
-            with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=kit.parent),
+            with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=Path(temp)),
                   patch('sys.stdin', io.StringIO('/adoptar\ng\ns\n'))):
                 with patch.object(selector.project_local, 'verify_canonical', return_value=new) as verify:
                     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -140,7 +140,7 @@ class WizardReviewFixes(unittest.TestCase):
             (project / 'AGENTS.md').write_text('codefusion-repo/project-os-v3\nProject-OS-Version: ' + 'a' * 40 + '\n')
             out, err = io.StringIO(), io.StringIO()
             entries = '/adoptar\ng\ns\n'
-            with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=kit.parent),
+            with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=Path(temp)),
                   patch('sys.stdin', io.StringIO(entries))):
                 with patch.object(selector.project_local, 'verify_canonical', return_value=new):
                     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -158,7 +158,7 @@ class WizardReviewFixes(unittest.TestCase):
             previous = folder / ('project-os-prompt-' + 'b' * 32 + '.md')
             previous.write_text(selector.MARKER + '\nanterior\n')
             out, err = io.StringIO(), io.StringIO()
-            with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=kit.parent),
+            with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=Path(temp)),
                   patch('sys.stdin', io.StringIO('/adoptar\nc\n'))):
                 with patch.object(selector.project_local, 'verify_canonical', side_effect=selector.project_local.ProjectError('sin red')):
                     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):

@@ -849,14 +849,14 @@ def initial_install(kit, sha, wheel, guard, fd, run=None):
 
 
 def retire_initial_install(kit, sha, wheel, guard):
-    if not DIGEST.fullmatch(wheel or "") or kit != Path.home() / "project-os-v3":
+    if not DIGEST.fullmatch(wheel or "") or kit != Path.home() / ".local/share/luchtar":
         raise ValueError("Managed installation and original wheel digest required")
     local = run_path(str(kit / "tools/project_local.py"))
     if local["managed_revision"](kit) != sha or local["canonical_main"]() == sha:
         raise ValueError("Expected an obsolete managed installation")
     # The managed service and its data require this instance. Its presence
     # excludes retirement even if the runtime or unit is now unavailable.
-    if os.path.lexists(kit.parent / ".project-os-bridge"):
+    if os.path.lexists(Path.home() / ".project-os-bridge"):
         raise RuntimeError("Existing Bridge instance preserved")
 
     venv = kit / "local-bridge/.venv"
@@ -894,7 +894,7 @@ def ui_installation_lock(kit):
     fd = os.open(kit / ".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
+        yield fd
     finally:
         os.close(fd)
 
@@ -902,7 +902,7 @@ def ui_installation_lock(kit):
 def approved_direct_install(kit, sha, wheel, *, initial):
     if not DIGEST.fullmatch(wheel or ""):
         raise ValueError("Expected CI wheel SHA-256 required")
-    if kit != Path.home() / "project-os-v3":
+    if kit != Path.home() / ".local/share/luchtar":
         raise PermissionError("Managed installation required")
     keys = git(kit, "config", "--local", "--name-only", "--list").splitlines()
     if any(key.startswith(("url.", "include.", "includeif.", "http.", "filter.")) for key in keys):
@@ -992,10 +992,21 @@ def distribution_refs(kit, target):
     if (bound not in git(kit, "rev-list", "--first-parent", integrated).splitlines()
             or bound not in git(kit, "rev-list", "--first-parent", target).splitlines()
             or not launcher.startswith(("100644 blob ", "100755 blob "))
-            or launcher != git(kit, "ls-tree", target, "--", "tools/launcher.py")
             or os.path.lexists(kit / ".git/project-os-ui-pending")):
         raise PermissionError("Unexpected distribution binding")
     return bound, integrated
+
+
+def distribution_ui(kit, sha):
+    # The coordinator is loaded from an accredited checkout. Load these
+    # helpers as Git blobs as well, including when UI/wheel paths are absent.
+    helper = run_path(str(kit / "tools/project_local.py"))
+    relative = "local-bridge/src/project_os_bridge/distribution.py"
+    filename = str(kit / relative)
+    scope = {"__name__": "distribution", "__file__": filename}
+    source = helper["git_document"](kit, sha, relative, isolated=True)
+    exec(compile(source, filename, "exec"), scope)
+    return scope["load_blob"](kit, sha, scope["UI"])
 
 
 def local_restore(kit, guard, bound_python, root, request_id):
@@ -1109,7 +1120,7 @@ def main():
         stage = "coordinator_guard"
         with ExitStack() as stack:
             if args.action in ("install", "retire-initial", "upgrade", "recover"):
-                stack.enter_context(ui_installation_lock(kit))
+                ui_fd = stack.enter_context(ui_installation_lock(kit))
                 verify_checkout(kit, args.reviewed_sha)
             if args.action == "install":
                 stage = "coordinator_install_provenance"
@@ -1169,12 +1180,28 @@ def main():
                                 or request["wheel_sha256"] != args.expected_wheel):
                             raise PermissionError("Maintenance request differs from verified candidate")
                     bound, integrated = distribution_refs(kit, args.reviewed_sha)
+                    ui = distribution_ui(kit, args.reviewed_sha)
+                    launcher = Path.home() / ".local/bin/project-os-v3"
+                    ui.check_launcher(kit, launcher, bound)
+                    if args.maintenance_request is None:
+                        ui.prepare(kit, args.reviewed_sha, previous=bound, lock_fd=ui_fd)
+                    python = ui.environment(kit, args.reviewed_sha)
                     replace(kit, args.reviewed_sha, args.expected_wheel, guard,
                             (fd, *service_fds), args.bound_python, args.previous_sha,
                             args.previous_wheel, run=run, root=args.root)
-                    git(kit, "-c", "core.fsync=reference", "update-ref", "--stdin",
-                        input=f"update {INTEGRATED_REF} {args.reviewed_sha} {integrated}\n"
-                              f"update {INSTALL_REF} {args.reviewed_sha} {bound}\n")
+                    ui.verify_import(python)
+                    # The verified integrated ref lets the new launcher
+                    # recover the predecessor until the installed ref commits.
+                    git(kit, "-c", "core.fsync=reference", "update-ref", INTEGRATED_REF,
+                        args.reviewed_sha, integrated)
+                    ui.publish(kit, args.reviewed_sha, launcher, bound)
+                    if args.maintenance_request is not None:
+                        message = f"CI {request['ci_run_id']} wheel {args.expected_wheel}"
+                    else:
+                        message = f"Wheel {args.expected_wheel}"
+                    git(kit, "-c", "core.fsync=reference", "update-ref", "--create-reflog",
+                        "-m", message, INSTALL_REF, args.reviewed_sha, bound)
+
                 else:
                     if any((args.expected_wheel, args.previous_sha, args.previous_wheel)):
                         raise ValueError("Restore uses recorded transaction")

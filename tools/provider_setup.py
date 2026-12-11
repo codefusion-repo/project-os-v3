@@ -2918,7 +2918,7 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
 def distribution_support(root, *, run=probe):
     from runpy import run_path
 
-    if root != Path.home() / "project-os-v3" or root != Path(__file__).resolve().parents[1]:
+    if root != Path.home() / ".local/share/luchtar" or root != Path(__file__).resolve().parents[1]:
         raise ValueError("Distribution location changed")
     prefix = ["git", "-C", str(root)]
     code, value = run(prefix + ["rev-parse", "HEAD"])
@@ -3020,7 +3020,7 @@ def bridge_action(python, instance, *args, launch=execute):
 def reviewed_local_admin(root, *, run=probe):
     """Resolve the reviewed installed ref, independent of HEAD or wheel."""
     try:
-        if root != Path.home() / "project-os-v3" or root.resolve(strict=True) != root:
+        if root != Path.home() / ".local/share/luchtar" or root.resolve(strict=True) != root:
             return None
         for directory in (root, root / ".git"):
             if directory.is_symlink() or not owned_directory(directory, private=True):
@@ -3094,13 +3094,14 @@ def bridge_local(root, instance, *args, run=probe, python=None):
     status = args == ("status",)
     local_only = ("--local-only",) if status else ()
     native = bridge_observer(root) if python is None else None
+    local_observation = status or args[:1] == ("update-status",)
     withdrawal = args in (("disconnect",), ("service", "stop"))
     # A readable receipt does not prove that the installed wheel can import.
     # Prefer the verified host-side withdrawal from the outset, rather than
     # risk repeating a possibly successful stop after an ambiguous reply.
     revision = reviewed_local_admin(root, run=run)
     if python is None and native and os.access(native[0], os.X_OK) and not (
-            (status or withdrawal) and revision):
+            (local_observation or withdrawal) and revision):
         command = [str(native[0]), "-I", "-B", "-m", "project_os_bridge.admin"]
     else:
         if python is not None and bridge_runtime(root) != python:

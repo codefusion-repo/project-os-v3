@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import json
 import os
@@ -25,8 +26,9 @@ class UpgradeTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.kit = Path(temp.name).resolve() / "project-os-v3"
-        self.kit.mkdir(mode=0o700)
+        self.home = Path(temp.name).resolve()
+        self.kit = self.home / ".local/share/luchtar"
+        self.kit.mkdir(mode=0o700, parents=True)
         self.bridge = self.kit / "local-bridge"
         self.bridge.mkdir(mode=0o700)
         self.venv = self.bridge / ".venv"
@@ -74,18 +76,18 @@ class UpgradeTests(unittest.TestCase):
             return upgrade.restore(self.venv, self.backup, self.active, self.sha, self.bound)
 
     def test_direct_install_requires_managed_main_ci_digest_and_live_git(self):
-        kit = self.kit / "project-os-v3"
+        kit = self.kit
         reviewed = Mock(return_value=self.wheel)
         binding = Mock(return_value=self.sha)
         ref = f"{self.sha}\trefs/heads/main"
-        with (patch.object(Path, "home", return_value=self.kit),
+        with (patch.object(Path, "home", return_value=self.home),
               patch.object(upgrade, "run_path", return_value={"approved_bootstrap": reviewed,
                                                             "managed_revision": binding}),
               patch.object(upgrade, "git", side_effect=lambda _kit, op, *_args: ref if op == "ls-remote" else "")):
             with self.assertRaisesRegex(ValueError, "Expected CI wheel"):
                 upgrade.approved_direct_install(kit, self.sha, None, initial=True)
             with self.assertRaisesRegex(PermissionError, "Managed installation required"):
-                upgrade.approved_direct_install(self.kit, self.sha, self.wheel, initial=True)
+                upgrade.approved_direct_install(self.home / "ordinary-clone", self.sha, self.wheel, initial=True)
             reviewed.assert_not_called()
             with self.assertRaisesRegex(ValueError, "Unapproved CI wheel digest"):
                 upgrade.approved_direct_install(kit, self.sha, "f" * 64, initial=True)
@@ -226,6 +228,9 @@ class UpgradeTests(unittest.TestCase):
     def test_public_cli_recovers_after_updated_runtime_fails_readiness(self):
         self.public_cli_recovery(interrupted_stage="starting")
 
+    def test_public_cli_recovers_changed_launcher_before_installed_ref(self):
+        self.public_cli_recovery(publication_cut=True)
+
     def test_superseded_backup_rename_cut_does_not_block_rebuild(self):
         self.replace(self.candidate)
         self.restore()
@@ -286,7 +291,8 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual((self.venv / "identity").read_text(), "new")
         self.assertTrue((self.backup / "previous").exists())
 
-    def public_cli_recovery(self, *, failed=False, cut=False, interrupted_stage=None, rollback_cut=None):
+    def public_cli_recovery(self, *, failed=False, cut=False, interrupted_stage=None, rollback_cut=None,
+                            publication_cut=False):
         # Real CLI parser, Git identity, SQLite and filesystem/locks. Mock only
         # external host state and package building.
         def git(*args):
@@ -301,31 +307,43 @@ class UpgradeTests(unittest.TestCase):
         source = Path(upgrade.__file__).resolve().parents[2]
         launcher_src = self.kit / "tools/launcher.py"
         launcher_src.parent.mkdir()
-        for relative in ("tools/launcher.py", "tools/project_local.py", "local-bridge/scripts/upgrade.py",
+        for relative in ("tools/launcher.py", "tools/project_local.py", "tools/requirements-ui.lock",
+                         "local-bridge/scripts/upgrade.py",
                          *(f"local-bridge/src/project_os_bridge/{name}.py"
-                           for name in ("core", "private_paths", "maintenance_guard"))):
+                           for name in ("core", "private_paths", "maintenance_guard", "distribution", "distribution_ui"))):
             dest = self.kit / relative
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / relative, dest)
-        (self.kit / ".venv").mkdir(mode=0o700)
-        marker = self.kit / ".venv/.project-os-v3"
-        marker.touch(mode=0o600)
-        marker.write_bytes(b"project-os-v3 isolated environment\n")
+        base = self.kit / ".venv"
+        base.mkdir(mode=0o700)
+        ui_env = base / hashlib.sha256((self.kit / "tools/requirements-ui.lock").read_bytes()).hexdigest()
+        subprocess.run(["/usr/bin/python3", "-I", "-B", "-m", "venv", "--without-pip", ui_env],
+                       check=True, umask=0o077, env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"})
+        site, = ui_env.glob("lib/python*/site-packages")
+        (site / "prompt_toolkit.py").touch(mode=0o600)
+        for directory in (base, ui_env):
+            marker = directory / ".project-os-v3"
+            marker.touch(mode=0o600)
+            marker.write_bytes(b"project-os-v3 isolated environment\n")
         git("add", ".")
         git("commit", "-qm", "first")
         self.old_sha = git("rev-parse", "HEAD")
         self.write_receipt(self.venv, self.old_sha, self.old_wheel)
         git("update-ref", upgrade.INSTALL_REF, self.old_sha)
         git("update-ref", upgrade.INTEGRATED_REF, self.old_sha)
+        old_source = launcher_src.read_bytes()
         (self.kit / "tracked").write_text("second")
+        if publication_cut:
+            with launcher_src.open("a") as stream:
+                stream.write("\n# Changed launcher for interrupted publication.\n")
         git("commit", "-qam", "second")
         self.sha = git("rev-parse", "HEAD")
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         fixture = Path(temp.name).resolve()
-        launcher = self.kit.parent / ".local/bin/project-os-v3"
+        launcher = self.home / ".local/bin/project-os-v3"
         launcher.parent.mkdir(parents=True)
-        shutil.copyfile(launcher_src, launcher)
+        launcher.write_bytes(old_source)
         launcher.chmod(0o700)
         old_launcher = (launcher.stat().st_ino, launcher.stat().st_mtime_ns, launcher.read_bytes())
         root = fixture / "instance"
@@ -373,13 +391,17 @@ class UpgradeTests(unittest.TestCase):
                 upgrade.main()
         with patch.object(upgrade, "__file__", str(self.bridge / "scripts/upgrade.py")), \
              patch.object(upgrade.sys, "prefix", sys.base_prefix), \
-             patch.object(Path, "home", return_value=self.kit.parent), \
+             patch.object(Path, "home", return_value=self.home), \
              patch.object(os.path, "lexists", side_effect=lambda path:
                           path not in host_markers and lexists(path)), \
              patch.object(upgrade, "systemctl", side_effect=manager), \
              patch.object(upgrade, "lock", side_effect=local_lock), \
              patch.object(upgrade, "approved_direct_install"), \
              patch.object(upgrade, "build_runner", return_value=build):
+            if publication_cut:
+                self.publication_cut_recovery(cli, git, root, launcher, old_launcher[2])
+                self.assertFalse(loaded)
+                return
             if failed:
                 self.failed_cli_recovery(cli, git, root, unit)
                 return
@@ -515,6 +537,51 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual((launcher.stat().st_ino, launcher.stat().st_mtime_ns, launcher.read_bytes()),
                              old_launcher)
             self.assertFalse(loaded)
+
+    def publication_cut_recovery(self, cli, git, root, launcher, old_launcher):
+        service = m.Maintenance(root, self.kit)
+        ident = "d" * 64
+        previous = upgrade.identity(self.venv)
+        record = {"request": m.request("update", self.old_sha, self.sha, self.wheel, 1, ident),
+                  "previous": previous["receipt"], "state": "RUNNING", "stage": "installing",
+                  "flags": [m.FLAGS[0]], "updated_at": "fixture"}
+        cli("fence")
+        with service.locked():
+            m.save(service.active, record)
+        (service.state / m.FLAG).touch(mode=0o600)
+        opt_in = service.state / m.FLAGS[0]
+        opt_in.touch(mode=0o600)
+        opt_in.write_text(f"maintenance:{ident}\n")
+        ref_lock = self.kit / ".git/refs/project-os/installed-v1.lock"
+        ref_lock.touch()
+        with self.assertRaises(SystemExit) as cut:
+            cli("upgrade", "--maintenance-request", ident, "--expected-wheel", self.wheel,
+                "--previous-sha", self.old_sha, "--previous-wheel", self.old_wheel)
+        self.assertEqual(cut.exception.code, 1)
+        candidate = upgrade.identity(self.venv)
+        self.assertEqual(candidate["receipt"], {"sha": self.sha, "wheel_sha256": self.wheel})
+        self.assertEqual(git("rev-parse", upgrade.INTEGRATED_REF), self.sha)
+        self.assertEqual(git("rev-parse", upgrade.INSTALL_REF), self.old_sha)
+        self.assertEqual(launcher.read_bytes(), (self.kit / "tools/launcher.py").read_bytes())
+        self.assertNotEqual(launcher.read_bytes(), old_launcher)
+        ref_lock.unlink()
+        opt_in.unlink()
+
+        with (patch.object(service, "require_dispatch_slot"),
+              patch.object(service, "coordinator", side_effect=lambda _head, *args: cli(*args)) as coordinator,
+              patch.object(service, "lifecycle", side_effect=lambda *_args, **_kw:
+                           upgrade.check_unit(root, self.bound))):
+            result = service.recover_local(ident)
+            self.assertEqual(service.recover_local(ident), result)
+            coordinator.assert_called_once_with(self.sha, "recover", "--maintenance-request", ident)
+        self.assertEqual((result["id"], result["recovery"]["state"], result["archived"]),
+                         (ident, "LOCAL_READY", True))
+        self.assertEqual(upgrade.identity(self.venv), previous)
+        self.assertEqual(upgrade.identity(self.backup / "candidate"), candidate)
+        self.assertEqual(git("rev-parse", "HEAD"), self.old_sha)
+        self.assertEqual(git("rev-parse", upgrade.INSTALL_REF), self.old_sha)
+        self.assertEqual(git("rev-parse", upgrade.INTEGRATED_REF), self.sha)
+        self.assertEqual(launcher.read_bytes(), old_launcher)
 
     def stopped_cli_recovery(self, cli, git, root, unit, builds, stage):
         service = m.Maintenance(root, self.kit)

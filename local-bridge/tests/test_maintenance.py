@@ -36,7 +36,7 @@ class MaintenanceTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        fixture = Path(tmp.name).resolve()
+        fixture = self.home = Path(tmp.name).resolve()
         self.root = fixture / "instance"
         self.kit = fixture / "kit"
         # Keep real Git markers inside the fixture visible and exclude host ancestry.
@@ -48,6 +48,7 @@ class MaintenanceTests(unittest.TestCase):
         self.bound = self.enterContext(patch.object(m.Maintenance, "bound_checkout",
                                                     lambda service, _installed: service.checkout()))
         self.launcher_check = self.enterContext(patch.object(m.Maintenance, "verify_launcher"))
+        self.ui_prepare = self.enterContext(patch.object(m.Maintenance, "prepare_ui"))
         for path in (self.root, self.service.state, self.root / "service", self.kit,
                      self.kit / "local-bridge", self.service.venv):
             path.mkdir(mode=0o700)
@@ -94,8 +95,9 @@ class MaintenanceTests(unittest.TestCase):
         return json.loads(output.getvalue())
 
     def test_admin_recovers_exact_stopped_install_and_replays_confirmation(self):
-        self.kit.rename(self.kit.with_name("project-os-v3"))
-        self.kit = self.kit.with_name("project-os-v3")
+        managed = self.home / ".local/share/luchtar"
+        managed.parent.mkdir(parents=True)
+        self.kit = self.kit.rename(managed)
         service = self.service = m.Maintenance(self.root, self.kit)
         (self.kit / ".git").mkdir(mode=0o700)
         with patch.object(service, "launch"):
@@ -117,7 +119,7 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(op, "rev-list")
             return NEW + "\n" + OLD if args[-1] == NEW else OLD
 
-        with (patch.object(Path, "home", return_value=self.kit.parent),
+        with (patch.object(Path, "home", return_value=self.home),
               patch.object(service, "checkout", checkout),
               patch.object(service, "coordinator", backend),
               patch.object(service, "reconcile_restored_distribution", return_value=OLD),
@@ -227,22 +229,20 @@ class MaintenanceTests(unittest.TestCase):
         self.launch.assert_called_once()
 
     def test_update_preview_never_submits_or_accepts_wrong_ci(self):
-        run = {"id": 123, "run_attempt": 1, "workflow_id": m.WORKFLOW_ID,
-               "head_sha": NEW, "event": "push", "status": "completed", "conclusion": "success"}
-        responses = [{"object": {"sha": NEW}}, {"total_count": 1, "workflow_runs": [run]},
-                     {"total_count": 1, "artifacts": [{"name": "maintenance-wheel-1-" + WHEEL}]}]
-        with (patch.object(m, "api", side_effect=responses),
-              patch.object(m, "approved_main") as approved):
+        evidence = approval_evidence()
+        responses = [{"object": {"sha": NEW}}, *evidence]
+        with patch.object(m, "api", side_effect=responses) as transport:
             info = self.service.update_info()
             self.assertEqual(info, {"state": "available", "expected_sha": OLD,
                                     "target_sha": NEW, "wheel_sha256": WHEEL, "ci_run_id": 123,
                                     "after": "none", "request_id":
                                         m.request_id(m.tui_update_key(OLD, NEW, WHEEL, 123, "none"))})
-            self.assertEqual(approved.call_args.args[0]["target_sha"], NEW)
+            self.assertEqual(transport.call_count, len(responses))
         self.launch.assert_not_called()
-        run["conclusion"] = "failure"
-        with patch.object(m, "api", side_effect=responses[:2]):
-            self.assertEqual(self.service.update_info()["state"], "ci_pending_or_unverified")
+        evidence[0]["workflow_runs"][0]["conclusion"] = "failure"
+        with patch.object(m, "api", side_effect=responses[:2]), self.assertRaises(m.DiagnosticFailure) as error:
+            self.service.update_info()
+        self.assertEqual(error.exception.diagnostic["step"], "github_run")
         self.launch.assert_not_called()
 
     def test_tui_reconciles_consent_and_allows_explicit_retry_after_block_and_rollback(self):
@@ -1632,13 +1632,14 @@ class MaintenanceTests(unittest.TestCase):
             self.assertFalse(fresh.enabled())
             service.lifecycle.assert_called_once_with("stop")
             self.launch.assert_called_once()
-            self.kit.rename(self.kit.with_name("project-os-v3"))
-            self.kit = self.kit.with_name("project-os-v3")
+            managed = self.home / ".local/share/luchtar"
+            managed.parent.mkdir(parents=True)
+            self.kit = self.kit.rename(managed)
             (self.kit / ".git").mkdir(mode=0o700)
             fresh = m.Maintenance(self.root, self.kit)
             archive = fresh.store / ("oauth-" + ident + ".jsonl")
             audit = archive.read_bytes()
-            with (patch.object(Path, "home", return_value=self.kit.parent),
+            with (patch.object(Path, "home", return_value=self.home),
                   patch.object(m, "git", return_value=NEW),
                   patch.object(fresh, "checkout", return_value=(NEW, "main")),
                   patch.object(fresh, "coordinator") as coordinator,
@@ -2188,21 +2189,25 @@ class MaintenanceTests(unittest.TestCase):
 
 
 def approval_evidence():
-    run = {"id": 123, "workflow_id": m.WORKFLOW_ID, "path": m.WORKFLOW_PATH,
-           "repository": {"id": m.REPO_ID}, "head_repository": {"id": m.REPO_ID},
+    policy = m.distribution
+    run = {"id": 123, "workflow_id": policy.WORKFLOW_ID, "path": policy.WORKFLOW_PATH,
+           "repository": {"id": policy.REPO_ID}, "head_repository": {"id": policy.REPO_ID},
            "event": "push", "head_branch": "main", "head_sha": NEW,
            "status": "completed", "conclusion": "success", "check_suite_id": 456,
            "run_attempt": 2}
-    required = [{"context": name, "integration_id": m.APP_ID} for name in ("tests", "probe", "other")]
+    required = [{"context": name, "integration_id": policy.APP_ID} for name in (*sorted(policy.CHECKS), "other")]
     rules = [{"type": "pull_request"},
              {"type": "required_status_checks", "parameters": {"required_status_checks": required}}]
-    checks = [{"name": row["context"], "app": {"id": m.APP_ID}, "head_sha": NEW,
-               "check_suite": {"id": 456}, "status": "completed", "conclusion": "success"} for row in required]
+    jobs = [{"name": name, "head_sha": NEW, "status": "completed", "conclusion": "success"}
+            for name in sorted(policy.CHECKS)]
+    checks = [{**job, "app": {"id": policy.APP_ID}, "check_suite": {"id": 456}}
+              for job in [*jobs, {**jobs[0], "name": "other"}]]
     artifact = {"name": "maintenance-wheel-2-" + WHEEL, "expired": False,
-                "workflow_run": {"id": 123, "repository_id": m.REPO_ID,
-                                 "head_repository_id": m.REPO_ID,
+                "workflow_run": {"id": 123, "repository_id": policy.REPO_ID,
+                                 "head_repository_id": policy.REPO_ID,
                                  "head_branch": "main", "head_sha": NEW}}
-    return [run, rules, {"total_count": len(checks), "check_runs": checks},
+    return [{"total_count": 1, "workflow_runs": [run]}, rules, {"total_count": len(jobs), "jobs": jobs},
+            {"total_count": len(checks), "check_runs": checks},
             {"total_count": 1, "artifacts": [artifact]}, {"object": {"sha": NEW}}]
 
 
@@ -2311,17 +2316,18 @@ class ApprovalTests(unittest.TestCase):
     def test_approved_and_wrong_run_check_suite_or_main(self):
         self.check(self.evidence())
         for index, field, value in ((0, "event", "pull_request"), (0, "head_sha", OLD),
-                                    (0, "conclusion", "failure"), (2, "total_count", 4),
-                                    (4, "object", {"sha": OLD})):
+                                    (0, "conclusion", "failure"), (2, "total_count", 5),
+                                    (5, "object", {"sha": OLD})):
             evidence = self.evidence()
-            evidence[index][field] = value
-            with self.assertRaises(ValueError):
+            row = evidence[0]["workflow_runs"][0] if index == 0 else evidence[index]
+            row[field] = value
+            with self.assertRaises(m.DiagnosticFailure):
                 self.check(evidence)
         for field, value in (("check_suite", {"id": 789}), ("conclusion", "failure"),
                              ("app", {"id": 1})):
             evidence = self.evidence()
-            evidence[2]["check_runs"][0][field] = value
-            with self.assertRaises(ValueError):
+            evidence[3]["check_runs"][0][field] = value
+            with self.assertRaises(m.DiagnosticFailure):
                 self.check(evidence)
 
     def test_wheel_evidence_must_be_unique_current_and_exact(self):
@@ -2329,23 +2335,23 @@ class ApprovalTests(unittest.TestCase):
                              ("name", "maintenance-wheel-2-" + "5" * 64),
                              ("expired", True)):
             evidence = self.evidence()
-            evidence[3]["artifacts"][0][field] = value
-            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+            evidence[4]["artifacts"][0][field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(m.DiagnosticFailure):
                 self.check(evidence)
         for field, value in (("id", 124), ("repository_id", 1),
                              ("head_repository_id", 1), ("head_branch", "other"),
                              ("head_sha", OLD)):
             evidence = self.evidence()
-            evidence[3]["artifacts"][0]["workflow_run"][field] = value
-            with self.subTest(field=field), self.assertRaises(ValueError):
+            evidence[4]["artifacts"][0]["workflow_run"][field] = value
+            with self.subTest(field=field), self.assertRaises(m.DiagnosticFailure):
                 self.check(evidence)
         for count in (0, 2):
             evidence = self.evidence()
-            evidence[3]["artifacts"] *= count
-            evidence[3]["total_count"] = count
-            with self.subTest(count=count), self.assertRaises(ValueError):
+            evidence[4]["artifacts"] *= count
+            evidence[4]["total_count"] = count
+            with self.subTest(count=count), self.assertRaises(m.DiagnosticFailure):
                 self.check(evidence)
         evidence = self.evidence()
-        evidence[3]["total_count"] = 2
-        with self.assertRaises(ValueError):
+        evidence[4]["total_count"] = 2
+        with self.assertRaises(m.DiagnosticFailure):
             self.check(evidence)

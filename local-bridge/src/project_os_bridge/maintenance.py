@@ -24,16 +24,8 @@ import sys
 import tempfile
 import time
 
-REPO = "codefusion-repo/project-os-v3"
-ORIGIN = "https://github.com/" + REPO + ".git"
-REPO_ID = 1456935737
-WORKFLOW_ID = 417662346
-WORKFLOW_PATH = ".github/workflows/selector-ci.yml"
-APP_ID = 15368
 FLAG = "allow-remote-maintenance"
 FLAGS = ("allow-browser",)
-SHA = re.compile(r"[0-9a-f]{40}")
-DIGEST = re.compile(r"[0-9a-f]{64}")
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 PATH = re.compile(r"/[A-Za-z0-9_./-]+")
 RECEIPT = ".project-os-bridge-install.json"
@@ -68,10 +60,16 @@ LOG = logging.getLogger("project_os.maintenance")
 # Host Python -I runs this installed script outside the venv interpreter.
 # Load only fixed sibling stdlib modules; do not change sys.path.
 if __package__:
+    from . import distribution, distribution_ui
     from .github_transport import gh_request, native_account, native_session_stamp
     from .maintenance_guard import require_no_installation, require_no_local_recovery
 else:
     from runpy import run_path
+    from types import SimpleNamespace
+    source = Path(__file__).parent
+    distribution = SimpleNamespace(**run_path(str(source / "distribution.py")))
+    distribution_ui = SimpleNamespace(**run_path(str(source / "distribution_ui.py"),
+                                                 init_globals={"policy": distribution}))
     transport = run_path(str(Path(__file__).with_name("github_transport.py")))
     gh_request = transport["gh_request"]
     native_account = transport["native_account"]
@@ -79,6 +77,10 @@ else:
     guard = run_path(str(Path(__file__).with_name("maintenance_guard.py")))
     require_no_installation = guard["require_no_installation"]
     require_no_local_recovery = guard["require_no_local_recovery"]
+
+
+REPO, ORIGIN = distribution.REPO, distribution.ORIGIN
+SHA, DIGEST = distribution.SHA, distribution.DIGEST
 
 
 class CommandFailure(RuntimeError):
@@ -448,8 +450,9 @@ def git(kit, *args):
 def api(path, config_dir):
     # Only canonical read-only verification endpoints. No caller URL,
     # credential extraction, inherited token or anonymous fallback.
-    if not re.fullmatch(r"/(?:actions/runs/[1-9][0-9]*(?:/artifacts\?per_page=100)?|"
-                        r"actions/runs\?head_sha=[0-9a-f]{40}&event=push&per_page=100|"
+    if not re.fullmatch(r"/(?:actions/runs/[1-9][0-9]*(?:/artifacts\?per_page=100|"
+                        r"/attempts/[1-9][0-9]*/jobs\?per_page=100)?|"
+                        r"actions/runs\?head_sha=[0-9a-f]{40}&event=push&branch=main&per_page=100|"
                         r"rules/branches/main|commits/[0-9a-f]{40}/check-runs\?per_page=100|"
                         r"git/ref/heads/main)", path):
         raise ValueError("Invalid maintenance GitHub endpoint")
@@ -468,75 +471,19 @@ def api(path, config_dir):
     return result["data"]
 
 
-def approved_wheel(req, run, config_dir):
-    # The successful probe publishes its validated install receipt under an
-    # immutable artifact name containing the attempt and wheel digest.
-    # Authenticated artifact metadata is sufficient; no ZIP download or CI
-    # log parsing. The archive digest is NOT the wheel digest.
-    attempt = run["run_attempt"]
-    if type(attempt) is not int or attempt < 1:
-        raise ValueError("Invalid CI attempt")
-    prefix = f"maintenance-wheel-{attempt}-"
-    evidence = api("/actions/runs/" + str(req["ci_run_id"]) + "/artifacts?per_page=100", config_dir)
-    artifacts = evidence["artifacts"]
-    if evidence["total_count"] != len(artifacts):
-        raise ValueError("Incomplete wheel evidence")
-    matches = [a for a in artifacts if a["name"].startswith(prefix)]
-    if len(matches) != 1:
-        raise ValueError("Missing or ambiguous wheel evidence")
-    artifact = matches[0]
-    identity = artifact["workflow_run"]
-    if (artifact["expired"] is not False
-            or identity["id"] != req["ci_run_id"]
-            or identity["repository_id"] != REPO_ID
-            or identity["head_repository_id"] != REPO_ID
-            or identity["head_branch"] != "main"
-            or identity["head_sha"] != req["target_sha"]
-            or artifact["name"] != prefix + req["wheel_sha256"]):
-        raise ValueError("Unapproved wheel digest")
+@contextmanager
+def github_session(config_dir):
+    stamp = native_session_stamp() if config_dir is None else None
+    account = native_account() if config_dir is None else None
+    yield lambda endpoint: api("/" + endpoint, config_dir)
+    if config_dir is None and (native_account() != account or native_session_stamp() != stamp):
+        raise PermissionError("GH_SESSION_CHANGED")
 
 
 def approved_main(req, config_dir=None):
-    stamp = native_session_stamp() if config_dir is None else None
-    account = native_account() if config_dir is None else None
-    sha = req["target_sha"]
-    with diagnostic_step("github_run"):
-        run = api("/actions/runs/" + str(req["ci_run_id"]), config_dir)
-        if (run["id"] != req["ci_run_id"] or run["workflow_id"] != WORKFLOW_ID
-                or run["path"].split("@", 1)[0] != WORKFLOW_PATH
-                or run["repository"]["id"] != REPO_ID or run["head_repository"]["id"] != REPO_ID
-                or run["event"] != "push" or run["head_branch"] != "main" or run["head_sha"] != sha
-                or run["status"] != "completed" or run["conclusion"] != "success"):
-            raise ValueError("Unapproved CI run")
-    with diagnostic_step("github_rules"):
-        rules = api("/rules/branches/main", config_dir)
-        required = set()
-        if not isinstance(rules, list) or not any(r["type"] == "pull_request" for r in rules):
-            raise ValueError("Missing branch protection")
-        for rule in rules:
-            if rule["type"] == "required_status_checks":
-                for check in rule["parameters"]["required_status_checks"]:
-                    required.add((check["context"], check["integration_id"]))
-        # The existing CI's tests and installation probe must remain required.
-        if not {("tests", APP_ID), ("probe", APP_ID)} <= required:
-            raise ValueError("Missing required CI checks")
-    with diagnostic_step("github_checks"):
-        result = api("/commits/" + sha + "/check-runs?per_page=100", config_dir)
-        checks = result["check_runs"]
-        if result["total_count"] != len(checks):
-            raise ValueError("Incomplete checks")
-        passed = {(c["name"], c["app"]["id"]) for c in checks
-                  if c["head_sha"] == sha and c["check_suite"]["id"] == run["check_suite_id"]
-                  and c["status"] == "completed" and c["conclusion"] == "success"}
-        if not required <= passed:
-            raise ValueError("Required CI check failed")
-    with diagnostic_step("wheel_evidence"):
-        approved_wheel(req, run, config_dir)
-    with diagnostic_step("github_main"):
-        if api("/git/ref/heads/main", config_dir)["object"]["sha"] != sha:
-            raise ValueError("Target is not current main")
-    if config_dir is None and (native_account() != account or native_session_stamp() != stamp):
-        raise PermissionError("GH_SESSION_CHANGED")
+    with github_session(config_dir) as transport:
+        distribution.evidence(req["target_sha"], api=transport, step=diagnostic_step,
+                              expected=(req["ci_run_id"], req["wheel_sha256"]))
 
 
 class Maintenance:
@@ -949,15 +896,15 @@ class Maintenance:
                     or any(os.path.lexists(self.state / name) for name in FLAGS)):
                 raise RuntimeError("Stopped maintenance recovery is unconfirmed")
             self.require_dispatch_slot()
-            if self.kit != Path.home() / "project-os-v3" or self.kit.resolve(strict=True) != self.kit:
+            if self.kit != distribution.managed_path() or self.kit.resolve(strict=True) != self.kit:
                 raise RuntimeError("Recovery distribution is unverified")
             private_dir(self.kit / ".git")
             head, branch = self.checkout()
             bound = git(self.kit, "show-ref", "--verify", "--hash", "refs/project-os/installed-v1")
             req = record["request"]
             rollback = req["action"] == "rollback"
-            if bound not in git(self.kit, "rev-list", "--first-parent",
-                                "refs/project-os/integrated-main-v1").splitlines():
+            integrated = git(self.kit, "rev-list", "--first-parent", distribution.INTEGRATED_REF).splitlines()
+            if bound not in integrated:
                 raise RuntimeError("Recovery revision is unverified")
             if rollback:
                 if (head != bound or head != req["expected_sha"]
@@ -967,7 +914,8 @@ class Maintenance:
                     or bound not in git(self.kit, "rev-list", "--first-parent", req["target_sha"]).splitlines()
                     or record["previous"]["sha"] not in git(self.kit, "rev-list", "--first-parent", bound).splitlines()):
                 raise RuntimeError("Recovery revision is unverified")
-            self.verify_launcher(bound)
+            alternate = req["target_sha"] if not rollback and integrated[0] == req["target_sha"] else None
+            self.verify_launcher(bound, alternate)
             if record["state"] == "RUNNING":
                 self.transition(record, "LOCAL_RECOVERY_REQUIRED", record["stage"],
                                 {"step": "coordinator_recover", "code": "CHECK_FAILED", "exit_code": None})
@@ -1047,50 +995,26 @@ class Maintenance:
             raise ValueError("MAINTENANCE_REQUEST_BLOCKED_OR_UNCONFIRMED") from None
 
     def update_info(self):
-        """Read canonical main and reuse the existing maintenance evidence gate."""
+        """Observe eligibility using the same policy applied by the runner."""
         with diagnostic_step("admission"):
             current = receipt(self.venv)["sha"]
-        config = None
-        with diagnostic_step("github_main"):
-            target = api("/git/ref/heads/main", config)["object"]["sha"]
-            if not SHA.fullmatch(target):
-                raise ValueError("Invalid main SHA")
-        if current == target:
-            return {"state": "current"}
-        if not self.enabled():
-            return {"state": "not_authorized"}
-        with diagnostic_step("admission"):
             with self.locked(read_only=True):
                 active = self.current()
                 if active and active["state"] not in TERMINAL:
                     return {"state": "busy", "maintenance_state": active["state"]}
                 predecessor = self.tui_predecessor(active)
-        with diagnostic_step("github_run"):
-            result = api("/actions/runs?head_sha=" + target + "&event=push&per_page=100", config)
-            runs = result["workflow_runs"]
-            if result["total_count"] != len(runs):
-                raise ValueError("Incomplete CI evidence")
-        candidates = [run for run in runs if run["workflow_id"] == WORKFLOW_ID
-                      and run["head_sha"] == target and run["event"] == "push"]
-        if len(candidates) != 1 or candidates[0]["status"] != "completed" or candidates[0]["conclusion"] != "success":
-            return {"state": "ci_pending_or_unverified"}
-        run = candidates[0]
-        if type(run["id"]) is not int or run["id"] <= 0 or type(run["run_attempt"]) is not int or run["run_attempt"] < 1:
-            raise ValueError("Invalid CI identity")
-        prefix = f"maintenance-wheel-{run['run_attempt']}-"
-        with diagnostic_step("wheel_evidence"):
-            evidence = api("/actions/runs/" + str(run["id"]) + "/artifacts?per_page=100", config)
-            matches = [artifact["name"][len(prefix):] for artifact in evidence["artifacts"]
-                       if artifact["name"].startswith(prefix)]
-            if evidence["total_count"] != len(evidence["artifacts"]) or len(matches) != 1:
-                raise ValueError("Unconfirmed wheel evidence")
-            after = predecessor["request"]["id"] if predecessor else "none"
-            key = tui_update_key(current, target, matches[0], run["id"], after)
-            req = request("update", current, target, matches[0], run["id"], request_id(key))
-        approved_main(req, config)
+        with github_session(None) as transport:
+            with diagnostic_step("github_main"):
+                target = distribution.canonical_main(api=transport)
+            if current == target:
+                return {"state": "current"}
+            if not self.enabled():
+                return {"state": "not_authorized"}
+            run_id, wheel = distribution.evidence(target, api=transport, step=diagnostic_step)
+        after = predecessor["request"]["id"] if predecessor else "none"
+        key = tui_update_key(current, target, wheel, run_id, after)
         return {"state": "available", "expected_sha": current, "target_sha": target,
-                "wheel_sha256": matches[0], "ci_run_id": run["id"],
-                "request_id": req["id"], "after": after}
+                "wheel_sha256": wheel, "ci_run_id": run_id, "request_id": request_id(key), "after": after}
 
     def checkout(self):
         keys = git(self.kit, "config", "--local", "--name-only", "--list").splitlines()
@@ -1108,7 +1032,7 @@ class Maintenance:
 
     def bound_checkout(self, installed):
         """Authenticate the source checkout before loading a tracked helper."""
-        if self.kit != Path.home() / "project-os-v3" or self.kit.resolve(strict=True) != self.kit:
+        if self.kit != distribution.managed_path() or self.kit.resolve(strict=True) != self.kit:
             raise PermissionError("Managed distribution required")
         for path in (self.kit, self.kit / ".git", self.kit / ".venv"):
             private_dir(path)
@@ -1134,7 +1058,7 @@ class Maintenance:
             raise PermissionError("Unverified installed revision")
         return head, branch
 
-    def verify_launcher(self, head):
+    def verify_launcher(self, head, alternate=None):
         launcher = Path.home() / ".local/bin/project-os-v3"
         if launcher.resolve(strict=True) != launcher or launcher.lstat().st_mode & 0o7777 != 0o700:
             raise RuntimeError("Launcher publication incomplete")
@@ -1143,14 +1067,19 @@ class Maintenance:
             if (not stat.S_ISDIR(info.st_mode) or
                     (info.st_mode & 0o022 and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX))):
                 raise PermissionError("Unsafe launcher directory")
-        relative = "tools/launcher.py"
-        entry = git(self.kit, "ls-tree", head, "--", relative)
-        if not entry.startswith(("100644 blob ", "100755 blob ")) or not entry.endswith("\t" + relative):
-            raise RuntimeError("Unverified launcher source")
-        expected = command("/usr/bin/git", "-C", str(self.kit), "-c", "core.fsmonitor=false",
-                           "show", head + ":" + relative)
-        if private_bytes(launcher, 16384, allow_parent_read=True) != expected:
-            raise RuntimeError("Launcher publication incomplete")
+        expected = distribution.blob(self.kit, head, distribution.LAUNCHER)
+        actual = private_bytes(launcher, 65536, allow_parent_read=True)
+        if actual == expected:
+            return True
+        if alternate and actual == distribution.blob(self.kit, alternate, distribution.LAUNCHER):
+            return False
+        raise RuntimeError("Launcher publication incomplete")
+
+    def prepare_ui(self, head, target):
+        with distribution.installation_lock(self.kit) as lock_fd:
+            if self.bound_checkout(receipt(self.venv))[0] != head:
+                raise RuntimeError("Distribution changed during UI preparation")
+            distribution_ui.prepare(self.kit, target, previous=head, lock_fd=lock_fd)
 
     def lifecycle(self, action, *, active_states=None):
         raw = command(str(self.python), "-I", "-m", "project_os_bridge.lifecycle",
@@ -1230,9 +1159,9 @@ class Maintenance:
                 if head != req["expected_sha"]:
                     git(self.kit, "merge-base", "--is-ancestor", req["expected_sha"], target)
                 self.verify_launcher(head)
-                if git(self.kit, "ls-tree", head, "--", "tools/launcher.py") != git(
-                        self.kit, "ls-tree", target, "--", "tools/launcher.py"):
-                    raise RuntimeError("Launcher requires explicit maintenance")
+            with diagnostic_step("checkout"):
+                self.prepare_ui(head, target)
+
         else:
             # Do not fetch or choose an arbitrary historical revision. The
             # existing transaction identifies the only eligible predecessor.
@@ -1389,7 +1318,7 @@ class Maintenance:
 
     def reconcile_restored_distribution(self, record, head, branch, previous_head):
         """Align the checkout with the already verified, stable installed ref."""
-        if self.kit != Path.home() / "project-os-v3" or self.kit.resolve(strict=True) != self.kit:
+        if self.kit != distribution.managed_path() or self.kit.resolve(strict=True) != self.kit:
             raise PermissionError("Managed distribution required")
         private_dir(self.kit / ".git")
         fd = os.open(self.kit / ".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -1406,7 +1335,11 @@ class Maintenance:
             integrated = git(self.kit, "rev-list", "--first-parent", "refs/project-os/integrated-main-v1").splitlines()
             if bound not in integrated or bound not in (previous_head, target):
                 raise RuntimeError("Unexpected distribution binding")
-            self.verify_launcher(bound)
+            integrated_head = integrated[0]
+            alternate = target if integrated_head == target else None
+            if not self.verify_launcher(bound, alternate):
+                launcher = Path.home() / ".local/bin/project-os-v3"
+                distribution_ui.publish(self.kit, bound, launcher, alternate)
             if bound != head:
                 if head != target or bound not in git(self.kit, "rev-list", "--first-parent", target).splitlines():
                     raise RuntimeError("Prior distribution unverified")
@@ -1525,6 +1458,10 @@ class Maintenance:
             # stopped unit, all-principal jobs and the persistent fence.
             if req["action"] == "update":
                 target = req["target_sha"]
+                with diagnostic_step("git_fetch"):
+                    remote = git(self.kit, "ls-remote", "--exit-code", ORIGIN, "refs/heads/main")
+                    if remote != f"{target}\trefs/heads/main":
+                        raise ValueError("Main moved")
                 if branch == "main":
                     git(self.kit, "merge", "--ff-only", "--no-overwrite-ignore", target)
                 else:

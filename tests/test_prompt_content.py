@@ -121,7 +121,7 @@ class PromptContent(unittest.TestCase):
     def test_prompt_works_offline_and_rejects_sensitive_input(self):
         with tempfile.TemporaryDirectory() as temp:
             kit, project, _, _ = fixture(Path(temp))
-            with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=kit.parent),
+            with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=Path(temp)),
                   patch.object(urllib.request, 'build_opener', side_effect=AssertionError('unexpected network'))):
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(selector.main(['--project', str(project), '--workflow', 'review_for_close']), 0)

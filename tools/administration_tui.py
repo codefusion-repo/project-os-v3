@@ -1214,15 +1214,17 @@ class Administration:
                     "Destino: " + result["target_sha"],
                     "Wheel SHA-256: " + result["wheel_sha256"],
                     "CI: " + str(result["ci_run_id"]),
+                    "Si hace falta, se reparará el entorno UI instalado.",
                     "El coordinador verifica CI, receipt y quiescencia antes de cambiar el runtime."]):
-                reply = query("update-apply", result["expected_sha"], result["target_sha"],
-                              result["wheel_sha256"], str(result["ci_run_id"]), observed)
                 ident = result["request_id"]
-                if not reply or reply.get("id") != ident:
-                    reply = query("update-status", "--id", ident)
-                    if reply == {"state": "NOT_FOUND"}:
-                        self.ui.show("Actualización", ["Solicitud no registrada para " + ident + "."])
-                        return False
+                try:
+                    reply = self.local.distribution_gate("apply_bridge_update", query, result)
+                except (self.local.ProjectError, OSError, subprocess.SubprocessError):
+                    self.ui.show("Actualización", ["Consulta el estado de la solicitud " + ident + "."])
+                    return False
+                if reply == {"state": "NOT_FOUND"}:
+                    self.ui.show("Actualización", ["Solicitud no registrada para " + ident + "."])
+                    return False
                 if not reply or reply.get("id") != ident or reply.get("state") == "NOT_FOUND":
                     self.ui.show("Actualización", ["Resultado sin confirmar para " + ident + "."])
                     return False
@@ -1241,17 +1243,14 @@ class Administration:
             self.ui.show("Actualización", ["El recibo de la distribución y su checkout no coinciden."])
             return False
         try:
-            target = self.local.canonical_main()
-            if current == target:
-                self.ui.show("Actualización", ["Versión integrada al día."])
-                return False
-            self.local.approved_bootstrap(target)
-        except self.local.ProjectError as exc:
-            self.ui.show("Actualización", [str(exc)])
+            updated = self.local.distribution_gate("install", confirm=self.ui.confirm)
+        except (self.local.ProjectError, OSError, subprocess.SubprocessError) as exc:
+            message = str(exc) if isinstance(exc, self.local.ProjectError) else "Consulta la recuperación local."
+            self.ui.show("Actualización", [message])
             return False
-        if self.ui.confirm("Actualizar metodología y TUI", ["Versión " + target, "CI integrado y wheel verificados."]):
-            return self.providers.execute(["/bin/sh", str(self.root / "install.sh"), target]) == 0
-        return False
+        self.ui.show("Actualización", ["Distribución actualizada. Reabre la TUI." if updated
+                                      else "Se conserva la versión instalada."])
+        return updated
 
     @staticmethod
     def projects_path():

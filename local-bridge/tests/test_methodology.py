@@ -18,7 +18,7 @@ class MethodologyTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        self.kit = self.root / "project-os-v3"
+        self.kit = self.root / ".local/share/luchtar"
         self.project = self.root / "project"
         self.init(self.kit, CANONICAL)
         self.init(self.project, "example/demo")
@@ -46,7 +46,7 @@ class MethodologyTests(unittest.TestCase):
         return subprocess.check_output(["git", "-C", str(root), *args]).decode().strip()
 
     def init(self, path, repo):
-        path.mkdir()
+        path.mkdir(parents=True)
         self.git(path, "init", "-q")
         self.git(path, "config", "user.name", "Fixture")
         self.git(path, "config", "user.email", "fixture@example.invalid")
@@ -129,8 +129,11 @@ class MethodologyTests(unittest.TestCase):
         tools = self.kit / "tools"
         tools.mkdir()
         source = Path(__file__).resolve().parents[2] / "tools"
-        for name in ("select.py", "project_local.py", "bootstrap_gate.py"):
+        for name in ("select.py", "project_local.py"):
             shutil.copyfile(source / name, tools / name)
+        relative = Path("local-bridge/src/project_os_bridge/distribution.py")
+        (self.kit / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source.parent / relative, self.kit / relative)
         (self.kit / "workflows/implement.md").write_text("changed workflow\n")
         (self.kit / "skills/testing/SKILL.md").write_text("changed skill\n")
         (self.kit / "templates/comment.md").write_text("changed template\n")
@@ -163,7 +166,8 @@ class MethodologyTests(unittest.TestCase):
         dest = installed / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
         package = dest / "project_os_bridge"
         package.mkdir()
-        for name in ("methodology.py", "maintenance.py", "maintenance_guard.py", "github_transport.py"):
+        for name in ("methodology.py", "maintenance.py", "maintenance_guard.py", "github_transport.py",
+                     "distribution.py", "distribution_ui.py"):
             shutil.copyfile(Path(methodology.__file__).with_name(name), package / name)
         receipt = installed / ".project-os-bridge-install.json"
         self.assertNotEqual(invoke(*common).returncode, 0)

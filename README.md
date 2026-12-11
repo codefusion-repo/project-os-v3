@@ -6,30 +6,21 @@ Metodología común y entorno de desarrollo para agentes. Browser puede trabajar
 
 ## Estado del proyecto
 
-La arquitectura de producción cuenta con [aceptación operativa C01–C10](https://github.com/codefusion-repo/project-os-v3/issues/117#issuecomment-7455433897). Los ciclos reales de preview, publicación y restauración de Vercel, Cloudflare, Netlify y Firebase Hosting cuentan con [aceptación operativa](https://github.com/codefusion-repo/project-os-v3/issues/80#issuecomment-7457008764). El desarrollo continúa en GitHub. Consulta [producto](docs/PRODUCT.md) y [releases oficiales](https://github.com/codefusion-repo/project-os-v3/releases). No se garantiza estabilidad de todas las integraciones ni soporte comercial. El entorno de producción utiliza WSL2 dedicado; no se requiere acceso a cuentas ni proyectos privados de CodeFusion.
+La arquitectura de producción cuenta con [aceptación operativa C01–C10](https://github.com/codefusion-repo/project-os-v3/issues/117#issuecomment-7455433897). Los ciclos reales de preview, publicación y restauración de Vercel, Cloudflare, Netlify y Firebase Hosting cuentan con [aceptación operativa](https://github.com/codefusion-repo/project-os-v3/issues/80#issuecomment-7457008764). El desarrollo continúa en GitHub. El canal vigente es main protegido. Consulta el [contrato de producto](docs/PRODUCT.md). No se garantiza estabilidad de todas las integraciones ni soporte comercial. El entorno de producción utiliza WSL2 dedicado; no se requiere acceso a cuentas ni proyectos privados de CodeFusion.
 
 ## Instalar y actualizar
 
-Usa Ubuntu WSL2 dedicado con systemd, Git, Python 3.12 con venv y un usuario no privilegiado. Comprueba en GitHub el SHA completo de `main`, la revisión y su CI de `push`. Descarga y revisa el script y el verificador de ese SHA. Puedes ejecutarlo desde cualquier carpeta, incluida una sin Git.
+Usa Ubuntu WSL2 dedicado con systemd, Git y Python 3.12 con venv. Ejecuta estos comandos como usuario sin privilegios.
 
 ```sh
-REVIEWED_SHA=SHA_COMPLETO_REVISADO
-bootstrap=$(mktemp -d)
-source_url="https://raw.githubusercontent.com/codefusion-repo/project-os-v3/$REVIEWED_SHA"
-curl --disable --fail --silent --show-error --proto '=https' \
-  -o "$bootstrap/install.sh" "$source_url/install.sh"
-curl --disable --fail --silent --show-error --proto '=https' \
-  -o "$bootstrap/bootstrap_gate.py" "$source_url/tools/bootstrap_gate.py"
-# Revisa ambos archivos antes de ejecutar.
-sh "$bootstrap/install.sh" --gate "$bootstrap/bootstrap_gate.py" "$REVIEWED_SHA"
-rm -- "$bootstrap/install.sh" "$bootstrap/bootstrap_gate.py"
-rmdir -- "$bootstrap"
-"$HOME/.local/bin/project-os-v3"
+git clone https://github.com/codefusion-repo/project-os-v3.git
+cd project-os-v3
+./install.sh
 ```
 
-El material revisado por el operador verifica `main`, el CI integrado del SHA y la evidencia del digest del wheel antes de ejecutar módulos de la distribución. Crea la distribución privada en `~/project-os-v3`, con sus objetos Git, el recibo de distribución y los entornos en sus rutas definitivas. El alta instala los wheels de la UI y su dependencia desde PyPI con los SHA-256 de `tools/requirements-ui.lock` del commit revisado y una configuración de pip aislada. Las actualizaciones conservan los entornos UI ya publicados. Para la primera instalación esa ruta debe estar libre. Si falla una dependencia o se interrumpe la publicación, vuelve a ejecutar el mismo SHA y destino desde el bootstrap revisado o desde el `install.sh` de la raíz ya publicada. El recibo y la referencia integrada permiten usar `--kit-base` desde la instalación sin un clon de desarrollo. Un directorio sin evidencia del intento, un alias o una instancia privada sin distribución vinculada se conservan y bloquean el alta. Usa otras carpetas para tus checkouts de desarrollo. Puedes registrar varios clones por su ruta, aunque tengan el mismo remoto.
+Abre una shell nueva y ejecuta `project-os-v3` para entrar a la TUI. Para actualizar, vuelve a ejecutar `./install.sh` desde el mismo clon o elige **Actualización** en la TUI. Si la instalación está al día, conserva sus refs, entornos y configuración. Con Bridge preparado, el mantenimiento nativo informa el ID de la solicitud.
 
-En Integraciones configura las herramientas necesarias. Configura la cuenta operativa dedicada de cada proveedor que uses y selecciona el recurso explícitamente. AWS CLI v2, OCI CLI y gcloud se instalan solo cuando los eliges. Para acceso local desde Browser, prepara Local Bridge, vincula el conector WorkOS y verifica `health` autenticado. La lista de proyectos puede quedar vacía. **Actualización** verifica `main` y CI también cuando solo está instalada la TUI. Con Bridge usa el coordinador nativo y verifica además el digest del wheel que instala. [Sesiones nativas](local-bridge/WSL-VALIDATION.md#configuración-y-recuperación-de-sesiones-nativas) · [Instalación Bridge](local-bridge/README.md) · [WorkOS](local-bridge/WORKOS.md) · [Validación WSL](local-bridge/WSL-VALIDATION.md)
+La distribución privada queda en `~/.local/share/luchtar` y el clon fuente queda intacto. El alta de la TUI funciona sin Bridge, cuentas de proveedores ni herramientas opcionales. [Instalación opcional de Bridge](local-bridge/README.md#instalación-limpia) · [Confianza y recuperación](local-bridge/WSL-VALIDATION.md#mantenimiento-y-recuperación)
 
 ## Usar la metodología
 

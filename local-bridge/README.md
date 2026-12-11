@@ -4,9 +4,9 @@ El Bridge conecta un operador autenticado de Browser con el usuario de un WSL de
 
 ## Instalación limpia
 
-Prepara WSL y revisa su [límite efectivo](SECURITY.md). Instala la CLI/TUI desde main integrado según el [inicio rápido](../README.md#instalar-y-actualizar). En **Integraciones → Local Bridge**:
+Prepara WSL y revisa su [límite efectivo](SECURITY.md). Instala la CLI/TUI desde main integrado según el [inicio rápido](../README.md#instalar-y-actualizar). El runtime Bridge queda en `~/.local/share/luchtar/local-bridge/.venv` y su instancia privada en `~/.project-os-bridge`. En **Integraciones → Local Bridge**:
 
-1. Prepara el runtime desde el SHA integrado exacto de `main` y el digest del wheel comprobado en CI. El instalador crea el venv y su receipt en la distribución gestionada. La entrada directa `local-bridge/scripts/install.sh SHA DIGEST` exige el mismo `push` integrado, evidencia de artefacto, digest y coincidencia con `main` del remoto oficial. Si el alta se interrumpe, vuelve a **Configurar** y elige **Reintentar alta del runtime**, o repite la entrada directa con el mismo SHA y digest. Consulta el [procedimiento de recuperación](WSL-VALIDATION.md#mantenimiento-y-recuperación).
+1. Tras [instalar Project OS](../README.md#instalar-y-actualizar), abre la TUI y elige **Integraciones → Local Bridge → Configurar**. La UI busca el SHA exacto acreditado de main y el digest del wheel. El coordinador verifica ambos y crea el venv con su receipt. Si el alta de Bridge se interrumpe, elige **Reintentar alta del runtime** o consulta el [procedimiento de recuperación](WSL-VALIDATION.md#mantenimiento-y-recuperación).
 2. Prepara la instancia privada, WorkOS y el cliente oficial del túnel. Introduce los valores en terminal local. La preparación de HTTPS conserva la instancia si se interrumpe.
 3. Elige **Reconectar** para iniciar el servicio y autorizar terminal remoto a la identidad WorkOS configurada. La reconexión de un servicio existente espera una nueva autorización si hay Jobs pendientes o limpiezas sin confirmar. Configura el conector y comprueba `health` y `methodology_context` autenticados. **Actualizar estado** vuelve a leer la evidencia sin reiniciar. **Desconectar** retira el acceso y detiene el servicio conservando la instancia y el historial. **Opciones avanzadas** administra mantenimiento remoto.
 

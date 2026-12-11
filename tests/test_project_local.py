@@ -299,7 +299,7 @@ class Versions(unittest.TestCase):
     def test_legacy_project_pins_do_not_select_methodology(self):
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp)
-            kit = repo(home / 'project-os-v3')
+            kit = repo(home / '.local/share/luchtar')
             for name in ('tools', 'workflows', 'skills', 'templates'):
                 shutil.copytree(ROOT / name, kit / name, ignore=shutil.ignore_patterns('__pycache__'))
             shutil.copy2(ROOT / 'PROJECT_OS.md', kit / 'PROJECT_OS.md')
@@ -323,7 +323,7 @@ class Versions(unittest.TestCase):
     def test_full_prompt_uses_central_tree_after_kit_changes(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
-            kit = repo(base / 'project-os-v3')
+            kit = repo(base / '.local/share/luchtar')
             for name in ('tools', 'workflows', 'skills', 'templates'):
                 shutil.copytree(ROOT / name, kit / name, ignore=shutil.ignore_patterns('__pycache__'))
             shutil.copy2(ROOT / 'PROJECT_OS.md', kit / 'PROJECT_OS.md')

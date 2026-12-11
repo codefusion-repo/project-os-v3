@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import pty
 from runpy import run_path
 import shutil
 import subprocess
@@ -13,15 +14,17 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+PACKAGE = Path("local-bridge/src/project_os_bridge")
+POLICY = PACKAGE / "distribution.py"
 
 
-def wheel(directory, *, alternative=False):
+def wheel(directory, *, alternative=False, version="3.0.53"):
     # Controlled test wheel: validates installer isolation and launcher wiring without network.
     files = {
         'prompt_toolkit/__init__.py': b'def prompt(*a, **k): return input(a[0])\n',
         'prompt_toolkit/completion.py': b'class Completer: pass\nclass Completion: pass\n',
-        'prompt_toolkit-3.0.53.dist-info/METADATA': b'Metadata-Version: 2.1\nName: prompt_toolkit\nVersion: 3.0.53\n',
-        'prompt_toolkit-3.0.53.dist-info/WHEEL': b'Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n',
+        f"prompt_toolkit-{version}.dist-info/METADATA": f"Metadata-Version: 2.1\nName: prompt_toolkit\nVersion: {version}\n".encode(),
+        f"prompt_toolkit-{version}.dist-info/WHEEL": b'Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n',
     }
     if alternative:
         files['prompt_toolkit/__init__.py'] += b'# different wheel, same version\n'
@@ -30,9 +33,9 @@ def wheel(directory, *, alternative=False):
     for name, data in files.items():
         digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b'=').decode()
         writer.writerow((name, 'sha256=' + digest, len(data)))
-    writer.writerow(('prompt_toolkit-3.0.53.dist-info/RECORD', '', ''))
-    files['prompt_toolkit-3.0.53.dist-info/RECORD'] = record.getvalue().encode()
-    name = directory / 'prompt_toolkit-3.0.53-py3-none-any.whl'
+    writer.writerow((f"prompt_toolkit-{version}.dist-info/RECORD", '', ''))
+    files[f"prompt_toolkit-{version}.dist-info/RECORD"] = record.getvalue().encode()
+    name = directory / f"prompt_toolkit-{version}-py3-none-any.whl"
     with zipfile.ZipFile(name, 'w') as archive:
         for path, data in files.items():
             archive.writestr(path, data)
@@ -47,24 +50,20 @@ class Installer(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.home = Path(temporary.name)
-        self.kit = self.home / "project-os-v3"
+        self.kit = self.home / ".local/share/luchtar"
+        self.clone = self.home / "project-os-v3"
         self.remote = self.home / "remote.git"
         self.staging = self.home / "fixture-source"
         self.staging.mkdir()
         self.cwd = self.home / "unrelated-project"
         self.cwd.mkdir()
         (self.cwd / "AGENTS.md").write_text("original\n")
-        self.bootstrap = self.home / "bootstrap.sh"
         self.transport = self.home / "fixture-transport"
         self.transport.mkdir()
         self.wheels = self.home / "wheels"
         self.wheels.mkdir()
         self.ui_wheel = wheel(self.wheels)
         self.approved_wheel = self.ui_wheel.read_bytes()
-        self.bootstrap.write_text((ROOT / "install.sh").read_text().replace(
-            "        git -c core.hooksPath", f'        "{self.transport / "git"}" -c core.hooksPath').replace(
-            "--index-url https://pypi.org/simple", f'--no-index --find-links "{self.wheels}"'))
-        shutil.copy2(self.bootstrap, self.staging / "install.sh")
         shutil.copytree(ROOT / "tools", self.staging / "tools", ignore=shutil.ignore_patterns("__pycache__"))
         (self.staging / "tools/requirements-ui.lock").write_text(
             f"prompt-toolkit==3.0.53 --hash=sha256:{hashlib.sha256(self.approved_wheel).hexdigest()}\n")
@@ -80,8 +79,11 @@ class Installer(unittest.TestCase):
         shutil.copy2(ROOT / ".gitignore", self.staging / ".gitignore")
         self.evidence = self.home / "ci-evidence"
         self.set_evidence()
-        helper = self.staging / "tools/bootstrap_gate.py"
-        source = helper.read_text()
+        ui = self.staging / PACKAGE / "distribution_ui.py"
+        ui.write_text(ui.read_text().replace(
+            '"--index-url", "https://pypi.org/simple"', f'"--no-index", "--find-links", {str(self.wheels)!r}'))
+        helper = self.staging / POLICY
+        source = helper.read_text().replace('["/usr/bin/git", "-C"', f'[{str(self.transport / "git")!r}, "-C"')
         mocked_api = f"""
 
 # Fixture GitHub metadata. The production git/HTTP gates are exercised with
@@ -94,6 +96,8 @@ def canonical_json(endpoint):
     main = subprocess.check_output(["/usr/bin/git", "--git-dir", {str(self.remote)!r},
                                    "rev-parse", "refs/heads/main"], text=True).strip()
     if endpoint == "git/ref/heads/main":
+        if data.get("offline"):
+            raise ProjectError("fixture transport unavailable")
         return {{"object": {{"sha": data.get("api_main", main)}}}}
     if endpoint == "commits/" + main:
         return {{"sha": main}}
@@ -102,8 +106,14 @@ def canonical_json(endpoint):
         return {{"total_count": 1, "workflow_runs": [{{
             "id": 42, "workflow_id": 417662346, "path": ".github/workflows/selector-ci.yml",
             "repository": repo, "head_repository": repo, "head_branch": "main", "head_sha": main,
-            "event": data.get("event", "push"), "run_attempt": 1,
-            "status": "completed", "conclusion": data.get("conclusion", "success")}}]}}
+            "event": data.get("event", "push"), "run_attempt": 1, "check_suite_id": 7,
+            "status": data.get("status", "completed"), "conclusion": data.get("conclusion", "success")}}]}}
+    if endpoint == "rules/branches/main":
+        return [{{"type": "pull_request"}}, {{"type": "required_status_checks", "parameters": {{
+            "required_status_checks": [{{"context": name, "integration_id": APP_ID}} for name in CHECKS]}}}}]
+    if endpoint == "commits/" + main + "/check-runs?per_page=100":
+        return {{"total_count": 4, "check_runs": [{{"name": name, "head_sha": main, "status": "completed",
+                   "app": {{"id": APP_ID}}, "check_suite": {{"id": 7}}, "conclusion": "success"}} for name in CHECKS]}}
     if endpoint == "actions/runs/42/attempts/1/jobs?per_page=100":
         return {{"total_count": 4, "jobs": [{{"name": name, "head_sha": main, "status": "completed",
                                              "conclusion": "success"}} for name in
@@ -113,14 +123,18 @@ def canonical_json(endpoint):
             subprocess.check_call(["/usr/bin/git", "--git-dir", {str(self.remote)!r},
                                    "update-ref", "refs/heads/main", data["move_to"]])
         return {{"total_count": 1, "artifacts": [{{
-            "name": "maintenance-wheel-1-" + data.get("digest", "a" * 64), "expired": False,
+            "name": "maintenance-wheel-1-" + data.get("digest", "a" * 64), "expired": data.get("expired", False),
             "workflow_run": {{"id": 42, "repository_id": 1456935737,
                               "head_repository_id": 1456935737, "head_branch": "main", "head_sha": main}}}}]}}
     raise AssertionError(endpoint)
 """
         helper.write_text(source.replace('if __name__ == "__main__":', mocked_api + '\nif __name__ == "__main__":'))
-        self.gate = self.home / "bootstrap_gate.py"
-        shutil.copy2(helper, self.gate)
+        entry = ROOT / "install.sh"
+        pinned = hashlib.sha256((ROOT / POLICY).read_bytes()).hexdigest()
+        self.assertIn(pinned, entry.read_text())
+        fixture_entry = self.staging / entry.name
+        fixture_entry.write_text(entry.read_text().replace(pinned, hashlib.sha256(helper.read_bytes()).hexdigest()))
+        fixture_entry.chmod(0o755)
         self.git(self.staging, "init", "-q", "-b", "main")
         self.commit(self.staging, "initial")
         subprocess.run(["/usr/bin/git", "clone", "-q", "--bare", self.staging, self.remote], check=True)
@@ -141,6 +155,11 @@ def canonical_json(endpoint):
         transport.chmod(0o700)
         self.env = {"HOME": str(self.home), "PATH": str(self.transport) + ":/usr/bin:/bin",
                     "PYTHONDONTWRITEBYTECODE": "1"}
+        # Redirect only the fixture clone of the official URL. Its configured
+        # origin and public entry are the same as in the README.
+        clone_env = {**self.env, "GIT_CONFIG_COUNT": "1",
+                     "GIT_CONFIG_KEY_0": f"url.{self.remote}.insteadOf", "GIT_CONFIG_VALUE_0": ORIGIN}
+        subprocess.run(["git", "clone", ORIGIN], cwd=self.home, env=clone_env, check=True, capture_output=True)
         self.launcher = self.home / ".local/bin/project-os-v3"
 
     def git(self, root, *args):
@@ -156,14 +175,19 @@ def canonical_json(endpoint):
     def set_evidence(self, **changes):
         self.evidence.write_text(json.dumps(changes))
 
-    def install(self, *args, source=None):
-        prefix = ["/bin/sh", source or self.bootstrap]
-        if source is None:
-            prefix.extend(["--gate", self.gate])
-        return subprocess.run([*prefix, *args], cwd=self.cwd, env=self.env, text=True, capture_output=True)
+    def install(self, *args, reply="s", cwd=None):
+        command = ["./install.sh", *args]
+        master, slave = pty.openpty()
+        try:
+            os.write(master, (reply + "\n").encode())
+            return subprocess.run(command, cwd=cwd or self.clone, env=self.env, stdin=slave,
+                                  text=True, capture_output=True, timeout=60)
+        finally:
+            os.close(slave)
+            os.close(master)
 
     def bootstrap_ui(self):
-        result = self.install(self.sha)
+        result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.launcher.is_file())
 
@@ -174,15 +198,22 @@ def canonical_json(endpoint):
         self.git(self.staging, "push", "-q", str(self.remote), "HEAD:" + ("main" if publish else "next"))
         return sha
 
-    def test_bootstrap_without_dev_checkout_and_launcher_from_two_ordinary_clones(self):
-        # Only the fixture Git server remains; the installer starts from a
-        # standalone script in a non-Git working directory.
+    def test_conventional_clone_install_and_launcher_from_two_ordinary_clones(self):
         shutil.rmtree(self.staging)
+        before = {path.relative_to(self.clone): path.read_bytes()
+                  for path in self.clone.rglob("*") if path.is_file()}
         self.bootstrap_ui()
+        self.assertEqual(self.git(self.clone, "remote", "get-url", "origin"), ORIGIN)
+        self.assertEqual(before, {path.relative_to(self.clone): path.read_bytes()
+                                 for path in self.clone.rglob("*") if path.is_file()})
         self.assertEqual((self.cwd / "AGENTS.md").read_text(), "original\n")
         self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
         self.assertEqual(self.launcher.stat().st_mode & 0o777, 0o700)
-        self.assertTrue((self.kit / ".venv/bin/pip").read_text().startswith(f"#!{self.kit}/.venv/bin/python"))
+        pip, = (self.kit / ".venv").glob("*/bin/pip")
+        self.assertTrue(pip.read_text().startswith(f"#!{pip.parent}/python"))
+        log = self.git(self.kit, "reflog", "--format=%gs", "refs/project-os/installed-v1")
+        self.assertIn("CI 42 wheel " + "a" * 64, log)
+        self.assertFalse((self.home / ".project-os-bridge").exists())
         copies = [self.home / name for name in ("clone-a", "clone-b")]
         for clone in copies:
             subprocess.run(["/usr/bin/git", "clone", "-q", self.remote, clone], check=True)
@@ -221,24 +252,33 @@ def canonical_json(endpoint):
         shell = subprocess.run(["/bin/bash", "--noprofile", "-ic", "command -v project-os-v3"],
                                cwd=self.cwd, env=self.env, text=True, capture_output=True)
         self.assertEqual(shell.stdout.strip(), str(self.launcher), shell.stderr)
+        native = self.home / ".local/share/project-os-v3/providers/node/bin/node"
+        native.parent.mkdir(parents=True)
+        native.write_text("#!/bin/sh\nexit 0\n")
+        native.chmod(0o700)
+        shell = subprocess.run(["/bin/bash", "--noprofile", "-ic", "command -v node"],
+                               cwd=self.cwd, env=self.env, text=True, capture_output=True)
+        self.assertEqual(shell.stdout.strip(), str(native), shell.stderr)
+        self.assertNotEqual(self.install(cwd=self.kit).returncode, 0)
 
     def test_update_fast_forwards_only_after_exact_gate_and_preserves_launcher(self):
         self.bootstrap_ui()
         before = self.launcher.stat().st_mtime_ns
         next_sha = self.next_main()
         self.set_evidence(event="pull_request")
-        result = self.install(next_sha, source=self.kit / "install.sh")
+        result = self.install()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
         self.set_evidence()
-        self.assertEqual(self.install(next_sha, source=self.kit / "install.sh").returncode, 0)
+        self.assertEqual(self.install().returncode, 0)
         self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/installed-v1"), next_sha)
+        self.assertEqual(self.git(self.clone, "rev-parse", "HEAD"), self.sha)
         self.assertEqual(self.launcher.stat().st_mtime_ns, before)
         (self.kit / "version.txt").write_text("dirty\n")
-        self.assertNotEqual(self.install(next_sha, source=self.kit / "install.sh").returncode, 0)
+        self.assertNotEqual(self.install().returncode, 0)
         self.assertEqual((self.kit / "version.txt").read_text(), "dirty\n")
         self.git(self.kit, "restore", "version.txt")
-        self.assertNotEqual(self.install("--prepare-current", next_sha, source=self.kit / "install.sh").returncode, 0)
+        self.assertNotEqual(self.install(next_sha).returncode, 0)
 
     def test_retire_obsolete_initial_bridge_install_and_update_to_current_main(self):
         relative = Path("local-bridge/scripts/upgrade.py")
@@ -270,12 +310,11 @@ def canonical_json(endpoint):
 
         self.assertEqual(coordinator("retire-initial").returncode, 1)
         target = self.next_main()
-        script = self.kit / "install.sh"
         retry = coordinator("install")
         self.assertEqual(retry.returncode, 1, retry.stderr)
         self.assertIn("coordinator_install_provenance INVALID_DATA", retry.stderr)
-        blocked = self.install(target, source=script)
-        self.assertIn("mantenimiento Bridge autorizado", blocked.stderr)
+        blocked = self.install()
+        self.assertTrue("Bridge" in blocked.stderr or "insegura" in blocked.stderr, blocked.stderr)
         before = active.read_bytes()
         live_writer = coordinator("retire-initial")
         self.assertEqual(live_writer.returncode, 1, live_writer.stderr)
@@ -313,30 +352,30 @@ def canonical_json(endpoint):
         self.assertEqual((candidate / "partial").read_bytes(), partial_bytes)
         self.assertEqual((candidate / receipt.name).read_bytes(), receipt_bytes)
         self.set_evidence(event="pull_request")
-        self.assertNotEqual(self.install(target, source=script).returncode, 0)
+        self.assertNotEqual(self.install().returncode, 0)
         self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
         self.set_evidence(digest="c" * 64)
         active.touch(mode=0o600)
         active.write_bytes(before)
         refs = self.git(self.kit, "show-ref")
         fetch_head = self.kit / ".git/FETCH_HEAD"
-        fetched = fetch_head.read_bytes()
+        self.assertFalse(fetch_head.exists())
         guard.chmod(0o600)
         try:
             self.assertNotEqual(os.getuid(), 0)
             with self.assertRaises(PermissionError):
                 active.lstat()
-            blocked = self.install(target, source=script)
+            blocked = self.install()
             self.assertEqual(blocked.returncode, 1)
-            self.assertIn("mantenimiento Bridge autorizado", blocked.stderr)
+            self.assertIn("recuperación local", blocked.stderr)
         finally:
             guard.chmod(0o700)
         self.assertEqual(active.read_bytes(), before)
         self.assertEqual(self.git(self.kit, "show-ref"), refs)
-        self.assertEqual(fetch_head.read_bytes(), fetched)
+        self.assertFalse(fetch_head.exists())
         self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
         active.unlink()
-        updated = self.install(target, source=script)
+        updated = self.install()
         self.assertEqual(updated.returncode, 0, updated.stderr)
         self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), target)
         self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/installed-v1"), target)
@@ -400,44 +439,271 @@ def canonical_json(endpoint):
             require_no_installation(python)
         self.assertIsNone(observe(self.kit))
 
-    def test_update_preserves_foreign_launcher_and_requires_explicit_change_of_source(self):
+    def test_update_preserves_foreign_launcher_and_publishes_reviewed_replacement(self):
         self.bootstrap_ui()
         before = self.launcher.read_bytes()
         self.launcher.write_bytes(b"foreign launcher\n")
         target = self.next_main()
-        script = self.kit / "install.sh"
-        result = self.install(target, source=script)
+        result = self.install()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.launcher.read_bytes(), b"foreign launcher\n")
         self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
         self.launcher.write_bytes(before)
         with (self.staging / "tools/launcher.py").open("ab") as source:
-            source.write(b"\n# Future entry point changes require explicit maintenance.\n")
+            source.write(b"\n# A reviewed launcher transition.\n")
         target = self.next_main()
-        result = self.install(target, source=script)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("mantenimiento explícito", result.stderr)
-        self.assertEqual(self.launcher.read_bytes(), before)
-        self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.launcher.read_bytes(), (self.staging / "tools/launcher.py").read_bytes())
+        self.assertNotEqual(self.launcher.read_bytes(), before)
+        self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), target)
+        result = subprocess.run([self.launcher, "--list"], env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_public_entry_dispatches_bridge_with_exact_consent_and_preserves_pending_id(self):
+        commands = self.home / "maintenance-commands"
+        ident = "1" * 64
+        provider = self.staging / "tools/provider_setup.py"
+        with provider.open("a") as stream:
+            stream.write(f"""
+
+def bridge_runtime(root):
+    return root / "local-bridge/.venv/bin/python"
+
+def bridge_local(root, instance, *args, python=None):
+    import json
+    assert root == Path({str(self.kit)!r})
+    assert instance == Path({str(self.home / '.project-os-bridge')!r})
+    log = Path({str(commands)!r})
+    previous = log.read_text() if log.exists() else ""
+    with log.open("a") as stream:
+        stream.write(json.dumps(args) + "\\n")
+    if args == ("update-status",):
+        assert python is None
+        return 0, {{"state": "ACCEPTED", "id": {ident!r}}} if "update-apply" in previous else {{"state": "NOT_FOUND"}}
+    assert python == root / "local-bridge/.venv/bin/python"
+    if args == ("update-info",):
+        return 0, {{"state": "available", "expected_sha": "2" * 40, "target_sha": "3" * 40,
+                   "wheel_sha256": "4" * 64, "ci_run_id": 42, "after": "none", "request_id": {ident!r}}}
+    assert args == ("update-apply", "2" * 40, "3" * 40, "4" * 64, "42", "none")
+    return 0, {{"state": "ACCEPTED", "id": {ident!r}}}
+""")
+        current = self.next_main()
+        self.bootstrap_ui()
+        (self.kit / "local-bridge/.venv").mkdir(mode=0o700)
+        (self.home / ".project-os-bridge").mkdir(mode=0o700)
+        self.set_evidence(offline=True)  # Bridge must not fall back to the public API.
+        cancelled = self.install(reply="n")
+        self.assertEqual(cancelled.returncode, 0, cancelled.stderr)
+        self.assertNotIn("update-apply", commands.read_text())
+        accepted = self.install()
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertIn("ACCEPTED · " + ident, accepted.stdout)
+        blocked = self.install()
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("update-status " + ident, blocked.stderr)
+        self.assertEqual(commands.read_text().count("update-apply"), 1)
+        self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), current)
+
+    def test_ui_lock_update_keeps_running_environment_on_dependency_failure(self):
+        self.bootstrap_ui()
+        previous, = (self.kit / ".venv").glob("*/bin/python")
+        replacement = wheel(self.wheels, version="3.1.0")
+        approved = replacement.read_bytes()
+        lock = self.staging / "tools/requirements-ui.lock"
+        lock.write_text(f"prompt-toolkit==3.1.0 --hash=sha256:{hashlib.sha256(approved).hexdigest()}\n")
+        target = self.next_main()
+        wheel(self.wheels, version="3.1.0", alternative=True)
+        before = self.git(self.kit, "show-ref")
+        failed = self.install()
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("DO NOT MATCH THE HASHES", failed.stderr)
+        self.assertEqual(self.git(self.kit, "show-ref"), before)
+        self.assertFalse((self.kit / ".git/project-os-ui-pending").exists())
+        self.assertTrue(previous.is_file())
+        self.assertEqual(subprocess.run([self.launcher, "--list"], env=self.env, capture_output=True).returncode, 0)
+
+        replacement.write_bytes(approved)
+        applied = self.install()
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), target)
+        env = self.kit / ".venv" / hashlib.sha256(lock.read_bytes()).hexdigest()
+        reported = subprocess.check_output(
+            [env / "bin/python", "-I", "-c", "from importlib.metadata import version; print(version('prompt-toolkit'))"],
+            env=self.env, text=True).strip()
+        self.assertEqual(reported, "3.1.0")
+        self.assertTrue(previous.is_file())
+
+    def test_different_lock_repairs_installed_ui_after_failed_repair(self):
+        self.bootstrap_ui()
+        base = self.kit / ".venv"
+        previous, = (path for path in base.iterdir() if path.is_dir())
+        package, = previous.glob("lib/python*/site-packages/prompt_toolkit")
+        shutil.rmtree(package)
+        refs = self.git(self.kit, "show-ref")
+        wheel(self.wheels, alternative=True)
+        failed = self.install()
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn("DO NOT MATCH THE HASHES", failed.stderr)
+        self.assertFalse((previous / ".project-os-v3").exists())
+
+        replacement = wheel(self.wheels, version="3.1.0")
+        lock = self.staging / "tools/requirements-ui.lock"
+        lock.write_text(f"prompt-toolkit==3.1.0 --hash=sha256:{hashlib.sha256(replacement.read_bytes()).hexdigest()}\n")
+        target = self.next_main()
+        candidate = base / hashlib.sha256(lock.read_bytes()).hexdigest()
+        failed = self.install()
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn("DO NOT MATCH THE HASHES", failed.stderr)
+        self.assertEqual(self.git(self.kit, "show-ref"), refs)
+        self.assertFalse(candidate.exists())
+        self.assertFalse((self.kit / ".git/project-os-ui-pending").exists())
+
+        self.ui_wheel.write_bytes(self.approved_wheel)
+        updated = self.install()
+        self.assertEqual(updated.returncode, 0, updated.stderr)
+        self.assertIn("se reparará el entorno UI instalado", updated.stdout)
+        self.assertTrue((previous / ".project-os-v3").is_file())
+        self.assertTrue(package.is_dir())
+        self.assertTrue((candidate / ".project-os-v3").is_file())
+        self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/installed-v1"), target)
+        self.check_prompt(target)
+
+    def test_bridge_prepare_ui_repairs_installed_import_before_another_lock(self):
+        self.bootstrap_ui()
+        base = self.kit / ".venv"
+        previous, = (path for path in base.iterdir() if path.is_dir())
+        package, = previous.glob("lib/python*/site-packages/prompt_toolkit")
+        shutil.rmtree(package)
+        replacement = wheel(self.wheels, version="3.1.0")
+        lock = self.staging / "tools/requirements-ui.lock"
+        lock.write_text(f"prompt-toolkit==3.1.0 --hash=sha256:{hashlib.sha256(replacement.read_bytes()).hexdigest()}\n")
+        target = self.next_main()
+        self.git(self.kit, "fetch", "--no-write-fetch-head", str(self.remote), target)
+        bridge = self.kit / "local-bridge/.venv"
+        bridge.mkdir(mode=0o700)
+        receipt = bridge / ".project-os-bridge-install.json"
+        receipt.write_text(json.dumps({"sha": self.sha, "wheel_sha256": "a" * 64}))
+        receipt.chmod(0o600)
+        refs = self.git(self.kit, "show-ref")
+
+        # Exercise the native preflight consumer after its CI and consent checks.
+        code = """
+import sys
+from pathlib import Path
+from runpy import run_path
+source, current, target = sys.argv[1:]
+kit = Path.home() / '.local/share/luchtar'
+service = run_path(str(kit / source))['Maintenance'](Path.home() / '.project-os-bridge', kit)
+service.prepare_ui(current, target)
+"""
+        result = subprocess.run(["/usr/bin/python3", "-I", "-B", "-c", code,
+                                 str(PACKAGE / "maintenance.py"), self.sha, target],
+                                env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(package.is_dir())
+        candidate = base / hashlib.sha256(lock.read_bytes()).hexdigest()
+        self.assertTrue((candidate / ".project-os-v3").is_file())
+        self.assertEqual(self.git(self.kit, "show-ref"), refs)
+
+    def test_noop_preserves_refs_launcher_profile_and_ui(self):
+        self.bootstrap_ui()
+        target = self.next_main()
+        updated = self.install()
+        self.assertEqual(updated.returncode, 0, updated.stderr)
+        self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), target)
+        self.assertEqual(self.git(self.clone, "rev-parse", "HEAD"), self.sha)
+        observed = [self.launcher, self.home / ".bashrc", self.home / ".profile",
+                    self.kit / ".venv/.project-os-v3", self.kit / ".git/logs/refs/project-os/installed-v1"]
+        before = {file: (file.stat().st_ino, file.stat().st_mtime_ns, file.read_bytes()) for file in observed}
+        refs = self.git(self.kit, "show-ref")
+        self.set_evidence(expired=True)
+        result = self.install(reply="n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("al día", result.stdout)
+        self.assertEqual(self.git(self.kit, "show-ref"), refs)
+        self.assertEqual({file: (file.stat().st_ino, file.stat().st_mtime_ns, file.read_bytes())
+                          for file in observed}, before)
 
     def test_foreign_venv_is_preserved_without_execution(self):
         self.bootstrap_ui()
         shutil.rmtree(self.kit / ".venv")
         rogue = self.kit / ".venv/bin/python"
-        rogue.parent.mkdir(parents=True)
+        rogue.parent.mkdir(mode=0o700, parents=True)
+        rogue.parent.parent.chmod(0o700)
         sentinel = self.home / "rogue-executed"
         rogue.write_text(f'#!/bin/sh\ntouch "{sentinel}"\n')
         rogue.chmod(0o700)
-        result = self.install(self.sha, source=self.kit / "install.sh")
+        result = self.install()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Entorno UI sin acreditar", result.stderr)
+        self.assertIn("Falta el entorno UI acreditado", result.stderr)
         self.assertFalse(sentinel.exists())
         self.assertTrue(rogue.exists())
+
+    def test_root_venv_marker_and_python_cannot_replace_the_locked_environment(self):
+        self.bootstrap_ui()
+        base = self.kit / ".venv"
+        env, = (path for path in base.iterdir() if path.is_dir())
+        shutil.rmtree(env)
+        (base / "bin").mkdir(mode=0o700)
+        (base / "bin/python").symlink_to("/usr/bin/python3")
+        result = subprocess.run([self.launcher, "--list"], env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, "")
+        result = self.install()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Falta el entorno UI acreditado", result.stderr)
+        self.assertFalse(env.exists())
+        self.assertTrue((base / ".project-os-v3").is_file())
+        self.assertTrue((base / "bin/python").is_symlink())
+
+    def test_same_lock_import_failure_blocks_noop_and_update_until_repaired(self):
+        self.bootstrap_ui()
+        env, = (path for path in (self.kit / ".venv").iterdir() if path.is_dir())
+        installed, = env.glob("lib/python*/site-packages/prompt_toolkit")
+        shutil.rmtree(installed)
+        self.assertTrue((env / ".project-os-v3").is_file())
+        self.assertTrue((env / "bin/python").is_file())
+        result = self.install(reply="n")
+        self.assertIn("Reparar entorno UI", result.stdout)
+        self.assertNotIn("al día", result.stdout)
+        self.assertFalse(installed.exists())
+
+        target = self.next_main()
+        wheel(self.wheels, alternative=True)
+        refs = self.git(self.kit, "show-ref")
+        result = self.install()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("DO NOT MATCH THE HASHES", result.stderr)
+        self.assertEqual(self.git(self.kit, "show-ref"), refs)
+        self.assertFalse((self.kit / ".git/project-os-ui-pending").exists())
+        self.assertEqual((self.cwd / "AGENTS.md").read_text(), "original\n")
+
+        self.ui_wheel.write_bytes(self.approved_wheel)
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/installed-v1"), target)
+        self.check_prompt(target)
+        shutil.rmtree(installed)
+        refs = self.git(self.kit, "show-ref")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Entorno UI reparado", result.stdout)
+        self.assertEqual(self.git(self.kit, "show-ref"), refs)
+        self.check_prompt(target)
+
+        marker = env / ".project-os-v3"
+        before = (marker.stat().st_ino, marker.stat().st_mtime_ns, marker.read_bytes())
+        result = self.install(reply="n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("al día", result.stdout)
+        self.assertEqual(self.git(self.kit, "show-ref"), refs)
+        self.assertEqual((marker.stat().st_ino, marker.stat().st_mtime_ns, marker.read_bytes()), before)
 
     def test_selector_uses_older_bridge_receipt_after_distribution_fast_forward(self):
         self.bootstrap_ui()
         next_sha = self.next_main()
-        result = self.install(next_sha, source=self.kit / "install.sh")
+        result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         bridge = self.kit / "local-bridge"
         venv = bridge / ".venv"
@@ -459,30 +725,70 @@ def canonical_json(endpoint):
         self.check_prompt(next_sha)
 
     def test_rejects_foreign_destination_and_lexical_alias(self):
-        self.kit.mkdir()
+        self.kit.mkdir(parents=True)
         sentinel = self.kit / "keep"
         sentinel.write_text("foreign\n")
-        result = self.install(self.sha)
+        result = self.install()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(sentinel.read_text(), "foreign\n")
         shutil.rmtree(self.kit)
         self.kit.symlink_to(self.cwd, target_is_directory=True)
-        self.assertNotEqual(self.install(self.sha).returncode, 0)
+        self.assertNotEqual(self.install().returncode, 0)
         self.assertTrue(self.kit.is_symlink())
+        self.assertFalse(self.launcher.exists())
+
+    def test_source_verifier_tampering_is_rejected_before_execution(self):
+        sentinel = self.home / "uncredited-verifier"
+        with (self.clone / POLICY).open("a") as stream:
+            stream.write(f"\nPath({str(sentinel)!r}).touch()\n")
+        result = self.install()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no coincide con el acreditado", result.stderr)
+        self.assertFalse(sentinel.exists())
+        self.assertFalse(self.kit.exists())
+
+    def test_preserves_legacy_installation_with_packed_receipt(self):
+        self.git(self.clone, "update-ref", "refs/project-os/installed-v1", self.sha)
+        self.git(self.clone, "pack-refs", "--all")
+        packed = self.clone / ".git/packed-refs"
+        before = packed.read_bytes()
+        result = self.install()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("distribución prototipo", result.stderr)
+        self.assertEqual(packed.read_bytes(), before)
+        self.assertFalse(self.kit.exists())
+        self.assertFalse(self.launcher.exists())
+
+    def test_rejects_symlink_and_writable_distribution_parents(self):
+        local = self.home / ".local"
+        local.mkdir()
+        share = self.kit.parent
+        share.symlink_to(self.cwd, target_is_directory=True)
+        result = self.install()
+        self.assertEqual(result.returncode, 1)
+        self.assertTrue(share.is_symlink())
+        self.assertFalse((self.cwd / self.kit.name).exists())
+        share.unlink()
+        share.mkdir()
+        share.chmod(0o777)
+        result = self.install()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ajena o insegura", result.stderr)
+        self.assertEqual(share.stat().st_mode & 0o777, 0o777)
+        self.assertFalse(self.kit.exists())
         self.assertFalse(self.launcher.exists())
 
     def test_rejects_local_sha_wrong_ci_digest_moved_main_and_offline(self):
         candidate = self.next_main(publish=False)
-        self.assertNotEqual(self.install(candidate).returncode, 0)
-        for evidence in ({"conclusion": "failure"}, {"digest": "invalid"}, {"api_main": candidate},
-                         {"move_to": candidate}):
+        for evidence in ({"status": "in_progress"}, {"conclusion": "failure"}, {"digest": "invalid"},
+                         {"expired": True}, {"offline": True}, {"api_main": candidate}, {"move_to": candidate}):
             with self.subTest(evidence=evidence):
                 self.set_evidence(**evidence)
-                self.assertNotEqual(self.install(self.sha).returncode, 0)
+                self.assertNotEqual(self.install().returncode, 0)
                 self.assertFalse(self.kit.exists())
                 self.assertFalse(self.launcher.exists())
         self.remote.rename(self.home / "offline")
-        self.assertNotEqual(self.install(candidate).returncode, 0)
+        self.assertNotEqual(self.install().returncode, 0)
         self.assertFalse(self.kit.exists())
 
     def test_launcher_symlink_preserved(self):
@@ -490,36 +796,32 @@ def canonical_json(endpoint):
         foreign = self.home / "foreign"
         foreign.write_text("keep")
         self.launcher.symlink_to(foreign)
-        result = self.install(self.sha)
+        result = self.install()
         self.assertNotEqual(result.returncode, 0, result.stderr)
         self.assertEqual(foreign.read_text(), "keep")
         self.assertTrue(self.launcher.is_symlink())
 
-    def test_retry_failed_dependency_from_either_entry_point(self):
+    def test_retry_failed_dependency_from_source_clone(self):
         alternate = self.home / "alternative-wheels"
         alternate.mkdir()
         self.env["PIP_FIND_LINKS"] = alternate.as_uri()
         self.env["PIP_REQUIRE_HASHES"] = "false"
         self.env["PIP_CONFIG_FILE"] = str(self.home / "pip.conf")
         Path(self.env["PIP_CONFIG_FILE"]).write_text(f"[global]\nfind-links = {alternate.as_uri()}\n")
-        for external in (True, False):
-            with self.subTest(external=external):
-                wheel(self.wheels, alternative=True)
-                # The exact approved bytes are available only from an inherited override.
-                (alternate / self.ui_wheel.name).write_bytes(self.approved_wheel)
-                initial = self.install(self.sha)
-                self.assertNotEqual(initial.returncode, 0)
-                self.assertIn("DO NOT MATCH THE HASHES", initial.stderr)
-                self.assertIn("dependencia requerida", initial.stderr)
-                self.assertFalse(self.launcher.exists())
-                self.assertTrue((self.kit / ".git/project-os-ui-pending").is_file())
-                self.ui_wheel.write_bytes(self.approved_wheel)
-                result = self.install(self.sha, source=None if external else self.kit / "install.sh")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertFalse((self.kit / ".git/project-os-ui-pending").exists())
-                self.assertTrue(self.launcher.exists())
-                shutil.rmtree(self.kit)
-                self.launcher.unlink()
+        wheel(self.wheels, alternative=True)
+        # The exact approved bytes are available only from an inherited override.
+        (alternate / self.ui_wheel.name).write_bytes(self.approved_wheel)
+        initial = self.install()
+        self.assertNotEqual(initial.returncode, 0)
+        self.assertIn("DO NOT MATCH THE HASHES", initial.stderr)
+        self.assertIn("consulta la recuperación local", initial.stderr)
+        self.assertFalse(self.launcher.exists())
+        self.assertTrue((self.kit / ".git/project-os-ui-pending").is_file())
+        self.ui_wheel.write_bytes(self.approved_wheel)
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.kit / ".git/project-os-ui-pending").exists())
+        self.assertTrue(self.launcher.exists())
 
     def check_prompt(self, sha):
         out = self.cwd / "prompts"
@@ -539,46 +841,282 @@ def canonical_json(endpoint):
         self.bootstrap_ui()
         self.check_prompt(self.sha)
         old = self.launcher.read_bytes()
+        with (self.staging / "tools/launcher.py").open("a") as source:
+            source.write("\n# Updated before the installed ref.\n")
         target = self.next_main()
         ref_lock = self.kit / ".git/refs/project-os/installed-v1.lock"
         ref_lock.touch()
-        script = self.kit / "install.sh"
-        result = self.install(target, source=script)
+        result = self.install()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), target)
         self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/installed-v1"), self.sha)
-        self.assertEqual(self.launcher.read_bytes(), old)
+        self.assertNotEqual(self.launcher.read_bytes(), old)
+        instance = self.home / ".project-os-bridge"
+        instance.mkdir(mode=0o700)
+        (instance / "state").mkdir(mode=0o700)
+        status = subprocess.run([self.launcher, "bridge-local", "status"], env=self.env,
+                                text=True, capture_output=True)
+        self.assertEqual(status.returncode, 0, status.stderr)
+        shutil.rmtree(instance)
         blocked = subprocess.run([self.launcher, "--list"], cwd=self.cwd, env=self.env,
                                  text=True, capture_output=True)
         self.assertNotEqual(blocked.returncode, 0)
         self.assertEqual(blocked.stdout, "")
         ref_lock.unlink()
-        result = self.install(target, source=script)
+        result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.check_prompt(target)
         self.check_prompt(self.sha)
+
+    def test_retires_precommit_attempt_and_restores_installed_ui_when_main_moves(self):
+        self.bootstrap_ui()
+        old = self.launcher.read_bytes()
+        with (self.staging / "tools/launcher.py").open("a") as source:
+            source.write("\n# Updated before the installed ref.\n")
+        sentinel = self.home / "candidate-ui-executed"
+        ui = self.staging / PACKAGE / "distribution_ui.py"
+        with ui.open("a") as source:
+            source.write(f"Path({str(sentinel)!r}).touch()\n")
+        target = self.next_main()
+        ref_lock = self.kit / ".git/refs/project-os/installed-v1.lock"
+        ref_lock.touch()
+        result = self.install()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), target)
+        self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/installed-v1"), self.sha)
+        self.assertNotEqual(self.launcher.read_bytes(), old)
+        self.assertTrue(sentinel.is_file())
+        sentinel.unlink()
+        pending = self.kit / ".git/project-os-ui-pending"
+        attempt = pending.read_bytes()
+        ref_lock.unlink()
+        latest = self.next_main()
+
+        candidate_launcher = self.launcher.read_bytes()
+        self.launcher.write_bytes(b"foreign launcher\n")
+        result = self.install()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.launcher.read_bytes(), b"foreign launcher\n")
+        self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), target)
+        self.assertEqual(pending.read_bytes(), attempt)
+        self.launcher.write_bytes(candidate_launcher)
+
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for ref in ("HEAD", "refs/project-os/installed-v1", "refs/project-os/integrated-main-v1"):
+            self.assertEqual(self.git(self.kit, "rev-parse", ref), self.sha)
+        self.assertEqual(self.launcher.read_bytes(), old)
+        self.assertFalse(pending.exists())
+        retired = pending.with_name("project-os-ui-retired-" + target)
+        self.assertEqual(retired.read_bytes(), attempt)
+        self.assertFalse(sentinel.exists())
+        self.check_prompt(self.sha)
+
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/installed-v1"), latest)
+        self.assertEqual(retired.read_bytes(), attempt)
+        self.check_prompt(latest)
+
+    def test_retires_expired_precommit_attempt_after_main_ref_lock(self):
+        self.bootstrap_ui()
+        old_launcher = self.launcher.read_bytes()
+        with (self.staging / "tools/launcher.py").open("a") as source:
+            source.write("\n# Candidate launcher.\n")
+        sentinel = self.home / "candidate-ui-executed"
+        with (self.staging / PACKAGE / "distribution_ui.py").open("a") as source:
+            source.write(f"Path({str(sentinel)!r}).touch()\n")
+        target = self.next_main()
+        installed_lock = self.kit / ".git/refs/project-os/installed-v1.lock"
+        installed_lock.touch()
+        cut = self.install()
+        self.assertEqual(cut.returncode, 1, cut.stderr)
+        installed_lock.unlink()
+        sentinel.unlink()
+        pending = self.kit / ".git/project-os-ui-pending"
+        journal = pending.read_bytes()
+        refs = self.git(self.kit, "show-ref")
+
+        self.set_evidence(expired=True)
+        declined = self.install(reply="n")
+        self.assertEqual(declined.returncode, 0, declined.stderr)
+        self.assertIn("vencido", declined.stdout)
+        self.assertIn("Retirar actualización interrumpida", declined.stdout)
+        self.assertEqual(self.git(self.kit, "show-ref"), refs)
+        self.assertEqual(pending.read_bytes(), journal)
+        self.set_evidence(offline=True)
+        offline = self.install(reply="n")
+        self.assertEqual(offline.returncode, 0, offline.stderr)
+        self.assertIn("Retirar actualización interrumpida", offline.stdout)
+        self.set_evidence(expired=True)
+
+        main_lock = self.kit / ".git/refs/heads/main.lock"
+        main_lock.touch()
+        interrupted = self.install()
+        self.assertEqual(interrupted.returncode, 1, interrupted.stderr)
+        self.assertEqual(self.git(self.kit, "show-ref"), refs)
+        self.assertEqual(pending.read_bytes(), journal)
+        self.assertEqual(self.git(self.kit, "diff", "--cached", "--name-only", self.sha), "")
+        self.assertNotEqual(self.git(self.kit, "diff", "--cached", "--name-only", target), "")
+        main_lock.unlink()
+
+        tracked = self.kit / "tools/launcher.py"
+        untracked = self.kit / "foreign.txt"
+        for path, contents in ((tracked, old_launcher + b"\n# Local edit.\n"), (untracked, b"untracked\n")):
+            path.write_bytes(contents)
+            rejected = self.install()
+            self.assertEqual(rejected.returncode, 1, rejected.stderr)
+            self.assertIn("checkout limpio", rejected.stderr)
+            self.assertEqual(path.read_bytes(), contents)
+            self.assertEqual(pending.read_bytes(), journal)
+            self.assertEqual(self.git(self.kit, "show-ref"), refs)
+            if path == tracked:
+                path.write_bytes(old_launcher)
+            else:
+                path.unlink()
+
+        recovered = self.install()
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertIn("Publicación previa restaurada", recovered.stdout)
+        for ref in ("HEAD", "refs/project-os/installed-v1", "refs/project-os/integrated-main-v1"):
+            self.assertEqual(self.git(self.kit, "rev-parse", ref), self.sha)
+        self.assertEqual(self.git(self.kit, "status", "--porcelain"), "")
+        self.assertEqual(self.launcher.read_bytes(), old_launcher)
+        self.assertFalse(pending.exists())
+        self.assertEqual(pending.with_name("project-os-ui-retired-" + target).read_bytes(), journal)
+        self.check_prompt(self.sha)
+
+        fresh = self.install()
+        self.assertEqual(fresh.returncode, 1, fresh.stderr)
+        self.assertIn("vencido", fresh.stderr)
+        self.assertFalse(sentinel.exists())
+        self.assertFalse(pending.exists())
+
+    def test_repeated_retirement_of_same_revision_preserves_journals(self):
+        self.bootstrap_ui()
+        target = self.next_main()
+        pending = self.kit / ".git/project-os-ui-pending"
+        archive = pending.with_name("project-os-ui-retired-" + target)
+        occupied = archive.with_name(archive.name + "-1")
+        installed_lock = self.kit / ".git/refs/project-os/installed-v1.lock"
+        journals = []
+        for digest in ("a" * 64, "b" * 64):
+            self.set_evidence(digest=digest)
+            installed_lock.touch()
+            try:
+                cut = self.install()
+            finally:
+                installed_lock.unlink()
+            self.assertEqual(cut.returncode, 1, cut.stderr)
+            journals.append(pending.read_bytes())
+            self.assertIn(digest.encode(), journals[-1])
+            self.set_evidence(offline=True)
+            retired = self.install()
+            self.assertEqual(retired.returncode, 0, retired.stderr)
+            self.assertFalse(pending.exists())
+            for ref in ("HEAD", "refs/project-os/installed-v1", "refs/project-os/integrated-main-v1"):
+                self.assertEqual(self.git(self.kit, "rev-parse", ref), self.sha)
+            self.assertEqual(self.git(self.kit, "status", "--porcelain"), "")
+            self.check_prompt(self.sha)
+            self.assertEqual(archive.read_bytes(), journals[0])
+            if len(journals) == 1:
+                # Even a dangling symlink occupies an archive name; never replace it.
+                occupied.symlink_to("foreign-archive")
+        self.assertNotEqual(*journals)
+        self.assertTrue(occupied.is_symlink())
+        self.assertEqual(os.readlink(occupied), "foreign-archive")
+        self.assertEqual(archive.with_name(archive.name + "-2").read_bytes(), journals[1])
+
+    def test_forward_publication_cut_resumes_or_retires_exact_attempt(self):
+        self.bootstrap_ui()
+        old_launcher = self.launcher.read_bytes()
+        pending = self.kit / ".git/project-os-ui-pending"
+        main_lock = self.kit / ".git/refs/heads/main.lock"
+        sentinel = self.home / "candidate-ui-executed"
+        with (self.staging / PACKAGE / "distribution_ui.py").open("a") as source:
+            source.write(f"Path({str(sentinel)!r}).touch()\n")
+        previous = self.sha
+        # Two directions share the same partial Git boundary. First retire
+        # with expired evidence, then resume a later apt revision.
+        for expired in (True, False):
+            with (self.staging / "tools/launcher.py").open("a") as source:
+                source.write(f"\n# Candidate {expired}.\n")
+            target = self.next_main()
+            self.set_evidence()
+            main_lock.touch()
+            cut = self.install()
+            self.assertEqual(cut.returncode, 1, cut.stderr)
+            main_lock.unlink()
+            journal = pending.read_bytes()
+            refs = self.git(self.kit, "show-ref")
+            self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), previous)
+            self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/installed-v1"), previous)
+            self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/integrated-main-v1"), target)
+            self.assertEqual(self.git(self.kit, "diff", "--cached", "--name-only", target), "")
+            self.assertNotEqual(self.git(self.kit, "status", "--porcelain"), "")
+            self.assertEqual(self.launcher.read_bytes(), old_launcher)
+            self.assertTrue(sentinel.is_file())
+            sentinel.unlink()
+
+            tracked = self.kit / "tools/launcher.py"
+            original = tracked.read_bytes()
+            tracked.write_bytes(original + b"# Local edit.\n")
+            rejected = self.install()
+            self.assertEqual(rejected.returncode, 1, rejected.stderr)
+            self.assertIn("checkout limpio", rejected.stderr)
+            self.assertEqual(tracked.read_bytes(), original + b"# Local edit.\n")
+            self.assertEqual(pending.read_bytes(), journal)
+            self.assertEqual(self.git(self.kit, "show-ref"), refs)
+            tracked.write_bytes(original)
+
+            self.set_evidence(expired=expired)
+            declined = self.install(reply="n")
+            self.assertEqual(declined.returncode, 0, declined.stderr)
+            self.assertEqual(pending.read_bytes(), journal)
+            self.assertEqual(self.git(self.kit, "show-ref"), refs)
+            self.assertFalse(sentinel.exists())
+
+            recovered = self.install()
+            self.assertEqual(recovered.returncode, 0, recovered.stderr)
+            self.assertFalse(pending.exists())
+            expected = previous if expired else target
+            for ref in ("HEAD", "refs/project-os/installed-v1", "refs/project-os/integrated-main-v1"):
+                self.assertEqual(self.git(self.kit, "rev-parse", ref), expected)
+            self.assertEqual(self.git(self.kit, "status", "--porcelain"), "")
+            if expired:
+                self.assertEqual(pending.with_name("project-os-ui-retired-" + target).read_bytes(), journal)
+                self.assertEqual(self.launcher.read_bytes(), old_launcher)
+                self.assertFalse(sentinel.exists())
+            else:
+                self.assertTrue(sentinel.is_file())
+            self.check_prompt(expected)
 
     def test_gate_does_not_run_fetched_module_and_ignores_cwd_executables(self):
         module = self.staging / "tools/project_local.py"
         sentinel = self.home / "module-executed"
         with module.open("a") as stream:
             stream.write(f"\nPath({str(sentinel)!r}).touch()\n")
+        candidate_ui = self.home / "candidate-ui-executed"
+        with (self.staging / PACKAGE / "distribution_ui.py").open("a") as stream:
+            stream.write(f"\nPath({str(candidate_ui)!r}).touch()\n")
         candidate = self.commit(self.staging, "add sentinel")
         self.git(self.staging, "push", "-q", str(self.remote), "HEAD:main")
-        evil = self.cwd / "python3"
+        evil = self.clone / "python3"
         evil.write_text(f"#!/bin/sh\ntouch {sentinel}\nexit 1\n")
         evil.chmod(0o700)
         self.env["PATH"] = ".:" + self.env["PATH"]
         self.set_evidence(conclusion="failure")
-        result = self.install(candidate)
+        result = self.install()
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(sentinel.exists())
+        self.assertFalse(candidate_ui.exists())
         self.assertFalse(self.kit.exists())
         self.set_evidence()
-        result = self.install(candidate)
+        result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.check_prompt(candidate)
         self.assertTrue(sentinel.exists())
+        self.assertTrue(candidate_ui.exists())
 
     def test_missing_distribution_marker_never_generates_a_prompt(self):
         self.bootstrap_ui()
@@ -661,8 +1199,7 @@ def canonical_json(endpoint):
         target = self.next_main()
         before = self.launcher.stat()
         self.cut.touch()
-        script = self.kit / "install.sh"
-        result = self.install(target, source=script)
+        result = self.install()
         self.assertEqual(result.returncode, -9, result.stderr)
         pending = self.kit / ".git/project-os-ui-pending"
         self.assertTrue(pending.exists())
@@ -671,8 +1208,18 @@ def canonical_json(endpoint):
         self.assertEqual(self.launcher.stat().st_mtime_ns, before.st_mtime_ns)
         self.assertNotEqual(subprocess.run([self.launcher, "--list"], env=self.env,
                                           capture_output=True).returncode, 0)
+        journal = pending.read_bytes()
+        incomplete = journal.splitlines(keepends=True)[0]
+        pending.write_bytes(incomplete)
+        refs = self.git(self.kit, "show-ref")
+        result = self.install()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Evidencia inválida o incompleta", result.stderr)
+        self.assertEqual(pending.read_bytes(), incomplete)
+        self.assertEqual(self.git(self.kit, "show-ref"), refs)
+        pending.write_bytes(journal)
         self.next_main()
-        result = self.install(target, source=script)
+        result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(pending.exists())
         self.assertEqual(self.launcher.stat().st_mode & 0o777, 0o700)
