@@ -1439,8 +1439,8 @@ class ContextualBridgeMenu(unittest.TestCase):
             bridge = admin.root / "local-bridge"
             (bridge / ".venv").mkdir(parents=True)
             guard = bridge / ".venv-install.guard"
-            guard.mkdir()
-            (guard / "active.json").touch()
+            guard.mkdir(mode=0o700)
+            (guard / "active.json").touch(mode=0o600)
             sha, wheel = "a" * 40, "b" * 64
             with (patch.object(admin, "status", return_value={}),
                   patch.object(admin, "python", return_value=None),
