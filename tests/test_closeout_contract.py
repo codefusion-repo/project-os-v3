@@ -62,8 +62,7 @@ class BrowserCloseoutContract(unittest.TestCase):
                        'exclusión explícita', 'ancestry'):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, self.shared)
-        for phrase in ('expected_head_sha', '--match-head-commit', 'ancestry'):
-            self.assertIn(phrase, self.adapter)
+        self.assertIn('ancestry', self.adapter)
 
     def test_requested_operation_authorizes_full_outcome(self):
         for phrase in ('La solicitud del PM autoriza la operación que solicita',
@@ -87,11 +86,14 @@ class BrowserCloseoutContract(unittest.TestCase):
         self.assertNotIn('CLOSEOUT PENDIENTE DE AUTORIZACIÓN', workflow)
 
     def test_codex_delegation_selects_and_verifies_effort(self):
-        for phrase in ('selecciona explícitamente modelo y esfuerzo',
+        for phrase in ('modelo y esfuerzo explícitos y compatibles',
                        '`medium`', '`high`', '`xhigh`', 'No uses `none` por omisión',
-                       'modelo y esfuerzo efectivos en el encabezado de la misma ejecución',
-                       'no acredites la aprobación técnica', 'reconcilia efectos'):
-            self.assertIn(phrase, self.shared)
+                       'modelo y esfuerzo efectivos en el encabezado del Job',
+                       'no acredites aprobación técnica', 'reconcilia efectos'):
+            self.assertIn(phrase, self.adapter)
+        self.assertNotIn('**Delegación Codex:**', self.shared)
+        self.assertNotIn('Elige la estrategia según intención', self.shared)
+        self.assertIn('Selección adaptativa de ejecutores', self.adapter)
         self.assertIn('--model "$MODEL"', self.adapter)
         self.assertIn('model_reasoning_effort=', self.adapter)
         self.assertIn('$EFFORT', self.adapter)
@@ -139,12 +141,6 @@ class BrowserCloseoutContract(unittest.TestCase):
         self.assertIn('`git branch -d <rama>`', self.adapter)
         self.assertNotRegex(self.adapter, r'git branch\s+-D\b')
         self.assertIn('si falla, detente y conserva la rama', self.adapter)
-
-    def test_close_and_review_route_to_adapter(self):
-        for name in ('review_for_close',):
-            self.assertIn('../adapters/browser-chat.md',
-                          (ROOT / 'workflows' / f'{name}.md').read_text())
-
 
 if __name__ == '__main__':
     unittest.main()

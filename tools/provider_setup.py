@@ -1,5 +1,7 @@
 """Operator-controlled setup helpers; never execute workflows or enable services."""
 import configparser
+from contextlib import contextmanager, nullcontext
+from datetime import datetime, timezone
 import fcntl
 import http.client
 import hashlib
@@ -9,10 +11,14 @@ import platform
 import re
 import shutil
 import shlex
+import selectors
+import ssl
 import stat
 import subprocess
 import sys
 import tempfile
+import termios
+import time
 import unicodedata
 import urllib.request
 import urllib.error
@@ -29,6 +35,7 @@ CLOUD_DOCS = {
     "gcloud": "https://docs.cloud.google.com/sdk/docs/downloads-versioned-archives",
 }
 INSTALL_MARKER = ".project-os-installing"
+GCLOUD_VERSION = "594.0.1"
 GCLOUD_ARCHIVE = {
     "x86_64": ("x86_64", "c6fdba4cb1551b0da7c1d744eb0dfaf68b59861238d6a6b5ef6bad1ba596b567"),
     "aarch64": ("arm", "af2086c0b506282003f2392d9387d909201d0f64854900f3143f843347528814"),
@@ -37,15 +44,14 @@ GCLOUD_ARCHIVE = {
 
 def native_environment(args):
     tool = Path(args[0]).name
+    if tool == "git" and args[1:2] == ["-C"]:
+        return {"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), "LC_ALL": "C",
+                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"}
     if tool == "infisical":
-        # TUI chooses a native session explicitly; ambient tokens/passwords
-        # must not silently select a different account or domain.
-        excluded = {"INFISICAL_TOKEN", "INFISICAL_UNIVERSAL_AUTH_ACCESS_TOKEN",
-                    "INFISICAL_UNIVERSAL_AUTH_CLIENT_ID",
-                    "INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET", "INFISICAL_EMAIL",
-                    "INFISICAL_PASSWORD", "INFISICAL_DOMAIN", "INFISICAL_API_URL",
-                    "INFISICAL_PROFILE", "INFISICAL_LOG_LEVEL"}
-        return {key: value for key, value in os.environ.items() if key not in excluded}
+        # Method, domain and diagnostics must come from the selected route.
+        return {key: value for key, value in os.environ.items()
+                if not key.startswith("INFISICAL_") and key not in {"LOG_LEVEL", "LOG_FORMAT", "LOG_DESTINATION"}}
     if tool in {"aws", "oci", "gcloud"}:
         home = Path.home()
         prefix = {"aws": "AWS_", "oci": "OCI_", "gcloud": "CLOUDSDK_"}[tool]
@@ -69,13 +75,18 @@ def native_environment(args):
         "supabase": {"SUPABASE_ACCESS_TOKEN"},
         "vercel": {"VERCEL_TOKEN", "VERCEL_ACCESS_TOKEN", "VERCEL_API_URL"},
         "netlify": {"NETLIFY_AUTH_TOKEN", "NETLIFY_SITE_ID", "NETLIFY_API_HOST", "NETLIFY_API_URL"},
-        "firebase": {"FIREBASE_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT"},
+        "firebase": {"FIREBASE_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
+                     "GCLOUD_PROJECT", "DEBUG", "FIREBASE_DEBUG_PATH", "FORCE_COLOR"},
     }
     if tool in credential_overrides:
         # Administrative session actions must not silently select an ambient token or destination.
         env = {key: value for key, value in os.environ.items() if key not in credential_overrides[tool]}
         if tool == "netlify":
             env["NETLIFY_USE_LEGACY_AUTH_STORAGE"] = "1"
+        elif tool == "firebase":
+            # A stored account with unusable OAuth credentials can still fall
+            # through to ADC in requireAuth. Limit only these CLI processes.
+            env.update(GOOGLE_APPLICATION_CREDENTIALS=os.devnull, NO_COLOR="1")
         return env
     if tool != "gh":
         return None
@@ -85,36 +96,124 @@ def native_environment(args):
         "GH_HOST", "GH_DEBUG", "GH_PROMPT_DISABLED"}}
 
 
-def probe(args, timeout=10, *, cwd=None, env=None):
+@contextmanager
+def firebase_admin_directory():
+    # Firebase searches ancestors. TMPDIR may point into a project.
+    with tempfile.TemporaryDirectory(prefix="project-os-firebase-", dir="/tmp") as folder:
+        cwd = Path(folder).resolve(strict=True)
+        if any((parent / "firebase.json").is_file() for parent in (cwd, *cwd.parents)):
+            raise OSError("Firebase project found above the session directory")
+        yield cwd
+
+
+def probe(args, timeout=10, *, cwd=None, env=None, diagnostic=None, detach=False):
     """Return exit status and bounded-use output; never print raw tool output."""
     try:
-        result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
-                                text=True, timeout=timeout, check=False, cwd=cwd,
-                                env=native_environment(args) if env is None else env)
+        # Standalone administrative probes (guide, detection, session state)
+        # need the same isolation as a sequence in the integration menu.
+        with (firebase_admin_directory() if cwd is None and Path(args[0]).name == "firebase"
+              else nullcontext(cwd)) as directory:
+            result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
+                                    text=True, timeout=timeout, check=False, cwd=directory,
+                                    env=native_environment(args) if env is None else env,
+                                    start_new_session=detach)
+        if diagnostic and result.returncode:
+            diagnostic(native_failure(result.returncode, result.stderr))
         return result.returncode, result.stdout
-    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
+        if diagnostic:
+            diagnostic(subprocess_failure(exc))
         return 1, ""
+
+
+def native_failure(code, stderr=""):
+    # Only fixed categories leave this boundary. Native errors can contain credentials.
+    categories = (
+        (r"private key passphrase:|missingprivatekeypassphrase", "se requiere el prompt nativo de la clave"),
+        (r"could not connect to the endpoint|connectionerror|connection refused|name resolution|ssl validation failed|certificate verify failed",
+         "error de red o TLS informado por la CLI"),
+        (r"readtimeout|connect timeout|connection timed out|read timed out", "la CLI informó un tiempo de espera agotado"),
+        (r"throttlingexception|toomanyrequests|resource_exhausted|quota.exceeded", "límite o cuota informados por la CLI"),
+        (r"accessdenied|permission.denied|notauthorizedornotfound|forbidden", "acceso denegado o recurso no visible"),
+        (r"expiredtoken|invalidclienttokenid|unrecognizedclient|notauthenticated|invalid_grant|unauthenticated|sso session.*expired|unauthorizedssotoken",
+         "sesión o credencial rechazada por la CLI"),
+        (r"unable to locate credentials|partialcredentials|invalidconfig|invalid configuration|invalidprivatekey|invalid key file|profilenotfound",
+         "la CLI indicó un problema de configuración o clave"),
+    )
+    message = stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr or ""
+    category = next((label for pattern, label in categories if re.search(pattern, message, re.I)),
+                    "fallo nativo sin categoría confirmada")
+    return f"{category} (exit {code})"
+
+
+def subprocess_failure(exc):
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return "tiempo de espera agotado"
+    if isinstance(exc, subprocess.CalledProcessError):
+        return native_failure(exc.returncode, exc.stderr)
+    if isinstance(exc, FileNotFoundError):
+        return "archivo o ejecutable requerido no encontrado"
+    if isinstance(exc, PermissionError):
+        return "permiso local denegado"
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"descarga rechazada por el servidor (HTTP {exc.code})"
+    if isinstance(exc, urllib.error.URLError):
+        return "falló la comunicación con el origen"
+    return "operación sin confirmar"
+
+
+def cloud_probe(args, *, run=None, **options):
+    diagnostics = []
+    code, output = run(args) if run else probe(args, diagnostic=diagnostics.append, **options)
+    return code, output, diagnostics[0] if diagnostics else native_failure(code) if code else None
 
 
 def reviewed_checkout(root, sha, run=probe):
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         return False
     prefix = ["git", "-C", str(root)]
+    code, keys = run(prefix + ["config", "--local", "--name-only", "--list"])
+    if code or any(key.startswith(("url.", "include.", "includeif.", "http.", "filter."))
+                   for key in keys.lower().splitlines()):
+        return False
     for command, expected in (
         (["rev-parse", "--show-toplevel"], str(root)),
         (["rev-parse", "HEAD"], sha),
-        (["config", "--local", "--get", "remote.origin.url"], ORIGIN),
-        (["status", "--porcelain", "--untracked-files=normal"], ""),
+        (["show-ref", "--verify", "--hash", "refs/project-os/installed-v1"], sha),
+        (["config", "--local", "--get-all", "remote.origin.url"], ORIGIN),
+        (["status", "--porcelain", "--untracked-files=all"], ""),
     ):
         code, output = run(prefix + command)
         if code or output.strip() != expected:
             return False
+    code, tracked = run(prefix + ["ls-files", "-v"])
+    if code or any(not row.startswith("H ") for row in tracked.splitlines()):
+        return False
     return True
 
 
-def execute(args, *, cwd=None):
-    # Interactive local process: no shell, no capture or persistence of credentials.
-    return subprocess.run(args, check=False, cwd=cwd, env=native_environment(args)).returncode
+def execute(args, *, cwd=None, env=None, diagnostic=None):
+    # Keep native prompts on the terminal. Optional stderr classification stays in memory.
+    result = subprocess.run(args, check=False, cwd=cwd, text=bool(diagnostic),
+                            stderr=subprocess.PIPE if diagnostic else None,
+                            env=native_environment(args) if env is None else env)
+    if diagnostic and result.returncode:
+        diagnostic(native_failure(result.returncode, result.stderr))
+    return result.returncode
+
+
+def cloud_launch(args, ui, name, stage, next_step, *, cwd=None, launch=None, **options):
+    diagnostics = []
+    try:
+        code = (launch(args, **options) if launch else
+                execute(args, cwd=cwd, diagnostic=diagnostics.append, **options))
+        if not code:
+            return True
+        reason = diagnostics[0] if diagnostics else native_failure(code)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        reason = subprocess_failure(exc)
+    ui.show(name, [f"{stage}: {reason}.", next_step])
+    return False
 
 
 def drive_import_directory(home=None):
@@ -208,8 +307,7 @@ NATIVE = {
                  "package": "firebase-tools@15.38.1", "node_min": 20},
     "AWS CLI v2": {"tool": "aws",
                    "verify": ("aws", "sts", "get-caller-identity", "--profile", "default", "--output", "json")},
-    "OCI CLI": {"tool": "oci", "login": ("oci", "setup", "config"),
-                "verify": ("oci", "os", "ns", "get", "--profile", "DEFAULT", "--auth", "api_key")},
+    "OCI CLI": {"tool": "oci", "login": ("oci", "setup", "config")},
     "Google Cloud CLI": {"tool": "gcloud", "login": ("gcloud", "auth", "login", "--force")},
     "Infisical": {"tool": "infisical", "verify": ("infisical", "login", "status"),
                   "login": ("infisical", "login"), "logout": ("infisical", "logout"),
@@ -267,14 +365,14 @@ PROVIDER_GUIDANCE = {
         "Completa el login Google de Firebase CLI con la cuenta dedicada.",
         "Verificar consulta proyectos accesibles; no crea proyectos ni activa facturación."),
     "AWS CLI v2": (
-        "Usa IAM Identity Center o credenciales existentes mediante la CLI oficial.",
-        "Verificar consulta STS; selecciona región y recurso en cada operación."),
+        "IAM Identity Center requiere habilitación, URL de inicio o issuer, región SSO y una cuenta y rol asignados.",
+        "Puedes usar claves autorizadas existentes. Verificar consulta STS para default; elige región y recurso aparte."),
     "OCI CLI": (
-        "Usa una clave API autorizada y el perfil DEFAULT de ~/.oci/config.",
-        "En el asistente responde No a generar claves y elige la ruta absoluta de tu clave privada existente."),
+        "Prepara los OCID de usuario y tenancy, región y una clave pública de firma registrada en OCI.",
+        "Usa la clave privada existente en DEFAULT. Verificar consulta el namespace; OCI puede pedir la frase."),
     "Google Cloud CLI": (
-        "Completa el login de gcloud en la cuenta Google autorizada.",
-        "Selecciona el proyecto de destino explícitamente en cada operación."),
+        "Completa el login de la cuenta autorizada. Si WSL no abre el navegador, usa la URL que muestra gcloud.",
+        "Verificar comprueba el token de gcloud. Para un proyecto elegido: gcloud projects describe ID --account CUENTA."),
     "ADB": (
         "Inicia únicamente el emulador o dispositivo autorizado y prepara el transporte nativo.",
         "Configurar admite host:puerto para TCP; vacío comprueba el transporte actual.",
@@ -514,21 +612,6 @@ def save_infisical_machine(values):
             candidate.unlink(missing_ok=True)
 
 
-def infisical_machine_login(values, root):
-    args = ["infisical", "login", "--method=universal-auth", "--silent", "--plain",
-            "--domain", values["INFISICAL_DOMAIN"]]
-    # The pinned CLI returns an access token on stdout. Never expose or save
-    # that output. Credentials are scoped to this one subprocess.
-    env = {**native_environment(args), **values}
-    try:
-        result = subprocess.run(args, cwd=root, env=env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                timeout=30, check=False)
-        return result.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
 # Installation-wide Netlify secret locator, not a project binding or
 # token cache. The existing Universal Auth inputs remain the only machine login.
 def netlify_reference_path():
@@ -585,8 +668,13 @@ def infisical_json(domain, endpoint, *, payload=None, token=None):
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(domain + endpoint,
         data=json.dumps(payload).encode() if payload is not None else None, headers=headers)
-    opener = urllib.request.build_opener(NoRedirect())
     try:
+        # WSL uses the system CA bundle. Load it directly so caller-provided
+        # proxy settings and OpenSSL trust paths do not select the recipient.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile="/etc/ssl/certs/ca-certificates.crt")
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context), NoRedirect())
         with opener.open(request, timeout=20) as response:
             raw = response.read(65537)
         if len(raw) > 65536:
@@ -602,8 +690,8 @@ def infisical_json(domain, endpoint, *, payload=None, token=None):
         raise ValueError("INFISICAL_REQUEST_FAILED") from None
 
 
-def infisical_access():
-    values = read_infisical_machine()
+def infisical_access(values=None):
+    values = read_infisical_machine() if values is None else values
     if not values:
         raise ValueError("INFISICAL_MACHINE_UNCONFIGURED")
     domain = values["INFISICAL_DOMAIN"]
@@ -614,6 +702,184 @@ def infisical_access():
     if not isinstance(access, str) or not infisical_credential(access):
         raise ValueError("INFISICAL_AUTH_UNCONFIRMED")
     return domain, access
+
+
+def infisical_machine_access_status():
+    try:
+        if not private_infisical_machine():
+            return "not_configured"
+        infisical_access()
+        return "verified"
+    except (OSError, ValueError) as exc:
+        return "denied" if str(exc) in {"INFISICAL_HTTP_401", "INFISICAL_HTTP_403"} else "unconfirmed"
+
+
+def credential_cli(tool):
+    """Resolve the credential recipient and its interpreter from native installations."""
+    managed = provider_directory()
+    roots = [Path("/usr/bin"), Path("/usr/local")]
+    paths = ["/usr/local/bin", "/usr/bin", "/bin"]
+    if owned_directory(managed, private=True):
+        roots.append(managed)
+        paths = [*(str(managed / part) for part in ("node/bin", "npm/bin")
+                   if owned_directory(managed / part, private=False)), *paths]
+    search = os.pathsep.join(paths)
+
+    def checked(executable):
+        selected = Path(executable)
+        resolved = selected.resolve(strict=True)
+        if not any(resolved == root or root in resolved.parents for root in roots):
+            raise PermissionError("Unverified native CLI location")
+        if any(os.path.lexists(parent / ".git") for parent in resolved.parents):
+            raise PermissionError("Workspace executable")
+        for candidate in (selected, resolved):
+            for parent in candidate.parents:
+                info = parent.stat()
+                if (info.st_uid not in (0, os.getuid()) or
+                        info.st_mode & 0o022 and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX)):
+                    raise PermissionError("Unsafe executable parent")
+            info = candidate.stat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.getuid())
+                    or info.st_mode & 0o6022 or not os.access(candidate, os.X_OK)):
+                raise PermissionError("Unsafe executable")
+        return resolved
+
+    executable = shutil.which(tool, path=search)
+    if not executable:
+        raise FileNotFoundError("Native CLI unavailable")
+    resolved = checked(executable)
+    with resolved.open("rb") as stream:
+        first = stream.read(256)
+    if first.startswith(b"#!"):
+        interpreter = first.splitlines()[0][2:].decode("ascii").split()
+        if interpreter in (["/usr/bin/env", "node"], ["/bin/env", "node"]):
+            checked(interpreter[0])
+            node = shutil.which("node", path=search)
+            if not node:
+                raise FileNotFoundError("Node unavailable")
+            checked(node)
+        elif len(interpreter) == 1 and interpreter[0] in ("/bin/sh", "/bin/bash", "/usr/bin/node", "/usr/local/bin/node"):
+            checked(interpreter[0])
+        else:
+            raise PermissionError("Unsupported native CLI interpreter")
+    return str(resolved), search
+
+
+# The authorized destination keeps its PATH, with a private HOME. Reserve
+# the identity, session and startup controls at both environment inputs.
+INFISICAL_RESERVED = frozenset({
+    "PATH", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS", "SSLKEYLOGFILE",
+    "GLIBC_TUNABLES", "GCONV_PATH",
+    "BASH_ENV", "ENV", "BASHOPTS", "SHELLOPTS",
+    "NODE_OPTIONS", "NODE_PATH", "NODE_EXTRA_CA_CERTS", "NODE_V8_COVERAGE", "NODE_REDIRECT_WARNINGS",
+})
+
+
+def infisical_reserved(key):
+    return key.startswith(("INFISICAL_", "LD_", "BASH_FUNC_", "PYTHON")) or key in INFISICAL_RESERVED
+
+
+def bounded_export(argv, *, env, cwd, limit=1024 * 1024, timeout=60):
+    """Keep the private export bounded during capture, never in a file."""
+    deadline = time.monotonic() + timeout
+    output = bytearray()
+    with subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not ready.select(remaining):
+                        raise subprocess.TimeoutExpired(argv[:1], timeout)
+                    chunk = os.read(process.stdout.fileno(), min(65536, limit + 1 - len(output)))
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+                    if len(output) > limit:
+                        raise ValueError("Unconfirmed native export")
+            if process.wait(timeout=max(0, deadline - time.monotonic())):
+                raise ValueError("Unconfirmed native export")
+            return bytes(output)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
+def infisical_command(args):
+    if len(args) == 2 and args[0] == "--verify" and args[1] in {"machine", "user"}:
+        method = args[1]
+        state = (infisical_machine_access_status() if method == "machine" else
+                 infisical_user_status(lambda argv: probe(argv, cwd="/")))
+        print(json.dumps({"id": "Infisical", "method": method, "state": state,
+                          "scope": "authentication", "observed_at": datetime.now(timezone.utc).isoformat()}))
+        return 0 if state == "verified" else 1
+    # Use the native export command with explicit resource selection. Accept no
+    # caller flags that can change token source, domain, scope or logging.
+    import argparse
+    flags, separator, child = args[2:], False, []
+    if "--" in flags:
+        index = flags.index("--")
+        flags, separator, child = flags[:index], True, flags[index + 1:]
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("--projectId")
+    parser.add_argument("--env")
+    parser.add_argument("--path", default="/")
+    try:
+        options, extra = parser.parse_known_args(flags)
+    except argparse.ArgumentError:
+        return 2
+    if (args[:2] != ["--machine", "run"] or not separator or not child or extra
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", options.projectId or "")
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", options.env or "")
+            or not re.fullmatch(r"/[A-Za-z0-9_./-]{0,512}", options.path)
+            or ".." in options.path.split("/")):
+        print("Uso: project-os-v3 infisical --verify machine|user | --machine run --projectId ID --env ENTORNO [--path RUTA] -- PROGRAMA",
+              file=sys.stderr)
+        return 2
+    try:
+        executable, search = credential_cli("infisical")
+        domain, token = infisical_access()
+        with tempfile.TemporaryDirectory(prefix="project-os-infisical-", dir="/tmp") as home:
+            # The native export returns JSON through a private pipe. Unlike
+            # native run, its first target process never receives the auth token.
+            argv = [executable, "export", "--format", "json", "--silent", "--log-level", "error",
+                    "--domain", domain, "--projectId", options.projectId, "--env", options.env,
+                    "--path", options.path, "--include-imports=false",
+                    "--secret-overriding=false", "--expand=false"]
+            env = {"PATH": search, "HOME": home, "XDG_CONFIG_HOME": home,
+                   "XDG_DATA_HOME": home, "LC_ALL": "C", "INFISICAL_TOKEN": token,
+                   "INFISICAL_DOMAIN": domain, "INFISICAL_DISABLE_TELEMETRY": "1"}
+            rows = json.loads(bounded_export(argv, env=env, cwd=home))
+            if not isinstance(rows, list):
+                raise ValueError("Unconfirmed native export")
+            inherited = native_environment(["infisical"])
+            child_env = {key: value for key, value in inherited.items() if not infisical_reserved(key)}
+            # PATH is intentionally retained for the caller-authorized program,
+            # not for the CLI that receives the Universal Auth token.
+            child_env.update(PATH=inherited.get("PATH", os.defpath), HOME=home,
+                             XDG_CONFIG_HOME=home, XDG_DATA_HOME=home)
+            seen = set()
+            for row in rows:
+                key, value = row["key"], row["value"]
+                if (not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
+                        or infisical_reserved(key) or key in seen
+                        or not isinstance(value, str) or "\0" in value
+                        or row.get("secretValueHidden") is not False):
+                    raise ValueError("Unsupported secret environment")
+                seen.add(key)
+                child_env[key] = value
+            result = subprocess.run(child, env=child_env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if result.returncode == 0:
+            print("INFISICAL_MACHINE_OPERATION_SUCCEEDED")
+            return 0
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        pass
+    print("INFISICAL_MACHINE_OPERATION_UNCONFIRMED", file=sys.stderr)
+    return 1
 
 
 def netlify_secret(reference):
@@ -643,22 +909,20 @@ def netlify_command(args, *, reference=None, verify=False):
         if not verify and (not args or args[0] in {"login", "logout", "switch"} or any(
                 arg == "--auth" or arg.startswith("--auth=") or arg == "--debug" for arg in args)):
             return 2
+        executable, search = credential_cli("netlify")
         token = netlify_secret(reference)
-        env = native_environment(["netlify"])
-        # Machine identity inputs are not needed by Netlify or its children.
-        for key in (*INFISICAL_MACHINE_KEYS, "INFISICAL_TOKEN", "INFISICAL_UNIVERSAL_AUTH_ACCESS_TOKEN"):
-            env.pop(key, None)
-        env["NETLIFY_AUTH_TOKEN"] = token
         if verify:
             # No project-local configuration, interactive prompts or raw identity output.
             with tempfile.TemporaryDirectory() as directory:
-                result = subprocess.run(["netlify", "api", "getCurrentUser"], cwd=directory,
+                env = {**installer_environment(Path(directory)), "PATH": search, "NETLIFY_AUTH_TOKEN": token}
+                result = subprocess.run([executable, "api", "getCurrentUser"], cwd=directory,
                     env={**env, "CI": "true"}, stdin=subprocess.DEVNULL,
                     capture_output=True, text=True, timeout=25, check=False)
             identity = json.loads(result.stdout) if result.returncode == 0 else None
             return 0 if isinstance(identity, dict) and bool(identity.get("id")) else 1
         # An explicit native command, not a generic shell, global injection or fallback.
-        return subprocess.run(["netlify", *args], env=env, check=False).returncode
+        env = {**installer_environment(Path.home()), "PATH": search, "NETLIFY_AUTH_TOKEN": token}
+        return subprocess.run([executable, *args], env=env, check=False).returncode
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         if not verify:
             print("NETLIFY_ACCESS_UNCONFIRMED: revisa la referencia y ejecuta project-os-v3 netlify --verify", file=sys.stderr)
@@ -690,10 +954,6 @@ def repair_netlify_reference(ui, *, root):
             "Usa Verificar después de recuperar el PAT.",
             "Continúa solo si necesitas volver a conectar la Machine Identity usada por esta referencia."]):
         return False
-    if not prepare_native_tool("Infisical", NATIVE["Infisical"], ui,
-                               run=lambda args: probe(args, cwd=root),
-                               launch=lambda args: execute(args, cwd=root), which=shutil.which):
-        return False
     return configure_infisical(ui, root, lambda args: execute(args, cwd=root), machine_only=True) == "machine"
 
 
@@ -711,17 +971,32 @@ def disconnect_netlify_reference(ui):
     return True
 
 
-def infisical_user_verified(run):
+def infisical_user_status(run):
     code, output = run(["infisical", "login", "status", "--json"])
     try:
         sessions = json.loads(output)["sessions"]
-        return code == 0 and any(
-            item.get("principalType") == "user"
-            and item.get("status") == "authenticated"
-            and item.get("verification", {}).get("state") == "verified"
-            for item in sessions)
+        if not isinstance(sessions, list):
+            return "unconfirmed"
+        users = [item for item in sessions if item.get("principalType") == "user"]
+        if len(users) == 1:
+            user = users[0]
+            status = user.get("status")
+            verification = user.get("verification", {}).get("state")
+            if status == "authenticated" and verification == "verified" and code == 0:
+                return "verified"
+            if status == "rejected" and verification == "rejected":
+                return "denied"
+            if status == "expired":
+                return "not_authenticated"
+        elif not users and code in (0, 1):
+            return "not_authenticated"
     except (ValueError, KeyError, TypeError, AttributeError):
-        return False
+        pass
+    return "unconfirmed"
+
+
+def infisical_user_verified(run):
+    return infisical_user_status(run) == "verified"
 
 
 def configure_infisical(ui, root, launch, *, run=None, reuse=False, machine_only=False):
@@ -748,9 +1023,11 @@ def configure_infisical(ui, root, launch, *, run=None, reuse=False, machine_only
         if reuse:
             try:
                 values = read_infisical_machine()
+                if values is not None:
+                    infisical_access(values)
             except ValueError:
-                values = None  # An explicitly confirmed setup can replace malformed private inputs.
-            if values is not None and infisical_machine_login(values, root):
+                values = None  # An explicitly confirmed setup can replace unconfirmed private inputs.
+            if values is not None:
                 ui.show("Infisical", ["Machine Identity existente verificada; no se modificó."])
                 return "machine"
     except OSError:
@@ -775,11 +1052,13 @@ def configure_infisical(ui, root, launch, *, run=None, reuse=False, machine_only
         return None
     values = dict(zip(INFISICAL_MACHINE_KEYS, (domain, client_id, secret)))
     if not ui.confirm("Configurar Machine Identity", [
-            "La CLI autenticará la identidad en " + domain + ".",
+            "Project OS confirmará Universal Auth por HTTPS en " + domain + ".",
             "Si funciona, Project OS guardará únicamente los inputs nativos en un archivo 0600 del usuario.",
             "No se guarda un token ni se alteran las sesiones de usuario o el entorno global."]):
         return None
-    if not infisical_machine_login(values, root):
+    try:
+        infisical_access(values)
+    except (OSError, ValueError):
         ui.show("Infisical", ["Universal Auth no confirmado. Revisa dominio y credenciales; se conserva la configuración anterior."])
         return None
     save_infisical_machine(values)
@@ -1044,14 +1323,11 @@ def cloudflare_command(args):
         else:
             uses_token = wrangler_uses_token(args)
             command_args = args
-        executable = shutil.which("wrangler")
-        if executable is None:
-            raise FileNotFoundError
-        executable = str(Path(executable).absolute())
+        executable, search = credential_cli("wrangler")
         with tempfile.TemporaryDirectory(prefix="project-os-wrangler-") as folder:
             # No inherited credential variables, dotenv, OAuth state or project-local CLI config during probes.
             home = Path(folder)
-            env = {**installer_environment(home), "XDG_CONFIG_HOME": str(home / ".config"),
+            env = {**installer_environment(home), "PATH": search, "XDG_CONFIG_HOME": str(home / ".config"),
                    "XDG_DATA_HOME": str(home / ".local/share"), "WRANGLER_WRITE_LOGS": "false",
                    "WRANGLER_SEND_METRICS": "false"}
             def probe_wrangler(flag):
@@ -1094,7 +1370,7 @@ def private_provider_file(path, *, limit=65536):
     return True
 
 
-def write_private_provider_file(path, write):
+def write_private_provider_file(path, write, *, before_replace=None):
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                      prefix=".provider-", delete=False) as stream:
         candidate = Path(stream.name)
@@ -1102,91 +1378,326 @@ def write_private_provider_file(path, write):
             write(stream)
             stream.flush()
             os.fsync(stream.fileno())
+            if before_replace and not before_replace():
+                return False
             os.replace(candidate, path)
+            return True
         finally:
             candidate.unlink(missing_ok=True)
 
 
-def read_native_ini(path):
-    # OCI's DEFAULT and AWS's default are ordinary sections in their native files.
-    config = configparser.ConfigParser(interpolation=None, default_section="")
-    if private_provider_file(path):
+def read_native_ini(path, *, default_section=""):
+    return parse_native_ini(native_ini_bytes(path), default_section=default_section)
+
+
+def native_ini_bytes(path):
+    return path.read_bytes() if private_provider_file(path) else None
+
+
+def parse_native_ini(content, *, default_section=""):
+    # Use explicit sections unless the caller needs native DEFAULT inheritance.
+    config = configparser.ConfigParser(interpolation=None, default_section=default_section)
+    if content is not None:
         try:
-            with path.open(encoding="utf-8") as stream:
-                config.read_file(stream)
-        except configparser.Error:
+            config.read_string(content.decode("utf-8"))
+        except (configparser.Error, UnicodeError):
             raise ValueError("Invalid native configuration") from None
     return config
 
 
-AWS_KEY_FIELDS = ("aws_access_key_id", "aws_secret_access_key", "aws_session_token")
-AWS_SSO_FIELDS = {"sso_session", "sso_start_url"}
+def native_ini_unchanged(snapshots):
+    return all(native_ini_bytes(path) == before for path, before in snapshots.items())
+
+
+def oci_profiles_unchanged(original, candidate):
+    return all(candidate[section] == original[section] for section in original.sections())
+
+
+@contextmanager
+def preserve_oci_terminal():
+    with open("/dev/tty", "rb", buffering=0) as terminal:
+        attributes = termios.tcgetattr(terminal)
+        try:
+            yield
+        finally:
+            termios.tcsetattr(terminal, termios.TCSANOW, attributes)
+
+
+def oci_namespace(path, ui, *, cwd, run, interactive):
+    # OCI 3.97.1 accepts /dev/null as an explicit empty RC. Without a
+    # compartment override GetNamespace uses the tenancy of the signing user.
+    args = ["oci", "os", "ns", "get", "--config-file", str(path), "--profile", "DEFAULT", "--auth", "api_key",
+            "--cli-rc-file", os.devnull, "--output", "json", "--query", "{data: data}"]
+    try:
+        with preserve_oci_terminal() if interactive and run is None else nullcontext():
+            if interactive:
+                ui.show("OCI CLI", [
+                    "OCI consultará el namespace de DEFAULT. Si la clave está cifrada, OCI pedirá su frase en la terminal."])
+            # getpass uses /dev/tty. A detached process with closed stdin cannot accept a phrase.
+            code, output, reason = cloud_probe(args, run=run, cwd=cwd, timeout=120 if interactive else 20,
+                                               detach=not interactive)
+    except (OSError, termios.error):
+        return None, "terminal interactiva no disponible o sin estado confirmado", "interaction_required"
+    if code:
+        state = ("interaction_required" if not interactive and reason.startswith("se requiere el prompt nativo")
+                 else "unconfirmed")
+        return None, reason, state
+    try:
+        namespace = json.loads(output)["data"]
+    except (ValueError, TypeError, KeyError):
+        namespace = None
+    if isinstance(namespace, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", namespace):
+        return namespace, None, "verified"
+    return None, "respuesta sin namespace confirmado", "unconfirmed"
+
+
+def configure_oci(provider, ui, launch, *, edit, cwd=None, run=None):
+    path = Path.home() / ".oci/config"
+    if not owned_directory(path.parent, create=True) or any(os.path.lexists(p / ".git") for p in path.parents):
+        raise PermissionError("Unsafe OCI configuration directory")
+    before = native_ini_bytes(path)
+    original = parse_native_ini(before, default_section="DEFAULT")
+    with tempfile.TemporaryDirectory(prefix=".oci-setup-", dir=path.parent) as folder:
+        candidate = Path(folder) / ".oci/config"
+        if not ui.confirm("Reconectar OCI CLI" if edit else "Configurar OCI CLI", [
+                "Acepta la ruta temporal propuesta por OCI: " + str(candidate),
+                "Responde No a generar claves y usa la ruta absoluta de la clave privada autorizada.",
+                "Si pide la frase de la clave, introdúcela en OCI y responde No a guardarla.",
+                "Solo se publicará DEFAULT tras verificar el acceso al namespace."]):
+            return None
+        login = list(provider["login"])
+        env = native_environment(login)
+        env.update(HOME=folder, OCI_CLI_CONFIG_FILE=str(candidate))
+        try:
+            if not cloud_launch(login, ui, "OCI CLI", "Asistente de configuración", "Revisa los datos de DEFAULT.",
+                                cwd=cwd, launch=launch, env=env):
+                return False
+            staged = read_native_ini(candidate, default_section="DEFAULT")
+            fields = {"user", "fingerprint", "key_file", "tenancy", "region"}
+            if staged.sections() or set(staged.defaults()) != fields:
+                return None
+            key = Path(staged["DEFAULT"]["key_file"])
+            if not key.is_absolute() or Path(folder) in key.resolve(strict=True).parents:
+                return None
+            namespace, reason, _ = oci_namespace(candidate, ui, cwd=cwd, run=run, interactive=True)
+            if not namespace:
+                ui.show("OCI CLI", [f"Consulta del namespace candidato: {reason}.",
+                                    "Comprueba la clave API registrada y la región."])
+                return False
+            if not native_ini_unchanged({path: before}):
+                ui.show("OCI CLI", ["La configuración cambió durante el asistente. Revisa DEFAULT antes de reintentar."])
+                return False
+            current = parse_native_ini(before, default_section="DEFAULT")
+            current["DEFAULT"] = staged["DEFAULT"]
+            if not oci_profiles_unchanged(original, current):
+                ui.show("OCI CLI", ["Cambiar DEFAULT alteraría la configuración efectiva de otro perfil. Se conservó el archivo original."])
+                return False
+            write_private_provider_file(path, current.write)
+        except KeyboardInterrupt:
+            return None
+    ui.show("OCI CLI", ["OCI confirmó acceso al namespace y se guardó DEFAULT."])
+    return True
+
+
+AWS_KEY_FIELDS = ("aws_access_key_id", "aws_secret_access_key", "aws_session_token", "aws_security_token")
+AWS_SSO_PORTAL_FIELDS = {"sso_start_url", "sso_region"}
+AWS_SSO_ROLE_FIELDS = {"sso_account_id", "sso_role_name"}
+AWS_SSO_FIELDS = {"sso_session"} | AWS_SSO_PORTAL_FIELDS | AWS_SSO_ROLE_FIELDS
 AWS_OTHER_AUTH = {"credential_process", "role_arn", "web_identity_token_file", "login_session",
-                  "credential_source", "source_profile", *AWS_KEY_FIELDS, *AWS_SSO_FIELDS}
+                  "credential_source", "source_profile"}
+AWS_AUTH_FIELDS = AWS_SSO_FIELDS | AWS_OTHER_AUTH | set(AWS_KEY_FIELDS)
 
 
-def configure_aws(ui, launch):
+def parse_aws_ini(content):
+    # Botocore's RawConfigParser inherits [DEFAULT] into each explicit section.
+    return parse_native_ini(content, default_section=configparser.DEFAULTSECT)
+
+
+def aws_section_name(header, prefix):
+    # Botocore uses shlex for native profile and SSO session headers.
+    if header.startswith(prefix):
+        try:
+            parts = shlex.split(header)
+        except ValueError:
+            return None
+        if len(parts) == 2:
+            return parts[1]
+    return None
+
+
+def aws_sso_complete(config, settings):
+    if not all(settings.get(key) for key in AWS_SSO_ROLE_FIELDS):
+        return False
+    if "sso_session" not in settings:
+        return all(settings.get(key) for key in AWS_SSO_PORTAL_FIELDS)
+    reference = settings["sso_session"]
+    if not reference:
+        return False
+    sessions = [config[header] for header in config.sections()
+                if aws_section_name(header, "sso-session") == reference]
+    if len(sessions) != 1:
+        return False
+    session = sessions[0]
+    return (all(session.get(key) for key in AWS_SSO_PORTAL_FIELDS) and
+            all(settings.get(key, value) == value for key, value in session.items()))
+
+
+def aws_default_method(config, credentials):
+    settings = config["default"] if config.has_section("default") else {}
+    stored = credentials["default"] if credentials.has_section("default") else {}
+    keys_in_config = bool(set(AWS_KEY_FIELDS).intersection(settings))
+    keys_in_credentials = bool(set(AWS_KEY_FIELDS).intersection(stored))
+    # Removing an override or adding a default section can expose inherited auth.
+    if (AWS_AUTH_FIELDS.intersection(config.defaults().keys() | credentials.defaults().keys())
+            or any(aws_section_name(header, "profile") == "default" for header in config.sections())
+            or AWS_OTHER_AUTH.intersection(settings.keys() | stored.keys())
+            or AWS_SSO_FIELDS.intersection(stored) or (keys_in_config and keys_in_credentials)):
+        return "unmanaged"
+    if AWS_SSO_FIELDS.intersection(settings):
+        if keys_in_config or keys_in_credentials:
+            return "unmanaged"
+        return "sso" if aws_sso_complete(config, {**settings, **stored}) else "unmanaged"
+    if keys_in_config or keys_in_credentials:
+        source = settings if keys_in_config else stored
+        if all(source.get(key) for key in AWS_KEY_FIELDS[:2]):
+            return "config" if keys_in_config else "credentials"
+        return "incomplete_credentials" if keys_in_credentials else "unmanaged"
+    return "none"
+
+
+def aws_files(directory):
+    return {path: native_ini_bytes(path) for path in (directory / "config", directory / "credentials")}
+
+
+def aws_unchanged(snapshots, ui):
+    if native_ini_unchanged(snapshots):
+        return True
+    ui.show("AWS CLI v2", ["AWS config o credentials cambió durante la operación. Revisa default antes de reintentar."])
+    return False
+
+
+def configure_aws(ui, launch, *, cwd=None):
     directory = Path.home() / ".aws"
     if not owned_directory(directory, create=True) or any(os.path.lexists(p / ".git") for p in directory.parents):
         raise PermissionError("Unsafe AWS configuration directory")
-    config = read_native_ini(directory / "config")
+    config_path = directory / "config"
     path = directory / "credentials"
-    credentials = read_native_ini(path)
-    settings = config["default"] if config.has_section("default") else {}
+    snapshots = aws_files(directory)
+    config, credentials = (parse_aws_ini(content) for content in snapshots.values())
+    source = aws_default_method(config, credentials)
+    if source == "unmanaged":
+        ui.show("AWS CLI v2", [
+            "Método de default heredado, mixto, incompleto o no gestionado. Revisa los archivos nativos de AWS."])
+        return False
     method = ui.menu("AWS CLI v2", [("sso", "IAM Identity Center"), ("keys", "Credenciales AWS existentes"),
                                    ("back", "Volver")])
     if method in (None, "back"):
         return None
     if method == "sso":
-        if credentials.has_section("default") or AWS_OTHER_AUTH.difference(AWS_SSO_FIELDS).intersection(settings):
+        if source not in ("none", "sso"):
             ui.show("AWS CLI v2", ["Retira primero la credencial de otro método del perfil nativo default."])
             return False
-        command = ["aws", "sso", "login", "--profile", "default"] if AWS_SSO_FIELDS.intersection(settings) else [
-            "aws", "configure", "sso", "--profile", "default"]
-        if not ui.confirm("Conectar AWS IAM Identity Center", [
-                "Selecciona la cuenta y el rol autorizados y conserva el perfil nativo default."]):
-            return None
-        return launch(command) == 0
-    if AWS_OTHER_AUTH.intersection(settings):
-        ui.show("AWS CLI v2", ["Retira primero el método de autenticación de default en ~/.aws/config."])
+        return configure_aws_sso(ui, launch, cwd, source, snapshots, config_path, config)
+    # Preserve the existing key replacement path for a partial credentials entry.
+    if source not in ("none", "credentials", "incomplete_credentials"):
+        ui.show("AWS CLI v2", ["Revisa primero el método de autenticación de default en los archivos nativos de AWS."])
         return False
     if not ui.confirm("Guardar credenciales AWS", [
             "Configura la credencial de default en ~/.aws/credentials. Se conservan las demás secciones."]):
         return None
     access = ui.entry("AWS Access Key ID (vacío cancela)", secret=True)
     if not access or not re.fullmatch(r"[A-Z0-9]{16,128}", access):
-        return False
+        return None if not access else aws_input_error(ui, "ID de la clave")
     secret = ui.entry("AWS Secret Access Key (vacío cancela)", secret=True)
     if not secret or not re.fullmatch(r"[A-Za-z0-9/+=]{16,256}", secret):
-        return False
+        return None if not secret else aws_input_error(ui, "clave secreta")
     fields = dict(zip(AWS_KEY_FIELDS, (access, secret)))
     if access.startswith("ASIA"):
         token = ui.entry("AWS Session Token (vacío cancela)", secret=True)
         if not token or not re.fullmatch(r"[A-Za-z0-9/+=_-]{1,8192}", token):
-            return False
+            return None if not token else aws_input_error(ui, "token de sesión")
         fields["aws_session_token"] = token
     # Select the method by explicit native profile and verify the candidate without printing credentials.
     with tempfile.TemporaryDirectory(dir=directory, prefix=".aws-verify-") as folder:
         candidate = Path(folder) / "credentials"
+        config_candidate = Path(folder) / "config"
+        write_private_provider_file(config_candidate, config.write)
         if not credentials.has_section("default"):
             credentials.add_section("default")
         for key in AWS_KEY_FIELDS:
             credentials.remove_option("default", key)
         credentials["default"].update(fields)
         write_private_provider_file(candidate, credentials.write)
-        # Override only the native credential file for the verification subprocess.
-        if not aws_identity(probe_aws_candidate(candidate)):
-            ui.show("AWS CLI v2", ["STS no confirmó la credencial; se conservó el archivo anterior."])
+        identity = verify_aws_candidate(ui, config_candidate, candidate)
+        if not identity or not aws_unchanged(snapshots, ui):
             return False
-        private_provider_file(path)
         os.replace(candidate, path)
+    ui.show("AWS CLI v2", ["Claves guardadas en ~/.aws/credentials (default).", "Identidad STS: " + identity,
+                           "El acceso al recurso se verifica con la región y el destino elegidos."])
     return True
 
 
-def probe_aws_candidate(path):
+def aws_input_error(ui, field):
+    ui.show("AWS CLI v2", [f"Entrada de credencial: formato inválido para {field}. Revisa el valor autorizado."])
+    return False
+
+
+def configure_aws_sso(ui, launch, cwd, source, snapshots, path, original):
+    name = "AWS CLI v2"
+    if not ui.confirm("Conectar AWS IAM Identity Center", [
+            "Prepara la URL de inicio o issuer y región de IAM Identity Center y el scope sso:account:access.",
+            "Selecciona la cuenta y el rol del permission set asignado. Conserva default.",
+            "Si WSL no abre el navegador, consulta el flujo de código de dispositivo de la guía."]):
+        return None
+    command = ["aws", "sso", "login"] if source == "sso" else ["aws", "configure", "sso"]
+    command.extend(["--profile", "default"])
+    action = "Comprueba el portal, la región SSO y la asignación de cuenta y rol."
+    if source == "sso":
+        return (aws_unchanged(snapshots, ui) and
+                cloud_launch(command, ui, name, "Inicio de sesión SSO", action, cwd=cwd, launch=launch) and
+                aws_unchanged(snapshots, ui) and
+                native_verify(name, NATIVE[name], ui, root=cwd))
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".aws-verify-") as folder:
+        candidate = Path(folder) / "config"
+        credentials = Path(folder) / "credentials"
+        candidate.touch(mode=0o600)
+        candidate.write_bytes(snapshots[path] or b"")
+        env = {**native_environment(command), "AWS_CONFIG_FILE": str(candidate),
+               "AWS_SHARED_CREDENTIALS_FILE": str(credentials)}
+        if not cloud_launch(command, ui, name, "Asistente IAM Identity Center", action,
+                            cwd=cwd, launch=launch, env=env):
+            return False
+        staged = parse_aws_ini(native_ini_bytes(candidate))
+        staged_credentials = native_ini_bytes(credentials)
+        added = set(staged.sections()) - set(original.sections()) - {"default"}
+        reference = staged.get("default", "sso_session", fallback=None)
+        if (aws_default_method(staged, parse_aws_ini(staged_credentials)) != "sso" or staged_credentials is not None
+                or staged.defaults() != original.defaults()
+                or any(section != "default" and (not staged.has_section(section) or staged[section] != original[section])
+                       for section in original.sections())
+                or any(not reference or aws_section_name(header, "sso-session") != reference for header in added)):
+            ui.show(name, ["Asistente SSO: default sin confirmar o cambios fuera de su configuración. "
+                           "Revisa el nombre de sesión y los perfiles existentes."])
+            return False
+        identity = verify_aws_candidate(ui, candidate, credentials)
+        if not identity or not aws_unchanged(snapshots, ui):
+            return False
+        os.replace(candidate, path)
+    ui.show(name, ["IAM Identity Center configurado en default.", "Identidad STS: " + identity,
+                   "El acceso al recurso se verifica con la región y el destino elegidos."])
+    return True
+
+
+def verify_aws_candidate(ui, config, credentials):
     args = list(NATIVE["AWS CLI v2"]["verify"])
-    env = native_environment(args)
-    return probe(args, timeout=20, env={**env, "AWS_SHARED_CREDENTIALS_FILE": str(path)})
+    env = {**native_environment(args), "AWS_CONFIG_FILE": str(config),
+           "AWS_SHARED_CREDENTIALS_FILE": str(credentials)}
+    code, output, reason = cloud_probe(args, timeout=20, env=env)
+    arn = aws_identity((code, output))
+    if not arn:
+        ui.show("AWS CLI v2", [f"STS del candidato: {reason or 'respuesta sin ARN confirmado'}.",
+                               "Comprueba la credencial, la región y la conectividad antes de reintentar."])
+    return arn
 
 
 def aws_identity(result):
@@ -1202,64 +1713,117 @@ def aws_identity(result):
 
 
 GCLOUD_ACCOUNT = ("gcloud", "auth", "list", "--filter=status:ACTIVE", "--format=value(account)")
+GCLOUD_ACCOUNTS = ("gcloud", "auth", "list", "--format=json(account,status)")
+GCLOUD_EMAIL = re.compile(r"[A-Za-z0-9_.+%-]+@[A-Za-z0-9.-]+")
 
 
-def gcloud_account(run):
-    rc, output = run(list(GCLOUD_ACCOUNT))
+def gcloud_account(output):
     account = output.strip()
-    return account if rc == 0 and re.fullmatch(r"[A-Za-z0-9_.+%-]+@[A-Za-z0-9.-]+", account) else None
+    return account if GCLOUD_EMAIL.fullmatch(account) else None
 
 
-def disconnect_cloud_cli(name, ui, run, launch):
+def disconnect_gcloud(ui, run, launch, cwd):
+    name = "Google Cloud CLI"
+    _, output, reason = cloud_probe(list(GCLOUD_ACCOUNT), run=run, cwd=cwd)
+    account = gcloud_account(output) if not reason else None
+    if not account:
+        ui.show(name, [f"Cuenta activa: {reason or 'sin identidad confirmada'}. Revisa gcloud auth list."])
+        return False
+    if not ui.confirm("Desconectar Google Cloud CLI", [
+            "Revoca la cuenta activa de gcloud: " + account, "Las credenciales ADC se administran aparte."]):
+        return False
+    cloud_launch(["gcloud", "auth", "revoke", account], ui, name, "Revocación nativa",
+                 "Se comprobará si la cuenta sigue almacenada en gcloud.", cwd=cwd, launch=launch)
+    code, output, reason = cloud_probe(list(GCLOUD_ACCOUNTS), run=run, cwd=cwd)
+    try:
+        accounts = json.loads(output) if code == 0 else None
+    except ValueError:
+        accounts = None
+    if not isinstance(accounts, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("account"), str) or not row["account"].strip()
+            for row in accounts):
+        ui.show(name, [f"Retirada de {account} sin confirmar. Consulta de cuentas almacenadas: "
+                       f"{reason or 'respuesta no reconocida'}. Comprueba gcloud auth list."])
+        return False
+    if any(row["account"].strip().casefold() == account.casefold() for row in accounts):
+        ui.show(name, [f"La cuenta {account} sigue almacenada en gcloud. Revisa la revocación nativa."])
+        return False
+    details = [f"La cuenta {account} ya no figura en las cuentas almacenadas de gcloud."]
+    active = [gcloud_account(row["account"]) for row in accounts if row.get("status") == "ACTIVE"]
+    if len(active) == 1 and active[0]:
+        details.append("Otra cuenta figura como activa: " + active[0])
+    ui.show(name, details)
+    return True
+
+
+def disconnect_aws(ui, launch, cwd):
+    name = "AWS CLI v2"
+    directory = Path.home() / ".aws"
+    snapshots = aws_files(directory)
+    config, credentials = (parse_aws_ini(content) for content in snapshots.values())
+    source = aws_default_method(config, credentials)
+    if source in ("unmanaged", "incomplete_credentials"):
+        ui.show(name, ["Método de default heredado, mixto, incompleto o no gestionado. Revisa los archivos nativos de AWS."])
+        return False
+    if source == "none":
+        ui.show(name, ["No se observaron claves ni configuración SSO gestionables en default. Comprueba el método nativo."])
+        return False
+    if source == "sso":
+        if not ui.confirm("Desconectar AWS CLI v2", [
+                "AWS elimina las cachés locales de tokens y credenciales SSO de todas sus sesiones nativas.",
+                "AWS intenta invalidar tokens de IAM Identity Center en remoto cuando la caché incluye su región.",
+                "Se conservan los archivos de configuración."]):
+            return False
+        if not aws_unchanged(snapshots, ui) or not cloud_launch(["aws", "sso", "logout"], ui, name,
+                "Cierre de sesión SSO", "Comprueba el estado del logout nativo de AWS.", cwd=cwd, launch=launch):
+            return False
+        ui.show(name, ["AWS informó que completó el logout SSO local de sus sesiones nativas.",
+                       "Invalidación remota de tokens sin confirmar."])
+        return True
+    if not ui.confirm("Desconectar AWS CLI v2", [
+            f"Retira las claves de default en ~/.aws/{source}. Se conservan los demás ajustes y secciones.",
+            "La revocación remota se gestiona en AWS."]):
+        return False
+    path = directory / source
+    selected = config if source == "config" else credentials
+    for key in AWS_KEY_FIELDS:
+        selected.remove_option("default", key)
+    if not selected["default"]:
+        selected.remove_section("default")
+    if not write_private_provider_file(path, selected.write, before_replace=lambda: aws_unchanged(snapshots, ui)):
+        return False
+    current = (parse_aws_ini(content) for content in aws_files(directory).values())
+    if aws_default_method(*current) != "none":
+        ui.show(name, ["Retirada local sin confirmar. Revisa la fuente de credenciales de default en AWS."])
+        return False
+    ui.show(name, [f"Claves de default retiradas de ~/.aws/{source}. La revocación remota se gestiona en AWS."])
+    return True
+
+
+def disconnect_cloud_cli(name, ui, run, launch, cwd):
     if name == "Google Cloud CLI":
-        account = gcloud_account(run)
-        if not account:
-            ui.show(name, ["No se observó una cuenta activa."])
-            return False
-        if not ui.confirm("Desconectar Google Cloud CLI", [
-                "Revoca la cuenta activa de gcloud: " + account, "Las credenciales ADC se administran aparte."]):
-            return False
-        ok = launch(["gcloud", "auth", "revoke", account]) == 0
-        active = gcloud_account(run) if ok else account
-        removed = active != account
-        details = ["Cuenta retirada de gcloud." if removed else "Retirada de gcloud sin confirmar."]
-        if removed and active:
-            details.append("Otra cuenta figura como activa: " + active)
-        ui.show(name, details)
-        return removed
-    if name == "OCI CLI":
-        path = Path.home() / ".oci/config"
-        section = "DEFAULT"
-        description = "Retira DEFAULT de ~/.oci/config. Conserva las demás secciones y la clave privada."
-    else:
-        directory = Path.home() / ".aws"
-        path = directory / "credentials"
-        section = "default"
-        settings = read_native_ini(directory / "config")
-        if settings.has_section(section) and AWS_SSO_FIELDS.intersection(settings[section]):
-            if not ui.confirm("Desconectar AWS CLI v2", [
-                    "AWS elimina la caché local de IAM Identity Center de todas sus sesiones nativas.",
-                    "Conserva los archivos de configuración; revisa los permisos y revocación en AWS."]):
-                return False
-            ok = launch(["aws", "sso", "logout"]) == 0
-            ui.show(name, ["AWS confirmó la retirada de la caché SSO." if ok else "Logout AWS sin confirmar."])
-            return ok
-        description = "Retira las claves de default en ~/.aws/credentials y conserva las demás secciones."
-    config = read_native_ini(path)
-    if not config.has_section(section):
+        return disconnect_gcloud(ui, run, launch, cwd)
+    if name == "AWS CLI v2":
+        return disconnect_aws(ui, launch, cwd)
+    path = Path.home() / ".oci/config"
+    before = native_ini_bytes(path)
+    if not parse_native_ini(before).has_section("DEFAULT"):
         ui.show(name, ["No se observó esa configuración local."])
         return False
-    if not ui.confirm("Desconectar " + name, [description, "La revocación remota se gestiona en el proveedor."]):
+    if not ui.confirm("Desconectar " + name, [
+            "Retira DEFAULT de ~/.oci/config. Conserva las demás secciones y la clave privada.",
+            "La revocación remota se gestiona en OCI."]):
         return False
-    if name == "OCI CLI":
-        config.remove_section(section)
-    else:
-        for key in AWS_KEY_FIELDS:
-            config.remove_option(section, key)
-        if not config[section]:
-            config.remove_section(section)
-    private_provider_file(path)
-    write_private_provider_file(path, config.write)
+    original = parse_native_ini(before, default_section="DEFAULT")
+    current = parse_native_ini(before, default_section="DEFAULT")
+    current.defaults().clear()
+    if not oci_profiles_unchanged(original, current):
+        ui.show(name, ["Otro perfil depende de DEFAULT. Se conservó el archivo original."])
+        return False
+    if not native_ini_unchanged({path: before}):
+        ui.show(name, ["La configuración cambió durante la confirmación. Revisa DEFAULT antes de reintentar."])
+        return False
+    write_private_provider_file(path, current.write)
     ui.show(name, ["Configuración local retirada."])
     return True
 
@@ -1270,17 +1834,21 @@ def native_session_state(name, provider):
                 "Sin API token configurado")
     if name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Netlify"}:
         return "Consulta el acceso nativo con Verificar."
+    if name == "Firebase":
+        accounts = firebase_accounts(probe)
+        if accounts:
+            return "Cuenta OAuth CLI guardada · usa Verificar."
+        return "Sin cuenta OAuth CLI" if accounts == () else "Sesión OAuth CLI sin confirmar"
     if name == "ADB":
         return "Consulta los dispositivos con Verificar."
     if name == "GitHub CLI" and not prepare_native_gh(None, verify_only=True):
         return "Configuración privada o sesión pendiente"
     if name == "Infisical":
-        user = "Usuario verificado" if infisical_user_verified(probe) else "Usuario no confirmado"
         try:
             machine = "Machine Identity guardada" if private_infisical_machine() else "Machine Identity sin configurar"
         except OSError:
             machine = "Machine Identity no verificable"
-        return user + " · " + machine
+        return machine + " · sesión de usuario por verificar"
     return "Sesión verificada" if probe(list(provider["verify"]))[0] == 0 else "Sesión no confirmada"
 
 
@@ -1346,12 +1914,162 @@ TOOLCHAIN_ENV = (("JAVA_HOME", "jdk", "bin/javac"),
 
 def build_toolchains():
     """Load the adjacent administration helpers without shadowing stdlib select."""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("project_os_toolchains",
-                                                  Path(__file__).with_name("build_toolchains.py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    from types import ModuleType
+
+    source = Path(__file__).with_name("build_toolchains.py")
+    module = ModuleType("project_os_toolchains")
+    module.__file__ = str(source)
+    # Compile the verified source, never trust or create an adjacent .pyc.
+    exec(compile(source.read_bytes(), str(source), "exec"), module.__dict__)
     return module
+
+
+def integration_inventory(root, *, which=shutil.which, toolchains=None):
+    """Metadata-only observation shared by the TUI, installed launcher and MCP."""
+    home = Path.home()
+    config = home / ".config/project-os"
+    instance = home / ".project-os-bridge"
+    def configured(path, *, limit=65536):
+        try:
+            return "configured" if private_provider_file(path, limit=limit) else "not_configured"
+        except (OSError, ValueError):
+            return "unknown"
+
+    def machine(*, pat=False):
+        try:
+            identity = private_infisical_machine()
+            reference = private_netlify_reference() if pat else True
+            if identity and reference:
+                return "configured"
+            return "partial" if pat and reference else "not_configured"
+        except (OSError, ValueError):
+            return "unknown"
+
+    def user_metadata(path):
+        # Native configuration alone cannot identify a user session.
+        state = configured(path)
+        return "unknown" if state == "configured" else state
+
+    def method(name, verify, configuration="unknown", *, route=None):
+        return {"method": name, "configuration": configuration,
+                "state": "not_configured" if configuration == "not_configured" else "not_assessed",
+                "route": route or verify.split(" ", 1)[0], "verify": verify}
+
+    def native_method(name, native_name, tool):
+        return method(name, "project-os-v3 integrations --verify " + shlex.quote(native_name),
+                      route=tool)
+
+    def available(tools):
+        return {tool: bool(which(tool)) for tool in tools}
+
+    rows = {}
+    for name in INTEGRATIONS:
+        provider = NATIVE.get(name)
+        tools = (provider["tool"],) if provider else ()
+        if name == "Git y GitHub":
+            tools = (NATIVE["Git"]["tool"], NATIVE["GitHub CLI"]["tool"])
+            methods = [native_method("native_github_session", "GitHub CLI", "gh"),
+                       native_method("git_author", "Git", "git")]
+        elif name == "Local Bridge":
+            tools = ("systemctl",)
+            methods = [method("workos_oauth", "MCP health (authenticated Browser only)",
+                              configured(instance / "oauth.json"), route="authenticated Local Bridge")]
+            # Local status is not a WorkOS authentication proof.
+            local_status = "project-os-v3 integrations --verify 'Local Bridge'"
+        elif name == "Infisical":
+            methods = [method("universal_auth", "project-os-v3 infisical --verify machine", machine(),
+                              route="project-os-v3 infisical --machine run"),
+                       method("user_session", "project-os-v3 infisical --verify user",
+                              user_metadata(home / ".infisical/infisical-config.json"), route="infisical")]
+        elif name == "Netlify":
+            methods = [native_method("native_oauth", "Netlify", "netlify"),
+                       method("pat_via_infisical", "project-os-v3 netlify --verify", machine(pat=True), route="project-os-v3 netlify")]
+        elif name == "Cloudflare":
+            methods = [method("api_token", "project-os-v3 cloudflare --verify",
+                              configured(cloudflare_token_path(), limit=4096), route="project-os-v3 cloudflare")]
+        elif name == "Resend":
+            tools = ("project-os-resend",)
+            methods = [method("api_key", "project-os-resend verify", configured(config / "resend/session.json"))]
+        elif name == "Google Drive":
+            tools = ("project-os-drive",)
+            methods = [method("desktop_oauth", "project-os-v3 integrations --verify 'Google Drive'",
+                              configured(config / "drive/session.json"), route="project-os-drive")]
+        elif name == "ADB":
+            methods = [method("device_transport", "adb devices (may start ADB)")]
+        elif name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI"}:
+            native = {"AWS CLI v2": "default_profile", "OCI CLI": "default_api_key",
+                      "Google Cloud CLI": "native_oauth"}
+            methods = [native_method(native[name], name, provider["tool"])]
+        else:
+            methods = [native_method("native_session", name, provider["tool"])]
+        rows[name] = {"tools": available(tools), "authentication": methods}
+    rows["Local Bridge"]["installed_runtime"] = bridge_observer(root) is not None
+    rows["Local Bridge"]["local_status"] = local_status
+    toolchains = build_toolchains() if toolchains is None else toolchains
+    return {"observed_at": datetime.now(timezone.utc).isoformat(), "scope": "local_metadata",
+            "integrations": rows, "toolchains": {
+                name: {"tools": available(executables), "authentication": "not_applicable"}
+                for name, (_, executables, _) in toolchains.TOOLS.items()}}
+
+
+def integration_verify(root, name):
+    """Explicit noninteractive verification using the same native checks as TUI."""
+    allowed = set(NATIVE) - {"Infisical", "Cloudflare", "ADB"}
+    if name not in allowed | {"Google Drive", "Local Bridge"}:
+        print("INTEGRATION_VERIFICATION_UNAVAILABLE", file=sys.stderr)
+        return 2
+
+    class SilentVerification:
+        # Native results may contain account names. Only the boolean is exported.
+        def show(self, *_args, **_kwargs):
+            pass
+
+    state = "unconfirmed"
+    scope = "authentication_or_native_access"
+    details = {}
+    try:
+        if name == "Google Drive":
+            python = bridge_runtime(root)
+            if python:
+                code, _ = probe([str(python), "-I", "-B", "-m",
+                                 "project_os_bridge.drive_setup", "verify"], cwd="/", timeout=60)
+                state = "verified" if code == 0 else "unconfirmed"
+        elif name == "Local Bridge":
+            scope = "local_status_only"
+            rc, result = bridge_local(root, Path.home() / ".project-os-bridge", "status")
+            if rc == 0 and isinstance(result, dict):
+                service = result.get("service")
+                if (isinstance(service, dict) and service.get("active") in
+                        ("active", "inactive", "failed", "activating", "deactivating")
+                        and all(type(service.get(key)) is bool for key in ("linked", "enabled", "pending_job"))):
+                    details["service"] = {key: service[key] for key in
+                                          ("active", "linked", "enabled", "pending_job")}
+                    state = "observed"
+                else:
+                    details["service"] = None
+                if type(result.get("browser_marker")) is bool:
+                    details["browser_marker"] = result["browser_marker"]
+                if result.get("maintenance_state") in ("idle", "ACCEPTED", "RUNNING", "SUCCEEDED",
+                                                       "BLOCKED", "LOCAL_RECOVERY_REQUIRED", "state_unreadable"):
+                    details["maintenance_state"] = result["maintenance_state"]
+        else:
+            scope = "git_author_configuration" if name == "Git" else scope
+            with (firebase_admin_directory() if name == "Firebase" else
+                  tempfile.TemporaryDirectory(prefix="project-os-netlify-", dir="/tmp")
+                  if name == "Netlify" else nullcontext(root)) as cwd:
+                evidence = []
+                diagnostics = []
+                ok = native_verify(name, NATIVE[name], SilentVerification(), root=cwd,
+                                   observe=evidence.append, diagnose=diagnostics.append)
+            scope = CLOUD_VERIFY_SCOPE.get(name, scope)
+            state = evidence[-1] if evidence else "verified" if ok else "unconfirmed"
+            if diagnostics:
+                details["diagnostic"] = diagnostics[-1]
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+        pass
+    print(json.dumps({"id": name, "state": state, "scope": scope, **details,
+                      "observed_at": datetime.now(timezone.utc).isoformat()}))
+    return 0 if state in ("verified", "observed", "token_available") else 1
 
 
 def installed_tunnel(*, run=probe):
@@ -1589,37 +2307,111 @@ def edit_git_identity(ui, run, launch):
     return True
 
 
-def native_verify(name, provider, ui, *, root, run=None, which=None):
+def firebase_accounts(run):
+    # --json includes the CLI's token records. The human output lists emails.
+    code, output = run(["firebase", "login:list", "--non-interactive"])
+    if not code and 'No authorized accounts, run "firebase login"' in output:
+        return ()
+    active = re.findall(r"^Logged in as (\S+)$", output, re.MULTILINE)
+    others = re.findall(r"^ - (\S+)$", output, re.MULTILINE)
+    if not code and len(active) == 1 and all(valid_git_email(email) for email in active + others):
+        return tuple(active + others)
+    return None
+
+
+def firebase_verify(provider, ui, run, accounts, *, observe=None):
+    account = accounts[0] if accounts else None
+    if not account:
+        if observe is not None and accounts == ():
+            observe("not_authenticated")
+        ui.show("Firebase", ["Sin cuenta OAuth de Firebase CLI." if accounts == () else
+                             "No se pudo consultar la sesión OAuth de Firebase CLI."])
+        return False
+    ok = run([*provider["verify"], "--account", account])[0] == 0
+    ui.show("Firebase", ["Cuenta OAuth CLI: " + account, "Consulta de proyectos confirmada." if ok else
+                         "Consulta de proyectos sin confirmar. Usa Reconectar para renovar la sesión."])
+    return ok
+
+
+CLOUD_VERIFY_SCOPE = {"AWS CLI v2": "sts_caller_identity", "OCI CLI": "default_object_storage_namespace",
+                      "Google Cloud CLI": "cli_account_token_only"}
+
+
+def verify_cloud_cli(name, provider, ui, *, root, run, interactive, observe, diagnose):
+    def report(state, lines, *, failure=None):
+        if observe:
+            observe(state)
+        if failure and diagnose:
+            diagnose(failure)
+        ui.show(name, lines)
+        return state in ("verified", "token_available")
+
+    def fail(stage, reason, action, *, state="unconfirmed", context=()):
+        message = f"{stage}: {reason}. {action}"
+        return report(state, [*context, message], failure=message)
+
+    if name == "AWS CLI v2":
+        code, output, reason = cloud_probe(list(provider["verify"]), run=run, cwd=root, timeout=20)
+        arn = aws_identity((code, output))
+        if not arn:
+            return fail("Identidad STS de default", reason or "respuesta sin ARN confirmado",
+                        "Revisa la sesión, configuración y conectividad.")
+        return report("verified", ["Identidad STS de default: " + arn,
+                                   "Verifica el acceso por separado con la región y el recurso elegidos."])
+    if name == "OCI CLI":
+        path = Path.home() / ".oci/config"
+        try:
+            config = read_native_ini(path)
+        except (OSError, ValueError) as exc:
+            return fail("Configuración local de OCI", subprocess_failure(exc), "Revisa el archivo de DEFAULT.")
+        if not config.has_section("DEFAULT"):
+            return fail("Configuración local de OCI", "DEFAULT sin configurar", "Usa Configurar.", state="not_configured")
+        settings = config["DEFAULT"]
+        context = ["Perfil consultado: DEFAULT (firma API)."]
+        for field, label, pattern in (("user", "Usuario configurado", r"ocid1\.user\.[A-Za-z0-9_.-]{1,250}"),
+                                      ("region", "Región configurada", r"[a-z0-9-]{1,50}")):
+            value = settings.get(field, "")
+            if re.fullmatch(pattern, value):
+                context.append(f"{label}: {value}")
+        namespace, reason, state = oci_namespace(path, ui, cwd=root, run=run, interactive=interactive)
+        if not namespace:
+            action = ("Usa Verificar desde una terminal para responder a OCI." if state == "interaction_required"
+                      else "Revisa la clave API registrada y la región. Usa Reconectar si necesitas cambiar DEFAULT.")
+            return fail("Consulta OCI del namespace", reason, action, state=state, context=context)
+        return report("verified", [*context, "Namespace confirmado por OCI: " + namespace,
+                                   "El acceso a otros recursos se verifica con su compartimento, región e identificador."])
+
+    context = ["Acceso a proyecto o recurso sin evaluar. Elige un destino para una lectura nativa."]
+    _, output, reason = cloud_probe(list(GCLOUD_ACCOUNT), run=run, cwd=root)
+    account = gcloud_account(output) if not reason else None
+    if not account:
+        return fail("Cuenta activa de gcloud", reason or "sin identidad confirmada", "Revisa gcloud auth list.", context=context)
+    context.insert(0, "Cuenta activa de gcloud: " + account)
+    _, output, reason = cloud_probe(["gcloud", "config", "list", "--format=json"], run=run, cwd=root)
+    try:
+        auth = json.loads(output).get("auth", {}) if not reason else None
+    except (ValueError, AttributeError):
+        auth = None
+    unverified = {"access_token_file", "credential_file_override", "impersonate_service_account"}
+    if not isinstance(auth, dict) or unverified.intersection(auth):
+        return fail("Configuración de gcloud", reason or "respuesta no reconocida o credencial sobrescrita",
+                    "Revisa la configuración nativa de la cuenta elegida.", context=context)
+    _, token, reason = cloud_probe(["gcloud", "auth", "print-access-token", "--account", account], run=run, cwd=root)
+    if reason or not token.strip():
+        return fail("Token de gcloud", reason or "respuesta sin token", "Usa Reconectar si la cuenta necesita login.", context=context)
+    return report("token_available", [context[0], "Token disponible en gcloud (puede estar en caché).", context[1]])
+
+
+def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=None, observe=None,
+                  interactive=False, diagnose=None):
+    if name in CLOUD_VERIFY_SCOPE:
+        return verify_cloud_cli(name, provider, ui, root=root, run=run, interactive=interactive,
+                                observe=observe, diagnose=diagnose)
     run = run or (lambda args: probe(args, cwd=root))
     if name == "Cloudflare":
         result = verify_cloudflare_token(*read_cloudflare_token())
         ui.show(name, [cloudflare_verification(result)])
         return result[0]
-    if name == "AWS CLI v2":
-        arn = aws_identity(run(list(provider["verify"])))
-        ui.show(name, ["Identidad devuelta por STS: " + arn if arn else "STS no confirmó el acceso."])
-        return arn is not None
-    if name == "OCI CLI":
-        config = read_native_ini(Path.home() / ".oci/config")
-        ok = config.has_section("DEFAULT") and run(list(provider["verify"]))[0] == 0
-        ui.show(name, ["OCI confirmó acceso al namespace del tenancy de DEFAULT." if ok else
-                       "Acceso al namespace de DEFAULT sin confirmar."])
-        return ok
-    if name == "Google Cloud CLI":
-        account = gcloud_account(run)
-        # gcloud configuration can override the credential even with an explicit account.
-        code, output = run(["gcloud", "config", "list", "--format=json"]) if account else (1, "")
-        try:
-            auth = json.loads(output).get("auth", {}) if code == 0 else None
-        except (ValueError, AttributeError):
-            auth = None
-        unverified = {"access_token_file", "credential_file_override", "impersonate_service_account"}
-        # Capture and discard the native token. An access token may already be cached.
-        ok = isinstance(auth, dict) and not unverified.intersection(auth) and run(
-            ["gcloud", "auth", "print-access-token", "--account", account])[0] == 0
-        ui.show(name, ["Cuenta activa con token disponible: " + account if ok else
-                       "No se confirmó un token para la cuenta activa."])
-        return ok
     if name == "Netlify":
         code, output = run(list(provider["verify"]))
         try:
@@ -1630,6 +2422,8 @@ def native_verify(name, provider, ui, *, root, run=None, which=None):
         ui.show(name, ["Netlify confirmó acceso mediante OAuth. Comprueba sitio y permisos." if ok else
                        "Netlify no confirmó el acceso de la sesión OAuth."])
         return ok
+    if name == "Firebase":
+        return firebase_verify(provider, ui, run, firebase_accounts(run), observe=observe)
     if name == "Git":
         name_value, email = git_identity(run)
         ok = valid_git_name(name_value) and valid_git_email(email)
@@ -1639,11 +2433,21 @@ def native_verify(name, provider, ui, *, root, run=None, which=None):
         if not (which or shutil.which)("adb"):
             ui.show(name, ["ADB no está disponible en el PATH."])
             return False
-        if not ui.confirm("Consultar dispositivos ADB", [
+        if adb_serial is None and not ui.confirm("Consultar dispositivos ADB", [
                 "adb devices puede iniciar el servidor ADB local.", provider["help"]]):
             return False
         rc, output = run(["adb", "devices"])
-        states = [line.split()[1] for line in output.splitlines()[1:] if len(line.split()) >= 2]
+        devices = {parts[0]: parts[1] for line in output.splitlines()[1:]
+                   if len(parts := line.split()) >= 2}
+        if adb_serial is not None:
+            state = devices.get(adb_serial)
+            ui.show(name, ["Consulta ADB fallida." if rc else {
+                "device": "Dispositivo TCP activo.",
+                "offline": "Dispositivo TCP offline.",
+                "unauthorized": "Dispositivo TCP sin autorización.",
+            }.get(state, "Dispositivo TCP sin estado confirmado.")])
+            return rc == 0 and state == "device"
+        states = list(devices.values())
         ui.show(name, ["Dispositivos activos: " + str(states.count("device")),
                        "Offline: " + str(states.count("offline")),
                        "Sin autorización: " + str(states.count("unauthorized"))]
@@ -1653,18 +2457,19 @@ def native_verify(name, provider, ui, *, root, run=None, which=None):
         ui.show(name, ["Configuración privada o sesión pendiente. Usa Configurar o Reconectar."])
         return False
     if name == "Infisical":
-        user_ok = infisical_user_verified(run)
-        try:
-            values = read_infisical_machine()
-        except (OSError, ValueError):
-            ui.show(name, ["Usuario: " + ("verificado" if user_ok else "no confirmado"),
-                           "Machine Identity: configuración local no verificable."])
-            return user_ok
-        machine_ok = values is not None and infisical_machine_login(values, root)
-        ui.show(name, ["Usuario: " + ("verificado" if user_ok else "no confirmado"),
-                       "Machine Identity: " + ("verificada" if machine_ok else
-                                                "no confirmada" if values else "sin configurar")])
-        return user_ok or machine_ok
+        choice = ui.menu("Verificar Infisical", [
+            ("machine", "Machine Identity · solicitar token efímero"),
+            ("user", "Sesión de usuario"), ("back", "Volver")])
+        if choice not in ("machine", "user"):
+            return False
+        state = (infisical_machine_access_status() if choice == "machine" else
+                 infisical_user_status(run))
+        ui.show(name, [{"verified": "Autenticación verificada para el método seleccionado.",
+                        "not_configured": "Machine Identity sin configurar.",
+                        "denied": "Infisical denegó la autenticación del método seleccionado.",
+                        "not_authenticated": "No hay sesión de usuario vigente.",
+                        "unconfirmed": "Autenticación sin confirmar para el método seleccionado."}[state]])
+        return state == "verified"
     ok = run(list(provider["verify"]))[0] == 0
     ui.show(name, ["Autenticación verificada. El acceso depende del recurso nativo." if ok else
                    "No se confirmó la sesión. Edita la configuración y revisa la conectividad."])
@@ -1672,6 +2477,8 @@ def native_verify(name, provider, ui, *, root, run=None, which=None):
 
 
 def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
+    if name in CLOUD_VERIFY_SCOPE:
+        return disconnect_cloud_cli(name, ui, run, launch, root)
     run = run or (lambda args: probe(args, cwd=root))
     launch = launch or (lambda args: execute(args, cwd=root))
     if name == "Cloudflare":
@@ -1685,8 +2492,20 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
         path.unlink(missing_ok=True)
         ui.show(name, ["API token retirado."])
         return True
-    if name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI"}:
-        return disconnect_cloud_cli(name, ui, run, launch)
+    if name == "Firebase":
+        accounts = firebase_accounts(run)
+        if not accounts:
+            return firebase_verify(provider, ui, run, accounts)
+        account = accounts[0]
+        if not ui.confirm("Desconectar Firebase", [
+                "Cierra la sesión OAuth CLI de " + account + ". Las credenciales ADC se administran aparte."]):
+            return False
+        code = launch([*provider["logout"], account])
+        remaining = firebase_accounts(run)
+        removed = remaining is not None and account not in remaining
+        ui.show(name, ["Cuenta OAuth CLI retirada." if removed else "Retirada de la cuenta OAuth CLI sin confirmar.",
+                       *(["La CLI informó un error al cerrar sesión."] if code else [])])
+        return removed
     if name == "ADB":
         if not ui.confirm("Desconectar ADB", [
                 "Desconecta los transportes TCP del servidor ADB local.",
@@ -1726,9 +2545,7 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
         return False
     if not ui.confirm("Desconectar " + name, [
             "Cierra la sesión nativa mediante el proveedor. Puede requerir iniciar sesión nuevamente.",
-            "No se eliminan proyectos ni se modifican permisos del Bridge.",
-            *(["Firebase logout sin correo cierra todas las cuentas CLI guardadas del agente."]
-              if name == "Firebase" else [])]):
+            "No se eliminan proyectos ni se modifican permisos del Bridge."]):
         return False
     if launch(list(command)):
         ui.show(name, ["Desconexión no confirmada. Comprueba el estado antes de reintentar."])
@@ -1787,9 +2604,11 @@ def prepare_aws_install(ui):
 def install_cloud(key, name, ui):
     """Optional user-local installation. The currently installed tool wins."""
     if platform.system() != "Linux" or os.getuid() == 0:
+        ui.show(name, ["Prerrequisitos del instalador: usa Linux/WSL con un usuario sin privilegios."])
         return False
     target = provider_directory() / key
     if not owned_directory(target.parent, create=True, private=True):
+        ui.show(name, ["Destino de instalación: directorio privado no disponible. Revisa el prefijo gestionado."])
         return False
     fd = os.open(target.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
     try:
@@ -1826,7 +2645,13 @@ def _install_cloud(key, name, ui, target, lock):
         ready = prepare_aws_install(ui)
         if ready is not True:
             return ready
+    archive = GCLOUD_ARCHIVE.get(platform.machine()) if key == "gcloud" else None
+    if key == "gcloud" and archive is None:
+        ui.show(name, ["Arquitectura de instalación no admitida. Los archivos fijados requieren x86_64 o aarch64."])
+        return False
     owns_target = False
+    stage = "Preparación del destino privado"
+    reason = None
     try:
         if key != "gcloud":
             if retry:
@@ -1838,35 +2663,53 @@ def _install_cloud(key, name, ui, target, lock):
             folder = Path(tmp)
             env = {**installer_environment(Path.home()), "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
             # Keep the lock with the installer if the TUI dies while it runs.
-            run_options = {"cwd": folder, "env": env, "check": True, "pass_fds": (lock,)}
+            run_options = {"cwd": folder, "env": env, "check": True, "pass_fds": (lock,),
+                           "capture_output": True, "text": True, "errors": "replace"}
             candidate = target
             if key == "aws":
+                stage = "Descarga del instalador AWS"
                 source = folder / "install.sh"
                 download("https://awscli.amazonaws.com/v2/install.sh", source)
                 # AWS verifies the signed CLI bundle with its embedded signing key.
                 env.update(XDG_DATA_HOME=str(target), XDG_BIN_HOME=str(target / "bin"))
                 command = ["bash", str(source)]
+                stage = "Instalador oficial AWS"
             elif key == "oci":
+                stage = "Preparación del venv OCI"
                 subprocess.run([sys.executable, "-m", "venv", str(target)], **run_options)
                 command = [str(target / "bin/python"), "-m", "pip", "install", "oci-cli==3.97.1"]
+                stage = "Instalación del paquete OCI"
             else:
-                arch, digest = GCLOUD_ARCHIVE[platform.machine()]
+                arch, digest = archive
                 source = folder / "gcloud.tar.gz"
                 url = ("https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/"
-                       f"google-cloud-cli-594.0.1-linux-{arch}.tar.gz")
+                       f"google-cloud-cli-{GCLOUD_VERSION}-linux-{arch}.tar.gz")
+                stage = "Descarga del archivo de gcloud"
                 download(url, source)
+                stage = "Integridad SHA-256 de gcloud"
+                checksum = hashlib.sha256()
                 with source.open("rb") as stream:
-                    if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
-                        raise ValueError("CLOUD_ARCHIVE_DIGEST_MISMATCH")
+                    for block in iter(lambda: stream.read(1024 * 1024), b""):
+                        checksum.update(block)
+                if checksum.hexdigest() != digest:
+                    reason = "el archivo no coincide con el digest fijado"
+                    raise ValueError
                 candidate = folder / "google-cloud-sdk"
                 command = ["tar", "-xzf", str(source), "-C", str(folder)]
+                stage = "Extracción del archivo de gcloud"
             subprocess.run(command, **run_options)
             tool = key
+            stage = "Comprobación de versión"
             version = subprocess.run([str(candidate / "bin" / tool), "--version"],
                                      env=installer_environment(folder), check=True, capture_output=True, text=True,
-                                     pass_fds=(lock,), timeout=45)
+                                     pass_fds=(lock,), timeout=45, errors="replace")
             if key == "aws" and not (version.stdout or version.stderr).startswith("aws-cli/2."):
-                raise ValueError("AWS_CLI_V2_REQUIRED")
+                reason = "se requiere AWS CLI v2"
+                raise ValueError
+            if key == "gcloud" and version.stdout.splitlines()[:1] != [f"Google Cloud SDK {GCLOUD_VERSION}"]:
+                reason = "el binario no informó la versión fijada de gcloud"
+                raise ValueError
+            stage = "Publicación del binario verificado"
             if key == "gcloud":
                 if os.path.lexists(target):
                     raise FileExistsError(target)
@@ -1878,10 +2721,14 @@ def _install_cloud(key, name, ui, target, lock):
                     (binaries / tool).symlink_to("../bin/oci")
                 marker.unlink()
         return True
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError, KeyboardInterrupt):
+    except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
         if owns_target and owned_directory(target, private=True):
             shutil.rmtree(target)
-        raise
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        ui.show(name, [f"{stage}: {reason or subprocess_failure(exc)}.",
+                       "Revisa el requisito de esa etapa y vuelve a Configurar para reintentar."])
+        return False
 
 
 def download(url, dest):
@@ -1935,36 +2782,45 @@ def prepare_native_tool(name, provider, ui, *, run, launch, which, status=None):
 
 
 def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None, edit=False, reconnect=None):
+    native_run, native_launch = run, launch
     if run is None:
         run = lambda args: probe(args, cwd=root)
     if launch is None:
-        launch = lambda args: execute(args, cwd=root)
+        launch = lambda args, **kwargs: execute(args, cwd=root, **kwargs)
     which = which or shutil.which
     if not prepare_native_tool(name, provider, ui, run=run, launch=launch, which=which):
         return
     if name == "Cloudflare":
         return configure_cloudflare(ui, reconnect=edit)
-    if name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Netlify"}:
-        if not edit and native_verify(name, provider, ui, root=root, run=run):
+    if name == "OCI CLI":
+        if not edit:
+            observed = []
+            if native_verify(name, provider, ui, root=root, run=native_run, interactive=True, observe=observed.append):
+                return True
+            if observed != ["not_configured"]:
+                return False
+        ok = configure_oci(provider, ui, native_launch, edit=edit, cwd=root, run=native_run)
+        if ok is None:
+            ui.show(name, ["Configuración candidata sin confirmar. Se conserva DEFAULT existente."])
+        return bool(ok)
+    if name in {"AWS CLI v2", "Google Cloud CLI", "Netlify"}:
+        if not edit and native_verify(name, provider, ui, root=root, run=native_run):
             return True
         if name == "AWS CLI v2":
-            if not configure_aws(ui, launch):
-                return False
-        else:
-            guidance = ["Completa la autenticación nativa con la cuenta dedicada."]
-            if name == "OCI CLI":
-                config = Path.home() / ".oci/config"
-                if not owned_directory(config.parent, create=True):
-                    raise PermissionError("Unsafe OCI configuration directory")
-                private_provider_file(config)
-                guidance = [
-                    "Conserva ~/.oci/config y el perfil nativo DEFAULT.",
-                    "Si el archivo existe, elige administrar un perfil dentro de él y evita sobrescribir el archivo.",
-                    "Responde No a generar claves; indica la ruta absoluta a la clave privada ya autorizada.",
-                ]
-            if not ui.confirm("Reconectar " + name if edit else "Configurar " + name, guidance):
+            return configure_aws(ui, native_launch, cwd=root)
+        if name == "Google Cloud CLI":
+            if not ui.confirm("Reconectar " + name if edit else "Configurar " + name, [
+                    "Autentica la cuenta dedicada. Si WSL no abre el navegador, abre la URL en un navegador de confianza."]):
                 return None
-            login = [*provider["login"], "--new"] if name == "Netlify" and edit else list(provider["login"])
+            if not cloud_launch(list(provider["login"]), ui, name, "Login de gcloud", "Revisa la autorización en el navegador.",
+                                cwd=root, launch=native_launch):
+                return False
+            return native_verify(name, provider, ui, root=root, run=native_run)
+        else:
+            if not ui.confirm("Reconectar " + name if edit else "Configurar " + name,
+                              ["Completa la autenticación nativa con la cuenta dedicada."]):
+                return None
+            login = [*provider["login"], "--new"] if edit else list(provider["login"])
             if launch(login):
                 ui.show(name, ["La configuración nativa quedó sin confirmar."])
                 return False
@@ -1977,13 +2833,34 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
     if name == "ADB":
         endpoint = ui.entry("Dispositivo TCP host:puerto (vacío para verificar USB o transporte actual)")
         if endpoint:
-            if (not re.fullmatch(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\]):[0-9]{1,5}", endpoint)
-                    or not 1 <= int(endpoint.rsplit(":", 1)[1]) <= 65535):
+            match = re.fullmatch(r"([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\]):([0-9]{1,5})", endpoint)
+            if not match or not 1 <= int(match[2]) <= 65535:
                 ui.show(name, ["Dirección TCP inválida."])
                 return False
+            endpoint = f"{match[1]}:{int(match[2])}"
             if launch(["adb", "connect", endpoint]):
                 return False
-        return native_verify(name, provider, ui, root=root, run=run, which=which)
+        return native_verify(name, provider, ui, root=root, run=run, which=which, adb_serial=endpoint or None)
+    if name == "Firebase":
+        accounts = firebase_accounts(run)
+        if accounts is None or (accounts and not edit):
+            return firebase_verify(provider, ui, run, accounts)
+        expected = accounts[0] if accounts else None
+        if not ui.confirm("Reconectar Firebase" if edit else "Configurar Firebase", [
+                "Completa OAuth en el navegador con la cuenta operativa dedicada de Firebase CLI.",
+                *(["Cuenta actual: " + expected] if expected else [])]):
+            return False
+        login = list(provider["login"])
+        if expected:
+            login.extend(["--reauth", "--account", expected])
+        if launch(login):
+            ui.show(name, ["Autenticación OAuth interrumpida o fallida."])
+            return False
+        observed = firebase_accounts(run)
+        if expected and observed and observed[0] != expected:
+            ui.show(name, [f"Firebase CLI quedó con {observed[0]}. La reconexión de {expected} sigue sin confirmarse."])
+            return False
+        return firebase_verify(provider, ui, run, observed)
     # Prepare before reading/authenticating the native session. A selected
     # setup/repair can create or tighten the directory; Verify never does.
     if name == "GitHub CLI" and not prepare_native_gh(ui, approved=True):
@@ -2011,8 +2888,6 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
                            *(["Git HTTPS reutilizará esta sesión y configurará su helper global. Project OS prepara los permisos del directorio nativo."] if name == "GitHub CLI" else [])]):
             return
         login = list(provider["login"])
-        if edit and name == "Firebase":
-            login.append("--reauth")
         if edit and run([*(login[:3] if name == "GitHub CLI" else login), "--help"])[0]:
             ui.show(name, ["La versión instalada no confirma el flujo de reconexión."])
             return False
@@ -2040,58 +2915,99 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
     return False
 
 
+def distribution_support(root, *, run=probe):
+    from runpy import run_path
+
+    if root != Path.home() / "project-os-v3" or root != Path(__file__).resolve().parents[1]:
+        raise ValueError("Distribution location changed")
+    prefix = ["git", "-C", str(root)]
+    code, value = run(prefix + ["rev-parse", "HEAD"])
+    head = value.strip()
+    if code or not reviewed_checkout(root, head, run):
+        raise ValueError("Unverified distribution checkout")
+    code, history = run(prefix + ["rev-list", "--first-parent", "refs/project-os/integrated-main-v1"])
+    if code or head not in history.splitlines():
+        raise ValueError("Unverified integrated revision")
+    helper = root / "tools/project_local.py"
+    code, _ = run(prefix + ["ls-files", "--error-unmatch", "--", "tools/project_local.py"])
+    if code or helper.resolve(strict=True) != helper:
+        raise ValueError("Unverified distribution helper")
+    return run_path(str(helper))
+
+
 def installed_revision(root, *, run=probe):
-    code, output = run(["git", "-C", str(root), "rev-parse", "HEAD"])
-    sha = output.strip()
-    if code or not reviewed_checkout(root, sha, run):
+    try:
+        return distribution_support(root, run=run)["managed_revision"](root, clean=True)
+    except (OSError, ValueError):
         return None
-    code, branch = run(["git", "-C", str(root), "symbolic-ref", "--quiet", "--short", "HEAD"])
-    if code or branch.strip() != "main":
-        return None
-    return sha
 
 
-def bridge_runtime(root, *, run=probe):
-    """Reuse exactly the reviewed wheel bound to this central checkout."""
+def bridge_observer(root):
+    """Find the private installed runtime without inspecting any Git worktree."""
     venv = root / "local-bridge/.venv"
     python = venv / "bin/python"
     receipt = venv / ".project-os-bridge-install.json"
     try:
-        if venv.is_symlink() or receipt.is_symlink() or not python.is_file() or receipt.stat().st_size > 1024:
+        if venv.resolve(strict=True) != venv or python.parent.is_symlink() or not python.is_file():
             return None
+        guard = venv.parent / ".venv-install.guard"
+        try:
+            info = guard.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or guard.resolve(strict=True) != guard):
+                return None
+            try:
+                (guard / "active.json").lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                return None
         info = receipt.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+                or info.st_nlink != 1 or info.st_size > 1024):
             return None
         installed = json.loads(receipt.read_text(encoding="utf-8"))
         sha = installed["sha"]
         if (set(installed) != {"sha", "wheel_sha256"} or not re.fullmatch(r"[0-9a-f]{40}", sha)
                 or not re.fullmatch(r"[0-9a-f]{64}", installed["wheel_sha256"])):
             return None
-        if not reviewed_checkout(root, sha, run):
-            # A compatible rollback restores the wheel while retaining the
-            # clean integrated Git objects needed to read their methodology.
-            prefix = ["git", "-C", str(root)]
-            code, head = run(prefix + ["rev-parse", "HEAD"])
-            if (code or not reviewed_checkout(root, head.strip(), run)
-                    or run(prefix + ["merge-base", "--is-ancestor", sha, head.strip()])[0]):
+        return python, sha
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def bridge_runtime(root, *, run=probe):
+    """Require the reviewed distribution and exact retained rollback for writes."""
+    runtime = bridge_observer(root)
+    if not runtime:
+        return None
+    python, sha = runtime
+    try:
+        local = distribution_support(root, run=run)
+        head = local["managed_revision"](root, clean=True)
+        if not head:
+            return None
+        if sha != head:
+            receipt = json.loads((python.parents[1] / ".project-os-bridge-install.json").read_bytes())
+            if receipt["sha"] != sha or not local["retained_rollback"](
+                    root, receipt, head, Path.home() / ".project-os-bridge"):
                 return None
-            schema = "local-bridge/src/project_os_bridge/core.py"
-            for revision in (sha, head.strip()):
-                code, source = run(prefix + ["show", revision + ":" + schema])
-                if code or "PRODUCTION_STATE_SCHEMA = 1" not in source.splitlines():
-                    return None
         return python
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
 def bridge_query(python, instance, *args, run=probe):
-    rc, output = run([str(python), "-I", "-m", "project_os_bridge.admin",
+    rc, output = run([str(python), "-I", "-B", "-m", "project_os_bridge.admin",
                       "--root", str(instance), *args], timeout=5 if "--snapshot" in args else 60)
     if rc:
         return None
     try:
-        return json.loads(output)
+        result = json.loads(output)
+        return result if isinstance(result, dict) else None
     except ValueError:
         return None
 
@@ -2101,15 +3017,99 @@ def bridge_action(python, instance, *args, launch=execute):
                    "--root", str(instance), *args])
 
 
-def bridge_local(root, instance, *args, run=probe):
-    # Use the TUI's own interpreter and the fixed checkout source for local
-    # withdrawal. Installed-wheel checks still gate runtime operations.
-    bootstrap = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
-                 "runpy.run_module('project_os_bridge.admin', run_name='__main__')")
+def reviewed_local_admin(root, *, run=probe):
+    """Resolve the reviewed installed ref, independent of HEAD or wheel."""
+    try:
+        if root != Path.home() / "project-os-v3" or root.resolve(strict=True) != root:
+            return None
+        for directory in (root, root / ".git"):
+            if directory.is_symlink() or not owned_directory(directory, private=True):
+                return None
+        prefix = ["git", "-C", str(root)]
+        code, keys = run(prefix + ["config", "--local", "--no-includes", "--name-only", "--list"])
+        if code or any(key.startswith(("url.", "include.", "includeif.", "http.", "filter."))
+                       for key in keys.lower().splitlines()):
+            return None
+        code, top = run(prefix + ["rev-parse", "--show-toplevel"])
+        origin_rc, origin = run(prefix + ["config", "--local", "--get-all", "remote.origin.url"])
+        if code or top.strip() != str(root) or origin_rc or origin.strip() != ORIGIN:
+            return None
+        code, bound = run(prefix + ["show-ref", "--verify", "--hash", "refs/project-os/installed-v1"])
+        bound = bound.strip()
+        if code or not re.fullmatch(r"[0-9a-f]{40}", bound):
+            return None
+        code, history = run(prefix + ["rev-list", "--first-parent", "refs/project-os/integrated-main-v1"])
+        if code or bound not in history.splitlines():
+            return None
+        return bound
+    except (OSError, ValueError):
+        return None
+
+
+# Local recovery must execute the reviewed source, not cached bytecode or a
+# partially updated worktree. This loader is limited to the Bridge package.
+LOCAL_SOURCE = r"""
+import importlib.abc, importlib.machinery, importlib.util, os, re, runpy, subprocess, sys
+from pathlib import Path
+root, revision, module = Path(sys.argv.pop(1)), sys.argv.pop(1), sys.argv.pop(1)
+if not re.fullmatch(r"[0-9a-f]{40}", revision):
+    raise SystemExit(2)
+env = {"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), "LC_ALL": "C",
+       "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+       "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"}
+def git(*args):
+    return subprocess.check_output(["/usr/bin/git", "-C", str(root),
+                                    "-c", "core.fsmonitor=false", *args],
+                                   env=env, stderr=subprocess.DEVNULL, timeout=10)
+if git("show-ref", "--verify", "--hash", "refs/project-os/installed-v1").strip() != revision.encode():
+    raise SystemExit(2)
+prefix = "local-bridge/src/"
+class Loader(importlib.machinery.SourceFileLoader):
+    def get_code(self, fullname):
+        relative = Path(self.path).relative_to(root).as_posix()
+        return self.source_to_code(git("show", revision + ":" + relative), self.path)
+class Finder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname != "project_os_bridge" and not fullname.startswith("project_os_bridge."):
+            return None
+        relative = prefix + fullname.replace(".", "/")
+        for name, package in ((relative + "/__init__.py", True), (relative + ".py", False)):
+            row = git("ls-tree", "-z", revision, "--", name)
+            if (row.startswith((b"100644 blob ", b"100755 blob "))
+                    and row.endswith(b"\t" + name.encode() + b"\0")):
+                filename = str(root / name)
+                return importlib.util.spec_from_file_location(fullname, filename,
+                    loader=Loader(fullname, filename), submodule_search_locations=[] if package else None)
+        raise ModuleNotFoundError(fullname)
+sys.meta_path.insert(0, Finder())
+runpy.run_module(module, run_name="__main__")
+"""
+
+
+def local_source_command(root, revision, module, python):
+    return [str(python), "-I", "-B", "-c", LOCAL_SOURCE, str(root), revision, module]
+
+
+def bridge_local(root, instance, *args, run=probe, python=None):
     status = args == ("status",)
     local_only = ("--local-only",) if status else ()
-    rc, output = run([sys.executable, "-I", "-B", "-c", bootstrap, str(root / "local-bridge/src"),
-                      "--root", str(instance), *local_only, *args], timeout=10 if status else None)
+    native = bridge_observer(root) if python is None else None
+    withdrawal = args in (("disconnect",), ("service", "stop"))
+    # A readable receipt does not prove that the installed wheel can import.
+    # Prefer the verified host-side withdrawal from the outset, rather than
+    # risk repeating a possibly successful stop after an ambiguous reply.
+    revision = reviewed_local_admin(root, run=run)
+    if python is None and native and os.access(native[0], os.X_OK) and not (
+            (status or withdrawal) and revision):
+        command = [str(native[0]), "-I", "-B", "-m", "project_os_bridge.admin"]
+    else:
+        if python is not None and bridge_runtime(root) != python:
+            return 1, {"state": "deferred", "reason": "distribution_unverified"}
+        if not revision:
+            return 1, {}
+        command = local_source_command(root, revision, "project_os_bridge.admin", python or sys.executable)
+    rc, output = run([*command, "--root", str(instance), *local_only, *args],
+                     timeout=60 if python and args[0] not in ("reconnect", "recover-reconnect") else 10 if status else None)
     try:
         result = json.loads(output)
         return rc, result if isinstance(result, dict) else {}
@@ -2118,11 +3118,11 @@ def bridge_local(root, instance, *args, run=probe):
 
 
 def bridge_local_diagnostics(root, instance, section, *, run=probe):
-    bootstrap = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
-                 "runpy.run_module('project_os_bridge.diagnostics', run_name='__main__')")
-    rc, output = run([sys.executable, "-I", "-B", "-c", bootstrap,
-                      str(root / "local-bridge/src"), "--root", str(instance),
-                      "--local-only", "--section", section], timeout=15)
+    revision = reviewed_local_admin(root, run=run)
+    if not revision:
+        return None
+    rc, output = run([*local_source_command(root, revision, "project_os_bridge.diagnostics", sys.executable),
+                      "--root", str(instance), "--local-only", "--section", section], timeout=15)
     try:
         result = json.loads(output)
         return result[0] if not rc and isinstance(result, list) and len(result) == 1 else None

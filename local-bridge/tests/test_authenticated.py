@@ -792,6 +792,28 @@ class AuthTests(unittest.TestCase):
                              ("limited", "overlapping_cwds", True))
             self.assertEqual(health["recovery"]["unconfirmed_process_trees"], 1)
 
+    def test_integration_inventory_uses_existing_mcp_authentication_and_opt_in(self):
+        diagnostic = Mock()
+        diagnostic.collect.return_value = {"section": "integrations", "status": "observed"}
+        app = build_http_app(self.verifier, Jobs(self.root), diagnostics=diagnostic)
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "operational_diagnostics", "arguments": {"section": "integrations"}}}
+        headers = {"Accept": "application/json, text/event-stream",
+                   "Authorization": "Bearer " + self.token()}
+        with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+            response = client.post("/mcp", json=request)
+            self.assertEqual(response.status_code, 401)
+            diagnostic.collect.assert_not_called()
+            response = client.post("/mcp", headers=headers, json=request)
+            self.assertEqual(response.status_code, 200)
+            result = json.loads(response.json()["result"]["content"][0]["text"])
+            self.assertEqual(result, {"section": "integrations", "status": "observed"})
+            diagnostic.collect.assert_called_once_with("integrations")
+            self.flag.unlink()
+            response = client.post("/mcp", headers=headers, json=request)
+            self.assertIn(response.status_code, (401, 403))
+            diagnostic.collect.assert_called_once()
+
     def test_token_revocation_during_grouped_context_blocks_disclosure(self):
         from project_os_bridge.github_context import read_context
 

@@ -1,14 +1,19 @@
 import asyncio
+import contextlib
+from email.message import Message
+import io
 import importlib.util
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.response import addinfourl
 
 from test_select import selector
 
@@ -54,6 +59,43 @@ class RecordingUI:
 
 
 class Providers(unittest.TestCase):
+    def test_infisical_https_uses_direct_system_trust_and_rejects_redirects(self):
+        domain = "https://infisical.example.invalid"
+        endpoint = "/api/v1/auth/universal-auth/login"
+        payload = {"clientId": "fixture-client", "clientSecret": "fixture-secret"}
+        redirects = False
+        requests = []
+
+        def https_open(handler, request):
+            self.assertFalse(request.has_proxy())
+            self.assertEqual(handler._context.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(handler._context.check_hostname)
+            self.assertTrue(handler._context.get_ca_certs())
+            self.assertEqual(request.full_url, domain + endpoint)
+            self.assertEqual(json.loads(request.data), payload)
+            requests.append(request.full_url)
+            headers = Message()
+            if redirects:
+                headers["Location"] = "https://other.example.invalid/"
+            response = addinfourl(io.BytesIO(b'{"accessToken":"fixture-access"}'),
+                                  headers, request.full_url, 302 if redirects else 200)
+            response.msg = "fixture response"
+            return response
+
+        overrides = {"https_proxy": "http://proxy.example.invalid:8080",
+                     "SSL_CERT_FILE": "/nonexistent-fixture-file.pem",
+                     "SSL_CERT_DIR": "/nonexistent-fixture-ca-dir"}
+        with (patch.dict(os.environ, overrides),
+              patch.object(setup.urllib.request, "getproxies", side_effect=AssertionError("inherited proxy")),
+              patch.object(setup.urllib.request.HTTPSHandler, "https_open", https_open)):
+            result = setup.infisical_json(domain, endpoint, payload=payload)
+            self.assertEqual(result, {"accessToken": "fixture-access"})
+            redirects = True
+            with self.assertRaisesRegex(ValueError, "^INFISICAL_HTTP_302$"):
+                setup.infisical_json(domain, endpoint, payload=payload)
+            self.assertEqual({key: os.environ[key] for key in overrides}, overrides)
+        self.assertEqual(requests, [domain + endpoint] * 2)
+
     @unittest.skipUnless(Path("/").stat().st_uid == 0, "Requires native root-owned directory chain")
     def test_drive_import_directory_rejects_unsafe_ancestors(self):
         with tempfile.TemporaryDirectory() as path:
@@ -71,7 +113,7 @@ class Providers(unittest.TestCase):
                 setup.drive_import_directory(home)
 
     def test_existing_sessions_are_reused_in_common_flow(self):
-        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Firebase", "Infisical"):
+        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Infisical"):
             provider = setup.NATIVE[name]
             ui = RecordingUI()
             if name == "Infisical":
@@ -122,6 +164,12 @@ class Providers(unittest.TestCase):
     def test_netlify_infisical_reference_and_child_only_access(self):
         reference = {"project_id": "11111111-2222-3333-4444-555555555555", "environment": "dev"}
         with tempfile.TemporaryDirectory() as directory, patch.object(Path, "home", return_value=Path(directory)):
+            managed = setup.provider_directory()
+            netlify = managed / "npm/bin/netlify"
+            self.assertTrue(setup.owned_directory(managed, create=True, private=True))
+            netlify.parent.mkdir(parents=True)
+            netlify.write_text("#!/bin/sh\n")
+            netlify.chmod(0o700)
             write_netlify_fixture(reference)
             self.assertEqual(setup.read_netlify_reference(), reference)
             self.assertEqual(setup.netlify_reference_path().stat().st_mode & 0o777, 0o600)
@@ -129,20 +177,37 @@ class Providers(unittest.TestCase):
             with patch.object(setup, "netlify_secret", return_value="fixture-pat"), \
                     patch.object(setup.subprocess, "run", return_value=Mock(returncode=0, stdout='{"id":"fixture"}')) as run, \
                     patch.dict(os.environ, {"NETLIFY_AUTH_TOKEN": "ambient", "INFISICAL_TOKEN": "machine",
+                                           "PATH": directory, "NODE_OPTIONS": "fixture",
                                            "NETLIFY_API_URL": "https://untrusted.invalid"}):
                 self.assertEqual(setup.netlify_command([], verify=True), 0)
                 args, kwargs = run.call_args
-                self.assertEqual(args[0], ["netlify", "api", "getCurrentUser"])
+                self.assertEqual(args[0], [str(netlify), "api", "getCurrentUser"])
                 self.assertEqual(kwargs["env"]["NETLIFY_AUTH_TOKEN"], "fixture-pat")
                 self.assertNotIn("INFISICAL_TOKEN", kwargs["env"])
                 self.assertNotIn("NETLIFY_API_URL", kwargs["env"])
+                self.assertNotIn("NODE_OPTIONS", kwargs["env"])
+                self.assertNotIn(directory, kwargs["env"]["PATH"].split(os.pathsep))
+                self.assertEqual(os.environ["PATH"], directory)
                 self.assertEqual(os.environ["NETLIFY_AUTH_TOKEN"], "ambient")
                 self.assertNotIn("fixture-pat", str(args))
                 self.assertEqual(setup.netlify_command(["api", "listSites"]), 0)
-                self.assertEqual(run.call_args.args[0], ["netlify", "api", "listSites"])
-            with patch.object(setup, "netlify_secret", side_effect=ValueError("unavailable")), \
+                self.assertEqual(run.call_args.args[0], [str(netlify), "api", "listSites"])
+            with patch.object(setup, "netlify_secret", side_effect=ValueError("unavailable")) as secret, \
                     patch.object(setup.subprocess, "run") as run:
                 self.assertEqual(setup.netlify_command([], verify=True), 1)
+                secret.assert_called_once_with(reference)
+                run.assert_not_called()
+            project_cli = Path(directory) / "netlify"
+            project_cli.write_text("#!/bin/sh\n")
+            project_cli.chmod(0o700)
+            netlify.write_text("#!/usr/bin/env node\n")
+            with (patch.object(setup.shutil, "which", return_value=str(project_cli)) as which,
+                  patch.object(setup, "netlify_secret") as secret,
+                  patch.object(setup.subprocess, "run") as run):
+                self.assertEqual(setup.netlify_command([], verify=True), 1)
+                which.side_effect = [str(netlify), str(project_cli)]
+                self.assertEqual(setup.netlify_command(["api", "listSites"]), 1)
+                secret.assert_not_called()
                 run.assert_not_called()
             self.assertTrue(setup.disconnect_netlify_reference(RecordingUI()))
             self.assertIsNone(setup.read_netlify_reference())
@@ -150,7 +215,8 @@ class Providers(unittest.TestCase):
     def test_netlify_infisical_missing_hidden_or_denied_never_verifies(self):
         reference = {"project_id": "11111111-2222-3333-4444-555555555555", "environment": "dev"}
         machine = dict(zip(setup.INFISICAL_MACHINE_KEYS, ("https://example.invalid", "fixture-id", "fixture-secret")))
-        with patch.object(setup, "read_infisical_machine", return_value=machine):
+        with (patch.object(setup, "read_infisical_machine", return_value=machine),
+              patch.object(setup, "credential_cli", return_value=("/fixture/netlify", "/usr/bin:/bin"))):
             for secret in ({}, {"secretKey": "NETLIFY_AUTH_TOKEN", "secretValue": ""},
                            {"secretKey": "NETLIFY_AUTH_TOKEN", "secretValue": "<hidden-by-infisical>"},
                            {"secretKey": "NETLIFY_AUTH_TOKEN", "secretValue": "fixture", "secretValueHidden": True}):
@@ -159,7 +225,8 @@ class Providers(unittest.TestCase):
                         setup.netlify_secret(reference)
             with patch.object(setup, "infisical_json", side_effect=ValueError("INFISICAL_HTTP_403")):
                 self.assertEqual(setup.netlify_command([], reference=reference, verify=True), 1)
-        with patch.object(setup, "netlify_secret", return_value="fixture"), \
+        with patch.object(setup, "credential_cli", return_value=("/fixture/netlify", "/usr/bin:/bin")), \
+                patch.object(setup, "netlify_secret", return_value="fixture"), \
                 patch.object(setup.subprocess, "run", return_value=Mock(returncode=0, stdout="{}")):
             self.assertEqual(setup.netlify_command([], reference=reference, verify=True), 1)
 
@@ -248,6 +315,7 @@ class Providers(unittest.TestCase):
             self.assertFalse(setup.repair_netlify_reference(ui, root=ROOT))
             prepare.assert_not_called()
             self.assertTrue(setup.repair_netlify_reference(ui, root=ROOT))
+            prepare.assert_not_called()
         self.assertTrue(configure.call_args.kwargs["machine_only"])
         command.assert_not_called()
 
@@ -291,7 +359,7 @@ class Providers(unittest.TestCase):
             lambda _: "/usr/bin/gh"))
 
     def test_native_disconnect_requires_consent_and_supported_command(self):
-        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Firebase", "Infisical"):
+        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Infisical"):
             provider = setup.NATIVE[name]
             launch = Mock(return_value=0)
             with (self.subTest(name=name), tempfile.TemporaryDirectory() as directory,
@@ -305,6 +373,219 @@ class Providers(unittest.TestCase):
                     run=lambda args: (0 if args[-1] == "--help" else 1, ""), launch=launch))
                 launch.assert_called_once_with(list(provider["logout"]))
         self.assertNotIn("logout", setup.NATIVE["ADB"])
+
+    def test_firebase_oauth_lifecycle_uses_explicit_account_and_leaves_sdk_adc(self):
+        provider = setup.NATIVE["Firebase"]
+        login_list = ["firebase", "login:list", "--non-interactive"]
+        account = "dedicated@example.invalid"
+        absent = (0, '⚠  No authorized accounts, run "firebase login"\n')
+        logged = (0, "Logged in as " + account + "\n")
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
+            adc = Path(folder) / ".config/gcloud/application_default_credentials.json"
+            adc.parent.mkdir(parents=True)
+            adc.write_text("synthetic SDK ADC")
+            ui = RecordingUI()
+            # Even a rc=0 from the projects API via ADC cannot establish CLI OAuth.
+            run = Mock(side_effect=lambda args: absent if args == login_list else (0, "fixture"))
+            self.assertFalse(setup.native_verify("Firebase", provider, ui, root=ROOT, run=run))
+            run.assert_called_once_with(login_list)
+            with patch.object(setup, "prepare_native_tool", return_value=True):
+                launch = Mock(return_value=0)
+                run = Mock(side_effect=[absent, logged, (0, "private-project-output")])
+                self.assertTrue(setup.native_setup("Firebase", provider, ui, root=ROOT, run=run, launch=launch))
+                launch.assert_called_once_with(list(provider["login"]))
+                run.assert_called_with([*provider["verify"], "--account", account])
+                self.assertNotIn("private-project-output", str(ui.shown))
+                launch.reset_mock()
+                other = "other@example.invalid"
+                changed = (0, f"Logged in as {other}\n - {account}\n")
+                run = Mock(side_effect=[logged, changed])
+                self.assertFalse(setup.native_setup("Firebase", provider, ui, root=ROOT, run=run, launch=launch, edit=True))
+                launch.assert_called_once_with([*provider["login"], "--reauth", "--account", account])
+                self.assertEqual([call.args[0] for call in run.call_args_list], [login_list, login_list])
+                self.assertIn(f"La reconexión de {account} sigue sin confirmarse.", ui.shown[-1][1][0])
+                self.assertIn(other, ui.shown[-1][1][0])
+                run = Mock(side_effect=[logged, logged, (0, "")])
+                self.assertTrue(setup.native_setup("Firebase", provider, ui, root=ROOT, run=run, launch=launch, edit=True))
+                run.assert_called_with([*provider["verify"], "--account", account])
+                run = Mock(side_effect=[logged, logged, (1, "")])
+                self.assertFalse(setup.native_setup("Firebase", provider, ui, root=ROOT, run=run, launch=launch, edit=True))
+                launch.assert_called_with([*provider["login"], "--reauth", "--account", account])
+                launch.reset_mock()
+                self.assertFalse(setup.native_setup("Firebase", provider, RecordingUI(False), root=ROOT,
+                                                    run=Mock(return_value=absent), launch=launch))
+                launch.assert_not_called()
+                launch.return_value = 130
+                run = Mock(return_value=absent)
+                self.assertFalse(setup.native_setup("Firebase", provider, ui, root=ROOT, run=run, launch=launch))
+                run.assert_called_once_with(login_list)
+            launch = Mock(return_value=0)
+            self.assertFalse(setup.native_disconnect("Firebase", provider, ui, root=ROOT,
+                                                     run=Mock(side_effect=[logged, logged]), launch=launch))
+            self.assertTrue(setup.native_disconnect("Firebase", provider, ui, root=ROOT,
+                                                    run=Mock(side_effect=[logged, absent]), launch=launch))
+            launch.assert_called_with(["firebase", "logout", account])
+            with patch.dict(os.environ, {"GOOGLE_APPLICATION_CREDENTIALS": str(adc), "FIREBASE_TOKEN": "fixture"}):
+                env = setup.native_environment(login_list)
+                self.assertEqual(env["GOOGLE_APPLICATION_CREDENTIALS"], os.devnull)
+                self.assertNotIn("FIREBASE_TOKEN", env)
+                self.assertEqual(os.environ["GOOGLE_APPLICATION_CREDENTIALS"], str(adc))
+            self.assertEqual(adc.read_text(), "synthetic SDK ADC")
+
+    def test_firebase_tui_uses_global_oauth_outside_project_for_all_actions(self):
+        account_a = "first@example.invalid"
+        account_b = "second@example.invalid"
+        listing = ("login:list", "--non-interactive")
+        login = ("login", "--no-localhost")
+        reauth = (*login, "--reauth", "--account", account_a)
+        projects_a = ("projects:list", "--non-interactive", "--account", account_a)
+        projects_b = ("projects:list", "--non-interactive", "--account", account_b)
+        cases = (
+            ("repair", account_a, account_b, True, [listing, reauth, listing],
+             f"La reconexión de {account_a} sigue sin confirmarse."),
+            ("repair", account_a, account_a, True, [listing, reauth, listing, projects_a],
+             "Consulta de proyectos confirmada."),
+            ("repair", account_a, None, True, [listing, reauth], "Operación cancelada."),
+            ("repair", account_a, None, False, [listing], ""),
+            ("configure", account_b, None, True, [listing, projects_b], "Consulta de proyectos confirmada."),
+            ("configure", None, account_b, True, [listing, login, listing, projects_b],
+             "Consulta de proyectos confirmada."),
+            ("verify", account_b, None, True, [listing, projects_b], "Consulta de proyectos confirmada."),
+            ("verify", None, None, True, [listing], "Sin cuenta OAuth de Firebase CLI."),
+            ("disconnect", account_b, None, True, [listing, ("logout", account_b), listing],
+             "Cuenta OAuth CLI retirada."),
+            ("verify", "failed", None, True, [listing], "No se pudo consultar la sesión OAuth"),
+            ("back", None, None, True, [], ""),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder).resolve()
+            checkout = project / "checkout"
+            checkout.mkdir()
+            bin_dir = project / "bin"
+            bin_dir.mkdir()
+            firebase_path = bin_dir / "firebase"
+            firebase_path.write_text("#!/bin/sh\nexit 99\n")
+            firebase_path.chmod(0o700)
+            (project / "firebase.json").write_text("{}")
+            adc = project / "sdk-adc.json"
+            adc.write_text("synthetic SDK ADC")
+            project_log = checkout / "firebase-debug.log"
+            override_log = project / "firebase-override.log"
+            project_log.write_text("project evidence")
+            override_log.write_text("override evidence")
+            with (patch.dict(os.environ, {"PATH": str(bin_dir), "TMPDIR": str(project),
+                                          "FIREBASE_TOKEN": "synthetic",
+                                          "GOOGLE_APPLICATION_CREDENTIALS": str(adc),
+                                          "FORCE_COLOR": "0", "FIREBASE_DEBUG_PATH": str(override_log)}),
+                  patch.object(tempfile, "tempdir", None)):
+                for action, initial, oauth_account, consent, expected, message in cases:
+                    with self.subTest(action=action, initial=initial, oauth=oauth_account, consent=consent):
+                        ui = RecordingUI(consent)
+                        ui.menu = Mock(side_effect=[action, "back"])
+                        ui.command_result = ui.show
+                        admin = tui.Administration(selector, setup, ui=ui)
+                        admin.root = checkout
+                        global_account = initial
+                        commands = []
+                        paths = []
+
+                        def firebase(args, *, cwd, env, **_):
+                            nonlocal global_account
+                            tool, *flags = args
+                            self.assertEqual(tool, "firebase")
+                            self.assertEqual(env["GOOGLE_APPLICATION_CREDENTIALS"], os.devnull)
+                            self.assertNotIn("FIREBASE_TOKEN", env)
+                            path = Path(cwd or Path.cwd()).resolve()
+                            commands.append(tuple(flags))
+                            paths.append(path)
+                            # Model the v15.38.1 logger's scoped creation and cleanup.
+                            log = Path(env.get("FIREBASE_DEBUG_PATH", path / "firebase-debug.log"))
+                            log.write_text("synthetic native log")
+                            log.unlink()
+                            # The project selects A from the retained accounts. OAuth writes
+                            # the global default independently of that selection.
+                            in_project = any((parent / "firebase.json").is_file()
+                                             for parent in (path, *path.parents))
+                            selected = account_a if in_project else global_account
+                            if flags == ["--version"]:
+                                output = "15.38.1\n"
+                            elif tuple(flags) == listing:
+                                # Colorette treats FORCE_COLOR by presence, including "0".
+                                command = "\x1b[1mfirebase login\x1b[22m" if (
+                                    "FORCE_COLOR" in env or "NO_COLOR" not in env) else "firebase login"
+                                empty = f'⚠  No authorized accounts, run "{command}"\n'
+                                if selected == "failed":
+                                    return subprocess.CompletedProcess(args, 1, stdout=empty)
+                                output = f"Logged in as {selected}\n" if selected else empty
+                                if selected == account_b and initial == account_a:
+                                    output += f" - {account_a}\n"
+                                elif selected == account_a and global_account == account_b:
+                                    output += f" - {account_b}\n"
+                            elif flags[0] == "login":
+                                if oauth_account is None:
+                                    raise KeyboardInterrupt
+                                global_account = oauth_account
+                                output = ""
+                            elif flags[0] == "logout":
+                                global_account = None
+                                output = ""
+                            elif flags[0] == "projects:list":
+                                output = "synthetic projects"
+                            else:
+                                self.fail(f"Unexpected Firebase arguments: {flags}")
+                            return subprocess.CompletedProcess(args, 0, stdout=output)
+
+                        with patch.object(setup.subprocess, "run", side_effect=firebase):
+                            admin.native("Firebase")
+                        version = ("--version",)
+                        action_commands = [version, *expected] if action in ("configure", "repair") else expected
+                        if action == "back":
+                            self.assertEqual(commands, [version, listing])
+                            self.assertFalse(ui.shown)
+                        else:
+                            self.assertEqual(commands, [version, listing, *action_commands, version, listing])
+                            self.assertEqual(len(set(paths[2:-2])), 1)
+                        for path in paths:
+                            self.assertFalse(path.is_relative_to(project))
+                            self.assertFalse(path.exists())
+                        status = ("Sesión OAuth CLI sin confirmar" if initial == "failed" else
+                                  "Cuenta OAuth CLI guardada" if initial else "Sin cuenta OAuth CLI")
+                        self.assertIn(status, str(ui.menu.call_args_list[0].kwargs["descriptions"]))
+                        if message:
+                            self.assertIn(message, str(ui.shown))
+                        elif action == "repair":
+                            self.assertEqual(ui.shown, [("Firebase", ["Instalado"])])
+            self.assertEqual(adc.read_text(), "synthetic SDK ADC")
+            self.assertEqual(project_log.read_text(), "project evidence")
+            self.assertEqual(override_log.read_text(), "override evidence")
+
+    def test_firebase_tui_stops_before_using_a_temporary_directory_inside_project(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder).resolve()
+            (project / "firebase.json").write_text("{}")
+            temporary_directory = tempfile.TemporaryDirectory
+            paths = []
+
+            def inside_project(*, prefix, dir):
+                temporary = temporary_directory(prefix=prefix, dir=project)
+                paths.append(Path(temporary.name))
+                return temporary
+
+            ui = Mock()
+            ui.menu.side_effect = ["repair", "back"]
+            admin = tui.Administration(selector, setup, ui=ui)
+            with (patch.object(tui.tempfile, "TemporaryDirectory", side_effect=inside_project),
+                  patch.object(setup, "native_detect", return_value="Instalado"),
+                  patch.object(setup.subprocess, "run") as run,
+                  patch.object(setup, "native_setup") as configure):
+                admin.native("Firebase")
+            run.assert_not_called()
+            configure.assert_not_called()
+            ui.command_result.assert_called_once()
+            self.assertIn("Operación sin confirmar", str(ui.command_result.call_args))
+            self.assertIn("Sesión OAuth CLI sin confirmar", str(ui.menu.call_args.kwargs["descriptions"]))
+            self.assertTrue(paths)
+            self.assertFalse(any(path.exists() for path in paths))
 
     def test_native_auth_failure_is_reported_and_does_not_fabricate_verification(self):
         ui = RecordingUI()
@@ -577,18 +858,29 @@ printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
         self.assertFalse(setup.valid_git_email("invalid"))
 
 class ProductMenu(unittest.TestCase):
-    def test_installed_revision_checks_clean_origin_and_main(self):
+    def test_distribution_support_checks_head_ref_and_integration_before_loading(self):
+        root = ROOT.parent / "project-os-v3"
         sha = "a" * 40
-        def run(args):
-            cmd = args[3:]
-            values = {("rev-parse", "HEAD"): sha,
-                      ("rev-parse", "--show-toplevel"): str(ROOT),
-                      ("config", "--local", "--get", "remote.origin.url"): setup.ORIGIN,
-                      ("status", "--porcelain", "--untracked-files=normal"): "",
-                      ("symbolic-ref", "--quiet", "--short", "HEAD"): "main"}
-            return 0, values[tuple(cmd)]
-        self.assertEqual(setup.installed_revision(ROOT, run=run), sha)
-        self.assertIsNone(setup.installed_revision(ROOT, run=lambda _: (0, "invalid")))
+        values = {("rev-parse", "HEAD"): sha,
+                  ("config", "--local", "--name-only", "--list"): "remote.origin.url",
+                  ("ls-files", "--error-unmatch", "--", "tools/project_local.py"): "tools/project_local.py",
+                  ("rev-parse", "--show-toplevel"): str(root),
+                  ("show-ref", "--verify", "--hash", local.INSTALL_REF): sha,
+                  ("config", "--local", "--get-all", "remote.origin.url"): setup.ORIGIN,
+                  ("status", "--porcelain", "--untracked-files=all"): "",
+                  ("ls-files", "-v"): "H tools/project_local.py",
+                  ("rev-list", "--first-parent", local.INTEGRATED_REF): sha}
+        run = lambda args: (0, values[tuple(args[3:])])
+        with (patch.object(Path, "home", return_value=root.parent),
+              patch.object(setup, "__file__", str(root / "tools/provider_setup.py")),
+              patch.object(Path, "resolve", autospec=True, side_effect=lambda path, **kw: path),
+              patch("runpy.run_path", return_value={"managed_revision": Mock(return_value=sha)}) as load):
+            self.assertEqual(setup.installed_revision(root, run=run), sha)
+            load.assert_called_once_with(str(root / "tools/project_local.py"))
+            load.reset_mock()
+            values[("rev-parse", "HEAD")] = "b" * 40
+            self.assertIsNone(setup.installed_revision(root, run=run))
+            load.assert_not_called()
 
     def test_bootstrap_wheel_exact_integrated_ci(self):
         sha = "a" * 40
@@ -663,7 +955,77 @@ class LocalProjects(unittest.TestCase):
             self.assertIn("adapters/terminal-agent.md", instructions.read_text())
             self.assertEqual(local.git(repo, "check-ignore", ".project-os/config.json").returncode, 0)
 
+def local_admin_fixture(home):
+    kit = home / "project-os-v3"
+    kit.mkdir(mode=0o700)
+    shutil.copytree(ROOT / "local-bridge/src", kit / "local-bridge/src",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    def git(*args):
+        return subprocess.check_output(["/usr/bin/git", "-C", str(kit), *args], text=True).strip()
+    git("init", "-qb", "main")
+    (kit / ".git").chmod(0o700)
+    git("remote", "add", "origin", setup.ORIGIN)
+    git("add", ".")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    sha = git("rev-parse", "HEAD")
+    git("update-ref", local.INSTALL_REF, sha)
+    git("update-ref", local.INTEGRATED_REF, sha)
+    return kit, sha
+
+
 class ProductionAdministration(unittest.TestCase):
+    def test_bridge_preparation_uses_only_the_source_verified_at_opening(self):
+        relative = "local-bridge/src/project_os_bridge/maintenance_guard.py"
+        source = (ROOT / relative).read_text()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            helper = root / relative
+            helper.parent.mkdir(parents=True)
+            unverified = "raise AssertionError('unverified helper executed')\n"
+            helper.write_text(unverified)
+            providers, ui = Mock(), RecordingUI()
+            providers.bridge_runtime.return_value = None
+            providers.installed_revision.return_value = None
+            sha = "a" * 40
+            with (patch.object(selector, "ROOT", root),
+                  patch.object(local, "distribution_expected", return_value=True),
+                  patch.object(local, "managed_revision", return_value=sha) as revision,
+                  patch.object(local, "git_document", return_value=source) as document):
+                with self.assertRaisesRegex(ValueError, "fuente operativa"):
+                    tui.Administration(selector, providers, ui=ui)
+                helper.write_text(source)
+                admin = tui.Administration(selector, providers, ui=ui)
+                document.assert_called_with(root, sha, relative, isolated=True)
+                # An already opened TUI must never load changed checkout code.
+                helper.write_text(unverified)
+                revision.return_value = None
+                with patch("runpy.run_path", side_effect=AssertionError("late source load")):
+                    admin.prepare_bridge()
+                self.assertEqual(document.call_count, 2)
+                providers.execute.assert_not_called()
+                self.assertIn("checkout limpio", ui.shown[-1][1][0])
+
+    def test_bridge_preparation_reports_unsearchable_install_guard(self):
+        with tempfile.TemporaryDirectory() as folder:
+            providers, ui = Mock(), RecordingUI()
+            providers.bridge_runtime.return_value = None
+            admin = tui.Administration(selector, providers, ui=ui)
+            admin.root = Path(folder).resolve()
+            guard = admin.root / "local-bridge/.venv-install.guard"
+            guard.mkdir(mode=0o700, parents=True)
+            journal = guard / "active.json"
+            journal.write_bytes(b"fixture install journal")
+            guard.chmod(0o600)
+            try:
+                with patch.object(admin.local, "managed_revision") as revision:
+                    admin.prepare_bridge()
+                revision.assert_not_called()
+                providers.execute.assert_not_called()
+                self.assertIn("Estado de instalación sin confirmar", ui.shown[-1][1][0])
+            finally:
+                guard.chmod(0o700)
+            self.assertEqual(journal.read_bytes(), b"fixture install journal")
+
     def test_bridge_withdrawal_uses_local_admin_even_with_missing_or_unusable_runtime(self):
         native_service = {"linked": True, "active": "inactive", "enabled": False, "pending_job": False}
         cases = (
@@ -698,7 +1060,7 @@ class ProductionAdministration(unittest.TestCase):
                 run = Mock(side_effect=[(0, json.dumps(status_result)), (0, json.dumps(stop_result)),
                                         (1, json.dumps(failure))])
 
-                with (patch.object(setup, "reviewed_checkout", return_value=True),
+                with (patch.object(setup, "reviewed_local_admin", return_value="a" * 40),
                       patch.object(setup, "bridge_local", side_effect=lambda *args: local_admin(*args, run=run)),
                       patch.object(setup, "bridge_action") as installed_action):
                     self.assertEqual(admin.status(), {**status_result, "unavailable": True, "reason": reason})
@@ -710,15 +1072,32 @@ class ProductionAdministration(unittest.TestCase):
                     installed_action.assert_not_called()
                 status_cmd, stop_cmd, _ = [invocation.args[0] for invocation in run.call_args_list]
                 self.assertEqual(status_cmd[:4], [sys.executable, "-I", "-B", "-c"])
-                self.assertEqual(status_cmd[5:], [str(root / "local-bridge/src"), "--root", str(admin.instance),
+                self.assertEqual(status_cmd[5:], [str(root), "a" * 40, "project_os_bridge.admin", "--root", str(admin.instance),
                                                   "--local-only", "status"])
                 self.assertEqual(stop_cmd[-2:], ["service", "stop"])
+
+    def test_withdrawal_does_not_depend_on_executable_but_broken_wheel(self):
+        with tempfile.TemporaryDirectory() as folder:
+            instance = Path(folder).resolve()
+            state = instance / "state"
+            state.mkdir(mode=0o700)
+            marker = state / "allow-browser"
+            marker.touch(mode=0o600)
+            kit, sha = local_admin_fixture(instance)
+            with (patch.object(setup, "reviewed_local_admin", return_value=sha),
+                  patch.object(setup, "bridge_observer", return_value=(Path("/usr/bin/false"), {}))):
+                rc, result = setup.bridge_local(kit, instance, "disconnect")
+            self.assertEqual(rc, 0)
+            self.assertTrue(result["browser_revoked"])
+            self.assertFalse(marker.exists())
 
     def test_local_admin_status_bootstrap_runs_without_installed_bridge(self):
         with tempfile.TemporaryDirectory() as folder:
             instance = Path(folder).resolve()
             (instance / "state").mkdir(mode=0o700)
-            rc, result = setup.bridge_local(ROOT, instance, "status")
+            kit, sha = local_admin_fixture(instance)
+            with patch.object(setup, "reviewed_local_admin", return_value=sha):
+                rc, result = setup.bridge_local(kit, instance, "status")
         self.assertEqual(rc, 0)
         self.assertEqual(result, {"browser_marker": False, "maintenance_state": "idle", "service": None})
 
@@ -916,7 +1295,7 @@ class CleanInstallRegressions(unittest.TestCase):
             self.assertTrue(setup.native_verify("GitHub CLI", provider, RecordingUI(), root=ROOT, run=run))
             self.assertEqual(order[0], ("prepare", True))
 
-    def test_infisical_machine_private_native_inputs_and_child_only_environment(self):
+    def test_infisical_machine_private_inputs_use_only_configured_https_transport(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
             values = dict(zip(setup.INFISICAL_MACHINE_KEYS, ("https://eu.infisical.com",
                           "fixture-id", "fixture-secret")))
@@ -924,20 +1303,20 @@ class CleanInstallRegressions(unittest.TestCase):
             ui.menu = Mock(side_effect=["machine", "https://eu.infisical.com"])
             ui.entry = Mock(side_effect=["fixture-id", "fixture-secret"])
             before = dict(os.environ)
-            with patch.object(setup.subprocess, "run", return_value=Mock(returncode=0)) as run:
-                self.assertEqual(setup.configure_infisical(ui, ROOT, Mock()), "machine")
-            call = run.call_args
-            self.assertNotIn("fixture-secret", str(call.args))
-            self.assertEqual(call.kwargs["env"]["INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET"], "fixture-secret")
-            self.assertEqual(call.kwargs["stdout"], subprocess.DEVNULL)
-            self.assertEqual(call.kwargs["stderr"], subprocess.DEVNULL)
+            with (patch.object(setup.subprocess, "run") as run,
+                  patch.object(setup, "infisical_json", return_value={"accessToken": "fixture-access"}) as https,
+                  patch.dict(os.environ, {"PATH": folder})):
+                self.assertEqual(setup.configure_infisical(ui, ROOT, run), "machine")
+                https.assert_called_once_with("https://eu.infisical.com", "/api/v1/auth/universal-auth/login",
+                                              payload={"clientId": "fixture-id", "clientSecret": "fixture-secret"})
+                run.assert_not_called()
             self.assertEqual(dict(os.environ), before)
             self.assertEqual(setup.read_infisical_machine(), values)
             self.assertEqual(setup.infisical_machine_path().stat().st_mode & 0o777, 0o600)
             self.assertNotIn("fixture-secret", str(ui.shown))
             ui.menu = Mock(side_effect=["machine", "https://app.infisical.com"])
             ui.entry = Mock(side_effect=["other", "other-secret"])
-            with patch.object(setup, "infisical_machine_login", return_value=False):
+            with patch.object(setup, "infisical_json", return_value={}):
                 self.assertIsNone(setup.configure_infisical(ui, ROOT, Mock()))
             self.assertEqual(setup.read_infisical_machine(), values)
             ui.menu = Mock(return_value="machine")
@@ -976,14 +1355,17 @@ class CleanInstallRegressions(unittest.TestCase):
     @unittest.skipIf(os.getuid() == 0, "Native operator required")
     def test_host_and_network_diagnostics_without_instance_or_wheel(self):
         with tempfile.TemporaryDirectory() as folder:
-            missing = Path(folder) / "absent"
-            for section in ("host", "runtime", "service", "network"):
-                result = setup.bridge_local_diagnostics(ROOT, missing, section)
-                self.assertEqual(result["scope"], "local")
-                self.assertEqual(result["status"], "observed", section)
-            jobs = setup.bridge_local_diagnostics(ROOT, missing, "jobs")
-            self.assertEqual(jobs["reason"], "reviewed_runtime_required")
-            self.assertFalse(missing.exists())
+            home = Path(folder).resolve()
+            kit, sha = local_admin_fixture(home)
+            missing = home / "absent"
+            with patch.object(setup, "reviewed_local_admin", return_value=sha):
+                for section in ("host", "runtime", "service", "network"):
+                    result = setup.bridge_local_diagnostics(kit, missing, section)
+                    self.assertEqual(result["scope"], "local")
+                    self.assertEqual(result["status"], "observed", section)
+                jobs = setup.bridge_local_diagnostics(kit, missing, "jobs")
+                self.assertEqual(jobs["reason"], "reviewed_runtime_required")
+                self.assertFalse(missing.exists())
 
 
     def test_github_configure_repairs_without_permission_instruction_or_extra_confirmation(self):
@@ -1023,7 +1405,7 @@ class CleanInstallRegressions(unittest.TestCase):
             ui = RecordingUI()
             ui.menu = Mock(side_effect=["machine", "https://eu.infisical.com"])
             ui.entry = Mock(side_effect=["fixture-id", "fixture-secret"])
-            with patch.object(setup, "infisical_machine_login", return_value=True), \
+            with patch.object(setup, "infisical_access", return_value=("https://eu.infisical.com", "fixture-access")), \
                     patch.object(setup, "infisical_user_verified", return_value=True):
                 self.assertTrue(setup.native_setup("Infisical", setup.NATIVE["Infisical"],
                     ui, root=ROOT, run=lambda _: (0, ""), which=lambda _: "/usr/bin/infisical",
@@ -1037,12 +1419,15 @@ class CleanInstallRegressions(unittest.TestCase):
             path.touch(mode=0o600)
             path.write_text("malformed\n")
             ui = RecordingUI()
-            with patch.object(setup, "infisical_user_verified", return_value=True):
+            ui.menu = Mock(side_effect=["machine", "user"])
+            with patch.object(setup, "infisical_user_status", return_value="verified") as user:
+                self.assertFalse(setup.native_verify("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT))
+                user.assert_not_called()
                 self.assertTrue(setup.native_verify("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT))
-            self.assertIn("configuración local no verificable", str(ui.shown))
+            self.assertIn("Autenticación sin confirmar", str(ui.shown))
             ui.menu = Mock(side_effect=["machine", "https://eu.infisical.com"])
             ui.entry = Mock(side_effect=["fixture-id", "fixture-secret"])
-            with patch.object(setup, "infisical_machine_login", return_value=True):
+            with patch.object(setup, "infisical_access", return_value=("https://eu.infisical.com", "fixture-access")):
                 self.assertEqual(setup.configure_infisical(ui, ROOT, Mock(), reuse=True), "machine")
             self.assertEqual(setup.read_infisical_machine()["INFISICAL_DOMAIN"], "https://eu.infisical.com")
             path.chmod(0o644)
@@ -1062,7 +1447,7 @@ class CleanInstallRegressions(unittest.TestCase):
 class ContextualBridgeMenu(unittest.TestCase):
     def state(self, **overrides):
         return {"prepared": True, "browser_enabled": True, "browser_marker": True,
-                "service": {"active": "active", "pending_job": False},
+                "revision": "a" * 40, "service": {"active": "active", "pending_job": False},
                 "maintenance_enabled": True, "maintenance_state": "idle", **overrides}
 
     def admin(self, choices, *, consent=True):
@@ -1075,7 +1460,195 @@ class ContextualBridgeMenu(unittest.TestCase):
         with patch.object(admin, "status", return_value=self.state()):
             admin.bridge()
         self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
-                         ["Configurar", "Verificar", "Reconectar", "Desconectar", "Opciones avanzadas", "Volver"])
+                         ["Configurar", "Verificar", "Reconectar", "Desconectar", "Opciones avanzadas", "Actualizar estado", "Volver"])
+
+    def test_bridge_configure_retries_initial_journal_with_partial_runtime(self):
+        admin, ui = self.admin(["configure", "back"])
+        with tempfile.TemporaryDirectory() as folder:
+            admin.root = Path(folder)
+            admin.instance = admin.root / "instance"
+            bridge = admin.root / "local-bridge"
+            (bridge / ".venv").mkdir(parents=True)
+            guard = bridge / ".venv-install.guard"
+            guard.mkdir(mode=0o700)
+            (guard / "active.json").touch(mode=0o600)
+            sha, wheel = "a" * 40, "b" * 64
+            with (patch.object(admin, "status", return_value={}),
+                  patch.object(admin, "python", return_value=None),
+                  patch.object(ui, "confirm", return_value=True) as consent,
+                  patch.object(admin.local, "managed_revision", return_value=sha),
+                  patch.object(admin.local, "approved_bootstrap", return_value=wheel),
+                  patch.object(setup, "installed_revision", return_value=sha),
+                  patch.object(setup, "execute", return_value=1) as execute):
+                admin.bridge()
+            consent.assert_called_once_with("Reintentar alta del runtime", ["Revisión " + sha])
+            execute.assert_called_once_with(["/bin/bash", str(bridge / "scripts/install.sh"), sha, wheel])
+
+    def test_update_reconciles_lost_reply_and_uses_real_state_on_restart(self):
+        admin, ui = self.admin([])
+        predecessor, ident = "a" * 64, "b" * 64
+        previous = {"state": "BLOCKED", "id": predecessor}
+        offered = {"state": "available", "after": predecessor, "request_id": ident,
+                   "expected_sha": "1" * 40, "target_sha": "2" * 40, "wheel_sha256": "3" * 64, "ci_run_id": 123}
+        pending = {"state": "ACCEPTED", "id": ident}
+        with (patch.object(admin, "status", return_value=self.state()),
+              patch.object(admin, "python", return_value="/fixture/venv/bin/python"),
+              patch.object(setup, "bridge_local", side_effect=[
+                  (0, previous), (0, offered), (1, {}), (0, pending), (0, pending)]) as command):
+            self.assertFalse(admin.update())
+            self.assertFalse(admin.update())
+        calls = [call.args[2:] for call in command.call_args_list]
+        self.assertEqual(calls, [("update-status",), ("update-info",),
+                                ("update-apply", "1" * 40, "2" * 40, "3" * 64, "123", predecessor),
+                                ("update-status", "--id", ident), ("update-status",)])
+        self.assertIn("ACCEPTED", str(ui.shown))
+        self.assertNotIn("SUCCEEDED", str(ui.shown))
+        recovered = {"state": "LOCAL_RECOVERY_REQUIRED", "id": predecessor, "archived": True,
+                     "recovery": {"state": "LOCAL_READY"}}
+        succeeded = {"state": "SUCCEEDED", "id": ident}
+        admin, ui = self.admin([])
+        with (patch.object(admin, "status", return_value=self.state()),
+              patch.object(admin, "python", return_value="/fixture/venv/bin/python"),
+              patch.object(ui, "confirm", wraps=ui.confirm) as confirm,
+              patch.object(setup, "bridge_local", side_effect=[(0, recovered), (0, offered), (0, succeeded)])):
+            self.assertTrue(admin.update())
+        self.assertIn("Recuperación local anterior confirmada.", confirm.call_args.args[1])
+
+    def test_update_distinguishes_exact_lookup_absence_uncertainty_and_occupation(self):
+        ident = "b" * 64
+        offered = {"state": "available", "after": "none", "request_id": ident,
+                   "expected_sha": "1" * 40, "target_sha": "2" * 40, "wheel_sha256": "3" * 64, "ci_run_id": 123}
+        for applied, lookup, message in (
+                ((1, {}), (0, {"state": "NOT_FOUND"}), "Solicitud no registrada"),
+                ((1, {}), (1, {}), "Resultado sin confirmar"),
+                ((1, {}), (0, {"state": "NOT_FOUND", "id": "a" * 64}), "Resultado sin confirmar"),
+                ((0, {"state": "BUSY", "id": "a" * 64}), (0, {"state": "NOT_FOUND"}), "Solicitud no registrada"),
+                ((0, {"state": "BUSY", "id": ident}), None, "unidad de mantenimiento sigue ocupada")):
+            with self.subTest(applied=applied, lookup=lookup):
+                admin, ui = self.admin([])
+                responses = [(0, {"state": "NOT_FOUND"}), (0, offered), applied]
+                if lookup is not None:
+                    responses.append(lookup)
+                with (patch.object(admin, "status", return_value=self.state()),
+                      patch.object(admin, "python", return_value="/fixture/venv/bin/python"),
+                      patch.object(setup, "bridge_local", side_effect=responses) as native):
+                    self.assertFalse(admin.update())
+                self.assertIn(message, str(ui.shown))
+                if lookup is not None:
+                    self.assertNotIn("sigue ocupada", str(ui.shown))
+                    self.assertEqual(native.call_args.args[2:], ("update-status", "--id", ident))
+                self.assertEqual(native.call_count, len(responses))
+
+    def test_update_can_reconcile_without_requesting_another_update(self):
+        ident = "b" * 64
+        diagnostic = {"step": "installer_regressions", "code": "COMMAND_FAILED", "exit_code": 49}
+        confirmation = {"state": "LOCAL_RECOVERY_REQUIRED", "id": ident, "archived": False,
+                        "outcome_confirmed": True}
+        recovery = {"state": "LOCAL_READY", "diagnostic": None}
+        for state, evidence, result in (
+                ("ACCEPTED", {}, {"state": "BLOCKED", "id": ident, "archived": False}),
+                ("RUNNING", {}, {"state": "BLOCKED", "id": ident, "archived": False}),
+                ("RUNNING", {}, None),
+                ("BLOCKED", {"archive_pending": True}, {"state": "BLOCKED", "id": ident, "archived": True}),
+                ("LOCAL_RECOVERY_REQUIRED", {"outcome_pending": True},
+                 {**confirmation, "diagnostic": diagnostic}),
+                ("LOCAL_RECOVERY_REQUIRED", {"diagnostic": diagnostic}, {**confirmation, "diagnostic": diagnostic}),
+                ("LOCAL_RECOVERY_REQUIRED", {"diagnostic": diagnostic}, confirmation),
+                ("LOCAL_RECOVERY_REQUIRED", {"diagnostic": diagnostic}, None),
+                ("LOCAL_RECOVERY_REQUIRED", {"recovery": recovery},
+                 {"state": "LOCAL_RECOVERY_REQUIRED", "id": ident, "archived": True,
+                  "diagnostic": diagnostic, "recovery": recovery})):
+            for consent in (True, False):
+                with self.subTest(state=state, consent=consent, result=result):
+                    admin, ui = self.admin([], consent=consent)
+                    pending = {"state": state, "id": ident, "archived": False, **evidence}
+                    reply = (0, result) if result is not None else (1, {})
+                    with (patch.object(admin, "status", return_value=self.state()),
+                          patch.object(admin, "python", return_value="/fixture/venv/bin/python"),
+                          patch.object(setup, "bridge_local", side_effect=[(0, pending), reply]) as native):
+                        self.assertFalse(admin.update())
+                    calls = [("update-status",)]
+                    if consent:
+                        calls.append(("update-reconcile", ident))
+                        if result is None or result == confirmation:
+                            self.assertIn("sigue sin confirmar para " + ident, str(ui.shown))
+                            self.assertNotIn("Resultado y diagnóstico confirmados", str(ui.shown))
+                        elif result.get("outcome_confirmed"):
+                            self.assertIn("Resultado y diagnóstico confirmados. La recuperación local sigue pendiente.",
+                                          str(ui.shown))
+                        elif result.get("recovery") == recovery:
+                            self.assertIn("Recuperación local verificada y archivada.", str(ui.shown))
+                            self.assertNotIn("La recuperación local sigue pendiente", str(ui.shown))
+                    self.assertEqual([call.args[2:] for call in native.call_args_list], calls)
+
+    def test_reconciliation_consent_covers_local_ready_arriving_during_dialog(self):
+        ident = "b" * 64
+        previous = {"state": "LOCAL_RECOVERY_REQUIRED", "id": ident, "archived": False,
+                    "diagnostic": {"step": "installer_regressions", "code": "COMMAND_FAILED", "exit_code": 49}}
+        for consent in (True, False):
+            with self.subTest(consent=consent):
+                admin, ui = self.admin([])
+                recovery = {}
+
+                def confirm(title, lines):
+                    self.assertEqual(title, "Reconciliar solicitud local")
+                    self.assertIn(ident, lines[0])
+                    description = " ".join(lines)
+                    self.assertIn("Confirmar el resultado y su diagnóstico", description)
+                    self.assertIn("LOCAL_READY y supera las verificaciones locales", description)
+                    self.assertIn("archivo de la recuperación y levantar la barrera de mantenimiento", description)
+                    recovery.update(state="LOCAL_READY", diagnostic=None)
+                    return consent
+
+                def native(_root, _instance, *args, python):
+                    if args == ("update-status",):
+                        self.assertFalse(recovery)
+                        return 0, previous
+                    self.assertEqual(args, ("update-reconcile", ident))
+                    self.assertEqual(recovery["state"], "LOCAL_READY")
+                    return 0, {**previous, "archived": True, "recovery": recovery}
+
+                with (patch.object(admin, "status", return_value=self.state()),
+                      patch.object(admin, "python", return_value="/fixture/venv/bin/python"),
+                      patch.object(ui, "confirm", side_effect=confirm) as dialog,
+                      patch.object(setup, "bridge_local", side_effect=native) as command):
+                    self.assertFalse(admin.update())
+                dialog.assert_called_once()
+                self.assertEqual(command.call_count, 2 if consent else 1)
+                if consent:
+                    self.assertIn("Recuperación local verificada y archivada.", ui.shown[0][1])
+                else:
+                    self.assertEqual(ui.shown, [])
+
+    def test_drive_disconnect_tui_reports_native_confirmation_only_after_success(self):
+        admin, ui = self.admin(["disconnect", "disconnect", "disconnect", "disconnect", "back"])
+        ui.command_result = ui.show
+        python = "/fixture/venv/bin/python"
+        with (patch.object(admin, "python", return_value=python),
+              patch.object(setup, "probe", side_effect=[(0, '{"configured":true}'),
+                                                       *[(0, '{"configured":false}')] * 4]),
+              patch.object(setup, "execute", side_effect=[1, 1, 4, 0]) as execute):
+            admin.api_provider("Google Drive")
+        self.assertEqual([call.args[0] for call in execute.call_args_list],
+                         [[python, "-I", "-m", "project_os_bridge.drive_setup", "disconnect"]] * 4)
+        self.assertEqual([lines[0] for _, lines in ui.shown], [
+            "Operación sin confirmar. Revisa el resultado nativo.",
+            "Operación sin confirmar. Revisa el resultado nativo.",
+            "Operación Drive en curso. No se confirmó el cambio de sesión.",
+            "Operación confirmada.",
+        ])
+
+    def test_update_shows_recovery_without_confirmable_outcome(self):
+        admin, ui = self.admin([])
+        previous = {"state": "LOCAL_RECOVERY_REQUIRED", "id": "b" * 64, "archived": False}
+        with (patch.object(admin, "status", return_value=self.state()),
+              patch.object(admin, "python", return_value="/fixture/venv/bin/python"),
+              patch.object(ui, "confirm") as confirm,
+              patch.object(setup, "bridge_local", return_value=(0, previous)) as native):
+            self.assertFalse(admin.update())
+        confirm.assert_not_called()
+        self.assertEqual([call.args[2:] for call in native.call_args_list], [("update-status",)])
+        self.assertIn("LOCAL_RECOVERY_REQUIRED", str(ui.shown))
 
     def test_disconnect_stops_service_and_never_reauthorizes(self):
         admin, ui = self.admin(["disconnect", "back"])
@@ -1092,44 +1665,81 @@ class ContextualBridgeMenu(unittest.TestCase):
                 patch.object(admin, "action", return_value=True) as action:
             admin.bridge()
         self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
-                         ["Verificar", "Desconectar", "Volver"])
+                         ["Verificar", "Desconectar", "Actualizar estado", "Volver"])
         action.assert_called_once_with("service", "stop")
 
-    def test_reconnect_stops_before_connect_and_reuses_preparation(self):
+    def test_reconnect_calls_the_single_serialized_native_action(self):
         admin, _ = self.admin(["reconnect", "back"])
         with patch.object(admin, "status", return_value=self.state()), \
                 patch.object(admin, "action", return_value=True) as action, \
                 patch.object(admin, "prepare_bridge") as prepare:
             admin.bridge()
-        self.assertEqual([c.args for c in action.call_args_list], [("service", "stop"), ("connect",)])
+        action.assert_called_once_with("reconnect", "a" * 40)
         prepare.assert_not_called()
 
-    def test_reconnect_inactive_unlinked_service_uses_native_connect(self):
+    def test_reconnect_inactive_unlinked_service_uses_native_reconnect(self):
         admin, _ = self.admin([])
         status = self.state(browser_enabled=False, browser_marker=False,
                             service={"active": "inactive", "pending_job": False, "linked": False})
         with patch.object(admin, "status", return_value=status), \
                 patch.object(admin, "action", return_value=True) as action:
             self.assertTrue(admin.reconnect_bridge())
-        action.assert_called_once_with("connect")
+        action.assert_called_once_with("reconnect", "a" * 40)
 
     def test_reconnect_never_continues_after_unconfirmed_stop(self):
         admin, _ = self.admin([])
         with patch.object(admin, "status", return_value=self.state()), \
                 patch.object(admin, "action", return_value=False) as action:
             self.assertFalse(admin.reconnect_bridge())
-        action.assert_called_once_with("service", "stop")
+        action.assert_called_once_with("reconnect", "a" * 40)
+
+    def test_update_without_bridge_requires_integrated_ci_before_consent(self):
+        admin, ui = self.admin([])
+        ui.confirm = Mock(return_value=True)
+        current, target = "a" * 40, "b" * 40
+        with (patch.object(admin, "status", return_value={}),
+              patch.object(tui.os.path, "lexists", return_value=False),
+              patch.object(admin.local, "canonical_main", return_value=target),
+              patch.object(admin.local, "managed_revision", return_value=current),
+              patch.object(setup, "installed_revision", return_value=current),
+              patch.object(admin.local, "approved_bootstrap", return_value="c" * 64) as verify,
+              patch.object(setup, "execute", return_value=0) as execute):
+            self.assertTrue(admin.update())
+            execute.assert_called_once_with(["/bin/sh", str(admin.root / "install.sh"), target])
+            self.assertIn("CI integrado y wheel verificados.", ui.confirm.call_args.args[1])
+            verify.side_effect = admin.local.ProjectError("CI sin verificar")
+            execute.reset_mock()
+            self.assertFalse(admin.update())
+            execute.assert_not_called()
 
     def test_reconnect_rechecks_pending_and_maintenance_after_consent(self):
         for status in (self.state(maintenance_state="RUNNING"),
                        self.state(service={"active": "activating", "pending_job": True}),
+                       self.state(active_jobs=1), self.state(unconfirmed_process_trees=1),
+                       self.state(jobs_unverified=True), self.state(revision="b" * 40),
                        {"unavailable": True}):
             with self.subTest(status=status):
                 admin, _ = self.admin([])
-                with patch.object(admin, "status", return_value=status), \
+                with patch.object(admin, "status", side_effect=[self.state(), status]), \
                         patch.object(admin, "action") as action:
                     self.assertFalse(admin.reconnect_bridge())
                 action.assert_not_called()
+
+    def test_refresh_keeps_authenticated_status_separate_from_mutation_eligibility(self):
+        admin, ui = self.admin(["refresh", "back"])
+        initial = self.state(browser_connection="2026-12-09T12:00:00+00:00")
+        later = self.state(browser_connection=None)
+        with (patch.object(tui.os.path, "lexists", return_value=True),
+              patch.object(setup, "bridge_observer", return_value=(Path("/fixture/python"), "a" * 40)),
+              patch.object(setup, "bridge_query", side_effect=[initial, later]),
+              patch.object(admin, "python", side_effect=[None, Path("/fixture/python")])):
+            admin.bridge()
+        old, new = ui.menu.call_args_list
+        self.assertIn("Conexión Browser comprobada", " ".join(old.kwargs["descriptions"]))
+        self.assertIn("guardas", " ".join(old.kwargs["descriptions"]))
+        self.assertNotIn("reconnect", dict(old.args[1]))
+        self.assertIn("conexión aún no comprobada", " ".join(new.kwargs["descriptions"]))
+        self.assertIn("reconnect", dict(new.args[1]))
 
     def test_cancel_disconnect_and_reconnect_have_no_effect(self):
         admin, _ = self.admin(["disconnect", "reconnect", "back"], consent=False)
@@ -1152,7 +1762,7 @@ class ContextualBridgeMenu(unittest.TestCase):
         with patch.object(admin, "status", return_value={}), \
                 patch.object(admin, "prepare_bridge") as prepare:
             admin.bridge()
-        self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]], ["Configurar", "Verificar", "Volver"])
+        self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]], ["Configurar", "Verificar", "Actualizar estado", "Volver"])
         prepare.assert_called_once()
 
 
@@ -1415,3 +2025,237 @@ class ToolchainNavigation(unittest.TestCase):
                            {"service": {"active": "active", "pending_job": False}}):
                 with patch.object(admin, "status", return_value={**state, **change}):
                     self.assertFalse(admin.toolchains_quiescent())
+
+
+class IntegrationDiscovery(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(Path, "home", return_value=self.home))
+        self.values = dict(zip(setup.INFISICAL_MACHINE_KEYS,
+                               ("https://eu.infisical.com", "fixture-id", "fixture-secret")))
+
+    def test_catalog_and_configuration_are_metadata_only(self):
+        def collect():
+            with (patch.object(setup, "probe", side_effect=AssertionError("native probe")),
+                  patch.object(setup, "read_infisical_machine", side_effect=AssertionError("private file read")),
+                  patch.object(setup, "infisical_json", side_effect=AssertionError("network")),
+                  patch.object(setup, "execute", side_effect=AssertionError("interactive CLI"))):
+                return setup.integration_inventory(self.home / "project-os-v3",
+                    which=lambda tool: "/fixture/private/location" if tool in {"git", "infisical", "node"} else None)
+
+        empty = collect()
+        self.assertEqual(set(empty["integrations"]), set(setup.INTEGRATIONS))
+        self.assertEqual(set(empty["toolchains"]), set(setup.build_toolchains().TOOLS))
+        self.assertEqual(empty["integrations"]["Git y GitHub"]["tools"], {"git": True, "gh": False})
+        self.assertFalse(empty["integrations"]["ADB"]["tools"]["adb"])
+        self.assertEqual(empty["toolchains"]["node"]["authentication"], "not_applicable")
+        absent = empty["integrations"]["Infisical"]["authentication"]
+        self.assertEqual([method["state"] for method in absent], ["not_configured", "not_configured"])
+        write_netlify_fixture({"project_id": "fixture-resource-id", "environment": "prod"})
+        partial = collect()
+        self.assertEqual(partial["integrations"]["Netlify"]["authentication"][1]["configuration"], "partial")
+        setup.save_infisical_machine(self.values)
+        user = self.home / ".infisical/infisical-config.json"
+        user.parent.mkdir(mode=0o700)
+        user.touch(mode=0o600)
+        user.write_text("fixture-user@example.invalid")
+        result = collect()
+        methods = result["integrations"]["Infisical"]["authentication"]
+        self.assertEqual([method["configuration"] for method in methods], ["configured", "unknown"])
+        self.assertEqual([method["state"] for method in methods], ["not_assessed", "not_assessed"])
+        serialized = json.dumps(result)
+        for private in ("fixture-id", "fixture-secret", "eu.infisical.com",
+                        "fixture-resource-id", "fixture-user", "/fixture/private/location"):
+            self.assertNotIn(private, serialized)
+
+    def test_selective_machine_verification_and_no_user_fallback(self):
+        setup.save_infisical_machine(self.values)
+        for response, status in (({"accessToken": "fixture-ephemeral-token"}, "verified"),
+                                 (ValueError("INFISICAL_HTTP_403"), "denied"),
+                                 (TimeoutError("fixture-secret"), "unconfirmed")):
+            with self.subTest(status=status), contextlib.redirect_stdout(io.StringIO()) as stdout:
+                kwargs = {"side_effect": response} if isinstance(response, Exception) else {"return_value": response}
+                with (patch.object(setup, "infisical_json", **kwargs) as native,
+                      patch.object(setup, "probe") as user):
+                    self.assertEqual(setup.infisical_command(["--verify", "machine"]), int(status != "verified"))
+                    native.assert_called_once()
+                    user.assert_not_called()
+                data = json.loads(stdout.getvalue())
+                self.assertEqual(data["state"], status)
+                self.assertNotIn("fixture-", stdout.getvalue())
+
+        with (contextlib.redirect_stdout(io.StringIO()) as stdout,
+              patch.object(setup, "infisical_json") as machine,
+              patch.object(setup, "probe", return_value=(0, json.dumps({"sessions": [
+                  {"principalType": "user", "status": "authenticated", "verification": {"state": "verified"},
+                   "identity": "private-user@example.invalid"}]}))) as user):
+            self.assertEqual(setup.infisical_command(["--verify", "user"]), 0)
+            self.assertEqual(json.loads(stdout.getvalue())["state"], "verified")
+            self.assertNotIn("private-user", stdout.getvalue())
+            machine.assert_not_called()
+            user.assert_called_once()
+
+    def test_native_machine_process_does_not_expose_token_or_fall_back(self):
+        setup.save_infisical_machine(self.values)
+        output = self.home / "result"
+        exe = self.home / "infisical"
+        exe.write_text(
+            "#!/usr/bin/python3\nimport os, json, sys\n"
+            "assert os.environ['INFISICAL_TOKEN'] == 'fixture-ephemeral-token'\n"
+            "assert 'fixture-ephemeral-token' not in ' '.join(sys.argv)\n"
+            "assert os.environ['INFISICAL_DOMAIN'] == 'https://eu.infisical.com'\n"
+            "assert sys.argv[1:4] == ['export','--format','json']\n"
+            "assert sys.argv[sys.argv.index('--domain') + 1] == 'https://eu.infisical.com'\n"
+            "assert 'INFISICAL_PROFILE' not in os.environ and 'LD_AUDIT' not in os.environ\n"
+            "assert sys.argv[sys.argv.index('--projectId') + 1] == 'fixture-project'\n"
+            "assert sys.argv[sys.argv.index('--env') + 1] == 'fixture'\n"
+            "assert sys.argv[sys.argv.index('--path') + 1] == '/'\n"
+            "print(json.dumps([{'key':'SYNTHETIC_VALUE','value':'fixture-secret-value','secretValueHidden':False}]))\n")
+        exe.chmod(0o700)
+        child = ("import os, pathlib; assert not any(k.startswith('INFISICAL_') for k in os.environ); "
+                 "assert all(k not in os.environ for k in ('LD_AUDIT','LD_PRELOAD','GLIBC_TUNABLES',"
+                 "'BASH_ENV','ENV','PYTHONPATH','PYTHONHOME','NODE_OPTIONS','BASH_FUNC_fixture%%')); "
+                 "assert os.environ['PATH'] == '/fixture/programs:/usr/bin:/bin'; "
+                 "assert os.environ['SYNTHETIC_VALUE']=='fixture-secret-value'; "
+                 f"pathlib.Path({str(output)!r}).write_text('ran')")
+        args = ["--machine", "run", "--projectId", "fixture-project", "--env", "fixture", "--",
+                "/usr/bin/python3", "-I", "-B", "-c", child]
+        with (patch.dict(os.environ, {"INFISICAL_TOKEN": "other-token", "INFISICAL_DOMAIN": "https://wrong.invalid",
+                                      "INFISICAL_PROFILE": "other-user", "BASH_ENV": "/fixture/no-shell-start",
+                                      "ENV": "/fixture/no-shell-start", "PYTHONPATH": "/fixture/no-python",
+                                      "PYTHONHOME": "/fixture/no-python-home", "NODE_OPTIONS": "fixture",
+                                      "LD_AUDIT": "fixture", "LD_PRELOAD": "fixture",
+                                      "GLIBC_TUNABLES": "fixture", "BASH_FUNC_fixture%%": "fixture",
+                                      "PATH": "/fixture/programs:/usr/bin:/bin"}),
+              patch.object(setup, "credential_cli", return_value=(str(exe), "/usr/bin:/bin")),
+              patch.object(setup, "infisical_json", return_value={"accessToken": "fixture-ephemeral-token"}),
+              contextlib.redirect_stdout(io.StringIO()) as stdout):
+            self.assertEqual(setup.infisical_command(args), 0)
+            self.assertEqual(output.read_text(), "ran")
+            self.assertNotIn("fixture-ephemeral-token", stdout.getvalue())
+            self.assertNotIn("fixture-secret-value", stdout.getvalue())
+            self.assertEqual(os.environ["INFISICAL_TOKEN"], "other-token")
+
+        output.unlink()
+        with (patch.object(setup, "credential_cli", return_value=(str(exe), "/usr/bin:/bin")),
+              patch.object(setup, "infisical_json", side_effect=ValueError("private-error-sentinel")),
+              patch.object(setup, "infisical_user_verified", return_value=True) as user,
+              contextlib.redirect_stderr(io.StringIO()) as stderr):
+            self.assertEqual(setup.infisical_command(args), 1)
+            self.assertEqual(setup.infisical_command([*args[:2], "--domain", "https://wrong.invalid", *args[2:]]), 2)
+            self.assertFalse(output.exists())
+            self.assertNotIn("private-error-sentinel", stderr.getvalue())
+            user.assert_not_called()
+
+        # A non-Git workspace is not a trusted native installation either.
+        workspace = self.home / "workspace"
+        workspace.mkdir()
+        candidate = workspace / "infisical"
+        candidate.hardlink_to(exe)
+        with (patch.object(setup.shutil, "which", return_value=str(candidate)),
+              patch.object(setup, "infisical_json") as machine, contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(setup.infisical_command(args), 1)
+            machine.assert_not_called()
+
+        # No secret that could change the target's startup environment or
+        # auth identity is accepted; the CLI's output remains private.
+        for key in ("INFISICAL_TOKEN", "LD_AUDIT", "LD_PRELOAD", "GLIBC_TUNABLES",
+                    "PATH", "BASH_ENV", "PYTHONPATH", "NODE_OPTIONS", "XDG_RUNTIME_DIR"):
+            exe.write_text("#!/usr/bin/python3\nimport json\nprint(json.dumps([" +
+                           repr({"key": key, "value": "fixture-secret-value", "secretValueHidden": False}) + "]))\n")
+            with (patch.object(setup, "credential_cli", return_value=(str(exe), "/usr/bin:/bin")),
+                  patch.object(setup, "infisical_json", return_value={"accessToken": "fixture-ephemeral-token"}),
+                  contextlib.redirect_stderr(io.StringIO()) as stderr):
+                self.assertEqual(setup.infisical_command(args), 1)
+                self.assertFalse(output.exists())
+                self.assertNotIn("fixture-secret-value", stderr.getvalue())
+
+    def test_native_export_is_bounded_during_capture(self):
+        argv = [sys.executable, "-I", "-B", "-c",
+                "import sys; sys.stdout.buffer.write(b'x' * 65536)"]
+        with self.assertRaises(ValueError):
+            setup.bounded_export(argv, env={}, cwd=self.home, limit=1024)
+        self.assertEqual(setup.bounded_export(
+            [sys.executable, "-I", "-B", "-c", "print('ok')"],
+            env={}, cwd=self.home, limit=3), b"ok\n")
+
+    def test_selective_verification_preserves_evidence_and_local_state(self):
+        for code, output, expected in (
+                (0, 'No authorized accounts, run "firebase login"', "not_authenticated"),
+                (1, "", "unconfirmed")):
+            with (patch.object(setup, "probe", return_value=(code, output)),
+                  contextlib.redirect_stdout(io.StringIO()) as out):
+                self.assertEqual(setup.integration_verify(ROOT, "Firebase"), 1)
+            self.assertEqual(json.loads(out.getvalue())["state"], expected)
+        for service in (None, {"active": "active", "linked": True, "enabled": False, "pending_job": False},
+                        {"active": "inactive", "linked": True, "enabled": False, "pending_job": False}):
+            with (patch.object(setup, "bridge_local", return_value=(0, {
+                    "browser_marker": False, "maintenance_state": "idle", "service": service,
+                    "private": "never exported"})), contextlib.redirect_stdout(io.StringIO()) as out):
+                self.assertEqual(setup.integration_verify(ROOT, "Local Bridge"), int(service is None))
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["service"], service)
+            self.assertEqual(result["state"], "observed" if service else "unconfirmed")
+            self.assertNotIn("private", result)
+
+    def test_user_status_distinguishes_absence_denial_and_unreachable(self):
+        for code, sessions, expected in (
+                (0, [], "not_authenticated"),
+                (1, [], "not_authenticated"),
+                (1, [{"principalType": "user", "status": "rejected",
+                      "verification": {"state": "rejected"}}], "denied"),
+                (1, [{"principalType": "user", "status": "authenticated",
+                      "verification": {"state": "unreachable"}}], "unconfirmed"),
+                (1, [{"principalType": "user", "status": "expired",
+                      "verification": {"state": "skipped"}}], "not_authenticated")):
+            with self.subTest(expected=expected), contextlib.redirect_stdout(io.StringIO()) as out:
+                with patch.object(setup, "probe", return_value=(code, json.dumps({"sessions": sessions}))):
+                    self.assertEqual(setup.infisical_command(["--verify", "user"]), 1)
+                self.assertEqual(json.loads(out.getvalue())["state"], expected)
+
+    def test_selective_native_routes_use_existing_identity_guards(self):
+        cases = (
+            ("Netlify", {"NETLIFY_AUTH_TOKEN": "sentinel"}, {"NETLIFY_USE_LEGACY_AUTH_STORAGE": "1"},
+             (0, '{"id":"private-account"}')),
+            ("AWS CLI v2", {"AWS_ACCESS_KEY_ID": "sentinel"}, {"AWS_PROFILE": "default"},
+             (0, '{"Arn":"arn:aws:iam::123456789012:user/private-account"}')),
+            ("OCI CLI", {"OCI_CLI_AUTH": "sentinel"}, {"OCI_CLI_AUTH": "api_key", "OCI_CLI_PROFILE": "DEFAULT"},
+             (0, '{"data":"private-account"}')),
+        )
+        for name, overrides, required, response in cases:
+            with self.subTest(name=name), contextlib.redirect_stdout(io.StringIO()) as out:
+                calls = []
+                def fake_probe(args, **kwargs):
+                    env = setup.native_environment(args)
+                    calls.append((args, kwargs, env))
+                    for key, value in required.items():
+                        self.assertEqual(env[key], value)
+                    for key in overrides.keys() - required.keys():
+                        self.assertNotIn(key, env)
+                    return response
+                with (patch.dict(os.environ, overrides), patch.object(setup, "probe", side_effect=fake_probe),
+                      patch.object(setup, "read_native_ini", return_value=
+                                   setup.parse_native_ini(b"[DEFAULT]\nregion = fixture\n"))):
+                    self.assertEqual(setup.integration_verify(ROOT, name), 0)
+                if name == "OCI CLI":
+                    args, options, _ = calls[0]
+                    self.assertEqual(args[:6], ["oci", "os", "ns", "get", "--config-file",
+                                                str(Path.home() / ".oci/config")])
+                    self.assertTrue(options["detach"])
+                else:
+                    self.assertEqual(calls[0][0], list(setup.NATIVE[name]["verify"]))
+                self.assertNotIn("private-account", out.getvalue())
+                self.assertEqual(json.loads(out.getvalue())["state"], "verified")
+        with (patch.object(setup, "bridge_runtime", return_value=Path("/fixture/python")),
+              patch.object(setup, "probe", return_value=(0, "private-account")) as probe,
+              contextlib.redirect_stdout(io.StringIO()) as out):
+            self.assertEqual(setup.integration_verify(ROOT, "Google Drive"), 0)
+            self.assertEqual(probe.call_args.args[0][-3:], ["-m", "project_os_bridge.drive_setup", "verify"])
+            self.assertNotIn("private-account", out.getvalue())
+        for token, state in (("", "unconfirmed"), ("private-token", "token_available")):
+            with (patch.object(setup, "probe", side_effect=[(0, "private@example.invalid"), (0, '{"auth":{}}'), (0, token)]),
+                  contextlib.redirect_stdout(io.StringIO()) as out):
+                self.assertEqual(setup.integration_verify(ROOT, "Google Cloud CLI"), int(not token))
+                self.assertEqual(json.loads(out.getvalue())["state"], state)
+                self.assertEqual(json.loads(out.getvalue())["scope"], "cli_account_token_only")
+                self.assertNotIn("private-", out.getvalue())

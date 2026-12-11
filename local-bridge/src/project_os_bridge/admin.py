@@ -1,24 +1,27 @@
 """Administration of the reviewed local installation and its private evidence."""
 import argparse
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import json
 import os
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import tempfile
 
 from .artifacts import Artifacts
 from .core import Jobs, SLOT_LIMIT, STATES, date
 from .lifecycle import exclusive_lifecycle, operate, prepared_unit, snapshot, unit_path
-from .maintenance import (DiagnosticFailure, FLAG, FLAGS, Maintenance, STATES as MAINTENANCE_STATES,
-                          TERMINAL, maintenance_records, revoke_browser)
+from .maintenance import (DiagnosticFailure, DispatchSlotBusy, FLAG, FLAGS, Maintenance,
+                          STATES as MAINTENANCE_STATES, DIGEST, TERMINAL, maintenance_records,
+                          marker_stamp, request_id, revoke_browser, sync_dir, tui_update_key)
 from .methodology import installed_receipt
 from .observability import browser_connection
 from .private_paths import private_directory, private_file
 from .worker import exclusive_worker, recover
 
 BROWSER_ACCESS = FLAGS[0]
+RECONNECT_FENCE = b"local-reconnect\n"
 ADMIN_ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
 
 
@@ -38,12 +41,12 @@ def marker(state, name, enabled):
 
 def cancel_queued(state, actor=None):
     if os.path.lexists(state / "jobs.sqlite3"):
-        Jobs(state).cancel_queued(actor)
+        Jobs(state, create=False).cancel_queued(actor)
 
 
 def observe_stopped(state):
     if (state / "jobs.sqlite3").is_file():
-        jobs = Jobs(state)
+        jobs = Jobs(state, create=False)
         with exclusive_worker(jobs):
             recover(jobs)
 
@@ -107,6 +110,80 @@ def withdraw(root, maintenance, *, stopping):
     return result
 
 
+def has_reconnect_fence(path):
+    try:
+        marker_stamp(path, RECONNECT_FENCE)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def reconnect(root, maintenance, expected, *, recover_fence=False):
+    from .maintenance_guard import require_no_installation, require_no_local_recovery
+    from .service_setup import write_new
+
+    deferred = {"state": "deferred"}
+    access = maintenance.state / BROWSER_ACCESS
+    token = RECONNECT_FENCE
+    with ExitStack() as lifecycle:
+        with maintenance.locked():
+            lifecycle.enter_context(exclusive_lifecycle())
+            require_no_installation(Path(sys.executable))
+            require_no_local_recovery(root)
+            installed = installed_receipt()
+            if installed["sha"] != expected:
+                return {**deferred, "reason": "runtime_changed"}
+            try:
+                maintenance.bound_checkout(installed)
+            except ADMIN_ERRORS:
+                return {**deferred, "reason": "distribution_unverified"}
+            record = maintenance.current()
+            if record and record["state"] not in TERMINAL:
+                return {**deferred, "reason": "maintenance_pending"}
+            unit = prepared_unit(root)
+            before = snapshot(unit)
+            if before["pending_job"] or before["active"] in ("activating", "deactivating"):
+                return {**deferred, "reason": "service_transition"}
+            fenced = has_reconnect_fence(access)
+            if fenced and not recover_fence:
+                return {**deferred, "reason": "reconnect_fenced"}
+            if recover_fence and not fenced:
+                return {**deferred, "reason": "runtime_changed"}
+            try:
+                maintenance.idle_jobs(check_schema=True)
+            except ADMIN_ERRORS:
+                return {**deferred, "reason": "jobs_or_cleanup_unconfirmed"}
+            private_directory(access.parent)
+            if recover_fence:
+                stamp = marker_stamp(access, token)
+            elif os.path.lexists(access):
+                stamp = marker_stamp(access, b"", replacement=token)
+            else:
+                # Publish a nonempty fence atomically, without replacing a grant.
+                with tempfile.TemporaryDirectory(dir=access.parent, prefix=".reconnect-") as pending:
+                    staged = Path(pending) / BROWSER_ACCESS
+                    write_new(staged, token)
+                    os.link(staged, access, follow_symlinks=False)
+                sync_dir(access.parent)
+                stamp = marker_stamp(access, token)
+        # Admission rechecks the Browser marker under maintenance.locked().
+        # Keep the lifecycle lock, but allow HTTP and the worker to drain.
+        if before["active"] != "inactive" or recover_fence:
+            stopped = operate(unit, "stop")
+            if recover_fence and (stopped["active"] != "inactive" or stopped["pending_job"]):
+                return {**deferred, "reason": "service_transition"}
+        marker_stamp(access, token, stamp=stamp)
+        if recover_fence:
+            access.unlink()
+            sync_dir(access.parent)
+            return {"state": "fence_withdrawn"}
+        operate(unit, "link")
+        operate(unit, "start")
+        # Explicit withdrawal removes the marker. Never recreate it here.
+        marker_stamp(access, token, stamp=stamp, replacement=b"")
+    return {"state": "reconnected"}
+
+
 def status(root, verifier, maintenance):
     from .diagnostics import Diagnostics
 
@@ -114,15 +191,20 @@ def status(root, verifier, maintenance):
     result = {"revision": installed_receipt()["sha"], "prepared": prepared}
     if prepared:
         service = operate(prepared_unit(root, allow_fenced=True), "status")
-        jobs = Diagnostics(verifier, root).jobs()
-        counts = jobs.get("counts", {})
         result.update(service=service, browser_enabled=verifier.enabled(),
                       browser_marker=os.path.lexists(verifier.state_dir / BROWSER_ACCESS),
+                      reconnect_fenced=has_reconnect_fence(verifier.state_dir / BROWSER_ACCESS),
                       browser_connection=browser_connection(verifier) if service["active"] == "active" else None,
                       maintenance_enabled=maintenance.enabled(),
-                      maintenance_state=maintenance_state(maintenance),
-                      unconfirmed_process_trees=jobs.get("unconfirmed_process_trees", 0),
-                      active_jobs=sum(counts.get(key, 0) for key in ("QUEUED", "RUNNING")))
+                      maintenance_state=maintenance_state(maintenance))
+        try:
+            jobs = Diagnostics(verifier, root).jobs()
+            counts = jobs.get("counts", {})
+            result.update(jobs_unverified=service["linked"] and jobs["database"] != "observed",
+                          unconfirmed_process_trees=jobs.get("unconfirmed_process_trees", 0),
+                          active_jobs=sum(counts.get(key, 0) for key in ("QUEUED", "RUNNING")))
+        except ADMIN_ERRORS:
+            result["jobs_unverified"] = True
     return result
 
 
@@ -149,14 +231,27 @@ def main():
     service.add_argument("operation", choices=("start", "stop", "restart"))
     for action in ("connect", "disconnect"):
         commands.add_parser(action)
+    commands.add_parser("reconnect").add_argument("revision")
+    commands.add_parser("recover-reconnect").add_argument("revision")
+    commands.add_parser("tls-status", help="Observe local CA and server certificate expiry")
+    commands.add_parser("renew-tls", help="Renew or finish TLS locally after confirmed stop and quiescence")
+    commands.add_parser("audit-status", help="Observe the shared local audit budget")
+    commands.add_parser("archive-audit", help="Archive or finish archiving audit locally after quiescence")
     maintain = commands.add_parser("maintenance-access")
     maintain.add_argument("setting", choices=("enable", "disable"))
     commands.add_parser("update-info")
+    update_status = commands.add_parser("update-status")
+    update_status.add_argument("--id")
+    reconcile = commands.add_parser("update-reconcile", help="Resolve an exact local maintenance request")
+    reconcile.add_argument("id")
+    recover = commands.add_parser("update-recover", help="Recover an interrupted update or rollback with the unit stopped")
+    recover.add_argument("id")
     update = commands.add_parser("update-apply")
     update.add_argument("expected_sha")
     update.add_argument("target_sha")
     update.add_argument("wheel")
     update.add_argument("run", type=int)
+    update.add_argument("after")
     monitor = commands.add_parser("jobs")
     monitor.add_argument("--cursor", type=int)
     monitor.add_argument("--state", choices=STATES)
@@ -180,7 +275,14 @@ def main():
         root = args.root
         action = args.action
         stopping = action == "service" and args.operation == "stop"
-        maintenance = Maintenance(root, Path(sys.prefix).parents[1])
+        prefix = Path(sys.prefix)
+        if prefix.name == ".venv" and prefix.parent.name == "local-bridge":
+            kit = prefix.parents[1]
+        else:
+            # The UI's isolated Python can withdraw using distribution source
+            # even when the Bridge environment is absent or unusable.
+            kit = Path(__file__).resolve().parents[3]
+        maintenance = Maintenance(root, kit)
         if action == "disconnect" or stopping:
             result = withdraw(root, maintenance, stopping=stopping)
             print(json.dumps(result))
@@ -192,12 +294,58 @@ def main():
                 parser.error("--local-only is only for status")
             print(json.dumps(local_status(root, maintenance)))
             return
+        if action == "update-status":
+            if args.id is not None and not DIGEST.fullmatch(args.id):
+                raise ValueError("Invalid maintenance ID")
+            with maintenance.locked(read_only=True):
+                if args.id:
+                    record = maintenance.lookup(args.id)
+                    result = maintenance.public_status(record) if record else {"state": "NOT_FOUND"}
+                else:
+                    active = maintenance.current()
+                    record = maintenance.tui_predecessor(active)
+                    result = ({**maintenance.public_status(record), "archived": active is None}
+                              if record else {"state": "NOT_FOUND"})
+                    if active and maintenance.staged_outcome(active) is not None:
+                        result["outcome_pending"] = True
+                    if (active and active["state"] in TERMINAL
+                            and os.path.lexists(maintenance.history_path(active["request"]["id"]))):
+                        result["archive_pending"] = True
+            print(json.dumps(result, ensure_ascii=True))
+            return
+        if action == "update-reconcile":
+            try:
+                result = maintenance.reconcile_local(args.id)
+            except ADMIN_ERRORS:
+                parser.exit(1, "MAINTENANCE_RECONCILIATION_UNCONFIRMED: check the request status and local evidence.\n")
+            print(json.dumps(result, ensure_ascii=True))
+            return
+        if action == "update-recover":
+            result = maintenance.recover_local(args.id)
+            print(json.dumps(result, ensure_ascii=True))
+            return
+        if action in ("tls-status", "renew-tls", "audit-status", "archive-audit"):
+            from .local_recovery import archive_audit, audit_status, quiescent
+            from .service_setup import renew_tls, tls_status
+
+            if action == "tls-status":
+                private_directory(root)
+                result = tls_status(root / "service")
+            elif action == "audit-status":
+                result = audit_status(maintenance)
+            else:
+                with quiescent(maintenance):
+                    result = renew_tls(root / "service") if action == "renew-tls" else archive_audit(maintenance)
+            print(json.dumps(result, ensure_ascii=True))
+            return
 
         from .workos_auth import load_config
 
         verifier = load_config(root / "oauth.json", root / "state")
         if action == "status":
             result = status(root, verifier, maintenance)
+        elif action in ("reconnect", "recover-reconnect"):
+            result = reconnect(root, maintenance, args.revision, recover_fence=action == "recover-reconnect")
         elif action == "diagnostics":
             import ssl
             from .diagnostics import Diagnostics, SECTIONS
@@ -217,9 +365,15 @@ def main():
             except DiagnosticFailure as exc:
                 result = {"state": "unverified", "diagnostic": exc.diagnostic}
         elif action == "update-apply":
-            key = f"tui-{args.expected_sha}-{args.target_sha}-{args.run}"
-            result = maintenance.submit("update", args.expected_sha, args.target_sha,
-                                        args.wheel, args.run, key, authorize=lambda: None)
+            if args.after != "none" and not DIGEST.fullmatch(args.after):
+                raise ValueError("Invalid observed maintenance ID")
+            key = tui_update_key(args.expected_sha, args.target_sha, args.wheel, args.run, args.after)
+            try:
+                result = maintenance.submit("update", args.expected_sha, args.target_sha,
+                                            args.wheel, args.run, key, authorize=lambda: None,
+                                            tui_after=args.after)
+            except DispatchSlotBusy:
+                result = {"state": "BUSY", "id": request_id(key)}
         elif action == "jobs":
             state = root / "state"
             if args.snapshot:
@@ -246,7 +400,7 @@ def main():
                 record = maintenance.current()
                 if record and record["state"] not in TERMINAL:
                     raise RuntimeError("Maintenance already in progress")
-                jobs = Jobs(verifier.state_dir)
+                jobs = Jobs(verifier.state_dir, create=False)
                 if action == "remove-logs":
                     jobs.remove_logs(verifier.subject, args.job_id)
                 elif action == "remove-artifact":
@@ -260,6 +414,11 @@ def main():
                 record = maintenance.current()
                 if record and record["state"] not in TERMINAL:
                     raise RuntimeError("Maintenance already in progress")
+                if action in ("connect", "service"):
+                    from .maintenance_guard import require_no_installation, require_no_local_recovery
+                    require_no_installation(Path(sys.executable))
+                    require_no_local_recovery(root)
+                    Jobs(verifier.state_dir, read_only=True).verify_schema()
                 if action == "connect":
                     operate(unit, "link")
                     operate(unit, "start")

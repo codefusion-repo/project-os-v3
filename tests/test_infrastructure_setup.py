@@ -1,6 +1,9 @@
 """Fixture-only coverage of optional infrastructure installation and native setup."""
+import configparser
+import json
 import os
 from pathlib import Path
+import pty
 import select
 import shutil
 import signal
@@ -104,8 +107,8 @@ class InfrastructureSetup(unittest.TestCase):
                       patch.object(setup, "download", side_effect=OSError("fixture stops before download")) as download,
                       patch.object(setup.subprocess, "run") as installer):
                     if expected is True:
-                        with self.assertRaisesRegex(OSError, "fixture stops before download"):
-                            setup.install_cloud("aws", "AWS CLI v2", self.ui)
+                        self.assertFalse(setup.install_cloud("aws", "AWS CLI v2", self.ui))
+                        self.assertIn("Descarga del instalador AWS", str(self.ui.show.call_args))
                         download.assert_called_once()
                         self.assertFalse(target.exists())
                         target.mkdir(mode=0o700)
@@ -192,7 +195,7 @@ with (patch.object(setup, "download", side_effect=pause),
                         if key == "aws":
                             self.assertTrue(executable.is_symlink())
                             return result(output=executable.read_text())
-                        return result(output="fixture version")
+                        return result(output="Google Cloud SDK 594.0.1" if key == "gcloud" else "fixture version")
                     if key == "oci" and command[1:3] == ["-m", "venv"]:
                         (target / "bin").mkdir()
                         for name in ("python", "python3", "pip"):
@@ -221,7 +224,8 @@ with (patch.object(setup, "download", side_effect=pause),
                         patch.object(setup.subprocess, "run", side_effect=fake_run), \
                         patch.object(setup, "prepare_aws_install", return_value=True), \
                         patch.object(setup.platform, "machine", return_value="x86_64"), \
-                        patch.dict(setup.GCLOUD_ARCHIVE, x86_64=("x86_64", digest)):
+                        patch.dict(setup.GCLOUD_ARCHIVE, x86_64=("x86_64", digest)), \
+                        patch.object(setup.hashlib, "file_digest", create=True, side_effect=AttributeError):
                     self.assertTrue(setup.install_cloud(key, CLOUD_NAMES[key], self.ui))
                     self.assertFalse(setup.install_cloud(key, CLOUD_NAMES[key], self.ui))
                 self.assertTrue(target.is_dir())
@@ -255,14 +259,35 @@ with (patch.object(setup, "download", side_effect=pause),
             with self.subTest(key=key):
                 with patch.object(setup, "download", side_effect=OSError), \
                         patch.object(setup.subprocess, "run", side_effect=OSError):
-                    with self.assertRaises(OSError):
-                        setup.install_cloud(key, CLOUD_NAMES[key], self.ui)
+                    self.assertFalse(setup.install_cloud(key, CLOUD_NAMES[key], self.ui))
                 self.assertFalse((setup.provider_directory() / key).exists())
         self.ui.confirm.return_value = False
         with patch.object(setup, "download") as download:
             self.assertIsNone(setup.install_cloud("oci", "OCI CLI", self.ui))
             download.assert_not_called()
 
+
+    def test_gcloud_install_rejects_architecture_digest_and_wrong_version_before_publication(self):
+        name = "Google Cloud CLI"
+        target = setup.provider_directory() / "gcloud"
+        content = b"fixture archive"
+        with (patch.object(setup.platform, "machine", return_value="riscv64"),
+              patch.object(setup, "download") as download):
+            self.assertFalse(setup.install_cloud("gcloud", name, self.ui))
+            self.assertIn("Arquitectura", str(self.ui.show.call_args))
+            download.assert_not_called()
+        with (patch.object(setup.platform, "machine", return_value="x86_64"),
+              patch.object(setup, "download", side_effect=lambda _, path: path.write_bytes(content)),
+              patch.object(setup.subprocess, "run") as execute):
+            self.assertFalse(setup.install_cloud("gcloud", name, self.ui))
+            self.assertIn("SHA-256", str(self.ui.show.call_args))
+            execute.assert_not_called()
+            digest = setup.hashlib.sha256(content).hexdigest()
+            with patch.dict(setup.GCLOUD_ARCHIVE, x86_64=("x86_64", digest)):
+                execute.side_effect = [result(), result(output="Google Cloud SDK 1.0.0")]
+                self.assertFalse(setup.install_cloud("gcloud", name, self.ui))
+                self.assertIn("versión fijada", str(self.ui.show.call_args))
+        self.assertFalse(target.exists())
 
     def test_aws_existing_keys_verify_before_replacing_only_default_keys(self):
         directory = self.home / ".aws"
@@ -274,44 +299,267 @@ with (patch.object(setup, "download", side_effect=pause),
         self.ui.menu.return_value = "keys"
         launch = Mock(side_effect=AssertionError("Native args must not contain credentials"))
 
-        def sts(candidate):
+        def sts(_args, **options):
+            candidate = Path(options["env"]["AWS_SHARED_CREDENTIALS_FILE"])
             self.assertEqual(candidate.stat().st_mode & 0o777, 0o600)
             self.assertIn("fixtureSessionToken", candidate.read_text())
             self.assertIn("[other]", candidate.read_text())
             self.assertEqual(path.read_text(), original)
-            return verdict
+            if interleaved:
+                config = directory / "config"
+                config.touch(mode=0o600)
+                config.write_text("# edited during STS\n")
+            return (*verdict, None)
 
-        for verdict in ((1, ""), (0, '{"Arn":"arn:aws:iam::000000000000:user/fixture"}')):
+        identity = (0, '{"Arn":"arn:aws:iam::000000000000:user/fixture"}')
+        for verdict, interleaved in (((1, ""), False), (identity, True), (identity, False)):
             self.ui.entry.side_effect = ["ASIA" + "0" * 16, "fixtureSecretNotARealCredential", "fixtureSessionToken"]
-            with patch.object(setup, "probe_aws_candidate", side_effect=sts):
-                self.assertEqual(setup.configure_aws(self.ui, launch), verdict[0] == 0)
+            with patch.object(setup, "cloud_probe", side_effect=sts):
+                self.assertEqual(setup.configure_aws(self.ui, launch), verdict[0] == 0 and not interleaved)
+            if interleaved:
+                self.assertEqual(path.read_text(), original)
+                self.assertEqual((directory / "config").read_text(), "# edited during STS\n")
         self.assertTrue(all(call.kwargs["secret"] for call in self.ui.entry.call_args_list))
         self.assertIn("fixtureSessionToken", path.read_text())
         launch.assert_not_called()
 
-    def test_oci_uses_native_wizard_and_disconnect_keeps_key_and_other_sections(self):
-        directory = self.home / ".oci"
-        key = directory / "fixture-key"
-        config = directory / "config"
-        run = Mock(return_value=(0, '{"data":"fixture-namespace"}'))
+    def test_aws_inherited_auth_is_unmanaged_and_leaves_both_files_intact(self):
+        name = "AWS CLI v2"
+        directory = self.home / ".aws"
+        directory.mkdir(mode=0o700)
+        config, credentials = directory / "config", directory / "credentials"
+        inherited = b"[DEFAULT]\naws_access_key_id = fixture-key\naws_secret_access_key = fixture-secret\n"
+        for path in (config, credentials):
+            path.touch(mode=0o600)
+        config_bytes = inherited + b"[default]\nregion = fixture\n"
+        credentials_bytes = b"[default]\naws_access_key_id = explicit\naws_secret_access_key = explicit\n"
+        launch = Mock()
+        for config_data, creds_data in ((config_bytes, credentials_bytes), (credentials_bytes, config_bytes)):
+            with self.subTest(inherited_in_config=config_data == config_bytes):
+                config.write_bytes(config_data)
+                credentials.write_bytes(creds_data)
+                self.assertFalse(setup.configure_aws(self.ui, launch))
+                self.assertFalse(setup.native_disconnect(name, setup.NATIVE[name], self.ui, root=ROOT, launch=launch))
+                self.assertIn("heredado", str(self.ui.show.call_args))
+                self.assertEqual(config.read_bytes(), config_data)
+                self.assertEqual(credentials.read_bytes(), creds_data)
+        self.ui.menu.assert_not_called()
+        self.ui.confirm.assert_not_called()
+        launch.assert_not_called()
 
-        def wizard(args):
-            self.assertEqual(args, ["oci", "setup", "config"])
-            self.assertIn("Responde No a generar claves", str(self.ui.confirm.call_args))
-            key.touch(mode=0o600)
-            config.touch(mode=0o600)
-            config.write_text("[DEFAULT]\nkey_file = fixture-key\n[other]\nregion = fixture\n")
+    def test_aws_disconnect_requires_one_managed_source_and_checks_both_files(self):
+        name = "AWS CLI v2"
+        provider = setup.NATIVE[name]
+        directory = self.home / ".aws"
+        directory.mkdir(mode=0o700)
+        config, credentials = directory / "config", directory / "credentials"
+        keys = "aws_access_key_id = fixture-key\naws_secret_access_key = fixture-value\naws_security_token = fixture-token\n"
+        base = "[default]\nregion = fixture-region\n"
+        for path in (config, credentials):
+            path.touch(mode=0o600)
+        credentials.write_text("[other]\nregion = other\n")
+        config.write_text(base)
+        launch = Mock(return_value=0)
+        disconnect = lambda: setup.native_disconnect(name, provider, self.ui, root=ROOT, launch=launch)
+        self.assertFalse(disconnect())
+        config.write_text(base + keys)
+        credentials.write_text("[default]\n" + keys)
+        self.assertFalse(disconnect())
+        self.assertEqual(config.read_text(), base + keys)
+        self.assertEqual(credentials.read_text(), "[default]\n" + keys)
+        credentials.write_text("[other]\nregion = other\n")
+
+        def edit_during_confirmation(*_):
+            credentials.write_text("[other]\nregion = edited\n")
+            return True
+
+        self.ui.confirm.side_effect = edit_during_confirmation
+        self.assertFalse(disconnect())
+        self.assertEqual(config.read_text(), base + keys)
+        self.assertIn("edited", credentials.read_text())
+        self.ui.confirm.side_effect = None
+        self.assertTrue(disconnect())
+        self.assertEqual(dict(setup.read_native_ini(config)["default"]), {"region": "fixture-region"})
+        self.assertIn("edited", credentials.read_text())
+        self.assertFalse(disconnect())
+        launch.assert_not_called()
+        reference = "sso_session = fixture\n"
+        role = "sso_account_id = 000000000000\nsso_role_name = Example\n"
+        portal = "sso_start_url = https://fixture.invalid/start\nsso_region = fixture-region\n"
+        session = "[sso-session fixture]\n" + portal
+        self.ui.confirm.reset_mock()
+        for partial in (reference + role, reference + session, role + "sso_region = fixture-region\n"):
+            config.write_text(base + partial)
+            self.assertFalse(disconnect())
+            self.assertEqual(config.read_text(), base + partial)
+        self.ui.confirm.assert_not_called()
+        launch.assert_not_called()
+        for sso in (reference + role + session, role + portal):
+            config.write_text(base + sso)
+            self.ui.confirm.return_value = False
+            self.assertFalse(disconnect())
+            launch.assert_not_called()
+            consent = str(self.ui.confirm.call_args)
+            self.assertIn("todas sus sesiones", consent)
+            self.assertIn("intenta invalidar tokens de IAM Identity Center en remoto", consent)
+            self.ui.confirm.return_value = True
+            self.assertTrue(disconnect())
+            launch.assert_called_once_with(["aws", "sso", "logout"])
+            launch.reset_mock()
+            self.assertIn("logout SSO local", str(self.ui.show.call_args))
+            self.assertIn("Invalidación remota de tokens sin confirmar", str(self.ui.show.call_args))
+            self.assertEqual(config.read_text(), base + sso)
+
+    def test_aws_sso_configuration_stages_default_and_preserves_interleaved_edits(self):
+        directory = self.home / ".aws"
+        directory.mkdir(mode=0o700)
+        config, credentials = directory / "config", directory / "credentials"
+        originals = {
+            config: b"# Existing note\r\n[DEFAULT]\r\nretry_mode = standard\r\n"
+                    b"[profile other]\r\n# Other region\r\nregion = original\r\n",
+            credentials: b"# Unrelated credentials file\n[other]\nregion = original\n",
+        }
+        for path, original in originals.items():
+            path.touch(mode=0o600)
+            path.write_bytes(original)
+        self.ui.menu.return_value = "sso"
+        session = ("[default]\nsso_session = Mi sesión\nsso_account_id = 000000000000\nsso_role_name = Example\n"
+                   "[sso-session 'Mi sesión']\nsso_start_url = https://fixture.invalid/start\nsso_region = sample-region\n")
+
+        def wizard(args, *, env):
+            self.assertEqual(args, ["aws", "configure", "sso", "--profile", "default"])
+            candidate = Path(env["AWS_CONFIG_FILE"])
+            self.assertNotEqual(candidate, config)
+            self.assertEqual(candidate.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(candidate.read_bytes(), originals[config])
+            with candidate.open("ab") as stream:
+                stream.write(session.encode())
             return 0
 
+        def sts(args, *, env, **_):
+            self.assertEqual(args, list(setup.NATIVE["AWS CLI v2"]["verify"]))
+            self.assertEqual(Path(env["AWS_CONFIG_FILE"]).read_bytes(), originals[config] + session.encode())
+            self.assertFalse(Path(env["AWS_SHARED_CREDENTIALS_FILE"]).exists())
+            if interleaved:
+                interleaved.write_bytes(originals[interleaved] + b"# external edit\n")
+            return 0, '{"Arn":"arn:aws:iam::000000000000:role/fixture"}', None
+
+        for interleaved in (config, credentials, None):
+            with patch.object(setup, "cloud_probe", side_effect=sts) as probe:
+                self.assertEqual(setup.configure_aws(self.ui, wizard), interleaved is None)
+                probe.assert_called_once()
+            if interleaved:
+                for path, original in originals.items():
+                    self.assertEqual(path.read_bytes(), original + (b"# external edit\n" if path == interleaved else b""))
+                interleaved.write_bytes(originals[interleaved])
+        self.assertEqual(config.read_bytes(), originals[config] + session.encode())
+        self.assertEqual(credentials.read_bytes(), originals[credentials])
+
+    def test_oci_uses_native_wizard_and_disconnect_keeps_key_and_other_sections(self):
+        directory = self.home / ".oci"
+        directory.mkdir(mode=0o700)
+        key = directory / "fixture-key"
+        key.touch(mode=0o600)
+        config = directory / "config"
+        config.touch(mode=0o600)
+        default = "[DEFAULT]\nuser = previous-user\nregion = before\n"
+        original = default + "[OTHER]\nregion = unchanged\n"
+        config.write_text(original)
+        rc = directory / "oci_cli_rc"
+        preferences = (b"[DEFAULT]\noutput = table\nquery = data\n"
+                       b"os.ns.get.compartment-id = ocid1.compartment.oc1..other\nauth = security_token\n")
+        rc.touch(mode=0o600)
+        rc.write_bytes(preferences)
+        namespace = (0, '{"data":"fixture-namespace"}')
         provider = setup.NATIVE["OCI CLI"]
+        verdict = namespace
+        cancel = False
+        expected = original
+        candidate = None
+
+        def wizard(args, *, env=None):
+            nonlocal candidate
+            self.assertEqual(args, ["oci", "setup", "config"])
+            self.assertIn("Responde No a generar claves", str(self.ui.confirm.call_args))
+            candidate = Path(env["HOME"]) / ".oci/config"
+            self.assertEqual(env["OCI_CLI_CONFIG_FILE"], str(candidate))
+            self.assertFalse(candidate.exists())
+            self.assertNotEqual(candidate, config)
+            if cancel:
+                # A canceled native wizard can exit 0 without a config.
+                return 0
+            candidate.parent.mkdir(mode=0o700)
+            candidate.touch(mode=0o600)
+            candidate.write_text("[DEFAULT]\nuser = fixture-user\ntenancy = fixture-tenancy\n"
+                f"fingerprint = fixture-fingerprint\nkey_file = {key}\nregion = after\n")
+            return 0
+
+        def query(args):
+            selected = candidate if candidate is not None and candidate.exists() else config
+            self.assertEqual(args, ["oci", "os", "ns", "get", "--config-file", str(selected),
+                                    "--profile", "DEFAULT", "--auth", "api_key", "--cli-rc-file", os.devnull,
+                                    "--output", "json", "--query", "{data: data}"])
+            self.assertEqual(config.read_text() if config.exists() else None, expected)
+            self.assertEqual(rc.read_bytes(), preferences)
+            return verdict
+
+        run = Mock(side_effect=query)
+        self.assertFalse(setup.native_disconnect("OCI CLI", provider, self.ui, root=ROOT, run=run))
+        self.assertEqual(config.read_bytes(), original.encode())
+        self.assertIn("depende de DEFAULT", str(self.ui.show.call_args))
+        run.assert_not_called()
+        verdict = (0, '{"data":[]}')
+        self.assertFalse(setup.native_verify("OCI CLI", provider, self.ui, root=ROOT, run=run))
+        self.assertIn("respuesta sin namespace confirmado", str(self.ui.show.call_args))
+        verdict = namespace
+        self.assertTrue(setup.native_verify("OCI CLI", provider, self.ui, root=ROOT, run=run))
+        self.assertIn("fixture-namespace", str(self.ui.show.call_args))
+
         with patch.object(setup, "prepare_native_tool", return_value=True):
+            for cancel, verdict in ((True, namespace), (False, (0, '{"data":[]}')), (False, namespace)):
+                with self.subTest(cancel=cancel, verdict=verdict):
+                    self.assertFalse(setup.native_setup("OCI CLI", provider, self.ui, root=ROOT,
+                        run=run, launch=wizard, edit=True))
+                    self.assertFalse(candidate.exists())
+                    self.assertEqual(config.read_text(), original)
+                    self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+                    if not cancel and verdict != namespace:
+                        self.assertIn("respuesta sin namespace confirmado", str(self.ui.show.call_args))
+            self.assertIn("configuración efectiva de otro perfil", str(self.ui.show.call_args))
+
+            other = ("[OTHER]\nuser = other-user\ntenancy = other-tenancy\n"
+                     f"fingerprint = other-fingerprint\nkey_file = {key}\nregion = unchanged\n")
+            expected = default + other
+            config.write_text(expected)
+            before = configparser.ConfigParser(interpolation=None)
+            before.read(config)
+            self.assertTrue(setup.native_setup("OCI CLI", provider, self.ui, root=ROOT,
+                                               run=run, launch=wizard, edit=True))
+            after = configparser.ConfigParser(interpolation=None)
+            after.read(config)
+            self.assertEqual(dict(after["OTHER"]), dict(before["OTHER"]))
+            settings = setup.read_native_ini(config)
+            self.assertEqual(settings["DEFAULT"]["region"], "after")
+            self.assertEqual(dict(settings["OTHER"]), dict(before["OTHER"]))
+            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(setup.native_disconnect("OCI CLI", provider, self.ui, root=ROOT, run=run))
+            self.assertEqual(setup.read_native_ini(config).sections(), ["OTHER"])
+            self.assertEqual(dict(setup.read_native_ini(config)["OTHER"]), dict(before["OTHER"]))
+            config.write_text("[DEFAULT]\n" + other)
+            self.assertTrue(setup.native_disconnect("OCI CLI", provider, self.ui, root=ROOT, run=run))
+            self.assertEqual(setup.read_native_ini(config).sections(), ["OTHER"])
+            expected = default
+            config.write_text(expected)
             self.assertTrue(setup.native_setup("OCI CLI", provider, self.ui, root=ROOT,
                                               run=run, launch=wizard, edit=True))
-        run.assert_called_once_with(list(provider["verify"]))
-        self.assertTrue(setup.native_disconnect("OCI CLI", provider, self.ui, root=ROOT, run=run))
-        self.assertNotIn("[DEFAULT]", config.read_text())
-        self.assertIn("[other]", config.read_text())
-        self.assertTrue(key.is_file())
+            self.assertEqual(setup.read_native_ini(config)["DEFAULT"]["key_file"], str(key))
+            config.unlink()
+            expected = None
+            self.assertTrue(setup.native_setup("OCI CLI", provider, self.ui, root=ROOT,
+                                              run=run, launch=wizard))
+            self.assertEqual(setup.read_native_ini(config)["DEFAULT"]["key_file"], str(key))
+            self.assertTrue(key.is_file())
+            self.assertEqual(rc.read_bytes(), preferences)
 
     def test_gcloud_targets_active_account_and_discards_token_output(self):
         account = "fixture@example.invalid"
@@ -320,11 +568,124 @@ with (patch.object(setup, "download", side_effect=pause),
         self.assertTrue(setup.native_verify("Google Cloud CLI", provider, self.ui, root=ROOT, run=run))
         self.assertEqual(run.call_args.args[0], ["gcloud", "auth", "print-access-token", "--account", account])
         self.assertNotIn("synthetic-token", str(self.ui.show.call_args))
+        self.assertIn("sin evaluar", str(self.ui.show.call_args))
+        run = Mock(side_effect=[(0, account), (0, "{}"), (0, " \n")])
+        self.assertFalse(setup.native_verify("Google Cloud CLI", provider, self.ui, root=ROOT, run=run))
+        self.assertIn("respuesta sin token", str(self.ui.show.call_args))
         run = Mock(side_effect=[(0, account), (0, '{"auth":{"credential_file_override":"fixture"}}')])
         self.assertFalse(setup.native_verify("Google Cloud CLI", provider, self.ui, root=ROOT, run=run))
         self.assertEqual(run.call_count, 2)
-        run = Mock(side_effect=[(0, account), (0, "")])
-        launch = Mock(return_value=0)
-        self.assertTrue(setup.native_disconnect("Google Cloud CLI", provider, self.ui,
-                                               root=ROOT, run=run, launch=launch))
-        launch.assert_called_once_with(["gcloud", "auth", "revoke", account])
+
+    def test_gcloud_revoke_confirms_absence_from_the_full_native_list(self):
+        name, account = "Google Cloud CLI", "fixture@example.invalid"
+        other = {"account": "other@example.invalid", "status": "ACTIVE"}
+        for code, output, removed, detail in (
+                (0, "[]", True, "ya no figura"),
+                (0, json.dumps([other]), True, "Otra cuenta figura como activa"),
+                (0, json.dumps([other, {"account": account}]), False, "sigue almacenada"),
+                (1, "", False, "Consulta de cuentas almacenadas"),
+                (0, "", False, "respuesta no reconocida")):
+            with self.subTest(code=code, detail=detail):
+                run = Mock(side_effect=[(0, account), (code, output)])
+                launch = Mock(return_value=0)
+                self.assertEqual(setup.native_disconnect(name, setup.NATIVE[name], self.ui,
+                                                        root=ROOT, run=run, launch=launch), removed)
+                launch.assert_called_once_with(["gcloud", "auth", "revoke", account])
+                self.assertEqual(run.call_args.args[0], ["gcloud", "auth", "list", "--format=json(account,status)"])
+                self.assertIn(detail, str(self.ui.show.call_args))
+
+    def test_oci_tui_reuses_native_getpass_and_restores_terminal_while_cli_stays_detached(self):
+        directory = self.home / ".oci"
+        directory.mkdir(mode=0o700)
+        config = directory / "config"
+        config.touch(mode=0o600)
+        original = "[DEFAULT]\nregion = fixture-region\nuser = ocid1.user.oc1..fixture\n"
+        config.write_text(original)
+        executable = self.home / "oci"
+        executable.write_text(f"#!{sys.executable}\nimport getpass\n"
+                              "assert getpass.getpass('Private key passphrase:') == 'fixture-only'\n"
+                              "print('{\"data\":\"fixture-namespace\"}')\n")
+        executable.chmod(0o700)
+        script = """
+import os
+from pathlib import Path
+import termios
+from unittest.mock import Mock, patch
+from test_administration import setup, tui, selector
+# Open the PTY as a session leader to give getpass its controlling terminal.
+os.close(os.open(os.ttyname(0), os.O_RDONLY))
+original = termios.tcgetattr(0)
+ui = Mock()
+ui.menu.side_effect = ['configure', 'verify', 'verify', 'back']
+ui.show.side_effect = lambda title, lines: print(*lines, sep='\\n', flush=True)
+ui.command_result.side_effect = ui.show.side_effect
+probe = setup.probe
+timeouts = iter([120, 2, 120])
+
+def limit_prompt(args, **kwargs):
+    assert kwargs['timeout'] == 120 and not kwargs['detach']
+    kwargs['timeout'] = next(timeouts)
+    return probe(args, **kwargs)
+
+with (patch.object(setup, 'native_detect', return_value='Instalado'),
+      patch.object(setup, 'configure_oci') as wizard,
+      patch.object(setup, 'probe', side_effect=limit_prompt)):
+    menus = ui.menu.side_effect
+    def next_choice(*args, **kwargs):
+        assert termios.tcgetattr(0) == original
+        return next(menus)
+    ui.menu.side_effect = next_choice
+    tui.Administration(selector, setup, ui=ui).native('OCI CLI')
+    wizard.assert_not_called()
+assert termios.tcgetattr(0) == original
+assert setup.integration_verify(Path.cwd(), 'OCI CLI') == 1
+"""
+        master, slave = pty.openpty()
+        output = b""
+        try:
+            with subprocess.Popen([sys.executable, "-B", "-c", script], stdin=slave, stdout=slave, stderr=slave,
+                                  cwd=ROOT, start_new_session=True, env={**os.environ, "HOME": str(self.home),
+                                  "PATH": f"{self.home}:/usr/bin:/bin", "PYTHONPATH": "tests"}) as process:
+                def read_until(fragment, start=0):
+                    nonlocal output
+                    while fragment not in output[start:]:
+                        self.assertTrue(select.select([master], [], [], 8)[0], output)
+                        output += os.read(master, 4096)
+                    return output.index(fragment, start) + len(fragment)
+
+                try:
+                    prompt = b"Private key passphrase:"
+                    first = read_until(prompt)
+                    self.assertIn(b"OCI pedir", output)
+                    os.write(master, b"fixture-only\n")
+                    second = read_until(prompt, first)
+                    read_until(b"tiempo de espera agotado", second)
+                    read_until(prompt, second)
+                    os.write(master, b"\x03")
+                    read_until(b'"state": "interaction_required"')
+                    self.assertEqual(process.wait(timeout=8), 0, output)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+        finally:
+            os.close(master)
+            os.close(slave)
+        self.assertEqual(output.count(b"Private key passphrase:"), 3, output)
+        self.assertIn(b"fixture-namespace", output)
+        self.assertIn("Operación cancelada".encode(), output)
+        self.assertNotIn(b"fixture-only", output)
+        self.assertEqual(config.read_text(), original)
+
+    def test_aws_verify_reports_sanitized_native_category_and_timeout(self):
+        name = "AWS CLI v2"
+        for native, expected in ((subprocess.CompletedProcess([], 253, "fixture-stdout",
+                                                               "AccessDenied fixture-stderr"), "exit 253"),
+                                 (subprocess.TimeoutExpired(["fixture-argv"], 20), "tiempo de espera agotado")):
+            with self.subTest(expected=expected), patch.object(setup.subprocess, "run", side_effect=[native]):
+                self.assertFalse(setup.native_verify(name, setup.NATIVE[name], self.ui, root=ROOT))
+                details = str(self.ui.show.call_args)
+                self.assertIn("Identidad STS de default", details)
+                self.assertIn(expected, details)
+                if expected.startswith("exit"):
+                    self.assertIn("acceso denegado", details)
+                self.assertNotIn("fixture-", details)

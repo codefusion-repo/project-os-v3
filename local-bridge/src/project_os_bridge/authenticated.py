@@ -161,7 +161,7 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
 
     @mcp.tool(annotations=Read)
     async def operational_diagnostics(section: Section) -> dict:
-        """Observe a bounded host, security, runtime, service, network, jobs or audit section."""
+        """Observe bounded host, security, runtime, service, network, jobs, audit or local integration metadata."""
         return await call(lambda: diagnostics.collect(section) if diagnostics else
                           {"section": section, "status": "unavailable"})
 
@@ -451,19 +451,22 @@ def main():
         venv = Path(sys.prefix)
         stage = "receipt"
         installed_receipt()
-        stage = "tls"
-        tls = tls_options(args.tls_cert, args.tls_key)
-        private_file(args.supervised_ca)
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.load_verify_locations(cafile=str(args.supervised_ca))
-        stage = "oauth"
-        verifier = load_config(args.config, args.state_dir)
         stage = "worker"
-        readiness = lambda: verify_metadata(read_metadata(context), verifier)
-        diagnostics = Diagnostics(verifier, root, tls_context=context)
-        maintenance = Maintenance(root, venv.parents[1])
         with exclusive_http_service(args.state_dir):
-            jobs = Jobs(args.state_dir)
+            from .maintenance_guard import require_no_local_recovery
+            require_no_local_recovery(root)
+            stage = "tls"
+            tls = tls_options(args.tls_cert, args.tls_key)
+            private_file(args.supervised_ca)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_verify_locations(cafile=str(args.supervised_ca))
+            stage = "oauth"
+            verifier = load_config(args.config, args.state_dir)
+            stage = "worker"
+            readiness = lambda: verify_metadata(read_metadata(context), verifier)
+            diagnostics = Diagnostics(verifier, root, tls_context=context)
+            maintenance = Maintenance(root, venv.parents[1])
+            jobs = Jobs(args.state_dir, create=False)
             app = build_http_app(verifier, jobs, diagnostics=diagnostics, maintenance=maintenance)
             import uvicorn
             server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=8765, access_log=False, **tls))
@@ -480,7 +483,7 @@ def main():
                         notice = notifications.submit(poll_notifications, jobs)
 
                 serve_with_worker(server, jobs, verifier, readiness, notify=notify)
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError, sqlite3.Error):
         parser.exit(1 if stage == "worker" else 2, f"BRIDGE_STARTUP_FAILURE stage={stage}\n")
 
 

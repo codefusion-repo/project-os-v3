@@ -1,4 +1,8 @@
+import hashlib
 import json
+import shutil
+import subprocess
+import sys
 import os
 import sqlite3
 import tempfile
@@ -153,6 +157,16 @@ class DiagnosticsTests(unittest.TestCase):
         path.write_text(json.dumps({"at": "private-time", "event": "mcp_http", "status": 403, "secret": "private"}) + "\n")
         self.assertEqual(self.diagnostics.collect("audit")["status"], "unavailable")
 
+    def test_runtime_lists_optional_cloud_tools_without_requiring_them(self):
+        with patch("project_os_bridge.diagnostics.shutil.which",
+                   side_effect=lambda name: "/fixture/bin/aws" if name == "aws" else None):
+            result = self.diagnostics.collect("runtime")
+        self.assertEqual(result["status"], "observed")
+        tools = result["data"]["native_tools_available"]
+        self.assertTrue(tools["aws"])
+        for name in ("wrangler", "netlify", "firebase", "oci", "gcloud"):
+            self.assertIs(tools[name], False)
+
     def test_failure_and_invalid_section_do_not_leak(self):
         with patch.object(self.diagnostics, "service", side_effect=PermissionError("/private/path")):
             result = self.diagnostics.collect("service")
@@ -160,6 +174,133 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertNotIn("private", json.dumps(result))
         with self.assertRaises(ValueError):
             self.diagnostics.collect("../../etc/shadow")
+
+    def test_shared_inventory_checks_distribution_and_restored_receipt_before_import(self):
+        from project_os_bridge.maintenance import Maintenance, ORIGIN, receipt
+
+        repo = Path(__file__).resolve().parents[2]
+        home = self.root / "home"
+        home.mkdir(mode=0o700)
+        kit = home / "project-os-v3"
+        kit.mkdir(mode=0o700)
+        shutil.copytree(repo / "tools", kit / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy2(repo / "install.sh", kit / "install.sh")
+        (kit / "previous-file").write_text("previous tracked bytes")
+        source = kit / "local-bridge/src/project_os_bridge"
+        source.mkdir(parents=True)
+        (source / "core.py").write_text("PRODUCTION_STATE_SCHEMA = 1\n")
+        coordinator = kit / "local-bridge/scripts/upgrade.py"
+        coordinator.parent.mkdir()
+        shutil.copy2(repo / "local-bridge/scripts/upgrade.py", coordinator)
+        (kit / ".gitignore").write_text(".venv/\n.venv-install.*/\n")
+        def git(*args):
+            return subprocess.check_output(["/usr/bin/git", "-C", str(kit), *args], text=True).strip()
+
+        def commit(message):
+            git("add", ".")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", message)
+            return git("rev-parse", "HEAD")
+
+        git("init", "-qb", "main")
+        (kit / ".git").chmod(0o700)
+        git("remote", "add", "origin", ORIGIN)
+        older = commit("previous")
+        (kit / "readiness.txt").write_text("integrated")
+        (kit / "previous-file").unlink()
+        with (kit / ".gitignore").open("a") as stream:
+            stream.write("previous-file\n")
+        # Shipped installer code can change without changing the entry point.
+        with (kit / "install.sh").open("a") as stream:
+            stream.write("\n# revised installer\n")
+        git("add", "-u")
+        head = commit("integrated")
+        git("update-ref", "refs/project-os/installed-v1", head)
+        git("update-ref", "refs/project-os/integrated-main-v1", head)
+        ui = kit / ".venv"
+        ui.mkdir(mode=0o700)
+        marker = ui / ".project-os-v3"
+        marker.touch(mode=0o600)
+        marker.write_text("project-os-v3 isolated environment\n")
+        runtime = kit / "local-bridge/.venv"
+        runtime.mkdir(mode=0o700)
+        config = runtime / "pyvenv.cfg"
+        config.write_bytes(b"synthetic venv configuration")
+        config.chmod(0o600)
+        (runtime / "bin").mkdir(mode=0o700)
+        interpreter = runtime / "bin/python"
+        interpreter.symlink_to("/usr/bin/python3")
+        source_receipt = {"sha": older, "wheel_sha256": "c" * 64}
+        receipt_file = runtime / ".project-os-bridge-install.json"
+        receipt_file.touch(mode=0o600)
+        receipt_file.write_text(json.dumps(source_receipt))
+        tx_dir = runtime.parent / (".venv-install.archive-" + head)
+        tx = tx_dir / "transaction.json"
+        with patch.object(Path, "home", return_value=home), patch.object(sys, "prefix", str(runtime)):
+            maintenance = Maintenance(self.root, kit)
+            with self.assertRaises(PermissionError):
+                maintenance.bound_checkout(receipt(runtime))
+            tx_dir.mkdir(mode=0o700)
+            tx.touch(mode=0o600)
+            from runpy import run_path
+            identity = run_path(str(coordinator))["identity"](runtime)
+            tx.write_text(json.dumps({"format": 1, "phase": "restored", "root": str(self.root),
+                "path": str(runtime), "sha": head, "prior": {"reviewed": source_receipt, "identity": identity}}))
+            with patch.object(sys, "dont_write_bytecode", False):
+                data = self.diagnostics.collect("integrations")
+            self.assertFalse(list((kit / "tools").rglob("*.pyc")))
+            self.assertEqual(data["status"], "observed")
+            self.assertIn("Infisical", data["data"]["integrations"])
+            self.assertIn("android", data["data"]["toolchains"])
+            self.assertNotIn(str(home), json.dumps(data))
+            interpreter.unlink()
+            interpreter.symlink_to("/usr/bin/true")
+            self.assertEqual(self.diagnostics.collect("integrations")["status"], "unavailable")
+            interpreter.unlink()
+            interpreter.symlink_to("/usr/bin/python3")
+            # Simulate the exact early-build failure: the wheel is restored,
+            # but the previous refs were never advanced by the coordinator.
+            git("update-ref", "refs/project-os/installed-v1", older)
+            git("update-ref", "refs/project-os/integrated-main-v1", older)
+            record = {"request": {"target_sha": head}, "previous": source_receipt}
+            launcher = home / ".local/bin/project-os-v3"
+            launcher.parent.mkdir(parents=True)
+            launcher.parent.chmod(0o755)
+            launcher.touch(mode=0o700)
+            launcher.write_bytes((kit / "tools/launcher.py").read_bytes())
+            original = (launcher.stat().st_ino, launcher.stat().st_mtime_ns, launcher.read_bytes())
+            collision = kit / "previous-file"
+            collision.write_text("ignored local bytes")
+            with self.assertRaises(RuntimeError):
+                maintenance.reconcile_restored_distribution(record, head, "main", older)
+            self.assertEqual(collision.read_text(), "ignored local bytes")
+            self.assertEqual(git("rev-parse", "HEAD"), head)
+            collision.unlink()
+            self.assertEqual(maintenance.reconcile_restored_distribution(record, head, "main", older), older)
+            self.assertEqual(maintenance.reconcile_restored_distribution(record, older, "main", older), older)
+            self.assertEqual((launcher.stat().st_ino, launcher.stat().st_mtime_ns, launcher.read_bytes()),
+                             original)
+            maintenance.verify_launcher(older)
+            launcher.parent.chmod(0o775)
+            with self.assertRaises(PermissionError):
+                maintenance.verify_launcher(older)
+            launcher.parent.chmod(0o755)
+            launcher.write_text("#!/bin/sh\nexit 0\n")
+            with self.assertRaises(RuntimeError):
+                maintenance.verify_launcher(older)
+            self.assertEqual(maintenance.bound_checkout(source_receipt), (older, "main"))
+            git("merge", "--ff-only", head)
+            git("update-ref", "refs/project-os/installed-v1", head)
+            git("update-ref", "refs/project-os/integrated-main-v1", head)
+            config.write_bytes(b"changed runtime")
+            self.assertEqual(self.diagnostics.collect("integrations")["status"], "unavailable")
+            # A descendant can carry the same state schema and still be unbound.
+            sentinel = self.root / "source-loaded"
+            (kit / "tools/provider_setup.py").write_text(
+                f"from pathlib import Path\nPath({str(sentinel)!r}).touch()\n")
+            commit("unapproved local code")
+            data = self.diagnostics.collect("integrations")
+            self.assertEqual(data["status"], "unavailable")
+            self.assertFalse(sentinel.exists())
 
     def test_service_uses_exact_unit_read_only(self):
         from unittest.mock import Mock

@@ -13,11 +13,31 @@ case "$origin" in
   *) echo 'Unexpected CI origin' >&2; exit 1 ;;
 esac
 git config --local remote.origin.url https://github.com/codefusion-repo/project-os-v3.git
-install=local-bridge/scripts/install.sh
+# The PR checkout cannot satisfy production main/CI provenance. Exercise the
+# same interpreter, transaction and worker directly in this disposable fixture.
+ci_install() {
+  python3 -I -B - "$@" <<'PYCI'
+import os, sys
+from pathlib import Path
+from runpy import run_path
+kit = Path.cwd()
+sha = sys.argv[1]
+wheel = sys.argv[2] if len(sys.argv) == 3 else None
+api = run_path(str(kit / "local-bridge/scripts/upgrade.py"))
+os.umask(0o077)
+try:
+    api["verify_checkout"](kit, sha)
+    run = api["build_runner"]()
+    with api["checkout_guard"](kit) as (guard, fd):
+        api["initial_install"](kit, sha, wheel, guard, fd, run=run)
+except ValueError as exc:
+    raise SystemExit(str(exc))
+PYCI
+}
 expect_block() {
   local reason="$1"; shift
   local output
-  if output="$(bash "$install" "$@" 2>&1)"; then
+  if output="$(ci_install "$@" 2>&1)"; then
     echo 'Unexpected installer success' >&2; exit 1
   fi
   [[ "$output" == *"$reason"* ]] || { echo 'Unexpected rejection reason' >&2; exit 1; }
@@ -37,7 +57,7 @@ rm -- "$sentinel"
 bad_python="$(mktemp -d "$RUNNER_TEMP/bridge-untrusted-python.XXXXXXXX")"
 ln -s "$(command -v python3)" "$bad_python/python3"
 chmod 0777 "$bad_python"
-PATH="$bad_python:$PATH" expect_block 'BRIDGE INTERPRETER REJECTED: Unsafe host interpreter parent' "$GITHUB_SHA"
+PATH="$bad_python:$PATH" expect_block 'Unsafe host interpreter parent' "$GITHUB_SHA"
 unlink "$bad_python/python3"
 rmdir "$bad_python"
 [ ! -e local-bridge/.venv ] && [ ! -L local-bridge/.venv ]
@@ -57,13 +77,13 @@ host = upgrade.host_interpreter_identity(Path(sys.argv[1]))
 assert host["resolved"] == "host:" + str(Path("/usr/bin/python3").resolve(strict=True))
 PY
 chmod 0777 "$bad_alias"
-PATH="$bad_alias/bin:$PATH" expect_block 'BRIDGE INTERPRETER REJECTED: Unsafe host interpreter parent' "$GITHUB_SHA"
+PATH="$bad_alias/bin:$PATH" expect_block 'Unsafe host interpreter parent' "$GITHUB_SHA"
 unlink "$bad_alias/bin"
 rmdir "$bad_alias"
 [ ! -e local-bridge/.venv ] && [ ! -L local-bridge/.venv ]
 [ ! -e local-bridge/.venv-install.guard/active.json ] && [ ! -L local-bridge/.venv-install.guard/active.json ]
 echo 'HOST DIRECTORY ALIAS PREFLIGHT NEGATIVE PASS'
-PIP_INDEX_URL=http://127.0.0.1:1 PIP_EXTRA_INDEX_URL=http://127.0.0.1:1 PIP_REQUIRE_VIRTUALENV=false bash "$install" "$GITHUB_SHA"
+PIP_INDEX_URL=http://127.0.0.1:1 PIP_EXTRA_INDEX_URL=http://127.0.0.1:1 PIP_REQUIRE_VIRTUALENV=false ci_install "$GITHUB_SHA"
 venv=local-bridge/.venv
 # Check the actual installed interpreter, not a substitute executable, and
 # prove the public coordinator completed its durable transaction.
@@ -83,7 +103,7 @@ with upgrade.checkout_guard(kit) as (guard, fd):
     assert not (guard / upgrade.ACTIVE).is_symlink()
     assert not (guard.parent / upgrade.BACKUP).exists()
     assert not (guard.parent / upgrade.BACKUP).is_symlink()
-print("PUBLIC_INSTALL_TRANSACTION_PASS", "interpreter_sha256=" + host["sha256"])
+print("FIXTURE_INSTALL_TRANSACTION_PASS", "interpreter_sha256=" + host["sha256"])
 PY
 for cli in project-os-bridge-http project-os-bridge-init project-os-bridge-admin project-os-drive project-os-resend; do
   "$venv/bin/$cli" --help >/dev/null
@@ -105,7 +125,7 @@ assert all(actual[name]==version for name,version in expected.items()), 'Install
 print('INSTALLED LOCK CLOSURE PASS')
 PY
 before="$(sha256sum "$venv/pyvenv.cfg")"
-bash "$install" "$GITHUB_SHA"
+ci_install "$GITHUB_SHA"
 wrong_wheel=$(printf '0%.0s' {1..64})
 expect_block 'Existing bridge environment preserved.' "$GITHUB_SHA" "$wrong_wheel"
 [ "$before" = "$(sha256sum "$venv/pyvenv.cfg")" ]
@@ -119,16 +139,6 @@ print("INSTALL_RECEIPT_PASS")
 PY
 [ -z "$(git status --porcelain --untracked-files=normal)" ]
 echo 'CI INSTALL AND NEGATIVE CONTROLS PASS'
-# Exercise the exact UI preparation command used by supervised maintenance
-# with real prompt_toolkit rather than the selector unit-test wheel fixture.
-ui_home="$(mktemp -d "$RUNNER_TEMP/project-os-ui.XXXXXXXX")"
-env -i PATH=/usr/bin:/bin HOME="$ui_home" LC_ALL=C PIP_CONFIG_FILE=/dev/null \
-  /bin/sh "$PWD/install.sh" --prepare-current "$GITHUB_SHA"
-"$ui_home/.local/bin/project-os-v3" --help >/dev/null
-.venv/bin/python -I -c 'import importlib.metadata as m; import prompt_toolkit; assert m.version("prompt_toolkit") == "3.0.53"'
-[ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]
-[ -z "$(git status --porcelain --untracked-files=normal)" ]
-echo 'SUPERVISED UI PREPARATION COMMAND PASS'
 # Compare installed retained source files with the exact publishing commit
 # recorded by PyPI. Data only: never import or execute downloaded source.
 upstream=191854fba83d1c69534f974564af85632372d995

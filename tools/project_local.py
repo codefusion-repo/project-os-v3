@@ -1,4 +1,5 @@
 """Project-local preferences and Git privacy preflight; no central project registry."""
+import hashlib
 import json
 import os
 import re
@@ -7,14 +8,129 @@ import subprocess
 import time
 from collections import deque
 import uuid
-import urllib.error
-import urllib.request
+from runpy import run_path
 from pathlib import Path
 
 
 class ProjectError(ValueError):
     pass
 
+
+INSTALL_REF = 'refs/project-os/installed-v1'
+INTEGRATED_REF = 'refs/project-os/integrated-main-v1'
+OFFICIAL_ORIGIN = 'https://github.com/codefusion-repo/project-os-v3.git'
+
+
+def within(location, root):
+    return location == root or root in location.parents
+
+
+def installation_resource(location, root):
+    home = Path.home()
+    return any(within(location, directory) for directory in
+               (root, home / '.project-os-bridge', home / '.local/share/project-os-v3'))
+
+
+def distribution_path(root):
+    """Identity of the UI distribution without consulting the working tree."""
+    try:
+        if root != Path.home() / 'project-os-v3' or path(root) != root:
+            return False
+        for directory in (root, root / '.git', root / '.venv'):
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                return False
+        marker = root / '.venv/.project-os-v3'
+        info = marker.lstat()
+        expected = b'project-os-v3 isolated environment\n'
+        return (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+                and not info.st_mode & 0o077 and info.st_size == len(expected)
+                and marker.read_bytes() == expected)
+    except (OSError, ValueError):
+        return False
+
+
+def distribution_expected(root):
+    """An incomplete installation is still reserved, even without its UI marker."""
+    return (root == Path.home() / 'project-os-v3'
+            or any(os.path.lexists(root / name) for name in
+                   ('.venv/.project-os-v3', '.git/refs/project-os/installed-v1', '.git/project-os-ui-pending')))
+
+
+def integrated_base(root, revision, ref):
+    history = git(root, 'rev-list', '--first-parent', ref, timeout=10, isolated=True)
+    return revision.encode() in history.stdout.splitlines()
+
+
+def managed_revision(root, *, clean=False):
+    """The bootstrap owns one private distribution, even if other clones exist."""
+    try:
+        if not distribution_path(root):
+            return None
+        run = lambda *args: git(root, *args, timeout=5, isolated=True).stdout.rstrip(b'\n')
+        if run('rev-parse', '--show-toplevel') != os.fsencode(root):
+            return None
+        if run('config', '--local', '--get-all', 'remote.origin.url') != OFFICIAL_ORIGIN.encode():
+            return None
+        keys = run('config', '--local', '--name-only', '--list').lower().splitlines()
+        if any(key.startswith((b'url.', b'include.', b'includeif.', b'http.', b'filter.')) for key in keys):
+            return None
+        if os.path.lexists(root / '.git/project-os-ui-pending'):
+            return None
+        sha = commit(root, run('show-ref', '--verify', '--hash', INSTALL_REF).decode('ascii'), isolated=True)
+        if run('rev-parse', 'HEAD').decode('ascii') != sha or not integrated_base(root, sha, INTEGRATED_REF):
+            return None
+        if clean and (run('status', '--porcelain', '--untracked-files=all')
+                      or any(row[:1] != b'H' for row in run('ls-files', '-v').splitlines())):
+            return None
+        return sha
+    except (OSError, ValueError):
+        return None
+
+
+
+def retained_rollback(root, installed, head, instance):
+    """The coordinator's retained transaction binds the restored wheel to this HEAD."""
+    bridge = root / 'local-bridge'
+    archived = '.venv-install.archive-' + head
+    for location in (bridge / '.venv-install.rollback', bridge / archived,
+                     *bridge.glob(archived + '-[0-9a-f]*')):
+        if not os.path.lexists(location):
+            continue
+        try:
+            info = location.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                return False
+            with os.fdopen(os.open(location / 'transaction.json',
+                                   os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+                info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 16384):
+                    return False
+                tx = json.loads(stream.read(16385))
+            if (type(tx['format']) is int and tx['format'] == 1 and tx['phase'] == 'restored'
+                    and tx['root'] == str(instance) and tx['sha'] == head
+                    and tx['path'] == str(bridge / '.venv') and tx['prior']['reviewed'] == installed
+                    and tx['prior']['identity']['receipt'] == installed):
+                venv = bridge / '.venv'
+                coordinator = root / 'local-bridge/scripts/upgrade.py'
+                if coordinator.resolve(strict=True) != coordinator:
+                    return False
+                blob = git(root, 'show', head + ':local-bridge/scripts/upgrade.py',
+                           isolated=True, timeout=5).stdout
+                if coordinator.read_bytes() != blob:
+                    return False
+                checked = run_path(str(coordinator))
+                if checked['identity'](venv) != tx['prior']['identity']:
+                    continue
+                revision = installed['sha']
+                schema = 'local-bridge/src/project_os_bridge/core.py'
+                return (integrated_base(root, revision, head)
+                        and all('PRODUCTION_STATE_SCHEMA = 1' in git_document(root, sha, schema, isolated=True).splitlines()
+                                for sha in (revision, head)))
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            return False
+    return False
 
 def path(value):
     value = Path(value).expanduser()
@@ -29,15 +145,20 @@ def path(value):
     return value
 
 
-def git(root, *args, check=True, timeout=None):
+def git(root, *args, check=True, timeout=None, isolated=False):
     environment = dict(os.environ)
     for key in tuple(environment):
         if key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY',
                    'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_REPLACE_REF_BASE', 'GIT_CONFIG_COUNT') or key.startswith(('GIT_CONFIG_KEY_', 'GIT_CONFIG_VALUE_')):
             environment.pop(key, None)
+    if isolated:
+        environment = {'PATH': '/usr/bin:/bin', 'HOME': str(Path.home()), 'LC_ALL': 'C',
+                       'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
+                       'GIT_OPTIONAL_LOCKS': '0'}
     environment['GIT_NO_REPLACE_OBJECTS'] = '1'
+    environment['GIT_NO_LAZY_FETCH'] = '1'
     try:
-        result = subprocess.run(['git', '-C', str(root), '-c', 'core.fsmonitor=false', *args],
+        result = subprocess.run(['/usr/bin/git' if isolated else 'git', '-C', str(root), '-c', 'core.fsmonitor=false', *args],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, env=environment, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ProjectError('No se pudo consultar Git localmente.') from exc
@@ -259,7 +380,7 @@ def discover_projects(start, exclude=None):
         raise ProjectError('La ruta de proyecto debe ser un directorio accesible.')
     found = []
     for candidate in (start, *start.parents):
-        if exclude is not None and candidate == exclude:
+        if exclude is not None and installation_resource(candidate, exclude):
             continue
         if (candidate / '.project-os' / 'config.json').exists():
             config = {'_blocked': True} if private_tracked(candidate / '.project-os') else read_config(candidate)
@@ -268,42 +389,31 @@ def discover_projects(start, exclude=None):
     return found
 
 
-def commit(root, revision):
+def commit(root, revision, *, isolated=False):
     if not re.fullmatch(r'[0-9a-f]{40}', revision):
         raise ProjectError('La referencia del kit debe ser un SHA completo.')
-    result = git(root, 'rev-parse', '--verify', revision + '^{commit}', check=False)
+    result = git(root, 'rev-parse', '--verify', revision + '^{commit}', check=False, isolated=isolated)
     if result.returncode or result.stdout.decode('ascii', 'ignore').strip() != revision:
         raise ProjectError('La revisión solicitada no está disponible localmente; no se mezclaron instrucciones.')
     return revision
 
 
-def canonical_json(endpoint):
-    """Read bounded public metadata from the one canonical repository."""
-    url = 'https://api.github.com/repos/codefusion-repo/project-os-v3/' + endpoint
-    request = urllib.request.Request(url, headers={'Accept': 'application/vnd.github+json',
-                                                   'User-Agent': 'project-os-v3'})
-
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            return None
-
+def bootstrap_gate(operation, *args, **kwargs):
+    # Callers from the distribution verify its binding before using these helpers.
+    gate = run_path(str(Path(__file__).with_name('bootstrap_gate.py')))
     try:
-        with urllib.request.build_opener(NoRedirect()).open(request, timeout=10) as response:
-            if response.status != 200 or response.geturl() != url:
-                raise ProjectError('No se pudo verificar el SHA en el repositorio canónico.')
-            # A bounded response prevents accepting arbitrary remote content as evidence.
-            payload = response.read(1024 * 1024 + 1)
-            if len(payload) > 1024 * 1024:
-                raise ProjectError('La respuesta del repositorio canónico excede el límite permitido.')
-            data = json.loads(payload)
-    except (OSError, ValueError, urllib.error.URLError) as exc:
-        raise ProjectError('No se pudo verificar el SHA en el repositorio canónico; comprueba acceso y disponibilidad.') from exc
-    return data
+        return gate[operation](*args, **kwargs)
+    except gate['ProjectError'] as exc:
+        raise ProjectError(str(exc)) from None
+
+
+def canonical_json(endpoint):
+    return bootstrap_gate('canonical_json', endpoint)
 
 
 def verify_canonical(root, revision):
     """Verify the exact local commit is retrievable from the canonical GitHub repo."""
-    revision = commit(root, revision)
+    revision = commit(root, revision, isolated=True)
     data = canonical_json('commits/' + revision)
     if not isinstance(data, dict) or data.get('sha') != revision:
         raise ProjectError('El repositorio canónico no confirmó el SHA solicitado.')
@@ -311,64 +421,27 @@ def verify_canonical(root, revision):
 
 
 def bootstrap_wheel(revision, *, api=None):
-    """Find the exact integrated push CI and its wheel receipt without a login."""
-    api = api or canonical_json
-    if not re.fullmatch(r"[0-9a-f]{40}", revision):
-        raise ProjectError("Revisión instalada inválida.")
-    repo_id = 1456935737
-    required = {"tests", "probe", "dependency-evidence", "build-backend-evidence"}
-    try:
-        # A successful PR/merge-preview run is not an integrated main run.
-        evidence = api("actions/runs?head_sha=" + revision + "&event=push&branch=main&per_page=100")
-        runs = evidence["workflow_runs"]
-        if evidence["total_count"] != len(runs):
-            raise ValueError()
-        matches = [run for run in runs if run["workflow_id"] == 417662346
-                   and run["path"].split("@", 1)[0] == ".github/workflows/selector-ci.yml"
-                   and run["event"] == "push" and run["head_branch"] == "main"
-                   and run["head_sha"] == revision and run["repository"]["id"] == repo_id
-                   and run["head_repository"]["id"] == repo_id]
-        run = max(matches, key=lambda value: value["id"])
-        run_id, attempt = run["id"], run["run_attempt"]
-        if (type(run_id) is not int or run_id <= 0 or type(attempt) is not int or attempt <= 0
-                or run["status"] != "completed" or run["conclusion"] != "success"):
-            raise ValueError()
-        jobs = api(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
-        if jobs["total_count"] != len(jobs["jobs"]):
-            raise ValueError()
-        names = [job["name"] for job in jobs["jobs"] if job["head_sha"] == revision
-                 and job["status"] == "completed" and job["conclusion"] == "success"]
-        if not required <= set(names) or any(names.count(name) != 1 for name in required):
-            raise ValueError()
-        artifacts = api(f"actions/runs/{run_id}/artifacts?per_page=100")
-        if artifacts["total_count"] != len(artifacts["artifacts"]):
-            raise ValueError()
-        prefix = f"maintenance-wheel-{attempt}-"
-        found = [item for item in artifacts["artifacts"] if item["name"].startswith(prefix)]
-        if len(found) != 1:
-            raise ValueError()
-        artifact = found[0]
-        identity = artifact["workflow_run"]
-        wheel = artifact["name"][len(prefix):]
-        if (artifact["expired"] is not False or not re.fullmatch(r"[0-9a-f]{64}", wheel)
-                or identity["id"] != run_id or identity["repository_id"] != repo_id
-                or identity["head_repository_id"] != repo_id or identity["head_branch"] != "main"
-                or identity["head_sha"] != revision):
-            raise ValueError()
-        return wheel
-    except (KeyError, TypeError, ValueError, AttributeError) as exc:
-        raise ProjectError("No se confirmó el CI integrado y el wheel de esta versión. Consulta Actualización o el estado de CI; no se instaló el runtime.") from None
+    return bootstrap_gate('bootstrap_wheel', revision, api=api)
 
 
-def git_document(root, revision, relative):
+def canonical_main(*, api=None):
+    return bootstrap_gate('canonical_main', api=api)
+
+
+def approved_bootstrap(revision, *, api=None):
+    return bootstrap_gate('approved_bootstrap', revision, api=api)
+
+
+def git_document(root, revision, relative, *, isolated=False):
     if not re.fullmatch(r'[a-zA-Z0-9_./-]+', relative) or '..' in Path(relative).parts:
         raise ProjectError('Ruta operativa inválida.')
-    tree = git(root, 'ls-tree', '-z', revision, '--', relative, check=False)
+    tree = git(root, 'ls-tree', '-z', revision, '--', relative, check=False, isolated=isolated)
     entry = tree.stdout.rstrip(b'\0').split(b'\t', 1)
     if tree.returncode or len(entry) != 2 or entry[1] != relative.encode('utf-8') or not entry[0].startswith((b'100644 blob ', b'100755 blob ')):
         raise ProjectError('El documento operativo no es un archivo regular de la revisión seleccionada.')
-    result = git(root, 'show', revision + ':' + relative, check=False)
-    if result.returncode:
+    result = git(root, 'show', revision + ':' + relative, check=False, isolated=isolated)
+    object_id = hashlib.sha1(b'blob ' + str(len(result.stdout)).encode() + b'\0' + result.stdout).hexdigest()
+    if result.returncode or entry[0].split()[-1] != object_id.encode():
         raise ProjectError('Falta un documento operativo en la revisión seleccionada.')
     try:
         return result.stdout.decode('utf-8')
@@ -383,8 +456,8 @@ DISCOVERY_EXCLUDED = frozenset({
 })
 
 
-def github_origin(root, *, timeout=None):
-    raw = git(root, "config", "--local", "--get-all", "remote.origin.url", check=False, timeout=timeout)
+def github_origin(root, *, timeout=None, isolated=False):
+    raw = git(root, "config", "--local", "--get-all", "remote.origin.url", check=False, timeout=timeout, isolated=isolated)
     urls = os.fsdecode(raw.stdout).splitlines()
     if len(urls) != 1:
         return None
@@ -407,7 +480,7 @@ def discover_checkouts(location, *, exclude=None, max_depth=4, max_directories=5
         raise ProjectError("La detección automática está limitada al home.")
     exclude = path(exclude) if exclude is not None else None
     def excluded(candidate):
-        return exclude is not None and (candidate == exclude or exclude in candidate.parents)
+        return exclude is not None and within(candidate, exclude)
     if excluded(root):
         return [], False
     if not automatic:
@@ -515,7 +588,7 @@ def adopt_checkout(root, central, revision, *, preview=False):
     """Prepare a minimal reviewable local diff, preserving the repo's own rules."""
     import tempfile
 
-    if root == central or git_root(root) != root:
+    if installation_resource(root, central) or git_root(root) != root:
         raise ProjectError("Selecciona la raíz de un checkout separado.")
     if private_tracked(root / ".project-os"):
         raise ProjectError("Hay configuración privada versionada. Requiere una corrección separada.")

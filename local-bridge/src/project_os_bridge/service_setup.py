@@ -1,11 +1,14 @@
 """Local-only preparation of a private supervised HTTPS instance."""
+import ctypes
 import getpass
 import json
 import os
 import re
+import shutil
+import ssl
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import warnings
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,8 +19,13 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID, ExtendedKeyUsageOID
 
-from .private_paths import SAFE_PATH, checked_path, private_directory
+from .private_paths import SAFE_PATH, checked_path, private_directory, private_file
+from .maintenance import private_bytes, save, sync_dir
+from .maintenance_guard import TLS_RENEWAL
 from .workos_auth import load_config
+
+TLS_FILES = ("ca.pem", "server.pem", "server-key.pem")
+TLS_LIMIT = 16 * 1024
 
 
 def write_new(path, data):
@@ -60,6 +68,119 @@ def generate_tls(directory):
         write_new(directory / path, data)
 
 
+def tls_status(directory):
+    private_directory(directory)
+    result = {"renewal_pending": os.path.lexists(directory / TLS_RENEWAL)}
+    now = datetime.now(timezone.utc)
+    for label, name in zip(("ca", "server"), TLS_FILES[:2]):
+        cert = x509.load_pem_x509_certificate(private_bytes(directory / name, TLS_LIMIT))
+        result[label] = {
+            "expires_at": cert.not_valid_after_utc.isoformat(),
+            "valid_now": cert.not_valid_before_utc <= now < cert.not_valid_after_utc,
+        }
+    return result
+
+
+def validate_tls(directory):
+    # Exercise the actual trust path, server key and loopback name without
+    # binding a socket or using the network.
+    ca, cert, key = (directory / name for name in TLS_FILES)
+    authority, = x509.load_pem_x509_certificates(private_bytes(ca, TLS_LIMIT))
+    leaf, = x509.load_pem_x509_certificates(private_bytes(cert, TLS_LIMIT))
+    if private_file(key).st_size > TLS_LIMIT:
+        raise ValueError("TLS key exceeds size limit")
+    authority.verify_directly_issued_by(authority)
+    leaf.verify_directly_issued_by(authority)
+    client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    client.load_verify_locations(cafile=str(ca))
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(str(cert), str(key), password=lambda: "")
+    client_in, client_out, server_in, server_out = (ssl.MemoryBIO() for _ in range(4))
+    peers = [
+        (client.wrap_bio(client_in, client_out, server_hostname="127.0.0.1"), client_out, server_in),
+        (server.wrap_bio(server_in, server_out, server_side=True), server_out, client_in),
+    ]
+    for _ in range(8):
+        complete = True
+        for peer, outbound, inbound in peers:
+            try:
+                peer.do_handshake()
+            except ssl.SSLWantReadError:
+                complete = False
+            inbound.write(outbound.read())
+        if complete:
+            return
+    raise ssl.SSLError("Unconfirmed loopback TLS handshake")
+
+
+def exchange_tls_candidate(stage, pending):
+    # On Linux/WSL atomically exchange the complete directories. A rename via
+    # an intermediate name would briefly remove the existing start fence.
+    renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if renameat2 is None:
+        raise OSError("Atomic TLS candidate exchange unavailable")
+    renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                          ctypes.c_char_p, ctypes.c_uint)
+    at_fdcwd, rename_exchange = -100, 2
+    if renameat2(at_fdcwd, os.fsencode(stage), at_fdcwd, os.fsencode(pending), rename_exchange):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), pending)
+
+
+def renew_tls(directory):
+    pending = directory / TLS_RENEWAL
+    private_directory(directory)
+    resuming = os.path.lexists(pending)
+    expired = False
+    if resuming:
+        try:
+            validate_tls(pending)
+        except ssl.SSLCertVerificationError as exc:
+            if exc.verify_code != 10:  # X509_V_ERR_CERT_HAS_EXPIRED
+                raise
+            expired = True
+    else:
+        for name in TLS_FILES:
+            private_bytes(directory / name, TLS_LIMIT)
+    if not resuming or expired:
+        stage = Path(tempfile.mkdtemp(prefix=".tls-stage-", dir=directory))
+        try:
+            generate_tls(stage)
+            validate_tls(stage)
+            sync_dir(stage)
+        except BaseException:
+            shutil.rmtree(stage)
+            raise
+        if expired:
+            exchange_tls_candidate(stage, pending)
+        else:
+            stage.rename(pending)
+    # A visible guard may follow a rename whose sync failed. Confirm its
+    # link on every attempt before touching active files or an exchanged set.
+    sync_dir(directory)
+    if expired:
+        shutil.rmtree(stage)
+    # The complete candidate stays intact until all replacements are durable.
+    # A killed operator leaves this directory as a start fence and replay source.
+    stage = Path(tempfile.mkdtemp(prefix=".tls-stage-", dir=directory))
+    try:
+        for name in TLS_FILES:
+            write_new(stage / name, private_bytes(pending / name, TLS_LIMIT))
+            (stage / name).replace(directory / name)
+        validate_tls(directory)
+        sync_dir(stage)
+        sync_dir(directory)
+    except BaseException:
+        shutil.rmtree(stage)
+        raise
+    # Keep the retired candidate intact until its rename is durable. After
+    # an interrupted sync, the guard may return under its original name.
+    pending.replace(stage)
+    sync_dir(directory)
+    shutil.rmtree(stage)
+    return tls_status(directory)
+
+
 def render_unit(root, python):
     return f"""[Unit]
 Description=Project OS Local Bridge
@@ -98,6 +219,50 @@ def new_service_directory(root):
             stage.rename(service)
 
 
+def prepare_initial_jobs(state):
+    """Resume only a recorded first creation, before publishing the unit."""
+    from .core import Jobs, verify_jobs_schema
+    import sqlite3
+
+    marker = state / ".jobs-initializing"
+    db, logs = state / "jobs.sqlite3", state / "logs"
+    private_directory(state)
+    if not any(os.path.lexists(path) for path in (marker, db, logs)):
+        save(marker, {"format": 1})
+    pending = os.path.lexists(marker)
+    if pending:
+        # A complete marker is published atomically. Recognize the previous
+        # complete marker format only to resume an interrupted initial creation.
+        if private_bytes(marker, 64) not in (b"initial jobs v1\n", b'{"format": 1}'):
+            raise ValueError("Unverified initial jobs creation")
+        sync_dir(state)
+        if os.path.lexists(logs):
+            private_directory(logs)
+            if any(logs.iterdir()):
+                raise RuntimeError("Historical job logs preserved")
+        if os.path.lexists(db):
+            private_file(db)
+            # CREATE IF NOT EXISTS can resume a partial schema, never
+            # initialize over data or an unrelated database.
+            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+                tables = {row[0] for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")}
+                if tables - {"jobs", "job_events", "artifacts", "sqlite_sequence"}:
+                    raise RuntimeError("Unknown jobs database preserved")
+                for table in tables & {"jobs", "job_events", "artifacts"}:
+                    if conn.execute("SELECT 1 FROM " + table + " LIMIT 1").fetchone():
+                        raise RuntimeError("Historical jobs preserved")
+                verify_jobs_schema(conn, initializing=True)
+        Jobs(state, verify_on_create=True)
+        marker.unlink()
+    else:
+        if not os.path.lexists(db):
+            raise RuntimeError("Historical jobs database unavailable")
+        Jobs(state, read_only=True).verify_schema()
+    # A retry after unlink succeeded but fsync failed must confirm durability.
+    sync_dir(state)
+
+
 def prepare_service(root, tunnel, runtime_key):
     if os.getuid() == 0:
         raise PermissionError("Unprivileged account required")
@@ -121,6 +286,7 @@ def prepare_service(root, tunnel, runtime_key):
     # Guided setup publishes the completed service as one directory; interruption
     # before publication leaves the saved OAuth instance available for retry.
     with new_service_directory(root) as target:
+        prepare_initial_jobs(root / "state")
         generate_tls(target)
         runtime = {"tunnel": str(tunnel), "tunnel_id": verifier.resource.rsplit("/", 1)[-1]}
         write_new(target / "runtime.json", json.dumps(runtime).encode())

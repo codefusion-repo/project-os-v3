@@ -6,12 +6,14 @@ import sys
 import signal
 import time
 from pathlib import Path
-import sqlite3
 import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
+
+from project_os_bridge.core import Jobs
+from project_os_bridge import maintenance as m
 
 spec = importlib.util.spec_from_file_location(
     "upgrade", Path(__file__).resolve().parents[1] / "scripts/upgrade.py")
@@ -23,7 +25,8 @@ class UpgradeTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.kit = Path(temp.name)
+        self.kit = Path(temp.name).resolve() / "project-os-v3"
+        self.kit.mkdir(mode=0o700)
         self.bridge = self.kit / "local-bridge"
         self.bridge.mkdir(mode=0o700)
         self.venv = self.bridge / ".venv"
@@ -70,6 +73,126 @@ class UpgradeTests(unittest.TestCase):
         with upgrade.checkout_guard(self.kit):
             return upgrade.restore(self.venv, self.backup, self.active, self.sha, self.bound)
 
+    def test_direct_install_requires_managed_main_ci_digest_and_live_git(self):
+        kit = self.kit / "project-os-v3"
+        reviewed = Mock(return_value=self.wheel)
+        binding = Mock(return_value=self.sha)
+        ref = f"{self.sha}\trefs/heads/main"
+        with (patch.object(Path, "home", return_value=self.kit),
+              patch.object(upgrade, "run_path", return_value={"approved_bootstrap": reviewed,
+                                                            "managed_revision": binding}),
+              patch.object(upgrade, "git", side_effect=lambda _kit, op, *_args: ref if op == "ls-remote" else "")):
+            with self.assertRaisesRegex(ValueError, "Expected CI wheel"):
+                upgrade.approved_direct_install(kit, self.sha, None, initial=True)
+            with self.assertRaisesRegex(PermissionError, "Managed installation required"):
+                upgrade.approved_direct_install(self.kit, self.sha, self.wheel, initial=True)
+            reviewed.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "Unapproved CI wheel digest"):
+                upgrade.approved_direct_install(kit, self.sha, "f" * 64, initial=True)
+            ref = f'{"f" * 40}\trefs/heads/main'
+            with self.assertRaisesRegex(ValueError, "Main moved"):
+                upgrade.approved_direct_install(kit, self.sha, self.wheel, initial=True)
+            ref = f"{self.sha}\trefs/heads/main"
+            upgrade.approved_direct_install(kit, self.sha, self.wheel, initial=True)
+            binding.return_value = self.old_sha
+            with self.assertRaisesRegex(PermissionError, "receipt mismatch"):
+                upgrade.approved_direct_install(kit, self.sha, self.wheel, initial=True)
+
+    def test_direct_install_retries_exact_initial_journal_with_or_without_partial_venv(self):
+        (self.kit / ".git").mkdir(mode=0o700)
+
+        def build(_kit, sha, wheel, active, tx, fds):
+            self.assertFalse(self.venv.exists())
+            self.assertEqual(upgrade.private_json(active), tx)
+            self.assertEqual((sha, wheel, len(fds)), (self.sha, self.wheel, 1))
+            with self.assertRaises(BlockingIOError), upgrade.checkout_guard(self.kit):
+                self.fail("Build ran outside the checkout guard")
+            self.make_venv(self.venv, "completed")
+            self.write_receipt(self.venv, sha, wheel)
+
+        def install(digest):
+            with patch.object(upgrade.sys, "argv", ["upgrade.py", "install", self.sha,
+                                                   "--expected-wheel", digest]):
+                upgrade.main()
+
+        with (patch.object(upgrade, "__file__", str(self.bridge / "scripts/upgrade.py")),
+              patch.object(upgrade.sys, "prefix", sys.base_prefix),
+              patch.object(upgrade, "verify_checkout"),
+              patch.object(upgrade, "approved_direct_install") as approved,
+              patch.object(upgrade, "build_runner", return_value=build)):
+            for partial in (False, True):
+                with self.subTest(partial=partial):
+                    shutil.rmtree(self.venv)
+                    tx = upgrade.new_transaction(self.venv, self.sha, self.wheel)
+                    if partial:
+                        self.venv.mkdir(mode=0o700)
+                        (self.venv / "partial").write_bytes(b"private incomplete build")
+                        tx.update(phase="writing", group=os.getpgrp())
+                        upgrade.save_json(self.active, tx)
+                        with self.assertRaises(SystemExit):
+                            install(self.wheel)
+                        self.assertTrue((self.venv / "partial").exists())
+                        tx["group"] = None
+                    upgrade.save_json(self.active, tx)
+                    before = self.active.read_bytes()
+                    with self.assertRaises(SystemExit):
+                        install("a" * 64)
+                    self.assertEqual(self.active.read_bytes(), before)
+                    self.assertEqual(self.venv.exists(), partial)
+                    install(self.wheel)
+                    approved.assert_called_with(self.kit, self.sha, self.wheel, initial=True)
+                    self.assertFalse(self.active.exists())
+                    self.assertEqual(upgrade.identity(self.venv)["receipt"],
+                                     {"sha": self.sha, "wheel_sha256": self.wheel})
+                    archived = list(self.guard.glob("candidate-*"))
+                    self.assertEqual(len(archived), int(partial))
+                    if partial:
+                        self.assertEqual((archived[0] / "partial").read_bytes(), b"private incomplete build")
+
+    def test_initial_retry_after_reboot_publishes_current_boot_before_worker_permit(self):
+        shutil.rmtree(self.venv)
+        self.venv.mkdir(mode=0o700)
+        (self.venv / "partial").write_bytes(b"incomplete before reboot")
+        previous_boot = "00000000-0000-0000-0000-000000000001"
+        current_boot = "00000000-0000-0000-0000-000000000002"
+        old_group, new_group = 123, 456
+        child = Mock(pid=new_group, wait=Mock(return_value=0))
+        host = dict.fromkeys(upgrade.INTERPRETER_FIELDS)
+
+        def permit(_fd, data):
+            self.assertEqual(data, b"Y")
+            published = upgrade.private_json(self.active)
+            self.assertEqual((published["group"], published["boot"], published["phase"]),
+                             (new_group, current_boot, "writing"))
+            with self.assertRaisesRegex(RuntimeError, "process group"):
+                upgrade.no_writers(published)
+            self.make_venv(self.venv, "completed")
+            self.write_receipt(self.venv, self.sha, self.wheel)
+            return len(data)
+
+        def build(*args):
+            upgrade.launch_build(*args, host=host)
+
+        with (patch.object(upgrade, "boot_id", return_value=previous_boot),
+              upgrade.checkout_guard(self.kit)):
+            tx = upgrade.new_transaction(self.venv, self.sha, self.wheel)
+            tx.update(group=old_group, phase="writing")
+            upgrade.save_json(self.active, tx)
+        with (patch.object(upgrade, "boot_id", return_value=current_boot),
+              patch.object(upgrade, "validated_host_python", return_value="/usr/bin/python3"),
+              patch.object(upgrade.subprocess, "Popen", return_value=child),
+              patch.object(upgrade.os, "killpg", side_effect=[None, ProcessLookupError(), ProcessLookupError()]) as kill,
+              patch.object(upgrade.os, "write", side_effect=permit) as release,
+              upgrade.checkout_guard(self.kit) as (guard, fd)):
+            upgrade.initial_install(self.kit, self.sha, self.wheel, guard, fd, run=build)
+        release.assert_called_once()
+        child.wait.assert_called_once()
+        self.assertEqual([attempt.args for attempt in kill.call_args_list], [(new_group, 0)] * 3)
+        self.assertFalse(self.active.exists())
+        archived, = self.guard.glob("candidate-*")
+        self.assertEqual((archived / "partial").read_bytes(), b"incomplete before reboot")
+        upgrade.validate_receipt(self.venv, self.sha, self.wheel)
+
     def test_success_and_explicit_restore_at_original_path(self):
         self.replace(self.candidate)
         self.assertEqual((self.venv / "identity").read_text(), "new")
@@ -79,192 +202,132 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual((self.backup / "candidate/identity").read_text(), "new")
 
 
-    def relocate(self, sha, *, unarchive=False, root=None):
-        with upgrade.checkout_guard(self.kit) as (guard, fd):
-            upgrade.relocate_backup(self.kit, guard, sha, self.bound, root,
-                                    unarchive=unarchive)
-
-    def test_consecutive_offline_upgrades_and_reverse_rollback(self):
-        self.replace(self.candidate)
-        archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
-        before = (self.backup / upgrade.TRANSACTION).read_bytes()
-        self.relocate(self.sha)
-        self.relocate(self.sha)  # idempotent, no new copy
-        self.assertEqual((archive / upgrade.TRANSACTION).read_bytes(), before)
-        self.assertFalse(self.backup.exists())
-        with self.assertRaises(RuntimeError):
-            upgrade.check_release(self.kit, self.sha, self.guard, self.bound)
-
-        next_sha, next_wheel = "5" * 40, "6" * 64
-        def build(kit, sha, wheel, active, tx, fds):
-            self.make_venv(self.venv, "next")
-            self.write_receipt(self.venv, sha, wheel)
-        with upgrade.checkout_guard(self.kit) as (guard, fd):
-            upgrade.replace(self.kit, next_sha, next_wheel, guard, (fd,),
-                            self.bound, self.sha, self.wheel, run=build)
-        self.assertTrue(archive.is_dir())
-        upgrade.check_release(self.kit, next_sha, self.guard, self.bound)
-        with self.assertRaises(RuntimeError):
-            self.relocate(self.sha, unarchive=True)
-        with upgrade.checkout_guard(self.kit):
-            upgrade.restore(self.venv, self.backup, self.active,
-                                            next_sha, self.bound)
-        self.assertEqual((self.venv / "identity").read_text(), "new")
-        self.relocate(next_sha)
-        self.relocate(self.sha, unarchive=True)
-        self.relocate(self.sha, unarchive=True)
-        self.assertEqual((self.backup / upgrade.TRANSACTION).read_bytes(), before)
-        self.restore()
-        self.assertEqual((self.venv / "identity").read_text(), "old")
-        self.assertTrue((self.bridge / (upgrade.ARCHIVE_PREFIX + next_sha)).is_dir())
-
-    def test_return_to_same_reviewed_sha_reuses_candidate_and_preserves_chain(self):
-        self.replace(self.candidate)
-        candidate = upgrade.identity(self.venv)
-        prior = upgrade.identity(self.backup / "previous")
-        for _ in range(2):
-            self.restore()
-            self.relocate(self.sha)
-            archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
-            self.assertFalse(self.backup.exists())
-            upgrade.check_release(self.kit, self.sha, self.guard, self.bound)
-            self.assertEqual(upgrade.identity(self.venv), prior)
-            self.assertEqual(upgrade.identity(archive / "candidate"), candidate)
-            run = Mock(side_effect=AssertionError("No rebuild"))
-            self.replace(run)
-            run.assert_not_called()
-            self.assertFalse(archive.exists())
-            self.assertEqual(upgrade.identity(self.venv), candidate)
-            self.assertEqual(upgrade.identity(self.backup / "previous"), prior)
-            upgrade.check_release(self.kit, self.sha, self.guard, self.bound)
-
-    def test_return_rejects_wrong_wheel_and_changed_candidate(self):
-        self.replace(self.candidate)
-        self.restore()
-        self.relocate(self.sha)
-        archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
-        run = Mock()
-        with upgrade.checkout_guard(self.kit) as (guard, fd):
-            with self.assertRaises(ValueError):
-                upgrade.replace(self.kit, self.sha, "9"*64, guard, (fd,), self.bound,
-                                self.old_sha, self.old_wheel, run=run)
-        self.write_receipt(archive / "candidate", self.sha, "9"*64)
-        with self.assertRaises(RuntimeError):
-            self.replace(run)
-        run.assert_not_called()
-        self.assertTrue(archive.is_dir())
-        self.assertEqual((self.venv / "identity").read_text(), "old")
-
-    def test_interrupted_return_recovers_prior_without_losing_candidate(self):
-        self.replace(self.candidate)
-        self.restore()
-        self.relocate(self.sha)
-        original_move = upgrade.move
-        def fail(source, target):
-            if source == self.backup / "candidate":
-                raise OSError("synthetic interruption before candidate activation")
-            return original_move(source, target)
-        run = Mock()
-        with patch.object(upgrade, "move", side_effect=fail):
-            with self.assertRaises(upgrade.InstallFailure) as caught:
-                self.replace(run)
-        self.assertEqual(caught.exception.rollback, "restored")
-        self.assertFalse(self.active.exists())
-        self.assertEqual((self.venv / "identity").read_text(), "old")
-        archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
-        self.assertFalse(self.backup.exists())
-        self.assertEqual((archive / "candidate/identity").read_text(), "new")
-        upgrade.check_release(self.kit, self.sha, self.guard, self.bound)
-        record = {"stage": "installing", "request": {"action": "update",
-                  "target_sha": self.sha, "expected_sha": self.old_sha,
-                  "wheel_sha256": self.wheel},
-                  "previous": {"sha": self.old_sha, "wheel_sha256": self.old_wheel}}
-        with patch.object(upgrade, "suspended_request", return_value=record):
-            upgrade.verify_failed_restore(self.kit, self.sha, self.guard, self.bound, None, "fixture")
-            record["request"]["wheel_sha256"] = "9"*64
-            with self.assertRaises(RuntimeError):
-                upgrade.verify_failed_restore(self.kit, self.sha, self.guard, self.bound, None, "fixture")
-        self.replace(run)
-        run.assert_not_called()
-        self.assertEqual((self.venv / "identity").read_text(), "new")
-
-    def test_archive_refuses_active_writer_conflict_and_identity_change(self):
-        self.replace(self.candidate)
-        archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
-        upgrade.save_json(self.active, {})
-        with self.assertRaises(RuntimeError):
-            self.relocate(self.sha)
-        self.active.unlink()
-        with patch.object(upgrade, "group_busy", return_value=True):
-            with self.assertRaises(RuntimeError):
-                self.relocate(self.sha)
-        archive.mkdir(mode=0o700)
-        with self.assertRaises(RuntimeError):
-            self.relocate(self.sha)
-        archive.rmdir()
-        self.write_receipt(self.backup / "previous", self.sha, self.wheel)
-        with self.assertRaises(ValueError):
-            self.relocate(self.sha)
-        self.assertTrue(self.backup.is_dir())
-        self.assertFalse(archive.exists())
-
-    def test_upgrade_rejects_unknown_changed_or_disconnected_archive(self):
-        self.replace(self.candidate)
-        self.relocate(self.sha)
-        archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
-        next_sha, next_wheel = "5" * 40, "6" * 64
-        run = Mock()
-        def attempt(sha=next_sha):
-            with upgrade.checkout_guard(self.kit) as (guard, fd):
-                upgrade.replace(self.kit, sha, next_wheel, guard, (fd,),
-                                self.bound, self.sha, self.wheel, run=run)
-        foreign = self.bridge / (upgrade.ARCHIVE_PREFIX + "unknown")
-        foreign.mkdir(mode=0o700)
-        with self.assertRaises(ValueError):
-            attempt()
-        foreign.rmdir()
-        with self.assertRaises(ValueError):
-            attempt(self.sha)
-        tx = upgrade.read_json(archive / upgrade.TRANSACTION)
-        changed = dict(tx, candidate_identity={**tx["candidate_identity"], "ino": -1})
-        upgrade.save_json(archive / upgrade.TRANSACTION, changed)
-        with self.assertRaises(RuntimeError):
-            attempt()
-        upgrade.save_json(archive / upgrade.TRANSACTION, tx)
-        with patch.object(upgrade, "group_busy", return_value=True):
-            with self.assertRaises(RuntimeError):
-                attempt()
-        self.write_receipt(archive / "previous", self.sha, self.wheel)
-        with self.assertRaises(ValueError):
-            attempt()
-        run.assert_not_called()
-        self.assertFalse(self.active.exists())
-        self.assertFalse(self.backup.exists())
-        self.assertEqual((self.venv / "identity").read_text(), "new")
-
-    def test_public_cli_recovers_chain_without_changing_maintenance_checkout(self):
+    def test_public_cli_rolls_back_and_rebuilds_same_approved_wheel(self):
         self.public_cli_recovery()
 
-    def test_public_cli_archives_verified_failed_production_restore(self):
+    def test_public_cli_confirms_physical_rollback_before_journal_release(self):
+        self.public_cli_recovery(rollback_cut="after_restore")
+
+    def test_public_cli_recovers_rollback_cut_before_archiving_oauth(self):
+        self.public_cli_recovery(rollback_cut="before_archive")
+
+    def test_public_cli_recovers_fenced_rollback_after_failed_transition(self):
+        self.public_cli_recovery(rollback_cut="before_restore")
+
+    def test_public_cli_releases_verified_failed_production_restore(self):
         self.public_cli_recovery(failed=True)
 
-    def public_cli_recovery(self, *, failed=False):
+    def test_public_cli_recovers_process_cut_by_maintenance_id(self):
+        self.public_cli_recovery(cut=True)
+
+    def test_public_cli_recovers_fenced_update_with_intact_predecessor(self):
+        self.public_cli_recovery(interrupted_stage="fenced")
+
+    def test_public_cli_recovers_after_updated_runtime_fails_readiness(self):
+        self.public_cli_recovery(interrupted_stage="starting")
+
+    def test_superseded_backup_rename_cut_does_not_block_rebuild(self):
+        self.replace(self.candidate)
+        self.restore()
+        old = (self.backup / upgrade.TRANSACTION).read_bytes()
+        sync = upgrade.sync_directory
+
+        def interrupted(path):
+            if path == self.bridge and not self.backup.exists():
+                raise OSError("fixture EIO after archive rename")
+            sync(path)
+
+        never_run = Mock()
+        with patch.object(upgrade, "sync_directory", side_effect=interrupted):
+            with self.assertRaises(OSError):
+                self.replace(never_run)
+        never_run.assert_not_called()
+        self.assertFalse(self.active.exists())
+        archive, = self.bridge.glob(upgrade.ARCHIVE_PREFIX + self.sha + "-*")
+        self.assertEqual((archive / upgrade.TRANSACTION).read_bytes(), old)
+        self.assertEqual((archive / "candidate/identity").read_text(), "new")
+        self.assertEqual((self.venv / "identity").read_text(), "old")
+        with self.assertRaisesRegex(ValueError, "Released runtime is unverified"):
+            upgrade.check_release(self.kit, self.sha, self.guard, self.bound)
+        rebuilt = Mock(side_effect=self.candidate)
+        self.replace(rebuilt)
+        rebuilt.assert_called_once()
+        self.assertEqual((archive / upgrade.TRANSACTION).read_bytes(), old)
+
+    def test_reapply_never_runs_partial_candidate_and_preserves_legacy_archives(self):
+        archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
+        archive.mkdir(mode=0o700)
+        (archive / "sentinel").write_text("legacy archive")
+
+        def fail(*args):
+            self.make_venv(self.venv, "partial")
+            raise subprocess.CalledProcessError(49, ["fixture"])
+
+        for _ in range(2):
+            with self.assertRaises(upgrade.InstallFailure):
+                self.replace(fail)
+        self.replace(self.candidate)
+        for archived in self.bridge.glob(upgrade.ARCHIVE_PREFIX + self.sha + "-*"):
+            self.assertEqual((archived / "candidate/identity").read_text(), "partial")
+        self.assertEqual(len(list(self.bridge.glob(upgrade.ARCHIVE_PREFIX + self.sha + "-*"))), 2)
+        self.assertEqual((archive / "sentinel").read_text(), "legacy archive")
+
+    def test_conflicting_backup_and_mount_preserve_current_runtime(self):
+        self.replace(self.candidate)
+        (self.backup / "candidate").mkdir(mode=0o700)
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            self.restore()
+        self.assertEqual((self.venv / "identity").read_text(), "new")
+        (self.backup / "candidate").rmdir()
+        mountinfo = b"1 2 0:1 / " + os.fsencode(self.backup / "previous/submount") + b" rw - tmpfs tmpfs rw\n"
+        with patch("builtins.open", unittest.mock.mock_open(read_data=mountinfo)):
+            with self.assertRaisesRegex(RuntimeError, "mount"):
+                self.restore()
+        self.assertEqual((self.venv / "identity").read_text(), "new")
+        self.assertTrue((self.backup / "previous").exists())
+
+    def public_cli_recovery(self, *, failed=False, cut=False, interrupted_stage=None, rollback_cut=None):
         # Real CLI parser, Git identity, SQLite and filesystem/locks. Mock only
         # external host state and package building.
         def git(*args):
             return upgrade.git(self.kit, *args)
-        git("init", "-q")
+        git("init", "-q", "-b", "main")
+        (self.kit / ".git").chmod(0o700)
         git("config", "user.email", "fixture@example.invalid")
         git("config", "user.name", "fixture")
         git("remote", "add", "origin", upgrade.ORIGIN)
         (self.kit / ".gitignore").write_text(".venv/\n.venv-install.*/\n")
         (self.kit / "tracked").write_text("first")
+        source = Path(upgrade.__file__).resolve().parents[2]
+        launcher_src = self.kit / "tools/launcher.py"
+        launcher_src.parent.mkdir()
+        for relative in ("tools/launcher.py", "tools/project_local.py", "local-bridge/scripts/upgrade.py",
+                         *(f"local-bridge/src/project_os_bridge/{name}.py"
+                           for name in ("core", "private_paths", "maintenance_guard"))):
+            dest = self.kit / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / relative, dest)
+        (self.kit / ".venv").mkdir(mode=0o700)
+        marker = self.kit / ".venv/.project-os-v3"
+        marker.touch(mode=0o600)
+        marker.write_bytes(b"project-os-v3 isolated environment\n")
         git("add", ".")
         git("commit", "-qm", "first")
+        self.old_sha = git("rev-parse", "HEAD")
+        self.write_receipt(self.venv, self.old_sha, self.old_wheel)
+        git("update-ref", upgrade.INSTALL_REF, self.old_sha)
+        git("update-ref", upgrade.INTEGRATED_REF, self.old_sha)
+        (self.kit / "tracked").write_text("second")
+        git("commit", "-qam", "second")
         self.sha = git("rev-parse", "HEAD")
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         fixture = Path(temp.name).resolve()
+        launcher = self.kit.parent / ".local/bin/project-os-v3"
+        launcher.parent.mkdir(parents=True)
+        shutil.copyfile(launcher_src, launcher)
+        launcher.chmod(0o700)
+        old_launcher = (launcher.stat().st_ino, launcher.stat().st_mtime_ns, launcher.read_bytes())
         root = fixture / "instance"
         root.mkdir(mode=0o700)
         # Ignore only host Git markers above the owned fixture.
@@ -272,10 +335,7 @@ class UpgradeTests(unittest.TestCase):
         lexists = os.path.lexists
         for name in ("service", "state"):
             (root / name).mkdir(mode=0o700)
-        db = root / "state/jobs.sqlite3"
-        db.touch(mode=0o600)
-        with sqlite3.connect(db) as conn:
-            conn.executescript("CREATE TABLE jobs(state TEXT, cleanup TEXT);")
+        Jobs(root / "state")
         unit = root / "service" / upgrade.UNIT
         unit.touch(mode=0o600)
         unit.write_text(upgrade.unit_text(root, self.bound))
@@ -297,7 +357,9 @@ class UpgradeTests(unittest.TestCase):
         def local_lock(path):
             return real_lock(root / "service/lifecycle.lock" if path.name ==
                              "project-os-bridge-lifecycle.lock" else path)
+        builds = []
         def build(kit, sha, wheel, active, tx, fds):
+            builds.append(sha)
             self.make_venv(self.venv, sha)
             if failed and sha == self.sha:
                 raise subprocess.CalledProcessError(49, ["private-fixture-argument"],
@@ -311,47 +373,255 @@ class UpgradeTests(unittest.TestCase):
                 upgrade.main()
         with patch.object(upgrade, "__file__", str(self.bridge / "scripts/upgrade.py")), \
              patch.object(upgrade.sys, "prefix", sys.base_prefix), \
+             patch.object(Path, "home", return_value=self.kit.parent), \
              patch.object(os.path, "lexists", side_effect=lambda path:
                           path not in host_markers and lexists(path)), \
              patch.object(upgrade, "systemctl", side_effect=manager), \
              patch.object(upgrade, "lock", side_effect=local_lock), \
+             patch.object(upgrade, "approved_direct_install"), \
              patch.object(upgrade, "build_runner", return_value=build):
             if failed:
                 self.failed_cli_recovery(cli, git, root, unit)
                 return
+            if cut:
+                self.cut_cli_recovery(cli, git, root, unit)
+                return
+            if interrupted_stage:
+                self.stopped_cli_recovery(cli, git, root, unit, builds, interrupted_stage)
+                self.assertEqual((launcher.stat().st_ino, launcher.stat().st_mtime_ns, launcher.read_bytes()),
+                                 old_launcher)
+                self.assertFalse(loaded)
+                return
             cli("fence")
-            cli("upgrade", "--expected-wheel", self.wheel, "--previous-sha",
-                self.old_sha, "--previous-wheel", self.old_wheel)
-            (self.kit / "tracked").write_text("second")
-            git("commit", "-qam", "second")
-            next_sha, next_wheel = git("rev-parse", "HEAD"), "6" * 64
-            cli("archive", "--rollback-sha", self.sha)
-            with self.assertRaises(SystemExit):
+            args = ("--expected-wheel", self.wheel, "--previous-sha", self.old_sha,
+                    "--previous-wheel", self.old_wheel)
+            cli("upgrade", *args)
+            cli("release")
+            self.assertEqual(git("rev-parse", upgrade.INSTALL_REF), self.sha)
+            self.assertEqual(git("rev-parse", upgrade.INTEGRATED_REF), self.sha)
+            cli("fence")
+            before_restore = rollback_cut == "before_restore"
+            intact = before_restore or rollback_cut == "before_archive"
+            if intact:
+                sidecar = root / "state/oauth-audit.jsonl"
+                sidecar.touch(mode=0o600)
+                sidecar.write_bytes(b"fixture OAuth audit\n")
+                transaction = self.backup / upgrade.TRANSACTION
+                before = {path: (path.stat().st_ino, path.read_bytes()) for path in
+                          (sidecar, transaction, self.venv / upgrade.RECEIPT,
+                           self.backup / "previous" / upgrade.RECEIPT)}
+            elif rollback_cut:
+                with (patch.object(upgrade, "finish", side_effect=OSError("cut after physical restore")),
+                      self.assertRaises(SystemExit)):
+                    cli("restore")
+                self.assertTrue(self.active.exists())
+            else:
+                cli("restore")
                 cli("release")
-            cli("upgrade", "--expected-wheel", next_wheel, "--previous-sha",
-                self.sha, "--previous-wheel", self.wheel)
-            cli("restore")
-            cli("archive", "--rollback-sha", next_sha)
-            cli("release")
-            self.assertFalse(loaded)
-            self.assertFalse(self.backup.exists())  # older runtime preflight
+            installed_sha, installed_wheel = ((self.sha, self.wheel) if intact else
+                                               (self.old_sha, self.old_wheel))
+            self.assertEqual(upgrade.identity(self.venv)["receipt"]["sha"], installed_sha)
+            self.assertEqual(git("rev-parse", "HEAD"), self.sha)
+            service = m.Maintenance(root, self.kit)
+            ident = "b" * 64
+            record = {"request": m.request("rollback", self.sha, self.old_sha, self.old_wheel, None, ident),
+                      "previous": {"sha": self.sha, "wheel_sha256": self.wheel},
+                      "state": "RUNNING",
+                      "stage": "fenced" if before_restore else "restoring" if rollback_cut else "starting",
+                      "flags": list(m.FLAGS), "updated_at": "fixture"}
+            with service.locked():
+                m.save(service.active, record)
+                if before_restore:
+                    with (patch.object(m, "save", side_effect=OSError("fixture transition cut")),
+                          self.assertRaises(m.DiagnosticFailure) as failed_transition):
+                        service.transition(record, "RUNNING", "restoring")
+                    service.transition(record, "LOCAL_RECOVERY_REQUIRED", "fenced",
+                                       failed_transition.exception.diagnostic)
+                    diagnostic = service.store / (ident + ".diagnostic.json")
+                    before[diagnostic] = (diagnostic.stat().st_ino, diagnostic.read_bytes())
+                elif not intact:
+                    service.transition(record, "LOCAL_RECOVERY_REQUIRED", record["stage"],
+                                       m.failure(record["stage"], RuntimeError("fixture interruption")))
+            db = service.state / "jobs.sqlite3"
+            journal = db.with_name("jobs.sqlite3-journal")
+            queue = db.read_bytes()
+            with (patch.object(service, "require_dispatch_slot"),
+                  patch.object(service, "coordinator", side_effect=lambda _head, *args: cli(*args)),
+                  patch.object(service, "lifecycle", side_effect=lambda *_args, **_kw:
+                               upgrade.check_unit(root, self.bound)) as lifecycle):
+                journal.touch(mode=0o600)
+                with self.assertRaises(SystemExit):
+                    service.recover_local(ident)
+                journal.unlink()
+                foreign_wheel = self.old_wheel if intact else self.wheel
+                self.write_receipt(self.venv, installed_sha, foreign_wheel)
+                with self.assertRaises(SystemExit):
+                    service.recover_local(ident)
+                self.write_receipt(self.venv, installed_sha, installed_wheel)
+                self.assertFalse(service.history_path(ident).exists())
+                if before_restore:
+                    self.active.touch(mode=0o600)
+                    with self.assertRaises(SystemExit):
+                        service.recover_local(ident)
+                    self.active.unlink()
+                if intact:
+                    with (patch.object(service, "archive_active", side_effect=OSError("fixture archive cut")),
+                          self.assertRaisesRegex(OSError, "fixture archive cut")):
+                        service.recover_local(ident)
+                    self.write_receipt(self.venv, self.old_sha, self.old_wheel)
+                    with self.assertRaises((PermissionError, RuntimeError)):
+                        service.reconcile_local(ident)
+                    self.assertFalse(service.history_path(ident).exists())
+                    self.write_receipt(self.venv, installed_sha, installed_wheel)
+                    if before_restore:
+                        journal.touch(mode=0o600)
+                        with self.assertRaises(SystemExit):
+                            service.reconcile_local(ident)
+                        journal.unlink()
+                    result = service.reconcile_local(ident)
+                    self.assertEqual(service.recover_local(ident), result)
+                    status_checks = 3 if before_restore else 2
+                    self.assertEqual(lifecycle.call_args_list, [call("status", active_states=("inactive",))] *
+                                     status_checks)
+                else:
+                    result = service.recover_local(ident)
+                self.assertEqual((result["id"], result["recovery"]["state"], result["archived"]),
+                                 (ident, "LOCAL_READY", True))
+            self.assertEqual(db.read_bytes(), queue)
+            self.assertFalse(service.enabled())
+            self.assertFalse(self.active.exists())
+            self.assertEqual(service.lookup(ident)["previous"], record["previous"])
+            if intact:
+                self.assertEqual(result["diagnostic"]["step"],
+                                 "restoring" if before_restore else "coordinator_recover")
+                self.assertFalse(service.active.exists())
+                self.assertFalse((service.store / ("oauth-" + ident + ".jsonl")).exists())
+                self.assertFalse((self.backup / "candidate").exists())
+                for path, original in before.items():
+                    self.assertEqual((path.stat().st_ino, path.read_bytes()), original)
+                for ref in ("HEAD", upgrade.INSTALL_REF, upgrade.INTEGRATED_REF):
+                    self.assertEqual(git("rev-parse", ref), self.sha)
+                self.assertEqual(builds, [self.sha])
+                self.assertFalse(loaded)
+                return
+            saved_candidate = upgrade.identity(self.backup / "candidate")
             cli("fence")
-            with patch.object(upgrade, "build_runner", return_value=Mock(
-                    side_effect=AssertionError("Retained runtime must not rebuild"))):
-                cli("upgrade", "--expected-wheel", next_wheel, "--previous-sha",
-                    self.sha, "--previous-wheel", self.wheel)
+            cli("upgrade", *args)
             cli("release")
-            self.assertEqual(upgrade.identity(self.venv)["receipt"],
-                             {"sha": next_sha, "wheel_sha256": next_wheel})
-            cli("fence")
-            cli("restore")
-            cli("archive", "--rollback-sha", next_sha)
-            cli("unarchive", "--rollback-sha", self.sha)
-            cli("restore", "--rollback-sha", self.sha)
-            cli("release", "--rollback-sha", self.sha)
-            self.assertEqual(git("rev-parse", "HEAD"), next_sha)
-            self.assertEqual((self.venv / "identity").read_text(), "old")
+            self.assertEqual(builds, [self.sha, self.sha])
+            archive, = self.bridge.glob(upgrade.ARCHIVE_PREFIX + self.sha + "-*")
+            self.assertEqual(upgrade.identity(archive / "candidate"), saved_candidate)
+            self.assertNotEqual(upgrade.identity(self.venv)["ino"], saved_candidate["ino"])
+            self.assertEqual((launcher.stat().st_ino, launcher.stat().st_mtime_ns, launcher.read_bytes()),
+                             old_launcher)
             self.assertFalse(loaded)
+
+    def stopped_cli_recovery(self, cli, git, root, unit, builds, stage):
+        service = m.Maintenance(root, self.kit)
+        ident = "d" * 64
+        previous = upgrade.identity(self.venv)
+        record = {"request": m.request("update", self.old_sha, self.sha, self.wheel, 1, ident),
+                  "previous": previous["receipt"], "state": "RUNNING", "stage": stage,
+                  "flags": list(m.FLAGS), "updated_at": "fixture"}
+        cli("fence")
+        if stage == "starting":
+            cli("upgrade", "--expected-wheel", self.wheel, "--previous-sha", self.old_sha,
+                "--previous-wheel", self.old_wheel)
+            cli("release")
+            candidate = upgrade.identity(self.venv)
+            self.assertEqual(candidate["receipt"]["sha"], self.sha)
+        audit = (service.state / "security-audit.jsonl", service.state / "oauth-audit.jsonl")
+        for idx, path in enumerate(audit):
+            path.touch(mode=0o600)
+            path.write_bytes(f"fixture audit {idx}\n".encode())
+        paths = (*audit, service.state / "jobs.sqlite3", service.state / m.FLAG)
+        (service.state / m.FLAG).touch(mode=0o600)
+        before = {path: (path.stat().st_ino, path.read_bytes()) for path in paths}
+        with service.locked():
+            m.save(service.active, record)
+            if stage == "starting":
+                diagnostic = m.failure(stage, RuntimeError("fixture readiness failure"))
+                service.transition(record, "LOCAL_RECOVERY_REQUIRED", stage, diagnostic)
+            else:
+                with (patch.object(m, "save", side_effect=OSError("fixture transition cut")),
+                      self.assertRaises(m.DiagnosticFailure) as failed_transition):
+                    service.transition(record, "RUNNING", "installing")
+                service.transition(record, "LOCAL_RECOVERY_REQUIRED", stage, failed_transition.exception.diagnostic)
+
+        def lifecycle(action, *, active_states):
+            self.assertEqual((action, active_states), ("status", ("inactive",)))
+            upgrade.check_unit(root, self.bound)
+
+        with (patch.object(service, "require_dispatch_slot"),
+              patch.object(service, "coordinator", side_effect=lambda _head, *args: cli(*args)) as coordinator,
+              patch.object(service, "lifecycle", side_effect=lifecycle)):
+            if stage == "starting":
+                pending = service.reconcile_local(ident)
+                self.assertTrue(pending["outcome_confirmed"])
+                self.assertFalse(pending["archived"])
+            result = service.recover_local(ident)
+            self.assertEqual(service.recover_local(ident), result)
+            self.assertEqual(service.reconcile_local(ident), result)
+            coordinator.assert_called_once_with(self.sha, "recover", "--maintenance-request", ident)
+        self.assertEqual((result["id"], result["stage"], result["archived"]), (ident, stage, True))
+        self.assertEqual(result["recovery"], {"state": "LOCAL_READY", "diagnostic": None})
+        self.assertEqual(result["diagnostic"]["step"], "starting" if stage == "starting" else "installing")
+        self.assertIsNone(service.current())
+        self.assertEqual(service.lookup(ident)["previous"], previous["receipt"])
+        self.assertEqual(upgrade.identity(self.venv), previous)
+        self.assertEqual(unit.read_text(), upgrade.unit_text(root, self.bound))
+        self.assertEqual({path: (path.stat().st_ino, path.read_bytes()) for path in paths}, before)
+        self.assertFalse((service.state / m.FLAGS[0]).exists())
+        if stage == "starting":
+            self.assertEqual(builds, [self.sha])
+            self.assertEqual(git("rev-parse", "HEAD"), self.sha)
+            self.assertEqual(upgrade.identity(self.backup / "candidate"), candidate)
+        else:
+            self.assertEqual(builds, [])
+            self.assertEqual(git("rev-parse", "HEAD"), self.old_sha)
+            self.assertFalse(self.backup.exists())
+
+    def cut_cli_recovery(self, cli, git, root, unit):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        ident = "b" * 64
+        store = root / "service/maintenance"
+        store.mkdir(mode=0o700)
+        record = {"request": {"id": ident, "action": "update", "target_sha": self.sha,
+                              "expected_sha": self.old_sha, "wheel_sha256": self.wheel, "ci_run_id": 1},
+                  "previous": {"sha": self.old_sha, "wheel_sha256": self.old_wheel},
+                  "flags": [upgrade.OPT_INS[0]], "state": "LOCAL_RECOVERY_REQUIRED",
+                  "stage": "installing", "updated_at": "fixture"}
+        upgrade.save_json(store / upgrade.ACTIVE, record)
+        cli("fence")
+        # Kill the writer after the physical rename, before its directory
+        # sync. The retry uses the durable active record and the same paths.
+        pid = os.fork()
+        if pid == 0:
+            try:
+                def cut_after_rename(source, target):
+                    source.rename(target)
+                    os.kill(os.getpid(), signal.SIGKILL)
+                with patch.object(upgrade, "move", side_effect=cut_after_rename):
+                    cli("upgrade", "--expected-wheel", self.wheel, "--previous-sha",
+                        self.old_sha, "--previous-wheel", self.old_wheel)
+            finally:
+                os._exit(2)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+        self.assertTrue(self.active.exists())
+        self.assertFalse(self.venv.exists())
+        with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
+            cli("recover", "--maintenance-request", "c" * 64)
+        self.assertTrue(self.active.exists())
+        for _ in range(2):
+            cli("recover", "--maintenance-request", ident)
+            self.assertFalse(self.active.exists())
+            self.assertEqual(unit.read_text(), upgrade.unit_text(root, self.bound))
+            self.assertEqual(upgrade.identity(self.venv)["receipt"], record["previous"])
+            self.assertEqual(git("rev-parse", upgrade.INSTALL_REF), self.old_sha)
+            self.assertFalse((root / "state" / upgrade.OPT_INS[0]).exists())
 
     def test_coordinator_rejects_instance_under_polluted_temp_ancestor(self):
         (self.kit / ".git").mkdir()
@@ -408,110 +678,15 @@ class UpgradeTests(unittest.TestCase):
         authority.touch(mode=0o600)
         with patch.object(upgrade, "group_busy", return_value=True):
             blocked()
-        with sqlite3.connect(root / "state/jobs.sqlite3") as conn:
-            conn.execute("INSERT INTO jobs VALUES ('INTERRUPTED','unconfirmed')")
+        jobs = Jobs(root / "state")
+        jobs.submit("operator", ["false"], str(root), "fixture")
+        with jobs.transaction() as conn:
+            conn.execute("UPDATE jobs SET state='INTERRUPTED', cleanup='unconfirmed'")
         blocked()
-        with sqlite3.connect(root / "state/jobs.sqlite3") as conn:
-            conn.execute("DELETE FROM jobs WHERE cleanup='unconfirmed'")
+        with jobs.transaction() as conn:
+            conn.execute("UPDATE jobs SET cleanup='confirmed'")
         cli("recover-release", *request_arg)
         self.assertEqual(unit.read_text(), upgrade.unit_text(root, self.bound))
-
-        # The previous installed runner omits --maintenance-request and
-        # selects archive by the failed SHA, on the new reviewed checkout.
-        marker.unlink()
-        (self.kit / "tracked").write_text("corrective")
-        git("commit", "-qam", "corrective")
-        sha = git("rev-parse", "HEAD")
-        cli("fence")
-        cli("archive", "--rollback-sha", self.sha)
-        cli("upgrade", "--expected-wheel", self.wheel,
-            "--previous-sha", self.old_sha, "--previous-wheel", self.old_wheel)
-        cli("release")
-        archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
-        self.assertEqual(upgrade.read_json(archive / upgrade.TRANSACTION), tx)
-
-    def test_archive_rename_interruption_reconciles_same_directory(self):
-        self.replace(self.candidate)
-        archive = self.bridge / (upgrade.ARCHIVE_PREFIX + self.sha)
-        with patch.object(upgrade, "sync_directory", side_effect=OSError("fixture")):
-            with self.assertRaises(OSError):
-                self.relocate(self.sha)
-        self.assertFalse(self.backup.exists())
-        self.assertTrue(archive.is_dir())
-        self.relocate(self.sha)
-        self.relocate(self.sha, unarchive=True)
-        self.restore()
-
-    def test_failed_archive_is_opaque_and_preserves_installed_rollback_chain(self):
-        self.replace(self.candidate)
-        self.relocate(self.sha)
-        failed_sha, failed_wheel = "5" * 40, "6" * 64
-        archived = self.bridge / (upgrade.ARCHIVE_PREFIX + failed_sha)
-
-        def partial(*_):
-            self.venv.mkdir(mode=0o700)
-            (self.venv / "partial").touch()
-            raise subprocess.CalledProcessError(49, ["fixture"])
-
-        with upgrade.checkout_guard(self.kit) as (guard, fd):
-            with self.assertRaises(upgrade.InstallFailure):
-                upgrade.replace(self.kit, failed_sha, failed_wheel, guard, (fd,), self.bound,
-                                self.sha, self.wheel, run=partial)
-        journal = (self.backup / upgrade.TRANSACTION).read_bytes()
-        self.assertIsNone(json.loads(journal)["candidate_identity"])
-        with patch.object(upgrade, "identity", wraps=upgrade.identity) as observe:
-            self.relocate(failed_sha)
-            self.relocate(failed_sha)
-            self.assertFalse(any("candidate" in args.args[0].parts for args in observe.call_args_list))
-        self.assertEqual((archived / upgrade.TRANSACTION).read_bytes(), journal)
-        self.assertTrue((archived / "candidate/partial").is_file())
-
-        def corrective(kit, sha, wheel, *_):
-            self.make_venv(self.venv, "corrective")
-            self.write_receipt(self.venv, sha, wheel)
-
-        corrected_sha = "7" * 40
-        with upgrade.checkout_guard(self.kit) as (guard, fd):
-            upgrade.replace(self.kit, corrected_sha, failed_wheel, guard, (fd,), self.bound,
-                            self.sha, self.wheel, run=corrective)
-            upgrade.check_release(self.kit, corrected_sha, guard, self.bound)
-            upgrade.restore(self.venv, self.backup, self.active, corrected_sha, self.bound)
-        self.relocate(corrected_sha)
-        self.relocate(self.sha, unarchive=True)
-        self.restore()
-        self.assertEqual((self.venv / "identity").read_text(), "old")
-
-    def test_failed_archive_rejects_unverified_restore_paths_identity_and_writers(self):
-        def fail(*_):
-            raise RuntimeError("before candidate creation")
-
-        with self.assertRaises(upgrade.InstallFailure):
-            self.replace(fail)
-        path = self.backup / upgrade.TRANSACTION
-        tx = upgrade.read_json(path)
-        for changes in ({"phase": "restoring"}, {"path": str(self.backup)}, {"sha": "a" * 40},
-                        {"prior": {**tx["prior"], "bound_identity": {}}}):
-            with self.subTest(changes=tuple(changes)):
-                upgrade.save_json(path, {**tx, **changes})
-                with self.assertRaises((RuntimeError, ValueError)):
-                    self.relocate(self.sha)
-        upgrade.save_json(path, tx)
-        with patch.object(upgrade, "group_busy", return_value=True):
-            with self.assertRaises(RuntimeError):
-                self.relocate(self.sha)
-        for name in ("previous", "candidate"):
-            ambiguous = self.backup / name
-            ambiguous.symlink_to(self.venv, target_is_directory=True)
-            with self.assertRaises((RuntimeError, ValueError)):
-                self.relocate(self.sha)
-            ambiguous.unlink()
-        mountinfo = b"1 2 0:1 / " + os.fsencode(self.backup / "candidate/submount") + b" rw - tmpfs tmpfs rw\n"
-        with patch("builtins.open", unittest.mock.mock_open(read_data=mountinfo)):
-            with self.assertRaisesRegex(RuntimeError, "mount"):
-                self.relocate(self.sha)
-        self.assertTrue(path.exists())
-        self.relocate(self.sha)
-        self.assertFalse(self.backup.exists())
 
     def test_build_failure_preserves_partial_and_restores(self):
         def fail(*args):
@@ -536,7 +711,7 @@ class UpgradeTests(unittest.TestCase):
     def test_rollback_conflict_or_symlink_preserves_original(self):
         self.backup.mkdir(mode=0o700)
         run = Mock()
-        with self.assertRaises(FileExistsError):
+        with self.assertRaises(FileNotFoundError):
             self.replace(run)
         run.assert_not_called()
         self.backup.rmdir()
@@ -879,23 +1054,21 @@ class UpgradeTests(unittest.TestCase):
             upgrade.check_unit(root, python, Mock())
 
     def test_pending_jobs_and_cleanup_are_checked_read_only(self):
-        db = self.kit / "jobs.sqlite3"
-        db.touch(mode=0o600)
-        with sqlite3.connect(db) as conn:
-            conn.executescript("CREATE TABLE jobs(state TEXT, cleanup TEXT);"
-                               "INSERT INTO jobs(state) VALUES('SUCCEEDED');")
+        jobs = Jobs(self.kit)
+        db = jobs.db
+        jobs.submit("operator", ["false"], str(self.kit), "fixture")
+        with jobs.transaction() as conn:
+            conn.execute("UPDATE jobs SET state='SUCCEEDED'")
         before = db.read_bytes()
         upgrade.check_jobs(self.kit)
         self.assertEqual(before, db.read_bytes())
-        for state in ("RUNNING", "QUEUED", "unexpected", None):
-            with sqlite3.connect(db) as conn:
-                conn.execute("INSERT INTO jobs(state) VALUES(?)", (state,))
+        for state in ("RUNNING", "QUEUED", "unexpected"):
+            with jobs.transaction() as conn:
+                conn.execute("UPDATE jobs SET state=?", (state,))
             with self.assertRaises(RuntimeError):
                 upgrade.check_jobs(self.kit)
-            with sqlite3.connect(db) as conn:
-                conn.execute("DELETE FROM jobs WHERE state IS NOT 'SUCCEEDED'")
-        with sqlite3.connect(db) as conn:
-            conn.execute("INSERT INTO jobs VALUES('INTERRUPTED','unconfirmed')")
+        with jobs.transaction() as conn:
+            conn.execute("UPDATE jobs SET state='INTERRUPTED', cleanup='unconfirmed'")
         before = db.read_bytes()
         with self.assertRaises(RuntimeError):
             upgrade.check_jobs(self.kit)
@@ -917,7 +1090,7 @@ class UpgradeTests(unittest.TestCase):
                     self.fail("Concurrent maintenance admitted")
 
 class WriterProcessTests(unittest.TestCase):
-    def test_parent_and_worker_death_fences_recovery_and_public_install(self):
+    def test_parent_and_worker_death_fences_recovery_and_another_install(self):
         with tempfile.TemporaryDirectory() as temp:
             kit = Path(temp)
             scripts = kit / "local-bridge/scripts"
@@ -949,7 +1122,19 @@ class WriterProcessTests(unittest.TestCase):
             release = os.open(kit / "release", os.O_RDWR | os.O_NONBLOCK)
             host = Path(sys._base_executable).parent
             env = {**os.environ, "PATH": str(host) + ":/usr/bin:/bin"}
-            cmd = ["/bin/bash", str(scripts / "install.sh"), sha]
+            # The synthetic Git commit cannot enter the production gate.
+            # Run the exact worker transaction boundary as a fixture.
+            script = """
+import os, sys
+from pathlib import Path
+from runpy import run_path
+kit = Path.cwd()
+api = run_path(sys.argv[1])
+os.umask(0o077)
+with api['checkout_guard'](kit) as (guard, fd):
+    api['initial_install'](kit, sys.argv[2], None, guard, fd)
+"""
+            cmd = [str(host / "python3"), "-I", "-B", "-c", script, str(scripts / "upgrade.py"), sha]
             parent = subprocess.Popen(cmd, cwd=kit, env=env,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             group = None
@@ -963,7 +1148,7 @@ class WriterProcessTests(unittest.TestCase):
                 tx = upgrade.read_json(active)
                 group = tx["group"]
                 self.assertTrue(upgrade.group_busy(group, tx["boot"]))
-                # Real public entrypoint must reject while the first writer holds lock.
+                # Another install cannot acquire the live writer's guard.
                 other = subprocess.run(cmd, cwd=kit, env=env, capture_output=True, timeout=10)
                 self.assertNotEqual(other.returncode, 0)
                 parent.kill()

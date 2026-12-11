@@ -22,8 +22,9 @@ from .lifecycle import UNIT, prepared_unit, snapshot, systemctl, unit_path
 from .readiness import read_metadata, verify_metadata
 from .private_paths import private_directory, private_file
 from .core import STATES
+from .maintenance import Maintenance, git, receipt
 
-Section = Literal["host", "security", "runtime", "service", "network", "jobs", "audit"]
+Section = Literal["host", "security", "runtime", "service", "network", "jobs", "audit", "integrations"]
 SECTIONS = get_args(Section)
 HOST_TYPES = {"9p", "drvfs", "virtiofs", "cifs", "smb3"}
 MAX_PROC = 1024 * 1024
@@ -274,6 +275,7 @@ class Diagnostics:
                 "dedicated_venv": sys.prefix != sys.base_prefix,
                 "native_tools_available": {name: shutil.which(name) is not None for name in
                                            ("git", "gh", "codex", "infisical", "supabase", "vercel", "adb",
+                                            "wrangler", "netlify", "firebase", "aws", "oci", "gcloud",
                                             "node", "npm", "flutter", "dart", "java", "javac", "sdkmanager", "gradle",
                                             "project-os-drive", "project-os-resend")},
                 "artifact_provenance": "requires_reviewed_install_evidence"}
@@ -351,13 +353,30 @@ class Diagnostics:
             counts[str(event["status"])] += 1
         return {"audit": "observed", "http_status_counts": dict(counts)}
 
+    def integrations(self):
+        """Load the shared catalog only from the bound, verified distribution."""
+        from runpy import run_path
+
+        prefix = Path(sys.prefix)
+        if prefix.name != ".venv" or prefix.parent.name != "local-bridge":
+            raise ValueError("Managed runtime required")
+        kit = prefix.parents[1]
+        maintenance = Maintenance(self.root, kit)
+        maintenance.bound_checkout(receipt(maintenance.venv))
+        tools = ("tools/provider_setup.py", "tools/build_toolchains.py")
+        git(kit, "ls-files", "--error-unmatch", "--", *tools)
+        if any((kit / tool).resolve(strict=True) != kit / tool for tool in tools):
+            raise ValueError("Unverified catalog")
+        provider = run_path(str(kit / tools[0]))
+        return provider["integration_inventory"](kit)
+
     def collect(self, section):
         if section not in SECTIONS:
             raise ValueError("Unknown diagnostic section")
         stamp = datetime.now(timezone.utc).isoformat()
         local = self.verifier is None
         scope = {"scope": "local"} if local else {}
-        if local and section in ("jobs", "audit"):
+        if local and section in ("jobs", "audit", "integrations"):
             return {"section": section, "observed_at": stamp, **scope,
                     "status": "unavailable", "reason": "reviewed_runtime_required"}
         try:
@@ -366,7 +385,8 @@ class Diagnostics:
                 private_directory(self.state)
             # Dispatch only known internal methods; no caller-controlled paths.
             collectors = {"host": self.host, "security": self.security, "runtime": self.runtime,
-                          "service": self.service, "network": self.network, "jobs": self.jobs, "audit": self.audit}
+                          "service": self.service, "network": self.network, "jobs": self.jobs, "audit": self.audit,
+                          "integrations": self.integrations}
             data = collectors[section]()
         except Exception:
             # No exception messages, filenames, subprocess output or raw records.
@@ -390,7 +410,7 @@ def main():
             raise PermissionError("Unprivileged operator required")
         root = args.root
         if args.local_only:
-            sections = SECTIONS if args.section == "all" else (args.section,)
+            sections = SECTIONS[:-1] if args.section == "all" else (args.section,)
             diagnostics = Diagnostics(None, root)
             print(json.dumps([diagnostics.collect(section) for section in sections], sort_keys=True))
             return
@@ -403,7 +423,7 @@ def main():
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.load_verify_locations(cafile=str(ca))
         diagnostics = Diagnostics(verifier, root, tls_context=context)
-        sections = SECTIONS if args.section == "all" else (args.section,)
+        sections = SECTIONS[:-1] if args.section == "all" else (args.section,)
         evidence = [diagnostics.collect(section) for section in sections]
         if args.local_codex_identities and evidence[0]["status"] == "observed":
             evidence[0]["data"]["codex_process_observations"] = codex_process_observations(local_identities=True)

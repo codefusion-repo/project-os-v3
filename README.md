@@ -10,23 +10,26 @@ La arquitectura de producción cuenta con [aceptación operativa C01–C10](http
 
 ## Instalar y actualizar
 
-Usa Ubuntu WSL2 dedicado con systemd, Git, Python 3.12 con venv y un usuario no privilegiado. Clona el repositorio canónico en el filesystem Linux. Comprueba que el SHA de main tiene revisión y CI satisfactorios antes de instalar; revisa el instalador.
-
-```sh
-git clone --branch main https://github.com/codefusion-repo/project-os-v3.git
-cd project-os-v3
-git rev-parse HEAD
-```
-
-Comprueba la revisión y los checks de ese SHA en GitHub. Introduce exactamente el SHA aprobado (40 caracteres) en el siguiente paso; no sustituyas un SHA revisado por otro más nuevo sin verificarlo.
+Usa Ubuntu WSL2 dedicado con systemd, Git, Python 3.12 con venv y un usuario no privilegiado. Comprueba en GitHub el SHA completo de `main`, la revisión y su CI de `push`. Descarga y revisa el script y el verificador de ese SHA. Puedes ejecutarlo desde cualquier carpeta, incluida una sin Git.
 
 ```sh
 REVIEWED_SHA=SHA_COMPLETO_REVISADO
-./install.sh "$REVIEWED_SHA"
-project-os-v3
+bootstrap=$(mktemp -d)
+source_url="https://raw.githubusercontent.com/codefusion-repo/project-os-v3/$REVIEWED_SHA"
+curl --disable --fail --silent --show-error --proto '=https' \
+  -o "$bootstrap/install.sh" "$source_url/install.sh"
+curl --disable --fail --silent --show-error --proto '=https' \
+  -o "$bootstrap/bootstrap_gate.py" "$source_url/tools/bootstrap_gate.py"
+# Revisa ambos archivos antes de ejecutar.
+sh "$bootstrap/install.sh" --gate "$bootstrap/bootstrap_gate.py" "$REVIEWED_SHA"
+rm -- "$bootstrap/install.sh" "$bootstrap/bootstrap_gate.py"
+rmdir -- "$bootstrap"
+"$HOME/.local/bin/project-os-v3"
 ```
 
-En Integraciones configura las herramientas necesarias. Configura la cuenta operativa dedicada de cada proveedor que uses y selecciona el recurso explícitamente. AWS CLI v2, OCI CLI y gcloud se instalan solo cuando los eliges. [Sesiones nativas](local-bridge/WSL-VALIDATION.md#configuración-y-recuperación-de-sesiones-nativas). Si quieres acceso local desde Browser, prepara Local Bridge, vincula el conector WorkOS y verifica health autenticado desde Browser. La lista de proyectos puede quedar vacía. La sección Actualización consulta main integrado y reutiliza el coordinador de mantenimiento si Bridge está instalado. Las releases identifican revisiones publicadas; la instalación central sigue main canónico con SHA exacto, no un checkout detached de un tag. El receipt del Bridge identifica la revisión y el digest del wheel realmente instalados. [Instalación Bridge](local-bridge/README.md) · [WorkOS](local-bridge/WORKOS.md) · [Validación WSL](local-bridge/WSL-VALIDATION.md)
+El material revisado por el operador verifica `main`, el CI integrado del SHA y la evidencia del digest del wheel antes de ejecutar módulos de la distribución. Crea la distribución privada en `~/project-os-v3`, con sus objetos Git, el recibo de distribución y los entornos en sus rutas definitivas. El alta instala los wheels de la UI y su dependencia desde PyPI con los SHA-256 de `tools/requirements-ui.lock` del commit revisado y una configuración de pip aislada. Las actualizaciones conservan los entornos UI ya publicados. Para la primera instalación esa ruta debe estar libre. Si falla una dependencia o se interrumpe la publicación, vuelve a ejecutar el mismo SHA y destino desde el bootstrap revisado o desde el `install.sh` de la raíz ya publicada. El recibo y la referencia integrada permiten usar `--kit-base` desde la instalación sin un clon de desarrollo. Un directorio sin evidencia del intento, un alias o una instancia privada sin distribución vinculada se conservan y bloquean el alta. Usa otras carpetas para tus checkouts de desarrollo. Puedes registrar varios clones por su ruta, aunque tengan el mismo remoto.
+
+En Integraciones configura las herramientas necesarias. Configura la cuenta operativa dedicada de cada proveedor que uses y selecciona el recurso explícitamente. AWS CLI v2, OCI CLI y gcloud se instalan solo cuando los eliges. Para acceso local desde Browser, prepara Local Bridge, vincula el conector WorkOS y verifica `health` autenticado. La lista de proyectos puede quedar vacía. **Actualización** verifica `main` y CI también cuando solo está instalada la TUI. Con Bridge usa el coordinador nativo y verifica además el digest del wheel que instala. [Sesiones nativas](local-bridge/WSL-VALIDATION.md#configuración-y-recuperación-de-sesiones-nativas) · [Instalación Bridge](local-bridge/README.md) · [WorkOS](local-bridge/WORKOS.md) · [Validación WSL](local-bridge/WSL-VALIDATION.md)
 
 ## Usar la metodología
 

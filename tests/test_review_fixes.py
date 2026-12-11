@@ -5,10 +5,12 @@ import json
 import subprocess
 import tempfile
 import unittest
+import urllib.request
 import urllib.error
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from test_project_local import bind_distribution
 from test_select import ROOT, install, outputs, run, selector
 
 
@@ -19,7 +21,8 @@ def git(root, *args):
 
 
 def fixture(base):
-    kit = install(base / 'kit')
+    kit = install(base / 'project-os-v3')
+    project = (kit / 'project').rename(base / 'project')
     git(kit, 'init', '-q')
     git(kit, 'add', '.')
     git(kit, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'one')
@@ -29,7 +32,7 @@ def fixture(base):
     git(kit, 'add', 'PROJECT_OS.md')
     git(kit, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'two')
     new = git(kit, 'rev-parse', 'HEAD')
-    project = kit / 'project'
+    bind_distribution(kit, new)
     (project / 'AGENTS.md').write_text('codefusion-repo/project-os-v3\nProject-OS-Version: ' + old + '\n')
     selector.project_local.save_config(project, {'version': 2, 'name': 'fixture', 'repositories': ['org/main', 'org/api', 'org/mobile'],
                                                   'prompt_dir': '.project-os/prompts'})
@@ -52,7 +55,7 @@ class CanonicalSource(unittest.TestCase):
             kit, _, _, new = fixture(Path(temp))
             url = 'https://api.github.com/repos/codefusion-repo/project-os-v3/commits/' + new
             opener = fake_response(url, {'sha': new})
-            with patch.object(selector.project_local.urllib.request, 'build_opener', return_value=opener):
+            with patch.object(urllib.request, 'build_opener', return_value=opener):
                 self.assertEqual(selector.project_local.verify_canonical(kit, new), new)
             request = opener.open.call_args.args[0]
             self.assertEqual(request.full_url, url)
@@ -70,7 +73,8 @@ class CanonicalSource(unittest.TestCase):
             opener = MagicMock()
             opener.open.side_effect = error
             out, err = io.StringIO(), io.StringIO()
-            with patch.object(selector, 'ROOT', kit), patch.object(selector.project_local.urllib.request, 'build_opener', return_value=opener):
+            with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=kit.parent),
+                  patch.object(urllib.request, 'build_opener', return_value=opener)):
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     status = selector.main(['--project', str(project), '--adopt', '--target-version', new])
             self.assertEqual(status, 0, err.getvalue())
@@ -89,12 +93,12 @@ class CanonicalSource(unittest.TestCase):
             kit, _, _, new = fixture(Path(temp))
             url = 'https://api.github.com/repos/codefusion-repo/project-os-v3/commits/' + new
             for opener in (fake_response(url, {'sha': 'a' * 40}), fake_response('https://other.invalid/', {'sha': new})):
-                with self.subTest(case=opener), patch.object(selector.project_local.urllib.request, 'build_opener', return_value=opener):
+                with self.subTest(case=opener), patch.object(urllib.request, 'build_opener', return_value=opener):
                     with self.assertRaises(selector.project_local.ProjectError):
                         selector.project_local.verify_canonical(kit, new)
             opener = MagicMock()
             opener.open.side_effect = TimeoutError('no network')
-            with patch.object(selector.project_local.urllib.request, 'build_opener', return_value=opener):
+            with patch.object(urllib.request, 'build_opener', return_value=opener):
                 with self.assertRaises(selector.project_local.ProjectError):
                     selector.project_local.verify_canonical(kit, new)
 
@@ -102,7 +106,8 @@ class CanonicalSource(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             kit, project, _, _ = fixture(Path(temp))
             output = io.StringIO()
-            with patch.object(selector, 'ROOT', kit), patch.object(selector.project_local.urllib.request, 'build_opener', side_effect=AssertionError('unexpected network')):
+            with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=kit.parent),
+                  patch.object(urllib.request, 'build_opener', side_effect=AssertionError('unexpected network'))):
                 with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
                     status = selector.main(['--project', str(project), '--workflow', 'review_for_close'])
             self.assertEqual(status, 0)
@@ -115,7 +120,8 @@ class WizardReviewFixes(unittest.TestCase):
             kit, project, old, new = fixture(Path(temp))
             out, err = io.StringIO(), io.StringIO()
             before = (project / 'AGENTS.md').read_bytes()
-            with patch.object(selector, 'ROOT', kit), patch('sys.stdin', io.StringIO('/adoptar\ng\ns\n')):
+            with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=kit.parent),
+                  patch('sys.stdin', io.StringIO('/adoptar\ng\ns\n'))):
                 with patch.object(selector.project_local, 'verify_canonical', return_value=new) as verify:
                     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                         status = selector.main(['--project', str(project)])
@@ -134,7 +140,8 @@ class WizardReviewFixes(unittest.TestCase):
             (project / 'AGENTS.md').write_text('codefusion-repo/project-os-v3\nProject-OS-Version: ' + 'a' * 40 + '\n')
             out, err = io.StringIO(), io.StringIO()
             entries = '/adoptar\ng\ns\n'
-            with patch.object(selector, 'ROOT', kit), patch('sys.stdin', io.StringIO(entries)):
+            with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=kit.parent),
+                  patch('sys.stdin', io.StringIO(entries))):
                 with patch.object(selector.project_local, 'verify_canonical', return_value=new):
                     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                         status = selector.main(['--project', str(project)])
@@ -151,7 +158,8 @@ class WizardReviewFixes(unittest.TestCase):
             previous = folder / ('project-os-prompt-' + 'b' * 32 + '.md')
             previous.write_text(selector.MARKER + '\nanterior\n')
             out, err = io.StringIO(), io.StringIO()
-            with patch.object(selector, 'ROOT', kit), patch('sys.stdin', io.StringIO('/adoptar\nc\n')):
+            with (patch.object(selector, 'ROOT', kit), patch.object(Path, 'home', return_value=kit.parent),
+                  patch('sys.stdin', io.StringIO('/adoptar\nc\n'))):
                 with patch.object(selector.project_local, 'verify_canonical', side_effect=selector.project_local.ProjectError('sin red')):
                     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                         status = selector.main(['--project', str(project)])

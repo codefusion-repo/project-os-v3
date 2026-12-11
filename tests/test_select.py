@@ -24,7 +24,7 @@ def install(root):
     root = Path(root)
     (root / 'tools').mkdir(parents=True)
     shutil.copy2(SCRIPT, root / 'tools/select.py')
-    for name in ('project_local.py', 'provider_setup.py', 'administration_tui.py'):
+    for name in ('project_local.py', 'bootstrap_gate.py', 'provider_setup.py', 'administration_tui.py'):
         shutil.copy2(ROOT / 'tools' / name, root / 'tools' / name)
     (root / 'project').mkdir()
     shutil.copy2(ROOT / 'PROJECT_OS.md', root / 'PROJECT_OS.md')
@@ -45,13 +45,13 @@ def outputs(folder):
 
 
 class CommandLine(unittest.TestCase):
-    def test_netlify_explicit_entrypoint_fails_without_reference(self):
+    def test_netlify_explicit_entrypoint_requires_the_managed_launcher(self):
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run([sys.executable, str(SCRIPT), "netlify", "--verify"],
                                     cwd=directory, env={**os.environ, "HOME": directory},
                                     text=True, capture_output=True)
-            self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertIn("NETLIFY_ACCESS_UNCONFIRMED", result.stdout)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("launcher de la instalación gestionada", result.stderr)
             self.assertFalse((Path(directory) / ".config").exists())
 
     def test_list_without_writes_and_invalid_options(self):

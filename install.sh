@@ -1,13 +1,16 @@
 #!/bin/sh
-# Installs into the central checkout and configures the installation user's Bash PATH.
+# Bootstraps the private distribution and configures the installation user's Bash PATH.
 set -eu
 umask 077
+# Host tools may not be resolved from the caller's directory or project PATH.
+PATH=/usr/bin:/bin
+export PATH
 case "$(uname -s)" in Linux) ;; *) printf '%s\n' 'Se requiere Linux o WSL.' >&2; exit 1;; esac
 command -v git >/dev/null 2>&1 || { printf '%s\n' 'Falta Git.' >&2; exit 1; }
 # Offer only missing Ubuntu prerequisites in an interactive first installation.
 # Maintenance and noninteractive execution never request sudo.
 if ! command -v python3 >/dev/null 2>&1 || ! python3 -I -c 'import venv, ensurepip' >/dev/null 2>&1; then
-    if [ "${1-}" != '--project-os-internal' ] && [ "${1-}" != '--prepare-current' ] &&
+    if [ "${1-}" != '--project-os-internal' ] &&
        [ -t 0 ] && [ -t 1 ] && [ "$(id -u)" -ne 0 ] &&
        grep -Eq '^ID="?ubuntu"?$' /etc/os-release && command -v sudo >/dev/null 2>&1; then
         packages=python3-venv
@@ -18,32 +21,109 @@ if ! command -v python3 >/dev/null 2>&1 || ! python3 -I -c 'import venv, ensurep
     fi
 fi
 command -v python3 >/dev/null 2>&1 || { printf '%s\n' 'Falta Python 3.9 o superior.' >&2; exit 1; }
-python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || { printf '%s\n' 'Se requiere Python 3.9 o superior.' >&2; exit 1; }
-KIT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+python3 -I -B -c 'import sys; sys.exit(sys.version_info < (3, 9))' || { printf '%s\n' 'Se requiere Python 3.9 o superior.' >&2; exit 1; }
+SOURCE=$(python3 -I -B -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$0")
+KIT_DIR=${HOME:?}/project-os-v3
 if [ "${1-}" != '--project-os-internal' ]; then
     # Load the script before a fast-forward can replace this file on disk.
-    exec sh -c "$(cat -- "$KIT_DIR/install.sh")" project-os-install --project-os-internal "$KIT_DIR" "$@"
+    exec /bin/sh -c "$(cat -- "$SOURCE")" project-os-install --project-os-internal "$SOURCE" "$@"
 fi
-KIT_DIR=$2
+SOURCE=$2
 shift 2
-PREPARE_CURRENT=no
-if [ "${1-}" = '--prepare-current' ]; then
-    PREPARE_CURRENT=yes
-    shift
-    [ "$#" -eq 1 ] || exit 1
+EXTERNAL_GATE=
+if [ "${1-}" = '--gate' ]; then
+    [ "$#" -ge 3 ] || exit 1
+    EXTERNAL_GATE=$2
+    shift 2
 fi
 REVIEWED=${1-}
 MODE=${2-}
 [ "$#" -le 2 ] || exit 1
-if [ -n "$REVIEWED" ]; then
-    printf '%s\n' "$REVIEWED" | grep -Eq '^[a-f0-9]{40}$' || { echo 'SHA revisado inválido.' >&2; exit 1; }
-fi
+printf '%s\n' "$REVIEWED" | grep -Eq '^[a-f0-9]{40}$' || { echo 'Se requiere el SHA integrado completo revisado.' >&2; exit 1; }
 case "$MODE" in ''|terminal|chatgpt|both) ;; *) echo 'Modo inválido.' >&2; exit 1;; esac
-[ -z "$MODE" ] || [ -n "$REVIEWED" ] || exit 1
-BIN_DIR=${PROJECT_OS_BIN_DIR:-"${HOME:?}/.local/bin"}
+ORIGIN=https://github.com/codefusion-repo/project-os-v3.git
+INSTALL_REF=refs/project-os/installed-v1
+MAIN_REF=refs/project-os/integrated-main-v1
+PENDING=$KIT_DIR/.git/project-os-ui-pending
+BIN_DIR=${PROJECT_OS_BIN_DIR:-"$HOME/.local/bin"}
 case "$BIN_DIR" in /*) ;; *) printf '%s\n' 'La carpeta del launcher debe ser absoluta.' >&2; exit 1;; esac
+git() {
+    env -i PATH="$PATH" HOME="$HOME" LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+        GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0 \
+        git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c http.followRedirects=false \
+        -c http.lowSpeedLimit=1 -c http.lowSpeedTime=30 "$@"
+}
+check_main() {
+    [ "$(git -C "$HOME" ls-remote --exit-code "$ORIGIN" refs/heads/main)" = "$(printf '%s\trefs/heads/main' "$REVIEWED")" ] ||
+        { echo 'main no se pudo confirmar o cambió; se conserva la instalación anterior.' >&2; exit 1; }
+}
+approve() {
+    [ -n "$1" ] && [ -f "$1" ] && [ ! -L "$1" ] || {
+        echo 'Se requiere el archivo bootstrap_gate.py revisado (--gate RUTA).' >&2; exit 1;
+    }
+    python3 -I -B "$1" "$REVIEWED" >/dev/null
+}
+verify_blob() {
+    git -C "$1" show "$2:$3" | cmp -s "$4" - ||
+        { echo 'El material de arranque difiere del SHA revisado.' >&2; exit 1; }
+}
+FIRST=no
+STAGE=
+TEMP_LAUNCHER=
+TEMP_PENDING=
+EMPTY_VENV=
+trap 'if [ -n "$STAGE" ]; then rm -rf -- "$STAGE"; fi; if [ -n "$TEMP_LAUNCHER" ]; then rm -f -- "$TEMP_LAUNCHER"; fi; if [ -n "$TEMP_PENDING" ]; then rm -f -- "$TEMP_PENDING"; fi; if [ -n "$EMPTY_VENV" ]; then rm -rf -- "$EMPTY_VENV"; fi' EXIT
+python3 -I -B - "$SOURCE" "$HOME" "$KIT_DIR" <<'PATHS'
+import os, sys
+from pathlib import Path
+source, home, kit = map(Path, sys.argv[1:])
+for path in (source, home, kit):
+    if not path.is_absolute() or path.resolve() != path:
+        raise SystemExit('Ruta de instalación o launcher con alias; se conserva.')
+if any(os.path.lexists(parent / '.git') for parent in (home, *home.parents)):
+    raise SystemExit('Instalación dentro de un proyecto Git; se conserva.')
+info = home.stat()
+if info.st_uid != os.getuid() or info.st_mode & 0o022:
+    raise SystemExit('Home ajeno o inseguro; se conserva.')
+PATHS
+if [ ! -e "$KIT_DIR" ]; then
+    if [ -e "$HOME/.project-os-bridge" ] || [ -L "$HOME/.project-os-bridge" ]; then
+        echo 'Ya existe una instancia privada sin distribución vinculada; se conserva.' >&2
+        exit 1
+    fi
+    FIRST=yes
+    check_main
+    STAGE=$(mktemp -d "$HOME/.project-os-bootstrap.XXXXXXXX")
+    git -C "$STAGE" -c init.templateDir= init --quiet --initial-branch=main
+    git -C "$STAGE" remote add origin "$ORIGIN"
+    git -C "$STAGE" fetch --no-tags --no-recurse-submodules "$ORIGIN" refs/heads/main
+    [ "$(git -C "$STAGE" rev-parse --verify 'FETCH_HEAD^{commit}')" = "$REVIEWED" ] ||
+        { echo 'main cambió respecto al SHA revisado.' >&2; exit 1; }
+    verify_blob "$STAGE" "$REVIEWED" install.sh "$SOURCE"
+    verify_blob "$STAGE" "$REVIEWED" tools/bootstrap_gate.py "$EXTERNAL_GATE"
+    approve "$EXTERNAL_GATE"
+    check_main
+    git -C "$STAGE" reset --quiet --hard "$REVIEWED"
+    git -C "$STAGE" update-ref "$INSTALL_REF" "$REVIEWED"
+    git -C "$STAGE" update-ref "$MAIN_REF" "$REVIEWED"
+fi
+# Validate the private binding before reading helpers or touching the launcher.
+CHECKOUT=$KIT_DIR
+[ "$FIRST" = no ] || CHECKOUT=$STAGE
+BOUND=$(git -C "$CHECKOUT" show-ref --verify --hash "$INSTALL_REF" 2>/dev/null || :)
+python3 -I -B - "$CHECKOUT" "$BOUND" <<'BOUNDARY'
+import os, re, stat, sys
+from pathlib import Path
+kit = Path(sys.argv[1])
+for folder in (kit, kit / '.git'):
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise SystemExit('Raíz ajena o insegura; se conserva.')
+if not re.fullmatch(r'[a-f0-9]{40}', sys.argv[2]):
+    raise SystemExit('Raíz sin recibo de instalación v1; se conserva.')
+BOUNDARY
 # Refuse symlinked or traversal paths and check hard-link / no-follow support.
-python3 - "$KIT_DIR" "$BIN_DIR" <<'PY'
+python3 -I -B - "$CHECKOUT" "$BIN_DIR" <<'PY'
 import os, pathlib, stat, tempfile, sys
 for value in sys.argv[1:]:
     p = pathlib.Path(value)
@@ -82,105 +162,222 @@ with tempfile.TemporaryDirectory(prefix='.project-os-check-', dir=sys.argv[1]) a
     os.link(a, b)
 PY
 LAUNCHER=$BIN_DIR/project-os-v3
-KIT_ID=$(python3 -c 'import hashlib,os,sys; print(hashlib.sha256(os.fsencode(sys.argv[1])).hexdigest())' "$KIT_DIR")
-python3 - "$KIT_DIR" "$LAUNCHER" "$KIT_ID" <<'PY'
-import os, pathlib, shlex, stat, sys
-kit, launcher, kit_id = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
-if kit.stat().st_uid != os.getuid():
-    raise SystemExit('El checkout central no pertenece al usuario.')
-gitdir = kit / '.git'
-if gitdir.is_symlink() or not gitdir.is_dir():
-    raise SystemExit('La instalación central requiere un clon Git propio, sin enlaces.')
-gitinfo = gitdir.stat()
-if gitinfo.st_uid != os.getuid() or gitinfo.st_mode & 0o022:
-    raise SystemExit('Directorio Git inseguro; se conserva.')
-if any((gitdir / name).exists() for name in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'BISECT_LOG')):
-    raise SystemExit('Hay una operación Git en curso; termínala antes de actualizar.')
-if launcher.is_symlink():
-    raise SystemExit('El launcher es un enlace; se conserva.')
-if launcher.exists():
-    info = launcher.stat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
-        raise SystemExit('Launcher inseguro o ajeno; se conserva.')
-    prefix = '#!/bin/sh\n# project-os-v3 launcher\n# kit-id: ' + kit_id + '\nexec '
-    suffix = ' ' + shlex.quote(str(kit / 'tools/select.py')) + ' "$@"\n'
-    allowed = {prefix + shlex.quote(python) + suffix for python in ('python3', str(kit / '.venv/bin/python'))}
-    if launcher.read_text(encoding='utf-8', errors='replace') not in allowed:
-        raise SystemExit('Launcher ajeno o modificado; se conserva.')
-PY
-if [ -L "$LAUNCHER" ]; then printf '%s\n' 'El launcher es un enlace; se conserva.' >&2; exit 1; fi
-if [ -e "$LAUNCHER" ] && ! grep -q '^# project-os-v3 launcher$' "$LAUNCHER"; then
-    printf '%s\n' 'Ya existe un archivo ajeno en la ruta del launcher; se conserva.' >&2; exit 1
-fi
-if [ -e "$LAUNCHER" ] && ! grep -q "^# kit-id: $KIT_ID$" "$LAUNCHER"; then
-    printf '%s\n' 'El launcher pertenece a otra instalación; se conserva.' >&2; exit 1
+LAUNCHER_SOURCE=tools/launcher.py
+validate_launcher() {
+    [ ! -L "$LAUNCHER" ] || { echo 'El launcher es un enlace; se conserva.' >&2; exit 1; }
+    if [ -e "$LAUNCHER" ]; then
+        [ -f "$LAUNCHER" ] && [ "$(stat -c '%u:%a:%h' "$LAUNCHER")" = "$(id -u):700:1" ] &&
+            verify_blob "$1" "$BOUND" "$LAUNCHER_SOURCE" "$LAUNCHER" ||
+            { echo 'Launcher ajeno o modificado; se conserva.' >&2; exit 1; }
+    elif [ "$2" != initial ]; then
+        echo 'Falta el launcher de la instalación; se conserva.' >&2
+        exit 1
+    fi
+}
+# Lock the Git directory before publishing a first installation. Its inode
+# stays locked across the rename. Subsequent writers lock that same directory.
+exec 9<"$CHECKOUT/.git"
+flock -xn 9 || { echo 'Instalación ocupada; se conserva.' >&2; exit 1; }
+BOUND=$(git -C "$CHECKOUT" show-ref --verify --hash "$INSTALL_REF")
+if [ "$FIRST" = yes ]; then
+    validate_launcher "$CHECKOUT" initial
+    printf 'initial %s %s\n' "$REVIEWED" "$LAUNCHER" > "$STAGE/.git/project-os-ui-pending"
+    sync -f "$STAGE"
+    mv -T -n -- "$STAGE" "$KIT_DIR"
+    [ ! -d "$STAGE" ] || { echo 'La raíz de instalación está ocupada; se conserva.' >&2; exit 1; }
+    STAGE=
+    sync -f "$HOME"
 fi
 # Only the canonical main branch is an update source. Never merge local work.
-[ "$(git -C "$KIT_DIR" rev-parse --show-toplevel 2>/dev/null || :)" = "$KIT_DIR" ] || { printf '%s\n' 'La instalación central debe ser un checkout Git completo.' >&2; exit 1; }
-[ "$(git -C "$KIT_DIR" config --local --get remote.origin.url || :)" = 'https://github.com/codefusion-repo/project-os-v3.git' ] || { printf '%s\n' 'Origen no esperado; se conserva la instalación.' >&2; exit 1; }
-if [ "$PREPARE_CURRENT" = no ]; then
-    [ "$(git -C "$KIT_DIR" symbolic-ref --quiet --short HEAD || :)" = main ] || { printf '%s\n' 'La instalación central debe estar en main.' >&2; exit 1; }
+[ "$(git -C "$KIT_DIR" rev-parse --show-toplevel)" = "$KIT_DIR" ] || exit 1
+[ "$(git -C "$KIT_DIR" config --local --get-all remote.origin.url)" = "$ORIGIN" ] ||
+    { echo 'Origen no esperado; se conserva la instalación.' >&2; exit 1; }
+# Never use URL rewrites or includes from the distribution's local config.
+if git -C "$KIT_DIR" config --local --name-only --get-regexp '^(url|include|includeif|http|filter)\.'; then
+    echo 'Configuración Git inesperada; se conserva la instalación.' >&2; exit 1
 fi
-CHANGES=$(git -C "$KIT_DIR" status --porcelain --untracked-files=normal) || { printf '%s\n' 'No se pudo comprobar el checkout; se conserva.' >&2; exit 1; }
-[ -z "$CHANGES" ] || { printf '%s\n' 'Hay cambios locales; consérvalos y usa un checkout central limpio.' >&2; exit 1; }
-if [ "$PREPARE_CURRENT" = yes ]; then
-    # The maintenance coordinator already checked canonical main, CI and SHA.
-    # Prepare only the UI for that exact checkout; never fetch or move HEAD.
-    TARGET=$(git -C "$KIT_DIR" rev-parse --verify HEAD)
-    [ -n "$REVIEWED" ] && [ "$TARGET" = "$REVIEWED" ] || { echo 'HEAD no coincide con SHA revisado.' >&2; exit 1; }
-else
-    git -C "$KIT_DIR" fetch --no-tags origin main || { printf '%s\n' 'No se pudo consultar main; se conserva la instalación anterior.' >&2; exit 1; }
-    TARGET=$(git -C "$KIT_DIR" rev-parse --verify 'FETCH_HEAD^{commit}')
-    [ -z "$REVIEWED" ] || [ "$TARGET" = "$REVIEWED" ] || { echo 'main cambió respecto al SHA revisado; instalación anterior conservada.' >&2; exit 1; }
-    if [ -e "$KIT_DIR/local-bridge/.venv" ] || [ -L "$KIT_DIR/local-bridge/.venv" ]; then
-        [ "$(git -C "$KIT_DIR" rev-parse HEAD)" = "$TARGET" ] || {
-            echo 'Actualiza la instalación completa mediante maintenance_update autorizado desde Browser.' >&2
-            exit 1
-        }
-    fi
-fi
-git -C "$KIT_DIR" merge-base --is-ancestor HEAD "$TARGET" || { printf '%s\n' 'main no avanza limpiamente; se conserva la instalación anterior.' >&2; exit 1; }
-# Prepare the required UI runtime before advancing the checkout. A dependency
-# failure must leave a previously working launcher and revision intact.
-PYTHON=$KIT_DIR/.venv/bin/python
-if [ -L "$KIT_DIR/.venv" ]; then
-    printf '%s\n' 'El entorno .venv es un enlace; se conserva. Repara la instalación.' >&2; exit 1
-elif [ -e "$KIT_DIR/.venv" ]; then
-    if [ ! -f "$KIT_DIR/.venv/.project-os-v3" ] || [ -L "$KIT_DIR/.venv/.project-os-v3" ] || [ "$(cat "$KIT_DIR/.venv/.project-os-v3")" != 'project-os-v3 isolated environment' ] || [ ! -x "$PYTHON" ] || ! "$PYTHON" -I -c 'import importlib.metadata as m; import prompt_toolkit; assert m.version("prompt_toolkit") == "3.0.53"' >/dev/null 2>&1; then
-        printf '%s\n' 'Entorno existente incompleto o incompatible; se conserva. Repara la instalación.' >&2; exit 1
-    fi
-else
-    python3 -I -c 'import venv, ensurepip' >/dev/null 2>&1 || { printf '%s\\n' 'Falta soporte venv; instala python3-venv desde los paquetes oficiales de Ubuntu.' >&2; exit 1; }
-    TEMP_VENV=$(mktemp -d "$KIT_DIR/.venv-install.XXXXXXXX")
-    if python3 -m venv "$TEMP_VENV" && "$TEMP_VENV/bin/python" -I -m pip install 'prompt_toolkit==3.0.53' && "$TEMP_VENV/bin/python" -I -c 'import importlib.metadata as m; import prompt_toolkit; assert m.version("prompt_toolkit") == "3.0.53"'; then
-        printf '%s\n' 'project-os-v3 isolated environment' > "$TEMP_VENV/.project-os-v3"
-        mv -- "$TEMP_VENV" "$KIT_DIR/.venv"
-    else
-        printf '%s\n' "Falló la dependencia requerida; entorno parcial conservado en $TEMP_VENV." >&2; exit 1
-    fi
-fi
-TEMP_LAUNCHER=$(mktemp "$BIN_DIR/.project-os-v3.XXXXXXXX")
-python3 - "$TEMP_LAUNCHER" "$PYTHON" "$KIT_DIR/tools/select.py" "$KIT_ID" <<'PY'
-import shlex, sys
-with open(sys.argv[1], 'w', encoding='utf-8') as f:
-    f.write('#!/bin/sh\n# project-os-v3 launcher\n# kit-id: ' + sys.argv[4] + '\nexec ' + shlex.quote(sys.argv[2]) + ' ' + shlex.quote(sys.argv[3]) + ' "$@"\n')
-PY
-chmod 700 "$TEMP_LAUNCHER"
-# Prepare both prerequisites before exposing the new selector to the old launcher.
-if [ "$PREPARE_CURRENT" = no ] && ! git -C "$KIT_DIR" merge --ff-only --no-overwrite-ignore "$TARGET"; then
-    rm -- "$TEMP_LAUNCHER"
-    printf '%s\n' 'No se pudo actualizar; revisa el checkout central.' >&2
+for operation in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply BISECT_LOG; do
+    [ ! -e "$KIT_DIR/.git/$operation" ] && [ ! -L "$KIT_DIR/.git/$operation" ] ||
+        { echo 'Hay una operación Git en curso; se conserva.' >&2; exit 1; }
+done
+HEAD=$(git -C "$KIT_DIR" rev-parse --verify HEAD)
+[ -z "$(git -C "$KIT_DIR" ls-files -v | sed -n '/^H /!p')" ] ||
+    { echo 'Git oculta archivos rastreados; se conserva la instalación.' >&2; exit 1; }
+CHANGES=$(git -C "$KIT_DIR" status --porcelain --untracked-files=normal) ||
+    { echo 'No se pudo comprobar el checkout; se conserva.' >&2; exit 1; }
+[ -z "$CHANGES" ] || { echo 'Hay cambios locales; se conserva la instalación.' >&2; exit 1; }
+TARGET=$REVIEWED
+[ "$(git -C "$KIT_DIR" symbolic-ref --quiet --short HEAD)" = main ] ||
+    { echo 'La distribución requiere su rama main gestionada.' >&2; exit 1; }
+PENDING_KIND=
+if [ -e "$PENDING" ] || [ -L "$PENDING" ]; then
+    PENDING_KIND=$(python3 -I -B - "$PENDING" "$BOUND" "$HEAD" "$TARGET" "$LAUNCHER" "$SOURCE" "$KIT_DIR" <<'PENDING'
+import os, stat, sys
+from pathlib import Path
+file, bound, head, target, launcher, source, kit = sys.argv[1:]
+with os.fdopen(os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'r') as stream:
+    info = os.fstat(stream.fileno())
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 8192):
+        raise SystemExit('Intento de instalación sin verificar; se conserva.')
+    record = stream.read()
+initial = record == f'initial {target} {launcher}\n' and head == bound == target
+previous, _, _ = record.partition(' ')
+update = (record == f'{previous} {target} {launcher}\n'
+          and head in {previous, target} and bound in {previous, target}
+          and (head == target or bound == previous)
+          and source == str(Path(kit) / 'install.sh'))
+if not (initial or update):
+    raise SystemExit('El reintento debe coincidir con el intento original; se conserva.')
+print('initial' if initial else 'update')
+PENDING
+    )
+elif [ "$HEAD" != "$BOUND" ] || [ "$SOURCE" != "$KIT_DIR/install.sh" ]; then
+    echo 'Raíz ocupada o HEAD distinto del recibo; se conserva.' >&2
     exit 1
 fi
-[ "$(git -C "$KIT_DIR" rev-parse HEAD)" = "$TARGET" ] || { rm -- "$TEMP_LAUNCHER"; printf '%s\n' 'No se pudo verificar la versión instalada.' >&2; exit 1; }
-if [ -f "$LAUNCHER" ] && cmp -s "$TEMP_LAUNCHER" "$LAUNCHER" && [ "$(stat -c %a "$LAUNCHER")" = 700 ]; then
-    rm -- "$TEMP_LAUNCHER"
+validate_launcher "$KIT_DIR" "$PENDING_KIND"
+if [ -e "$KIT_DIR/local-bridge/.venv" ] || [ -L "$KIT_DIR/local-bridge/.venv" ] ||
+   ! python3 -I -B - "$KIT_DIR/local-bridge/.venv-install.guard" <<'BRIDGE_GUARD'
+import os, stat, sys
+from pathlib import Path
+guard = Path(sys.argv[1])
+try:
+    try:
+        info = guard.lstat()
+    except FileNotFoundError:
+        sys.exit(0)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077 or guard.resolve(strict=True) != guard):
+        sys.exit(1)
+    try:
+        (guard / 'active.json').lstat()
+    except FileNotFoundError:
+        sys.exit(0)
+except OSError:
+    pass
+sys.exit(1)
+BRIDGE_GUARD
+then
+    echo 'Actualiza la instalación completa mediante mantenimiento Bridge autorizado.' >&2
+    exit 1
+fi
+if [ "$FIRST" = no ]; then
+    if [ "$SOURCE" = "$KIT_DIR/install.sh" ]; then
+        verify_blob "$KIT_DIR" "$HEAD" install.sh "$SOURCE"
+        GATE=$KIT_DIR/tools/bootstrap_gate.py
+        verify_blob "$KIT_DIR" "$HEAD" tools/bootstrap_gate.py "$GATE"
+    else
+        GATE=$EXTERNAL_GATE
+        verify_blob "$KIT_DIR" "$TARGET" install.sh "$SOURCE"
+        verify_blob "$KIT_DIR" "$TARGET" tools/bootstrap_gate.py "$GATE"
+    fi
+    if [ -n "$PENDING_KIND" ]; then
+        [ "$(git -C "$KIT_DIR" show-ref --verify --hash "$MAIN_REF")" = "$TARGET" ] ||
+            { echo 'Falta la evidencia integrada del intento; se conserva.' >&2; exit 1; }
+    else
+        check_main
+        approve "$GATE"
+        git -C "$KIT_DIR" fetch --no-tags --no-recurse-submodules "$ORIGIN" refs/heads/main ||
+            { echo 'No se pudo consultar main; se conserva la instalación anterior.' >&2; exit 1; }
+        [ "$(git -C "$KIT_DIR" rev-parse --verify 'FETCH_HEAD^{commit}')" = "$TARGET" ] ||
+            { echo 'main cambió respecto al SHA revisado; se conserva la instalación anterior.' >&2; exit 1; }
+    fi
+fi
+git -C "$KIT_DIR" rev-list --first-parent "$TARGET" | grep -Fxq "$HEAD" ||
+    { echo 'main no avanza limpiamente; se conserva la instalación anterior.' >&2; exit 1; }
+# An entry point change is a separate maintenance operation. Installation
+# must never swap launcher code as a side effect of advancing the selector.
+launcher_entry=$(git -C "$KIT_DIR" ls-tree "$BOUND" -- "$LAUNCHER_SOURCE")
+case "$launcher_entry" in '100644 blob '*|'100755 blob '*) ;; *) exit 1 ;; esac
+[ "$launcher_entry" = "$(git -C "$KIT_DIR" ls-tree "$TARGET" -- "$LAUNCHER_SOURCE")" ] ||
+    { echo 'El launcher requiere mantenimiento explícito; se conserva.' >&2; exit 1; }
+if [ -z "$PENDING_KIND" ]; then
+    check_main
+    git -C "$KIT_DIR" update-ref "$MAIN_REF" "$TARGET"
+    TEMP_PENDING=$(mktemp "$KIT_DIR/.git/.project-os-ui.XXXXXXXX")
+    printf '%s %s %s\n' "$BOUND" "$TARGET" "$LAUNCHER" > "$TEMP_PENDING"
+    sync -f "$TEMP_PENDING"
+    mv -T -- "$TEMP_PENDING" "$PENDING"
+    TEMP_PENDING=
+    sync -f "$KIT_DIR/.git"
+fi
+# The environment is created at its final path. Publish proof of ownership
+# with the empty directory, so even a cut before venv finishes is retryable.
+VENV=$KIT_DIR/.venv
+PYTHON=$VENV/bin/python
+READY=$VENV/.project-os-v3
+BUILDING=$VENV/.project-os-v3-building
+if [ ! -e "$VENV" ] && [ ! -L "$VENV" ]; then
+    EMPTY_VENV=$(mktemp -d "$KIT_DIR/.git/.project-os-venv.XXXXXXXX")
+    printf 'project-os-v3 UI venv at %s\n' "$VENV" > "$EMPTY_VENV/.project-os-v3-building"
+    sync -f "$EMPTY_VENV"
+    mv -T -n -- "$EMPTY_VENV" "$VENV"
+    [ ! -d "$EMPTY_VENV" ] || exit 1
+    EMPTY_VENV=
+    sync -f "$KIT_DIR"
+fi
+venv_marker() {
+    [ ! -L "$VENV" ] && [ -d "$VENV" ] && [ "$(stat -c '%u:%a' "$VENV")" = "$(id -u):700" ] &&
+    [ ! -L "$1" ] && [ -f "$1" ] && [ "$(stat -c '%u:%a:%h' "$1")" = "$(id -u):600:1" ] &&
+    printf '%s\n' "$2" | cmp -s - "$1"
+}
+ui_dependency() {
+    "$PYTHON" -I -B -c 'import importlib.metadata as m; import prompt_toolkit; assert m.version("prompt_toolkit") == "3.0.53"'
+}
+if venv_marker "$READY" 'project-os-v3 isolated environment'; then
+    [ -x "$PYTHON" ] && [ "$(readlink -f "$PYTHON")" = "$(readlink -f /usr/bin/python3)" ] &&
+        ui_dependency >/dev/null 2>&1 ||
+        { echo 'Entorno UI acreditado, pero incompatible; se conserva.' >&2; exit 1; }
+    if venv_marker "$BUILDING" "project-os-v3 UI venv at $VENV"; then
+        rm -f -- "$BUILDING"
+        sync -f "$VENV"
+    fi
+elif venv_marker "$BUILDING" "project-os-v3 UI venv at $VENV"; then
+    UI_LOCK=$(git -C "$KIT_DIR" show "$TARGET:tools/requirements-ui.lock")
+    find "$VENV" -mindepth 1 -maxdepth 1 ! -name .project-os-v3-building -exec rm -rf -- {} +
+    if python3 -I -B -m venv "$VENV" &&
+       printf '%s\n' "$UI_LOCK" |
+           env -i PATH="$PATH" HOME="$VENV" PIP_CONFIG_FILE=/dev/null "$PYTHON" -I -B -m pip \
+               --isolated --no-input --disable-pip-version-check --no-cache-dir install \
+               --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r /dev/stdin &&
+       ui_dependency; then
+        temp_ready=$(mktemp "$VENV/.project-os-ready.XXXXXXXX")
+        printf '%s\n' 'project-os-v3 isolated environment' > "$temp_ready"
+        sync -f "$temp_ready"
+        mv -T -- "$temp_ready" "$READY"
+        rm -f -- "$BUILDING"
+        sync -f "$VENV"
+    else
+        echo 'Falló la dependencia requerida. Reintenta el mismo SHA cuando esté disponible.' >&2
+        exit 1
+    fi
 else
-    mv -f -- "$TEMP_LAUNCHER" "$LAUNCHER"
+    echo 'Entorno UI sin acreditar; se conserva.' >&2
+    exit 1
+fi
+git -C "$KIT_DIR" merge --ff-only --no-overwrite-ignore "$TARGET" ||
+    { echo 'No se pudo actualizar; revisa el checkout central.' >&2; exit 1; }
+[ "$(git -C "$KIT_DIR" rev-parse HEAD)" = "$TARGET" ] || exit 1
+validate_launcher "$KIT_DIR" "$PENDING_KIND"
+if [ ! -e "$LAUNCHER" ]; then
+    TEMP_LAUNCHER=$(mktemp "$BIN_DIR/.project-os-v3.XXXXXXXX")
+    git -C "$KIT_DIR" show "$BOUND:$LAUNCHER_SOURCE" > "$TEMP_LAUNCHER"
+    chmod 700 "$TEMP_LAUNCHER"
+    sync -f "$TEMP_LAUNCHER"
+    mv -nT -- "$TEMP_LAUNCHER" "$LAUNCHER"
+    [ ! -e "$TEMP_LAUNCHER" ] || { echo 'La ruta del launcher se ocupó; se conserva.' >&2; exit 1; }
+    TEMP_LAUNCHER=
+fi
+# On a first-install retry the preceding publication can already be visible.
+if [ "$PENDING_KIND" = initial ]; then
+    sync -f "$BIN_DIR"
+fi
+if [ "$BOUND" != "$TARGET" ]; then
+    git -C "$KIT_DIR" update-ref "$INSTALL_REF" "$TARGET" "$BOUND"
 fi
 printf '%s\n' "Launcher instalado: $LAUNCHER"
-if [ "$PREPARE_CURRENT" = no ]; then
-    python3 - "$HOME" "$KIT_DIR" "$BIN_DIR" <<'PY'
+python3 -I -B - "$HOME" "$KIT_DIR" "$BIN_DIR" <<'PY'
 import os, shlex, stat, sys
 from pathlib import Path
 
@@ -212,7 +409,8 @@ for path in (home / '.bashrc', next((p for p in profiles if os.path.lexists(p)),
     except (OSError, ValueError):
         print(f'Se conserva {path.name}. Revisa la activación Bash del PATH gestionado.', file=sys.stderr)
 PY
-fi
+rm -f -- "$PENDING"
+sync -f "$KIT_DIR/.git"
 if [ -n "$MODE" ]; then
-    "$PYTHON" "$KIT_DIR/tools/select.py" --providers "$MODE"
+    "$LAUNCHER" --providers "$MODE"
 fi

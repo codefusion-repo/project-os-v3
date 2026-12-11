@@ -251,6 +251,120 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' "$body"
                 self.assertEqual((prepared / "project-os-bridge.service").read_bytes(), unit)
                 self.assertEqual((root / "oauth.json").read_bytes(), before)
 
+    def test_initial_jobs_resumes_cuts_without_recreating_historical_state(self):
+        from project_os_bridge.service_setup import prepare_initial_jobs
+        from project_os_bridge.core import Jobs
+        import sqlite3
+        for with_logs in (False, True):
+            with self.subTest(with_logs=with_logs), tempfile.TemporaryDirectory() as folder:
+                state = Path(folder).resolve()
+                write_new(state / ".jobs-initializing", b"initial jobs v1\n")
+                write_new(state / "jobs.sqlite3", b"")
+                if with_logs:
+                    (state / "logs").mkdir(mode=0o700)
+                prepare_initial_jobs(state)
+                self.assertFalse((state / ".jobs-initializing").exists())
+                self.assertEqual(Jobs(state, read_only=True).running(), [])
+                (state / "jobs.sqlite3").unlink()
+                with self.assertRaises(RuntimeError):
+                    prepare_initial_jobs(state)
+                self.assertFalse((state / "jobs.sqlite3").exists())
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder).resolve()
+            (state / "logs").mkdir(mode=0o700)
+            write_new(state / "jobs.sqlite3", b"")
+            with self.assertRaises(ValueError):
+                prepare_initial_jobs(state)
+            self.assertFalse((state / ".jobs-initializing").exists())
+
+    def test_initial_jobs_marker_and_schema_are_durable_on_retry(self):
+        import errno
+        import sqlite3
+        from contextlib import closing
+        from project_os_bridge import maintenance, service_setup
+        from project_os_bridge.core import Jobs
+        for cut in ("publish", "before_db", "retire"):
+            with self.subTest(cut=cut), tempfile.TemporaryDirectory() as folder:
+                state = Path(folder).resolve()
+                marker = state / ".jobs-initializing"
+                db = state / "jobs.sqlite3"
+                if cut == "publish":
+                    with patch.object(maintenance, "sync_dir", side_effect=OSError(errno.EIO, "fixture")):
+                        with self.assertRaises(OSError):
+                            service_setup.prepare_initial_jobs(state)
+                    self.assertTrue(marker.exists())
+                    self.assertFalse(db.exists())
+                elif cut == "before_db":
+                    maintenance.save(marker, {"format": 1})
+                    with patch.object(service_setup, "sync_dir", side_effect=OSError(errno.EIO, "fixture")):
+                        with self.assertRaises(OSError):
+                            service_setup.prepare_initial_jobs(state)
+                    self.assertTrue(marker.exists())
+                    self.assertFalse(db.exists())
+                else:
+                    maintenance.save(marker, {"format": 1})
+                    original = service_setup.sync_dir
+                    def fail_retire(path):
+                        if not marker.exists():
+                            raise OSError(errno.EIO, "fixture")
+                        original(path)
+                    with patch.object(service_setup, "sync_dir", side_effect=fail_retire):
+                        with self.assertRaises(OSError):
+                            service_setup.prepare_initial_jobs(state)
+                    self.assertFalse(marker.exists())
+                    self.assertTrue(db.exists())
+                observations = []
+                def observe(path):
+                    observations.append((marker.exists(), db.exists()))
+                    maintenance.sync_dir(path)
+                with patch.object(service_setup, "sync_dir", side_effect=observe):
+                    service_setup.prepare_initial_jobs(state)
+                self.assertFalse(marker.exists())
+                if cut != "retire":
+                    self.assertEqual(observations[0], (True, False))
+                self.assertEqual(observations[-1], (False, True))
+                Jobs(state, read_only=True).verify_schema()
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder).resolve()
+            Jobs(state)
+            db = state / "jobs.sqlite3"
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute("ALTER TABLE jobs DROP COLUMN input_digest")
+            before = db.read_bytes()
+            with self.assertRaises(ValueError):
+                service_setup.prepare_initial_jobs(state)
+            self.assertEqual(db.read_bytes(), before)
+
+    def test_jobs_request_keys_are_case_sensitive_and_nocase_schema_is_preserved(self):
+        import sqlite3
+        from contextlib import closing
+        from project_os_bridge.core import JOBS_SCHEMA, Jobs
+        from project_os_bridge.service_setup import prepare_initial_jobs
+
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder).resolve()
+            jobs = Jobs(state)
+            upper = jobs.submit("operator", "true", folder, "Key")
+            lower = jobs.submit("operator", "true", folder, "key")
+            self.assertNotEqual(upper["job_id"], lower["job_id"])
+            self.assertEqual(jobs.submit("operator", "true", folder, "Key")["job_id"], upper["job_id"])
+            prepare_initial_jobs(state)
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder).resolve()
+            marker = state / ".jobs-initializing"
+            marker.touch(mode=0o600)
+            marker.write_bytes(b'{"format": 1}')
+            db = state / "jobs.sqlite3"
+            db.touch(mode=0o600)
+            with closing(sqlite3.connect(db)) as conn:
+                tables = JOBS_SCHEMA.split("CREATE INDEX", 1)[0]
+                conn.executescript(tables.replace("request_key TEXT", "request_key TEXT COLLATE NOCASE"))
+            before = db.read_bytes()
+            with self.assertRaisesRegex(ValueError, "Incompatible jobs indexes"):
+                prepare_initial_jobs(state)
+            self.assertEqual(db.read_bytes(), before)
+            self.assertTrue(marker.exists())
+
     def test_stop_child(self):
         import subprocess
         child=subprocess.Popen([sys.executable,"-c","import time; time.sleep(60)"])
