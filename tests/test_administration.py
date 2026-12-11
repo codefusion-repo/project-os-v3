@@ -974,6 +974,37 @@ def local_admin_fixture(home):
 
 
 class ProductionAdministration(unittest.TestCase):
+    def test_bridge_preparation_uses_only_the_source_verified_at_opening(self):
+        relative = "local-bridge/src/project_os_bridge/maintenance_guard.py"
+        source = (ROOT / relative).read_text()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            helper = root / relative
+            helper.parent.mkdir(parents=True)
+            unverified = "raise AssertionError('unverified helper executed')\n"
+            helper.write_text(unverified)
+            providers, ui = Mock(), RecordingUI()
+            providers.bridge_runtime.return_value = None
+            providers.installed_revision.return_value = None
+            sha = "a" * 40
+            with (patch.object(selector, "ROOT", root),
+                  patch.object(local, "distribution_expected", return_value=True),
+                  patch.object(local, "managed_revision", return_value=sha) as revision,
+                  patch.object(local, "git_document", return_value=source) as document):
+                with self.assertRaisesRegex(ValueError, "fuente operativa"):
+                    tui.Administration(selector, providers, ui=ui)
+                helper.write_text(source)
+                admin = tui.Administration(selector, providers, ui=ui)
+                document.assert_called_with(root, sha, relative, isolated=True)
+                # An already opened TUI must never load changed checkout code.
+                helper.write_text(unverified)
+                revision.return_value = None
+                with patch("runpy.run_path", side_effect=AssertionError("late source load")):
+                    admin.prepare_bridge()
+                self.assertEqual(document.call_count, 2)
+                providers.execute.assert_not_called()
+                self.assertIn("checkout limpio", ui.shown[-1][1][0])
+
     def test_bridge_preparation_reports_unsearchable_install_guard(self):
         with tempfile.TemporaryDirectory() as folder:
             providers, ui = Mock(), RecordingUI()

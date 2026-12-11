@@ -294,6 +294,10 @@ class Administration:
     def __init__(self, selector, providers, *, ui=None):
         self.local = selector.project_local
         self.root = selector.ROOT
+        # Keep the verified predicate for this TUI session, not a mutable path.
+        self.installation_pending = selector.load_tool(
+            "maintenance_guard", relative="local-bridge/src/project_os_bridge/maintenance_guard.py"
+        ).installation_pending
         self.providers = providers
         self.ui = ui or Terminal()
         self.instance = Path.home() / ".project-os-bridge"
@@ -818,12 +822,9 @@ class Administration:
     def prepare_bridge(self):
         python = self.python()
         if python is None:
-            from runpy import run_path
-
             bridge = self.root / "local-bridge"
-            guard = Path(__file__).resolve().parents[1] / "local-bridge/src/project_os_bridge/maintenance_guard.py"
             try:
-                retry = run_path(str(guard))["installation_pending"](bridge / ".venv-install.guard")
+                retry = self.installation_pending(bridge / ".venv-install.guard")
             except (OSError, RuntimeError):
                 self.ui.show("Local Bridge", ["Estado de instalación sin confirmar. Revisa la guarda y el runbook."])
                 return

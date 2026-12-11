@@ -84,16 +84,17 @@ def load_project_local():
 project_local = load_project_local()
 
 
-def load_tool(name):
+def load_tool(name, *, relative=None):
     from types import ModuleType
 
-    path = ROOT / 'tools' / (name + '.py')
+    relative = relative or 'tools/' + name + '.py'
+    path = ROOT / relative
     source = path.read_bytes()
     if project_local.distribution_expected(ROOT):
         sha = project_local.managed_revision(ROOT, clean=True)
         if not sha or path.resolve(strict=True) != path:
             raise ValueError('La fuente operativa no está verificada.')
-        expected = project_local.git_document(ROOT, sha, 'tools/' + name + '.py', isolated=True).encode()
+        expected = project_local.git_document(ROOT, sha, relative, isolated=True).encode()
         if source != expected:
             raise ValueError('La fuente operativa no coincide con la revisión instalada.')
     module = ModuleType(name)
