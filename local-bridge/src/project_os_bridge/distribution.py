@@ -334,22 +334,25 @@ def fetch_main(kit, target, *, lock_fd=None):
 
 def pending_attempt(kit, launcher, head, bound, integrated):
     try:
-        lines = private_file(kit / PENDING, 8192, mode=0o600).decode().splitlines()
+        journal = private_file(kit / PENDING, 8192, mode=0o600)
     except FileNotFoundError:
         return None
-    first, target, path = lines[0].split(" ", 2)
-    if (len(lines) > 2 or path != str(launcher) or not SHA.fullmatch(target)
-            or first != "initial" and not SHA.fullmatch(first)
+    try:
+        identity, ci, end = journal.decode().split("\n")
+        first, target, path = identity.split(" ", 2)
+        run, wheel = ci.split(" ")
+        if end or not re.fullmatch(r"[1-9][0-9]*", run) or not DIGEST.fullmatch(wheel):
+            raise ValueError()
+        approved = int(run), wheel
+    except ValueError:
+        raise ProjectError("Evidencia inválida o incompleta en el intento pendiente. Se conserva.") from None
+    if (path != str(launcher) or not SHA.fullmatch(target)
+            or (first != "initial" and (not SHA.fullmatch(first) or first == target))
             or bound not in (first, target) or head not in (first, target)
             or bound == target and head != target
-            or integrated != target and (bound != first or head != first)):
+            or integrated != target and (integrated, bound, head) != (first, first, first)
+            or first != "initial" and not first_parent(kit, first, target)):
         raise ProjectError("Intento pendiente sin verificar. Se conserva su identidad.")
-    approved = None
-    if len(lines) == 2:
-        run, wheel = lines[1].split()
-        if not re.fullmatch(r"[1-9][0-9]*", run) or not DIGEST.fullmatch(wheel):
-            raise ProjectError("Evidencia inválida en el intento pendiente.")
-        approved = int(run), wheel
     return first, target, approved
 
 
@@ -373,6 +376,21 @@ def apply_bridge_update(query, update):
     if not reply or reply.get("id") != ident:
         return query("update-status", "--id", ident)
     return reply
+
+
+def current_ui(kit, launcher, revision, confirm, lock_fd, *, committed=False):
+    ui = load_blob(kit, revision, UI)
+    ui.check_launcher(kit, launcher, revision)
+    repaired = ui.prepare(kit, revision, previous=revision, lock_fd=lock_fd, confirm_repair=confirm)
+    if repaired is None:
+        return False
+    if committed:
+        (kit / PENDING).unlink()
+        sync_dir(kit / ".git")
+        print("Publicación de la distribución confirmada.")
+        return True
+    print("Entorno UI reparado." if repaired else "Project OS v3 está al día.")
+    return repaired
 
 
 def bridge_update(kit, head, confirm):
@@ -401,8 +419,11 @@ def bridge_update(kit, head, confirm):
 
     result = query("update-info")
     if result.get("state") == "current":
-        print("Project OS v3 está al día.")
-        return False
+        with installation_lock(kit) as lock_fd:
+            current, bound, _ = checkout(kit)
+            if current != head or bound != head or present(kit / PENDING):
+                raise ProjectError("La publicación de la distribución cambió. Se conserva.")
+            return current_ui(kit, Path.home() / ".local/bin/project-os-v3", head, confirm, lock_fd)
     if result.get("state") != "available":
         raise ProjectError("Actualización Bridge indisponible: " + result.get("state", "sin verificar") + ".")
     after = previous.get("id", "none")
@@ -420,26 +441,47 @@ def bridge_update(kit, head, confirm):
     return reply["state"] == "SUCCEEDED"
 
 
+def retire_attempt(kit, launcher, state, attempt, lock_fd):
+    head, bound, integrated = state
+    first, target, _ = attempt
+    ui = load_blob(kit, bound, UI)
+    ui.verify_import(ui.environment(kit, first))
+    if checkout(kit) != state or pending_attempt(kit, launcher, *state) != attempt:
+        raise ProjectError("La publicación o el intento cambiaron. Se conservan.")
+    # Use only the installed UI code. The candidate launcher is recognized by
+    # its blob for replacement, even though the candidate is no longer main.
+    ui.publish(kit, first, launcher, integrated)
+    if head != first:
+        git(kit, "checkout", "--no-overwrite-ignore", "-B", "main", first, lock_fd=lock_fd)
+    if integrated != first:
+        git(kit, "update-ref", INTEGRATED_REF, first, integrated, lock_fd=lock_fd)
+    if checkout(kit) != (first, first, first):
+        raise ProjectError("No se confirmó la revisión previa. Se conserva el intento.")
+    ui.check_launcher(kit, launcher, first)
+    publish_new(kit / PENDING, kit / f".git/project-os-ui-retired-{target}")
+    sync_dir(kit / ".git")
+    print("Publicación previa restaurada · " + first + ". Ejecuta de nuevo ./install.sh para actualizar.")
+    return True
+
+
 def standalone(kit, launcher, confirm, state, lock_fd):
     head, bound, integrated = state
     attempt = pending_attempt(kit, launcher, head, bound, integrated)
-    if not attempt and head != bound:
-        raise ProjectError("HEAD difiere de la distribución instalada. Se conserva.")
+    if not attempt and (head != bound or integrated != bound):
+        raise ProjectError("HEAD o el ref integrado difieren de la distribución instalada. Se conserva.")
     if attempt and head == bound == attempt[1] and attempt[0] != "initial":
-        # The installed ref is the commit point. Only local cleanup remains.
-        ui = load_blob(kit, bound, UI)
-        ui.check_publication(kit, bound, launcher)
-        (kit / PENDING).unlink()
-        sync_dir(kit / ".git")
-        print("Publicación de la distribución confirmada.")
-        return True
+        # The installed ref is the commit point. Main is no longer needed.
+        return current_ui(kit, launcher, bound, confirm, lock_fd, committed=True)
     target = canonical_main()
     if not attempt and target == bound:
-        load_blob(kit, bound, UI).check_publication(kit, bound, launcher)
-        print("Project OS v3 está al día.")
-        return False
+        return current_ui(kit, launcher, bound, confirm, lock_fd)
     if attempt and target != attempt[1]:
-        raise ProjectError("main difiere del intento pendiente " + attempt[1] + ". Se conserva.")
+        if attempt[0] == "initial":
+            raise ProjectError("main difiere del alta pendiente " + attempt[1] + ". Consulta su retiro local.")
+        if not confirm("Retirar actualización interrumpida",
+                       ["Intento " + attempt[1], "Restaurar la publicación instalada " + bound]):
+            return False
+        return retire_attempt(kit, launcher, state, attempt, lock_fd)
     approved = evidence(target, expected=attempt[2] if attempt else None)
     if not confirm("Reanudar instalación" if attempt else "Actualizar Project OS v3", ["Revisión " + target]):
         return False
@@ -466,7 +508,6 @@ def standalone(kit, launcher, confirm, state, lock_fd):
 
 def publish_installation(kit, launcher, ui, first, bound, target, approved, lock_fd):
     initial = first == "initial"
-    ui.bind_legacy(kit, first, target)
     ui.publish(kit, target, launcher, bound, missing=initial)
     if initial:
         ui.configure_bash(kit, launcher.parent)

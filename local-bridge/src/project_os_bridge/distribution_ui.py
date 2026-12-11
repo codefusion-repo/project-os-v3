@@ -63,6 +63,7 @@ def ready(venv):
 
 def python_at(venv):
     python = venv / "bin/python"
+    policy.private_file(venv / "pyvenv.cfg", 8192)
     policy.private_dir(venv / "bin")
     if not os.access(python, os.X_OK) or python.resolve(strict=True) != Path(policy.HOST).resolve(strict=True):
         raise policy.ProjectError("Intérprete UI incompatible.")
@@ -73,47 +74,41 @@ def lock_key(lock):
     return hashlib.sha256(lock).hexdigest()
 
 
-def environment(kit, revision, *, previous=None):
+def environment(kit, revision):
     base = kit / ".venv"
-    key = lock_key(policy.blob(kit, revision, LOCK))
-    if not ready(base):
-        raise policy.ProjectError("Entorno UI sin acreditar.")
-    env = base / key
-    if os.path.lexists(env):
-        if not ready(env):
-            raise policy.ProjectError("Entorno UI incompleto.")
-        return python_at(env)
-    # A pre-stable venv was installed in place. Bind its old lock before a
-    # later revision can select another environment.
-    if previous is not None and key != lock_key(policy.blob(kit, previous, LOCK)):
-        raise policy.ProjectError("Falta el entorno UI para este lock.")
-    binding = base / ".project-os-lock"
-    if binding.exists() or binding.is_symlink():
-        if policy.private_file(binding, 65, mode=0o600) != (key + "\n").encode():
-            raise policy.ProjectError("Falta el entorno UI para este lock.")
-    return python_at(base)
+    env = base / lock_key(policy.blob(kit, revision, LOCK))
+    if not ready(base) or not policy.present(env) or not ready(env):
+        raise policy.ProjectError("Falta el entorno UI acreditado para este lock.")
+    return python_at(env)
 
 
-def prepare(kit, target, *, previous=None, lock_fd):
+def verify_import(python):
+    subprocess.run([python, "-I", "-B", "-c", "import prompt_toolkit"], check=True,
+                   env={"PATH": "/usr/bin:/bin", "HOME": str(python.parent.parent)},
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+
+
+def prepare(kit, target, *, previous=None, lock_fd, confirm_repair=None):
     base = kit / ".venv"
     lock = policy.blob(kit, target, LOCK)
     key = lock_key(lock)
+    env = base / key
     previous_key = lock_key(policy.blob(kit, previous, LOCK)) if previous else None
-    if previous_key == key:
-        environment(kit, previous)
-        return
     if not os.path.lexists(base):
         if previous:
             raise policy.ProjectError("Falta el entorno UI anterior.")
         base.mkdir(mode=0o700)
         policy.sync_dir(kit)
     policy.private_dir(base)
-    if previous:
-        environment(kit, previous)
-    elif not os.path.lexists(base / MARKER) and any(
-            entry.name != key for entry in base.iterdir()):
+    published = policy.present(base / MARKER)
+    if published and not ready(base):
+        raise policy.ProjectError("Entorno UI sin acreditar.")
+    if previous_key == key and (not published or not policy.present(env)):
+        raise policy.ProjectError("Falta el entorno UI acreditado para este lock.")
+    if previous and previous_key != key:
+        verify_import(environment(kit, previous))
+    elif not published and any(entry.name != key for entry in base.iterdir()):
         raise policy.ProjectError("Entorno UI ajeno; se conserva.")
-    env = base / key
     if not os.path.lexists(env):
         with tempfile.TemporaryDirectory(prefix=".project-os-venv.", dir=kit / ".git") as temporary:
             stage = Path(temporary)
@@ -121,9 +116,27 @@ def prepare(kit, target, *, previous=None, lock_fd):
             policy.publish_new(stage, env)
             policy.sync_dir(base)
     policy.private_dir(env)
-    if not os.path.lexists(env / MARKER):
+    marker = env / MARKER
+    marked = policy.present(marker)
+    build = True
+    if marked:
+        if not ready(env):
+            raise policy.ProjectError("Entorno UI incompleto.")
+        try:
+            verify_import(python_at(env))
+        except subprocess.CalledProcessError:
+            pass
+        else:
+            build = False
+    if build:
         if policy.private_file(env / BUILDING, 65, mode=0o600) != (key + "\n").encode():
             raise policy.ProjectError("Entorno UI ajeno; se conserva.")
+        if confirm_repair is not None and not confirm_repair(
+                "Reparar entorno UI", ["Reinstalar las dependencias del lock instalado."]):
+            return None
+        if marked:
+            marker.unlink()
+            policy.sync_dir(env)
         for entry in env.iterdir():
             if entry.name != BUILDING:
                 if entry.is_dir() and not entry.is_symlink():
@@ -140,30 +153,11 @@ def prepare(kit, target, *, previous=None, lock_fd):
                         "--only-binary=:all:", "--require-hashes", "-r", "/dev/stdin"],
                        input=lock, check=True, env=pip_env, timeout=180, pass_fds=(lock_fd,))
         subprocess.run([*pip, "check"], check=True, env=pip_env, timeout=30)
-        subprocess.run([python, "-I", "-B", "-c", "import prompt_toolkit"], check=True, env=pip_env, timeout=30)
-        policy.atomic_file(env / MARKER, READY)
-    if not ready(env):
-        raise policy.ProjectError("El entorno UI no publicó un receipt válido.")
-    if not os.path.lexists(base / MARKER):
+        verify_import(python)
+        policy.atomic_file(marker, READY)
+    if not published:
         policy.atomic_file(base / MARKER, READY)
-    environment(kit, target)
-
-
-def bind_legacy(kit, previous, target):
-    if previous == "initial" or previous == target:
-        return
-    base = kit / ".venv"
-    binding = base / ".project-os-lock"
-    if not os.path.lexists(base / "bin/python") or os.path.lexists(binding):
-        return
-    lock = policy.blob(kit, previous, LOCK)
-    if lock != policy.blob(kit, target, LOCK):
-        policy.atomic_file(binding, (lock_key(lock) + "\n").encode())
-
-
-def check_publication(kit, revision, launcher):
-    check_launcher(kit, launcher, revision)
-    environment(kit, revision)
+    return build
 
 
 def configure_bash(kit, bin_dir):

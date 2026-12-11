@@ -1185,15 +1185,15 @@ def main():
                     ui.check_launcher(kit, launcher, bound)
                     if args.maintenance_request is None:
                         ui.prepare(kit, args.reviewed_sha, previous=bound, lock_fd=ui_fd)
-                    ui.environment(kit, args.reviewed_sha, previous=bound)
+                    python = ui.environment(kit, args.reviewed_sha)
                     replace(kit, args.reviewed_sha, args.expected_wheel, guard,
                             (fd, *service_fds), args.bound_python, args.previous_sha,
                             args.previous_wheel, run=run, root=args.root)
+                    ui.verify_import(python)
                     # The verified integrated ref lets the new launcher
                     # recover the predecessor until the installed ref commits.
                     git(kit, "-c", "core.fsync=reference", "update-ref", INTEGRATED_REF,
                         args.reviewed_sha, integrated)
-                    ui.bind_legacy(kit, bound, args.reviewed_sha)
                     ui.publish(kit, args.reviewed_sha, launcher, bound)
                     if args.maintenance_request is not None:
                         message = f"CI {request['ci_run_id']} wheel {args.expected_wheel}"
