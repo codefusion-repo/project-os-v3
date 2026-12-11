@@ -318,14 +318,26 @@ def checkout(kit, *, launcher=None):
     state = head, bound, integrated
     attempt = pending_attempt(kit, launcher, *state) if launcher is not None else None
     status = git(kit, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", raw=True)
+    tree = head
     if status:
-        # checkout -B can publish the index and worktree before it locks main.
-        # Accept only the predecessor's complete tree from that exact cut.
-        if (not attempt or state != (attempt[1], attempt[0], attempt[1])
-                or any(row[1:2] != b" " for row in status.split(b"\0")[:-1])
-                or git(kit, "diff-index", "--cached", "--name-only", bound, "--")):
+        # Git may publish the index and worktree before updating main.
+        # Only the other complete tree of this exact precommit attempt is safe.
+        if (not attempt or bound != attempt[0] or integrated != attempt[1]
+                or any(row[1:2] != b" " for row in status.split(b"\0")[:-1])):
             raise ProjectError("La distribución no tiene el checkout limpio esperado. Se conserva.")
-    return state, attempt, bool(status)
+        tree = bound if head == integrated else integrated
+        if git(kit, "diff-index", "--cached", "--name-only", tree, "--"):
+            raise ProjectError("La distribución no tiene el checkout limpio esperado. Se conserva.")
+    return state, attempt, tree
+
+
+def move_checkout(kit, head, tree, target, lock_fd):
+    # A partial publication already has the exact destination tree. Align
+    # main by CAS before moving again; the installed ref and journal stay put.
+    if head != tree:
+        git(kit, "update-ref", "refs/heads/main", tree, head, lock_fd=lock_fd)
+    if tree != target:
+        git(kit, "checkout", "--no-overwrite-ignore", "-B", "main", target, lock_fd=lock_fd)
 
 
 def check_git_main(kit, target):
@@ -456,7 +468,7 @@ def bridge_update(kit, head, confirm):
 
 
 def retire_attempt(kit, launcher, snapshot, confirm, lock_fd, reason):
-    (head, first, integrated), (_, target, _), _ = snapshot
+    (head, first, integrated), (_, target, _), tree = snapshot
     if not confirm("Retirar actualización interrumpida",
                    [reason, "Intento " + target, "Restaurar la publicación instalada " + first]):
         return False
@@ -467,8 +479,7 @@ def retire_attempt(kit, launcher, snapshot, confirm, lock_fd, reason):
     # Use only the installed UI code. The candidate launcher is recognized by
     # its blob for replacement, even though the candidate is no longer main.
     ui.publish(kit, first, launcher, integrated)
-    if head != first:
-        git(kit, "checkout", "--no-overwrite-ignore", "-B", "main", first, lock_fd=lock_fd)
+    move_checkout(kit, head, tree, first, lock_fd)
     if integrated != first:
         git(kit, "update-ref", INTEGRATED_REF, first, integrated, lock_fd=lock_fd)
     if checkout(kit)[0] != (first, first, first):
@@ -481,14 +492,14 @@ def retire_attempt(kit, launcher, snapshot, confirm, lock_fd, reason):
 
 
 def standalone(kit, launcher, confirm, snapshot, lock_fd):
-    state, attempt, restoring = snapshot
+    state, attempt, tree = snapshot
     head, bound, integrated = state
     if not attempt and (head != bound or integrated != bound):
         raise ProjectError("HEAD o el ref integrado difieren de la distribución instalada. Se conserva.")
     if attempt and head == bound == attempt[1] and attempt[0] != "initial":
         # The installed ref is the commit point. Main is no longer needed.
         return current_ui(kit, launcher, bound, confirm, lock_fd, committed=True)
-    if restoring:
+    if tree != head and tree == bound:
         return retire_attempt(kit, launcher, snapshot, confirm, lock_fd, "El retiro anterior quedó interrumpido.")
     try:
         target = canonical_main()
@@ -527,8 +538,7 @@ def standalone(kit, launcher, confirm, snapshot, lock_fd):
     if not attempt:
         record_attempt(kit, first, target, launcher, approved)
     git(kit, "update-ref", INTEGRATED_REF, target, integrated, lock_fd=lock_fd)
-    if head != target:
-        git(kit, "merge", "--ff-only", "--no-overwrite-ignore", target, lock_fd=lock_fd)
+    move_checkout(kit, head, tree, target, lock_fd)
     publish_installation(kit, launcher, ui, first, bound, target, approved, lock_fd)
     return True
 

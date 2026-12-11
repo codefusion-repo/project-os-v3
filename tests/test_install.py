@@ -992,6 +992,70 @@ service.prepare_ui(current, target)
         self.assertFalse(sentinel.exists())
         self.assertFalse(pending.exists())
 
+    def test_forward_publication_cut_resumes_or_retires_exact_attempt(self):
+        self.bootstrap_ui()
+        old_launcher = self.launcher.read_bytes()
+        pending = self.kit / ".git/project-os-ui-pending"
+        main_lock = self.kit / ".git/refs/heads/main.lock"
+        sentinel = self.home / "candidate-ui-executed"
+        with (self.staging / PACKAGE / "distribution_ui.py").open("a") as source:
+            source.write(f"Path({str(sentinel)!r}).touch()\n")
+        previous = self.sha
+        # Two directions share the same partial Git boundary. First retire
+        # with expired evidence, then resume a later apt revision.
+        for expired in (True, False):
+            with (self.staging / "tools/launcher.py").open("a") as source:
+                source.write(f"\n# Candidate {expired}.\n")
+            target = self.next_main()
+            self.set_evidence()
+            main_lock.touch()
+            cut = self.install()
+            self.assertEqual(cut.returncode, 1, cut.stderr)
+            main_lock.unlink()
+            journal = pending.read_bytes()
+            refs = self.git(self.kit, "show-ref")
+            self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), previous)
+            self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/installed-v1"), previous)
+            self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/integrated-main-v1"), target)
+            self.assertEqual(self.git(self.kit, "diff", "--cached", "--name-only", target), "")
+            self.assertNotEqual(self.git(self.kit, "status", "--porcelain"), "")
+            self.assertEqual(self.launcher.read_bytes(), old_launcher)
+            self.assertTrue(sentinel.is_file())
+            sentinel.unlink()
+
+            tracked = self.kit / "tools/launcher.py"
+            original = tracked.read_bytes()
+            tracked.write_bytes(original + b"# Local edit.\n")
+            rejected = self.install()
+            self.assertEqual(rejected.returncode, 1, rejected.stderr)
+            self.assertIn("checkout limpio", rejected.stderr)
+            self.assertEqual(tracked.read_bytes(), original + b"# Local edit.\n")
+            self.assertEqual(pending.read_bytes(), journal)
+            self.assertEqual(self.git(self.kit, "show-ref"), refs)
+            tracked.write_bytes(original)
+
+            self.set_evidence(expired=expired)
+            declined = self.install(reply="n")
+            self.assertEqual(declined.returncode, 0, declined.stderr)
+            self.assertEqual(pending.read_bytes(), journal)
+            self.assertEqual(self.git(self.kit, "show-ref"), refs)
+            self.assertFalse(sentinel.exists())
+
+            recovered = self.install()
+            self.assertEqual(recovered.returncode, 0, recovered.stderr)
+            self.assertFalse(pending.exists())
+            expected = previous if expired else target
+            for ref in ("HEAD", "refs/project-os/installed-v1", "refs/project-os/integrated-main-v1"):
+                self.assertEqual(self.git(self.kit, "rev-parse", ref), expected)
+            self.assertEqual(self.git(self.kit, "status", "--porcelain"), "")
+            if expired:
+                self.assertEqual(pending.with_name("project-os-ui-retired-" + target).read_bytes(), journal)
+                self.assertEqual(self.launcher.read_bytes(), old_launcher)
+                self.assertFalse(sentinel.exists())
+            else:
+                self.assertTrue(sentinel.is_file())
+            self.check_prompt(expected)
+
     def test_gate_does_not_run_fetched_module_and_ignores_cwd_executables(self):
         module = self.staging / "tools/project_local.py"
         sentinel = self.home / "module-executed"
