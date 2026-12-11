@@ -300,14 +300,13 @@ def first_parent(kit, ancestor, revision):
     return ancestor in git(kit, "rev-list", "--first-parent", revision).splitlines()
 
 
-def checkout(kit):
+def checkout(kit, *, launcher=None):
     keys = git(kit, "config", "--local", "--no-includes", "--name-only", "--list").lower().splitlines()
     if (any(key.startswith(("url.", "include.", "includeif.", "http.", "filter.")) for key in keys)
             or git(kit, "rev-parse", "--show-toplevel") != str(kit)
             or git(kit, "config", "--local", "--get-all", "remote.origin.url") != ORIGIN
             or git(kit, "symbolic-ref", "--quiet", "--short", "HEAD") != "main"
             or any(not row.startswith("H ") for row in git(kit, "ls-files", "-v").splitlines())
-            or git(kit, "status", "--porcelain", "--untracked-files=all")
             or any(os.path.lexists(kit / ".git" / name) for name in
                    ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "BISECT_LOG"))):
         raise ProjectError("La distribución no tiene el origen, rama o checkout limpio esperados. Se conserva.")
@@ -316,11 +315,25 @@ def checkout(kit):
     integrated = git(kit, "show-ref", "--verify", "--hash", INTEGRATED_REF)
     if not all(SHA.fullmatch(sha) for sha in (head, bound, integrated)) or not first_parent(kit, bound, integrated):
         raise ProjectError("Distribución sin refs de instalación verificables. Se conserva.")
-    return head, bound, integrated
+    state = head, bound, integrated
+    attempt = pending_attempt(kit, launcher, *state) if launcher is not None else None
+    status = git(kit, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", raw=True)
+    if status:
+        # checkout -B can publish the index and worktree before it locks main.
+        # Accept only the predecessor's complete tree from that exact cut.
+        if (not attempt or state != (attempt[1], attempt[0], attempt[1])
+                or any(row[1:2] != b" " for row in status.split(b"\0")[:-1])
+                or git(kit, "diff-index", "--cached", "--name-only", bound, "--")):
+            raise ProjectError("La distribución no tiene el checkout limpio esperado. Se conserva.")
+    return state, attempt, bool(status)
 
 
 def check_git_main(kit, target):
-    if git(kit, "ls-remote", "--exit-code", ORIGIN, "refs/heads/main") != target + "\trefs/heads/main":
+    try:
+        remote = git(kit, "ls-remote", "--exit-code", ORIGIN, "refs/heads/main")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ProjectError("No se pudo consultar main por el transporte Git canónico.") from exc
+    if remote != target + "\trefs/heads/main":
         raise ProjectError("main cambió durante la preparación. Se conserva la instalación.")
 
 
@@ -420,7 +433,7 @@ def bridge_update(kit, head, confirm):
     result = query("update-info")
     if result.get("state") == "current":
         with installation_lock(kit) as lock_fd:
-            current, bound, _ = checkout(kit)
+            (current, bound, _), _, _ = checkout(kit)
             if current != head or bound != head or present(kit / PENDING):
                 raise ProjectError("La publicación de la distribución cambió. Se conserva.")
             return current_ui(kit, Path.home() / ".local/bin/project-os-v3", head, confirm, lock_fd)
@@ -431,7 +444,8 @@ def bridge_update(kit, head, confirm):
         raise ProjectError("El registro Bridge cambió; vuelve a consultar el estado.")
     target = result["target_sha"]
     if not confirm("Actualizar distribución y runtime Bridge",
-                   ["Revisión " + target, "El mantenimiento comprueba los Jobs y detiene el servicio."]):
+                   ["Revisión " + target, "Si hace falta, se reparará el entorno UI instalado.",
+                    "El mantenimiento comprueba los Jobs y detiene el servicio."]):
         return False
     ident = result["request_id"]
     reply = apply_bridge_update(query, result)
@@ -441,12 +455,14 @@ def bridge_update(kit, head, confirm):
     return reply["state"] == "SUCCEEDED"
 
 
-def retire_attempt(kit, launcher, state, attempt, lock_fd):
-    head, bound, integrated = state
-    first, target, _ = attempt
-    ui = load_blob(kit, bound, UI)
+def retire_attempt(kit, launcher, snapshot, confirm, lock_fd, reason):
+    (head, first, integrated), (_, target, _), _ = snapshot
+    if not confirm("Retirar actualización interrumpida",
+                   [reason, "Intento " + target, "Restaurar la publicación instalada " + first]):
+        return False
+    ui = load_blob(kit, first, UI)
     ui.verify_import(ui.environment(kit, first))
-    if checkout(kit) != state or pending_attempt(kit, launcher, *state) != attempt:
+    if checkout(kit, launcher=launcher) != snapshot:
         raise ProjectError("La publicación o el intento cambiaron. Se conservan.")
     # Use only the installed UI code. The candidate launcher is recognized by
     # its blob for replacement, even though the candidate is no longer main.
@@ -455,7 +471,7 @@ def retire_attempt(kit, launcher, state, attempt, lock_fd):
         git(kit, "checkout", "--no-overwrite-ignore", "-B", "main", first, lock_fd=lock_fd)
     if integrated != first:
         git(kit, "update-ref", INTEGRATED_REF, first, integrated, lock_fd=lock_fd)
-    if checkout(kit) != (first, first, first):
+    if checkout(kit)[0] != (first, first, first):
         raise ProjectError("No se confirmó la revisión previa. Se conserva el intento.")
     ui.check_launcher(kit, launcher, first)
     publish_new(kit / PENDING, kit / f".git/project-os-ui-retired-{target}")
@@ -464,29 +480,40 @@ def retire_attempt(kit, launcher, state, attempt, lock_fd):
     return True
 
 
-def standalone(kit, launcher, confirm, state, lock_fd):
+def standalone(kit, launcher, confirm, snapshot, lock_fd):
+    state, attempt, restoring = snapshot
     head, bound, integrated = state
-    attempt = pending_attempt(kit, launcher, head, bound, integrated)
     if not attempt and (head != bound or integrated != bound):
         raise ProjectError("HEAD o el ref integrado difieren de la distribución instalada. Se conserva.")
     if attempt and head == bound == attempt[1] and attempt[0] != "initial":
         # The installed ref is the commit point. Main is no longer needed.
         return current_ui(kit, launcher, bound, confirm, lock_fd, committed=True)
-    target = canonical_main()
-    if not attempt and target == bound:
+    if restoring:
+        return retire_attempt(kit, launcher, snapshot, confirm, lock_fd, "El retiro anterior quedó interrumpido.")
+    try:
+        target = canonical_main()
+        if attempt and target != attempt[1]:
+            if attempt[0] == "initial":
+                raise ProjectError("main difiere del alta pendiente " + attempt[1] + ". Consulta su retiro local.")
+            raise ProjectError("main difiere de la actualización pendiente.")
+        approved = evidence(target, expected=attempt[2] if attempt else None) if attempt or target != bound else None
+        if attempt:
+            check_git_main(kit, target)
+    except ProjectError as exc:
+        if attempt and attempt[0] != "initial":
+            return retire_attempt(kit, launcher, snapshot, confirm, lock_fd, str(exc))
+        raise
+    if approved is None:
         return current_ui(kit, launcher, bound, confirm, lock_fd)
-    if attempt and target != attempt[1]:
-        if attempt[0] == "initial":
-            raise ProjectError("main difiere del alta pendiente " + attempt[1] + ". Consulta su retiro local.")
-        if not confirm("Retirar actualización interrumpida",
-                       ["Intento " + attempt[1], "Restaurar la publicación instalada " + bound]):
-            return False
-        return retire_attempt(kit, launcher, state, attempt, lock_fd)
-    approved = evidence(target, expected=attempt[2] if attempt else None)
-    if not confirm("Reanudar instalación" if attempt else "Actualizar Project OS v3", ["Revisión " + target]):
+    if not confirm("Reanudar instalación" if attempt else "Actualizar Project OS v3",
+                   ["Revisión " + target, "Si hace falta, se reparará el entorno UI instalado."]):
         return False
     evidence(target, expected=approved)
-    fetch_main(kit, target, lock_fd=lock_fd)
+    if attempt:
+        # The validated journal already binds a commit present in this checkout.
+        check_git_main(kit, target)
+    else:
+        fetch_main(kit, target, lock_fd=lock_fd)
     if not first_parent(kit, bound, target):
         raise ProjectError("main no avanza el historial integrado. Se conserva.")
     ui = load_blob(kit, target, UI)
@@ -495,7 +522,7 @@ def standalone(kit, launcher, confirm, state, lock_fd):
                       missing=first == "initial")
     ui.prepare(kit, target, previous=None if first == "initial" else first, lock_fd=lock_fd)
     check_git_main(kit, target)
-    if checkout(kit) != (head, bound, integrated):
+    if checkout(kit, launcher=launcher) != snapshot:
         raise ProjectError("El checkout cambió durante la preparación.")
     if not attempt:
         record_attempt(kit, first, target, launcher, approved)
@@ -530,7 +557,6 @@ def install(confirm=terminal_consent, *, source=None):
         # Do not hold the Git lock across a systemd dispatch. Bridge uses its
         # own admission lock and the coordinator acquires this lock for writes.
         with installation_lock(kit) as lock_fd:
-            state = checkout(kit)
             bridge = kit / "local-bridge"
             guard = bridge / ".venv-install.guard"
             if present(guard):
@@ -538,8 +564,9 @@ def install(confirm=terminal_consent, *, source=None):
             pending_bridge = present(guard / "active.json")
             managed_bridge = pending_bridge or present(bridge / ".venv") or present(home / ".project-os-bridge")
             if not managed_bridge:
-                return standalone(kit, launcher, confirm, state, lock_fd)
-        return bridge_update(kit, state[1], confirm)
+                return standalone(kit, launcher, confirm, checkout(kit, launcher=launcher), lock_fd)
+            (_, bound, _), _, _ = checkout(kit)
+        return bridge_update(kit, bound, confirm)
     reject_legacy_installation(home)
     if os.path.lexists(home / ".project-os-bridge"):
         raise ProjectError("Existe una instancia privada sin distribución vinculada. Se conserva.")

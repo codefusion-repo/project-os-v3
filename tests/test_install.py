@@ -534,6 +534,78 @@ def bridge_local(root, instance, *args, python=None):
         self.assertEqual(reported, "3.1.0")
         self.assertTrue(previous.is_file())
 
+    def test_different_lock_repairs_installed_ui_after_failed_repair(self):
+        self.bootstrap_ui()
+        base = self.kit / ".venv"
+        previous, = (path for path in base.iterdir() if path.is_dir())
+        package, = previous.glob("lib/python*/site-packages/prompt_toolkit")
+        shutil.rmtree(package)
+        refs = self.git(self.kit, "show-ref")
+        wheel(self.wheels, alternative=True)
+        failed = self.install()
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn("DO NOT MATCH THE HASHES", failed.stderr)
+        self.assertFalse((previous / ".project-os-v3").exists())
+
+        replacement = wheel(self.wheels, version="3.1.0")
+        lock = self.staging / "tools/requirements-ui.lock"
+        lock.write_text(f"prompt-toolkit==3.1.0 --hash=sha256:{hashlib.sha256(replacement.read_bytes()).hexdigest()}\n")
+        target = self.next_main()
+        candidate = base / hashlib.sha256(lock.read_bytes()).hexdigest()
+        failed = self.install()
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn("DO NOT MATCH THE HASHES", failed.stderr)
+        self.assertEqual(self.git(self.kit, "show-ref"), refs)
+        self.assertFalse(candidate.exists())
+        self.assertFalse((self.kit / ".git/project-os-ui-pending").exists())
+
+        self.ui_wheel.write_bytes(self.approved_wheel)
+        updated = self.install()
+        self.assertEqual(updated.returncode, 0, updated.stderr)
+        self.assertIn("se reparará el entorno UI instalado", updated.stdout)
+        self.assertTrue((previous / ".project-os-v3").is_file())
+        self.assertTrue(package.is_dir())
+        self.assertTrue((candidate / ".project-os-v3").is_file())
+        self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/installed-v1"), target)
+        self.check_prompt(target)
+
+    def test_bridge_prepare_ui_repairs_installed_import_before_another_lock(self):
+        self.bootstrap_ui()
+        base = self.kit / ".venv"
+        previous, = (path for path in base.iterdir() if path.is_dir())
+        package, = previous.glob("lib/python*/site-packages/prompt_toolkit")
+        shutil.rmtree(package)
+        replacement = wheel(self.wheels, version="3.1.0")
+        lock = self.staging / "tools/requirements-ui.lock"
+        lock.write_text(f"prompt-toolkit==3.1.0 --hash=sha256:{hashlib.sha256(replacement.read_bytes()).hexdigest()}\n")
+        target = self.next_main()
+        self.git(self.kit, "fetch", "--no-write-fetch-head", str(self.remote), target)
+        bridge = self.kit / "local-bridge/.venv"
+        bridge.mkdir(mode=0o700)
+        receipt = bridge / ".project-os-bridge-install.json"
+        receipt.write_text(json.dumps({"sha": self.sha, "wheel_sha256": "a" * 64}))
+        receipt.chmod(0o600)
+        refs = self.git(self.kit, "show-ref")
+
+        # Exercise the native preflight consumer after its CI and consent checks.
+        code = """
+import sys
+from pathlib import Path
+from runpy import run_path
+source, current, target = sys.argv[1:]
+kit = Path.home() / '.local/share/luchtar'
+service = run_path(str(kit / source))['Maintenance'](Path.home() / '.project-os-bridge', kit)
+service.prepare_ui(current, target)
+"""
+        result = subprocess.run(["/usr/bin/python3", "-I", "-B", "-c", code,
+                                 str(PACKAGE / "maintenance.py"), self.sha, target],
+                                env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(package.is_dir())
+        candidate = base / hashlib.sha256(lock.read_bytes()).hexdigest()
+        self.assertTrue((candidate / ".project-os-v3").is_file())
+        self.assertEqual(self.git(self.kit, "show-ref"), refs)
+
     def test_noop_preserves_refs_launcher_profile_and_ui(self):
         self.bootstrap_ui()
         target = self.next_main()
@@ -845,6 +917,80 @@ def bridge_local(root, instance, *args, python=None):
         self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/installed-v1"), latest)
         self.assertEqual(retired.read_bytes(), attempt)
         self.check_prompt(latest)
+
+    def test_retires_expired_precommit_attempt_after_main_ref_lock(self):
+        self.bootstrap_ui()
+        old_launcher = self.launcher.read_bytes()
+        with (self.staging / "tools/launcher.py").open("a") as source:
+            source.write("\n# Candidate launcher.\n")
+        sentinel = self.home / "candidate-ui-executed"
+        with (self.staging / PACKAGE / "distribution_ui.py").open("a") as source:
+            source.write(f"Path({str(sentinel)!r}).touch()\n")
+        target = self.next_main()
+        installed_lock = self.kit / ".git/refs/project-os/installed-v1.lock"
+        installed_lock.touch()
+        cut = self.install()
+        self.assertEqual(cut.returncode, 1, cut.stderr)
+        installed_lock.unlink()
+        sentinel.unlink()
+        pending = self.kit / ".git/project-os-ui-pending"
+        journal = pending.read_bytes()
+        refs = self.git(self.kit, "show-ref")
+
+        self.set_evidence(expired=True)
+        declined = self.install(reply="n")
+        self.assertEqual(declined.returncode, 0, declined.stderr)
+        self.assertIn("vencido", declined.stdout)
+        self.assertIn("Retirar actualización interrumpida", declined.stdout)
+        self.assertEqual(self.git(self.kit, "show-ref"), refs)
+        self.assertEqual(pending.read_bytes(), journal)
+        self.set_evidence(offline=True)
+        offline = self.install(reply="n")
+        self.assertEqual(offline.returncode, 0, offline.stderr)
+        self.assertIn("Retirar actualización interrumpida", offline.stdout)
+        self.set_evidence(expired=True)
+
+        main_lock = self.kit / ".git/refs/heads/main.lock"
+        main_lock.touch()
+        interrupted = self.install()
+        self.assertEqual(interrupted.returncode, 1, interrupted.stderr)
+        self.assertEqual(self.git(self.kit, "show-ref"), refs)
+        self.assertEqual(pending.read_bytes(), journal)
+        self.assertEqual(self.git(self.kit, "diff", "--cached", "--name-only", self.sha), "")
+        self.assertNotEqual(self.git(self.kit, "diff", "--cached", "--name-only", target), "")
+        main_lock.unlink()
+
+        tracked = self.kit / "tools/launcher.py"
+        untracked = self.kit / "foreign.txt"
+        for path, contents in ((tracked, old_launcher + b"\n# Local edit.\n"), (untracked, b"untracked\n")):
+            path.write_bytes(contents)
+            rejected = self.install()
+            self.assertEqual(rejected.returncode, 1, rejected.stderr)
+            self.assertIn("checkout limpio", rejected.stderr)
+            self.assertEqual(path.read_bytes(), contents)
+            self.assertEqual(pending.read_bytes(), journal)
+            self.assertEqual(self.git(self.kit, "show-ref"), refs)
+            if path == tracked:
+                path.write_bytes(old_launcher)
+            else:
+                path.unlink()
+
+        recovered = self.install()
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertIn("Publicación previa restaurada", recovered.stdout)
+        for ref in ("HEAD", "refs/project-os/installed-v1", "refs/project-os/integrated-main-v1"):
+            self.assertEqual(self.git(self.kit, "rev-parse", ref), self.sha)
+        self.assertEqual(self.git(self.kit, "status", "--porcelain"), "")
+        self.assertEqual(self.launcher.read_bytes(), old_launcher)
+        self.assertFalse(pending.exists())
+        self.assertEqual(pending.with_name("project-os-ui-retired-" + target).read_bytes(), journal)
+        self.check_prompt(self.sha)
+
+        fresh = self.install()
+        self.assertEqual(fresh.returncode, 1, fresh.stderr)
+        self.assertIn("vencido", fresh.stderr)
+        self.assertFalse(sentinel.exists())
+        self.assertFalse(pending.exists())
 
     def test_gate_does_not_run_fetched_module_and_ignores_cwd_executables(self):
         module = self.staging / "tools/project_local.py"

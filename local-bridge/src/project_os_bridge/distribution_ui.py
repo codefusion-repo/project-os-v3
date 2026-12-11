@@ -106,7 +106,10 @@ def prepare(kit, target, *, previous=None, lock_fd, confirm_repair=None):
     if previous_key == key and (not published or not policy.present(env)):
         raise policy.ProjectError("Falta el entorno UI acreditado para este lock.")
     if previous and previous_key != key:
-        verify_import(environment(kit, previous))
+        # The update consent covers preparation of both locks. Repair the
+        # installed environment with its own verified code before building the next.
+        installed_ui = policy.load_blob(kit, previous, policy.UI)
+        installed_ui.prepare(kit, previous, previous=previous, lock_fd=lock_fd)
     elif not published and any(entry.name != key for entry in base.iterdir()):
         raise policy.ProjectError("Entorno UI ajeno; se conserva.")
     if not os.path.lexists(env):

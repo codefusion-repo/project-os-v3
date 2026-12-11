@@ -1214,6 +1214,7 @@ class Administration:
                     "Destino: " + result["target_sha"],
                     "Wheel SHA-256: " + result["wheel_sha256"],
                     "CI: " + str(result["ci_run_id"]),
+                    "Si hace falta, se reparará el entorno UI instalado.",
                     "El coordinador verifica CI, receipt y quiescencia antes de cambiar el runtime."]):
                 ident = result["request_id"]
                 try:
