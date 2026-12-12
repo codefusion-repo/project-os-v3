@@ -48,7 +48,7 @@ def command(*argv, capture=False, check=True, detached=False):
 
 def console():
     require(os.getuid() == os.geteuid() == 0 and all(os.isatty(fd) for fd in range(3)),
-            "Inicia la consola local desde una sesión administrativa de WSL.")
+            "Inicia la preparación desde Windows.")
     os.chdir("/")
     os.environ.clear()
     os.environ.update(SYSTEM)
@@ -60,10 +60,8 @@ def sudo_access(name):
     listing = result.stdout + result.stderr
     if result.returncode == 1 and re.search(rf"User {re.escape(name)} is not allowed to run sudo on ", listing):
         return False
-    require(result.returncode == 0 and "NOPASSWD" not in listing and "!authenticate" not in listing
-            and re.search(r"\(ALL(?:\s*:\s*ALL)?\)\s+(?:PASSWD:\s*)?ALL\s*$", listing, re.M),
-            f"Política sudo incompatible o indeterminada para {name}. Revisa la cuenta desde administración.")
-    return True
+    require(result.returncode == 0, f"Política sudo indeterminada para {name}.")
+    return True  # Any grant disqualifies the account, including partial and passwordless rules.
 
 
 def account(name):
@@ -83,7 +81,10 @@ def account(name):
 def operational(entry):
     name = entry.pw_name
     require(all(os.fstat(fd).st_uid != entry.pw_uid for fd in range(3)),
-            "Terminal operativa incompatible. Abre una sesión administrativa independiente.")
+            "Terminal operativa incompatible. Repite desde Windows.")
+    require(sum(p.pw_uid == entry.pw_uid for p in pwd.getpwall()) == 1, "UID compartido.")
+    require(stat.S_IMODE(Path(entry.pw_dir).lstat().st_mode) == 0o700,
+            "Se requiere home privado (0700). Se mantienen los permisos existentes.")
     groups = {grp.getgrgid(g).gr_name for g in os.getgrouplist(name, entry.pw_gid)}
     require(not sudo_access(name) and not groups.intersection({
         "root", "sudo", "admin", "adm", "wheel", "docker", "lxd", "incus", "incus-admin",
@@ -92,13 +93,15 @@ def operational(entry):
     # Inspect effective access (including ACLs) after dropping all identities.
     check = command("/usr/bin/setpriv", "--reuid", name, "--regid", str(entry.pw_gid), "--init-groups",
                     "--no-new-privs", "/usr/bin/python3.12", "-ISB", "-c", """
-import os, sys
+import os, pwd, sys
 from pathlib import Path
 sockets = ('docker.sock', 'podman/podman.sock', 'containerd/containerd.sock',
            'libvirt/libvirt-sock', 'lxd/unix.socket', 'incus/unix.socket', 'systemd/private')
 paths = ['/run/' + name for name in sockets] + [
     '/var/snap/lxd/common/lxd/unix.socket', '/etc', '/etc/sudoers', '/etc/sudoers.d',
     '/etc/wsl.conf', '/etc/apt', '/usr/bin', '/usr/local/sbin', '/usr/local/sbin/luchtar']
+paths.extend(p.pw_dir for p in pwd.getpwall() if p.pw_uid != os.getuid()
+             and (p.pw_uid == 0 or 1000 <= p.pw_uid < 65534) and p.pw_dir.startswith('/'))
 status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
 if (os.getuid() != os.geteuid() or not os.getuid()
         or any(int(status[key], 16) for key in ('CapEff', 'CapPrm', 'CapAmb'))
@@ -108,55 +111,43 @@ if (os.getuid() != os.geteuid() or not os.getuid()
     require(check.returncode == 0, "Acceso privilegiado o indeterminado. Revisa grupos, ACL y sockets.")
 
 
-def choose(candidates, preferred, role):
-    if preferred in candidates:
-        return preferred
+def operator(default, fresh):
+    users = pwd.getpwall()
+    candidates = []
+    for user in users:
+        if not 1000 <= user.pw_uid < 65534:
+            continue
+        require(not fresh, "Alta inesperada durante la inicialización. Revisa Ubuntu desde Windows.")
+        if user.pw_shell != "/bin/bash":
+            continue
+        try:
+            entry = account(user.pw_name)
+            operational(entry)
+        except (SystemExit, KeyError, FileNotFoundError) as error:
+            print(f"Se conserva {user.pw_name} sin usarla: {error}")
+            continue
+        candidates.append(user.pw_name)
+    if not candidates:
+        require(not any(p.pw_name == "projectos" for p in users) and not os.path.lexists("/home/projectos"),
+                "Cuenta o home projectos ocupado. Se conservan las cuentas y permisos.")
+        return "projectos", True
+    if default in candidates:
+        return default, False
     if len(candidates) == 1:
-        return candidates[0]
-    name = input(f"Cuenta {role} ({', '.join(candidates)}): ")
+        return candidates[0], False
+    name = input(f"Cuenta operativa ({', '.join(candidates)}): ")
     require(name in candidates, "Selección de identidad cancelada.")
-    return name
+    return name, False
 
 
-def identities(default):
-    users = [p for p in pwd.getpwall() if 1000 <= p.pw_uid < 65534
-             and p.pw_shell not in ("/usr/sbin/nologin", "/bin/false")]
-    roles = {p.pw_name: sudo_access(p.pw_name) for p in users}
-    admins = [n for n in roles if roles[n]]
-    normal = [n for n in roles if not roles[n]]
-    admin = choose(admins, None, "administrativa") if admins else "wsladmin"
-    operator = choose(normal, default, "operativa") if normal else "projectos"
-    require(roles.get(admin, True) and not roles.get(operator, False),
-            "Nombre de alta ocupado por otro rol. Se conservan cuentas y permisos.")
-    existing = {n: account(n) for n in (admin, operator) if n in roles}
-    for name in (admin, operator):
-        if name not in existing:
-            require(not any(p.pw_name == name for p in pwd.getpwall())
-                    and not os.path.lexists("/home/" + name), "Cuenta o home ya ocupado.")
-    if admin in existing:
-        require(not Path(existing[admin].pw_dir).lstat().st_mode & 0o022,
-                "Home administrativo con escritura externa. Revisa su integridad antes de continuar.")
-    if len(existing) == 2:
-        require(existing[admin].pw_uid != existing[operator].pw_uid, "Se requieren UID distintos.")
-    if operator in existing:
-        operational(existing[operator])
-    return admin, operator, roles
-
-
-def prepare_accounts(admin, operator, roles):
-    for name in (admin, operator):
-        if name not in roles:
-            command("/usr/sbin/adduser", "--disabled-password", "--gecos", "", name)
-            if name == admin:
-                command("/usr/sbin/adduser", name, "sudo")
-                command("/usr/bin/passwd", name)
-        user = account(name)
-        if stat.S_IMODE(Path(user.pw_dir).lstat().st_mode) != 0o700:
-            os.chmod(user.pw_dir, 0o700, follow_symlinks=False)
-    require(sudo_access(admin) and account(admin).pw_uid != account(operator).pw_uid
-            and command("/usr/bin/passwd", "-S", admin, capture=True).stdout.split()[1] == "P",
-            "Se requiere una cuenta administrativa independiente con sudo autenticado.")
-    operational(account(operator))
+def prepare_operator(name, create, fresh):
+    if create:
+        command("/usr/sbin/adduser", "--disabled-password", "--gecos", "", name)
+    user = account(name)
+    if create:
+        os.chmod(user.pw_dir, 0o700, follow_symlinks=False)
+    require(not fresh or user.pw_uid == 1000, "UID inicial inesperado. Revisa OOBE desde Windows.")
+    operational(user)
 
 
 def config(text):
@@ -336,43 +327,41 @@ set -eu
 test "$(command -v project-os-v3)" = "$HOME/.local/bin/project-os-v3"
 test "$(/usr/bin/git -C "$HOME/.local/share/luchtar" rev-parse refs/project-os/installed-v1)" = {sha}
 """) == 0, "Launcher o revisión pendiente. Revisa el perfil y el estado de mantenimiento.")
-    print("Instalación verificada.")
 
 
 def provision(source, sha, atomic_file, expected):
     console()
     info = trusted(CONF, missing=True)
     old = CONF.read_bytes().decode() if info else ""
-    admin, name, roles = identities(config(old).get("user", {}).get("default"))
+    *limits, initial = expected
+    fresh = initial == "new"
+    name, create = operator(config(old).get("user", {}).get("default"), fresh)
     new = configured(old, name)
     packages = base_missing()
     entry = installed_source((source / "wsl.py").read_bytes(), name)
     publish = entry != entry_bytes(name)
-    print(f"Administración: {admin}. Operación sin sudo: {name}. Homes privados (0700).")
+    print("Crear" if create else "Reutilizar", f"cuenta operativa sin sudo: {name} (home privado).")
     if new != old:
         print(f"/etc/wsl.conf: systemd activo, sin automount, interop ni PATH Windows. Usuario {name}.")
     if packages:
         print("APT de Ubuntu y dependencias necesarias:", *packages)
     if publish:
         print("Publicar la entrada local protegida", CONSOLE)
-    if new != old or publish or packages or any(n not in roles or
-            stat.S_IMODE(Path(account(n).pw_dir).stat().st_mode) != 0o700 for n in (admin, name)):
-        require(input("¿Preparar esta distribución y crear solo las cuentas indicadas que falten? [s/N] ") == "s",
-                "Preparación cancelada.")
-    prepare_accounts(admin, name, roles)
+    if new != old or publish or packages or create:
+        require(input("¿Aplicar estos cambios en Ubuntu? [s/N] ") == "s", "Preparación cancelada.")
+    prepare_operator(name, create, fresh)
     apt(packages)
     require(not base_missing(), "Faltan paquetes base. Revisa APT.")
     if new != old:
         atomic_file(CONF, new.encode(), mode=info.st_mode & 0o777 if info else 0o644, replace=True)
         restart()
-    effective(CONF.stat().st_mtime, expected)
+    require(initial == str(account(name).pw_uid), "Usuario predeterminado distinto del operativo. Revisa WSL.")
+    effective(CONF.stat().st_mtime, limits)
     verify_session(name)
     if publish:
         atomic_file(CONSOLE, entry, mode=0o755, replace=True)
     require(entry_bytes(name) == entry, "No se confirmó la entrada administrativa.")
     install(name, source, sha)
-    if not expected:
-        print("Abre Luchtar desde Windows con el nombre de esta distribución.")
 
 
 def dispatch(name, action, args):
@@ -393,6 +382,8 @@ def dispatch(name, action, args):
 
     require(os.getuid() == os.geteuid() == user.pw_uid and not os.environ.get("WSL_INTEROP"),
             "Revisa el usuario predeterminado y el aislamiento de Ubuntu.")
+    require(not re.search(r"(?:^|:)/mnt/[a-z](?:/|:|$)", os.environ.get("PATH", "")),
+            "Se detectó PATH de Windows.")
     checks = login_checks(name, native=True)
     if action == "session" and not args:
         # An open wsl.exe keeps the distro alive while the GUI awaits consent.

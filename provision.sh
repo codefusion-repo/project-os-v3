@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run only from a trusted administrator terminal, in a root-private directory.
+# Internal payload of the Windows entry, staged in a root-private directory.
 set -eu
 cd /
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C.UTF-8
@@ -7,22 +7,21 @@ umask 077
 if [ "$(id -u)" != 0 ] || [ ! -t 0 ] || [ ! -t 1 ] || [ ! -t 2 ] ||
    ! grep -qx 'ID=ubuntu' /etc/os-release || ! grep -qx 'VERSION_ID="24.04"' /etc/os-release ||
    ! grep -qi 'microsoft.*WSL2' /proc/sys/kernel/osrelease; then
-    echo 'Usa una consola administrativa local de Ubuntu 24.04 LTS en WSL2.' >&2
+    echo 'Se requiere Ubuntu 24.04 LTS en WSL2 y preparación desde Windows.' >&2
     exit 1
 fi
 
-if [ "$#" != 0 ]; then
-    [ "$#" = 5 ] || exit 1
-    # Reject a still-running VM even on a retry with an unchanged file.
-    if [ "$5" -gt "$(($(date +%s) - $(cut -d. -f1 /proc/uptime) + 1))" ]; then
-        echo 'Cambio global pendiente. Guarda el trabajo y reinicia la VM WSL.' >&2
-        exit 1
-    fi
-    if [ "$1" = mirrored ] && { [ "$(wslinfo --networking-mode)" != mirrored ] ||
-        ! getent ahosts api.github.com >/dev/null; }; then
-        echo 'No se confirmó red mirrored con DNS. Revisa la red o prueba NAT.' >&2
-        exit 76
-    fi
+[ "$#" = 6 ] || exit 1
+case "$6" in new) ;; ""|*[!0-9]*) exit 1 ;; esac
+# Reject a still-running VM even on a retry with an unchanged file.
+if [ "$5" -gt "$(($(date +%s) - $(cut -d. -f1 /proc/uptime) + 1))" ]; then
+    echo 'Cambio global pendiente. Guarda el trabajo y reinicia la VM WSL.' >&2
+    exit 1
+fi
+if [ "$1" = mirrored ] && { [ "$(wslinfo --networking-mode)" != mirrored ] ||
+    ! getent ahosts api.github.com >/dev/null; }; then
+    echo 'No se confirmó red mirrored con DNS. Revisa la red o prueba NAT.' >&2
+    exit 76
 fi
 
 # Ubuntu normally has both. Only these two can be needed to verify the entry.
@@ -85,9 +84,6 @@ def bootstrap():
         if metadata["type"] != "file" or metadata["sha"] != oid:
             raise SystemExit("El código administrativo no coincide con el blob de main.")
         admin.write_bytes(code)
-        if len(sys.argv) == 2:
-            launcher = official("provision.ps1")
-            print("SHA256 de Luchtar.ps1 para Windows:", hashlib.sha256(launcher).hexdigest(), flush=True)
         if gate["canonical_main"]() != sha:
             raise SystemExit("main cambió durante la preparación. Repite la entrada.")
         # Only the installer needs execute permission. The operator cannot edit this source.

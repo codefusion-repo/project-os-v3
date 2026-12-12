@@ -12,7 +12,10 @@ function Assert-Blocked([scriptblock]$Action, $Reason) {
     throw "Se esperaba bloqueo: $Reason"
 }
 function Get-CimInstance { return $script:Machine }
-function Read-Host { return $script:Answer }
+function Read-Host($Prompt) {
+    if ($Prompt -like 'Nombre de Ubuntu*') { return $script:Choice }
+    return $script:Answer
+}
 function Start-Process([string]$FilePath, [string[]]$ArgumentList, [string]$Verb, [switch]$Wait, [switch]$PassThru) {
     $script:Enabled = $true
     Assert-True ($FilePath -eq $script:Wsl -and $Verb -eq 'RunAs' -and $Wait -and $PassThru) 'elevacion nativa'
@@ -31,12 +34,20 @@ function Invoke-WslFixture {
         '--help' { return '--install --name' }
         '--list --running --quiet' { return $script:Active }
         '--list --all --quiet' { return $script:Names }
-        '--list --verbose' { return "* Otra Running 2" + [Environment]::NewLine + "  Luchtar Stopped $script:Generation" }
-        '--install Ubuntu-24.04 --name Luchtar --version 2 --no-launch' { $script:Names = 'Luchtar'; return }
+        '--list --verbose' { return "* Otra Ubuntu Running 2" + [Environment]::NewLine + "  Luchtar Stopped $script:Generation" }
+        '--install Ubuntu-24.04 --name Luchtar --version 2 --no-launch' { $script:Names = "Otra Ubuntu`nLuchtar"; return }
         '--terminate Luchtar' { return }
         default {
-            if ($args[0] -ne '--distribution' -or $args[1] -ne 'Luchtar') { throw 'Destino inesperado' }
+            if ($args[0] -ne '--distribution' -or $args[1] -notin 'Luchtar','Otra Ubuntu' -or
+                '--exec' -notin $args) { throw 'Destino inesperado u OOBE interactivo' }
+            if ($args[-2] -eq '/usr/bin/id') { return '1000' }
+            if ($args[2] -eq '--cd') {
+                $global:LASTEXITCODE = $script:Probe
+                return
+            }
+            Assert-True ($args[2] -eq '--user' -and $args[3] -eq 'root') 'root desde Windows'
             $global:LASTEXITCODE = $script:LinuxCode
+            if (!$script:LinuxCode -and !$script:Broken) { $script:Probe = 0 }
             $script:LinuxCode = 0
         }
     }
@@ -47,6 +58,10 @@ $script:Support = @{ Named = $true; Windows11 = $true; Network = $true; Modern =
 $legacy = @{ Windows11 = $false; Network = $false; Modern = $false }
 $script:Calls = @()
 $script:Enabled = $false
+$script:Answer = 'n'
+Assert-Blocked { Initialize-Wsl } 'WSL pendiente'
+Assert-True (!$script:Enabled) 'no instalar sin consentimiento'
+$script:Answer = 's'
 $script:EnableCode = 3010
 Assert-Blocked { Initialize-Wsl } 'Reinicia Windows'
 Assert-True ($script:Calls[-1] -match '--install --no-distribution') 'alta sin Ubuntu implicita'
@@ -58,6 +73,7 @@ Assert-True (@($script:Calls -match '^enable ').Count -eq 2) 'WSL operativo no s
 
 $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 $null = [IO.Directory]::CreateDirectory($dir)
+$env:USERPROFILE = $dir
 $file = Join-Path $dir '.wslconfig'
 try {
     foreach ($row in @(@(16,8,8,4,4), @(5.5,3,2,1,2), @(64,1,32,1,8))) {
@@ -126,8 +142,8 @@ other=custom
     $existing = Set-WslPolicy $file $legacy
     Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -ceq $before) 'existente en bytes intacto'
     $script:LinuxCode = 0
-    Start-Ubuntu 'Zml4dHVyZQ==' $existing $file
-    Assert-True ($script:Calls[-1] -match 'Zml4dHVyZQ== - 8388608 - 2097152 [0-9]+$') 'limites efectivos en KiB'
+    Start-Ubuntu Luchtar 'Zml4dHVyZQ==' $existing $file existing
+    Assert-True ($script:Calls[-1] -match 'Zml4dHVyZQ== - 8388608 - 2097152 [0-9]+ 1000$') 'limites efectivos en KiB'
     $unsupported = $compatible + "`r`nnetworkingMode=mirrored # keep"
     [IO.File]::WriteAllText($file, $unsupported, $encoding)
     $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file))
@@ -148,18 +164,138 @@ other=custom
     Assert-True (($plan.Changes -join ',') -ceq 'memory=8GB,swap=4GB') 'overflow de unidad o pagina de swap'
 
     $script:Calls = @()
-    $script:Names = 'Otra'
-    $script:Generation = 2
-    Initialize-Luchtar
-    Initialize-Luchtar
-    Assert-True (@($script:Calls -match '^--install').Count -eq 1) 'unica alta'
-    $script:Generation = 1
-    Assert-Blocked { Initialize-Luchtar } 'destino'
-    $script:LinuxCode = 75
-    Start-Ubuntu 'Zml4dHVyZQ==' $values $file
-    Assert-True (@($script:Calls -match '^--terminate Luchtar$').Count -eq 1) 'reinicio local'
-    Assert-True (@($script:Calls -match '^--distribution Luchtar').Count -eq 2) 'verificacion despues del reinicio'
-    Assert-True (!($script:Calls -match 'shutdown|unregister|--terminate Otra')) 'coexistencia'
+    & {
+        function Get-ExecutionPolicy { return $policy }
+        foreach ($policy in 'Restricted','AllSigned','Bypass') {
+            Assert-Blocked { Assert-HostPolicy } 'politica'
+        }
+        $policy = 'RemoteSigned'
+        Assert-HostPolicy
+        $bytes = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot '../provision.ps1'))
+        function Invoke-RestMethod($Uri, $MaximumRedirection) {
+            Assert-True ($MaximumRedirection -eq 0) 'sin redireccion'
+            if ($Uri.EndsWith('/git/ref/heads/main')) { return @{object=@{sha=('b' * 40)}} }
+            Assert-True ($Uri.EndsWith('provision.ps1?ref=' + ('b' * 40))) 'SHA exacto'
+            return @{content=[Convert]::ToBase64String($bytes)}
+        }
+        Assert-True ((Get-OfficialMain) -ceq ('b' * 40)) 'entrada oficial'
+        $bytes[0] = 0
+        Assert-Blocked { Get-OfficialMain } 'main oficial'
+    }
+    $oldPath = $env:PATH
+    $source = Join-Path $dir 'provision.ps1'
+    $target = Join-Path $dir 'private path/luchtar.ps1'
+    [IO.File]::WriteAllText($source, "'fixture'")
+    $key = [PSCustomObject]@{Raw='%USERPROFILE%\Tools'; Writes=0}
+    $key | Add-Member ScriptMethod GetValue { return $this.Raw }
+    $key | Add-Member ScriptMethod GetValueKind { return 'ExpandString' }
+    $key | Add-Member ScriptMethod SetValue {
+        Assert-True ($args[2] -eq 'ExpandString') 'tipo de PATH'
+        $this.Raw = $args[1]
+        $this.Writes++
+    }
+    try {
+        function luchtar { throw 'ajeno' }
+        Assert-Blocked { Register-Luchtar $source $target $key } 'Conflicto'
+        Remove-Item Function:luchtar
+        Assert-True (!(Test-Path $target) -and !$key.Writes) 'sin reemplazar comando'
+        Register-Luchtar $source $target $key
+        Register-Luchtar $source $target $key
+        Assert-True ($key.Writes -eq 1 -and $key.Raw -ceq ('%USERPROFILE%\Tools;' + (Split-Path $target))) 'PATH original y registro unico'
+        $resolved = & "$PSHOME/pwsh" -NoProfile -Command '(Get-Command luchtar).Path; luchtar'
+        Assert-True ($LASTEXITCODE -eq 0 -and $resolved[0] -ceq $target -and $resolved[1] -ceq 'fixture') 'resolucion en sesion nueva'
+        [IO.File]::WriteAllText($target, 'foreign')
+        Assert-Blocked { Register-Luchtar $source $target $key } 'archivo existente'
+        Assert-True ([IO.File]::ReadAllText($target) -ceq 'foreign') 'archivo ajeno'
+        Set-Alias luchtar Get-Date
+        Assert-Blocked { Assert-Resolution $target } 'Conflicto'
+        Remove-Item Alias:luchtar
+    } finally { $env:PATH = $oldPath }
+
+    # Execute the actual readiness probe against a temporary home and OS metadata.
+    & {
+        function Test-Probe {
+            $probe = $args[-1].Replace('/etc/os-release', './os-release').Replace('/usr/local/sbin/luchtar', './entry')
+            & /bin/sh -c $probe
+        }
+        $script:Wsl = 'Test-Probe'
+        $oldHome = $env:HOME
+        Push-Location $dir
+        try {
+            $env:HOME = $dir
+            [IO.File]::WriteAllText("$dir/os-release", 'ID=other')
+            Assert-Blocked { Test-Luchtar Luchtar } '24.04'
+            [IO.File]::WriteAllText("$dir/os-release", "ID=ubuntu`nVERSION_ID=`"24.04`"`n")
+            Assert-True (!(Test-Luchtar Luchtar)) 'falta instalar'
+            $repoDir = "$dir/.local/share/luchtar/.git"
+            $null = [IO.Directory]::CreateDirectory($repoDir)
+            $null = [IO.Directory]::CreateDirectory("$dir/.local/bin")
+            foreach ($bin in './entry','.local/bin/project-os-v3') {
+                & /bin/touch $bin
+                & /bin/chmod 700 $bin
+            }
+            Assert-True (Test-Luchtar Luchtar) 'instalacion disponible'
+            & /bin/touch "$repoDir/project-os-ui-pending"
+            Assert-True (!(Test-Luchtar Luchtar)) 'publicacion pendiente'
+        } finally {
+            Pop-Location
+            $env:HOME = $oldHome
+            $script:Wsl = 'Invoke-WslFixture'
+        }
+    }
+
+    # Exercise the actual coordinator without replacing the later session fixtures.
+    & {
+        function Get-OfficialMain { $script:Downloads++; return ('a' * 40) }
+        function Invoke-RestMethod { return @{content='Zml4dHVyZQ=='} }
+        function Open-Luchtar($Name, $Selection, $Saved) {
+            $script:Opened += $Name
+            [IO.File]::WriteAllText($Selection, $Name)
+        }
+        $script:Opened = @()
+        $script:Names = 'Otra Ubuntu'
+        $script:Generation = 2
+        $script:Downloads = 0
+        $script:LinuxCode = 75
+        $script:Probe = 1
+        $selection = Join-Path $dir 'selection'
+        [IO.File]::WriteAllText($file, "[wsl2]`n")
+        $script:Answer = 'n'
+        Assert-Blocked { Start-Luchtar '' $selection } 'cancelada'
+        Assert-True (!$script:Downloads) 'sin descarga ni alta al cancelar'
+        $script:Answer = 's'
+        $null = [IO.Directory]::CreateDirectory("$dir/.cloud-init")
+        [IO.File]::WriteAllText("$dir/.cloud-init/default.user-data", "fixture")
+        Assert-Blocked { New-Luchtar } 'cloud-init'
+        Assert-True (![bool]($script:Calls -match '^--install')) 'receta ajena bloquea el alta'
+        [IO.File]::Delete("$dir/.cloud-init/default.user-data")
+        Start-Luchtar '' $selection
+        Start-Luchtar '' $selection
+        Assert-True (@($script:Calls -match '^--install').Count -eq 1) 'unica alta'
+        Assert-True (@($script:Calls -match '^--terminate Luchtar$').Count -eq 1) 'reinicio local'
+        $root = @($script:Calls -match '^--distribution Luchtar --user root')
+        Assert-True ($root.Count -eq 2 -and $root[0].EndsWith(' new') -and $root[1].EndsWith(' 1000')) 'OOBE y recuperacion root tras reinicio'
+        Assert-True ($script:Downloads -eq 1 -and $script:Opened.Count -eq 2) 'apertura sin repetir bootstrap'
+        $script:Generation = 1
+        Assert-Blocked { Start-Luchtar '' $selection } 'destino'
+        Assert-Blocked { Start-Luchtar 'Otra' $selection } 'nombre'
+        $script:Generation = 2
+        $script:Probe = 2
+        Assert-Blocked { Start-Luchtar 'Otra Ubuntu' $selection } '24.04'
+        $script:Probe = 1
+        $script:Broken = $true
+        Assert-Blocked { Start-Luchtar 'Otra Ubuntu' $selection } 'predeterminado'
+        $script:Broken = $false
+        Start-Luchtar 'Otra Ubuntu' $selection
+        Start-Luchtar '' $selection
+        Assert-True (($script:Opened -join ',') -ceq 'Luchtar,Luchtar,Otra Ubuntu,Otra Ubuntu') 'destino seleccionado y recordado'
+        $Reparar = $true
+        $script:Answer = 'n'
+        Assert-Blocked { Start-Luchtar '' $selection } 'cancelada'
+        $script:Names = 'Luchtar'
+        Assert-Blocked { Start-Luchtar '' $selection } 'nombre'
+        Assert-True (!($script:Calls -match 'shutdown|unregister|--terminate Otra')) 'coexistencia'
+    }
 
     # Actual redirected subprocess, real EOF cleanup, no WSL, packages or Windows UI.
     # A single fake WSL lifetime represents the only login, Bridge and an active Job.
@@ -207,7 +343,9 @@ exit "$code"
     $script:Proposals = @()
     $script:Job = @()
     [IO.File]::WriteAllText("$dir/codes", "0`n")
-    Open-Luchtar 'Otra Ubuntu'
+    $savedFile = Join-Path $dir 'distribution.txt'
+    Open-Luchtar 'Otra Ubuntu' $savedFile
+    Assert-True ([IO.File]::ReadAllText($savedFile) -ceq 'Otra Ubuntu') 'destino tras login verificado'
     Assert-True (![IO.File]::Exists("$dir/apt") -and !$script:Proposals.Count) 'apertura sin autorizacion'
     Assert-True ([IO.File]::Exists("$dir/closed")) 'salida y limpieza'
     [IO.File]::WriteAllText("$dir/fail", 'first')

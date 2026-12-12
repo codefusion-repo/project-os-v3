@@ -364,7 +364,7 @@ class Administration:
     def run(self):
         # UX only. A forged flag cannot start a Windows process or grant APT.
         if os.environ.get("LUCHTAR_CONSOLE") != "1" and Path("/usr/local/sbin/luchtar").is_file():
-            print("Abre Luchtar.ps1 desde Windows. Esta entrada se reserva para comandos operativos.",
+            print("Ejecuta luchtar en PowerShell desde Windows. Esta entrada se reserva para comandos operativos.",
                   file=sys.stderr)
             return 2
         self.providers.use_service_environment()
