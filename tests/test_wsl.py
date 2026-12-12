@@ -132,7 +132,7 @@ class Preparation(unittest.TestCase):
         with (patch.object(wsl, "CONF", conf), patch.object(wsl, "CONSOLE", entry),
               patch.object(wsl, "console"), patch.object(wsl, "trusted",
                   side_effect=lambda path, **_: path.lstat() if path.exists() else None),
-              patch.object(wsl, "entry_bytes", side_effect=lambda: entry.read_bytes() if entry.exists() else None),
+              patch.object(wsl, "entry_bytes", side_effect=lambda name: entry.read_bytes() if entry.exists() else None),
               patch.object(wsl, "account", return_value=user),
               patch.object(wsl, "identities", return_value=("admin", "worker", roles)),
               patch.object(wsl, "prepare_accounts"),
@@ -190,6 +190,9 @@ class Preparation(unittest.TestCase):
         launcher.chmod(0o700)
         user = SimpleNamespace(pw_uid=uid)
         self.enterContext(patch.object(wsl, "account", return_value=user))
+        conf = self.root / "wsl.conf"
+        conf.write_text("[user]\ndefault=worker\n")
+        self.enterContext(patch.object(wsl, "CONF", conf))
         self.enterContext(patch.object(wsl, "effective"))
         self.enterContext(patch.object(wsl.os, "isatty", return_value=True))
         self.enterContext(patch.object(wsl.os, "access", return_value=True))
@@ -239,16 +242,17 @@ class Preparation(unittest.TestCase):
         for failure in (None, "registration", "foreign", "busy", "address", "busctl", "systemctl", "socket"):
             if failure == "socket":
                 (runtime / "bus").unlink()
-            with self.subTest(failure=failure), native("session", []) as session:
-                self.assertEqual(wsl.as_operator("worker", "exit 0") == 0, failure in (None, "foreign"))
-                self.assertEqual(session.stdout.read(1), b"" if failure else b".")
-                for menu in ("home", "AWS CLI v2"):
-                    with native("open", [menu]) as ui:
-                        self.assertEqual(ui.wait(timeout=5), 1 if failure else 46)
-                    if not failure:
-                        self.assertIsNone(session.poll())
-            self.assertTrue(session.stdin.closed and session.stdout.closed)
-            self.assertIsNotNone(session.returncode)
+            with self.subTest(failure=failure):
+                with native("session", []) as session:
+                    self.assertEqual(wsl.as_operator("worker", "exit 0") == 0, failure in (None, "foreign"))
+                    self.assertEqual(session.stdout.read(1), b"" if failure else b".")
+                    for menu in ("home", "AWS CLI v2"):
+                        with native("open", [menu]) as ui:
+                            self.assertEqual(ui.wait(timeout=5), 1 if failure else 46)
+                        if not failure:
+                            self.assertIsNone(session.poll())
+                self.assertTrue(session.stdin.closed and session.stdout.closed)
+                self.assertIsNotNone(session.returncode)
         self.assertEqual((self.root / "runs").read_text().splitlines(), ["1 home", "1 AWS CLI v2"])
 
     def test_exact_source_and_fresh_login_before_ui(self):
@@ -313,6 +317,18 @@ class Console(unittest.TestCase):
     def setUp(self):
         self.enterContext(redirect_stdout(io.StringIO()))
 
+    def test_open_does_not_require_access_to_private_wsl_conf(self):
+        with (patch.object(wsl, "trusted"), patch.object(wsl, "CONSOLE", Path(wsl.__file__)),
+              patch.object(wsl.sys, "argv", ["luchtar", "open", "home"]),
+              patch.object(os, "getuid", return_value=1111), patch.object(wsl.pwd, "getpwuid",
+                  return_value=SimpleNamespace(pw_name="worker")),
+              patch.object(Path, "read_text", side_effect=PermissionError),
+              patch.object(wsl, "entry_bytes", return_value=b"entry") as verify,
+              patch.object(wsl, "dispatch") as launch):
+            wsl.main()
+            verify.assert_called_once_with("worker")
+            launch.assert_called_once_with("worker", "open", ["home"])
+
     def test_jobs_cannot_authorize_apt_or_open_human_ui(self):
         with (patch.object(wsl, "account", return_value=SimpleNamespace(pw_uid=1001)),
               patch.object(os, "getuid", return_value=1001), patch.object(os, "geteuid", return_value=1001),
@@ -330,16 +346,18 @@ class Console(unittest.TestCase):
         directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
         with (patch.object(Path, "lstat", lambda p: file if p == wsl.CONSOLE else directory),
               patch.object(os.path, "lexists", return_value=True),
-              patch.object(Path, "read_bytes", return_value=wsl.installed_source(b"entry")) as data):
-            self.assertEqual(wsl.entry_bytes(), data.return_value)
+              patch.object(Path, "read_bytes", return_value=wsl.installed_source(b"entry", "worker")) as data):
+            self.assertEqual(wsl.entry_bytes("worker"), data.return_value)
+            with self.assertRaises(SystemExit):
+                wsl.entry_bytes("admin")
             for obj, attr, bad in ((file, "st_uid", 1001), (directory, "st_uid", 1001),
                                     (file, "st_mode", stat.S_IFLNK | 0o755),
                                     (directory, "st_mode", stat.S_IFDIR | 0o775), (file, "st_nlink", 2)):
                 with patch.object(obj, attr, bad), self.assertRaises(SystemExit):
-                    wsl.entry_bytes()
+                    wsl.entry_bytes("worker")
             data.return_value = b"changed" + data.return_value
             with self.assertRaises(SystemExit):
-                wsl.entry_bytes()
+                wsl.entry_bytes("worker")
 
     def test_apt_only_fixed_missing_packages_without_terminal_or_environment(self):
         self.assertEqual(set(setup.APT_REQUESTS), wsl.PACKAGES)

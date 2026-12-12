@@ -310,17 +310,20 @@ trap 'rm -rf -- "$d"' EXIT
 """) == 0, "Revisa HOME, PATH Windows, interop, logind, D-Bus y systemd de usuario, Git y venv.")
 
 
-def installed_source(data):
-    return data + b"\n# Luchtar SHA256 " + hashlib.sha256(data).hexdigest().encode() + b"\n"
+def installed_source(data, name):
+    # Bind the protected entry to the prepared account. The operator need not
+    # read a private /etc/wsl.conf and cannot select a different role.
+    digest = hashlib.sha256(name.encode() + b"\0" + data).hexdigest().encode()
+    return data + b"\n# Luchtar SHA256 " + digest + b"\n"
 
 
-def entry_bytes():
+def entry_bytes(name):
     info = trusted(CONSOLE, missing=True)
     if info:
         data = CONSOLE.read_bytes()
         require(stat.S_IMODE(info.st_mode) == 0o755 and
-                installed_source(data.rpartition(b"\n# Luchtar SHA256 ")[0]) == data,
-                "La entrada administrativa es ajena o está dañada. Se conserva.")
+                installed_source(data.rpartition(b"\n# Luchtar SHA256 ")[0], name) == data,
+                "La entrada es ajena, cambió la cuenta o hay daños. Revisa la preparación.")
         return data
 
 
@@ -343,8 +346,8 @@ def provision(source, sha, atomic_file, expected):
     admin, name, roles = identities(config(old).get("user", {}).get("default"))
     new = configured(old, name)
     packages = base_missing()
-    entry = installed_source((source / "wsl.py").read_bytes())
-    publish = entry != entry_bytes()
+    entry = installed_source((source / "wsl.py").read_bytes(), name)
+    publish = entry != entry_bytes(name)
     print(f"Administración: {admin}. Operación sin sudo: {name}. Homes privados (0700).")
     if new != old:
         print(f"/etc/wsl.conf: systemd activo, sin automount, interop ni PATH Windows. Usuario {name}.")
@@ -366,7 +369,7 @@ def provision(source, sha, atomic_file, expected):
     verify_session(name)
     if publish:
         atomic_file(CONSOLE, entry, mode=0o755, replace=True)
-    require(entry_bytes() == entry, "No se confirmó la entrada administrativa.")
+    require(entry_bytes(name) == entry, "No se confirmó la entrada administrativa.")
     install(name, source, sha)
     if not expected:
         print("Abre Luchtar desde Windows con el nombre de esta distribución.")
@@ -407,10 +410,12 @@ def dispatch(name, action, args):
 
 
 def main():
-    require(len(sys.argv) >= 2 and Path(__file__) == CONSOLE and entry_bytes(),
-            "Usa la entrada instalada de Luchtar.")
     trusted(CONF)
-    dispatch(config(CONF.read_text())["user"]["default"], sys.argv[1], sys.argv[2:])
+    name = (config(CONF.read_text())["user"]["default"] if os.getuid() == 0
+            else pwd.getpwuid(os.getuid()).pw_name)
+    require(len(sys.argv) >= 2 and Path(__file__) == CONSOLE and entry_bytes(name),
+            "Usa la entrada instalada de Luchtar.")
+    dispatch(name, sys.argv[1], sys.argv[2:])
 
 
 if __name__ == "__main__":
