@@ -364,6 +364,9 @@ class Administration:
     def run(self):
         self.providers.use_service_environment()
         self.providers.activate_native_paths(self.root)
+        resume = os.environ.pop("LUCHTAR_RETURN", "")
+        if resume in {"Git y GitHub", "ADB", "AWS CLI v2"}:
+            self.native(resume)
         actions = {"projects": self.projects, "integrations": self.integrations,
                    "diagnostics": self.diagnostics, "jobs": self.monitor, "update": self.update}
         focus = None

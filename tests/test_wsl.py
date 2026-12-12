@@ -1,0 +1,280 @@
+"""No system changes. Only fixture files, simulated identities and terminal transitions."""
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, call, patch
+
+from test_administration import ROOT, load, setup, tui
+
+wsl = load("wsl")
+SHA = "a" * 40
+
+
+class Preparation(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.command = self.enterContext(patch.object(wsl, "command"))
+
+    def test_existing_settings_comments_and_second_pass(self):
+        original = ("# WSL\n[boot]\nsystemd = false # preserve\ncommand=other\n"
+                    "[interop]\nenabled=true\n[network]\nhostname=other\n[user]\ndefault=human")
+        result = wsl.configured(original, "worker")
+        self.assertIn("systemd = true # preserve\ncommand=other", result)
+        self.assertIn("[network]\nhostname=other", result)
+        self.assertIn("default=worker", result)
+        self.assertIn("appendWindowsPath=false", result)
+        self.assertEqual(wsl.configured(result, "worker"), result)
+        with self.assertRaises(SystemExit):
+            wsl.configured("[user]\ndefault=a\n[USER]\ndefault=b\n", "worker")
+
+    def test_existing_roles_and_new_standard(self):
+        user = lambda name, uid: SimpleNamespace(pw_name=name, pw_uid=uid, pw_shell="/bin/bash")
+        with (patch.object(wsl.pwd, "getpwall", return_value=[]),
+              patch.object(wsl.os.path, "lexists", return_value=False)):
+            self.assertEqual(wsl.identities(None), ("wsladmin", "projectos", {}))
+        users = [user("human", 1111), user("worker", 1112)]
+        with (patch.object(wsl.pwd, "getpwall", return_value=users),
+              patch.object(wsl, "account", side_effect=lambda n: next(u for u in users if u.pw_name == n)),
+              patch.object(wsl, "sudo_access", side_effect=lambda n: n == "human"),
+              patch.object(wsl, "operational") as check):
+            self.assertEqual(wsl.identities("worker")[:2], ("human", "worker"))
+            check.assert_called_once_with(users[1])
+            users[1].pw_name = "wsladmin"
+            with self.assertRaises(SystemExit):
+                wsl.identities(None)
+
+    def test_passwordless_or_unknown_policy_is_not_an_administrator_or_a_denial(self):
+        for status, listing, expected in (
+            (0, "(ALL : ALL) ALL", True),
+            (1, "User worker is not allowed to run sudo on host.", False),
+            (0, "(ALL) NOPASSWD: ALL", None),
+            (0, "(ALL) /bin/sh", None),
+            (1, "sudo: policy plugin error", None),
+        ):
+            self.command.return_value = SimpleNamespace(returncode=status, stdout=listing, stderr="")
+            if expected is None:
+                with self.assertRaises(SystemExit):
+                    wsl.sudo_access("worker")
+            else:
+                self.assertIs(wsl.sudo_access("worker"), expected)
+
+    def test_operator_identity_tty_groups_and_socket_probe(self):
+        worker = SimpleNamespace(pw_uid=1001, pw_name="worker", pw_gid=1001)
+        with (patch.object(wsl.os, "fstat", return_value=SimpleNamespace(st_uid=1001)) as terminal,
+              patch.object(wsl.os, "getgrouplist", return_value=[1001]),
+              patch.object(wsl.grp, "getgrgid", return_value=SimpleNamespace(gr_name="docker")) as group,
+              patch.object(wsl, "sudo_access", return_value=False) as sudo):
+            with self.assertRaisesRegex(SystemExit, "Terminal"):
+                wsl.operational(worker)
+            terminal.return_value.st_uid = 1000
+            with self.assertRaisesRegex(SystemExit, "privilegios"):
+                wsl.operational(worker)
+            group.return_value.gr_name = "users"
+            sudo.return_value = True
+            with self.assertRaisesRegex(SystemExit, "privilegios"):
+                wsl.operational(worker)
+            sudo.return_value = False
+            self.command.return_value.returncode = 1
+            with self.assertRaisesRegex(SystemExit, "sockets"):
+                wsl.operational(worker)
+            self.command.return_value.returncode = 0
+            wsl.operational(worker)
+            self.assertTrue(self.command.call_args.kwargs["capture"])
+            self.assertEqual(self.command.call_args.args[:3], ("/usr/bin/setpriv", "--reuid", "worker"))
+
+    def test_direct_entry_first_run_restart_then_install_with_same_identity(self):
+        conf = self.root / "wsl.conf"
+        entry = self.root / "luchtar"
+        (self.root / "wsl.py").write_bytes(b"fixture")
+        user = SimpleNamespace(pw_dir=str(self.root))
+        roles = {"admin": True, "worker": False}
+        atomic = Mock(side_effect=lambda path, data, **_: path.write_bytes(data))
+        with (patch.object(wsl, "CONF", conf), patch.object(wsl, "CONSOLE", entry),
+              patch.object(wsl, "console"), patch.object(wsl, "trusted"),
+              patch.object(wsl, "entry_bytes", side_effect=lambda: entry.read_bytes() if entry.exists() else None),
+              patch.object(wsl, "account", return_value=user),
+              patch.object(wsl, "identities", return_value=("admin", "worker", roles)),
+              patch.object(wsl, "prepare_accounts"),
+              patch.object(wsl, "base_missing", side_effect=[wsl.BASE, (), (), (), (), ()]),
+              patch.object(wsl, "effective") as effective, patch.object(wsl, "verify_session") as session,
+              patch.object(wsl, "install") as install, patch("builtins.input", return_value="s"),
+              patch.dict(os.environ, {"WSL_DISTRO_NAME": "Existing Ubuntu"})):
+            with self.assertRaises(SystemExit) as stop:
+                wsl.provision(self.root, SHA, atomic, [])
+            self.assertEqual(stop.exception.code, 75)
+            self.assertIn("default=worker", conf.read_text())
+            install.assert_not_called()
+            self.assertEqual(self.command.call_args.args[-4:], wsl.BASE)
+            self.command.reset_mock()
+            for _ in range(2):
+                wsl.provision(self.root, SHA, atomic, [])
+            self.command.assert_not_called()
+            self.assertEqual(atomic.call_count, 2)
+            self.assertEqual(effective.call_args.args[1], [])
+            self.assertEqual(session.call_args_list, [call("worker")] * 2)
+            self.assertEqual(install.call_args_list, [call("worker", self.root, SHA)] * 2)
+
+    def test_effects_override_configuration(self):
+        files = {"/proc/1/stat": "1 (systemd) " + "0 " * 20, "/proc/uptime": "100 0",
+                 "/proc/1/comm": "systemd\n", "/proc/self/mountinfo": "1 2 3 4 / - ext4 fs",
+                 "/proc/meminfo": "MemTotal: 8100000 kB\nSwapTotal: 4194300 kB\n"}
+        expected = ["mirrored", "8388608", "4", "4194304", "50"]
+        self.command.return_value.stdout = "mirrored"
+        with (patch.object(Path, "read_text", lambda path: files[str(path)]),
+              patch.object(Path, "glob", return_value=[]),
+              patch.object(Path, "iterdir", return_value=[Path("eth0")]),
+              patch.object(wsl.time, "time", return_value=200),
+              patch.object(wsl.os, "sched_getaffinity", return_value=set(range(4)))):
+            wsl.effective(50, expected)
+            for values in (["nat", *expected[1:]], [*expected[:2], "8", *expected[3:]], [*expected[:4], "190"]):
+                with self.assertRaises(SystemExit):
+                    wsl.effective(50, values)
+            with self.assertRaises(SystemExit):
+                wsl.effective(195, [])
+            files["/proc/self/mountinfo"] += "\n4 5 6 7 /mnt/c - 9p drvfs"
+            with self.assertRaises(SystemExit) as stop:
+                wsl.effective(50, [])
+            self.assertEqual(stop.exception.code, 75)
+
+    def test_exact_source_and_fresh_login_before_ui(self):
+        self.command.return_value.returncode = 0
+        with patch.object(wsl, "tui") as ui:
+            wsl.install("worker", self.root, SHA)
+            first, second = self.command.call_args_list
+            self.assertEqual(first.args[:5], ("/usr/sbin/runuser", "--pty", "--login", "--shell", "/bin/bash"))
+            self.assertEqual(first.args[-1], "worker")
+            self.assertIn("exec ./install.sh", first.args[-2])
+            self.assertIn("command -v project-os-v3", second.args[-2])
+            self.assertIn(SHA, second.args[-2])
+            self.assertNotIn("PATH=", second.args[-2])
+            ui.assert_called_once_with("worker")
+            self.command.return_value.returncode = 1
+            with self.assertRaises(SystemExit):
+                wsl.install("worker", self.root, SHA)
+            ui.assert_called_once()
+
+    def test_bootstrap_reuses_installer_pin_gate_and_rejects_drift(self):
+        shell = (ROOT / "provision.sh").read_text()
+        script = shell.split("-ISB -c '", 1)[1].rsplit("'", 1)[0]
+        compile(script, "provision.sh", "exec")
+        namespace = {}
+        exec(script.partition("\ntry:\n    bootstrap()")[0], namespace)
+        gate = {"evidence": Mock(return_value=(11, "f" * 64)), "canonical_main": Mock(return_value=SHA),
+                "atomic_file": Mock()}
+        provision = Mock()
+        contents = {"main": json.dumps({"object": {"sha": SHA}}).encode(),
+                    "provision.sh": shell.encode(), "install.sh": (ROOT / "install.sh").read_bytes(),
+                    "distribution.py": (ROOT / "local-bridge/src/project_os_bridge/distribution.py").read_bytes(),
+                    "wsl.py": b"# fixture"}
+        namespace["get"] = lambda url: contents[url.split("/")[-1]]
+        temporary = tempfile.TemporaryDirectory
+        with (patch.object(wsl.sys, "argv", ["", str(ROOT / "provision.sh")]),
+              patch.object(tempfile, "TemporaryDirectory", side_effect=lambda **_: temporary(dir=self.root)),
+              patch.object(namespace["runpy"], "run_path", side_effect=lambda path: gate if
+                           path.endswith("distribution.py") else {"provision": provision})):
+            namespace["bootstrap"]()
+            gate["evidence"].assert_called_once_with(SHA)
+            self.assertEqual(provision.call_args.args[1], SHA)
+            gate["canonical_main"].return_value = "b" * 40
+            with self.assertRaisesRegex(SystemExit, "cambió"):
+                namespace["bootstrap"]()
+            contents["distribution.py"] += b"# changed"
+            with self.assertRaisesRegex(SystemExit, "verificador"):
+                namespace["bootstrap"]()
+            contents["provision.sh"] += b"# changed"
+            with self.assertRaisesRegex(SystemExit, "entrada"):
+                namespace["bootstrap"]()
+            provision.assert_called_once()
+
+
+class Console(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(redirect_stdout(io.StringIO()))
+
+    def test_file_integrity_ownership_and_parents(self):
+        file = SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_nlink=1, st_uid=0)
+        directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+        with (patch.object(Path, "lstat", lambda p: file if p == wsl.CONSOLE else directory),
+              patch.object(os.path, "lexists", return_value=True),
+              patch.object(Path, "read_bytes", return_value=wsl.installed_source(b"entry")) as data):
+            self.assertEqual(wsl.entry_bytes(), data.return_value)
+            for obj, attr, bad in ((file, "st_uid", 1001), (directory, "st_uid", 1001),
+                                    (file, "st_mode", stat.S_IFLNK | 0o755),
+                                    (directory, "st_mode", stat.S_IFDIR | 0o775), (file, "st_nlink", 2)):
+                with patch.object(obj, attr, bad), self.assertRaises(SystemExit):
+                    wsl.entry_bytes()
+            data.return_value = b"changed" + data.return_value
+            with self.assertRaises(SystemExit):
+                wsl.entry_bytes()
+
+    def test_protected_confirmation_retry_and_no_inherited_control(self):
+        with (patch.dict(os.environ, {"APT_CONFIG": "injected", "PATH": "/tmp", "PYTHONPATH": "bad"}),
+              patch.object(wsl.subprocess, "run") as run, patch.object(wsl.os, "access", return_value=True),
+              patch.object(wsl.secrets, "token_hex", return_value="abcdef10"),
+              patch.object(wsl.termios, "tcflush") as flush,
+              patch("builtins.input", side_effect=["", "gh abcdef10; sh", "gh abcdef10", "gh abcdef10"])):
+            self.assertFalse(wsl.confirm_packages(("gh",), "worker"))
+            self.assertFalse(wsl.confirm_packages(("gh",), "worker"))
+            run.assert_not_called()
+            run.side_effect = [subprocess.CalledProcessError(1, "apt"), None, None]
+            self.assertFalse(wsl.confirm_packages(("gh",), "worker"))
+            self.assertTrue(wsl.confirm_packages(("gh",), "worker"))
+            self.assertEqual(flush.call_count, 4)
+            args, kwargs = run.call_args
+            self.assertEqual(args[0][:2], ("/usr/bin/apt-get", "install"))
+            self.assertEqual(args[0][-1], "gh")
+            self.assertNotIn("APT_CONFIG", kwargs["env"])
+            self.assertNotIn("PYTHONPATH", kwargs["env"])
+            self.assertEqual(kwargs["cwd"], "/")
+            self.assertNotIn("/tmp", kwargs["env"]["PATH"])
+
+    def test_only_proposals_after_child_exit_and_resume(self):
+        self.assertEqual({code: p for p, code in setup.APT_REQUESTS.items()}, wsl.PROPOSALS)
+        with (patch.object(wsl, "as_operator", side_effect=[46, 43, 42, 0, 99]) as child,
+              patch.object(wsl.os, "access", side_effect=lambda p, _: p in ("/usr/bin/git", "/usr/bin/unzip")),
+              patch.object(wsl, "confirm_packages", side_effect=[False, True, True]) as consent):
+            wsl.tui("worker")
+            self.assertEqual(consent.call_args_list, [call((p,), "worker") for p in ("gpg", "adb", "gh")])
+            for result, integration in zip(child.call_args_list[1:], ("AWS CLI v2", "ADB", "Git y GitHub")):
+                self.assertIn(integration, result.args[1])
+            with self.assertRaises(SystemExit):
+                wsl.tui("worker")
+            self.assertEqual(consent.call_count, 3)
+
+    def test_existing_sdk_git_repair_and_refusal_without_administration(self):
+        ui = Mock()
+        with (patch.object(setup, "ubuntu", return_value=True), patch.dict(os.environ, {"LUCHTAR_CONSOLE": ""}),
+              patch.object(wsl, "as_operator") as child, patch.object(wsl.os, "access", return_value=False),
+              patch.object(wsl, "confirm_packages", return_value=False) as consent):
+            self.assertTrue(setup.prepare_native_tool("ADB", setup.NATIVE["ADB"], ui,
+                run=lambda args: (0, "available"), launch=Mock(), which=lambda name: "/sdk/adb"))
+            self.assertFalse(setup.install_apt_packages("Git", ("git",), ui))
+            with self.assertRaises(SystemExit):
+                wsl.tui("worker")
+            consent.assert_called_once_with(("git",), "worker")
+            child.assert_not_called()
+            with patch.dict(os.environ, {"LUCHTAR_CONSOLE": "1"}):
+                self.assertFalse(setup.install_apt_packages("a", ("git;sh",), ui))
+                for package, code in (("git", 41), ("gh", 42), ("adb", 43)):
+                    with self.assertRaises(SystemExit) as result:
+                        setup.install_apt_packages(package, (package,), ui)
+                    self.assertEqual(result.exception.code, code)
+
+    def test_return_to_native_menu_does_not_authorize_login(self):
+        ui, providers = Mock(), Mock()
+        ui.menu.return_value = "exit"
+        admin = tui.Administration(Mock(), providers, ui=ui)
+        with (patch.dict(os.environ, {"LUCHTAR_RETURN": "AWS CLI v2"}),
+              patch.object(admin, "native") as native, patch.object(admin, "status", return_value={}),
+              patch.object(admin, "bridge_summary", return_value=[])):
+            self.assertEqual(admin.run(), 0)
+            native.assert_called_once_with("AWS CLI v2")
+            providers.native_setup.assert_not_called()

@@ -287,11 +287,11 @@ def guide(mode, run=probe, out=print):
 # selected setup, verification and repair; none of these steps needs a project.
 NATIVE = {
     "Git": {"tool": "git", "verify": ("git", "var", "GIT_AUTHOR_IDENT"),
-            "install": ("sudo", "apt-get", "install", "git")},
+            "apt": "git"},
     "GitHub CLI": {"tool": "gh", "verify": ("gh", "auth", "status", "--hostname", "github.com"),
                    "login": ("gh", "auth", "login", "--hostname", "github.com", "--web", "--git-protocol", "https"),
                    "logout": ("gh", "auth", "logout", "--hostname", "github.com"),
-                   "install": ("sudo", "apt-get", "install", "gh")},
+                   "apt": "gh"},
     "Codex": {"tool": "codex", "verify": ("codex", "login", "status"),
               "login": ("codex", "login"), "logout": ("codex", "logout"), "package": "@openai/codex@0.172.0", "node_min": 16},
     "Supabase": {"tool": "supabase", "release": "supabase", "verify": ("supabase", "projects", "list"),
@@ -312,7 +312,7 @@ NATIVE = {
     "Infisical": {"tool": "infisical", "verify": ("infisical", "login", "status"),
                   "login": ("infisical", "login"), "logout": ("infisical", "logout"),
                   "package": "@infisical/cli@0.45.15", "node_min": 18},
-    "ADB": {"tool": "adb", "install": ("sudo", "apt-get", "install", "adb"),
+    "ADB": {"tool": "adb", "apt": "adb",
             "help": "Inicia únicamente el emulador autorizado en Windows y utiliza el transporte ya configurado. La detección no concede acceso."},
 }
 
@@ -2572,33 +2572,31 @@ def github_https_ready(run, which):
     return rc == 0 and len(values) == 2 and values[0] == "" and values[1] in expected
 
 
-def install_apt_packages(name, command, ui, launch, *, details=()):
-    if platform.system() != "Linux" or not ubuntu():
+# Exit status is only a suggestion to the independent console. No command,
+# credential, privileged descriptor or configuration crosses this boundary.
+APT_REQUESTS = {("git",): 41, ("gh",): 42, ("adb",): 43,
+                ("unzip",): 44, ("gpg",): 45, ("unzip", "gpg"): 46}
+
+
+def install_apt_packages(name, packages, ui):
+    if platform.system() != "Linux" or not ubuntu() or packages not in APT_REQUESTS:
         return False
-    if not ui.confirm("Instalar " + name, [" ".join(command), *details]):
-        return None
-    return launch(list(command)) == 0
+    if os.environ.get("LUCHTAR_CONSOLE") != "1":
+        ui.show(name, ["Faltan paquetes del sistema. Abre la TUI con la entrada de administración de WSL.",
+                       "No introduzcas una contraseña administrativa en la interfaz operativa."])
+        return False
+    if ui.confirm("Preparar " + name, ["Solicitar a administración: " + ", ".join(packages),
+                                       "Volverás a Configurar después de revisar APT."]):
+        # Unwind provider locks and close the operational PTY before consent.
+        raise SystemExit(APT_REQUESTS[packages])
+    return None
 
 
 def prepare_aws_install(ui):
-    required = ("unzip", "gpg")
-    missing = [binary for binary in required if not shutil.which(binary)]
+    missing = tuple(binary for binary in ("unzip", "gpg") if not shutil.which(binary))
     if not missing:
         return True
-    if not shutil.which("sudo") or not shutil.which("apt-get"):
-        ui.show("AWS CLI v2", ["Se necesitan sudo y APT para instalar: " + ", ".join(missing)])
-        return False
-    installed = install_apt_packages(
-        "prerrequisitos de AWS CLI v2", ("sudo", "apt-get", "install", *missing), ui, execute,
-        details=("sudo se usa solo para estos paquetes del sistema. AWS CLI v2 se instala sin root.",))
-    if installed is None:
-        return None
-    if not installed or any(not shutil.which(binary) for binary in required):
-        ui.show("AWS CLI v2", [
-            "Prerrequisitos pendientes: " + ", ".join(missing),
-            "La instalación con APT requiere Ubuntu. Puedes reintentar desde Configurar."])
-        return False
-    return True
+    return install_apt_packages("prerrequisitos de AWS CLI v2", missing, ui)
 
 
 def install_cloud(key, name, ui):
@@ -2761,13 +2759,13 @@ def prepare_native_tool(name, provider, ui, *, run, launch, which, status=None):
             status = native_detect(provider, run=run, which=which)
     ui.show(name, [status])
     if status == "Ausente":
-        command = provider.get("install")
+        package = provider.get("apt")
         if provider.get("package"):
             ok = install_npm_provider(provider, ui, run, launch, which)
         elif provider.get("release"):
             ok = install_release(provider["release"], ui, launch)
-        elif command:
-            ok = install_apt_packages(name, command, ui, launch)
+        elif package:
+            ok = install_apt_packages(name, (package,), ui)
             if ok is None:
                 return False
         else:
