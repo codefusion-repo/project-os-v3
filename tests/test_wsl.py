@@ -177,7 +177,7 @@ class Preparation(unittest.TestCase):
                 wsl.effective(50, [])
             self.assertEqual(stop.exception.code, 75)
 
-    def test_nested_admin_login_and_fresh_manager_after_apt(self):
+    def test_nested_admin_login_and_continuity_across_apt(self):
         # Run the actual login checks and launcher dispatch in Bash. Model the
         # logind slice decision, PAM exports and the two D-Bus clients locally.
         uid = os.getuid()
@@ -188,47 +188,105 @@ class Preparation(unittest.TestCase):
         launcher = self.root / ".local/bin/project-os-v3"
         launcher.parent.mkdir(parents=True)
         launcher.write_text('#!/bin/bash\necho "$LUCHTAR_RETURN" >> "$HOME/runs"\n'
-                            'if test -z "$LUCHTAR_RETURN"; then exit 46; fi\n')
+                            'if (( $(wc -l < "$HOME/runs") <= 3 )); then exit 46; fi\n')
         launcher.chmod(0o700)
         runs = self.root / "runs"
         failure = None
+        sessions = []
+        popen = subprocess.Popen
+        query = "/usr/bin/loginctl show-session self -p User --value"
+
+        def background(argv, **kwargs):
+            if argv[0] == "/bin/bash":  # Interactive login fixture below.
+                return popen(argv, **kwargs)
+            self.assertEqual(argv[:len(wsl.RUNUSER)], wsl.RUNUSER)
+            self.assertEqual(argv[len(wsl.RUNUSER):-1], ("--login", "--shell", "/bin/bash", "--",
+                                                        "worker", "--noprofile", "--norc", "-p", "-c"))
+            self.assertEqual(kwargs, dict(cwd="/", env=wsl.SYSTEM, start_new_session=True,
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
+            script = argv[-1].replace(query, f"echo {uid + (failure == 'registration')}")
+            self.assertNotIn("/usr/bin/loginctl", script)
+            proc = popen(["-bash", *argv[-5:-1], script], executable="/bin/bash", **kwargs)
+            sessions.append(proc)
+            return proc
+
+        self.enterContext(patch.object(subprocess, "Popen", background))
+        # Start Bridge and a Job in the first TUI. No other login or linger.
+        # A fresh manager at reentry cannot restore this invocation or Job.
+        original = (object(), object(), object())  # manager, Bridge invocation, Job
+        running = original
+        interactive = False
+        installed = {"/usr/bin/git"}
+        answers = iter(["", "unzip gpg abcdef10", "unzip gpg abcdef10"])
+
+        def advance(seconds):
+            nonlocal running
+            self.assertFalse(interactive)
+            if sessions[-1].poll() is not None and seconds >= 10:
+                running = None
+
+        def consent(prompt):
+            advance(60)
+            self.assertIs(running, original)
+            return next(answers)
+
+        def install(packages):
+            self.assertEqual(packages, ("unzip", "gpg"))
+            advance(300)
+            self.assertIs(running, original)
+            if apt.call_count == 1:
+                raise subprocess.CalledProcessError(1, "apt")
+            installed.update(("/usr/bin/unzip", "/usr/bin/gpg"))
 
         def login(*args, check):
+            nonlocal interactive
+            self.assertIs(running, original)
+            self.assertIsNone(sessions[-1].poll())
+            interactive = True
             self.assertFalse(check)
             scope, child = args[:args.index("--")], args[args.index("--") + 1:]
             self.assertEqual(scope[:4], ("/usr/bin/systemd-run", "--system", "--scope", "--slice=system.slice"))
             self.assertIn("--expand-environment=no", scope)
             self.assertEqual(child[:-2], ("/usr/sbin/runuser", "--pty", "--login", "--shell", "/bin/bash", "--command"))
             self.assertEqual(child[-1], "worker")
-            # No manager survives the gap. Only a fresh PAM login supplies
-            # the operator environment. Busy PAM succeeds without doing so.
+            # Even with a running manager, each PTY needs its own PAM login.
             env = {"HOME": str(self.root)}
             if failure != "busy":
                 env.update(XDG_RUNTIME_DIR=str(runtime), DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/bus")
             if failure == "address":
                 del env["DBUS_SESSION_BUS_ADDRESS"]
             script = child[-2].replace("/home/worker", str(self.root)).replace(f"/run/user/{uid}", str(runtime))
-            script = script.replace("/usr/bin/loginctl show-session self -p User --value",
-                                    f"echo {uid + (failure == 'admin')}")
+            script = script.replace(query, f"echo {uid + (failure == 'admin')}")
             for tool, error in (("busctl", "bus"), ("systemctl", "manager")):
                 script = script.replace("/usr/bin/" + tool, "false" if failure == error else "true")
             self.assertNotIn("/usr/bin/loginctl", script)
-            return subprocess.run(["/bin/bash", "-c", script], env=env, capture_output=True)
+            result = subprocess.run(["/bin/bash", "-c", script], env=env, capture_output=True)
+            interactive = False
+            return result
 
         self.command.side_effect = login
         with (patch.object(wsl, "account", return_value=SimpleNamespace(pw_uid=uid)),
-              patch.object(wsl.os, "access", side_effect=lambda path, _: path == "/usr/bin/git"),
-              patch.object(wsl, "confirm_packages", return_value=True) as apt):
+              patch.object(wsl.os, "access", side_effect=lambda path, _: path in installed),
+              patch.object(wsl.secrets, "token_hex", return_value="abcdef10"),
+              patch.object(wsl.termios, "tcflush"), patch("builtins.input", side_effect=consent) as prompt,
+              patch.object(wsl, "apt", side_effect=install) as apt):
             wsl.tui("worker")
-            apt.assert_called_once_with(("unzip", "gpg"), "worker")
-            self.assertEqual(self.command.call_count, 2)
-            for failure in ("busy", "admin", "address", "bus", "manager", "socket"):
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual(self.command.call_count, 4)
+            self.assertEqual(sessions[0].returncode, 0)
+            advance(60)  # Only final console exit lets the last-session delay expire.
+            self.assertIsNone(running)
+            running = original
+            for failure in ("registration", "busy", "admin", "address", "bus", "manager", "socket"):
                 if failure == "socket":
                     (runtime / "bus").unlink()
                 with self.subTest(failure=failure), self.assertRaises(SystemExit):
                     wsl.tui("worker")
-            self.assertEqual(runs.read_text().splitlines(), ["", "AWS CLI v2"])
-            apt.assert_called_once()
+                self.assertIsNotNone(sessions[-1].returncode)
+                self.assertTrue(sessions[-1].stdin.closed and sessions[-1].stdout.closed)
+            self.assertEqual(runs.read_text().splitlines(), [""] + ["AWS CLI v2"] * 3)
+            self.assertEqual(prompt.call_count, 3)
+            self.assertEqual(apt.call_count, 2)
 
     def test_exact_source_and_fresh_login_before_ui(self):
         self.command.return_value.returncode = 0
@@ -293,6 +351,9 @@ class Preparation(unittest.TestCase):
 class Console(unittest.TestCase):
     def setUp(self):
         self.enterContext(redirect_stdout(io.StringIO()))
+        self.session = self.enterContext(patch.object(wsl, "hold_login")).return_value.__enter__.return_value
+        self.session.stdout.read.return_value = b"."
+        self.session.poll.return_value = None
 
     def test_console_rejects_operational_user_and_noninteractive_jobs(self):
         for uid, terminal in ((1001, True), (0, False)):
@@ -351,6 +412,15 @@ class Console(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 wsl.tui("worker")
             self.assertEqual(consent.call_count, 3)
+
+    def test_lost_background_login_prevents_consent(self):
+        with (patch.object(wsl, "as_operator", return_value=42),
+              patch.object(wsl.os, "access", side_effect=lambda path, _: path == "/usr/bin/git"),
+              patch.object(wsl, "confirm_packages") as consent):
+            self.session.poll.side_effect = [None, 1]
+            with self.assertRaisesRegex(SystemExit, "logind"):
+                wsl.tui("worker")
+            consent.assert_not_called()
 
     def test_existing_sdk_git_repair_and_refusal_without_administration(self):
         ui = Mock()

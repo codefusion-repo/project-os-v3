@@ -259,10 +259,13 @@ def restart():
     raise SystemExit(RESTART)
 
 
+# Move only the runuser child out of the admin's user slice before
+# runuser-l opens PAM. The scope execs runuser and preserves its status.
+RUNUSER = ("/usr/bin/systemd-run", "--system", "--scope", "--slice=system.slice",
+           "--quiet", "--no-ask-password", "--expand-environment=no", "--", "/usr/sbin/runuser")
+
+
 def as_operator(name, script):
-    # logind checks the leader's slice. Move only the runuser child out of
-    # the admin's user slice before runuser-l opens PAM. A scope execs the
-    # command synchronously, preserving the PTY boundary and proposal status.
     uid = account(name).pw_uid
     login = f"""
 set -eu
@@ -275,9 +278,7 @@ test -S "$XDG_RUNTIME_DIR/bus" && test -O "$XDG_RUNTIME_DIR/bus" || exit 1
 /usr/bin/busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.DBus.Peer Ping || exit 1
 /usr/bin/systemctl --user is-system-running --wait || exit 1
 """
-    return command("/usr/bin/systemd-run", "--system", "--scope", "--slice=system.slice",
-                   "--quiet", "--no-ask-password", "--expand-environment=no", "--",
-                   "/usr/sbin/runuser", "--pty", "--login", "--shell", "/bin/bash",
+    return command(*RUNUSER, "--pty", "--login", "--shell", "/bin/bash",
                    "--command", login + script, name, check=False).returncode
 
 
@@ -310,7 +311,7 @@ def entry_bytes():
 
 
 def confirm_packages(packages, name):
-    # runuser and its PTY have already exited. Discard queued terminal input,
+    # The interactive runuser and its PTY have exited. Discard queued input,
     # reset display state and require fresh, transaction-specific human input.
     token = secrets.token_hex(4)
     print("\033c", end="", flush=True)
@@ -327,23 +328,45 @@ def confirm_packages(packages, name):
         return False
 
 
+def hold_login(name):
+    # Keep one PAM session across all PTY logouts, even if another login
+    # disappears during the handoff. No profile, controlling tty or relay.
+    # Signal readiness only after logind registration, then wait for EOF.
+    uid = account(name).pw_uid
+    script = f"""
+test "$UID" = {uid} && test "$(/usr/bin/loginctl show-session self -p User --value)" = {uid} || exit 1
+printf .
+read -r _ || :
+"""
+    return subprocess.Popen((*RUNUSER, "--login", "--shell", "/bin/bash", "--", name,
+                             "--noprofile", "--norc", "-p", "-c", script),
+                            cwd="/", env=SYSTEM, start_new_session=True, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+
 def tui(name):
-    resume = ""
-    if not os.access("/usr/bin/git", os.X_OK):
-        require(confirm_packages(("git",), name), "Git pendiente. Vuelve a abrir la consola para reparar.")
-    while True:
-        code = as_operator(name, "exec /usr/bin/env LUCHTAR_CONSOLE=1 LUCHTAR_RETURN="
-                           + shlex.quote(resume) + ' "$HOME/.local/bin/project-os-v3"')
-        if code not in PROPOSALS:
-            require(code == 0, "La TUI terminó sin confirmar. Revisa el launcher y la distribución.")
-            return
-        packages = PROPOSALS[code]
-        missing = tuple(p for p in packages if not os.access("/usr/bin/" + p, os.X_OK))
-        if not missing:
-            print("Los paquetes ya están disponibles en el sistema. Comprueba PATH.")
-        elif not confirm_packages(missing, name):
-            print("Instalación pendiente. Vuelve a Configurar para reintentar.")
-        resume = "Git y GitHub" if code in (41, 42) else "ADB" if code == 43 else "AWS CLI v2"
+    error = "No se pudo mantener la sesión operativa. Revisa PAM y logind y vuelve a abrir la consola."
+    # Popen closes the private pipe and waits for runuser on every exit.
+    with hold_login(name) as session:
+        require(session.stdout.read(1) == b".", error)
+        resume = ""
+        if not os.access("/usr/bin/git", os.X_OK):
+            require(confirm_packages(("git",), name), "Git pendiente. Vuelve a abrir la consola para reparar.")
+        while True:
+            require(session.poll() is None, error)
+            code = as_operator(name, "exec /usr/bin/env LUCHTAR_CONSOLE=1 LUCHTAR_RETURN="
+                               + shlex.quote(resume) + ' "$HOME/.local/bin/project-os-v3"')
+            if code not in PROPOSALS:
+                require(code == 0, "La TUI terminó sin confirmar. Revisa el launcher y la distribución.")
+                return
+            require(session.poll() is None, error)
+            packages = PROPOSALS[code]
+            missing = tuple(p for p in packages if not os.access("/usr/bin/" + p, os.X_OK))
+            if not missing:
+                print("Los paquetes ya están disponibles en el sistema. Comprueba PATH.")
+            elif not confirm_packages(missing, name):
+                print("Instalación pendiente. Vuelve a Configurar para reintentar.")
+            resume = "Git y GitHub" if code in (41, 42) else "ADB" if code == 43 else "AWS CLI v2"
 
 
 def install(name, source, sha):
