@@ -278,3 +278,18 @@ class Console(unittest.TestCase):
             self.assertEqual(admin.run(), 0)
             native.assert_called_once_with("AWS CLI v2")
             providers.native_setup.assert_not_called()
+
+    def test_user_only_gh_keeps_existing_login_and_offers_system_binary(self):
+        ui = Mock()
+        ui.menu.return_value = "system-gh"
+        admin = tui.Administration(Mock(), setup, ui=ui)
+        with (patch.dict(os.environ, {"LUCHTAR_CONSOLE": "1"}),
+              patch.object(tui.shutil, "which", side_effect=lambda tool, **kw: None if kw else "/home/user/bin/gh"),
+              patch.object(setup, "native_detect", return_value="Instalado"),
+              patch.object(setup, "native_session_state", return_value="Disponible"),
+              patch.object(setup, "ubuntu", return_value=True),
+              patch.object(setup, "native_setup") as login, self.assertRaises(SystemExit) as request):
+            admin.native("Git y GitHub")
+        self.assertEqual(request.exception.code, 42)
+        self.assertIn("system-gh", dict(ui.menu.call_args.args[1]))
+        login.assert_not_called()

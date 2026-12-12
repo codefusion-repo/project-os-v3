@@ -13,9 +13,10 @@ function Assert-Blocked([scriptblock]$Action, $Reason) {
 }
 function Get-CimInstance { return $script:Machine }
 function Read-Host { return $script:Answer }
-function Start-Process {
+function Start-Process([string]$FilePath, [string[]]$ArgumentList, [string]$Verb, [switch]$Wait, [switch]$PassThru) {
     $script:Enabled = $true
-    $script:Calls += "enable $args"
+    Assert-True ($FilePath -eq $script:Wsl -and $Verb -eq 'RunAs' -and $Wait -and $PassThru) 'elevacion nativa'
+    $script:Calls += "enable $ArgumentList"
     return @{ ExitCode = $script:EnableCode }
 }
 function Invoke-WslFixture {

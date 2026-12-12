@@ -533,6 +533,9 @@ class Administration:
             installed = self.providers.native_detect(provider)
             options = [("configure", "Configurar — Preparar herramienta y reutilizar sesión"),
                        ("repair", "Reconectar — Volver a autenticar la cuenta")]
+            if (github and installed == "Instalado" and os.environ.get("LUCHTAR_CONSOLE") == "1"
+                    and not shutil.which("gh", path="/usr/bin:/bin")):
+                options.append(("system-gh", "Instalar gh de sistema — Habilitar mantenimiento de Bridge"))
             if github and shutil.which("git"):
                 options.append(("author", "Editar autor Git — Cambiar identidad de los commits"))
             if name == "Netlify" and self.providers.netlify_reference_path().is_file():
@@ -557,6 +560,8 @@ class Administration:
                                                        edit=choice == "repair") and github:
                             self.providers.native_setup("Git", self.providers.NATIVE["Git"], self.ui,
                                                         root=cwd)
+                    elif choice == "system-gh" and github:
+                        self.providers.install_apt_packages("gh para mantenimiento", ("gh",), self.ui)
                     elif choice == "pat":
                         self.netlify_pat()
                     elif choice == "author":
