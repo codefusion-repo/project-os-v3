@@ -362,6 +362,11 @@ class Administration:
         return rc == 0
 
     def run(self):
+        # UX only. A forged flag cannot start a Windows process or grant APT.
+        if os.environ.get("LUCHTAR_CONSOLE") != "1" and Path("/usr/local/sbin/luchtar").is_file():
+            print("Abre Luchtar.ps1 desde Windows. Esta entrada se reserva para comandos operativos.",
+                  file=sys.stderr)
+            return 2
         self.providers.use_service_environment()
         self.providers.activate_native_paths(self.root)
         resume = os.environ.pop("LUCHTAR_RETURN", "")
@@ -378,7 +383,7 @@ class Administration:
                 ("diagnostics", "Entorno y diagnóstico — Comprobar herramientas, seguridad y servicios"),
                 ("jobs", "Job Monitor — Consultar ejecuciones y resultados"),
                 ("update", "Actualización — Consultar e instalar versiones verificadas"),
-                ("exit", "Salir — Cerrar la interfaz sin detener el servicio")],
+                ("exit", "Salir — Cerrar la interfaz. Revisa antes los Jobs activos")],
                 descriptions=self.bridge_summary(status), focus=focus)
             if choice in (None, "exit"):
                 return 0

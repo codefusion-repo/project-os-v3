@@ -1,5 +1,5 @@
 #!/usr/bin/python3.12 -ISB
-"""Ubuntu WSL2 preparation and the local, administrator-owned TUI entry."""
+"""Ubuntu WSL2 preparation and protected dispatch for the Windows entry."""
 import configparser
 import grp
 import hashlib
@@ -7,22 +7,18 @@ import os
 from pathlib import Path
 import pwd
 import re
-import secrets
 import shlex
 import stat
 import subprocess
 import sys
-import termios
 import time
 
 CONSOLE = Path("/usr/local/sbin/luchtar")
 CONF = Path("/etc/wsl.conf")
 SYSTEM = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LC_ALL": "C.UTF-8",
           "TERM": "xterm-256color"}
-# This table belongs to the protected entry. Never import a product module,
-# read a request file or use an executable, command or argument from the UI.
-PROPOSALS = {41: ("git",), 42: ("gh",), 43: ("adb",),
-             44: ("unzip",), 45: ("gpg",), 46: ("unzip", "gpg")}
+# No command or configuration from the user installation runs as root.
+PACKAGES = {("git",), ("gh",), ("adb",), ("unzip",), ("gpg",), ("unzip", "gpg")}
 BASE = ("git", "python3.12", "python3.12-venv", "ca-certificates")
 RESTART = 75
 
@@ -44,10 +40,10 @@ def trusted(path, *, missing=False):
         return info
 
 
-def command(*argv, capture=False, check=True):
+def command(*argv, capture=False, check=True, detached=False):
     return subprocess.run(argv, cwd="/", env=SYSTEM, check=check, text=True,
-                          stdin=subprocess.DEVNULL if capture else None, capture_output=capture,
-                          start_new_session=capture)
+                          stdin=subprocess.DEVNULL if capture or detached else None, capture_output=capture,
+                          start_new_session=capture or detached)
 
 
 def console():
@@ -212,9 +208,9 @@ def configured(text, operator):
 def apt(packages):
     if not packages:
         return
-    command("/usr/bin/apt-get", "update")
+    command("/usr/bin/apt-get", "update", detached=True)
     command("/usr/bin/apt-get", "install", "--no-install-recommends", "--no-remove",
-            "--no-upgrade", "-y", *packages)
+            "--no-upgrade", "-y", *packages, detached=True)
 
 
 def base_missing():
@@ -222,7 +218,7 @@ def base_missing():
                                            capture=True, check=False).stdout != "installed")
 
 
-def effective(since, expected):
+def effective(since, expected, *, quiet=False):
     # PID 1 may have restarted long after the shared WSL VM booted.
     start = int(Path("/proc/1/stat").read_text().rsplit(")", 1)[1].split()[19])
     boot = time.time() - float(Path("/proc/uptime").read_text().split()[0])
@@ -237,7 +233,8 @@ def effective(since, expected):
     memory = int(re.search(r"^MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)[1])
     swap = int(re.search(r"^SwapTotal:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)[1])
     processors = len(os.sched_getaffinity(0))
-    print(f"Recursos efectivos: {memory} KiB de RAM, {processors} CPU, {swap} KiB de swap.")
+    if not quiet:
+        print(f"Recursos efectivos: {memory} KiB de RAM, {processors} CPU, {swap} KiB de swap.")
     require(memory > 0 and processors > 0 and any(p.name != "lo" for p in Path("/sys/class/net").iterdir()),
             "Revisa los recursos y la red de WSL desde Windows.")
     if expected:
@@ -265,21 +262,38 @@ RUNUSER = ("/usr/bin/systemd-run", "--system", "--scope", "--slice=system.slice"
            "--quiet", "--no-ask-password", "--expand-environment=no", "--", "/usr/sbin/runuser")
 
 
-def as_operator(name, script):
+def login_checks(name, *, native=False):
     uid = account(name).pw_uid
-    login = f"""
+    # WSL starts a separate /bin/login per UID. Its --exec process need not
+    # belong to that session. runuser-l, in contrast, must register itself.
+    registered = f'test "$(/usr/bin/loginctl show-session self -p User --value)" = {uid}'
+    if native:
+        registered = f"""
+registered=0
+for session in $(/usr/bin/loginctl show-user {uid} -p Sessions --value); do
+    if test "$(/usr/bin/loginctl show-session "$session" -p Service --value)" = login; then
+        registered=1
+        break
+    fi
+done
+test "$registered" = 1
+"""
+    return f"""
 set -eu
 test "$UID" = {uid} && test "$EUID" = {uid} && test "$HOME" = /home/{name} || exit 1
-test "$(/usr/bin/loginctl show-session self -p User --value)" = {uid}
+{registered}
 test "${{XDG_RUNTIME_DIR-}}" = /run/user/{uid}
 test -d "$XDG_RUNTIME_DIR" && test -O "$XDG_RUNTIME_DIR" || exit 1
 test "${{DBUS_SESSION_BUS_ADDRESS-}}" = "unix:path=$XDG_RUNTIME_DIR/bus"
 test -S "$XDG_RUNTIME_DIR/bus" && test -O "$XDG_RUNTIME_DIR/bus" || exit 1
 /usr/bin/busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.DBus.Peer Ping || exit 1
-/usr/bin/systemctl --user is-system-running --wait || exit 1
+/usr/bin/systemctl --user is-system-running --wait >/dev/null || exit 1
 """
+
+
+def as_operator(name, script):
     return command(*RUNUSER, "--pty", "--login", "--shell", "/bin/bash",
-                   "--command", login + script, name, check=False).returncode
+                   "--command", login_checks(name) + script, name, check=False).returncode
 
 
 def verify_session(name):
@@ -310,65 +324,6 @@ def entry_bytes():
         return data
 
 
-def confirm_packages(packages, name):
-    # The interactive runuser and its PTY have exited. Discard queued input,
-    # reset display state and require fresh, transaction-specific human input.
-    token = secrets.token_hex(4)
-    print("\033c", end="", flush=True)
-    termios.tcflush(0, termios.TCIFLUSH)
-    label = " ".join(packages)
-    print(f"Administración de esta Ubuntu · usuario operativo {name}\n"
-          f"APT actualizará índices e instalará {label} y dependencias necesarias del sistema.")
-    if input(f"Para autorizar escribe «{label} {token}». Intro cancela: ") != label + " " + token:
-        return False
-    try:
-        apt(packages)
-        return all(os.access("/usr/bin/" + p, os.X_OK) for p in packages)
-    except (OSError, subprocess.CalledProcessError):
-        return False
-
-
-def hold_login(name):
-    # Keep one PAM session across all PTY logouts, even if another login
-    # disappears during the handoff. No profile, controlling tty or relay.
-    # Signal readiness only after logind registration, then wait for EOF.
-    uid = account(name).pw_uid
-    script = f"""
-test "$UID" = {uid} && test "$(/usr/bin/loginctl show-session self -p User --value)" = {uid} || exit 1
-printf .
-read -r _ || :
-"""
-    return subprocess.Popen((*RUNUSER, "--login", "--shell", "/bin/bash", "--", name,
-                             "--noprofile", "--norc", "-p", "-c", script),
-                            cwd="/", env=SYSTEM, start_new_session=True, stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-
-
-def tui(name):
-    error = "No se pudo mantener la sesión operativa. Revisa PAM y logind y vuelve a abrir la consola."
-    # Popen closes the private pipe and waits for runuser on every exit.
-    with hold_login(name) as session:
-        require(session.stdout.read(1) == b".", error)
-        resume = ""
-        if not os.access("/usr/bin/git", os.X_OK):
-            require(confirm_packages(("git",), name), "Git pendiente. Vuelve a abrir la consola para reparar.")
-        while True:
-            require(session.poll() is None, error)
-            code = as_operator(name, "exec /usr/bin/env LUCHTAR_CONSOLE=1 LUCHTAR_RETURN="
-                               + shlex.quote(resume) + ' "$HOME/.local/bin/project-os-v3"')
-            if code not in PROPOSALS:
-                require(code == 0, "La TUI terminó sin confirmar. Revisa el launcher y la distribución.")
-                return
-            require(session.poll() is None, error)
-            packages = PROPOSALS[code]
-            missing = tuple(p for p in packages if not os.access("/usr/bin/" + p, os.X_OK))
-            if not missing:
-                print("Los paquetes ya están disponibles en el sistema. Comprueba PATH.")
-            elif not confirm_packages(missing, name):
-                print("Instalación pendiente. Vuelve a Configurar para reintentar.")
-            resume = "Git y GitHub" if code in (41, 42) else "ADB" if code == 43 else "AWS CLI v2"
-
-
 def install(name, source, sha):
     require(re.fullmatch("[0-9a-f]{40}", sha), "SHA inválido.")
     require(as_operator(name, "cd " + shlex.quote(str(source)) + " && exec ./install.sh") == 0,
@@ -378,7 +333,7 @@ set -eu
 test "$(command -v project-os-v3)" = "$HOME/.local/bin/project-os-v3"
 test "$(/usr/bin/git -C "$HOME/.local/share/luchtar" rev-parse refs/project-os/installed-v1)" = {sha}
 """) == 0, "Launcher o revisión pendiente. Revisa el perfil y el estado de mantenimiento.")
-    tui(name)
+    print("Instalación verificada.")
 
 
 def provision(source, sha, atomic_file, expected):
@@ -413,22 +368,53 @@ def provision(source, sha, atomic_file, expected):
         atomic_file(CONSOLE, entry, mode=0o755, replace=True)
     require(entry_bytes() == entry, "No se confirmó la entrada administrativa.")
     install(name, source, sha)
+    if not expected:
+        print("Abre Luchtar desde Windows con el nombre de esta distribución.")
+
+
+def dispatch(name, action, args):
+    user = account(name)
+    if action == "apt":
+        require(os.getuid() == os.geteuid() == 0 and tuple(args) in PACKAGES
+                and not os.isatty(0), "Solicitud de paquetes inválida.")
+        os.chdir("/")
+        os.environ.clear()
+        os.environ.update(SYSTEM)
+        os.umask(0o022)
+        operational(user)
+        effective(CONF.stat().st_mtime, [])
+        apt(tuple(p for p in args if not os.access("/usr/bin/" + p, os.X_OK)))
+        require(all(os.access("/usr/bin/" + p, os.X_OK) for p in args),
+                "No se confirmó la instalación de los paquetes.")
+        return
+
+    require(os.getuid() == os.geteuid() == user.pw_uid and not os.environ.get("WSL_INTEROP"),
+            "Revisa el usuario predeterminado y el aislamiento de Ubuntu.")
+    checks = login_checks(name, native=True)
+    if action == "session" and not args:
+        # An open wsl.exe keeps the distro alive while the GUI awaits consent.
+        effective(CONF.stat().st_mtime, [], quiet=True)
+        checks += "printf .; read -r _ || :"
+    else:
+        require(action == "open" and len(args) == 1 and all(os.isatty(fd) for fd in range(3)),
+                "Abre Luchtar desde Windows.")
+        if not os.access("/usr/bin/git", os.X_OK):
+            raise SystemExit(41)
+        os.environ["LUCHTAR_CONSOLE"] = "1"
+        os.environ["LUCHTAR_RETURN"] = args[0]
+        checks += 'exec "$HOME/.local/bin/project-os-v3"'
+    os.execl("/bin/bash", "bash", "--noprofile", "--norc", "-p", "-c", checks)
 
 
 def main():
-    console()
-    require(len(sys.argv) == 1 and Path(__file__) == CONSOLE and entry_bytes(),
-            "Usa la entrada administrativa instalada sin argumentos.")
+    require(len(sys.argv) >= 2 and Path(__file__) == CONSOLE and entry_bytes(),
+            "Usa la entrada instalada de Luchtar.")
     trusted(CONF)
-    name = config(CONF.read_text())["user"]["default"]
-    user = account(name)
-    operational(user)
-    effective(CONF.stat().st_mtime, [])
-    tui(name)
+    dispatch(config(CONF.read_text())["user"]["default"], sys.argv[1], sys.argv[2:])
 
 
 if __name__ == "__main__":
     try:
         main()
     except (OSError, KeyError, ValueError, subprocess.SubprocessError, EOFError, KeyboardInterrupt):
-        raise SystemExit("Administración pendiente. Revisa requisitos y repite desde la consola local.") from None
+        raise SystemExit("Revisa los requisitos y vuelve a abrir Luchtar.") from None

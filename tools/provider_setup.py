@@ -2572,7 +2572,7 @@ def github_https_ready(run, which):
     return rc == 0 and len(values) == 2 and values[0] == "" and values[1] in expected
 
 
-# Exit status is only a suggestion to the independent console. No command,
+# Exit status is only a suggestion to the Windows entry. No command,
 # credential, privileged descriptor or configuration crosses this boundary.
 APT_REQUESTS = {("git",): 41, ("gh",): 42, ("adb",): 43,
                 ("unzip",): 44, ("gpg",): 45, ("unzip", "gpg"): 46}
@@ -2582,11 +2582,11 @@ def install_apt_packages(name, packages, ui):
     if platform.system() != "Linux" or not ubuntu() or packages not in APT_REQUESTS:
         return False
     if os.environ.get("LUCHTAR_CONSOLE") != "1":
-        ui.show(name, ["Faltan paquetes del sistema. Abre la TUI con la entrada de administración de WSL.",
-                       "No introduzcas una contraseña administrativa en la interfaz operativa."])
+        ui.show(name, ["Esta sesión operativa no puede solicitar instalaciones en Ubuntu.",
+                       "Nunca introduzcas aquí una contraseña de administración."])
         return False
-    if ui.confirm("Preparar " + name, ["Solicitar a administración: " + ", ".join(packages),
-                                       "Volverás a Configurar después de revisar APT."]):
+    if ui.confirm("Preparar " + name, ["Windows pedirá autorización para instalar " + ", ".join(packages),
+                                       "Después podrás continuar con Configurar en esta integración."]):
         # Unwind provider locks and close the operational PTY before consent.
         raise SystemExit(APT_REQUESTS[packages])
     return None

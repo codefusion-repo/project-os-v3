@@ -10,49 +10,33 @@ La arquitectura de producción cuenta con [aceptación operativa C01–C10](http
 
 ## Instalar y actualizar
 
+Guarda [la entrada oficial de Windows](https://raw.githubusercontent.com/codefusion-repo/project-os-v3/main/provision.ps1) como **Luchtar.ps1** en una carpeta privada de Windows. Usa PowerShell de 64 bits en esa carpeta. Conserva el archivo para abrir Luchtar. No necesitas Git, Bridge ni cuentas de proveedores.
+
 ### Desde Windows
 
-En PowerShell de 64 bits, descarga la entrada oficial por HTTPS en una carpeta privada de Windows. Puedes conservarla antes de retirar un entorno desechable. No necesitas Git. Ejecuta la copia recién obtenida desde el repositorio oficial, en una consola sin perfiles de agentes.
+Ejecuta una vez `.\Luchtar.ps1 -Install`. Si falta WSL, acepta la instalación de Windows. Si solicita reiniciar el equipo, reinicia y repite el mismo comando.
 
-```powershell
-$repo = 'https://api.github.com/repos/codefusion-repo/project-os-v3'
-$sha = (Invoke-RestMethod "$repo/git/ref/heads/main" -MaximumRedirection 0).object.sha
-if ($sha -cnotmatch '^[0-9a-f]{40}$') { throw 'No se confirmo main' }
-$file = Join-Path $env:USERPROFILE ("luchtar-" + $sha + ".ps1")
-Invoke-WebRequest "https://raw.githubusercontent.com/codefusion-repo/project-os-v3/$sha/provision.ps1" -UseBasicParsing -MaximumRedirection 0 -OutFile $file
-powershell.exe -NoProfile -File $file
-```
-
-Si la política local exige firma o bloquea el archivo, revisa su procedencia y la política del dispositivo. El script comprueba su contenido contra el main actual al arrancar. Acepta la elevación nativa de Windows para instalar WSL si falta. Si Windows requiere reinicio, reinicia tú y repite la entrada. La política global [`.wslconfig`](local-bridge/WSL-VALIDATION.md#aprovisionar-y-repetir) se aplica antes de crear o reutilizar solo `Luchtar`. Si Ubuntu solicita una cuenta inicial, usa `wsladmin`. Guarda tu trabajo antes de autorizar el reinicio de Luchtar. El script nunca apaga todas las distribuciones.
+El asistente comprueba [la configuración global de WSL2](local-bridge/WSL-VALIDATION.md#aprovisionar-y-repetir) y crea o reutiliza únicamente Ubuntu **Luchtar**. Si Ubuntu pide una cuenta inicial, elige `wsladmin`. Revisa los cambios y guarda tu trabajo antes de autorizar el reinicio de Luchtar. Al terminar se abre la interfaz.
 
 ### Desde Ubuntu 24.04 LTS en WSL2
 
-Conserva el nombre de tu distribución dedicada. Inicia una sesión nueva del administrador humano con sudo y terminal propia. Usa la entrada desde su HOME privado, fuera de cualquier proyecto. Este comando descarga por HTTPS la entrada de main en un directorio temporal privado de root. Ubuntu incluye el descargador de APT y necesita certificados válidos para la descarga inicial.
+Si prefieres instalar en tu Ubuntu dedicado actual, conserva su nombre. En una sesión nueva del administrador humano, descarga el [archivo oficial de Ubuntu](https://raw.githubusercontent.com/codefusion-repo/project-os-v3/main/provision.sh) en su carpeta personal privada, fuera de cualquier proyecto. Usa un nombre libre.
 
 ```sh
-exec /usr/bin/sudo -k /usr/bin/env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -ec '
-cd /
-umask 077
-d=$(mktemp -d /run/luchtar.XXXXXXXX)
-trap "rm -f $d/start; rmdir $d" EXIT
-/usr/lib/apt/apt-helper -o Acquire::https::AllowRedirect=false download-file https://raw.githubusercontent.com/codefusion-repo/project-os-v3/main/provision.sh "$d/start"
-/bin/sh "$d/start"
-'
+url=https://raw.githubusercontent.com/codefusion-repo/project-os-v3/main/provision.sh
+/usr/lib/apt/apt-helper -o Acquire::https::AllowRedirect=false download-file "$url" "$HOME/provision.sh"
+exec sudo -k /usr/bin/env -i /bin/sh "$HOME/provision.sh"
 ```
 
-Si cambió `/etc/wsl.conf`, guarda tu trabajo, ejecuta `wsl --terminate "Nombre de tu distribución"` desde Windows y repite la entrada desde la sesión administrativa. Esta ruta deja intacta la configuración global de Windows. Las dos entradas comprueban main, CI y receipt y usan el mismo `./install.sh` sin privilegios. La primera instalación abre la TUI sin exigir Bridge ni proveedores.
+Si Ubuntu pide un reinicio, guarda el trabajo, ejecuta `wsl --terminate "Mi Ubuntu"` en Windows con el nombre real y repite solo la última línea en la sesión del administrador. Esta preparación no accede a Windows. Al terminar comprueba el lanzador. Para la primera apertura compara el SHA256 mostrado con `Get-FileHash .\Luchtar.ps1` en Windows. Si difieren, comprueba la revisión antes de usarlo.
 
 ### Volver a la TUI y actualizar
 
-Para gestionar también paquetes de Ubuntu, entra directamente en la TUI desde una **consola nueva** de PowerShell. Sustituye la distribución y el administrador si ya usabas otros nombres.
+Abre **`.\Luchtar.ps1`** en Windows. Si instalaste directamente en otra distribución, indica su nombre en la misma entrada, por ejemplo `.\Luchtar.ps1 "Mi Ubuntu"`. No se pide contraseña para abrirla.
 
-```powershell
-wsl.exe -d Luchtar -u wsladmin --cd / --exec /usr/bin/sudo -k /usr/bin/env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/local/sbin/luchtar
-```
+En **Integraciones → Configurar**, acepta la preparación si falta alguna herramienta. Si hacen falta paquetes de Ubuntu, revisa el destino y los paquetes en la ventana de Windows y haz clic en **Instalar** o **Cancelar**. Volverás automáticamente a la integración. Elige **Configurar** para continuar o reintentar. Si falta Git, se ofrece repararlo antes de abrir el menú. Nunca escribas una contraseña de administración en la TUI. Comprueba los Jobs antes de salir.
 
-Desde una sesión nueva del administrador en Ubuntu puedes usar `exec /usr/bin/sudo -k /usr/bin/env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/local/sbin/luchtar`. La contraseña de sudo corresponde exclusivamente al inicio de esa consola. **Nunca la introduzcas en la TUI, un Job ni una terminal operativa**. La consola separa la [confirmación de APT](local-bridge/SECURITY.md#consola-de-administración) del proceso operativo y vuelve a la integración para continuar con **Configurar**. Mantiene una sesión operativa durante la espera y la instalación. Antes de salir de la consola comprueba los Jobs en curso. Si es la última sesión, la política de Ubuntu puede detener Bridge al cerrarla.
-
-En una shell nueva del usuario operativo, `project-os-v3` abre la misma interfaz sin autoridad para APT. Elige **Actualización** para actualizar el producto. En un entorno ya preparado también puedes ejecutar `./install.sh` desde tu clon oficial como usuario operativo. El clon queda intacto. Repite el aprovisionamiento para renovar la entrada administrativa protegida. Si todo está al día se conservan refs, entornos y configuración. Con Bridge preparado, el mantenimiento nativo informa el ID de la solicitud.
+**Actualización** gestiona el producto. Ambas vías de instalación usan el mismo `./install.sh` y comprueban main, CI y receipt. Para renovar las entradas de sistema, obtén los archivos oficiales actuales y repite la preparación de tu entorno. Respeta la política de scripts de Windows si bloquea el archivo. [Procedencia, permisos y límites](local-bridge/SECURITY.md#consola-de-administración)
 
 La única distribución privada queda en `~/.local/share/luchtar` del usuario operativo. [Instalación opcional de Bridge](local-bridge/README.md#instalación-limpia) · [Confianza y recuperación](local-bridge/WSL-VALIDATION.md#mantenimiento-y-recuperación)
 

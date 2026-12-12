@@ -1,4 +1,9 @@
 # Windows PowerShell 5.1 or PowerShell 7. No Git or Linux interop required.
+[CmdletBinding(DefaultParameterSetName='Open')]
+param(
+    [Parameter(ParameterSetName='Install', Mandatory)][switch]$Install,
+    [Parameter(ParameterSetName='Open', Position=0)][string]$Distribution = 'Luchtar'
+)
 $ErrorActionPreference = 'Stop'
 
 function Get-WslText([string[]]$Arguments) {
@@ -219,7 +224,6 @@ function Start-Ubuntu($Payload, $Values, $Path) {
 }
 
 function Start-Provision {
-    $script:Wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
     $repo = 'https://api.github.com/repos/codefusion-repo/project-os-v3'
     $sha = (Invoke-RestMethod "$repo/git/ref/heads/main" -MaximumRedirection 0).object.sha
     if ($sha -cnotmatch '^[0-9a-f]{40}$') { throw 'No se confirmo main.' }
@@ -242,4 +246,89 @@ function Start-Provision {
     Start-Ubuntu $payload $values $path
 }
 
-if ($MyInvocation.InvocationName -ne '.') { Start-Provision }
+# Neither the terminal nor its input queue can accept this dialog. Only a
+# fresh mouse click on the Windows desktop can authorize a specific proposal.
+function Confirm-Packages($Name, $Packages) {
+    Add-Type -AssemblyName System.Windows.Forms
+    $form = [Windows.Forms.Form]@{
+        Text = 'Luchtar - Ubuntu'; StartPosition = 'CenterScreen'; TopMost = $true
+        FormBorderStyle = 'FixedDialog'; MaximizeBox = $false; MinimizeBox = $false
+        Width = 480; Height = 205
+    }
+    try {
+        $label = [Windows.Forms.Label]@{
+            Left = 18; Top = 16; Width = 430; Height = 85; UseMnemonic = $false
+            Text = "Ubuntu ($Name)`r`n`r`nActualizar indices e instalar con APT los paquetes que falten y sus dependencias: $Packages"
+        }
+        $cancel = [Windows.Forms.Button]@{Text='Cancelar'; Left=205; Top=110; Width=110; DialogResult='Cancel'}
+        $approve = [Windows.Forms.Button]@{Text='Instalar'; Left=325; Top=110; Width=110; TabStop=$false}
+        $approve.Add_MouseClick({
+            param($button, $eventArgs)
+            if ($eventArgs.Button -eq [Windows.Forms.MouseButtons]::Left) { $button.FindForm().DialogResult = 'OK' }
+        })
+        $form.Controls.AddRange(@($label, $cancel, $approve))
+        $form.AcceptButton = $cancel
+        $form.CancelButton = $cancel
+        return $form.ShowDialog() -eq [Windows.Forms.DialogResult]::OK
+    } finally { $form.Dispose() }
+}
+
+function Start-IsolatedWsl($Name, $Packages) {
+    # Only fixed arguments from this script. Never pass a TUI-provided string.
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $script:Wsl
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $true
+    $info.Arguments = '--distribution "' + $Name + '" --cd / '
+    if ($Packages) {
+        $info.Arguments += '--user root --exec /usr/bin/env -i /usr/local/sbin/luchtar apt ' + $Packages
+    } else {
+        $info.RedirectStandardOutput = $true
+        $info.Arguments += '--exec /usr/local/sbin/luchtar session'
+    }
+    return [Diagnostics.Process]::Start($info)
+}
+
+function Open-Luchtar([string]$Name) {
+    if (!$Name -or $Name -match '[\x00-\x1f"\\/]') { throw 'Nombre de distribucion invalido.' }
+    $requests = @{41='git'; 42='gh'; 43='adb'; 44='unzip'; 45='gpg'; 46='unzip gpg'}
+    $session = Start-IsolatedWsl $Name
+    try {
+        if ($session.StandardOutput.BaseStream.ReadByte() -ne 46) { throw 'Revisa la instalacion de Ubuntu y su sesion.' }
+        $menu = 'home'
+        while (!$session.HasExited) {
+            & $script:Wsl --distribution $Name --cd '~' --exec /usr/local/sbin/luchtar open $menu
+            $code = $LASTEXITCODE
+            if (!$code) { return }
+            if (!$requests.ContainsKey($code)) { throw 'No se pudo abrir Luchtar. Revisa la instalacion.' }
+            if ($session.HasExited) { break }
+            $packages = $requests[$code]
+            $menu = if ($code -le 42) { 'Git y GitHub' } elseif ($code -eq 43) { 'ADB' } else { 'AWS CLI v2' }
+            if (!(Confirm-Packages $Name $packages)) {
+                if ($code -eq 41) { throw 'Git es necesario para abrir Luchtar.' }
+                continue
+            }
+            if ($session.HasExited) { break }
+            $apt = Start-IsolatedWsl $Name $packages
+            try {
+                $apt.StandardInput.Close()
+                $apt.WaitForExit()
+                if ($apt.ExitCode) {
+                    if ($code -eq 41) { throw 'No se pudo reparar Git.' }
+                    Write-Warning 'Instalacion pendiente. Revisa APT y vuelve a Configurar.'
+                }
+            } finally { $apt.Dispose() }
+        }
+        throw 'Se perdio la sesion de Ubuntu.'
+    } finally {
+        $session.StandardInput.Close()
+        $session.WaitForExit()
+        $session.Dispose()
+    }
+}
+
+if ($MyInvocation.InvocationName -ne '.') {
+    $script:Wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
+    if ($Install) { Start-Provision }
+    Open-Luchtar $Distribution
+}

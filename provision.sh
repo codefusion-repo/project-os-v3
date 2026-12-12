@@ -85,6 +85,9 @@ def bootstrap():
         if metadata["type"] != "file" or metadata["sha"] != oid:
             raise SystemExit("El código administrativo no coincide con el blob de main.")
         admin.write_bytes(code)
+        if len(sys.argv) == 2:
+            launcher = official("provision.ps1")
+            print("SHA256 de Luchtar.ps1 para Windows:", hashlib.sha256(launcher).hexdigest(), flush=True)
         if gate["canonical_main"]() != sha:
             raise SystemExit("main cambió durante la preparación. Repite la entrada.")
         # Only the installer needs execute permission. The operator cannot edit this source.

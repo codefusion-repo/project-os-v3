@@ -160,6 +160,73 @@ other=custom
     Assert-True (@($script:Calls -match '^--terminate Luchtar$').Count -eq 1) 'reinicio local'
     Assert-True (@($script:Calls -match '^--distribution Luchtar').Count -eq 2) 'verificacion despues del reinicio'
     Assert-True (!($script:Calls -match 'shutdown|unregister|--terminate Otra')) 'coexistencia'
+
+    # Actual redirected subprocess, real EOF cleanup, no WSL, packages or Windows UI.
+    # A single fake WSL lifetime represents the only login, Bridge and an active Job.
+    $script:Wsl = Join-Path $dir wsl
+    $fake = @'
+#!/bin/bash
+set -eu
+cd "${0%/*}"
+echo "$*" >> calls
+[[ $1 == --distribution && $2 == "Otra Ubuntu" ]] || exit 95
+if [[ ${!#} == session ]]; then
+    [[ $# == 7 && $5 == --exec ]] || exit 94
+    echo "$$" > active
+    printf .
+    read -r _ || :
+    mv active closed
+    exit
+fi
+[[ -s active ]] && kill -0 "$(cat active)" || exit 93
+if [[ $5 == --user ]]; then
+    [[ $6 == root && $7 == --exec && $8 == /usr/bin/env && $9 == -i && ${10} == /usr/local/sbin/luchtar && ${11} == apt ]] || exit 92
+    if read -r injected; then exit 91; fi
+    cat active >> apt
+    [[ ! -e fail ]] || { rm fail; exit 1; }
+    exit 0
+fi
+[[ $# == 8 && $5 == --exec && $7 == open ]] || exit 90
+echo "$8" >> menus
+read -r code < codes
+sed -i 1d codes
+exit "$code"
+'@
+    [IO.File]::WriteAllText($script:Wsl, $fake)
+    & /bin/chmod 700 $script:Wsl
+    function Confirm-Packages($Name, $Packages) {
+        Assert-True ($Name -ceq 'Otra Ubuntu') 'destino humano'
+        $script:Proposals += $Packages
+        $script:Job += [IO.File]::ReadAllText("$dir/active").Trim()
+        if ($script:Drop) {
+            & /bin/kill -TERM $script:Job[-1]
+            Start-Sleep -Milliseconds 200
+        }
+        return $script:Proposals.Count -gt 1
+    }
+    $script:Proposals = @()
+    $script:Job = @()
+    [IO.File]::WriteAllText("$dir/codes", "0`n")
+    Open-Luchtar 'Otra Ubuntu'
+    Assert-True (![IO.File]::Exists("$dir/apt") -and !$script:Proposals.Count) 'apertura sin autorizacion'
+    Assert-True ([IO.File]::Exists("$dir/closed")) 'salida y limpieza'
+    [IO.File]::WriteAllText("$dir/fail", 'first')
+    [IO.File]::WriteAllText("$dir/codes", "46`n46`n46`n42`n43`n41`n0`n")
+    Open-Luchtar 'Otra Ubuntu'
+    $closed = [IO.File]::ReadAllText("$dir/closed").Trim()
+    $apt = [IO.File]::ReadAllLines("$dir/apt")
+    Assert-True (($script:Proposals -join ',') -ceq 'unzip gpg,unzip gpg,unzip gpg,gh,adb,git') 'propuestas cerradas'
+    Assert-True ($apt.Count -eq 5 -and !(($script:Job + $apt) -ne $closed)) 'misma sesion al cancelar, fallar, instalar y volver'
+    Assert-True (([IO.File]::ReadAllLines("$dir/menus") -join ',') -ceq
+        'home,home,AWS CLI v2,AWS CLI v2,AWS CLI v2,Git y GitHub,ADB,Git y GitHub') 'regreso automatico'
+    Assert-True (![IO.File]::Exists("$dir/active")) 'fin de sesion'
+    [IO.File]::WriteAllText("$dir/codes", "99`n")
+    Assert-Blocked { Open-Luchtar 'Otra Ubuntu' } 'Revisa la instalacion'
+    Assert-Blocked { Open-Luchtar 'otra" --user root' } 'invalido'
+    $script:Drop = $true
+    [IO.File]::WriteAllText("$dir/codes", "42`n")
+    Assert-Blocked { Open-Luchtar 'Otra Ubuntu' } 'perdio la sesion'
+    Assert-True ([IO.File]::ReadAllLines("$dir/apt").Count -eq 5) 'sin elevacion ante perdida de sesion o propuesta ajena'
 } finally {
     [IO.Directory]::Delete($dir, $true)
 }
