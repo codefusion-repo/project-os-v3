@@ -34,7 +34,7 @@ if [ ! -x /usr/bin/python3.12 ] || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; 
     apt-get install --no-install-recommends --no-upgrade -y python3.12 ca-certificates
 fi
 exec /usr/bin/python3.12 -ISB -c '
-import configparser, hashlib, json, re, runpy, subprocess, sys, tempfile, urllib.request
+import configparser, hashlib, json, re, runpy, stat, subprocess, sys, tempfile, urllib.request
 from pathlib import Path
 
 repo = "codefusion-repo/project-os-v3"
@@ -51,6 +51,9 @@ def get(url):
         return data
 
 def bootstrap():
+    parent = Path("/opt").lstat()
+    if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022:
+        raise SystemExit("Se requiere /opt de root sin escritura de grupo ni de terceros.")
     sha = json.loads(get("https://api.github.com/repos/" + repo + "/git/ref/heads/main"))["object"]["sha"]
     if not re.fullmatch("[0-9a-f]{40}", sha):
         raise ValueError()
@@ -76,10 +79,15 @@ def bootstrap():
         print(f"main {sha} · CI {run} · wheel {wheel}", flush=True)
         (source / "install.sh").write_bytes(entry)
         admin = source / "wsl.py"
-        admin.write_bytes(official("tools/wsl.py"))
+        code = official("tools/wsl.py")
+        metadata = gate["canonical_json"]("contents/tools/wsl.py?ref=" + sha)
+        oid = hashlib.sha1(b"blob " + str(len(code)).encode() + b"\0" + code).hexdigest()
+        if metadata["type"] != "file" or metadata["sha"] != oid:
+            raise SystemExit("El código administrativo no coincide con el blob de main.")
+        admin.write_bytes(code)
         if gate["canonical_main"]() != sha:
             raise SystemExit("main cambió durante la preparación. Repite la entrada.")
-        # Temporary public source, never executable or writable by the operator as root.
+        # Only the installer needs execute permission. The operator cannot edit this source.
         for path in source.rglob("*"):
             path.chmod(0o755 if path.is_dir() or path.name == "install.sh" else 0o644)
         source.chmod(0o755)

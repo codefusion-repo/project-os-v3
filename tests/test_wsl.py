@@ -1,5 +1,6 @@
 """No system changes. Only fixture files, simulated identities and terminal transitions."""
 from contextlib import redirect_stdout
+import hashlib
 import io
 import json
 import os
@@ -36,7 +37,7 @@ class Preparation(unittest.TestCase):
             wsl.configured("[user]\ndefault=a\n[USER]\ndefault=b\n", "worker")
 
     def test_existing_roles_and_new_standard(self):
-        user = lambda name, uid: SimpleNamespace(pw_name=name, pw_uid=uid, pw_shell="/bin/bash")
+        user = lambda name, uid: SimpleNamespace(pw_name=name, pw_uid=uid, pw_shell="/bin/bash", pw_dir=str(self.root))
         with (patch.object(wsl.pwd, "getpwall", return_value=[]),
               patch.object(wsl.os.path, "lexists", return_value=False)):
             self.assertEqual(wsl.identities(None), ("wsladmin", "projectos", {}))
@@ -50,6 +51,26 @@ class Preparation(unittest.TestCase):
             users[1].pw_name = "wsladmin"
             with self.assertRaises(SystemExit):
                 wsl.identities(None)
+
+    def test_new_identities_only_admin_gets_sudo_and_native_password(self):
+        def account(name):
+            return SimpleNamespace(pw_uid=1000 if name == "wsladmin" else 1001, pw_dir=str(self.root))
+
+        self.command.return_value.stdout = "wsladmin P"
+        with (patch.object(wsl, "account", side_effect=account),
+              patch.object(wsl, "sudo_access", return_value=True),
+              patch.object(wsl, "operational") as check):
+            wsl.prepare_accounts("wsladmin", "projectos", {})
+            self.assertEqual(self.command.call_args_list, [
+                call("/usr/sbin/adduser", "--disabled-password", "--gecos", "", "wsladmin"),
+                call("/usr/sbin/adduser", "wsladmin", "sudo"),
+                call("/usr/bin/passwd", "wsladmin"),
+                call("/usr/sbin/adduser", "--disabled-password", "--gecos", "", "projectos"),
+                call("/usr/bin/passwd", "-S", "wsladmin", capture=True)])
+            self.assertEqual(check.call_args.args[0].pw_uid, 1001)
+            self.command.reset_mock()
+            wsl.prepare_accounts("wsladmin", "projectos", {"wsladmin": True, "projectos": False})
+            self.command.assert_called_once_with("/usr/bin/passwd", "-S", "wsladmin", capture=True)
 
     def test_passwordless_or_unknown_policy_is_not_an_administrator_or_a_denial(self):
         for status, listing, expected in (
@@ -98,7 +119,8 @@ class Preparation(unittest.TestCase):
         roles = {"admin": True, "worker": False}
         atomic = Mock(side_effect=lambda path, data, **_: path.write_bytes(data))
         with (patch.object(wsl, "CONF", conf), patch.object(wsl, "CONSOLE", entry),
-              patch.object(wsl, "console"), patch.object(wsl, "trusted"),
+              patch.object(wsl, "console"), patch.object(wsl, "trusted",
+                  side_effect=lambda path, **_: path.lstat() if path.exists() else None),
               patch.object(wsl, "entry_bytes", side_effect=lambda: entry.read_bytes() if entry.exists() else None),
               patch.object(wsl, "account", return_value=user),
               patch.object(wsl, "identities", return_value=("admin", "worker", roles)),
@@ -174,15 +196,23 @@ class Preparation(unittest.TestCase):
                     "provision.sh": shell.encode(), "install.sh": (ROOT / "install.sh").read_bytes(),
                     "distribution.py": (ROOT / "local-bridge/src/project_os_bridge/distribution.py").read_bytes(),
                     "wsl.py": b"# fixture"}
+        gate["canonical_json"] = Mock(return_value={"type": "file", "sha": hashlib.sha1(b"blob 9\0# fixture").hexdigest()})
         namespace["get"] = lambda url: contents[url.split("/")[-1]]
         temporary = tempfile.TemporaryDirectory
+        actual = Path.lstat
+        parent = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
         with (patch.object(wsl.sys, "argv", ["", str(ROOT / "provision.sh")]),
+              patch.object(Path, "lstat", lambda path: parent if path == Path("/opt") else actual(path)),
               patch.object(tempfile, "TemporaryDirectory", side_effect=lambda **_: temporary(dir=self.root)),
               patch.object(namespace["runpy"], "run_path", side_effect=lambda path: gate if
                            path.endswith("distribution.py") else {"provision": provision})):
             namespace["bootstrap"]()
             gate["evidence"].assert_called_once_with(SHA)
             self.assertEqual(provision.call_args.args[1], SHA)
+            with patch.object(parent, "st_uid", 1001), self.assertRaisesRegex(SystemExit, "/opt"):
+                namespace["bootstrap"]()
+            with patch.dict(contents, {"wsl.py": b"changed"}), self.assertRaisesRegex(SystemExit, "blob"):
+                namespace["bootstrap"]()
             gate["canonical_main"].return_value = "b" * 40
             with self.assertRaisesRegex(SystemExit, "cambió"):
                 namespace["bootstrap"]()
@@ -198,6 +228,14 @@ class Preparation(unittest.TestCase):
 class Console(unittest.TestCase):
     def setUp(self):
         self.enterContext(redirect_stdout(io.StringIO()))
+
+    def test_console_rejects_operational_user_and_noninteractive_jobs(self):
+        for uid, terminal in ((1001, True), (0, False)):
+            with (patch.object(os, "getuid", return_value=uid), patch.object(os, "geteuid", return_value=uid),
+                  patch.object(os, "isatty", return_value=terminal), patch.object(wsl, "command") as command,
+                  self.assertRaisesRegex(SystemExit, "consola local")):
+                wsl.main()
+            command.assert_not_called()
 
     def test_file_integrity_ownership_and_parents(self):
         file = SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_nlink=1, st_uid=0)

@@ -168,7 +168,7 @@ function Initialize-Luchtar {
 }
 
 function Start-Ubuntu($Payload, $Values, $Path) {
-    $mode = if ($Values.networkingMode -in 'nat','mirrored') { $Values.networkingMode } else { '-' }
+    $mode = if ($Values.networkingMode -in 'nat','mirrored') { $Values.networkingMode.ToLowerInvariant() } else { '-' }
     $cpu = if ($Values.processors) { $Values.processors } else { '-' }
     $stamp = ([DateTimeOffset](Get-Item -Force -LiteralPath $Path).LastWriteTimeUtc).ToUnixTimeSeconds()
     # Parameters are data, never shell source. Keep the native console for PAM and the TUI.

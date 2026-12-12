@@ -136,7 +136,10 @@ def identities(default):
             "Identidades incompatibles. No se alteraron cuentas ni permisos.")
     for name in (admin, operator):
         if name in roles:
-            account(name)
+            user = account(name)
+            if name == admin:
+                require(not Path(user.pw_dir).lstat().st_mode & 0o022,
+                        "Home administrativo con escritura externa. Revisa su integridad antes de continuar.")
         else:
             require(not any(p.pw_name == name for p in pwd.getpwall())
                     and not os.path.lexists("/home/" + name), "Cuenta o home ya ocupado.")
@@ -347,8 +350,8 @@ test "$(/usr/bin/git -C "$HOME/.local/share/luchtar" rev-parse refs/project-os/i
 
 def provision(source, sha, atomic_file, expected):
     console()
-    trusted(CONF, missing=True)
-    old = CONF.read_text() if CONF.exists() else ""
+    info = trusted(CONF, missing=True)
+    old = CONF.read_bytes().decode() if info else ""
     admin, name, roles = identities(config(old).get("user", {}).get("default"))
     new = configured(old, name)
     packages = base_missing()
@@ -369,7 +372,7 @@ def provision(source, sha, atomic_file, expected):
     apt(packages)
     require(not base_missing(), "Faltan paquetes base. Revisa APT.")
     if new != old:
-        atomic_file(CONF, new.encode(), mode=0o644, replace=True)
+        atomic_file(CONF, new.encode(), mode=info.st_mode & 0o777 if info else 0o644, replace=True)
         restart()
     effective(CONF.stat().st_mtime, expected)
     verify_session(name)
