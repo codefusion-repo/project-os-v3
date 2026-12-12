@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import stat
 import subprocess
 import tempfile
@@ -44,12 +45,22 @@ class Preparation(unittest.TestCase):
         users = [user("human", 1111), user("worker", 1112)]
         with (patch.object(wsl.pwd, "getpwall", return_value=users),
               patch.object(wsl, "account", side_effect=lambda n: next(u for u in users if u.pw_name == n)),
-              patch.object(wsl, "sudo_access", side_effect=lambda n: n == "human"),
+              patch.object(wsl, "sudo_access", side_effect=lambda n: n == users[0].pw_name),
               patch.object(wsl, "operational") as check):
             self.assertEqual(wsl.identities("worker")[:2], ("human", "worker"))
             check.assert_called_once_with(users[1])
-            users[1].pw_name = "wsladmin"
-            with self.assertRaises(SystemExit):
+            users[0].pw_name, users[1].pw_name = "projectos", "wsladmin"
+            self.command.return_value.stdout = "projectos P"
+            selected = wsl.identities("projectos")
+            self.assertEqual(selected[:2], ("projectos", "wsladmin"))
+            wsl.prepare_accounts(*selected)
+            check.assert_called_with(users[1])
+            self.command.assert_called_once_with("/usr/bin/passwd", "-S", "projectos", capture=True)
+            users[1].pw_uid = users[0].pw_uid
+            with self.assertRaisesRegex(SystemExit, "UID"):
+                wsl.identities(None)
+            users.pop()
+            with self.assertRaisesRegex(SystemExit, "ocupado"):
                 wsl.identities(None)
 
     def test_new_identities_only_admin_gets_sudo_and_native_password(self):
@@ -166,12 +177,66 @@ class Preparation(unittest.TestCase):
                 wsl.effective(50, [])
             self.assertEqual(stop.exception.code, 75)
 
+    def test_nested_admin_login_and_fresh_manager_after_apt(self):
+        # Run the actual login checks and launcher dispatch in Bash. Model the
+        # logind slice decision, PAM exports and the two D-Bus clients locally.
+        uid = os.getuid()
+        runtime = self.root / "runtime"
+        runtime.mkdir()
+        bus = self.enterContext(socket.socket(socket.AF_UNIX))
+        bus.bind(str(runtime / "bus"))
+        launcher = self.root / ".local/bin/project-os-v3"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text('#!/bin/bash\necho "$LUCHTAR_RETURN" >> "$HOME/runs"\n'
+                            'if test -z "$LUCHTAR_RETURN"; then exit 46; fi\n')
+        launcher.chmod(0o700)
+        runs = self.root / "runs"
+        failure = None
+
+        def login(*args, check):
+            self.assertFalse(check)
+            scope, child = args[:args.index("--")], args[args.index("--") + 1:]
+            self.assertEqual(scope[:4], ("/usr/bin/systemd-run", "--system", "--scope", "--slice=system.slice"))
+            self.assertIn("--expand-environment=no", scope)
+            self.assertEqual(child[:-2], ("/usr/sbin/runuser", "--pty", "--login", "--shell", "/bin/bash", "--command"))
+            self.assertEqual(child[-1], "worker")
+            # No manager survives the gap. Only a fresh PAM login supplies
+            # the operator environment. Busy PAM succeeds without doing so.
+            env = {"HOME": str(self.root)}
+            if failure != "busy":
+                env.update(XDG_RUNTIME_DIR=str(runtime), DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/bus")
+            if failure == "address":
+                del env["DBUS_SESSION_BUS_ADDRESS"]
+            script = child[-2].replace("/home/worker", str(self.root)).replace(f"/run/user/{uid}", str(runtime))
+            script = script.replace("/usr/bin/loginctl show-session self -p User --value",
+                                    f"echo {uid + (failure == 'admin')}")
+            for tool, error in (("busctl", "bus"), ("systemctl", "manager")):
+                script = script.replace("/usr/bin/" + tool, "false" if failure == error else "true")
+            self.assertNotIn("/usr/bin/loginctl", script)
+            return subprocess.run(["/bin/bash", "-c", script], env=env, capture_output=True)
+
+        self.command.side_effect = login
+        with (patch.object(wsl, "account", return_value=SimpleNamespace(pw_uid=uid)),
+              patch.object(wsl.os, "access", side_effect=lambda path, _: path == "/usr/bin/git"),
+              patch.object(wsl, "confirm_packages", return_value=True) as apt):
+            wsl.tui("worker")
+            apt.assert_called_once_with(("unzip", "gpg"), "worker")
+            self.assertEqual(self.command.call_count, 2)
+            for failure in ("busy", "admin", "address", "bus", "manager", "socket"):
+                if failure == "socket":
+                    (runtime / "bus").unlink()
+                with self.subTest(failure=failure), self.assertRaises(SystemExit):
+                    wsl.tui("worker")
+            self.assertEqual(runs.read_text().splitlines(), ["", "AWS CLI v2"])
+            apt.assert_called_once()
+
     def test_exact_source_and_fresh_login_before_ui(self):
         self.command.return_value.returncode = 0
-        with patch.object(wsl, "tui") as ui:
+        with (patch.object(wsl, "tui") as ui,
+              patch.object(wsl, "account", return_value=SimpleNamespace(pw_uid=1100))):
             wsl.install("worker", self.root, SHA)
             first, second = self.command.call_args_list
-            self.assertEqual(first.args[:5], ("/usr/sbin/runuser", "--pty", "--login", "--shell", "/bin/bash"))
+            self.assertIn("--login", first.args)
             self.assertEqual(first.args[-1], "worker")
             self.assertIn("exec ./install.sh", first.args[-2])
             self.assertIn("command -v project-os-v3", second.args[-2])

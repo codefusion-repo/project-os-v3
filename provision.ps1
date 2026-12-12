@@ -54,6 +54,28 @@ function New-WslConfig($Support) {
     return ($lines -join [Environment]::NewLine) + [Environment]::NewLine
 }
 
+function Get-WslBytes([string]$Size) {
+    # Microsoft/WSL src/shared/inc/stringshared.h, ParseMemorySize.
+    # Check the UInt64 bound before shifting. Never round through Double.
+    if ($Size -cmatch '^"([^"]*)"$') { $Size = $Matches[1] }
+    if ($Size -cnotmatch '^(0|\+?0*[1-9][0-9]*)([KMGT]?)B?$') { return $null }
+    $shift = @{ '' = 0; K = 10; M = 20; G = 30; T = 40 }[$Matches[2]]
+    [uint64]$number = 0
+    if (![uint64]::TryParse($Matches[1], [ref]$number) -or
+        $number -gt ([uint64]::MaxValue -shr $shift)) { return $null }
+    return $number -shl $shift
+}
+
+function Get-KiB([string]$Size, [switch]$Memory) {
+    if (!$Size) { return '-' }
+    $bytes = Get-WslBytes $Size
+    if ($null -eq $bytes) { throw 'Tamano WSL invalido.' }
+    # WslCoreConfig treats zero RAM as automatic and clamps positive RAM to at least 256 MiB.
+    if ($Memory -and $bytes -eq 0) { return '-' }
+    if ($Memory -and $bytes -lt 256MB) { return (256MB -shr 10) }
+    return $bytes -shr 10
+}
+
 function Get-WslPlan([string]$Text, $Support, [switch]$UseNat) {
     $lines = [regex]::Split($Text, '(?<=\n)')
     $section = ''
@@ -67,6 +89,14 @@ function Get-WslPlan([string]$Text, $Support, [switch]$UseNat) {
         if ($key -notin 'memory','processors','swap','firewall','networkingMode') { continue }
         if ($values.ContainsKey($key)) { throw "Clave duplicada en .wslconfig: $key. Revisa el archivo." }
         $wanted = $value
+        if ($key -eq 'networkingMode' -and !$Support.Network) {
+            if ($value -ne 'nat') {
+                $changes += 'comentar networkingMode para usar NAT nativo'
+                $lines[$i] = '# ' + $line
+            }
+            $values[$key] = $null
+            continue
+        }
         switch ($key) {
             firewall {
                 if ($value -ne 'true') {
@@ -75,7 +105,7 @@ function Get-WslPlan([string]$Text, $Support, [switch]$UseNat) {
                 }
             }
             networkingMode {
-                if ($value -eq 'mirrored' -and ($UseNat -or -not $Support.Network) -or
+                if ($value -eq 'mirrored' -and $UseNat -or
                     $value -notin 'nat','mirrored','virtioproxy','consomme','bridged') { $wanted = 'nat' }
             }
             processors {
@@ -84,8 +114,11 @@ function Get-WslPlan([string]$Text, $Support, [switch]$UseNat) {
                 }
             }
             default {
-                if ($value -notmatch '^[1-9]\d*(MB|GB)$' -and
-                    -not ($key -eq 'swap' -and $value -match '^0(MB|GB)?$')) {
+                $bytes = Get-WslBytes $value
+                # WslCoreVm adds a page to the swap VHD. Avoid wrapping or
+                # passing a positive size to Linux as zero (disabled swap).
+                if ($null -eq $bytes -or ($key -eq 'swap' -and $bytes -gt 0 -and
+                    ($bytes -lt 1KB -or $bytes -gt ([uint64]::MaxValue - [uint64]4KB)))) {
                     $wanted = (Get-HostLimits)[$key]
                 }
             }
@@ -145,13 +178,6 @@ function Set-WslPolicy($Path, $Support, [switch]$UseNat) {
     return $plan.Values
 }
 
-function Get-KiB([string]$Size) {
-    if ($Size -match '^(\d+)GB$') { return [long]$Matches[1] * 1MB }
-    if ($Size -match '^(\d+)MB$') { return [long]$Matches[1] * 1KB }
-    if ($Size -eq '0') { return 0 }
-    return '-'
-}
-
 function Initialize-Luchtar {
     $names = (Get-WslText @('--list','--all','--quiet')) -split '\r?\n'
     if ('Luchtar' -notin $names) {
@@ -175,7 +201,7 @@ function Start-Ubuntu($Payload, $Values, $Path) {
     $prepare = 'set -eu; umask 077; d=$(mktemp -d /run/luchtar.XXXXXXXX); trap ''rm -f $d/start; rmdir $d'' EXIT; printf %s $1 | base64 -d >$d/start; shift; /bin/sh $d/start $@'
     $params = @('--distribution','Luchtar','--user','root','--cd','/','--exec',
                 '/usr/bin/env','-i','PATH=/usr/sbin:/usr/bin:/sbin:/bin','HOME=/root','/bin/sh','-c',
-                $prepare,'sh',$Payload,$mode,(Get-KiB $Values.memory),$cpu,(Get-KiB $Values.swap),$stamp)
+                $prepare,'sh',$Payload,$mode,(Get-KiB $Values.memory -Memory),$cpu,(Get-KiB $Values.swap),$stamp)
     & $script:Wsl @params
     if ($LASTEXITCODE -eq 75) {
         if ((Read-Host 'Guardar trabajo antes de terminar solo Luchtar. Continuar [s/N]') -ne 's') {

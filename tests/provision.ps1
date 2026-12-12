@@ -106,6 +106,47 @@ other=custom
     Assert-True ([IO.File]::ReadAllText($file) -ceq $original.Replace('false','true')) 'solo firewall'
     $backups = [IO.Directory]::GetFiles($dir, '*.bak')
     Assert-True ($backups.Count -eq 2 -and ($backups | Where-Object { [IO.File]::ReadAllText($_) -ceq $original })) 'respaldo'
+
+    foreach ($size in '8589934592','8589934592B','8388608K','8388608KB','8192M','8192MB','8G','8GB','"008GB"') {
+        Assert-True ((Get-KiB $size) -eq 8388608) "8 GiB en KiB: $size"
+    }
+    Assert-True ((Get-KiB '1T') -eq 1073741824 -and (Get-KiB '2TB') -eq 2147483648L) 'terabytes'
+    Assert-True ((Get-KiB '2047B') -eq 1 -and (Get-KiB '0K') -eq 0 -and (Get-KiB '0' -Memory) -eq '-') 'truncado y cero'
+    Assert-True ((Get-KiB '1MB' -Memory) -eq 262144) 'minimo efectivo de memoria'
+    Assert-True ((Get-KiB '18446744073709551615') -eq 18014398509481983L) 'limite UInt64 sin redondeo'
+    foreach ($bad in '18446744073709551616','16777216TB','-1','1.5GB','8GiB','4PB','4 MB','00') {
+        Assert-Blocked { Get-KiB $bad } 'Tamano WSL invalido'
+    }
+    # No hardware available. Preserve BOM, CRLF, foreign settings and the original units.
+    $compatible = "[wsl2]`r`nmemory=8589934592`r`nswap=2097152K # keep`r`nother=test"
+    $encoding = [Text.UTF8Encoding]::new($true)
+    [IO.File]::WriteAllText($file, $compatible, $encoding)
+    $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file))
+    $script:Answer = 'n'
+    $existing = Set-WslPolicy $file $legacy
+    Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -ceq $before) 'existente en bytes intacto'
+    $script:LinuxCode = 0
+    Start-Ubuntu 'Zml4dHVyZQ==' $existing $file
+    Assert-True ($script:Calls[-1] -match 'Zml4dHVyZQ== - 8388608 - 2097152 [0-9]+$') 'limites efectivos en KiB'
+    $unsupported = $compatible + "`r`nnetworkingMode=mirrored # keep"
+    [IO.File]::WriteAllText($file, $unsupported, $encoding)
+    $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file))
+    Assert-Blocked { Set-WslPolicy $file $legacy } 'Archivo original intacto'
+    Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -ceq $before) 'rechazo legacy'
+    $script:Answer = 's'
+    $existing = Set-WslPolicy $file $legacy
+    Assert-True (!$existing.networkingMode -and [IO.File]::ReadAllText($file) -ceq
+                 $unsupported.Replace('networkingMode=', '# networkingMode=')) 'legacy usa NAT nativo'
+    $null = Set-WslPolicy $file $legacy
+    $backups = [IO.Directory]::GetFiles($dir, '*.bak')
+    Assert-True ($backups.Count -eq 3 -and ($backups | Where-Object {
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($_)) -ceq $before
+    })) 'respaldo byte a byte y repeticion legacy'
+    Assert-Blocked { Get-WslPlan "[wsl2]`nfirewall=false" $legacy } 'firewall'
+    $script:Machine = @{TotalPhysicalMemory = 16GB; NumberOfLogicalProcessors = 8}
+    $plan = Get-WslPlan "[wsl2]`nmemory=16777216T`nswap=18446744073709551614" $Support
+    Assert-True (($plan.Changes -join ',') -ceq 'memory=8GB,swap=4GB') 'overflow de unidad o pagina de swap'
+
     $script:Calls = @()
     $script:Names = 'Otra'
     $script:Generation = 2

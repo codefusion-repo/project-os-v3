@@ -115,8 +115,6 @@ if (os.getuid() != os.geteuid() or not os.getuid()
 def choose(candidates, preferred, role):
     if preferred in candidates:
         return preferred
-    if not candidates:
-        return preferred
     if len(candidates) == 1:
         return candidates[0]
     name = input(f"Cuenta {role} ({', '.join(candidates)}): ")
@@ -128,23 +126,24 @@ def identities(default):
     users = [p for p in pwd.getpwall() if 1000 <= p.pw_uid < 65534
              and p.pw_shell not in ("/usr/sbin/nologin", "/bin/false")]
     roles = {p.pw_name: sudo_access(p.pw_name) for p in users}
-    admin = choose([n for n in roles if roles[n]], "wsladmin", "administrativa")
+    admins = [n for n in roles if roles[n]]
     normal = [n for n in roles if not roles[n]]
-    operator = choose(normal, default if default in normal else "projectos", "operativa")
-    require(admin != operator and roles.get(admin, True) and not roles.get(operator, False)
-            and admin != "projectos" and operator != "wsladmin",
-            "Identidades incompatibles. No se alteraron cuentas ni permisos.")
+    admin = choose(admins, None, "administrativa") if admins else "wsladmin"
+    operator = choose(normal, default, "operativa") if normal else "projectos"
+    require(roles.get(admin, True) and not roles.get(operator, False),
+            "Nombre de alta ocupado por otro rol. Se conservan cuentas y permisos.")
+    existing = {n: account(n) for n in (admin, operator) if n in roles}
     for name in (admin, operator):
-        if name in roles:
-            user = account(name)
-            if name == admin:
-                require(not Path(user.pw_dir).lstat().st_mode & 0o022,
-                        "Home administrativo con escritura externa. Revisa su integridad antes de continuar.")
-        else:
+        if name not in existing:
             require(not any(p.pw_name == name for p in pwd.getpwall())
                     and not os.path.lexists("/home/" + name), "Cuenta o home ya ocupado.")
-    if operator in roles:
-        operational(account(operator))
+    if admin in existing:
+        require(not Path(existing[admin].pw_dir).lstat().st_mode & 0o022,
+                "Home administrativo con escritura externa. Revisa su integridad antes de continuar.")
+    if len(existing) == 2:
+        require(existing[admin].pw_uid != existing[operator].pw_uid, "Se requieren UID distintos.")
+    if operator in existing:
+        operational(existing[operator])
     return admin, operator, roles
 
 
@@ -261,28 +260,39 @@ def restart():
 
 
 def as_operator(name, script):
-    # A new PAM login starts the user's systemd manager. Neither side shares
-    # a terminal descriptor. Even a compromised profile runs only as the user.
-    return command("/usr/sbin/runuser", "--pty", "--login", "--shell", "/bin/bash",
-                   "--command", script, name, check=False).returncode
+    # logind checks the leader's slice. Move only the runuser child out of
+    # the admin's user slice before runuser-l opens PAM. A scope execs the
+    # command synchronously, preserving the PTY boundary and proposal status.
+    uid = account(name).pw_uid
+    login = f"""
+set -eu
+test "$UID" = {uid} && test "$EUID" = {uid} && test "$HOME" = /home/{name} || exit 1
+test "$(/usr/bin/loginctl show-session self -p User --value)" = {uid}
+test "${{XDG_RUNTIME_DIR-}}" = /run/user/{uid}
+test -d "$XDG_RUNTIME_DIR" && test -O "$XDG_RUNTIME_DIR" || exit 1
+test "${{DBUS_SESSION_BUS_ADDRESS-}}" = "unix:path=$XDG_RUNTIME_DIR/bus"
+test -S "$XDG_RUNTIME_DIR/bus" && test -O "$XDG_RUNTIME_DIR/bus" || exit 1
+/usr/bin/busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.DBus.Peer Ping || exit 1
+/usr/bin/systemctl --user is-system-running --wait || exit 1
+"""
+    return command("/usr/bin/systemd-run", "--system", "--scope", "--slice=system.slice",
+                   "--quiet", "--no-ask-password", "--expand-environment=no", "--",
+                   "/usr/sbin/runuser", "--pty", "--login", "--shell", "/bin/bash",
+                   "--command", login + script, name, check=False).returncode
 
 
 def verify_session(name):
-    uid = account(name).pw_uid
-    require(as_operator(name, f"""
-set -eu
-test "$UID" = {uid} && test "$EUID" = {uid} && test "$HOME" = /home/{name} || exit 1
+    require(as_operator(name, """
 case ":$PATH:" in *:/mnt/[a-z]/*|*:/mnt/[a-z]:*) exit 1;; esac
-test -z "${{WSL_INTEROP-}}" || exit 1
+test -z "${WSL_INTEROP-}" || exit 1
 if command -v cmd.exe >/dev/null; then exit 1; fi
-/usr/bin/systemctl --user is-system-running --wait
 /usr/bin/git --version
 test -s /etc/ssl/certs/ca-certificates.crt
 d=$(/usr/bin/mktemp -d)
 trap 'rm -rf -- "$d"' EXIT
 /usr/bin/python3.12 -I -m venv "$d/env"
 "$d/env/bin/python" -I -c 'import sys,pip; assert sys.prefix != sys.base_prefix and sys.version_info[:2] == (3,12)'
-""") == 0, "Revisa HOME, PATH Windows, interop, systemd de usuario, Git y venv.")
+""") == 0, "Revisa HOME, PATH Windows, interop, logind, D-Bus y systemd de usuario, Git y venv.")
 
 
 def installed_source(data):
