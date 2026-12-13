@@ -119,6 +119,7 @@ class Providers(unittest.TestCase):
             if name == "Infisical":
                 ui.menu = Mock(return_value="browser")
             with (self.subTest(name=name), patch.object(setup, "prepare_native_gh", return_value=True),
+                  patch.object(setup, "prepare_codex", return_value=True),
                   patch.object(setup, "github_https_ready", return_value=True)):
                 setup.native_setup(name, provider, ui, root=ROOT, which=lambda _: "/usr/bin/tool",
                     run=lambda args: (0, json.dumps({"sessions": [{"principalType": "user",
@@ -587,7 +588,8 @@ class Providers(unittest.TestCase):
             self.assertTrue(paths)
             self.assertFalse(any(path.exists() for path in paths))
 
-    def test_native_auth_failure_is_reported_and_does_not_fabricate_verification(self):
+    @patch.object(setup, "prepare_codex", return_value=True)
+    def test_native_auth_failure_is_reported_and_does_not_fabricate_verification(self, prepare):
         ui = RecordingUI()
         calls = []
         def run(args):
@@ -621,6 +623,8 @@ class Providers(unittest.TestCase):
             def run(args):
                 if args == ["node", "--version"]:
                     return 0, "v24.22.3"
+                if args == ["codex", "app-server", "--print-startup-config"]:
+                    return 0, '{"configRequirements":{"requirements":null}}'
                 return 0, ""
 
             def release(tool, _, launch):
@@ -635,17 +639,61 @@ class Providers(unittest.TestCase):
                 return 0
 
             with (patch.object(setup, "install_release", side_effect=release) as install,
-                  patch.dict(os.environ, {"PATH": "/usr/bin:/bin"})):
+                  patch.object(setup.platform, "release", return_value="microsoft-standard-WSL2"),
+                  patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "LUCHTAR_CONSOLE": "1"}, clear=True)):
                 provider = setup.NATIVE["Codex"]
                 self.assertTrue(setup.native_setup("Codex", provider, ui, root=ROOT,
                                                  run=run, launch=launch, which=which))
+                config = Path(path) / ".codex/config.toml"
+                self.assertEqual(config.read_text(), 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n')
+                self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+                before = config.stat()
                 self.assertTrue(setup.native_setup("Codex", provider, ui, root=ROOT,
                                                  run=run, launch=launch, which=which))
+                self.assertEqual(config.stat().st_ino, before.st_ino)
+                self.assertEqual(config.stat().st_mtime_ns, before.st_mtime_ns)
                 install.assert_called_once()
             self.assertEqual(commands, [["npm", "install", "--global", "--prefix",
                 str(setup.provider_directory() / "npm"), "--engine-strict",
                 "--registry", "https://registry.npmjs.org", setup.NATIVE["Codex"]["package"]]])
             self.assertEqual(setup.provider_directory().stat().st_mode & 0o777, 0o700)
+
+    def test_codex_configure_preserves_custom_home_options_and_policy(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        directory = home / "native codex"
+        directory.mkdir(mode=0o700)
+        path = directory / "config.toml"
+        path.touch(mode=0o600)
+        self.enterContext(patch.dict(os.environ, {"HOME": str(home), "CODEX_HOME": str(directory),
+                                                 "LUCHTAR_CONSOLE": "1"}, clear=True))
+        self.enterContext(patch.object(setup.platform, "release", return_value="microsoft-standard-WSL2"))
+        ui = RecordingUI()
+        run = Mock(return_value=(0, '{"configRequirements":{"requirements":null}}'))
+        original = b"# keep\r\napproval_policy = 'never'\r\n[profiles.work]\r\nmodel = 'fixture'\r\n"
+        path.write_bytes(original)
+        self.assertFalse(setup.prepare_codex(RecordingUI(consent=False), run))
+        with patch.object(setup.os, "geteuid", return_value=0):
+            self.assertFalse(setup.prepare_codex(ui, run))
+        run.assert_not_called()
+        self.assertEqual(path.read_bytes(), original)
+        for restriction in ({"allowedApprovalPolicies": ["on-request"]}, {"allowedSandboxModes": ["read-only"]}):
+            run.return_value = 0, json.dumps({"configRequirements": {"requirements": restriction}})
+            self.assertFalse(setup.prepare_codex(ui, run))
+            self.assertEqual(path.read_bytes(), original)
+        run.return_value = 0, '{"configRequirements":{"requirements":null}}'
+        self.assertTrue(setup.prepare_codex(ui, run))
+        self.assertEqual(path.read_bytes(), b'sandbox_mode = "danger-full-access"\n' + original)
+        self.assertFalse((home / ".codex").exists())
+        for invalid in (b"approval_policy='on-request'", b"sandbox_mode='read-only'", b"[private-value",
+                        b'default_permissions=":workspace"'):
+            path.write_bytes(invalid)
+            self.assertFalse(setup.prepare_codex(ui, run))
+            self.assertEqual(path.read_bytes(), invalid)
+        self.assertNotIn("private-value", str(ui.shown))
+        saved = path.rename(directory / "preserved")
+        path.symlink_to(saved)
+        self.assertFalse(setup.prepare_codex(ui, run))
+        self.assertTrue(path.is_symlink())
 
     def test_native_node_in_user_service_path_installs_to_existing_managed_prefix(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1099,7 +1147,8 @@ class ProductionAdministration(unittest.TestCase):
             self.assertIn(guide, "\n".join(lines))
         query.assert_not_called()
 
-    def test_catalog_and_native_sessions(self):
+    @patch.object(setup, "prepare_codex", return_value=True)
+    def test_catalog_and_native_sessions(self, prepare):
         self.assertEqual(set(setup.INTEGRATIONS), {"Git y GitHub", "Codex", "Local Bridge",
             "Infisical", "Resend", "Google Drive", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase",
             "AWS CLI v2", "OCI CLI", "Google Cloud CLI", "ADB"})

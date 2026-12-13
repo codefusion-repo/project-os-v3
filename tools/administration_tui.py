@@ -362,8 +362,16 @@ class Administration:
         return rc == 0
 
     def run(self):
+        # UX only. A forged flag cannot start a Windows process or grant APT.
+        if os.environ.get("LUCHTAR_CONSOLE") != "1" and Path("/usr/local/sbin/luchtar").is_file():
+            print("Ejecuta luchtar en PowerShell desde Windows. Esta entrada se reserva para comandos operativos.",
+                  file=sys.stderr)
+            return 2
         self.providers.use_service_environment()
         self.providers.activate_native_paths(self.root)
+        resume = os.environ.pop("LUCHTAR_RETURN", "")
+        if resume in {"Git y GitHub", "ADB", "AWS CLI v2"}:
+            self.native(resume)
         actions = {"projects": self.projects, "integrations": self.integrations,
                    "diagnostics": self.diagnostics, "jobs": self.monitor, "update": self.update}
         focus = None
@@ -375,7 +383,7 @@ class Administration:
                 ("diagnostics", "Entorno y diagnóstico — Comprobar herramientas, seguridad y servicios"),
                 ("jobs", "Job Monitor — Consultar ejecuciones y resultados"),
                 ("update", "Actualización — Consultar e instalar versiones verificadas"),
-                ("exit", "Salir — Cerrar la interfaz sin detener el servicio")],
+                ("exit", "Salir — Cerrar la interfaz. Revisa antes los Jobs activos")],
                 descriptions=self.bridge_summary(status), focus=focus)
             if choice in (None, "exit"):
                 return 0
@@ -530,6 +538,9 @@ class Administration:
             installed = self.providers.native_detect(provider)
             options = [("configure", "Configurar — Preparar herramienta y reutilizar sesión"),
                        ("repair", "Reconectar — Volver a autenticar la cuenta")]
+            if (github and installed == "Instalado" and os.environ.get("LUCHTAR_CONSOLE") == "1"
+                    and not shutil.which("gh", path="/usr/bin:/bin")):
+                options.append(("system-gh", "Instalar gh de sistema — Habilitar mantenimiento de Bridge"))
             if github and shutil.which("git"):
                 options.append(("author", "Editar autor Git — Cambiar identidad de los commits"))
             if name == "Netlify" and self.providers.netlify_reference_path().is_file():
@@ -554,6 +565,8 @@ class Administration:
                                                        edit=choice == "repair") and github:
                             self.providers.native_setup("Git", self.providers.NATIVE["Git"], self.ui,
                                                         root=cwd)
+                    elif choice == "system-gh" and github:
+                        self.providers.install_apt_packages("gh para mantenimiento", ("gh",), self.ui)
                     elif choice == "pat":
                         self.netlify_pat()
                     elif choice == "author":

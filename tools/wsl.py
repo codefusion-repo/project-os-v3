@@ -1,0 +1,425 @@
+#!/usr/bin/python3.12 -ISB
+"""Ubuntu WSL2 preparation and protected dispatch for the Windows entry."""
+import configparser
+import grp
+import hashlib
+import os
+from pathlib import Path
+import pwd
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import time
+
+CONSOLE = Path("/usr/local/sbin/luchtar")
+CONF = Path("/etc/wsl.conf")
+SYSTEM = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LC_ALL": "C.UTF-8",
+          "TERM": "xterm-256color"}
+# No command or configuration from the user installation runs as root.
+PACKAGES = {("git",), ("gh",), ("adb",), ("unzip",), ("gpg",), ("unzip", "gpg")}
+BASE = ("git", "python3.12", "python3.12-venv", "ca-certificates")
+RESTART = 75
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def trusted(path, *, missing=False):
+    for parent in reversed(path.parents):
+        info = parent.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                "Directorio de sistema inseguro. Se conserva.")
+    if not missing or os.path.lexists(path):
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                and not info.st_mode & 0o022, "Archivo de sistema ajeno o inseguro. Se conserva.")
+        return info
+
+
+def command(*argv, capture=False, check=True, detached=False):
+    return subprocess.run(argv, cwd="/", env=SYSTEM, check=check, text=True,
+                          stdin=subprocess.DEVNULL if capture or detached else None, capture_output=capture,
+                          start_new_session=capture or detached)
+
+
+def console():
+    require(os.getuid() == os.geteuid() == 0 and all(os.isatty(fd) for fd in range(3)),
+            "Inicia la preparación desde Windows.")
+    os.chdir("/")
+    os.environ.clear()
+    os.environ.update(SYSTEM)
+    os.umask(0o022)
+
+
+def sudo_access(name):
+    result = command("/usr/bin/sudo", "-n", "-l", "-U", name, capture=True, check=False)
+    listing = result.stdout + result.stderr
+    if result.returncode == 1 and re.search(rf"User {re.escape(name)} is not allowed to run sudo on ", listing):
+        return False
+    require(result.returncode == 0, f"Política sudo indeterminada para {name}.")
+    return True  # Any grant disqualifies the account, including partial and passwordless rules.
+
+
+def account(name):
+    require(re.fullmatch(r"[a-z_][a-z0-9_-]*", name), "Nombre de cuenta incompatible.")
+    entry = pwd.getpwnam(name)
+    require(1000 <= entry.pw_uid < 65534 and entry.pw_dir == "/home/" + name
+            and entry.pw_shell == "/bin/bash", "Se requiere una cuenta humana con Bash y home propio.")
+    home = Path(entry.pw_dir)
+    info = home.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == entry.pw_uid
+            and home.resolve(strict=True) == home, "Home ajeno o enlazado. Se conserva.")
+    parent = home.parent.lstat()
+    require(parent.st_uid == 0 and not parent.st_mode & 0o022, "Directorio de homes inseguro.")
+    return entry
+
+
+def operational(entry):
+    name = entry.pw_name
+    require(all(os.fstat(fd).st_uid != entry.pw_uid for fd in range(3)),
+            "Terminal operativa incompatible. Repite desde Windows.")
+    require(sum(p.pw_uid == entry.pw_uid for p in pwd.getpwall()) == 1, "UID compartido.")
+    require(stat.S_IMODE(Path(entry.pw_dir).lstat().st_mode) == 0o700,
+            "Se requiere home privado (0700). Se mantienen los permisos existentes.")
+    groups = {grp.getgrgid(g).gr_name for g in os.getgrouplist(name, entry.pw_gid)}
+    require(not sudo_access(name) and not groups.intersection({
+        "root", "sudo", "admin", "adm", "wheel", "docker", "lxd", "incus", "incus-admin",
+        "libvirt", "disk", "shadow", "podman", "systemd-journal", "kvm", "tty", "input"}),
+        "La cuenta operativa tiene privilegios incompatibles. Se conservan sus permisos.")
+    # Inspect effective access (including ACLs) after dropping all identities.
+    check = command("/usr/bin/setpriv", "--reuid", name, "--regid", str(entry.pw_gid), "--init-groups",
+                    "--no-new-privs", "/usr/bin/python3.12", "-ISB", "-c", """
+import os, pwd, sys
+from pathlib import Path
+sockets = ('docker.sock', 'podman/podman.sock', 'containerd/containerd.sock',
+           'libvirt/libvirt-sock', 'lxd/unix.socket', 'incus/unix.socket', 'systemd/private')
+paths = ['/run/' + name for name in sockets] + [
+    '/var/snap/lxd/common/lxd/unix.socket', '/etc', '/etc/sudoers', '/etc/sudoers.d',
+    '/etc/wsl.conf', '/etc/apt', '/usr/bin', '/usr/local/sbin', '/usr/local/sbin/luchtar']
+paths.extend(p.pw_dir for p in pwd.getpwall() if p.pw_uid != os.getuid()
+             and (p.pw_uid == 0 or 1000 <= p.pw_uid < 65534) and p.pw_dir.startswith('/'))
+status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
+if (os.getuid() != os.geteuid() or not os.getuid()
+        or any(int(status[key], 16) for key in ('CapEff', 'CapPrm', 'CapAmb'))
+        or any(os.access(p, os.W_OK) for p in paths)):
+    sys.exit(1)
+""", capture=True, check=False)
+    require(check.returncode == 0, "Acceso privilegiado o indeterminado. Revisa grupos, ACL y sockets.")
+
+
+def operator(default, fresh):
+    users = pwd.getpwall()
+    candidates = []
+    for user in users:
+        if not 1000 <= user.pw_uid < 65534:
+            continue
+        require(not fresh, "Alta inesperada durante la inicialización. Revisa Ubuntu desde Windows.")
+        if user.pw_shell != "/bin/bash":
+            continue
+        try:
+            entry = account(user.pw_name)
+            operational(entry)
+        except (SystemExit, KeyError, FileNotFoundError) as error:
+            print(f"Se conserva {user.pw_name} sin usarla: {error}")
+            continue
+        candidates.append(user.pw_name)
+    if not candidates:
+        require(not any(p.pw_name == "projectos" for p in users) and not os.path.lexists("/home/projectos"),
+                "Cuenta o home projectos ocupado. Se conservan las cuentas y permisos.")
+        return "projectos", True
+    if default in candidates:
+        return default, False
+    if len(candidates) == 1:
+        return candidates[0], False
+    name = input(f"Cuenta operativa ({', '.join(candidates)}): ")
+    require(name in candidates, "Selección de identidad cancelada.")
+    return name, False
+
+
+def prepare_operator(name, create, fresh):
+    if create:
+        command("/usr/sbin/adduser", "--disabled-password", "--gecos", "", name)
+    user = account(name)
+    if create:
+        os.chmod(user.pw_dir, 0o700, follow_symlinks=False)
+    require(not fresh or user.pw_uid == 1000, "UID inicial inesperado. Revisa OOBE desde Windows.")
+    operational(user)
+
+
+def config(text):
+    parsed = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=("#", ";"))
+    try:
+        parsed.read_string(text)
+    except configparser.Error:
+        raise ValueError("Revisa la sintaxis de /etc/wsl.conf.") from None
+    require(not parsed.defaults() and len({s.lower() for s in parsed}) == len(parsed),
+            "Secciones ambiguas en /etc/wsl.conf. Se conserva.")
+    return {s.lower(): parsed[s] for s in parsed.sections()}
+
+
+def configured(text, operator):
+    # Preserve foreign sections, comments, key spelling and compatible values.
+    settings = {"boot": {"systemd": "true"}, "automount": {"enabled": "false"},
+                "interop": {"enabled": "false", "appendWindowsPath": "false"},
+                "user": {"default": operator}}
+    sections = config(text)
+    lines = text.splitlines(keepends=True)
+    for section, keys in settings.items():
+        for key, value in keys.items():
+            current = sections.get(section, {}).get(key.lower())
+            if current == value or section != "user" and current and current.lower() == value:
+                continue
+            inside = False
+            for i, line in enumerate(lines):
+                header = re.match(r"^\s*\[([^]]+)\]", line)
+                if header:
+                    if inside:
+                        break
+                    inside = header[1].lower() == section
+                elif inside and (match := re.match(rf"^(\s*{key}\s*=\s*)[^#;\r\n]*?(\s*(?:[#;].*)?\s*)\Z", line, re.I)):
+                    lines[i] = match[1] + value + match[2]
+                    break
+            else:
+                i = len(lines)
+            if current is None:
+                if i and not lines[i - 1].endswith("\n"):
+                    lines[i - 1] += "\n"
+                lines.insert(i, ("" if inside else f"[{section}]\n") + f"{key}={value}\n")
+    result = "".join(lines)
+    actual = config(result)
+    require(all(actual[s][k].lower() == v for s in settings for k, v in settings[s].items()),
+            "No se pudo modificar wsl.conf sin ambigüedad.")
+    return result
+
+
+def apt(packages):
+    if not packages:
+        return
+    command("/usr/bin/apt-get", "update", detached=True)
+    command("/usr/bin/apt-get", "install", "--no-install-recommends", "--no-remove",
+            "--no-upgrade", "-y", *packages, detached=True)
+
+
+def base_missing():
+    return tuple(p for p in BASE if command("/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status}", p,
+                                           capture=True, check=False).stdout != "installed")
+
+
+def effective(since, expected, *, quiet=False):
+    # PID 1 may have restarted long after the shared WSL VM booted.
+    start = int(Path("/proc/1/stat").read_text().rsplit(")", 1)[1].split()[19])
+    boot = time.time() - float(Path("/proc/uptime").read_text().split()[0])
+    mounts = [line.split(" - ", 1) for line in Path("/proc/self/mountinfo").read_text().splitlines()]
+    shared = any(right.split()[0] in {"9p", "drvfs", "virtiofs"} and left.split()[4] != "/usr/lib/wsl/drivers"
+                 for left, right in mounts)
+    interop = any(p.read_text().startswith("enabled")
+                  for p in Path("/proc/sys/fs/binfmt_misc").glob("WSLInterop*"))
+    if (Path("/proc/1/comm").read_text().strip() != "systemd" or shared or interop
+            or since > boot + start / os.sysconf("SC_CLK_TCK") + 1):
+        restart()
+    memory = int(re.search(r"^MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)[1])
+    swap = int(re.search(r"^SwapTotal:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)[1])
+    processors = len(os.sched_getaffinity(0))
+    if not quiet:
+        print(f"Recursos efectivos: {memory} KiB de RAM, {processors} CPU, {swap} KiB de swap.")
+    require(memory > 0 and processors > 0 and any(p.name != "lo" for p in Path("/sys/class/net").iterdir()),
+            "Revisa los recursos y la red de WSL desde Windows.")
+    if expected:
+        mode, ram, cpu, disk, stamp = (v if v != "-" else "" for v in expected)
+        require(int(stamp) <= boot + 1, "Cambio global pendiente. Guarda el trabajo y reinicia la VM WSL.")
+        if mode:
+            observed = command("/usr/bin/wslinfo", "--networking-mode", capture=True).stdout.strip().lower()
+            require(mode == observed, f"Red efectiva {observed}. Revisa .wslconfig y reinicia WSL.")
+        # Linux reserves part of guest RAM and swap for its own metadata.
+        require((not cpu or processors == int(cpu))
+                and (not ram or int(ram) * 0.8 <= memory <= int(ram))
+                and (not disk or int(disk) * 0.98 <= swap <= int(disk)),
+                "Recursos distintos de .wslconfig. Revisa los límites y reinicia WSL cuando sea seguro.")
+
+
+def restart():
+    print("Revisa montajes e interop. Guarda el trabajo y termina solo esta distribución desde Windows "
+          "con wsl --terminate <nombre>. Vuelve a abrirla y repite la entrada.")
+    raise SystemExit(RESTART)
+
+
+# Move only the runuser child out of the admin's user slice before
+# runuser-l opens PAM. The scope execs runuser and preserves its status.
+RUNUSER = ("/usr/bin/systemd-run", "--system", "--scope", "--slice=system.slice",
+           "--quiet", "--no-ask-password", "--expand-environment=no", "--", "/usr/sbin/runuser")
+
+
+def login_checks(name, *, native=False):
+    uid = account(name).pw_uid
+    # WSL starts a separate /bin/login per UID. Its --exec process need not
+    # belong to that session. runuser-l, in contrast, must register itself.
+    registered = f'test "$(/usr/bin/loginctl show-session self -p User --value)" = {uid}'
+    if native:
+        registered = f"""
+registered=0
+for session in $(/usr/bin/loginctl show-user {uid} -p Sessions --value); do
+    if test "$(/usr/bin/loginctl show-session "$session" -p Service --value)" = login; then
+        registered=1
+        break
+    fi
+done
+test "$registered" = 1
+"""
+    return f"""
+set -eu
+test "$UID" = {uid} && test "$EUID" = {uid} && test "$HOME" = /home/{name} || exit 1
+{registered}
+XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR-}}"
+XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR%/}}"
+test "$XDG_RUNTIME_DIR" = /run/user/{uid}
+test -d "$XDG_RUNTIME_DIR" && test -O "$XDG_RUNTIME_DIR" || exit 1
+test "${{DBUS_SESSION_BUS_ADDRESS-}}" = "unix:path=$XDG_RUNTIME_DIR/bus"
+test -S "$XDG_RUNTIME_DIR/bus" && test -O "$XDG_RUNTIME_DIR/bus" || exit 1
+/usr/bin/busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.DBus.Peer Ping || exit 1
+/usr/bin/systemctl --user is-system-running --wait >/dev/null || exit 1
+"""
+
+
+def as_operator(name, script):
+    return command(*RUNUSER, "--pty", "--login", "--shell", "/bin/bash",
+                   "--command", login_checks(name) + script, name, check=False).returncode
+
+
+def verify_session(name):
+    require(as_operator(name, """
+case ":$PATH:" in *:/mnt/[a-z]/*|*:/mnt/[a-z]:*) exit 1;; esac
+test -z "${WSL_INTEROP-}" || exit 1
+if command -v cmd.exe >/dev/null; then exit 1; fi
+/usr/bin/git --version
+test -s /etc/ssl/certs/ca-certificates.crt
+d=$(/usr/bin/mktemp -d)
+trap 'rm -rf -- "$d"' EXIT
+/usr/bin/python3.12 -I -m venv "$d/env"
+"$d/env/bin/python" -I -c 'import sys,pip; assert sys.prefix != sys.base_prefix and sys.version_info[:2] == (3,12)'
+""") == 0, "Revisa HOME, PATH Windows, interop, logind, D-Bus y systemd de usuario, Git y venv.")
+
+
+def installed_source(data, name):
+    # Bind the protected entry to the prepared account. The operator need not
+    # read a private /etc/wsl.conf and cannot select a different role.
+    digest = hashlib.sha256(name.encode() + b"\0" + data).hexdigest().encode()
+    return data + b"\n# Luchtar SHA256 " + digest + b"\n"
+
+
+def entry_bytes(name):
+    info = trusted(CONSOLE, missing=True)
+    if info:
+        data = CONSOLE.read_bytes()
+        require(stat.S_IMODE(info.st_mode) == 0o755 and
+                installed_source(data.rpartition(b"\n# Luchtar SHA256 ")[0], name) == data,
+                "La entrada es ajena, cambió la cuenta o hay daños. Revisa la preparación.")
+        return data
+
+
+def install(name, source, sha):
+    require(re.fullmatch("[0-9a-f]{40}", sha), "SHA inválido.")
+    require(as_operator(name, "cd " + shlex.quote(str(source)) + " && exec ./install.sh") == 0,
+            "Instalación pendiente. Consulta el diagnóstico del instalador y repite la entrada.")
+    require(as_operator(name, f"""
+set -eu
+test "$(command -v project-os-v3)" = "$HOME/.local/bin/project-os-v3"
+test "$(/usr/bin/git -C "$HOME/.local/share/luchtar" rev-parse refs/project-os/installed-v1)" = {sha}
+""") == 0, "Launcher o revisión pendiente. Revisa el perfil y el estado de mantenimiento.")
+
+
+def provision(source, sha, atomic_file, expected):
+    console()
+    info = trusted(CONF, missing=True)
+    old = CONF.read_bytes().decode() if info else ""
+    *limits, initial = expected
+    fresh = initial == "new"
+    name, create = operator(config(old).get("user", {}).get("default"), fresh)
+    new = configured(old, name)
+    if info and new != old:
+        # atomic_file creates a new inode in /etc and copies only the mode.
+        parent = CONF.parent.stat()
+        gid = parent.st_gid if parent.st_mode & stat.S_ISGID else os.getegid()
+        require(info.st_gid == gid and "system.posix_acl_access" not in os.listxattr(CONF)
+                and "system.posix_acl_default" not in os.listxattr(CONF.parent),
+                "No se puede conservar el grupo o la ACL de /etc/wsl.conf. Se conserva el archivo.")
+    packages = base_missing()
+    entry = installed_source((source / "wsl.py").read_bytes(), name)
+    publish = entry != entry_bytes(name)
+    print("Crear" if create else "Reutilizar", f"cuenta operativa sin sudo: {name} (home privado).")
+    if new != old:
+        print(f"/etc/wsl.conf: systemd activo, sin automount, interop ni PATH Windows. Usuario {name}.")
+    if packages:
+        print("APT de Ubuntu y dependencias necesarias:", *packages)
+    if publish:
+        print("Publicar la entrada local protegida", CONSOLE)
+    if new != old or publish or packages or create:
+        require(input("¿Aplicar estos cambios en Ubuntu? [s/N] ") == "s", "Preparación cancelada.")
+    prepare_operator(name, create, fresh)
+    apt(packages)
+    require(not base_missing(), "Faltan paquetes base. Revisa APT.")
+    if new != old:
+        atomic_file(CONF, new.encode(), mode=info.st_mode & 0o777 if info else 0o644, replace=True)
+        restart()
+    require(initial == str(account(name).pw_uid), "Usuario predeterminado distinto del operativo. Revisa WSL.")
+    effective(CONF.stat().st_mtime, limits)
+    verify_session(name)
+    if publish:
+        atomic_file(CONSOLE, entry, mode=0o755, replace=True)
+    require(entry_bytes(name) == entry, "No se confirmó la entrada administrativa.")
+    install(name, source, sha)
+
+
+def dispatch(name, action, args):
+    user = account(name)
+    if action == "apt":
+        require(os.getuid() == os.geteuid() == 0 and tuple(args) in PACKAGES
+                and not os.isatty(0), "Solicitud de paquetes inválida.")
+        os.chdir("/")
+        os.environ.clear()
+        os.environ.update(SYSTEM)
+        os.umask(0o022)
+        operational(user)
+        effective(CONF.stat().st_mtime, [])
+        apt(tuple(p for p in args if not os.access("/usr/bin/" + p, os.X_OK)))
+        require(all(os.access("/usr/bin/" + p, os.X_OK) for p in args),
+                "No se confirmó la instalación de los paquetes.")
+        return
+
+    require(os.getuid() == os.geteuid() == user.pw_uid and not os.environ.get("WSL_INTEROP"),
+            "Revisa el usuario predeterminado y el aislamiento de Ubuntu.")
+    require(not re.search(r"(?:^|:)/mnt/[a-z](?:/|:|$)", os.environ.get("PATH", "")),
+            "Se detectó PATH de Windows.")
+    checks = login_checks(name, native=True)
+    if action == "session" and not args:
+        # An open wsl.exe keeps the distro alive while the GUI awaits consent.
+        effective(CONF.stat().st_mtime, [], quiet=True)
+        checks += "printf .; read -r _ || :"
+    else:
+        require(action == "open" and len(args) == 1 and all(os.isatty(fd) for fd in range(3)),
+                "Abre Luchtar desde Windows.")
+        if not os.access("/usr/bin/git", os.X_OK):
+            raise SystemExit(41)
+        os.environ["LUCHTAR_CONSOLE"] = "1"
+        os.environ["LUCHTAR_RETURN"] = args[0]
+        checks += 'exec "$HOME/.local/bin/project-os-v3"'
+    os.execl("/bin/bash", "bash", "--noprofile", "--norc", "-p", "-c", checks)
+
+
+def main():
+    trusted(CONF)
+    name = (config(CONF.read_text())["user"]["default"] if os.getuid() == 0
+            else pwd.getpwuid(os.getuid()).pw_name)
+    require(len(sys.argv) >= 2 and Path(__file__) == CONSOLE and entry_bytes(name),
+            "Usa la entrada instalada de Luchtar.")
+    dispatch(name, sys.argv[1], sys.argv[2:])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError, EOFError, KeyboardInterrupt):
+        raise SystemExit("Revisa los requisitos y vuelve a abrir Luchtar.") from None

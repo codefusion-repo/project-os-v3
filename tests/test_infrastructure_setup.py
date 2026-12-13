@@ -75,53 +75,32 @@ class InfrastructureSetup(unittest.TestCase):
         (target / setup.INSTALL_MARKER).touch(mode=0o600)
         sentinel = target / "partial-fixture"
         sentinel.touch()
-        for missing, scenario, expected in (
-            ((), "present", True),
-            (("unzip",), "installed", True),
-            (("gpg",), "installed", True),
-            (("unzip", "gpg"), "installed", True),
-            (("gpg",), "cancel", None),
-            (("gpg",), "no sudo", False),
-            (("gpg",), "no apt", False),
-            (("gpg",), "apt failure", False),
-            (("gpg",), "unsupported", False),
-            (("gpg",), "still missing", False),
-        ):
-            with self.subTest(missing=missing, scenario=scenario):
-                available = {"sudo", "apt-get", "unzip", "gpg"} - set(missing)
-                if scenario in {"no sudo", "no apt"}:
-                    available.remove("sudo" if scenario == "no sudo" else "apt-get")
-                self.ui.confirm.reset_mock()
-                self.ui.confirm.side_effect = [True, scenario != "cancel"]
-
-                def apt(command):
-                    self.assertTrue(sentinel.exists())
-                    self.assertEqual(command, ["sudo", "apt-get", "install", *missing])
-                    if scenario == "installed":
-                        available.update(missing)
-                    return 1 if scenario == "apt failure" else 0
-
-                with (patch.object(shutil, "which", side_effect=lambda binary: binary if binary in available else None),
-                      patch.object(setup, "ubuntu", return_value=scenario != "unsupported"),
-                      patch.object(setup, "execute", side_effect=apt) as launch,
-                      patch.object(setup, "download", side_effect=OSError("fixture stops before download")) as download,
-                      patch.object(setup.subprocess, "run") as installer):
-                    if expected is True:
-                        self.assertFalse(setup.install_cloud("aws", "AWS CLI v2", self.ui))
-                        self.assertIn("Descarga del instalador AWS", str(self.ui.show.call_args))
-                        download.assert_called_once()
-                        self.assertFalse(target.exists())
-                        target.mkdir(mode=0o700)
-                        (target / setup.INSTALL_MARKER).touch(mode=0o600)
-                        sentinel.touch()
-                    else:
-                        self.assertIs(setup.install_cloud("aws", "AWS CLI v2", self.ui), expected)
-                        download.assert_not_called()
-                        self.assertTrue(sentinel.exists())
-                    installer.assert_not_called()
-                self.assertEqual(launch.call_count, int(scenario in {"installed", "apt failure", "still missing"}))
-                if launch.called or scenario == "cancel":
-                    self.assertIn("sudo se usa solo para estos paquetes", self.ui.confirm.call_args.args[1][1])
+        for missing, request in ((("unzip",), 44), (("gpg",), 45), (("unzip", "gpg"), 46)):
+            with (self.subTest(missing=missing),
+                  patch.dict(os.environ, {"LUCHTAR_CONSOLE": "1"}),
+                  patch.object(setup, "ubuntu", return_value=True),
+                  patch.object(shutil, "which", side_effect=lambda tool: None if tool in missing else tool),
+                  patch.object(setup, "execute") as launch, patch.object(setup, "download") as download):
+                self.ui.confirm.side_effect = [True, False, True, True]
+                self.assertIsNone(setup.install_cloud("aws", "AWS CLI v2", self.ui))
+                with self.assertRaises(SystemExit) as exit:
+                    setup.install_cloud("aws", "AWS CLI v2", self.ui)
+                self.assertEqual(exit.exception.code, request)
+                self.assertTrue(sentinel.exists())
+                launch.assert_not_called()
+                download.assert_not_called()
+                # Re-entry after APT (or failure) acquires the same lock and checks PATH again.
+                self.ui.confirm.side_effect = None
+                with patch.dict(os.environ, {"LUCHTAR_CONSOLE": ""}):
+                    self.assertFalse(setup.install_cloud("aws", "AWS CLI v2", self.ui))
+                self.assertTrue(sentinel.exists())
+                download.assert_not_called()
+        with (patch.object(shutil, "which", side_effect=lambda tool: "/usr/bin/" + tool),
+              patch.object(setup, "download", side_effect=OSError("fixture")) as download):
+            self.assertFalse(setup.install_cloud("aws", "AWS CLI v2", self.ui))
+            self.assertIn("Descarga del instalador AWS", str(self.ui.show.call_args))
+            download.assert_called_once()
+            self.assertFalse(target.exists())
 
     def test_aws_tui_reuses_compatible_cli_and_offers_install_for_v1_or_retry(self):
         admin = tui.Administration(selector, setup, ui=self.ui)

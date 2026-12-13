@@ -77,6 +77,10 @@ class Installer(unittest.TestCase):
             else:
                 shutil.copy2(source, target)
         shutil.copy2(ROOT / ".gitignore", self.staging / ".gitignore")
+        # Stop at the verified selector instead of interacting with a live menu.
+        selector = self.staging / "tools/select.py"
+        selector.write_text(selector.read_text().replace("    sys.exit(main())",
+            '    if os.environ.get("LUCHTAR_CONSOLE") == "1": print("fixture TUI")\n    else: sys.exit(main())'))
         self.evidence = self.home / "ci-evidence"
         self.set_evidence()
         ui = self.staging / PACKAGE / "distribution_ui.py"
@@ -175,12 +179,13 @@ def canonical_json(endpoint):
     def set_evidence(self, **changes):
         self.evidence.write_text(json.dumps(changes))
 
-    def install(self, *args, reply="s", cwd=None):
-        command = ["./install.sh", *args]
+    def install(self, *args, reply="s", cwd=None, menu=None):
+        command = [self.launcher] if menu else ["./install.sh", *args]
+        env = dict(self.env, LUCHTAR_CONSOLE="1", LUCHTAR_RETURN=menu) if menu else self.env
         master, slave = pty.openpty()
         try:
             os.write(master, (reply + "\n").encode())
-            return subprocess.run(command, cwd=cwd or self.clone, env=self.env, stdin=slave,
+            return subprocess.run(command, cwd=cwd or self.clone, env=env, stdin=slave,
                                   text=True, capture_output=True, timeout=60)
         finally:
             os.close(slave)
@@ -657,6 +662,28 @@ service.prepare_ui(current, target)
         self.assertTrue((base / ".project-os-v3").is_file())
         self.assertTrue((base / "bin/python").is_symlink())
 
+    def test_repair_ui_without_instance_does_not_update_partial_bridge(self):
+        self.bootstrap_ui()
+        runtime = self.kit / "local-bridge/.venv"
+        runtime.mkdir(mode=0o700)
+        sentinel = runtime / "fixture"
+        sentinel.write_bytes(b"preserved")
+        installed, = (self.kit / ".venv").glob("*/lib/python*/site-packages/prompt_toolkit")
+        shutil.rmtree(installed)
+        self.next_main()
+        self.set_evidence(offline=True)
+        refs = self.git(self.kit, "show-ref")
+        declined = self.install(menu="repair", reply="n")
+        self.assertNotIn("fixture TUI", declined.stdout)
+        self.assertFalse(installed.exists())
+        result = self.install(menu="repair")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Entorno UI reparado", result.stdout)
+        self.assertIn("fixture TUI", result.stdout)
+        self.assertEqual(self.git(self.kit, "show-ref"), refs)
+        self.assertEqual(sentinel.read_bytes(), b"preserved")
+        self.assertFalse((self.home / ".project-os-bridge").exists())
+
     def test_same_lock_import_failure_blocks_noop_and_update_until_repaired(self):
         self.bootstrap_ui()
         env, = (path for path in (self.kit / ".venv").iterdir() if path.is_dir())
@@ -747,17 +774,13 @@ service.prepare_ui(current, target)
         self.assertFalse(sentinel.exists())
         self.assertFalse(self.kit.exists())
 
-    def test_preserves_legacy_installation_with_packed_receipt(self):
+    def test_clean_install_ignores_unrelated_clone_with_packed_receipt(self):
         self.git(self.clone, "update-ref", "refs/project-os/installed-v1", self.sha)
         self.git(self.clone, "pack-refs", "--all")
         packed = self.clone / ".git/packed-refs"
         before = packed.read_bytes()
-        result = self.install()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("distribución prototipo", result.stderr)
+        self.bootstrap_ui()
         self.assertEqual(packed.read_bytes(), before)
-        self.assertFalse(self.kit.exists())
-        self.assertFalse(self.launcher.exists())
 
     def test_rejects_symlink_and_writable_distribution_parents(self):
         local = self.home / ".local"
@@ -863,8 +886,9 @@ service.prepare_ui(current, target)
         self.assertNotEqual(blocked.returncode, 0)
         self.assertEqual(blocked.stdout, "")
         ref_lock.unlink()
-        result = self.install()
+        result = self.install(menu="home")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("fixture TUI", result.stdout)
         self.check_prompt(target)
         self.check_prompt(self.sha)
 
@@ -938,21 +962,23 @@ service.prepare_ui(current, target)
         refs = self.git(self.kit, "show-ref")
 
         self.set_evidence(expired=True)
-        declined = self.install(reply="n")
+        declined = self.install(reply="n", menu="home")
         self.assertEqual(declined.returncode, 0, declined.stderr)
         self.assertIn("vencido", declined.stdout)
         self.assertIn("Retirar actualización interrumpida", declined.stdout)
         self.assertEqual(self.git(self.kit, "show-ref"), refs)
         self.assertEqual(pending.read_bytes(), journal)
         self.set_evidence(offline=True)
-        offline = self.install(reply="n")
+        offline = self.install(reply="n", menu="home")
         self.assertEqual(offline.returncode, 0, offline.stderr)
         self.assertIn("Retirar actualización interrumpida", offline.stdout)
+        self.assertNotIn("fixture TUI", offline.stdout)
+        self.assertEqual(pending.read_bytes(), journal)
         self.set_evidence(expired=True)
 
         main_lock = self.kit / ".git/refs/heads/main.lock"
         main_lock.touch()
-        interrupted = self.install()
+        interrupted = self.install(menu="home")
         self.assertEqual(interrupted.returncode, 1, interrupted.stderr)
         self.assertEqual(self.git(self.kit, "show-ref"), refs)
         self.assertEqual(pending.read_bytes(), journal)
@@ -975,7 +1001,8 @@ service.prepare_ui(current, target)
             else:
                 path.unlink()
 
-        recovered = self.install()
+        recovered = self.install(menu="home")
+        self.assertIn("fixture TUI", recovered.stdout)
         self.assertEqual(recovered.returncode, 0, recovered.stderr)
         self.assertIn("Publicación previa restaurada", recovered.stdout)
         for ref in ("HEAD", "refs/project-os/installed-v1", "refs/project-os/integrated-main-v1"):
@@ -1219,7 +1246,10 @@ service.prepare_ui(current, target)
         self.assertEqual(self.git(self.kit, "show-ref"), refs)
         pending.write_bytes(journal)
         self.next_main()
-        result = self.install()
+        self.set_evidence(offline=True)
+        result = self.install(menu="home")
+        self.assertIn("Publicación de la distribución confirmada", result.stdout)
+        self.assertIn("fixture TUI", result.stdout)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(pending.exists())
         self.assertEqual(self.launcher.stat().st_mode & 0o777, 0o700)

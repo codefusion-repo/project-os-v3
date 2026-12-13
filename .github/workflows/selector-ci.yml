@@ -15,6 +15,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Test Windows provisioning with WSL and hardware doubles
+        shell: pwsh
+        run: ./tests/provision.ps1
       - name: Test selector with required terminal dependency
         run: |
           python3 -m venv /tmp/project-os-ci-venv

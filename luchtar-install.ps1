@@ -1,0 +1,509 @@
+# Windows PowerShell 5.1 or PowerShell 7. No Git or Linux interop required.
+[CmdletBinding()]
+param([Parameter(Position=0)][string]$Distribution, [switch]$Reparar)
+$script:Repo = 'https://api.github.com/repos/codefusion-repo/project-os-v3'
+$ErrorActionPreference = 'Stop'
+
+function Get-WslText([string[]]$Arguments) {
+    $encoding, $utf8 = [Console]::OutputEncoding, $env:WSL_UTF8
+    try {
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $env:WSL_UTF8 = '1'
+        $output = & $script:Wsl @Arguments
+    } finally {
+        [Console]::OutputEncoding = $encoding
+        $env:WSL_UTF8 = $utf8
+    }
+    if ($LASTEXITCODE -ne 0) { throw "Fallo de wsl $Arguments. Comprueba WSL2 y reinicia Windows si esta pendiente." }
+    return (($output -join [Environment]::NewLine).Replace([string][char]0, '').Trim())
+}
+
+function Initialize-Wsl {
+    try { $version = Get-WslText @('--version') } catch {
+        if ((Read-Host 'Habilitar WSL2 en Windows [s/N]') -ne 's') { throw 'WSL pendiente.' }
+        Write-Host 'Se instalara WSL sin distribuciones mediante Windows.'
+        $process = Start-Process -FilePath $script:Wsl -ArgumentList '--install','--no-distribution' -Verb RunAs -Wait -PassThru
+        if ($process.ExitCode -in 3010,1641) { throw 'Reinicia Windows y repite el mismo comando.' }
+        if ($process.ExitCode) { throw 'WSL no instalado. Revisa la virtualizacion y las caracteristicas de Windows.' }
+        $version = Get-WslText @('--version')
+    }
+    if ($version -notmatch '(\d+\.\d+\.\d+(?:\.\d+)?)') { throw 'Version de WSL indeterminada. Comprueba wsl --version.' }
+    $release = [version]$Matches[1]
+    $null = Get-WslText @('--status')
+    $build = [Environment]::OSVersion.Version.Build
+    return @{
+        Named = $release -ge [version]'2.4.10'
+        Windows11 = $build -ge 22000
+        Network = $build -ge 22621 -and $release -ge [version]'2.0.0'
+        Modern = $build -ge 22000 -and $release -ge [version]'2.0.0'
+    }
+}
+
+function Get-HostLimits {
+    $computer = Get-CimInstance Win32_ComputerSystem
+    $ram = [double]$computer.TotalPhysicalMemory / 1GB
+    $cpu = [double]$computer.NumberOfLogicalProcessors
+    if (-not ($ram -ge 2 -and $ram -lt [double]::PositiveInfinity -and
+               $cpu -ge 1 -and $cpu -le [int]::MaxValue -and [Math]::Floor($cpu) -eq $cpu)) {
+        throw 'No se pudo determinar RAM y CPU validas. No se escribio .wslconfig.'
+    }
+    return @{
+        memory = "$([Math]::Floor($ram / 2))GB"
+        processors = [string][Math]::Max(1.0, [Math]::Floor($cpu / 2))
+        swap = "$([Math]::Min(8.0, [Math]::Ceiling($ram / 4)))GB"
+    }
+}
+
+function New-WslConfig($Support) {
+    $limits = Get-HostLimits
+    $lines = @('[wsl2]', "memory=$($limits.memory)", "processors=$($limits.processors)", "swap=$($limits.swap)")
+    # Older systems only have native NAT. Do not emit unknown keys.
+    if ($Support.Network) { $lines += 'networkingMode=mirrored','firewall=true','dnsTunneling=true' }
+    if ($Support.Modern) { $lines += 'autoProxy=true' }
+    if ($Support.Windows11) { $lines += 'vmIdleTimeout=3600000' }
+    if ($Support.Modern) { $lines += '','[experimental]','autoMemoryReclaim=gradual' }
+    return ($lines -join [Environment]::NewLine) + [Environment]::NewLine
+}
+
+function Get-WslBytes([string]$Size) {
+    # Microsoft/WSL src/shared/inc/stringshared.h, ParseMemorySize.
+    # Check the UInt64 bound before shifting. Never round through Double.
+    if ($Size -cmatch '^"([^"]*)"$') { $Size = $Matches[1] }
+    if ($Size -cnotmatch '^(0|\+?0*[1-9][0-9]*)([KMGT]?)B?$') { return $null }
+    $shift = @{ '' = 0; K = 10; M = 20; G = 30; T = 40 }[$Matches[2]]
+    [uint64]$number = 0
+    if (![uint64]::TryParse($Matches[1], [ref]$number) -or
+        $number -gt ([uint64]::MaxValue -shr $shift)) { return $null }
+    return $number -shl $shift
+}
+
+function Get-KiB([string]$Size, [switch]$Memory) {
+    if (!$Size) { return '-' }
+    $bytes = Get-WslBytes $Size
+    if ($null -eq $bytes) { throw 'Tamano WSL invalido.' }
+    # WslCoreConfig treats zero RAM as automatic and clamps positive RAM to at least 256 MiB.
+    if ($Memory -and $bytes -eq 0) { return '-' }
+    if ($Memory -and $bytes -lt 256MB) { return (256MB -shr 10) }
+    return $bytes -shr 10
+}
+
+function Get-WslPlan([string]$Text, $Support, [switch]$UseNat) {
+    # WSL's text reader normalizes CRLF, but a bare CR can be swallowed by
+    # a comment. Never interpret that file as independent physical lines.
+    if ($Text -cmatch '\r(?!\n)') { throw 'Fin de linea ambiguo en .wslconfig. Revisa el archivo.' }
+    $lines = [regex]::Split($Text, '(?<=\n)')
+    $section = ''
+    $values = @{}
+    $changes = @()
+    $continued = $false
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        $managed = $line.ToLowerInvariant() -cmatch '^[ \t]*(?:\[|(?:networkingmode|firewall|memory|processors|swap)[ \t]*=)'
+        # Track potential continuations across the original physical lines.
+        # A # is a standalone comment only outside such a chain. Reject a
+        # chain that can consume a section or managed setting; do not parse
+        # arbitrary WSL values or guess their quoting context.
+        if ($continued -and $managed) { throw 'Continuacion ambigua en .wslconfig. Revisa el archivo.' }
+        $continued = ($continued -or $line -cnotmatch '^[ \t]*#') -and
+            $line -cmatch '(?<!\\)(?:\\\\)*\\\r?\n\z'
+        if (!$managed) { continue }
+        if ($line -match '^[ \t]*\[') {
+            if ($line -cnotmatch '^[ \t]*\[([A-Za-z][A-Za-z0-9]*)\][ \t]*(?:#.*)?[\r\n]*\z') {
+                throw 'Seccion ambigua en .wslconfig. Revisa el archivo.'
+            }
+            $section = $Matches[1].ToLowerInvariant()
+            # A valid section header cannot continue into the next line.
+            $continued = $false
+            continue
+        }
+        if ($section -cnotin 'wsl2','experimental' -or
+            $line -cnotmatch '^([ \t]*([A-Za-z0-9]+)[ \t]*=[ \t]*)([^#;\r\n]*?)([ \t]*(?:[#;].*)?[\r\n]*)\z') { continue }
+        $prefix, $key, $value, $suffix = $Matches[1], $Matches[2].ToLowerInvariant(), $Matches[3], $Matches[4]
+        if ($key -ceq 'networkingmode') { $key = 'networkingMode' }
+        # WslCoreConfig shares each network key across both sections.
+        if ($key -cin 'firewall','networkingMode') {
+            if ($suffix -match '^[ \t]*;' -or $value -cnotmatch '^[A-Za-z0-9]*(?:"[A-Za-z0-9]*"[A-Za-z0-9]*)*$') {
+                throw "Valor ambiguo de $key en .wslconfig. Revisa el archivo."
+            }
+            $value = $value.Replace('"', '').ToLowerInvariant()
+            # The restricted value grammar proves a trailing # is a comment.
+            $continued = $false
+        } elseif ($section -cne 'wsl2') { continue }
+        if ($values.ContainsKey($key)) { throw "Clave duplicada en .wslconfig: $key. Revisa el archivo." }
+        $wanted = $value
+        if ($key -ceq 'networkingMode' -and !$Support.Network) {
+            if ($value -cne 'nat') {
+                $changes += 'comentar networkingMode para usar NAT nativo'
+                $lines[$i] = '# ' + $line
+            }
+            $values[$key] = $null
+            continue
+        }
+        switch -CaseSensitive ($key) {
+            firewall {
+                if ($value -cnotin 'true','1') {
+                    if ($value -cnotin 'false','0') { throw 'Valor ambiguo de firewall en .wslconfig.' }
+                    if (-not $Support.Network) { throw 'Revisa firewall y compatibilidad de Windows antes de continuar.' }
+                    $wanted = 'true'
+                }
+            }
+            networkingMode {
+                if ($value -ceq 'mirrored' -and $UseNat -or
+                    $value -cnotin 'nat','mirrored','virtioproxy','consomme','bridged') { $wanted = 'nat' }
+            }
+            processors {
+                if ($value -notmatch '^[1-9]\d*$' -or [double]$value -gt [int]::MaxValue) {
+                    $wanted = (Get-HostLimits).processors
+                }
+            }
+            default {
+                $bytes = Get-WslBytes $value
+                # WslCoreVm adds a page to the swap VHD. Avoid wrapping or
+                # passing a positive size to Linux as zero (disabled swap).
+                if ($null -eq $bytes -or ($key -ceq 'swap' -and $bytes -gt 0 -and
+                    ($bytes -lt 1KB -or $bytes -gt ([uint64]::MaxValue - [uint64]4KB)))) {
+                    $wanted = (Get-HostLimits)[$key]
+                }
+            }
+        }
+        if ($wanted -ne $value) {
+            $changes += "$key=$wanted"
+            $lines[$i] = $prefix + $wanted + $suffix
+        }
+        $values[$key] = $wanted
+    }
+    return @{ Text = $lines -join ''; Changes = $changes; Values = $values }
+}
+
+function Set-WslPolicy($Path, $Support, [switch]$UseNat) {
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $exists = Test-Path -LiteralPath $Path
+    if ($exists) {
+        $item = Get-Item -Force -LiteralPath $Path
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint -or $item.PSIsContainer) {
+            throw 'Se conserva la ruta .wslconfig enlazada o no regular.'
+        }
+        $bytes = [IO.File]::ReadAllBytes($Path)
+        $original = $utf8.GetString($bytes)
+        $bom = if ($original.StartsWith([string][char]0xFEFF, [StringComparison]::Ordinal)) { [string][char]0xFEFF } else { '' }
+        $original = $original.Substring($bom.Length)
+        if ($original.Contains([string][char]0)) { throw 'Revisa la codificacion de .wslconfig. Se conserva.' }
+    } else {
+        $bom = ''
+        $original = New-WslConfig $Support
+    }
+    $plan = Get-WslPlan $original $Support -UseNat:$UseNat
+    if ($exists -and !$plan.Changes.Count) { return $plan.Values }
+    $tmp = "$Path.$([guid]::NewGuid())"
+    if ($exists) {
+        $backup = "$tmp.bak"
+        Write-Host "Correcciones para TODAS las distribuciones WSL2: $($plan.Changes -join ', '). Copia: $backup"
+        if ((Read-Host 'Aplicar cambios globales [s/N]') -ne 's') { throw 'Correccion pendiente. Archivo original intacto.' }
+    } else {
+        Write-Host "Nueva .wslconfig para todas las distribuciones WSL2:"
+        Write-Host $plan.Text
+        if ((Read-Host 'Crear archivo global [s/N]') -ne 's') { throw 'Configuracion global pendiente.' }
+    }
+    try {
+        [IO.File]::WriteAllText($tmp, ($bom + $plan.Text), $utf8)
+        if ($exists) {
+            if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($Path)) -cne [Convert]::ToBase64String($bytes)) {
+                throw 'El archivo cambio. Repite la entrada.'
+            }
+            [IO.File]::Replace($tmp, $Path, $backup)
+        } else {
+            [IO.File]::Move($tmp, $Path)
+        }
+    } finally { [IO.File]::Delete($tmp) }
+    $active = Get-WslText @('--list','--running','--quiet')
+    if ($active) {
+        throw 'Configuracion global pendiente. Guarda el trabajo de todas las distribuciones, cierra WSL y repite tras reiniciar la VM.'
+    }
+    return $plan.Values
+}
+
+function Assert-HostPolicy {
+    if (![Environment]::Is64BitProcess -or $PSVersionTable.PSVersion -lt [version]'5.1' -or
+        $ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage' -or
+        (Get-ExecutionPolicy) -in 'Restricted','AllSigned','Bypass') {
+        throw 'Se requiere PowerShell de 64 bits con una politica compatible con el script oficial.'
+    }
+}
+
+function Assert-Name([string]$Name) {
+    if (!$Name -or $Name -ne $Name.Trim() -or $Name -match '^-|[\p{Cc}\p{Cf}"\\/]') {
+        throw 'Nombre de distribucion invalido.'
+    }
+}
+
+function Assert-Wsl2($Name) {
+    $escaped = [regex]::Escape($Name)
+    if ((Get-WslText @('--list','--verbose')) -notmatch "(?m)^\s*\*?\s*$escaped\s+\S+\s+2\s*$") {
+        throw "No se confirmo $Name en WSL2. Revisa el destino, sin eliminarlo."
+    }
+}
+
+function New-Luchtar {
+    if (!$script:Support.Named) {
+        throw 'Actualiza WSL para instalar Ubuntu 24.04 con nombre Luchtar.'
+    }
+    # Do not run a pre-existing cloud-init recipe on the new instance.
+    foreach ($recipe in 'luchtar','ubuntu-24.04','ubuntu-all','default') {
+        if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE ".cloud-init\$recipe.user-data")) {
+            throw 'Configuracion cloud-init existente. Revisa el alta de Ubuntu antes de continuar.'
+        }
+    }
+    & $script:Wsl --install Ubuntu-24.04 --name Luchtar --version 2 --no-launch
+    if ($LASTEXITCODE) { throw 'No se confirmo el alta. Revisa WSL2 y repite tras reiniciar Windows si se solicita.' }
+    Assert-Wsl2 'Luchtar'
+}
+
+function Test-Luchtar($Name) {
+    # Only explicit --exec. Never start an interactive distro OOBE or a root menu.
+    $probe = '/usr/bin/grep -qx ID=ubuntu /etc/os-release && /usr/bin/grep -Pqx ''VERSION_ID=\x2224[.]04\x22'' /etc/os-release || exit 2; ' +
+             'test $(/usr/bin/id -u) -ne 0 && test -x /usr/local/sbin/luchtar && test -x ~/.local/bin/project-os-v3 && test -d ~/.local/share/luchtar/.git'
+    & $script:Wsl --distribution $Name --cd / --exec /bin/sh -c $probe
+    if ($LASTEXITCODE -notin 0,1) { throw "No se confirmo Ubuntu 24.04 en $Name. Se conserva el destino." }
+    return $LASTEXITCODE -eq 0
+}
+
+function Get-DefaultUid($Name) {
+    $uid = Get-WslText @('--distribution',$Name,'--cd','/','--exec','/usr/bin/id','-u')
+    if ($uid -notmatch '^[0-9]+$') { throw 'UID predeterminado indeterminado.' }
+    return $uid
+}
+
+function Start-Ubuntu($Name, $Payload, $Values, $Path, $Initial) {
+    $mode = if ($Values.networkingMode -in 'nat','mirrored') { $Values.networkingMode.ToLowerInvariant() } else { '-' }
+    $cpu = if ($Values.processors) { $Values.processors } else { '-' }
+    $stamp = ([DateTimeOffset](Get-Item -Force -LiteralPath $Path).LastWriteTimeUtc).ToUnixTimeSeconds()
+    $prepare = 'set -eu; umask 077; d=$(mktemp -d /run/luchtar.XXXXXXXX); trap ''rm -f $d/start; rmdir $d'' EXIT; printf %s $1 | base64 -d >$d/start; shift; /bin/sh $d/start $@'
+    $params = @('--distribution',$Name,'--user','root','--cd','/','--exec',
+                '/usr/bin/env','-i','PATH=/usr/sbin:/usr/bin:/sbin:/bin','HOME=/root','/bin/sh','-c',
+                $prepare,'sh',$Payload,$mode,(Get-KiB $Values.memory -Memory),$cpu,(Get-KiB $Values.swap),$stamp)
+    if ($Initial -eq 'existing') { $Initial = Get-DefaultUid $Name }
+    & $script:Wsl @params $Initial
+    if ($LASTEXITCODE -eq 75) {
+        if ((Read-Host "Guarda el trabajo antes de terminar solo $Name. Continuar [s/N]") -ne 's') {
+            throw "Reinicio de $Name pendiente."
+        }
+        & $script:Wsl --terminate $Name
+        if ($LASTEXITCODE) { throw "No se pudo terminar $Name." }
+        & $script:Wsl @params (Get-DefaultUid $Name)
+    }
+    if ($LASTEXITCODE -eq 76 -and $mode -eq 'mirrored') {
+        $null = Set-WslPolicy $Path $script:Support -UseNat
+        throw 'Comprueba la red NAT tras reiniciar la VM WSL y repite la entrada.'
+    }
+    if ($LASTEXITCODE) { throw 'Preparacion pendiente. Revisa el diagnostico de Ubuntu antes de repetir.' }
+}
+
+function Get-OfficialMain {
+    $sha = (Invoke-RestMethod "$script:Repo/git/ref/heads/main" -MaximumRedirection 0).object.sha
+    if ($sha -cnotmatch '^[0-9a-f]{40}$') { throw 'No se confirmo main.' }
+    $entry = Invoke-RestMethod "$script:Repo/contents/luchtar-install.ps1?ref=$sha" -MaximumRedirection 0
+    if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($PSCommandPath)) -cne ($entry.content -replace '\s','')) {
+        throw 'Obten de nuevo luchtar-install.ps1 del main oficial.'
+    }
+    return $sha
+}
+
+function Assert-Resolution($Target, [switch]$Optional) {
+    $commands = @(Get-Command luchtar -All -ErrorAction SilentlyContinue)
+    if (!$commands.Count -and $Optional) { return }
+    if ($commands.Count -ne 1 -or $commands[0].CommandType -ne 'ExternalScript' -or $commands[0].Path -ne $Target) {
+        throw 'Conflicto de comando o PATH. Revisa Get-Command luchtar -All antes de continuar.'
+    }
+}
+
+function Register-Luchtar($Source, $Target, $Key) {
+    $dir = Split-Path -Parent $Target
+    if ($dir -match '[;%]') { throw 'Ruta incompatible con PATH.' }
+    Assert-Resolution $Target -Optional
+    $raw = $Key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $kind = if ($null -eq $raw) { 'ExpandString' } else { $Key.GetValueKind('Path') }
+    if ($kind -notin 'String','ExpandString') { throw 'Tipo de PATH incompatible.' }
+    $user = if ($kind -eq 'ExpandString') { [Environment]::ExpandEnvironmentVariables([string]$raw) } else { $raw }
+    $next = if (!$raw) { $dir } elseif ($dir -in ($user -split ';')) { $raw } else { "$raw;$dir" }
+    $previous = $env:PATH
+    $separator = [IO.Path]::PathSeparator
+    try {
+        # Also check persistent paths that may be missing from this process.
+        $env:PATH = (@($previous, [Environment]::GetEnvironmentVariable('Path','Machine'), $user) |
+            Where-Object { $_ }) -join $separator
+        Assert-Resolution $Target -Optional
+    } finally { $env:PATH = $previous }
+    if (Test-Path -LiteralPath $dir) {
+        $item = Get-Item -LiteralPath $dir -Force
+        if (!$item.PSIsContainer -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint -or
+            @(Get-ChildItem -Force -LiteralPath $dir | Where-Object {
+                $_.Name -notin 'luchtar.ps1','distribution.txt' -or $_.PSIsContainer -or
+                $_.Attributes -band [IO.FileAttributes]::ReparsePoint
+            }).Count) { throw 'Directorio ajeno o enlazado. Se conserva.' }
+    }
+    if (Test-Path -LiteralPath $Target) {
+        if ((Get-FileHash -LiteralPath $Source).Hash -ne (Get-FileHash -LiteralPath $Target).Hash) {
+            throw "Se conserva el archivo existente. Revisa y aparta $Target antes de reemplazarlo."
+        }
+    } else {
+        $null = [IO.Directory]::CreateDirectory($dir)
+        [IO.File]::Copy($Source, $Target, $false)
+    }
+    try {
+        if ($dir -notin ($previous -split $separator)) { $env:PATH = "$previous$separator$dir" }
+        Assert-Resolution $Target
+        if ($raw -cne $next) { $Key.SetValue('Path', $next, $kind) }
+    } catch {
+        $env:PATH = $previous
+        throw
+    }
+}
+
+function Start-Luchtar($Name, $Selection) {
+    $script:Support = Initialize-Wsl
+    $names = (Get-WslText @('--list','--all','--quiet')) -split '\r?\n'
+    if (Test-Path -LiteralPath $Selection) {
+        $file = Get-Item -LiteralPath $Selection -Force
+        if ($file.PSIsContainer -or $file.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Seleccion enlazada o no regular. Se conserva.'
+        }
+        $saved = [IO.File]::ReadAllText($Selection)
+    } else { $saved = $null }
+    $explicit = [bool]$Name
+    if (!$Name) {
+        if ($saved) { $Name = $saved }
+        else {
+            Write-Host "Distribuciones existentes: $($names -join ', ')"
+            $Name = Read-Host 'Nombre de Ubuntu dedicada y de confianza [Luchtar]'
+            if (!$Name) { $Name = 'Luchtar' }
+        }
+    }
+    Assert-Name $Name
+    $create = $Name -notin $names
+    if ($create -and ($Name -ne 'Luchtar' -or ($saved -eq $Name -and !$explicit))) {
+        throw "No se encontro $Name. Revisa el nombre o elige otro destino existente con luchtar."
+    }
+    if (!$create) { Assert-Wsl2 $Name }
+    $path = Join-Path $env:USERPROFILE '.wslconfig'
+    $values = Set-WslPolicy $path $script:Support
+    $modified = (Get-Item -Force -LiteralPath $path).LastWriteTimeUtc
+    foreach ($vm in (Get-Process -Name vmmemWSL -ErrorAction SilentlyContinue)) {
+        if ($vm.StartTime -and $modified -gt $vm.StartTime.ToUniversalTime()) {
+            throw 'Cambio global pendiente. Guarda el trabajo y reinicia la VM de WSL antes de repetir.'
+        }
+    }
+    if ($create -or !(Test-Luchtar $Name)) {
+        $action = if ($create) { 'Crear Ubuntu 24.04 WSL2 y preparar' } else { 'Preparar' }
+        if ((Read-Host "$action $Name con root e instalar Luchtar [s/N]") -ne 's') { throw 'Preparacion cancelada.' }
+        $sha = Get-OfficialMain
+        $payload = (Invoke-RestMethod "$script:Repo/contents/provision.sh?ref=$sha" -MaximumRedirection 0).content -replace '\s',''
+        if ($payload -cnotmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Entrada Ubuntu no disponible.' }
+        $initial = 'existing'
+        if ($create) {
+            New-Luchtar
+            $initial = 'new'
+        }
+        Start-Ubuntu $Name $payload $values $path $initial
+        if (!(Test-Luchtar $Name)) { throw 'Revisa el usuario predeterminado y la instalacion.' }
+    }
+    Open-Luchtar $Name $Selection $saved
+}
+
+# Neither the terminal nor its input queue can accept this dialog. Only a
+# fresh mouse click on the Windows desktop can authorize a specific proposal.
+function Confirm-Packages($Name, $Packages) {
+    Add-Type -AssemblyName System.Windows.Forms
+    $form = [Windows.Forms.Form]@{
+        Text = 'Luchtar - Ubuntu'; StartPosition = 'CenterScreen'; TopMost = $true
+        FormBorderStyle = 'FixedDialog'; MaximizeBox = $false; MinimizeBox = $false
+        Width = 480; Height = 205
+    }
+    try {
+        $label = [Windows.Forms.Label]@{
+            Left = 18; Top = 16; Width = 430; Height = 85; UseMnemonic = $false
+            Text = "Ubuntu ($Name)`r`n`r`nActualizar indices e instalar con APT los paquetes que falten y sus dependencias: $Packages"
+        }
+        $cancel = [Windows.Forms.Button]@{Text='Cancelar'; Left=205; Top=110; Width=110; DialogResult='Cancel'}
+        $approve = [Windows.Forms.Button]@{Text='Instalar'; Left=325; Top=110; Width=110; TabStop=$false}
+        $approve.Add_MouseClick({
+            param($button, $eventArgs)
+            if ($eventArgs.Button -eq [Windows.Forms.MouseButtons]::Left) { $button.FindForm().DialogResult = 'OK' }
+        })
+        $form.Controls.AddRange(@($label, $cancel, $approve))
+        $form.AcceptButton = $cancel
+        $form.CancelButton = $cancel
+        return $form.ShowDialog() -eq [Windows.Forms.DialogResult]::OK
+    } finally { $form.Dispose() }
+}
+
+function Start-IsolatedWsl($Name, $Packages) {
+    # Only fixed arguments from this script. Never pass a TUI-provided string.
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $script:Wsl
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $true
+    $info.Arguments = '--distribution "' + $Name + '" --cd / '
+    if ($Packages) {
+        $info.Arguments += '--user root --exec /usr/bin/env -i /usr/local/sbin/luchtar apt ' + $Packages
+    } else {
+        $info.RedirectStandardOutput = $true
+        $info.Arguments += '--exec /usr/local/sbin/luchtar session'
+    }
+    return [Diagnostics.Process]::Start($info)
+}
+
+function Open-Luchtar([string]$Name, $Selection, $Saved) {
+    Assert-Name $Name
+    $requests = @{41='git'; 42='gh'; 43='adb'; 44='unzip'; 45='gpg'; 46='unzip gpg'}
+    $session = Start-IsolatedWsl $Name
+    try {
+        if ($session.StandardOutput.BaseStream.ReadByte() -ne 46) { throw 'Revisa la instalacion de Ubuntu y su sesion.' }
+        if ($Selection -and $Name -ne $Saved) { [IO.File]::WriteAllText($Selection, $Name) }
+        $menu = if ($Reparar) { 'repair' } else { 'home' }
+        while (!$session.HasExited) {
+            & $script:Wsl --distribution $Name --cd '~' --exec /usr/local/sbin/luchtar open $menu
+            $code = $LASTEXITCODE
+            if (!$code) { return }
+            if (!$requests.ContainsKey($code)) { throw 'No se pudo abrir Luchtar. Revisa la instalacion y usa luchtar -Reparar si corresponde.' }
+            if ($session.HasExited) { break }
+            $packages = $requests[$code]
+            $menu = if ($code -eq 41 -and $menu -eq 'repair') { 'repair' } elseif ($code -le 42) { 'Git y GitHub' } elseif ($code -eq 43) { 'ADB' } else { 'AWS CLI v2' }
+            if (!(Confirm-Packages $Name $packages)) {
+                if ($code -eq 41) { throw 'Git es necesario para abrir Luchtar.' }
+                continue
+            }
+            if ($session.HasExited) { break }
+            $apt = Start-IsolatedWsl $Name $packages
+            try {
+                $apt.StandardInput.Close()
+                $apt.WaitForExit()
+                if ($apt.ExitCode) {
+                    if ($code -eq 41) { throw 'No se pudo reparar Git.' }
+                    Write-Warning 'Instalacion pendiente. Revisa APT y vuelve a Configurar.'
+                }
+            } finally { $apt.Dispose() }
+        }
+        throw 'Se perdio la sesion de Ubuntu.'
+    } finally {
+        $session.StandardInput.Close()
+        $session.WaitForExit()
+        $session.Dispose()
+    }
+}
+
+if ($MyInvocation.InvocationName -ne '.') {
+    $script:Wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
+    Assert-HostPolicy
+    $dir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Luchtar'
+    $target = Join-Path $dir 'luchtar.ps1'
+    if ($PSCommandPath -ne $target) {
+        $sha = Get-OfficialMain
+        if ((Read-Host "main $sha. Registrar $target en PATH de usuario [s/N]") -ne 's') { return }
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+        try { Register-Luchtar $PSCommandPath $target $key } finally { $key.Dispose() }
+        Write-Host 'Comando registrado. Ejecuta luchtar. Si otra consola no ve el cambio, vuelve a iniciar sesion en Windows.'
+        return
+    }
+    Assert-Resolution $target
+    Start-Luchtar $Distribution (Join-Path $dir 'distribution.txt')
+}

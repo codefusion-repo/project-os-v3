@@ -1,0 +1,491 @@
+# Run with pwsh on the existing Linux CI runner. No WSL commands or host files.
+. (Join-Path $PSScriptRoot '../luchtar-install.ps1')
+
+function Assert-True($Condition, $Label) {
+    if (!$Condition) { throw "Fallo de fixture: $Label" }
+}
+function Assert-Blocked([scriptblock]$Action, $Reason) {
+    try { & $Action } catch {
+        if ($_.Exception.Message -notmatch $Reason) { throw }
+        return
+    }
+    throw "Se esperaba bloqueo: $Reason"
+}
+function Get-CimInstance { return $script:Machine }
+function Read-Host($Prompt) {
+    if ($Prompt -like 'Nombre de Ubuntu*') { return $script:Choice }
+    return $script:Answer
+}
+function Start-Process([string]$FilePath, [string[]]$ArgumentList, [string]$Verb, [switch]$Wait, [switch]$PassThru) {
+    $script:Enabled = $true
+    Assert-True ($FilePath -eq $script:Wsl -and $Verb -eq 'RunAs' -and $Wait -and $PassThru) 'elevacion nativa'
+    $script:Calls += "enable $ArgumentList"
+    return @{ ExitCode = $script:EnableCode }
+}
+function Invoke-WslFixture {
+    $script:Calls += "$args"
+    $global:LASTEXITCODE = 0
+    switch -Exact ("$args") {
+        '--version' {
+            if (!$script:Enabled) { $global:LASTEXITCODE = 1; return }
+            return 'WSL 2.6.1.0'
+        }
+        '--status' { return 'WSL2' }
+        '--help' { $global:LASTEXITCODE = -1; return '--install --name' }
+        '--list --running --quiet' { return $script:Active }
+        '--list --all --quiet' { return $script:Names }
+        '--list --verbose' { return "* Otra Ubuntu Running 2" + [Environment]::NewLine + "  Luchtar Stopped $script:Generation" }
+        '--install Ubuntu-24.04 --name Luchtar --version 2 --no-launch' {
+            if ($script:InstallCode) { $global:LASTEXITCODE = $script:InstallCode; return }
+            $script:Names = "Otra Ubuntu`nLuchtar"
+            return
+        }
+        '--terminate Luchtar' { return }
+        default {
+            if ($args[0] -ne '--distribution' -or $args[1] -notin 'Luchtar','Otra Ubuntu' -or
+                '--exec' -notin $args) { throw 'Destino inesperado u OOBE interactivo' }
+            if ($args[-2] -eq '/usr/bin/id') { return '1000' }
+            if ($args[2] -eq '--cd') {
+                $global:LASTEXITCODE = $script:Probe
+                return
+            }
+            Assert-True ($args[2] -eq '--user' -and $args[3] -eq 'root') 'root desde Windows'
+            $global:LASTEXITCODE = $script:LinuxCode
+            if (!$script:LinuxCode -and !$script:Broken) { $script:Probe = 0 }
+            $script:LinuxCode = 0
+        }
+    }
+}
+
+$script:Wsl = 'Invoke-WslFixture'
+$script:Support = @{ Named = $true; Windows11 = $true; Network = $true; Modern = $true }
+$legacy = @{ Windows11 = $false; Network = $false; Modern = $false }
+$script:Calls = @()
+$script:Enabled = $false
+$script:Answer = 'n'
+Assert-Blocked { Initialize-Wsl } 'WSL pendiente'
+Assert-True (!$script:Enabled) 'no instalar sin consentimiento'
+$script:Answer = 's'
+$script:EnableCode = 3010
+Assert-Blocked { Initialize-Wsl } 'Reinicia Windows'
+Assert-True ($script:Calls[-1] -match '--install --no-distribution') 'alta sin Ubuntu implicita'
+$script:Enabled = $false
+$script:EnableCode = 0
+$null = Initialize-Wsl
+$null = Initialize-Wsl
+Assert-True (@($script:Calls -match '^enable ').Count -eq 2) 'WSL operativo no se reinstala'
+
+$dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+$null = [IO.Directory]::CreateDirectory($dir)
+$env:USERPROFILE = $dir
+$file = Join-Path $dir '.wslconfig'
+try {
+    foreach ($row in @(@(16,8,8,4,4), @(5.5,3,2,1,2), @(64,1,32,1,8))) {
+        $script:Machine = @{TotalPhysicalMemory = $row[0] * 1GB; NumberOfLogicalProcessors = $row[1]}
+        $plan = Get-WslPlan (New-WslConfig $Support) $Support
+        Assert-True ($plan.Values.memory -eq "$($row[2])GB" -and $plan.Values.processors -eq $row[3] -and
+                     $plan.Values.swap -eq "$($row[4])GB") 'recursos binarios'
+        foreach ($setting in 'networkingMode=mirrored','firewall=true','autoProxy=true','dnsTunneling=true',
+                             'vmIdleTimeout=3600000','autoMemoryReclaim=gradual') {
+            Assert-True ($plan.Text.Contains($setting)) $setting
+        }
+    }
+    Assert-True ((New-WslConfig $legacy) -notmatch 'networkingMode|firewall|autoProxy|dnsTunneling|vmIdleTimeout|experimental') 'NAT nativo'
+    $script:Machine = @{TotalPhysicalMemory = 1GB; NumberOfLogicalProcessors = 1}
+    Assert-Blocked { Set-WslPolicy $file $Support } 'RAM'
+    Assert-True (!(Test-Path $file)) 'sin escritura con RAM invalida'
+    $script:Machine = @{TotalPhysicalMemory = 16GB; NumberOfLogicalProcessors = 0}
+    Assert-Blocked { Set-WslPolicy $file $Support } 'CPU'
+    $script:Machine.NumberOfLogicalProcessors = 5
+    $script:Active = 'Otra'
+    Assert-Blocked { Set-WslPolicy $file $Support } 'Configuracion global pendiente'
+    $script:Active = ''
+    $same = [IO.File]::ReadAllText($file)
+    $script:Machine = $null
+    $null = Set-WslPolicy $file $Support
+    Assert-True ([IO.File]::ReadAllText($file) -ceq $same) 'sin recalculo'
+    $script:Answer = 's'
+    $null = Set-WslPolicy $file $Support -UseNat
+    Assert-True ([IO.File]::ReadAllText($file).Contains('networkingMode=nat')) 'fallback NAT'
+    $original = @'
+[wsl2]
+memory=17GB
+swap=0
+swapFile=D:\\Custom.vhdx
+networkingMode=NAT
+firewall = false # keep
+[experimental]
+other=custom
+'@
+    [IO.File]::WriteAllText($file, $original)
+    $script:Answer = 'n'
+    Assert-Blocked { Set-WslPolicy $file $Support } 'Archivo original intacto'
+    Assert-True ([IO.File]::ReadAllText($file) -ceq $original) 'rechazo'
+    $script:Answer = 's'
+    $values = Set-WslPolicy $file $Support
+    Assert-True ([IO.File]::ReadAllText($file) -ceq $original.Replace('false','true')) 'solo firewall'
+    $backups = [IO.Directory]::GetFiles($dir, '*.bak')
+    Assert-True ($backups.Count -eq 2 -and ($backups | Where-Object { [IO.File]::ReadAllText($_) -ceq $original })) 'respaldo'
+
+    foreach ($size in '8589934592','8589934592B','8388608K','8388608KB','8192M','8192MB','8G','8GB','"008GB"') {
+        Assert-True ((Get-KiB $size) -eq 8388608) "8 GiB en KiB: $size"
+    }
+    Assert-True ((Get-KiB '1T') -eq 1073741824 -and (Get-KiB '2TB') -eq 2147483648L) 'terabytes'
+    Assert-True ((Get-KiB '2047B') -eq 1 -and (Get-KiB '0K') -eq 0 -and (Get-KiB '0' -Memory) -eq '-') 'truncado y cero'
+    Assert-True ((Get-KiB '1MB' -Memory) -eq 262144) 'minimo efectivo de memoria'
+    Assert-True ((Get-KiB '18446744073709551615') -eq 18014398509481983L) 'limite UInt64 sin redondeo'
+    foreach ($bad in '18446744073709551616','16777216TB','-1','1.5GB','8GiB','4PB','4 MB','00') {
+        Assert-Blocked { Get-KiB $bad } 'Tamano WSL invalido'
+    }
+    # No hardware available. Preserve BOM, CRLF, foreign settings and the original units.
+    $compatible = "[wsl2]`r`nmemory=8589934592`r`nswap=2097152K # keep`r`nother=test"
+    $encoding = [Text.UTF8Encoding]::new($true)
+    [IO.File]::WriteAllText($file, $compatible, $encoding)
+    $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file))
+    $script:Answer = 'n'
+    $existing = Set-WslPolicy $file $legacy
+    Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -ceq $before) 'existente en bytes intacto'
+    $script:LinuxCode = 0
+    Start-Ubuntu Luchtar 'Zml4dHVyZQ==' $existing $file existing
+    Assert-True ($script:Calls[-1] -match 'Zml4dHVyZQ== - 8388608 - 2097152 [0-9]+ 1000$') 'limites efectivos en KiB'
+    $unsupported = $compatible + "`r`nnetworkingMode=mirrored # keep"
+    [IO.File]::WriteAllText($file, $unsupported, $encoding)
+    $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file))
+    Assert-Blocked { Set-WslPolicy $file $legacy } 'Archivo original intacto'
+    Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -ceq $before) 'rechazo legacy'
+    $script:Answer = 's'
+    $existing = Set-WslPolicy $file $legacy
+    Assert-True (!$existing.networkingMode -and [IO.File]::ReadAllText($file) -ceq
+                 $unsupported.Replace('networkingMode=', '# networkingMode=')) 'legacy usa NAT nativo'
+    $null = Set-WslPolicy $file $legacy
+    $backups = [IO.Directory]::GetFiles($dir, '*.bak')
+    Assert-True ($backups.Count -eq 3 -and ($backups | Where-Object {
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($_)) -ceq $before
+    })) 'respaldo byte a byte y repeticion legacy'
+    Assert-Blocked { Get-WslPlan "[wsl2]`nfirewall=false" $legacy } 'firewall'
+    # Both sections use the same native keys. An absent firewall defaults to true.
+    $script:Answer = 'n'
+    foreach ($policy in @(
+        "[experimental] # old`r`nNetworkingMode = `"NAT`"`r`nFirewall=1 # keep`r`nmemory=foreign",
+        "[EXPERIMENTAL]`nnetworkingMode=mirrored`n[wsl2]`nfirewall=`"TrUe`"",
+        "[experimental]`nnetworkingMode=NAT`n[other]`nfirewall=false",
+        "[wsl2]`nkernelCommandLine=one \`ntwo`n# keep \`n[experimental]`nnetworkingMode=nat`nfirewall=tr`"u`"e"
+    )) {
+        [IO.File]::WriteAllText($file, $policy, $encoding)
+        $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file))
+        $values = Set-WslPolicy $file $Support
+        Assert-True ($values.networkingMode -in 'nat','mirrored' -and !$values.memory -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -ceq $before) 'alias compatible intacto'
+    }
+    foreach ($policy in @(
+        "[experimental]`nfirewall=0`n[wsl2]`nFirewall=true",
+        "[wsl2]`nnetworkingMode=mirrored`n[experimental]`nNetworkingMode=NAT",
+        "[wsl2]`n[ other ]`nfirewall=false",
+        "[experimental]`nfirewall=fal\`nse",
+        "[experimental]`nfirewall=false ; invalid",
+        "[wsl2]`nother=x\`n[other]`nfirewall=false"
+    )) {
+        [IO.File]::WriteAllText($file, $policy)
+        Assert-Blocked { Set-WslPolicy $file $Support -UseNat } 'duplicada|ambigu'
+        Assert-True ([IO.File]::ReadAllText($file) -ceq $policy) 'sin mutacion ambigua'
+    }
+    # F2: malformed boundaries must stop before consent or any copy/write,
+    # with either LF or CRLF (except the deliberately bare CR).
+    $isolated = Join-Path $dir 'f2.wslconfig'
+    $quoted = "[wsl2]`nnetworkingMode=mirrored`nkernelCommandLine=`"tag=a\`n#b`"\`n[general]`nfirewall=false"
+    $cases = @(
+        "[wsl2]`nnetworkingMode=nat`n# note`r[general]`nfirewall=0",
+        $quoted,
+        ($quoted + "`n[experimental]`nfirewall=true"),
+        ($quoted.Replace("`n","`r`n")),
+        ($quoted.Replace('mirrored','nat'))
+    )
+    $filesBefore = [IO.Directory]::GetFiles($dir, '*.bak').Count
+    foreach ($policy in $cases) {
+        [IO.File]::WriteAllText($isolated, $policy, $encoding)
+        $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($isolated))
+        foreach ($useNat in $false,$true) {
+            # Even an affirmative answer must not permit an ambiguous plan.
+            $script:Answer = 's'
+            Assert-Blocked { Set-WslPolicy $isolated $Support -UseNat:$useNat } 'ambigu'
+            Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($isolated)) -ceq $before -and
+                [IO.Directory]::GetFiles($dir, '*.bak').Count -eq $filesBefore) 'F2 ambiguo sin efectos'
+        }
+    }
+    $culture = [Threading.Thread]::CurrentThread.CurrentCulture
+    try {
+        [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('tr-TR')
+        foreach ($newline in "`n","`r`n") {
+            $policy = @('[WSL2]','NETWORKINGMODE=MIRRORED','FIREWALL=TRUE # keep \','[experimental]','autoMemoryReclaim=gradual') -join $newline
+            [IO.File]::WriteAllText($isolated, $policy, $encoding)
+            $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($isolated))
+            $values = Set-WslPolicy $isolated $Support
+            Assert-True ($values.firewall -ceq 'true' -and $values.networkingMode -ceq 'mirrored' -and
+                [Convert]::ToBase64String([IO.File]::ReadAllBytes($isolated)) -ceq $before) 'F2 true invariante intacto'
+            $policy = $policy.Replace('FIREWALL=TRUE','FIREWALL=FALSE')
+            [IO.File]::WriteAllText($isolated, $policy, $encoding)
+            $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($isolated))
+            $script:Answer = 'n'
+            Assert-Blocked { Set-WslPolicy $isolated $Support -UseNat } 'Archivo original intacto'
+            Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($isolated)) -ceq $before -and
+                [IO.Directory]::GetFiles($dir, '*.bak').Count -eq $filesBefore) 'F2 rechazo invariante'
+            $script:Answer = 's'
+            $values = Set-WslPolicy $isolated $Support -UseNat
+            $filesBefore++
+            Assert-True ($values.firewall -ceq 'true' -and $values.networkingMode -ceq 'nat' -and
+                [IO.File]::ReadAllText($isolated) -ceq $policy.Replace('MIRRORED','nat').Replace('FALSE','true') -and
+                [IO.Directory]::GetFiles($dir, '*.bak').Count -eq $filesBefore -and
+                ([IO.Directory]::GetFiles($dir, 'f2.wslconfig.*.bak') | Where-Object {
+                    [Convert]::ToBase64String([IO.File]::ReadAllBytes($_)) -ceq $before
+                })) 'F2 correccion invariante con copia'
+        }
+    } finally {
+        [Threading.Thread]::CurrentThread.CurrentCulture = $culture
+        foreach ($copy in [IO.Directory]::GetFiles($dir, 'f2.wslconfig.*.bak')) { [IO.File]::Delete($copy) }
+        [IO.File]::Delete($isolated)
+    }
+    $script:Answer = 'n'
+    $nat = "[experimental]`nnetworkingMode=NAT`nfirewall=0 # keep"
+    [IO.File]::WriteAllText($file, $nat)
+    Assert-Blocked { Set-WslPolicy $file $Support } 'Archivo original intacto'
+    Assert-True ([IO.File]::ReadAllText($file) -ceq $nat -and
+        [IO.Directory]::GetFiles($dir, '*.bak').Count -eq 3) 'rechazo sin cambios ni copias'
+    $script:Answer = 's'
+    $null = Set-WslPolicy $file $Support
+    Assert-True ([IO.File]::ReadAllText($file) -ceq $nat.Replace('=0','=true')) 'NAT antiguo protegido'
+    $mixed = "[wsl2]`nnetworkingMode=mirrored`n[experimental]`nfirewall=false # keep`nother=custom"
+    $plan = Get-WslPlan $mixed $Support
+    Assert-True ($plan.Text -ceq $mixed.Replace('false','true')) 'mirrored tambien requiere firewall'
+    [IO.File]::WriteAllText($file, $mixed)
+    foreach ($script:Answer in 'n','s') {
+        $script:LinuxCode = 76
+        $reason = if ($script:Answer -eq 'n') { 'Archivo original intacto' } else { 'Comprueba la red NAT' }
+        Assert-Blocked { Start-Ubuntu Luchtar 'Zml4dHVyZQ==' $plan.Values $file existing } $reason
+        if ($script:Answer -eq 'n') { Assert-True ([IO.File]::ReadAllText($file) -ceq $mixed) 'rechazo NAT' }
+    }
+    $values = Set-WslPolicy $file $Support
+    $backups = [IO.Directory]::GetFiles($dir, '*.bak')
+    Assert-True ($values.networkingMode -eq 'nat' -and $values.firewall -eq 'true' -and
+        [IO.File]::ReadAllText($file) -ceq $mixed.Replace('mirrored','nat').Replace('false','true') -and
+        $backups.Count -eq 5 -and ($backups | Where-Object { [IO.File]::ReadAllText($_) -ceq $mixed })) 'fallback y copia'
+    $script:Machine = @{TotalPhysicalMemory = 16GB; NumberOfLogicalProcessors = 8}
+    $plan = Get-WslPlan "[wsl2]`nmemory=16777216T`nswap=18446744073709551614" $Support
+    Assert-True (($plan.Changes -join ',') -ceq 'memory=8GB,swap=4GB') 'overflow de unidad o pagina de swap'
+
+    $script:Calls = @()
+    & {
+        function Get-ExecutionPolicy { return $policy }
+        foreach ($policy in 'Restricted','AllSigned','Bypass') {
+            Assert-Blocked { Assert-HostPolicy } 'politica'
+        }
+        $policy = 'RemoteSigned'
+        Assert-HostPolicy
+        $bytes = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot '../luchtar-install.ps1'))
+        function Invoke-RestMethod($Uri, $MaximumRedirection) {
+            Assert-True ($MaximumRedirection -eq 0) 'sin redireccion'
+            if ($Uri.EndsWith('/git/ref/heads/main')) { return @{object=@{sha=('b' * 40)}} }
+            Assert-True ($Uri.EndsWith('luchtar-install.ps1?ref=' + ('b' * 40))) 'SHA exacto'
+            return @{content=[Convert]::ToBase64String($bytes)}
+        }
+        Assert-True ((Get-OfficialMain) -ceq ('b' * 40)) 'entrada oficial'
+        $bytes[0] = 0
+        Assert-Blocked { Get-OfficialMain } 'main oficial'
+    }
+    $oldPath = $env:PATH
+    $source = Join-Path $dir 'luchtar-install.ps1'
+    $target = Join-Path $dir 'private path/luchtar.ps1'
+    [IO.File]::WriteAllText($source, "'fixture'")
+    $key = [PSCustomObject]@{Raw='%USERPROFILE%\Tools'; Writes=0}
+    $key | Add-Member ScriptMethod GetValue { return $this.Raw }
+    $key | Add-Member ScriptMethod GetValueKind { return 'ExpandString' }
+    $key | Add-Member ScriptMethod SetValue {
+        Assert-True ($args[2] -eq 'ExpandString') 'tipo de PATH'
+        $this.Raw = $args[1]
+        $this.Writes++
+    }
+    try {
+        function luchtar { throw 'ajeno' }
+        Assert-Blocked { Register-Luchtar $source $target $key } 'Conflicto'
+        Remove-Item Function:luchtar
+        Assert-True (!(Test-Path $target) -and !$key.Writes) 'sin reemplazar comando'
+        Register-Luchtar $source $target $key
+        Register-Luchtar $source $target $key
+        Assert-True ($key.Writes -eq 1 -and $key.Raw -ceq ('%USERPROFILE%\Tools;' + (Split-Path $target))) 'PATH original y registro unico'
+        $resolved = & "$PSHOME/pwsh" -NoProfile -Command '(Get-Command luchtar).Path; luchtar'
+        Assert-True ($LASTEXITCODE -eq 0 -and $resolved[0] -ceq $target -and $resolved[1] -ceq 'fixture') 'resolucion en sesion nueva'
+        [IO.File]::WriteAllText($target, 'foreign')
+        Assert-Blocked { Register-Luchtar $source $target $key } 'archivo existente'
+        Assert-True ([IO.File]::ReadAllText($target) -ceq 'foreign') 'archivo ajeno'
+        Set-Alias luchtar Get-Date
+        Assert-Blocked { Assert-Resolution $target } 'Conflicto'
+        Remove-Item Alias:luchtar
+    } finally { $env:PATH = $oldPath }
+
+    # Execute the actual readiness probe against a temporary home and OS metadata.
+    & {
+        function Test-Probe {
+            $probe = $args[-1].Replace('/etc/os-release', './os-release').Replace('/usr/local/sbin/luchtar', './entry')
+            & /bin/sh -c $probe
+        }
+        $script:Wsl = 'Test-Probe'
+        $oldHome = $env:HOME
+        Push-Location $dir
+        try {
+            $env:HOME = $dir
+            [IO.File]::WriteAllText("$dir/os-release", 'ID=other')
+            Assert-Blocked { Test-Luchtar Luchtar } '24.04'
+            [IO.File]::WriteAllText("$dir/os-release", "ID=ubuntu`nVERSION_ID=`"24.04`"`n")
+            Assert-True (!(Test-Luchtar Luchtar)) 'falta instalar'
+            $repoDir = "$dir/.local/share/luchtar/.git"
+            $null = [IO.Directory]::CreateDirectory($repoDir)
+            $null = [IO.Directory]::CreateDirectory("$dir/.local/bin")
+            foreach ($bin in './entry','.local/bin/project-os-v3') {
+                & /bin/touch $bin
+                & /bin/chmod 700 $bin
+            }
+            Assert-True (Test-Luchtar Luchtar) 'instalacion disponible'
+            & /bin/touch "$repoDir/project-os-ui-pending"
+            Assert-True (Test-Luchtar Luchtar) 'journal con launcher se resuelve sin bootstrap'
+            [IO.File]::Delete("$dir/.local/bin/project-os-v3")
+            Assert-True (!(Test-Luchtar Luchtar)) 'alta incompleta sin launcher requiere instalador'
+        } finally {
+            Pop-Location
+            $env:HOME = $oldHome
+            $script:Wsl = 'Invoke-WslFixture'
+        }
+    }
+
+    # Exercise the actual coordinator without replacing the later session fixtures.
+    & {
+        function Get-OfficialMain { $script:Downloads++; return ('a' * 40) }
+        function Invoke-RestMethod { return @{content='Zml4dHVyZQ=='} }
+        function Open-Luchtar($Name, $Selection, $Saved) {
+            $script:Opened += $Name
+            [IO.File]::WriteAllText($Selection, $Name)
+        }
+        $script:Opened = @()
+        $script:Names = 'Otra Ubuntu'
+        $script:Generation = 2
+        $script:Downloads = 0
+        $script:LinuxCode = 75
+        $script:Probe = 1
+        $selection = Join-Path $dir 'selection'
+        [IO.File]::WriteAllText($file, "[wsl2]`n")
+        $script:Answer = 'n'
+        Assert-Blocked { Start-Luchtar '' $selection } 'cancelada'
+        Assert-True (!$script:Downloads) 'sin descarga ni alta al cancelar'
+        $script:Answer = 's'
+        $null = [IO.Directory]::CreateDirectory("$dir/.cloud-init")
+        [IO.File]::WriteAllText("$dir/.cloud-init/default.user-data", "fixture")
+        Assert-Blocked { New-Luchtar } 'cloud-init'
+        Assert-True (![bool]($script:Calls -match '^--install')) 'receta ajena bloquea el alta'
+        [IO.File]::Delete("$dir/.cloud-init/default.user-data")
+        $script:Support.Named = $false
+        Assert-Blocked { New-Luchtar } 'Actualiza WSL'
+        $script:Support.Named = $true
+        $script:InstallCode = -1
+        Assert-Blocked { New-Luchtar } 'No se confirmo el alta'
+        Assert-True ($script:Calls[-1] -match '^--install' -and $script:Names -eq 'Otra Ubuntu') 'fallo real de alta'
+        $script:InstallCode = 0
+        Start-Luchtar '' $selection
+        Start-Luchtar '' $selection
+        Assert-True ('--help' -notin $script:Calls -and @($script:Calls -match '^--install').Count -eq 2) 'un fallo y una alta sin ayuda'
+        Assert-True (@($script:Calls -match '^--terminate Luchtar$').Count -eq 1) 'reinicio local'
+        $root = @($script:Calls -match '^--distribution Luchtar --user root')
+        Assert-True ($root.Count -eq 2 -and $root[0].EndsWith(' new') -and $root[1].EndsWith(' 1000')) 'OOBE y recuperacion root tras reinicio'
+        Assert-True ($script:Downloads -eq 1 -and $script:Opened.Count -eq 2) 'apertura sin repetir bootstrap'
+        $script:Generation = 1
+        Assert-Blocked { Start-Luchtar '' $selection } 'destino'
+        Assert-Blocked { Start-Luchtar 'Otra' $selection } 'nombre'
+        $script:Generation = 2
+        $script:Probe = 2
+        Assert-Blocked { Start-Luchtar 'Otra Ubuntu' $selection } '24.04'
+        $script:Probe = 1
+        $script:Broken = $true
+        Assert-Blocked { Start-Luchtar 'Otra Ubuntu' $selection } 'predeterminado'
+        $script:Broken = $false
+        Start-Luchtar 'Otra Ubuntu' $selection
+        Start-Luchtar '' $selection
+        Assert-True (($script:Opened -join ',') -ceq 'Luchtar,Luchtar,Otra Ubuntu,Otra Ubuntu') 'destino seleccionado y recordado'
+        $Reparar = $true
+        $before = $script:Downloads
+        Start-Luchtar '' $selection
+        Assert-True ($script:Downloads -eq $before -and $script:Opened.Count -eq 5) 'reparar sin preparar root'
+        $script:Names = 'Luchtar'
+        Assert-Blocked { Start-Luchtar '' $selection } 'nombre'
+        Assert-True (!($script:Calls -match 'shutdown|unregister|--terminate Otra')) 'coexistencia'
+    }
+
+    # Actual redirected subprocess, real EOF cleanup, no WSL, packages or Windows UI.
+    # A single fake WSL lifetime represents the only login, Bridge and an active Job.
+    $script:Wsl = Join-Path $dir wsl
+    $fake = @'
+#!/bin/bash
+set -eu
+cd "${0%/*}"
+echo "$*" >> calls
+[[ $1 == --distribution && $2 == "Otra Ubuntu" ]] || exit 95
+if [[ ${!#} == session ]]; then
+    [[ $# == 7 && $5 == --exec ]] || exit 94
+    echo "$$" > active
+    printf .
+    read -r _ || :
+    mv active closed
+    exit
+fi
+[[ -s active ]] && kill -0 "$(cat active)" || exit 93
+if [[ $5 == --user ]]; then
+    [[ $6 == root && $7 == --exec && $8 == /usr/bin/env && $9 == -i && ${10} == /usr/local/sbin/luchtar && ${11} == apt ]] || exit 92
+    if read -r injected; then exit 91; fi
+    cat active >> apt
+    [[ ! -e fail ]] || { rm fail; exit 1; }
+    exit 0
+fi
+[[ $# == 8 && $5 == --exec && $7 == open ]] || exit 90
+echo "$8" >> menus
+read -r code < codes
+sed -i 1d codes
+exit "$code"
+'@
+    [IO.File]::WriteAllText($script:Wsl, $fake)
+    & /bin/chmod 700 $script:Wsl
+    function Confirm-Packages($Name, $Packages) {
+        Assert-True ($Name -ceq 'Otra Ubuntu') 'destino humano'
+        $script:Proposals += $Packages
+        $script:Job += [IO.File]::ReadAllText("$dir/active").Trim()
+        if ($script:Drop) {
+            & /bin/kill -TERM $script:Job[-1]
+            Start-Sleep -Milliseconds 200
+        }
+        return $script:Proposals.Count -gt 1
+    }
+    $script:Proposals = @()
+    $script:Job = @()
+    [IO.File]::WriteAllText("$dir/codes", "0`n")
+    $savedFile = Join-Path $dir 'distribution.txt'
+    $Reparar = $true
+    Open-Luchtar 'Otra Ubuntu' $savedFile
+    $Reparar = $false
+    Assert-True ([IO.File]::ReadAllText($savedFile) -ceq 'Otra Ubuntu') 'destino tras login verificado'
+    Assert-True (![IO.File]::Exists("$dir/apt") -and !$script:Proposals.Count) 'apertura sin autorizacion'
+    Assert-True ([IO.File]::Exists("$dir/closed")) 'salida y limpieza'
+    [IO.File]::WriteAllText("$dir/fail", 'first')
+    [IO.File]::WriteAllText("$dir/codes", "46`n46`n46`n42`n43`n41`n0`n")
+    Open-Luchtar 'Otra Ubuntu'
+    $closed = [IO.File]::ReadAllText("$dir/closed").Trim()
+    $apt = [IO.File]::ReadAllLines("$dir/apt")
+    Assert-True (($script:Proposals -join ',') -ceq 'unzip gpg,unzip gpg,unzip gpg,gh,adb,git') 'propuestas cerradas'
+    Assert-True ($apt.Count -eq 5 -and !(($script:Job + $apt) -ne $closed)) 'misma sesion al cancelar, fallar, instalar y volver'
+    Assert-True (([IO.File]::ReadAllLines("$dir/menus") -join ',') -ceq
+        'repair,home,AWS CLI v2,AWS CLI v2,AWS CLI v2,Git y GitHub,ADB,Git y GitHub') 'regreso automatico'
+    Assert-True (![IO.File]::Exists("$dir/active")) 'fin de sesion'
+    [IO.File]::WriteAllText("$dir/codes", "99`n")
+    Assert-Blocked { Open-Luchtar 'Otra Ubuntu' } 'Revisa la instalacion'
+    Assert-Blocked { Open-Luchtar 'otra" --user root' } 'invalido'
+    $script:Drop = $true
+    [IO.File]::WriteAllText("$dir/codes", "42`n")
+    Assert-Blocked { Open-Luchtar 'Otra Ubuntu' } 'perdio la sesion'
+    Assert-True ([IO.File]::ReadAllLines("$dir/apt").Count -eq 5) 'sin elevacion ante perdida de sesion o propuesta ajena'
+} finally {
+    [IO.Directory]::Delete($dir, $true)
+}

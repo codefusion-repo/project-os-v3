@@ -497,8 +497,8 @@ class AdministrationTerminal(unittest.TestCase):
             master, slave = pty.openpty()
             termios.tcsetwinsize(slave, (30, 120))
             proc = subprocess.Popen([sys.executable, "-c", script], stdin=slave,
-                                    stdout=slave, stderr=slave, env=dict(os.environ, TERM="xterm-256color",
-                                    COLORTERM="truecolor", PROMPT_TOOLKIT_COLOR_DEPTH="DEPTH_24_BIT"))
+                                    stdout=slave, stderr=slave, env=dict(os.environ, LUCHTAR_CONSOLE="1", TERM="xterm-256color",
+                                    NO_COLOR="", COLORTERM="truecolor", PROMPT_TOOLKIT_COLOR_DEPTH="DEPTH_24_BIT"))
             os.close(slave)
             data = bytearray()
             def wait_for(marker):
@@ -514,7 +514,7 @@ class AdministrationTerminal(unittest.TestCase):
                                  "Conexión Browser comprobada", "última verificación:",
                                  "Agregar y administrar carpetas vinculadas (opcional)",
                                  "Instalar y conectar proveedores", "Consultar ejecuciones y resultados",
-                                 "Cerrar la interfaz sin detener el servicio"):
+                                 "Cerrar la interfaz. Revisa antes los Jobs activos"):
                     self.assertIn(fragment.encode(), data)
                 # Truecolor SGR values from the historical palette. Assert that
                 # the title, active action, and successful observation are rendered.
