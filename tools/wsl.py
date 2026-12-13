@@ -24,6 +24,10 @@ SYSTEM = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LC_ALL": "C
 PACKAGES = {("git",), ("gh",), ("adb",), ("unzip",), ("gpg",), ("unzip", "gpg")}
 BASE = ("git", "python3.12", "python3.12-venv", "ca-certificates")
 RESTART = 75
+PRIVILEGED = {
+    "root", "sudo", "admin", "adm", "wheel", "docker", "lxd", "incus", "incus-admin",
+    "libvirt", "disk", "shadow", "podman", "systemd-journal", "kvm", "tty", "input",
+}
 
 
 def require(ok, message):
@@ -31,11 +35,15 @@ def require(ok, message):
         raise SystemExit(message)
 
 
+def trusted_parent(path):
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+            f"Directorio de sistema inseguro: {path}. Se conserva.")
+
+
 def trusted(path, *, missing=False):
     for parent in reversed(path.parents):
-        info = parent.lstat()
-        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
-                "Directorio de sistema inseguro. Se conserva.")
+        trusted_parent(parent)
     if not missing or os.path.lexists(path):
         info = path.lstat()
         require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
@@ -79,9 +87,13 @@ def account(name):
     info = home.lstat()
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == entry.pw_uid
             and home.resolve(strict=True) == home, "Home ajeno o enlazado. Se conserva.")
-    parent = home.parent.lstat()
-    require(parent.st_uid == 0 and not parent.st_mode & 0o022, "Directorio de homes inseguro.")
+    trusted_parent(home.parent)
     return entry
+
+
+def check_groups(gids):
+    groups = PRIVILEGED.intersection(grp.getgrgid(g).gr_name for g in gids)
+    require(not groups, "Grupos incompatibles: " + ", ".join(sorted(groups)) + ".")
 
 
 def operational(entry):
@@ -91,11 +103,8 @@ def operational(entry):
     require(sum(p.pw_uid == entry.pw_uid for p in pwd.getpwall()) == 1, "UID compartido.")
     require(stat.S_IMODE(Path(entry.pw_dir).lstat().st_mode) == 0o700,
             "Se requiere home privado (0700). Se mantienen los permisos existentes.")
-    groups = {grp.getgrgid(g).gr_name for g in os.getgrouplist(name, entry.pw_gid)}
-    require(not sudo_access(name) and not groups.intersection({
-        "root", "sudo", "admin", "adm", "wheel", "docker", "lxd", "incus", "incus-admin",
-        "libvirt", "disk", "shadow", "podman", "systemd-journal", "kvm", "tty", "input"}),
-        "La cuenta operativa tiene privilegios incompatibles. Se conservan sus permisos.")
+    check_groups(os.getgrouplist(name, entry.pw_gid))
+    require(not sudo_access(name), "La política sudo permite ejecutar comandos.")
     # Inspect effective access (including ACLs) after dropping all identities.
     check = command("/usr/bin/setpriv", "--reuid", name, "--regid", str(entry.pw_gid), "--init-groups",
                     "--no-new-privs", "/usr/bin/python3.12", "-ISB", "-c", """
@@ -110,11 +119,18 @@ paths.extend(p.pw_dir for p in pwd.getpwall() if p.pw_uid != os.getuid()
              and (p.pw_uid == 0 or 1000 <= p.pw_uid < 65534) and p.pw_dir.startswith('/'))
 status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
 if (os.getuid() != os.geteuid() or not os.getuid()
-        or any(int(status[key], 16) for key in ('CapEff', 'CapPrm', 'CapAmb'))
-        or any(os.access(p, os.W_OK) for p in paths)):
-    sys.exit(1)
+        or any(int(status[key], 16) for key in ('CapEff', 'CapPrm', 'CapAmb'))):
+    sys.exit(2)
+for path in paths:
+    if os.access(path, os.W_OK):
+        print(ascii(path))
+        sys.exit(3)
 """, capture=True, check=False)
-    require(check.returncode == 0, "Acceso privilegiado o indeterminado. Revisa grupos, ACL y sockets.")
+    if check.returncode == 2:
+        raise SystemExit("Identidad o capacidades privilegiadas.")
+    if check.returncode == 3:
+        raise SystemExit("Acceso de escritura incompatible: " + check.stdout.strip())
+    require(check.returncode == 0, "Acceso indeterminado. Revisa grupos, ACL y sockets.")
 
 
 def operator(default, fresh):
@@ -134,9 +150,17 @@ def operator(default, fresh):
             continue
         candidates.append(user.pw_name)
     if not candidates:
-        require(not any(p.pw_name == "projectos" for p in users) and not os.path.lexists("/home/projectos"),
-                "Cuenta o home projectos ocupado. Se conservan las cuentas y permisos.")
-        return "projectos", True
+        name = "projectos"
+        taken = PRIVILEGED | {p.pw_name for p in users} | {g.gr_name for g in grp.getgrall()}
+        if name in taken or os.path.lexists("/home/" + name):
+            require(not fresh, "Cuenta, grupo o home projectos ocupado. Revisa la inicialización de Ubuntu.")
+            name = input("projectos ocupado. Nombre libre para una cuenta nueva sin sudo (Intro cancela): ")
+            require(name, "Preparación cancelada. Se conservan las cuentas y los datos.")
+            require(re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name),
+                    "Usa hasta 32 letras minúsculas, cifras, _ o -, empezando por una letra.")
+            require(name not in taken and not os.path.lexists("/home/" + name),
+                    "Cuenta, grupo o home ocupado. Repite con otro nombre libre.")
+        return name, True
     if default in candidates:
         return default, False
     if len(candidates) == 1:
@@ -148,10 +172,13 @@ def operator(default, fresh):
 
 def prepare_operator(name, create, fresh):
     if create:
-        command("/usr/sbin/adduser", "--disabled-password", "--gecos", "", name)
+        # Never adopt or chmod a pre-existing home, even after a delayed confirmation.
+        home = Path("/home") / name
+        trusted_parent(home.parent)
+        require(not os.path.lexists(home), "Home ocupado. Se conserva. Repite con otro nombre libre.")
+        command("/usr/sbin/useradd", "--create-home", "--home-dir", str(home), "--user-group",
+                "--shell", "/bin/bash", "-K", "HOME_MODE=0700", name)
     user = account(name)
-    if create:
-        os.chmod(user.pw_dir, 0o700, follow_symlinks=False)
     require(not fresh or user.pw_uid == 1000, "UID inicial inesperado. Revisa OOBE desde Windows.")
     operational(user)
 
@@ -316,7 +343,9 @@ def effective(since, expected, *, quiet=False):
                   for p in Path("/proc/sys/fs/binfmt_misc").glob("WSLInterop*"))
     if (Path("/proc/1/comm").read_text().strip() != "systemd" or shared or interop
             or since > boot + start / os.sysconf("SC_CLK_TCK") + 1):
-        restart()
+        print("Revisa montajes, interop y systemd. Guarda el trabajo antes de reiniciar la distribución desde Windows.",
+              file=sys.stderr)
+        raise SystemExit(RESTART)
     memory = int(re.search(r"^MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)[1])
     swap = int(re.search(r"^SwapTotal:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)[1])
     processors = len(os.sched_getaffinity(0))
@@ -335,12 +364,6 @@ def effective(since, expected, *, quiet=False):
                 and (not ram or int(ram) * 0.8 <= memory <= int(ram))
                 and (not disk or int(disk) * 0.98 <= swap <= int(disk)),
                 "Recursos distintos de .wslconfig. Revisa los límites y reinicia WSL cuando sea seguro.")
-
-
-def restart():
-    print("Revisa montajes e interop. Guarda el trabajo y termina solo esta distribución desde Windows "
-          "con wsl --terminate <nombre>. Vuelve a abrirla y repite la entrada.")
-    raise SystemExit(RESTART)
 
 
 # Move only the runuser child out of the admin's user slice before
@@ -418,13 +441,22 @@ def entry_bytes(name):
 
 def install(name, source, sha):
     require(re.fullmatch("[0-9a-f]{40}", sha), "SHA inválido.")
-    require(as_operator(name, "cd " + shlex.quote(str(source)) + " && exec ./install.sh") == 0,
-            "Instalación pendiente. Consulta el diagnóstico del instalador y repite la entrada.")
+    # Never drive product maintenance just to finish system preparation.
     require(as_operator(name, f"""
-set -eu
+kit="$HOME/.local/share/luchtar"
+if test -x "$HOME/.local/bin/project-os" && test -d "$kit/.git"; then exit 0; fi
+expected={sha}
+if test -x "$HOME/.local/bin/project-os-v3" && test -d "$kit/.git" && ! test -e "$kit/.git/project-os-ui-pending"; then
+    expected=$(/usr/bin/git -C "$kit" rev-parse refs/project-os/installed-v1)
+fi
+cd {shlex.quote(str(source))}
+./install.sh
+test -x "$HOME/.local/bin/project-os"
+test "$(/usr/bin/git -C "$kit" rev-parse refs/project-os/installed-v1)" = "$expected"
+""") == 0, "Instalación pendiente. Consulta el diagnóstico del instalador y repite la entrada.")
+    require(as_operator(name, """
 test "$(command -v project-os)" = "$HOME/.local/bin/project-os"
-test "$(/usr/bin/git -C "$HOME/.local/share/luchtar" rev-parse refs/project-os/installed-v1)" = {sha}
-""") == 0, "Launcher o revisión pendiente. Revisa el perfil y el estado de mantenimiento.")
+""") == 0, "Comando pendiente. Revisa el perfil o repite la entrada si cancelaste el alta.")
 
 
 def provision(source, sha, atomic_file, expected):
@@ -459,13 +491,16 @@ def provision(source, sha, atomic_file, expected):
     require(not base_missing(), "Faltan paquetes base. Revisa APT.")
     if new != old:
         atomic_file(CONF, new.encode(), mode=info.st_mode & 0o777 if info else 0o644, replace=True)
-        restart()
-    require(initial == str(account(name).pw_uid), "Usuario predeterminado distinto del operativo. Revisa WSL.")
-    effective(CONF.stat().st_mtime, limits)
-    verify_session(name)
+    # Publish the consented system changes together, before the distro restart.
+    # Both session and APT check effective isolation before use.
     if publish:
         atomic_file(CONSOLE, entry, mode=0o755, replace=True)
     require(entry_bytes(name) == entry, "No se confirmó la entrada administrativa.")
+    if new != old:
+        raise SystemExit(RESTART)
+    require(initial == str(account(name).pw_uid), "Usuario predeterminado distinto del operativo. Revisa WSL.")
+    effective(CONF.stat().st_mtime, limits)
+    verify_session(name)
     install(name, source, sha)
 
 
@@ -500,6 +535,7 @@ def dispatch(name, action, args):
             "Revisa el usuario predeterminado y el aislamiento de Ubuntu.")
     require(not re.search(r"(?:^|:)/mnt/[a-z](?:/|:|$)", os.environ.get("PATH", "")),
             "Se detectó PATH de Windows.")
+    check_groups({os.getgid(), *os.getgroups()})
     checks = login_checks(name, native=True)
     if action == "session" and not args:
         # An open wsl.exe keeps the distro alive while the GUI awaits consent.

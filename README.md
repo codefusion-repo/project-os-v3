@@ -18,7 +18,7 @@ Abre PowerShell en una carpeta vacía y ejecuta:
 curl.exe -fsSL -o luchtar-install.ps1 https://luchtar.codefusion.cl/luchtar-install.ps1; if ($LASTEXITCODE -eq 0) { .\luchtar-install.ps1 }
 ```
 
-Confirma el registro del comando.
+Confirma los cambios propuestos. Para renovar un comando anterior, repite este paso en otra carpeta vacía. Si Luchtar reconoce la versión instalada, muestra dónde guardará la copia y conserva la distribución elegida. Si no la reconoce, revisa la [procedencia del archivo y el PATH](local-bridge/SECURITY.md#consola-de-administración). El instalador aún no está firmado. Respeta la política de PowerShell.
 
 ### Instalar y volver a abrir
 
@@ -29,7 +29,8 @@ luchtar
 ```
 
 - **Primer inicio.** Si falta WSL, acepta su habilitación. Para crear la distribución se requiere WSL 2.4.10 o posterior. Pulsa Intro para crear o usar **Luchtar**, o escribe el nombre exacto de una Ubuntu 24.04 LTS dedicada y de confianza en WSL2. Se recordará la selección.
-- **Preparación.** Guarda el trabajo de todas las distribuciones antes de aceptar cambios globales de recursos o red. Revisa el destino y autoriza la preparación administrativa. Si se exige reiniciar, hazlo y repite `luchtar`. Luchtar prepara systemd, Git y Python, desactiva el montaje automático y la integración con Windows y utiliza una cuenta operativa sin privilegios (`projectos` en un alta nueva). Si Ubuntu pide crear otra cuenta, cancela y revisa el alta.
+- **Preparación.** Guarda el trabajo de todas las distribuciones antes de aceptar cambios globales de recursos o red. Revisa el destino y autoriza la preparación administrativa. Si se exige reiniciar, hazlo y repite `luchtar`. Luchtar prepara systemd, Git y Python, desactiva el montaje automático y la integración con Windows y utiliza una cuenta operativa sin privilegios (`projectos` en un alta nueva). Si aparece el asistente de alta de Ubuntu, cancela y revisa la inicialización.
+- **Ubuntu existente.** Luchtar muestra el motivo si descarta una cuenta. Si ninguna sirve y el nombre o directorio habitual está ocupado, indica un nombre libre para una cuenta operativa nueva o pulsa Intro para cancelar. Revisa la cuenta y el plan antes de aceptar. Los proyectos, permisos y sesiones de la cuenta anterior permanecen allí.
 - **En los siguientes inicios**, Luchtar te ofrece instalar una revisión nueva si puede verificarla. Puedes rechazarla. Sin conexión, evidencia o permiso de mantenimiento se abre la instalación sana. Tras una actualización correcta, vuelve a ejecutar `luchtar`. En la TUI puedes consultar **Entorno y diagnóstico** y buscar revisiones manualmente en **Actualización**.
 - **Con Local Bridge preparado**, el coordinador requiere una sesión de GitHub CLI de sistema (`gh`), acceso local habilitado y permiso de mantenimiento remoto. Revisa los Jobs antes de continuar. Solo si aceptas ambos alcances, usa **Integraciones → Local Bridge → Reconectar** y **Opciones avanzadas → Habilitar mantenimiento remoto del kit**. Puedes solicitar la actualización desde la TUI o desde Browser con autorización. Si la solicitud queda en curso, comprueba el resultado en **Job Monitor** antes de salir. Actualizar el entorno Ubuntu no renueva el [comando de Windows](local-bridge/SECURITY.md#consola-de-administración).
 

@@ -570,6 +570,18 @@ def install(confirm=terminal_consent, *, source=None, recover=None, startup=Fals
                 private_dir(guard)
             pending_bridge = present(guard / "active.json")
             managed_bridge = pending_bridge or present(bridge / ".venv") or present(home / ".project-os-bridge")
+            if source and not present(launcher) and not pending_bridge and not present(kit / PENDING):
+                # A prepared installation may predate the project-os command.
+                # Keep its launcher for existing callers, including older Bridge runtimes.
+                (head, bound, integrated), _, _ = checkout(kit)
+                if head != bound or integrated != bound:
+                    raise ProjectError("Revisa los refs instalados antes de recuperar el comando.")
+                ui = load_blob(kit, bound, UI)
+                ui.check_launcher(kit, launcher.with_name("project-os-v3"), bound)
+                if not confirm("Publicar project-os desde la instalación existente", ["Revisión " + bound]):
+                    return False
+                ui.publish(kit, bound, launcher, bound, missing=True)
+                return True
             if startup and (managed_bridge or present(kit / PENDING)):
                 raise ProjectError("Revisa el estado de instalación en Actualización antes de continuar.")
             if recover or not managed_bridge:

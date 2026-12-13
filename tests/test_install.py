@@ -619,18 +619,43 @@ service.prepare_ui(current, target)
         with patch.dict(os.environ, self.env):
             self.assertFalse(install(confirm, startup=True))  # current
             target = self.next_main()
-            for failure in ({"offline": True}, {"expired": True}):
+            for failure in ({"expired": True}, {"offline": True}):
                 self.set_evidence(**failure)
                 self.assertFalse(install(confirm, startup=True))
             confirm.assert_not_called()
+            offline = self.install(menu="home")
+            self.assertEqual(offline.returncode, 0, offline.stderr)
+            self.assertIn("fixture TUI", offline.stdout)
             self.set_evidence()
             self.assertFalse(install(confirm, startup=True))
             confirm.assert_called_once()
             self.assertIn("Revisión " + target, confirm.call_args.args[1])
             self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
+            self.assertIn("fixture TUI", self.install(menu="home").stdout)
             confirm.return_value = True
             self.assertTrue(install(confirm, startup=True))
             self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), target)
+
+    def test_recover_renamed_command_from_installed_blob_without_product_update(self):
+        self.bootstrap_ui()
+        previous = self.launcher.with_name("project-os-v3")
+        self.launcher.rename(previous)
+        original = previous.read_bytes()
+        self.next_main()
+        self.set_evidence(offline=True)
+        refs = self.git(self.kit, "show-ref")
+        previous.write_bytes(b"foreign")
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertFalse(self.launcher.exists())
+        previous.write_bytes(original)
+        self.install(reply="n")
+        self.assertFalse(self.launcher.exists())
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(previous.read_bytes(), original)
+        self.assertEqual(self.launcher.read_bytes(), original)
+        self.assertEqual(self.git(self.kit, "show-ref"), refs)
+        self.assertIn("fixture TUI", self.install(menu="home").stdout)
 
     def test_noop_preserves_refs_launcher_profile_and_ui(self):
         self.bootstrap_ui()

@@ -16,6 +16,7 @@ El instalador interno `install.sh` fija el SHA-256 de `local-bridge/src/project_
 
 - `~/.local/share/luchtar` contiene el checkout privado. `refs/project-os/installed-v1` vincula la instalación y su reflog registra CI y digest. `refs/project-os/integrated-main-v1` identifica la línea integrada. La UI elige el entorno privado del digest de `tools/requirements-ui.lock`.
 - `~/.local/bin/project-os` se publica desde `tools/launcher.py` bajo el mismo bloqueo. Comprueba origen, refs y blobs antes del despacho. Los archivos ajenos bloquean la publicación. La [recuperación local](../local-bridge/WSL-VALIDATION.md#mantenimiento-y-recuperación) usa Python del sistema aun sin UI ni wheel.
+- Una entrada protegida anterior que aún invoca `project-os-v3` puede abrir su instalación directamente. Si al preparar Ubuntu falta `project-os`, el instalador puede publicarlo desde el blob ya instalado bajo bloqueo y con consentimiento. Exige refs coincidentes y el comando anterior íntegro, conserva ese archivo para sus consumidores y no inicia mantenimiento de Bridge.
 - `local-bridge/.venv` contiene el runtime. Su receipt determina la revisión metodológica incluso si el checkout quedó más avanzado tras un rollback. La instancia `~/.project-os-bridge`, los proveedores en `~/.local/share/project-os-v3/providers` y los repositorios de trabajo tienen ciclos independientes.
 - Los cambios persistentes requieren migraciones versionadas desde las estables soportadas y pruebas de actualización y recuperación que preserven datos, sesiones, Jobs, artefactos e historial.
 
