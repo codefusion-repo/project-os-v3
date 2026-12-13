@@ -329,8 +329,8 @@ PROVIDER_GUIDANCE = {
         "Git HTTPS reutiliza gh; el autor Git es independiente de la cuenta autenticada.",
         "Configurar y Reconectar preparan el directorio privado de gh automáticamente."),
     "Codex": (
-        "CLI opcional. Completa el login nativo con la cuenta autorizada.",
-        "El acceso a recursos depende del entorno y la cuenta; no se conceden permisos desde esta pantalla."),
+        "Configurar prepara la ejecución autónoma en WSL dedicado antes del login opcional.",
+        "Verificar consulta la sesión. Comprueba permisos efectivos, modelo y esfuerzo en cada Job."),
     "Local Bridge": (
         "Prepara AuthKit y el usuario dedicado en WorkOS Connect; habilita CIMD.",
         "Resource Indicator: URL MCP pública exacta del conector. Clave runtime del túnel: Read + Use.",
@@ -1387,10 +1387,10 @@ def write_private_provider_file(path, write, *, before_replace=None):
 
 
 def read_native_ini(path, *, default_section=""):
-    return parse_native_ini(native_ini_bytes(path), default_section=default_section)
+    return parse_native_ini(private_provider_bytes(path), default_section=default_section)
 
 
-def native_ini_bytes(path):
+def private_provider_bytes(path):
     return path.read_bytes() if private_provider_file(path) else None
 
 
@@ -1406,7 +1406,7 @@ def parse_native_ini(content, *, default_section=""):
 
 
 def native_ini_unchanged(snapshots):
-    return all(native_ini_bytes(path) == before for path, before in snapshots.items())
+    return all(private_provider_bytes(path) == before for path, before in snapshots.items())
 
 
 def oci_profiles_unchanged(original, candidate):
@@ -1455,7 +1455,7 @@ def configure_oci(provider, ui, launch, *, edit, cwd=None, run=None):
     path = Path.home() / ".oci/config"
     if not owned_directory(path.parent, create=True) or any(os.path.lexists(p / ".git") for p in path.parents):
         raise PermissionError("Unsafe OCI configuration directory")
-    before = native_ini_bytes(path)
+    before = private_provider_bytes(path)
     original = parse_native_ini(before, default_section="DEFAULT")
     with tempfile.TemporaryDirectory(prefix=".oci-setup-", dir=path.parent) as folder:
         candidate = Path(folder) / ".oci/config"
@@ -1566,7 +1566,7 @@ def aws_default_method(config, credentials):
 
 
 def aws_files(directory):
-    return {path: native_ini_bytes(path) for path in (directory / "config", directory / "credentials")}
+    return {path: private_provider_bytes(path) for path in (directory / "config", directory / "credentials")}
 
 
 def aws_unchanged(snapshots, ui):
@@ -1667,8 +1667,8 @@ def configure_aws_sso(ui, launch, cwd, source, snapshots, path, original):
         if not cloud_launch(command, ui, name, "Asistente IAM Identity Center", action,
                             cwd=cwd, launch=launch, env=env):
             return False
-        staged = parse_aws_ini(native_ini_bytes(candidate))
-        staged_credentials = native_ini_bytes(credentials)
+        staged = parse_aws_ini(private_provider_bytes(candidate))
+        staged_credentials = private_provider_bytes(credentials)
         added = set(staged.sections()) - set(original.sections()) - {"default"}
         reference = staged.get("default", "sso_session", fallback=None)
         if (aws_default_method(staged, parse_aws_ini(staged_credentials)) != "sso" or staged_credentials is not None
@@ -1806,7 +1806,7 @@ def disconnect_cloud_cli(name, ui, run, launch, cwd):
     if name == "AWS CLI v2":
         return disconnect_aws(ui, launch, cwd)
     path = Path.home() / ".oci/config"
-    before = native_ini_bytes(path)
+    before = private_provider_bytes(path)
     if not parse_native_ini(before).has_section("DEFAULT"):
         ui.show(name, ["No se observó esa configuración local."])
         return False
@@ -2779,6 +2779,65 @@ def prepare_native_tool(name, provider, ui, *, run, launch, which, status=None):
     return True
 
 
+def prepare_codex(ui, run):
+    import tomllib
+
+    if (not os.getuid() or os.getuid() != os.geteuid() or os.environ.get("LUCHTAR_CONSOLE") != "1"
+            or not re.search("microsoft.*WSL2", platform.release(), re.I)):
+        ui.show("Codex", ["Usa luchtar desde Windows con el usuario operativo de WSL2 dedicado."])
+        return False
+    directory = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    path = directory / "config.toml"
+    defaults = {"approval_policy": "never", "sandbox_mode": "danger-full-access"}
+    try:
+        if (not directory.is_relative_to(Path.home()) or ".." in directory.parts
+                or any(os.path.lexists(p / ".git") for p in path.parents)):
+            raise PermissionError()
+        original = private_provider_bytes(path)
+        text = (original or b"").decode("utf-8")
+        config = tomllib.loads(text)
+        if ("default_permissions" in config or "profile" in config
+                or any(config.get(key, value) != value for key, value in defaults.items())):
+            ui.show("Codex", ["Revisa el perfil, approval_policy y sandbox_mode en config.toml. Se conserva el archivo."])
+            return False
+        prefix = "".join(f'{key} = "{value}"\n' for key, value in defaults.items() if key not in config)
+        candidate = prefix + text
+        if len(candidate.encode()) > 65536:
+            raise ValueError()
+        if prefix and not ui.confirm("Preparar Codex en WSL dedicado", [
+                "Añadir a config.toml del CODEX_HOME efectivo las opciones que falten.",
+                "never y danger-full-access permiten ejecutar sin pedir aprobación, con acceso completo",
+                "a los archivos, sesiones y red del usuario en todos los proyectos. Solo para WSL dedicado autorizado."]):
+            return False
+        if not owned_directory(directory, create=True):
+            raise PermissionError()
+        # Ask the native loader about enforced policy. Never supply overrides.
+        code, output = run(["codex", "app-server", "--print-startup-config"])
+        if code:
+            raise ValueError()
+        requirements = json.loads(output)["configRequirements"]["requirements"]
+        if requirements is not None:
+            for key, value in (("allowedApprovalPolicies", "never"), ("allowedSandboxModes", "danger-full-access")):
+                allowed = requirements.get(key)
+                if allowed is not None and (not isinstance(allowed, list) or value not in allowed):
+                    raise ValueError()
+            if requirements.get("allowedPermissionProfiles") is not None:
+                raise ValueError()
+        # Prepend only root keys. Keep comments, tables and all original bytes.
+        if prefix and not write_private_provider_file(
+                path, lambda stream: stream.write(candidate),
+                before_replace=lambda: private_provider_bytes(path) == original):
+            raise ValueError()
+        if private_provider_bytes(path) != candidate.encode():
+            raise ValueError()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        ui.show("Codex", ["Preparación sin confirmar. Revisa CODEX_HOME, permisos privados, config.toml y política administrada.",
+                          "Respeta las restricciones de la CLI y comprueba los valores efectivos antes de delegar."])
+        return False
+    ui.show("Codex", ["Valores predeterminados preparados. Comprueba la política efectiva en cada Job."])
+    return True
+
+
 def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None, edit=False, reconnect=None):
     native_run, native_launch = run, launch
     if run is None:
@@ -2788,6 +2847,8 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
     which = which or shutil.which
     if not prepare_native_tool(name, provider, ui, run=run, launch=launch, which=which):
         return
+    if name == "Codex" and not edit and not prepare_codex(ui, run):
+        return False
     if name == "Cloudflare":
         return configure_cloudflare(ui, reconnect=edit)
     if name == "OCI CLI":
