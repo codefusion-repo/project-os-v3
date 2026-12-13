@@ -572,7 +572,7 @@ class Administration:
                 self.providers.repair_netlify_reference(self.ui, root=self.root)
             elif installed == "Instalado" or self.providers.prepare_native_tool(
                     "Netlify", provider, self.ui,
-                    run=lambda args: self.providers.probe(args, cwd=self.root),
+                    run=self.providers.probe,
                     launch=lambda args: self.providers.execute(args, cwd=self.root), which=shutil.which):
                 self.ui.command_result(name, [self.providers.netlify_status()])
 

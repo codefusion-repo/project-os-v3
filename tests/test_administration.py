@@ -486,9 +486,15 @@ class Providers(unittest.TestCase):
                             nonlocal global_account
                             tool, *flags = args
                             self.assertEqual(tool, "firebase")
-                            self.assertEqual(env["GOOGLE_APPLICATION_CREDENTIALS"], os.devnull)
                             self.assertNotIn("FIREBASE_TOKEN", env)
                             path = Path(cwd or Path.cwd()).resolve()
+                            if flags == ["--version"]:
+                                self.assertNotIn("GOOGLE_APPLICATION_CREDENTIALS", env)
+                                self.assertEqual(env["HOME"], str(path))
+                                self.assertNotEqual(env["HOME"], str(Path.home()))
+                            else:
+                                self.assertEqual(env["GOOGLE_APPLICATION_CREDENTIALS"], os.devnull)
+                                self.assertEqual(env.get("HOME"), os.environ.get("HOME"))
                             commands.append(tuple(flags))
                             paths.append(path)
                             # Model the v15.38.1 logger's scoped creation and cleanup.
@@ -537,7 +543,9 @@ class Providers(unittest.TestCase):
                             self.assertFalse(ui.shown)
                         else:
                             self.assertEqual(commands, [version, listing, *action_commands, version, listing])
-                            self.assertEqual(len(set(paths[2:-2])), 1)
+                            session_paths = {path for flags, path in zip(commands[2:-2], paths[2:-2])
+                                             if flags != version}
+                            self.assertEqual(len(session_paths), 1)
                         for path in paths:
                             self.assertFalse(path.is_relative_to(project))
                             self.assertFalse(path.exists())
@@ -783,6 +791,43 @@ printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
                 with patch.object(sdk, "metadata", side_effect=[json.dumps({"version": version}).encode(), b"<html/>"]):
                     with self.assertRaises(ValueError):
                         setup.official_release(setup.NATIVE["Google Cloud CLI"])
+
+    def test_configure_reconnect_and_netlify_pat_isolate_version_probes(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            ui = RecordingUI()
+            provider = setup.NATIVE["Cloudflare"]
+            def run(args, **kwargs):
+                self.assertIn(args[0], ("wrangler", "netlify"))
+                self.assertEqual(args[1:], ["--version"])
+                self.assertEqual(kwargs["env"]["HOME"], str(kwargs["cwd"]))
+                self.assertNotEqual(Path(kwargs["cwd"]), root)
+                self.assertNotIn("FIXTURE_SECRET", kwargs["env"])
+                self.assertNotIn("CLOUDFLARE_API_TOKEN", kwargs["env"])
+                self.assertNotIn("NETLIFY_AUTH_TOKEN", kwargs["env"])
+                return subprocess.CompletedProcess(args, 1, "", "")
+            with (patch.dict(os.environ, {"FIXTURE_SECRET": "fixture", "CLOUDFLARE_API_TOKEN": "fixture",
+                                          "NETLIFY_AUTH_TOKEN": "fixture"}),
+                  patch.object(setup.subprocess, "run", side_effect=run) as child,
+                  patch.object(setup.shutil, "which", return_value="/fixture/cli"),
+                  patch.object(setup, "configure_cloudflare") as auth,
+                  patch.object(setup, "netlify_status") as pat):
+                for edit in (False, True):
+                    self.assertFalse(setup.native_setup("Cloudflare", provider, ui, root=root, edit=edit,
+                                                        which=lambda _: "/fixture/wrangler"))
+                self.assertEqual(child.call_count, 2)
+                auth.assert_not_called()
+                ui.menu = Mock(side_effect=["verify", "back"])
+                admin = tui.Administration(selector, setup, ui=ui)
+                admin.root = root
+                # The default which of native_detect is bound before patching;
+                # inject availability, not a session runner, for this fixture.
+                native_detect = setup.native_detect
+                with patch.object(setup, "native_detect", side_effect=lambda provider, **kwargs:
+                                  native_detect(provider, **{**kwargs, "which": lambda _: "/fixture/netlify"})):
+                    admin.netlify_pat()
+                pat.assert_not_called()
+                self.assertEqual(child.call_count, 5)
 
     def test_native_detection_uses_credential_free_version_probe(self):
         def run(args, **kwargs):

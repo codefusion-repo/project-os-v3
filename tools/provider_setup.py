@@ -271,7 +271,7 @@ def guide(mode, run=probe, out=print):
         raise ValueError("Modo inválido")
     out("Project OS — configuración de proveedores de la instalación")
     for name in ("git", "gh", "python3", "codex", "infisical", "vercel", "wrangler", "netlify", "firebase", "aws", "oci", "gcloud", "adb", "systemctl"):
-        rc, _ = run([name, "--version"])
+        rc, _ = version_output([name, "--version"], run=run)
         out(name + ": " + ("AVAILABLE" if rc == 0 else "UNAVAILABLE_OR_FAILED"))
     if mode in ("terminal", "both"):
         out("Terminal: utiliza un agente autorizado en el checkout; el selector no ejecuta workflows.")
@@ -3182,7 +3182,9 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
     if launch is None:
         launch = lambda args, **kwargs: execute(args, cwd=root, **kwargs)
     which = which or shutil.which
-    if not prepare_native_tool(name, provider, ui, run=run, launch=launch, which=which):
+    # Version detection and preparation must not use the session runner.
+    if not prepare_native_tool(name, provider, ui, run=probe if native_run is None else native_run,
+                               launch=launch, which=which):
         return
     if name == "Codex" and not edit and not prepare_codex(ui, run):
         return False
