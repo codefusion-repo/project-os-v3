@@ -88,56 +88,68 @@ function Get-KiB([string]$Size, [switch]$Memory) {
 }
 
 function Get-WslPlan([string]$Text, $Support, [switch]$UseNat) {
-    $lines = [regex]::Split($Text, '(?<=\n)|(?<=\r)(?!\n)')
+    # WSL's text reader normalizes CRLF, but a bare CR can be swallowed by
+    # a comment. Never interpret that file as independent physical lines.
+    if ($Text -cmatch '\r(?!\n)') { throw 'Fin de linea ambiguo en .wslconfig. Revisa el archivo.' }
+    $lines = [regex]::Split($Text, '(?<=\n)')
     $section = ''
     $values = @{}
     $changes = @()
+    $continued = $false
     for ($i = 0; $i -lt $lines.Count; $i++) {
         $line = $lines[$i]
-        # WSL 2.6.1 configfile.cpp: only space/tab and #. A continuation can
-        # consume a section or setting that looks independent on the next line.
-        if ($line -notmatch '^[ \t]*(?:\[|(?:networkingMode|firewall|memory|processors|swap)[ \t]*=)') { continue }
-        if ($i -gt 0 -and $lines[$i-1] -match '(?<!\\)(?:\\\\)*\\[\r\n]+\z' -and $lines[$i-1] -notmatch '^[^"#]*#') {
-            throw 'Continuacion ambigua en .wslconfig. Revisa el archivo.'
-        }
+        $managed = $line.ToLowerInvariant() -cmatch '^[ \t]*(?:\[|(?:networkingmode|firewall|memory|processors|swap)[ \t]*=)'
+        # Track potential continuations across the original physical lines.
+        # A # is a standalone comment only outside such a chain. Reject a
+        # chain that can consume a section or managed setting; do not parse
+        # arbitrary WSL values or guess their quoting context.
+        if ($continued -and $managed) { throw 'Continuacion ambigua en .wslconfig. Revisa el archivo.' }
+        $continued = ($continued -or $line -cnotmatch '^[ \t]*#') -and
+            $line -cmatch '(?<!\\)(?:\\\\)*\\\r?\n\z'
+        if (!$managed) { continue }
         if ($line -match '^[ \t]*\[') {
             if ($line -cnotmatch '^[ \t]*\[([A-Za-z][A-Za-z0-9]*)\][ \t]*(?:#.*)?[\r\n]*\z') {
                 throw 'Seccion ambigua en .wslconfig. Revisa el archivo.'
             }
-            $section = $Matches[1]
+            $section = $Matches[1].ToLowerInvariant()
+            # A valid section header cannot continue into the next line.
+            $continued = $false
             continue
         }
-        if ($section -notin 'wsl2','experimental' -or
+        if ($section -cnotin 'wsl2','experimental' -or
             $line -cnotmatch '^([ \t]*([A-Za-z0-9]+)[ \t]*=[ \t]*)([^#;\r\n]*?)([ \t]*(?:[#;].*)?[\r\n]*)\z') { continue }
-        $prefix, $key, $value, $suffix = $Matches[1], $Matches[2], $Matches[3], $Matches[4]
+        $prefix, $key, $value, $suffix = $Matches[1], $Matches[2].ToLowerInvariant(), $Matches[3], $Matches[4]
+        if ($key -ceq 'networkingmode') { $key = 'networkingMode' }
         # WslCoreConfig shares each network key across both sections.
-        if ($key -in 'firewall','networkingMode') {
+        if ($key -cin 'firewall','networkingMode') {
             if ($suffix -match '^[ \t]*;' -or $value -cnotmatch '^[A-Za-z0-9]*(?:"[A-Za-z0-9]*"[A-Za-z0-9]*)*$') {
                 throw "Valor ambiguo de $key en .wslconfig. Revisa el archivo."
             }
-            $value = $value.Replace('"', '')
-        } elseif ($section -ne 'wsl2') { continue }
+            $value = $value.Replace('"', '').ToLowerInvariant()
+            # The restricted value grammar proves a trailing # is a comment.
+            $continued = $false
+        } elseif ($section -cne 'wsl2') { continue }
         if ($values.ContainsKey($key)) { throw "Clave duplicada en .wslconfig: $key. Revisa el archivo." }
         $wanted = $value
-        if ($key -eq 'networkingMode' -and !$Support.Network) {
-            if ($value -ne 'nat') {
+        if ($key -ceq 'networkingMode' -and !$Support.Network) {
+            if ($value -cne 'nat') {
                 $changes += 'comentar networkingMode para usar NAT nativo'
                 $lines[$i] = '# ' + $line
             }
             $values[$key] = $null
             continue
         }
-        switch ($key) {
+        switch -CaseSensitive ($key) {
             firewall {
-                if ($value -notin 'true','1') {
-                    if ($value -notin 'false','0') { throw 'Valor ambiguo de firewall en .wslconfig.' }
+                if ($value -cnotin 'true','1') {
+                    if ($value -cnotin 'false','0') { throw 'Valor ambiguo de firewall en .wslconfig.' }
                     if (-not $Support.Network) { throw 'Revisa firewall y compatibilidad de Windows antes de continuar.' }
                     $wanted = 'true'
                 }
             }
             networkingMode {
-                if ($value -eq 'mirrored' -and $UseNat -or
-                    $value -notin 'nat','mirrored','virtioproxy','consomme','bridged') { $wanted = 'nat' }
+                if ($value -ceq 'mirrored' -and $UseNat -or
+                    $value -cnotin 'nat','mirrored','virtioproxy','consomme','bridged') { $wanted = 'nat' }
             }
             processors {
                 if ($value -notmatch '^[1-9]\d*$' -or [double]$value -gt [int]::MaxValue) {
@@ -148,7 +160,7 @@ function Get-WslPlan([string]$Text, $Support, [switch]$UseNat) {
                 $bytes = Get-WslBytes $value
                 # WslCoreVm adds a page to the swap VHD. Avoid wrapping or
                 # passing a positive size to Linux as zero (disabled swap).
-                if ($null -eq $bytes -or ($key -eq 'swap' -and $bytes -gt 0 -and
+                if ($null -eq $bytes -or ($key -ceq 'swap' -and $bytes -gt 0 -and
                     ($bytes -lt 1KB -or $bytes -gt ([uint64]::MaxValue - [uint64]4KB)))) {
                     $wanted = (Get-HostLimits)[$key]
                 }

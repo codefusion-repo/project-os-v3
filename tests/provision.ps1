@@ -189,6 +189,62 @@ other=custom
         Assert-Blocked { Set-WslPolicy $file $Support -UseNat } 'duplicada|ambigu'
         Assert-True ([IO.File]::ReadAllText($file) -ceq $policy) 'sin mutacion ambigua'
     }
+    # F2: malformed boundaries must stop before consent or any copy/write,
+    # with either LF or CRLF (except the deliberately bare CR).
+    $isolated = Join-Path $dir 'f2.wslconfig'
+    $quoted = "[wsl2]`nnetworkingMode=mirrored`nkernelCommandLine=`"tag=a\`n#b`"\`n[general]`nfirewall=false"
+    $cases = @(
+        "[wsl2]`nnetworkingMode=nat`n# note`r[general]`nfirewall=0",
+        $quoted,
+        ($quoted + "`n[experimental]`nfirewall=true"),
+        ($quoted.Replace("`n","`r`n")),
+        ($quoted.Replace('mirrored','nat'))
+    )
+    $filesBefore = [IO.Directory]::GetFiles($dir, '*.bak').Count
+    foreach ($policy in $cases) {
+        [IO.File]::WriteAllText($isolated, $policy, $encoding)
+        $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($isolated))
+        foreach ($useNat in $false,$true) {
+            # Even an affirmative answer must not permit an ambiguous plan.
+            $script:Answer = 's'
+            Assert-Blocked { Set-WslPolicy $isolated $Support -UseNat:$useNat } 'ambigu'
+            Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($isolated)) -ceq $before -and
+                [IO.Directory]::GetFiles($dir, '*.bak').Count -eq $filesBefore) 'F2 ambiguo sin efectos'
+        }
+    }
+    $culture = [Threading.Thread]::CurrentThread.CurrentCulture
+    try {
+        [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('tr-TR')
+        foreach ($newline in "`n","`r`n") {
+            $policy = @('[WSL2]','NETWORKINGMODE=MIRRORED','FIREWALL=TRUE # keep \','[experimental]','autoMemoryReclaim=gradual') -join $newline
+            [IO.File]::WriteAllText($isolated, $policy, $encoding)
+            $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($isolated))
+            $values = Set-WslPolicy $isolated $Support
+            Assert-True ($values.firewall -ceq 'true' -and $values.networkingMode -ceq 'mirrored' -and
+                [Convert]::ToBase64String([IO.File]::ReadAllBytes($isolated)) -ceq $before) 'F2 true invariante intacto'
+            $policy = $policy.Replace('FIREWALL=TRUE','FIREWALL=FALSE')
+            [IO.File]::WriteAllText($isolated, $policy, $encoding)
+            $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($isolated))
+            $script:Answer = 'n'
+            Assert-Blocked { Set-WslPolicy $isolated $Support -UseNat } 'Archivo original intacto'
+            Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($isolated)) -ceq $before -and
+                [IO.Directory]::GetFiles($dir, '*.bak').Count -eq $filesBefore) 'F2 rechazo invariante'
+            $script:Answer = 's'
+            $values = Set-WslPolicy $isolated $Support -UseNat
+            $filesBefore++
+            Assert-True ($values.firewall -ceq 'true' -and $values.networkingMode -ceq 'nat' -and
+                [IO.File]::ReadAllText($isolated) -ceq $policy.Replace('MIRRORED','nat').Replace('FALSE','true') -and
+                [IO.Directory]::GetFiles($dir, '*.bak').Count -eq $filesBefore -and
+                ([IO.Directory]::GetFiles($dir, 'f2.wslconfig.*.bak') | Where-Object {
+                    [Convert]::ToBase64String([IO.File]::ReadAllBytes($_)) -ceq $before
+                })) 'F2 correccion invariante con copia'
+        }
+    } finally {
+        [Threading.Thread]::CurrentThread.CurrentCulture = $culture
+        foreach ($copy in [IO.Directory]::GetFiles($dir, 'f2.wslconfig.*.bak')) { [IO.File]::Delete($copy) }
+        [IO.File]::Delete($isolated)
+    }
+    $script:Answer = 'n'
     $nat = "[experimental]`nnetworkingMode=NAT`nfirewall=0 # keep"
     [IO.File]::WriteAllText($file, $nat)
     Assert-Blocked { Set-WslPolicy $file $Support } 'Archivo original intacto'
