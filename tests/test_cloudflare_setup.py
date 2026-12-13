@@ -88,6 +88,26 @@ class CloudflareSetup(unittest.TestCase):
             self.assertEqual(call.args[0][0], str(self.wrangler))
             self.assertNotIn(str(self.home), call.kwargs["env"]["PATH"].split(os.pathsep))
 
+    def test_autoconfig_capability_is_required_only_for_deploy(self):
+        # Official Wrangler versions upload help does not expose autoconfig.
+        def wrangler(args, **options):
+            if args[-1] == "--version":
+                return subprocess.CompletedProcess(args, 0, "4.173.1")
+            if args[-1] == "--help":
+                self.assertNotIn("CLOUDFLARE_API_TOKEN", options["env"])
+                return subprocess.CompletedProcess(args, 0, "--env-file --config --bundle")
+            self.assertNotIn("--no-autoconfig", args)
+            self.assertEqual(options["env"]["CLOUDFLARE_API_TOKEN"], TOKEN)
+            return subprocess.CompletedProcess(args, 0)
+        with (patch.object(setup.subprocess, "run", side_effect=wrangler) as run,
+              patch.object(setup, "read_cloudflare_token", return_value=(TOKEN, None)) as token):
+            self.assertEqual(setup.cloudflare_command(["deploy", f"--config={self.config}", "--no-bundle"]), 1)
+            token.assert_not_called()
+            self.assertEqual(setup.cloudflare_command(["versions", "upload", f"--config={self.config}",
+                                                        "--no-bundle"]), 0)
+            token.assert_called_once()
+            self.assertEqual(run.call_count, 5)
+
     def test_unverified_wrangler_never_receives_the_token(self):
         workspace = self.home / "project"
         workspace.mkdir()

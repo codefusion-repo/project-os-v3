@@ -1320,8 +1320,10 @@ def cloudflare_command(args):
                 if not STABLE.fullmatch(version) or not version.startswith("4."):
                     raise ValueError("WRANGLER_PUBLICATION_VERSION")
                 help_text = probe_wrangler(*args[:1 if args[0] == "deploy" else 2], "--help")
-                if any(not re.search(r"(?<!\S)--" + flag + r"\b", help_text)
-                       for flag in ("env-file", "config", "(?:no-)?bundle", "(?:no-)?autoconfig")):
+                required = ("env-file", "config", "(?:no-)?bundle")
+                if args[0] == "deploy":
+                    required += ("(?:no-)?autoconfig",)
+                if any(not re.search(r"(?<!\S)--" + flag + r"\b", help_text) for flag in required):
                     raise ValueError("WRANGLER_PUBLICATION_VERSION")
             if not publication and not re.search(r"(?m)^\s*--env-file\s", probe_wrangler("--help")):
                 raise ValueError("WRANGLER_ENV_FILE_REQUIRED")
