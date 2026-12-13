@@ -1,5 +1,5 @@
 # Run with pwsh on the existing Linux CI runner. No WSL commands or host files.
-. (Join-Path $PSScriptRoot '../provision.ps1')
+. (Join-Path $PSScriptRoot '../luchtar-install.ps1')
 
 function Assert-True($Condition, $Label) {
     if (!$Condition) { throw "Fallo de fixture: $Label" }
@@ -171,11 +171,11 @@ other=custom
         }
         $policy = 'RemoteSigned'
         Assert-HostPolicy
-        $bytes = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot '../provision.ps1'))
+        $bytes = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot '../luchtar-install.ps1'))
         function Invoke-RestMethod($Uri, $MaximumRedirection) {
             Assert-True ($MaximumRedirection -eq 0) 'sin redireccion'
             if ($Uri.EndsWith('/git/ref/heads/main')) { return @{object=@{sha=('b' * 40)}} }
-            Assert-True ($Uri.EndsWith('provision.ps1?ref=' + ('b' * 40))) 'SHA exacto'
+            Assert-True ($Uri.EndsWith('luchtar-install.ps1?ref=' + ('b' * 40))) 'SHA exacto'
             return @{content=[Convert]::ToBase64String($bytes)}
         }
         Assert-True ((Get-OfficialMain) -ceq ('b' * 40)) 'entrada oficial'
@@ -183,7 +183,7 @@ other=custom
         Assert-Blocked { Get-OfficialMain } 'main oficial'
     }
     $oldPath = $env:PATH
-    $source = Join-Path $dir 'provision.ps1'
+    $source = Join-Path $dir 'luchtar-install.ps1'
     $target = Join-Path $dir 'private path/luchtar.ps1'
     [IO.File]::WriteAllText($source, "'fixture'")
     $key = [PSCustomObject]@{Raw='%USERPROFILE%\Tools'; Writes=0}

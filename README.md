@@ -12,9 +12,9 @@ La arquitectura de producción cuenta con [aceptación operativa C01–C10](http
 
 ### Registrar el comando una vez
 
-Desde Windows, guarda [provision.ps1 del main oficial](https://raw.githubusercontent.com/codefusion-repo/project-os-v3/main/provision.ps1) con ese nombre en una carpeta privada nueva. Comprueba la dirección, el [origen y la política de scripts](local-bridge/SECURITY.md#consola-de-administración) antes de ejecutarlo. Usa PowerShell 7 o Windows PowerShell 5.1 de 64 bits en esa carpeta. No necesitas Git ni Bridge.
+Desde Windows, guarda [luchtar-install.ps1 del main oficial](https://raw.githubusercontent.com/codefusion-repo/project-os-v3/main/luchtar-install.ps1) con ese nombre en una carpeta privada nueva. Comprueba la dirección, el [origen y la política de scripts](local-bridge/SECURITY.md#consola-de-administración) antes de ejecutarlo. Usa PowerShell 7 o Windows PowerShell 5.1 de 64 bits en esa carpeta. No necesitas Git ni Bridge.
 
-Ejecuta `.\provision.ps1` y acepta el registro. Se coteja el archivo con el SHA actual de main y se agrega la carpeta privada al PATH de tu usuario. En otra sesión, comprueba con `Get-Command luchtar -All` que solo aparece `%LOCALAPPDATA%\Luchtar\luchtar.ps1`. Si Windows aún conserva el PATH anterior, vuelve a iniciar sesión. Ante una colisión o bloqueo de política, detente y revisa el origen.
+Ejecuta `.\luchtar-install.ps1` y acepta el registro. Se coteja el archivo con el SHA actual de main y se agrega la carpeta privada al PATH de tu usuario. En otra sesión, comprueba con `Get-Command luchtar -All` que solo aparece `%LOCALAPPDATA%\Luchtar\luchtar.ps1`. Si Windows aún conserva el PATH anterior, vuelve a iniciar sesión. Ante una colisión o bloqueo de política, detente y revisa el origen.
 
 ### Instalar y volver a abrir
 

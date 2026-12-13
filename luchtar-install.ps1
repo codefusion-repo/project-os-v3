@@ -270,9 +270,9 @@ function Start-Ubuntu($Name, $Payload, $Values, $Path, $Initial) {
 function Get-OfficialMain {
     $sha = (Invoke-RestMethod "$script:Repo/git/ref/heads/main" -MaximumRedirection 0).object.sha
     if ($sha -cnotmatch '^[0-9a-f]{40}$') { throw 'No se confirmo main.' }
-    $entry = Invoke-RestMethod "$script:Repo/contents/provision.ps1?ref=$sha" -MaximumRedirection 0
+    $entry = Invoke-RestMethod "$script:Repo/contents/luchtar-install.ps1?ref=$sha" -MaximumRedirection 0
     if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($PSCommandPath)) -cne ($entry.content -replace '\s','')) {
-        throw 'Obten de nuevo provision.ps1 del main oficial.'
+        throw 'Obten de nuevo luchtar-install.ps1 del main oficial.'
     }
     return $sha
 }
