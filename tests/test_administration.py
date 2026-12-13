@@ -44,6 +44,7 @@ class RecordingUI:
         self.consented = consent
         self.shown = []
         self.progress_events = []
+        self.confirmations = []
 
     def clear(self):
         pass
@@ -54,7 +55,8 @@ class RecordingUI:
     def show(self, title, lines):
         self.shown.append((title, lines))
 
-    def confirm(self, *_):
+    def confirm(self, *args):
+        self.confirmations.append(args)
         return self.consented
 
 
@@ -1071,7 +1073,10 @@ printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
             directory = home / ".config" / "gh"
             with patch.object(Path, "home", return_value=home), patch.dict(os.environ, {
                     "GH_CONFIG_DIR": str(directory)}):
-                self.assertFalse(setup.prepare_native_gh(RecordingUI(False)))
+                ui = RecordingUI(False)
+                self.assertFalse(setup.prepare_native_gh(ui))
+                self.assertIn("Luchtar crea el directorio nativo de gh", str(ui.confirmations))
+                self.assertNotIn("Project OS", str(ui.confirmations))
                 self.assertFalse(directory.exists())
                 self.assertTrue(setup.prepare_native_gh(RecordingUI()))
                 self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
@@ -1079,7 +1084,10 @@ printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
                 hosts.touch(mode=0o600)
                 hosts.write_text("fixture")
                 directory.chmod(0o751)
-                self.assertFalse(setup.prepare_native_gh(RecordingUI(False)))
+                ui = RecordingUI(False)
+                self.assertFalse(setup.prepare_native_gh(ui))
+                self.assertIn("Luchtar restringe el directorio nativo de gh", str(ui.confirmations))
+                self.assertNotIn("Project OS", str(ui.confirmations))
                 self.assertEqual(directory.stat().st_mode & 0o777, 0o751)
                 self.assertTrue(setup.prepare_native_gh(RecordingUI()))
                 self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
@@ -1547,6 +1555,9 @@ class CleanInstallRegressions(unittest.TestCase):
                   patch.object(setup, "infisical_json", return_value={"accessToken": "fixture-access"}) as https,
                   patch.dict(os.environ, {"PATH": folder})):
                 self.assertEqual(setup.configure_infisical(ui, ROOT, run), "machine")
+                self.assertIn("Luchtar confirmará Universal Auth", str(ui.confirmations))
+                self.assertIn("Luchtar guardará únicamente los inputs nativos", str(ui.confirmations))
+                self.assertNotIn("Project OS", str(ui.confirmations))
                 https.assert_called_once_with("https://eu.infisical.com", "/api/v1/auth/universal-auth/login",
                                               payload={"clientId": "fixture-id", "clientSecret": "fixture-secret"})
                 run.assert_not_called()
@@ -1561,6 +1572,8 @@ class CleanInstallRegressions(unittest.TestCase):
             self.assertEqual(setup.read_infisical_machine(), values)
             ui.menu = Mock(return_value="machine")
             self.assertTrue(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT))
+            self.assertIn("guardados por Luchtar", str(ui.confirmations))
+            self.assertNotIn("Project OS", str(ui.confirmations))
             self.assertIsNone(setup.read_infisical_machine())
 
     def test_infisical_browser_login_is_not_forced_interactive(self):

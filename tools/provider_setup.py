@@ -440,7 +440,7 @@ def prepare_native_gh(ui, *, verify_only=False, approved=False):
                     return False
                 if not approved:
                     if not ui.confirm("Preparar sesión GitHub", [
-                            "Project OS crea el directorio nativo de gh con permisos privados (0700).",
+                            "Luchtar crea el directorio nativo de gh con permisos privados (0700).",
                             "No crea otra sesión ni almacén de tokens."]):
                         return False
                     approved = True
@@ -469,7 +469,7 @@ def prepare_native_gh(ui, *, verify_only=False, approved=False):
             if verify_only:
                 return False
             if not approved and not ui.confirm("Proteger sesión GitHub", [
-                    "Project OS restringe el directorio nativo de gh a su propietario (0700).",
+                    "Luchtar restringe el directorio nativo de gh a su propietario (0700).",
                     "No cambia credenciales ni permisos de otros archivos."]):
                 return False
             os.fchmod(fd, 0o700)
@@ -491,7 +491,7 @@ def prepare_native_gh(ui, *, verify_only=False, approved=False):
     except (OSError, ValueError):
         if ui is not None:
             ui.show("Git y GitHub", [
-                "Project OS no pudo preparar la configuración nativa de forma segura.",
+                "Luchtar no pudo preparar la configuración nativa de forma segura.",
                 "Comprueba GH_CONFIG_DIR/XDG_CONFIG_HOME: directorio propio fuera de Git, hosts.yml privado y config.yml seguro.",
                 "No se copiaron ni reemplazaron credenciales."])
         return False
@@ -1032,8 +1032,8 @@ def configure_infisical(ui, root, launch, *, run=None, reuse=False, machine_only
         return None
     values = dict(zip(INFISICAL_MACHINE_KEYS, (domain, client_id, secret)))
     if not ui.confirm("Configurar Machine Identity", [
-            "Project OS confirmará Universal Auth por HTTPS en " + domain + ".",
-            "Si funciona, Project OS guardará únicamente los inputs nativos en un archivo 0600 del usuario.",
+            "Luchtar confirmará Universal Auth por HTTPS en " + domain + ".",
+            "Si funciona, Luchtar guardará únicamente los inputs nativos en un archivo 0600 del usuario.",
             "No se guarda un token ni se alteran las sesiones de usuario o el entorno global."]):
         return None
     try:
@@ -2822,7 +2822,7 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
             return False
         if method == "machine":
             if not ui.confirm("Retirar Machine Identity", [
-                    "Elimina los inputs de Universal Auth guardados por Project OS.",
+                    "Elimina los inputs de Universal Auth guardados por Luchtar.",
                     "No revoca las credenciales en el proveedor ni cierra la sesión de usuario."]):
                 return False
             try:
@@ -3283,7 +3283,7 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
                           ["Completa el consentimiento en la CLI o navegador oficial.",
                            "La sesión nativa puede cambiar; el proveedor puede no conservarla si falla el proceso.",
                            "No se garantiza rollback de la sesión nativa. Verifica el resultado antes de operar.",
-                           *(["Git HTTPS reutilizará esta sesión y configurará su helper global. Project OS prepara los permisos del directorio nativo."] if name == "GitHub CLI" else [])]):
+                           *(["Git HTTPS reutilizará esta sesión y configurará su helper global. Luchtar prepara los permisos del directorio nativo."] if name == "GitHub CLI" else [])]):
             return
         login = list(provider["login"])
         if edit and run([*(login[:3] if name == "GitHub CLI" else login), "--help"])[0]:

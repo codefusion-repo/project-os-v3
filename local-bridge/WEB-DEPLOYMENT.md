@@ -1,6 +1,6 @@
 # Despliegue web mediante herramientas nativas
 
-Project OS prepara el entorno y conserva Jobs/evidencia, no implementa un motor de deployment. Desde Browser usa conectores efectivos (Vercel) o el terminal general con la CLI oficial. La fuente puede ser una carpeta local autorizada o una revisión Git. Para cambios versionados respeta [PROJECT_OS.md](../PROJECT_OS.md). No se exige enrolamiento, grants por proyecto ni bindings del Bridge.
+Luchtar prepara el entorno y conserva Jobs/evidencia, no implementa un motor de deployment. Desde Browser usa conectores efectivos (Vercel) o el terminal general con la CLI oficial. La fuente puede ser una carpeta local autorizada o una revisión Git. Para cambios versionados respeta [PROJECT_OS.md](../PROJECT_OS.md). No se exige enrolamiento, grants por proyecto ni bindings del Bridge.
 
 ## Configuración
 
