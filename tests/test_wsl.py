@@ -272,6 +272,15 @@ class Preparation(unittest.TestCase):
                 del env["DBUS_SESSION_BUS_ADDRESS"]
             if failure == "busy":
                 del env["XDG_RUNTIME_DIR"]
+            if failure == "trailing_slash":
+                env["XDG_RUNTIME_DIR"] += "/"
+            if failure == "double_slash":
+                env["XDG_RUNTIME_DIR"] += "//"
+            if failure == "wrong_runtime":
+                env["XDG_RUNTIME_DIR"] += "/other/"
+            if failure == "double_bus_slash":
+                env["XDG_RUNTIME_DIR"] += "/"
+                env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime}//bus"
             return env
 
         def login(*args, check):
@@ -294,21 +303,23 @@ class Preparation(unittest.TestCase):
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
         self.command.side_effect = login
-        for failure in (None, "registration", "foreign", "busy", "address", "busctl", "systemctl", "socket"):
+        for failure in (None, "trailing_slash", "double_slash", "wrong_runtime", "double_bus_slash",
+                        "registration", "foreign", "busy", "address", "busctl", "systemctl", "socket"):
+            accepted = failure in (None, "trailing_slash")
             if failure == "socket":
                 (runtime / "bus").unlink()
             with self.subTest(failure=failure):
                 with native("session", []) as session:
-                    self.assertEqual(wsl.as_operator("worker", "exit 0") == 0, failure in (None, "foreign"))
-                    self.assertEqual(session.stdout.read(1), b"" if failure else b".")
+                    self.assertEqual(wsl.as_operator("worker", "exit 0") == 0, accepted or failure == "foreign")
+                    self.assertEqual(session.stdout.read(1), b"." if accepted else b"")
                     for menu in ("home", "AWS CLI v2"):
                         with native("open", [menu]) as ui:
-                            self.assertEqual(ui.wait(timeout=5), 1 if failure else 46)
-                        if not failure:
+                            self.assertEqual(ui.wait(timeout=5), 46 if accepted else 1)
+                        if accepted:
                             self.assertIsNone(session.poll())
                 self.assertTrue(session.stdin.closed and session.stdout.closed)
                 self.assertIsNotNone(session.returncode)
-        self.assertEqual((self.root / "runs").read_text().splitlines(), ["1 home", "1 AWS CLI v2"])
+        self.assertEqual((self.root / "runs").read_text().splitlines(), ["1 home", "1 AWS CLI v2"] * 2)
 
     def test_exact_source_and_fresh_login_before_ui(self):
         self.command.return_value.returncode = 0

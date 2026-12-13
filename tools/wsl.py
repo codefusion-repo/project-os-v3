@@ -273,7 +273,9 @@ test "$registered" = 1
 set -eu
 test "$UID" = {uid} && test "$EUID" = {uid} && test "$HOME" = /home/{name} || exit 1
 {registered}
-test "${{XDG_RUNTIME_DIR-}}" = /run/user/{uid}
+XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR-}}"
+XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR%/}}"
+test "$XDG_RUNTIME_DIR" = /run/user/{uid}
 test -d "$XDG_RUNTIME_DIR" && test -O "$XDG_RUNTIME_DIR" || exit 1
 test "${{DBUS_SESSION_BUS_ADDRESS-}}" = "unix:path=$XDG_RUNTIME_DIR/bus"
 test -S "$XDG_RUNTIME_DIR/bus" && test -O "$XDG_RUNTIME_DIR/bus" || exit 1
