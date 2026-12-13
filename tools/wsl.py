@@ -1,8 +1,11 @@
 #!/usr/bin/python3.12 -ISB
 """Ubuntu WSL2 preparation and protected dispatch for the Windows entry."""
 import configparser
+from contextlib import contextmanager, nullcontext
+import fcntl
 import grp
 import hashlib
+import json
 import os
 from pathlib import Path
 import pwd
@@ -40,10 +43,13 @@ def trusted(path, *, missing=False):
         return info
 
 
-def command(*argv, capture=False, check=True, detached=False):
+def command(*argv, capture=False, check=True, detached=False, pass_fds=(), timeout=None):
+    options = {"pass_fds": pass_fds} if pass_fds else {}
+    if timeout is not None:
+        options["timeout"] = timeout
     return subprocess.run(argv, cwd="/", env=SYSTEM, check=check, text=True,
                           stdin=subprocess.DEVNULL if capture or detached else None, capture_output=capture,
-                          start_new_session=capture or detached)
+                          start_new_session=capture or detached, **options)
 
 
 def console():
@@ -202,6 +208,96 @@ def apt(packages):
     command("/usr/bin/apt-get", "update", detached=True)
     command("/usr/bin/apt-get", "install", "--no-install-recommends", "--no-remove",
             "--no-upgrade", "-y", *packages, detached=True)
+
+
+def apt_candidate(package):
+    output = command("/usr/bin/apt-cache", "policy", package, capture=True).stdout
+    versions = re.findall(r"(?m)^  Candidate: ([0-9][a-zA-Z0-9.+:~-]*)$", output)
+    require(len(versions) == 1, "No se confirmó la candidata APT.")
+    return versions[0]
+
+
+@contextmanager
+def apt_lifecycle(user):
+    # Cooperate with the exact native per-user Bridge lifecycle lock. Open
+    # user-owned paths only with the operator's effective UID, not root.
+    directory = Path(f"/run/user/{user.pw_uid}")
+    fd = None
+    try:
+        os.seteuid(user.pw_uid)
+        try:
+            info = directory.lstat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == user.pw_uid
+                    and not info.st_mode & 0o077 and directory.resolve(strict=True) == directory,
+                    "Runtime de usuario inseguro.")
+            fd = os.open(directory / "project-os-bridge-lifecycle.lock",
+                         os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == user.pw_uid
+                    and info.st_nlink == 1 and not info.st_mode & 0o077,
+                    "Lock de lifecycle inseguro.")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.seteuid(0)
+        yield fd
+    except BlockingIOError:
+        raise SystemExit("Lifecycle ocupado. Revisa Local Bridge y vuelve a confirmar.")
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def change_provider(package, version, user, *, upgrade):
+    def installed():
+        return command("/usr/bin/dpkg-query", "-W", "-f=${Version}", package, capture=True).stdout
+
+    # The candidate is selected by Windows from system APT metadata and shown
+    # in the native confirmation. Never refresh indexes in this transaction.
+    with (apt_lifecycle(user) if upgrade else nullcontext()) as lock:
+        # Recheck while holding the lock, after the Windows consent.
+        require(apt_candidate(package) == version, "Cambió la candidata. Consulta la nueva versión y confirma otra vez.")
+        if upgrade:
+            command("/usr/bin/dpkg", "--compare-versions", installed(), "lt", version, detached=True)
+            uid = str(user.pw_uid)
+            operator = ("/usr/bin/setpriv", "--reuid", uid, "--regid", str(user.pw_gid), "--init-groups",
+                        "--no-new-privs", "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "HOME=" + user.pw_dir,
+                        "LC_ALL=C", "XDG_RUNTIME_DIR=/run/user/" + uid,
+                        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + uid + "/bus")
+            service = command(*operator, "/usr/bin/systemctl", "--user", "show", "--all",
+                              "project-os-bridge.service", "--property=ActiveState", "--property=Job", capture=True, timeout=15)
+            fields = service.stdout.splitlines()
+            require(len(fields) == 2 and "ActiveState=inactive" in fields
+                    and ("Job=" in fields or "Job=0" in fields),
+                    "Detén Local Bridge y espera que terminen sus transiciones antes de actualizar.")
+            # Re-observe the existing runtime as the unprivileged operator.
+            # A stopped unit alone does not establish cleanup of prior Jobs.
+            home = Path(user.pw_dir)
+            instance = home / ".project-os-bridge"
+            if os.path.lexists(instance):
+                python = home / ".local/share/luchtar/local-bridge/.venv/bin/python"
+                observed = command(*operator, str(python), "-I", "-B", "-m", "project_os_bridge.admin",
+                                   "--root", str(instance), "status", capture=True, timeout=30)
+                try:
+                    state = json.loads(observed.stdout)
+                    safe = (state.get("prepared") is False or (
+                        state.get("prepared") is True and state.get("jobs_unverified") is False
+                        and state.get("active_jobs") == 0 and state.get("unconfirmed_process_trees") == 0
+                        and state.get("service", {}).get("active") == "inactive"
+                        and state["service"].get("pending_job") is False
+                        and state.get("maintenance_state") in (
+                            "idle", "SUCCEEDED", "BLOCKED", "FAILED", "ROLLED_BACK")))
+                except (ValueError, TypeError, AttributeError, KeyError):
+                    safe = False
+                require(safe, "Jobs o mantenimiento sin confirmar. Revisa Local Bridge antes de actualizar.")
+        else:
+            require(not os.access("/usr/bin/" + package, os.X_OK), "El paquete ya está disponible. Consulta otra vez.")
+        # Inherit the lock in apt-get so an interrupted parent cannot allow a
+        # cooperative lifecycle operation while the package transaction lives.
+        options = {"pass_fds": (lock,)} if upgrade else {}
+        command("/usr/bin/apt-get", "install", "--no-install-recommends", "--no-remove",
+                "--only-upgrade" if upgrade else "--no-upgrade", "-y", package + "=" + version,
+                detached=True, **options)
+        require(installed() == version, "No se confirmó la versión instalada.")
 
 
 def base_missing():
@@ -376,7 +472,10 @@ def provision(source, sha, atomic_file, expected):
 def dispatch(name, action, args):
     user = account(name)
     if action == "apt":
-        require(os.getuid() == os.geteuid() == 0 and tuple(args) in PACKAGES
+        versioned = (len(args) == 3 and args[0] in ("install", "upgrade")
+                     and args[1] in ("git", "gh", "adb")
+                     and re.fullmatch(r"[0-9][a-zA-Z0-9.+:~-]{0,255}", args[2]))
+        require(os.getuid() == os.geteuid() == 0 and (tuple(args) in PACKAGES or versioned or args == ["refresh"])
                 and not os.isatty(0), "Solicitud de paquetes inválida.")
         os.chdir("/")
         os.environ.clear()
@@ -384,7 +483,15 @@ def dispatch(name, action, args):
         os.umask(0o022)
         operational(user)
         effective(CONF.stat().st_mtime, [])
-        apt(tuple(p for p in args if not os.access("/usr/bin/" + p, os.X_OK)))
+        if args == ["refresh"]:
+            command("/usr/bin/apt-get", "update", "--error-on=any", detached=True)
+            return
+        if versioned:
+            action, package, version = args
+            change_provider(package, version, user, upgrade=action == "upgrade")
+            args = [package]
+        else:
+            apt(tuple(p for p in args if not os.access("/usr/bin/" + p, os.X_OK)))
         require(all(os.access("/usr/bin/" + p, os.X_OK) for p in args),
                 "No se confirmó la instalación de los paquetes.")
         return

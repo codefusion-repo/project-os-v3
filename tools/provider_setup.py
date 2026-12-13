@@ -1,4 +1,5 @@
 """Operator-controlled setup helpers; never execute workflows or enable services."""
+import base64
 import configparser
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
@@ -16,6 +17,7 @@ import ssl
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import termios
 import time
@@ -35,11 +37,9 @@ CLOUD_DOCS = {
     "gcloud": "https://docs.cloud.google.com/sdk/docs/downloads-versioned-archives",
 }
 INSTALL_MARKER = ".project-os-installing"
-GCLOUD_VERSION = "594.0.1"
-GCLOUD_ARCHIVE = {
-    "x86_64": ("x86_64", "c6fdba4cb1551b0da7c1d744eb0dfaf68b59861238d6a6b5ef6bad1ba596b567"),
-    "aarch64": ("arm", "af2086c0b506282003f2392d9387d909201d0f64854900f3143f843347528814"),
-}
+REGISTRY = "https://registry.npmjs.org"
+STABLE = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
+TUNNEL = {"tool": "tunnel-client", "release": "tunnel-client"}
 
 
 def native_environment(args):
@@ -271,7 +271,7 @@ def guide(mode, run=probe, out=print):
         raise ValueError("Modo inválido")
     out("Project OS — configuración de proveedores de la instalación")
     for name in ("git", "gh", "python3", "codex", "infisical", "vercel", "wrangler", "netlify", "firebase", "aws", "oci", "gcloud", "adb", "systemctl"):
-        rc, _ = run([name, "--version"])
+        rc, _ = version_output([name, "--version"], run=run)
         out(name + ": " + ("AVAILABLE" if rc == 0 else "UNAVAILABLE_OR_FAILED"))
     if mode in ("terminal", "both"):
         out("Terminal: utiliza un agente autorizado en el checkout; el selector no ejecuta workflows.")
@@ -293,26 +293,26 @@ NATIVE = {
                    "logout": ("gh", "auth", "logout", "--hostname", "github.com"),
                    "apt": "gh"},
     "Codex": {"tool": "codex", "verify": ("codex", "login", "status"),
-              "login": ("codex", "login"), "logout": ("codex", "logout"), "package": "@openai/codex@0.172.0", "node_min": 16},
+              "login": ("codex", "login"), "logout": ("codex", "logout"), "package": "@openai/codex"},
     "Supabase": {"tool": "supabase", "release": "supabase", "verify": ("supabase", "projects", "list"),
                  "login": ("supabase", "login"), "logout": ("supabase", "logout")},
     "Vercel": {"tool": "vercel", "verify": ("vercel", "whoami"),
-               "login": ("vercel", "login"), "logout": ("vercel", "logout"), "package": "vercel@68.0.0", "node_min": 20},
-    "Cloudflare": {"tool": "wrangler", "package": "wrangler@4.171.0", "node_min": (22, 12, 0)},
+               "login": ("vercel", "login"), "logout": ("vercel", "logout"), "package": "vercel"},
+    "Cloudflare": {"tool": "wrangler", "package": "wrangler"},
     "Netlify": {"tool": "netlify", "verify": ("netlify", "api", "getCurrentUser"),
                 "login": ("netlify", "login"), "logout": ("netlify", "logout"),
-                "package": "netlify-cli@27.23.0", "node_min": (22, 13, 0)},
+                "package": "netlify-cli"},
     "Firebase": {"tool": "firebase", "verify": ("firebase", "projects:list", "--non-interactive"),
                  "login": ("firebase", "login", "--no-localhost"), "logout": ("firebase", "logout"),
-                 "package": "firebase-tools@15.38.1", "node_min": 20},
+                 "package": "firebase-tools"},
     "AWS CLI v2": {"tool": "aws",
                    "verify": ("aws", "sts", "get-caller-identity", "--profile", "default", "--output", "json")},
     "OCI CLI": {"tool": "oci", "login": ("oci", "setup", "config")},
     "Google Cloud CLI": {"tool": "gcloud", "login": ("gcloud", "auth", "login", "--force")},
     "Infisical": {"tool": "infisical", "verify": ("infisical", "login", "status"),
                   "login": ("infisical", "login"), "logout": ("infisical", "logout"),
-                  "package": "@infisical/cli@0.45.15", "node_min": 18},
-    "ADB": {"tool": "adb", "apt": "adb",
+                  "package": "@infisical/cli"},
+    "ADB": {"tool": "adb", "apt": "adb", "version": "version",
             "help": "Inicia únicamente el emulador autorizado en Windows y utiliza el transporte ya configurado. La detección no concede acceso."},
 }
 
@@ -384,7 +384,7 @@ def native_detect(provider, *, run=probe, which=shutil.which):
     tool = provider["tool"]
     if not which(tool):
         return "Ausente"
-    code, output = run([tool, provider.get("version", "--version")])
+    code, output = version_output([tool, provider.get("version", "--version")], run=run)
     if code == 0 and tool == "aws" and output.strip().startswith("aws-cli/1."):
         return "AWS CLI v1"
     compatible = code == 0 and (tool != "aws" or output.strip().startswith("aws-cli/2."))
@@ -396,26 +396,6 @@ def ubuntu():
         return platform.freedesktop_os_release().get("ID") == "ubuntu"
     except (AttributeError, OSError):
         return False
-
-
-# Official, versioned Linux archives. Pin the published digests before extracting.
-NODE_VERSION = "24.22.3"
-SUPABASE_VERSION = "3.4.0"
-TUNNEL_VERSION = "0.0.21"
-RELEASES = {
-    "tunnel-client": {
-        "x86_64": ("amd64", "9e91a539e3ae1c436d499f216a1d7514b3c86cc7779032f41b2a05821d74b03a"),
-        "aarch64": ("arm64", "78a5202e0737199208a0c3e8f7c123805634546b0a587b83303b973b7f56aca6"),
-    },
-    "node": {
-        "x86_64": ("x64", "4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb"),
-        "aarch64": ("arm64", "6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c"),
-    },
-    "supabase": {
-        "x86_64": ("amd64", "d82f8fc8a1611c45b9422b10378f61df614325f7e25624acda3704544513d6ac"),
-        "aarch64": ("arm64", "35f211ede3b4b6ae479cb6aaf6f323dbf56f7268dab503cf4f549b2973580402"),
-    },
-}
 
 
 def owned_directory(path, *, create=False, private=False):
@@ -1306,7 +1286,7 @@ def cloudflare_command(args):
     errors = {
         "WRANGLER_PUBLICATION_ARGS": "Usa deploy o versions upload con --config=ARCHIVO.json y --no-bundle.",
         "WRANGLER_PUBLICATION_CONFIG": "Usa JSON de publicación válido y sin builds, Containers, Pages ni Sites.",
-        "WRANGLER_PUBLICATION_VERSION": "La publicación precompilada admite Wrangler 4.171.0.",
+        "WRANGLER_PUBLICATION_VERSION": "La publicación requiere Wrangler 4 estable con las opciones de aislamiento.",
         "WRANGLER_ENV_FILE_REQUIRED": "Usa una versión de Wrangler con --env-file.",
         "WRANGLER_TOKEN_COMMAND": "Comando no admitido con el API token de Cloudflare.",
         "WRANGLER_CREDENTIAL_OVERRIDE": "Opción incompatible con el canal de API token de Cloudflare.",
@@ -1330,13 +1310,21 @@ def cloudflare_command(args):
             env = {**installer_environment(home), "PATH": search, "XDG_CONFIG_HOME": str(home / ".config"),
                    "XDG_DATA_HOME": str(home / ".local/share"), "WRANGLER_WRITE_LOGS": "false",
                    "WRANGLER_SEND_METRICS": "false"}
-            def probe_wrangler(flag):
-                result = subprocess.run([executable, flag], cwd=home, env=env, capture_output=True,
+            def probe_wrangler(*flags):
+                result = subprocess.run([executable, *flags], cwd=home, env=env, capture_output=True,
                                         text=True, timeout=15, stdin=subprocess.DEVNULL, check=False)
                 return result.stdout if result.returncode == 0 else ""
 
-            if publication and probe_wrangler("--version").strip() != "4.171.0":
-                raise ValueError("WRANGLER_PUBLICATION_VERSION")
+            if publication:
+                version = probe_wrangler("--version").strip()
+                if not STABLE.fullmatch(version) or not version.startswith("4."):
+                    raise ValueError("WRANGLER_PUBLICATION_VERSION")
+                help_text = probe_wrangler(*args[:1 if args[0] == "deploy" else 2], "--help")
+                required = ("env-file", "config", "(?:no-)?bundle")
+                if args[0] == "deploy":
+                    required += ("(?:no-)?autoconfig",)
+                if any(not re.search(r"(?<!\S)--" + flag + r"(?=\s|=|,|$)", help_text) for flag in required):
+                    raise ValueError("WRANGLER_PUBLICATION_VERSION")
             if not publication and not re.search(r"(?m)^\s*--env-file\s", probe_wrangler("--help")):
                 raise ValueError("WRANGLER_ENV_FILE_REQUIRED")
             if publication or uses_token:
@@ -1424,7 +1412,7 @@ def preserve_oci_terminal():
 
 
 def oci_namespace(path, ui, *, cwd, run, interactive):
-    # OCI 3.97.1 accepts /dev/null as an explicit empty RC. Without a
+    # OCI CLI accepts /dev/null as an explicit empty RC. Without a
     # compartment override GetNamespace uses the tenancy of the signing user.
     args = ["oci", "os", "ns", "get", "--config-file", str(path), "--profile", "DEFAULT", "--auth", "api_key",
             "--cli-rc-file", os.devnull, "--output", "json", "--query", "{data: data}"]
@@ -1849,7 +1837,7 @@ def native_session_state(name, provider):
         except OSError:
             machine = "Machine Identity no verificable"
         return machine + " · sesión de usuario por verificar"
-    return "Sesión verificada" if probe(list(provider["verify"]))[0] == 0 else "Sesión no confirmada"
+    return "Usa Verificar para consultar la sesión"
 
 
 def provider_directory():
@@ -2072,166 +2060,476 @@ def integration_verify(root, name):
     return 0 if state in ("verified", "observed", "token_available") else 1
 
 
-def installed_tunnel(*, run=probe):
-    """Reuse the managed binary only if its verified release receipt matches."""
-    directory = provider_directory() / "tunnel-client"
-    binary = directory / "tunnel-client"
-    receipt = directory / "release.json"
+class VersionError(ValueError):
+    """A diagnostic safe to present without arbitrary provider output."""
+
+
+def github_release(sdk, tool, arch):
+    repo = {"supabase": "supabase/cli", "tunnel-client": "openai/tunnel-client",
+            "infisical": "Infisical/cli"}[tool]
+    item = json.loads(sdk.metadata(f"https://api.github.com/repos/{repo}/releases/latest"))
+    tag = item["tag_name"]
+    version = tag.removeprefix("v")
+    if (item["draft"] is not False or item["prerelease"] is not False
+            or tag != "v" + version or not STABLE.fullmatch(version)):
+        raise VersionError("GitHub no confirmó una release estable")
+    if tool == "tunnel-client":
+        filename = f"tunnel-client-{tag}-linux-{arch}.zip"
+    else:
+        filename = f"{'cli' if tool == 'infisical' else tool}_{version}_linux_{arch}.tar.gz"
+    url = f"https://github.com/{repo}/releases/download/{tag}/{filename}"
+    assets = [a for a in item["assets"] if a["name"] == filename]
+    if (len(assets) != 1 or assets[0]["browser_download_url"] != url
+            or assets[0]["state"] != "uploaded"
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", assets[0].get("digest") or "")):
+        raise VersionError("Falta un artefacto oficial único con SHA-256 para Linux " + arch)
+    return dict(version=version, url=url, digest=assets[0]["digest"][7:])
+
+
+def npm_release(sdk, provider, arch):
+    package = provider["package"]
+    item = json.loads(sdk.metadata(REGISTRY + "/" + package.replace("/", "%2f") + "/latest"))
+    version = item["version"]
+    if (item["name"] != package or not STABLE.fullmatch(version) or item.get("deprecated")
+            or provider["tool"] not in item["bin"]
+            or package == "wrangler" and not version.startswith("4.")):
+        raise VersionError("Paquete npm no estable o incompatible con la integración")
+    for field, value in (("os", "linux"), ("cpu", "x64" if arch == "amd64" else arch), ("libc", "glibc")):
+        allowed = item.get(field, [])
+        if (not isinstance(allowed, list) or "!" + value in allowed
+                or any(not x.startswith("!") for x in allowed) and value not in allowed):
+            raise VersionError("Plataforma npm incompatible")
+    url = f"{REGISTRY}/{package}/-/{package.split('/')[-1]}-{version}.tgz"
+    sri = item["dist"]["integrity"]
+    if item["dist"]["tarball"] != url or not re.fullmatch(r"sha512-[A-Za-z0-9+/]{86}==", sri):
+        raise VersionError("Origen o integridad npm sin confirmar")
+    engines = item.get("engines", {})
+    engine = engines.get("node")
+    if package == "@infisical/cli":
+        # Its preinstall downloads a separate native executable. Check that asset ourselves.
+        native = github_release(sdk, "infisical", arch)
+        if native["version"] != version or item["bin"]["infisical"] != "bin/infisical":
+            raise VersionError("Las releases npm y Linux de Infisical no coinciden")
+        engine = engines.get("node", "*")
+    else:
+        native = None
+    if not isinstance(engine, str) or not re.fullmatch(r"[0-9v.*xX|^~<>= +\-]{1,160}", engine):
+        raise VersionError("npm no acredita los requisitos de Node")
+    return dict(version=version, url=url, digest=base64.b64decode(sri[7:], validate=True).hex(),
+                engine=engine, native=native)
+
+
+def official_release(provider):
+    key = provider["tool"]
+    machine = platform.machine()
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(machine)
+    if not arch or platform.system() != "Linux":
+        raise VersionError("Arquitectura o plataforma incompatible")
+    sdk = build_toolchains()
+    if provider.get("package"):
+        return npm_release(sdk, provider, arch)
+    if provider.get("release"):
+        return github_release(sdk, key, arch)
+    if key == "aws":
+        version = sdk.metadata("https://awscli.amazonaws.com/v2/version.txt", 128).decode("ascii").strip()
+        if not STABLE.fullmatch(version) or not version.startswith("2."):
+            raise VersionError("AWS no confirmó una versión estable v2")
+        return dict(version=version, url="https://awscli.amazonaws.com/v2/install.sh")
+    if key == "oci":
+        data = json.loads(sdk.metadata("https://pypi.org/pypi/oci-cli/json"))
+        version = data["info"]["version"]
+        if data["info"]["name"] != "oci-cli" or not STABLE.fullmatch(version):
+            raise VersionError("PyPI no confirmó una release OCI estable")
+        filename = "oci_cli-" + version + "-py3-none-any.whl"
+        wheels = [w for w in data["urls"] if w["filename"] == filename and w["yanked"] is False
+                  and w["packagetype"] == "bdist_wheel"]
+        if len(wheels) != 1:
+            raise VersionError("Wheel universal OCI no confirmado")
+        wheel = wheels[0]
+        digest, url = wheel["digests"]["sha256"], wheel["url"]
+        if (not sdk.DIGEST.fullmatch(digest) or not re.fullmatch(
+                r"https://files\.pythonhosted\.org/packages/[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{60}/"
+                + re.escape(filename), url)):
+            raise VersionError("Origen o SHA-256 del wheel OCI no confirmado")
+        from pip._vendor.packaging.specifiers import SpecifierSet
+        if not wheel["requires_python"] or not SpecifierSet(wheel["requires_python"]).contains(platform.python_version()):
+            raise VersionError("OCI incompatible con el Python disponible")
+        return dict(version=version, url=url, digest=digest)
+    if key != "gcloud":
+        raise VersionError("Fuente desconocida")
+    base = "https://dl.google.com/dl/cloudsdk/channels/rapid/"
+    version = json.loads(sdk.metadata(base + "components-2.json"))["version"]
+    if not STABLE.fullmatch(version):
+        raise VersionError("Google Cloud no confirmó una versión estable")
+    suffix = "-linux-" + ("arm" if arch == "arm64" else machine) + ".tar.gz"
+    filename = "google-cloud-cli-" + version + suffix
+    page = sdk.metadata(CLOUD_DOCS["gcloud"]).decode()
+    # Google's published Linux alias can have different archive bytes from
+    # the version-named URL. Never use its checksum for another filename.
+    if filename not in page:
+        filename = "google-cloud-cli" + suffix
+    digest = sdk.table_checksum(page, filename)
+    return dict(version=version, url=base + "downloads/" + filename, digest=digest)
+
+
+def candidate(provider, ui):
     try:
-        arch = RELEASES["tunnel-client"].get(platform.machine())
-        if not arch or not owned_directory(directory, private=True):
-            return None
-        for path in (binary, receipt):
-            info = path.lstat()
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or info.st_mode & 0o077 or info.st_nlink != 1):
-                return None
-        if receipt.stat().st_size > 1024 or binary.stat().st_size > 128 * 1024 * 1024:
-            return None
-        data = json.loads(receipt.read_text(encoding="utf-8"))
-        if (data.get("version") != TUNNEL_VERSION or data.get("archive_sha256") != arch[1]
-                or data.get("binary_sha256") != hashlib.sha256(binary.read_bytes()).hexdigest()):
-            return None
-        rc, version = run([str(binary), "--version"])
-        if rc or not re.search(r"(?<![0-9.])" + re.escape(TUNNEL_VERSION) + r"(?![0-9.])", version):
-            return None
-        return binary
-    except (OSError, ValueError, AttributeError, TypeError):
+        return official_release(provider)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError, http.client.HTTPException) as exc:
+        reason = str(exc) if isinstance(exc, VersionError) else "red, metadatos o integridad sin confirmar"
+        ui.show(provider["tool"], ["Consulta oficial no disponible o incompatible · " + reason,
+                                  "Se conserva lo instalado. Vuelve a consultar."])
+
+
+def version_output(argv, *, run=probe):
+    with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+        return (run(argv, cwd=folder, env=installer_environment(Path(folder)), timeout=45)
+                if run is probe else run(argv))
+
+
+def binary_version(key, binary, *, run=probe):
+    rc, output = version_output([str(binary), "version" if key == "adb" else "--version"], run=run)
+    if rc:
         return None
+    prefix = {"aws": r"aws-cli/", "gcloud": r"Google Cloud SDK ", "codex": r"codex(?:-cli)? ",
+              "netlify": r"netlify-cli/", "vercel": r"Vercel CLI ", "infisical": r"infisical version ",
+              "tunnel-client": r"tunnel-client ", "git": r"git version ", "gh": r"gh version ",
+              "adb": r"Android Debug Bridge version "}.get(key, "")
+    first = output.strip().split("\n", 1)[0]
+    if key == "tunnel-client":
+        # Official releases may append build metadata and repeat the Git SHA.
+        build = re.fullmatch(r"(?:tunnel-client )?v?(" + STABLE.pattern
+                             + r")\+([0-9a-f]{40}) \(git sha: \2\)", first)
+        if build:
+            return build[1]
+    match = re.fullmatch(r"(?:" + prefix + r")?v?(" + STABLE.pattern + r")(?:\s+.*)?", first)
+    return match[1] if match else None
+
+
+def managed_binary(provider):
+    key = provider["tool"]
+    root = provider_directory()
+    if "package" in provider:
+        return root / "npm/bin" / key
+    if key in CLOUD_DOCS:
+        return root / key / ("cli-bin" if key == "oci" else "bin") / key
+    return root / key / key
+
+
+def npm_folder(prefix, provider):
+    return prefix / "lib/node_modules" / provider["package"]
+
+
+def npm_dependencies(source, npm, home, lock):
+    """Verify the selected package is self-contained before moving its tree."""
+    for path in source.rglob("*"):
+        if path.is_symlink() and (Path(os.readlink(path)).is_absolute()
+                                  or not path.resolve(strict=True).is_relative_to(source)):
+            raise VersionError("Dependencia npm fuera del paquete preparado")
+    subprocess.run([npm, "ls", "--all", "--omit=dev", "--offline", "--global=false",
+                    "--prefix", str(source)], cwd=home, env=installer_environment(home),
+                   check=True, stdin=subprocess.DEVNULL, capture_output=True, pass_fds=(lock,))
+
+
+def package_links(directory, provider, version):
+    manifest = directory / "package.json"
+    if (not owned_directory(directory) or manifest.is_symlink() or manifest.stat().st_size > 1024 ** 2):
+        raise VersionError("Directorio npm no confirmado")
+    data = json.loads(manifest.read_bytes())
+    if data["name"] != provider["package"] or data["version"] != version or provider["tool"] not in data["bin"]:
+        raise VersionError("Identidad npm no confirmada")
+    links = {}
+    for name, entry in data["bin"].items():
+        dest = directory / entry
+        if (not re.fullmatch(r"[a-zA-Z0-9_-]+", name) or not dest.is_file()
+                or not dest.resolve().is_relative_to(directory) or not os.access(dest, os.X_OK)):
+            raise VersionError("Ejecutable npm ajeno o no confirmado")
+        links[name] = dest.relative_to(directory)
+    return links
+
+
+def managed_version(provider, *, run=probe):
+    key = provider["tool"]
+    binary = managed_binary(provider)
+    directory = provider_directory() / ("npm" if "package" in provider else key)
+    try:
+        if (not owned_directory(directory, private=True) or not owned_directory(binary.parent)
+                or os.path.lexists(directory / INSTALL_MARKER) or not binary.is_file()
+                or not binary.resolve().is_relative_to(directory) or not os.access(binary, os.X_OK)):
+            return None
+        if key != "tunnel-client" and shutil.which(key) != str(binary):
+            return None
+        if "package" in provider:
+            folder = npm_folder(directory, provider)
+            version = binary_version(key, binary, run=run)
+            links = package_links(folder, provider, version)
+            if all((binary.parent / name).is_symlink() and (binary.parent / name).resolve() ==
+                   (folder / path).resolve() for name, path in links.items()):
+                return version
+            return None
+        receipt = directory / "release.json"
+        if not private_provider_file(receipt, limit=1024):
+            return None
+        data = json.loads(receipt.read_bytes())
+        version = data["version"]
+        if (data["tool"] != key or data["machine"] != platform.machine() or not STABLE.fullmatch(version)
+                or key != "aws" and not re.fullmatch("[0-9a-f]{64}", data["archive_sha256"])
+                or key == "tunnel-client" and not private_provider_file(binary, limit=128 * 1024 ** 2)
+                or data["binary_sha256"] != file_hash(binary)):
+            return None
+        return version if binary_version(key, binary, run=run) == version else None
+    except (OSError, ValueError, AttributeError, TypeError, KeyError, RuntimeError):
+        return None
+
+
+def file_hash(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def record_release(directory, key, release, binary):
+    with (directory / "release.json").open("x") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        json.dump(dict(tool=key, machine=platform.machine(), version=release["version"],
+                       archive_sha256=release.get("digest"), binary_sha256=file_hash(binary)), stream)
+
+
+def installed_tunnel(*, run=probe):
+    return managed_binary(TUNNEL) if managed_version(TUNNEL, run=run) else None
 
 
 def ensure_tunnel(ui, *, run=probe, launch=execute):
     binary = installed_tunnel(run=run)
     if binary:
         return binary
-    if not install_release("tunnel-client", ui, launch, confirm=False, run=run):
-        return None
-    binary = installed_tunnel(run=run)
-    if not binary:
-        ui.show("Local Bridge", ["No se confirmó la versión del cliente del túnel. Se conserva la instalación."])
-    return binary
+    if install_release("tunnel-client", ui, launch, run=run):
+        return installed_tunnel(run=run)
 
 
-def install_release(tool, ui, launch, *, confirm=True, run=probe):
-    arch = RELEASES[tool].get(platform.machine())
-    if not arch or not ubuntu() or os.getuid() == 0 or (tool != "tunnel-client" and not shutil.which("tar")):
-        ui.show(tool, ["Se requiere Ubuntu Linux x64/ARM64, tar y un usuario sin privilegios."])
-        return False
-    suffix, expected = arch
-    if tool == "node":
-        name = f"node-v{NODE_VERSION}-linux-{suffix}"
-        url = f"https://nodejs.org/dist/v{NODE_VERSION}/{name}.tar.xz"
-    elif tool == "tunnel-client":
-        name = None
-        url = (f"https://github.com/openai/tunnel-client/releases/download/v{TUNNEL_VERSION}/"
-               f"tunnel-client-v{TUNNEL_VERSION}-linux-{suffix}.zip")
-    else:
-        name = None
-        url = (f"https://github.com/supabase/cli/releases/download/v{SUPABASE_VERSION}/"
-               f"supabase_{SUPABASE_VERSION}_linux_{suffix}.tar.gz")
-    root = provider_directory()
-    destination = root / tool
-    if os.path.lexists(destination):
-        ui.show(tool, ["Conserva la instalación existente. Verifica su binario o repara el PATH."])
-        return False
-    if confirm and not ui.confirm("Instalar " + tool, [url, "Descarga oficial con SHA-256 fijado en el prefijo privado del usuario."]):
-        return False
+@contextmanager
+def private_lock(path):
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
-        if not owned_directory(root, create=True, private=True):
-            raise PermissionError("Unsafe provider directory")
-        with tempfile.TemporaryDirectory(dir=root, prefix=".release-") as directory:
-            stage = Path(directory)
-            archive = stage / "release.tar"
-            digest = hashlib.sha256()
-            size = 0
-            if hasattr(ui, "progress"):
-                ui.progress("Descargando " + tool + " desde la fuente oficial…")
-            with urllib.request.urlopen(url, timeout=30) as response, archive.open("xb") as stream:
-                for chunk in iter(lambda: response.read(1024 * 1024), b""):
-                    size += len(chunk)
-                    if size > 128 * 1024 * 1024:
-                        raise ValueError("Release download exceeds limit")
-                    digest.update(chunk)
-                    stream.write(chunk)
-            if hasattr(ui, "progress"):
-                ui.progress("Verificando SHA-256 de " + tool + "…")
-            if digest.hexdigest() != expected:
-                raise ValueError("Release digest mismatch")
-            content = stage / "content"
-            content.mkdir(mode=0o700)
-            if tool == "tunnel-client":
-                # Extract only the executable to a fixed path, never archive-controlled paths.
-                with zipfile.ZipFile(archive) as bundle:
-                    members = [item for item in bundle.infolist()
-                               if Path(item.filename).name == "tunnel-client" and not item.is_dir()]
-                    if len(members) != 1:
-                        raise ValueError("Unexpected tunnel-client archive")
-                    item = members[0]
-                    kind = stat.S_IFMT(item.external_attr >> 16)
-                    if kind not in (0, stat.S_IFREG) or not 0 < item.file_size <= 128 * 1024 * 1024:
-                        raise ValueError("Unsafe tunnel-client archive member")
-                    binary = content / "tunnel-client"
-                    with bundle.open(item) as src, binary.open("xb") as dst:
-                        shutil.copyfileobj(src, dst)
-                    binary.chmod(0o700)
-                    rc, version = run([str(binary), "--version"])
-                    if rc or not re.search(r"(?<![0-9.])" + re.escape(TUNNEL_VERSION) + r"(?![0-9.])", version):
-                        raise ValueError("Release executable version mismatch")
-                    (content / "release.json").write_text(json.dumps({
-                        "version": TUNNEL_VERSION, "archive_sha256": expected,
-                        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest()
-                    }), encoding="utf-8")
-                    (content / "release.json").chmod(0o600)
-                source = content
-            else:
-                if launch(["tar", "-xf", str(archive), "-C", str(content), "--no-same-owner", "--no-same-permissions"]):
-                    raise ValueError("Release extraction failed")
-                source = content / name if name else content
-                binary = source / ("bin/node" if name else "supabase")
-            if not binary.is_file() or not os.access(binary, os.X_OK) or os.path.lexists(destination):
-                raise ValueError("Release binary unavailable")
-            if tool == "node":
-                marker = source / ".project-os-toolchain.json"
-                fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-                with os.fdopen(fd, "w") as stream:
-                    json.dump({"tool": tool, "version": "v" + NODE_VERSION, "sha256": expected, "url": url}, stream)
-                source.chmod(0o700)
-            source.rename(destination)
-    except (OSError, ValueError, zipfile.BadZipFile):
-        ui.show(tool, ["Falló la descarga, verificación o instalación. Revisa la conectividad y vuelve a seleccionar."])
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+            raise PermissionError("Lock inseguro")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def provider_lock():
+    root = provider_directory()
+    if os.getuid() == 0 or platform.system() != "Linux" or not owned_directory(root, create=True, private=True):
+        raise VersionError("Se requiere Linux, un prefijo privado y usuario sin privilegios")
+    with private_lock(root / ".toolchains.lock") as fd:
+        yield fd
+
+
+@contextmanager
+def replacement(provider, target, previous, quiescent, *, run=probe):
+    """Keep the working tree until the selected CLI passes its final PATH probe."""
+    key = provider["tool"]
+    backup = provider_directory() / (".previous-" + key)
+    if os.path.lexists(backup):
+        raise VersionError("Hay un respaldo pendiente en " + backup.name + ". Revisa ambos directorios")
+    if previous:
+        if not quiescent or not quiescent() or managed_version(provider, run=run) != previous:
+            raise VersionError("Estado modificado o en uso. Detén Bridge y cierra operaciones locales")
+        target.rename(backup)
+    elif os.path.lexists(target):
+        raise VersionError("Destino ocupado. Se conserva el contenido")
+    try:
+        yield
+    except BaseException:
+        if os.path.lexists(target):
+            target.rename(provider_directory() / (".failed-" + key + "-" + str(time.time_ns())))
+        if previous:
+            backup.rename(target)
+        raise
+    if previous:
+        shutil.rmtree(backup)
+
+
+def confirm_release(ui, provider, release, previous):
+    key = provider["tool"]
+    if previous and tuple(map(int, previous.split("."))) >= tuple(map(int, release["version"].split("."))):
+        raise VersionError("Versión instalada igual o superior. Se conserva")
+    details = [f"{previous or 'Ausente'} → {release['version']}", "Destino · " + str(managed_binary(provider)),
+               release["url"], "Se conserva la sesión. Cierra operaciones y builds locales antes de reemplazar."]
+    if release.get("engine"):
+        details.append("Node · " + release["engine"])
+    return ui.confirm(("Actualizar " if previous else "Instalar ") + key, details)
+
+
+def install_error(ui, key, exc):
+    reason = str(exc) if isinstance(exc, VersionError) else (
+        "Prefijo ocupado" if isinstance(exc, BlockingIOError) else "Descarga, integridad o verificación fallida")
+    ui.show(key, [reason, "Operación pendiente. Comprueba el estado antes de reintentar."])
+    return False
+
+
+INSTALL_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, StopIteration,
+                  http.client.HTTPException, tarfile.TarError, zipfile.BadZipFile, subprocess.SubprocessError)
+
+
+def extract_binary(key, archive, destination):
+    # Never extract archive-controlled paths or follow links.
+    zipped = key == "tunnel-client"
+    with (zipfile.ZipFile(archive) if zipped else tarfile.open(archive)) as bundle:
+        items = bundle.infolist() if zipped else bundle.getmembers()
+        matches = [item for item in items if Path(item.filename if zipped else item.name).name == key]
+        if len(matches) != 1:
+            raise VersionError("Ejecutable de release ambiguo")
+        item = matches[0]
+        if zipped:
+            valid = stat.S_IFMT(item.external_attr >> 16) in (0, stat.S_IFREG)
+            size = item.file_size
+        else:
+            valid, size = item.isfile(), item.size
+        if not valid or not 0 < size <= 256 * 1024 ** 2:
+            raise VersionError("Ejecutable de release no válido")
+        with (bundle.open(item) if zipped else bundle.extractfile(item)) as src, destination.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+        destination.chmod(0o700)
+
+
+def install_release(tool, ui, launch=execute, *, run=probe, release=None, previous=None, quiescent=None):
+    provider = TUNNEL if tool == "tunnel-client" else NATIVE["Supabase"]
+    root = provider_directory()
+    target = root / tool
+    if not ubuntu() or (not previous and os.path.lexists(target)):
+        ui.show(tool, ["Se requiere Ubuntu y un destino libre o gestionado."])
         return False
-    activate_native_paths()
-    return True
-
-
-def install_npm_provider(provider, ui, run, launch, which):
-    def compatible():
-        if not which("node") or not which("npm"):
+    release = release or candidate(provider, ui)
+    try:
+        if not release or not confirm_release(ui, provider, release, previous):
             return False
-        rc, version = run(["node", "--version"])
-        match = re.fullmatch(r"v([0-9]+)\.([0-9]+)\.([0-9]+)", version.strip())
-        minimum = provider["node_min"]
-        minimum = (minimum, 0, 0) if isinstance(minimum, int) else minimum
-        return (not rc and bool(match) and tuple(map(int, match.groups())) >= minimum
-                and run(["npm", "--version"])[0] == 0)
+        with provider_lock(), tempfile.TemporaryDirectory(dir=root) as tmp:
+            archive = Path(tmp) / "archive"
+            build_toolchains().download(release["url"], release["digest"], archive)
+            source = Path(tmp) / "content"
+            source.mkdir(mode=0o700)
+            binary = source / tool
+            extract_binary(tool, archive, binary)
+            if binary_version(tool, binary, run=run) != release["version"]:
+                raise VersionError("El binario no corresponde a la release")
+            record_release(source, tool, release, binary)
+            with replacement(provider, target, previous, quiescent, run=run):
+                source.rename(target)
+                activate_native_paths()
+                if managed_version(provider, run=run) != release["version"]:
+                    raise VersionError("Versión efectiva sin confirmar")
+        return True
+    except INSTALL_ERRORS as exc:
+        return install_error(ui, tool, exc)
 
-    if not compatible() and (not install_release("node", ui, launch) or not compatible()):
+
+def node_compatible(node, npm, engine, home):
+    # npm ships node-semver. Resolve from npm itself, never from the project.
+    check = """const semver = require('module').createRequire(require('fs').realpathSync(process.argv[1]))('semver');
+               process.exit(semver.satisfies(process.versions.node, process.argv[2]) ? 0 : 1)"""
+    if not node or not npm:
         return False
-    if platform.system() != "Linux" or os.getuid() == 0:
+    env = installer_environment(home)
+    env["PATH"] = str(Path(node).parent) + os.pathsep + env["PATH"]
+    return (probe([str(node), "-e", check, "--", str(npm), engine], cwd=home, env=env)[0] == 0
+            and probe([str(npm), "--version"], cwd=home, env=env)[0] == 0)
+
+
+def prepare_node(ui, engine, stage, which):
+    if node_compatible(which("node"), which("npm"), engine, stage):
+        return True
+    root = provider_directory()
+    if os.path.lexists(root / "node"):
+        raise VersionError("Node incompatible. Actualiza primero Node desde Herramientas de compilación")
+    sdk = build_toolchains()
+    version, url, digest, folder = sdk.release("node")
+    if which("node"):
+        current = binary_version("node", which("node"))
+        if not current or sdk.release_order(current) >= sdk.release_order(version):
+            raise VersionError("Node externo superior o no comparable. Se conserva")
+    if not ui.confirm("Instalar Node LTS", [version, url, str(root / "node"), "Requisito npm · " + engine]):
         return False
-    prefix = provider_directory() / "npm"
-    registry = "https://registry.npmjs.org"
-    command = ["npm", "install", "--global", "--prefix", str(prefix), "--engine-strict",
-               "--registry", registry, provider["package"]]
-    if not ui.confirm("Instalar " + provider["tool"], [" ".join(command)]):
-        return False
-    if not (owned_directory(prefix.parent, create=True, private=True)
-            and owned_directory(prefix / "bin", create=True, private=True)):
-        raise PermissionError("Unsafe npm prefix")
-    if launch(command):
-        return False
+    archive = stage / "node.tar.xz"
+    sdk.download(url, digest, archive)
+    sdk.extract(archive, stage / "node", False)
+    source = stage / "node" / folder
+    source.chmod(0o700)
+    if (binary_version("node", source / "bin/node") != version.removeprefix("v")
+            or not node_compatible(source / "bin/node", source / "bin/npm", engine, stage)):
+        raise VersionError("Node oficial incompatible con la release npm")
+    sdk.write_receipt(source, "node", version, url, digest)
+    if os.path.lexists(root / "node"):
+        raise VersionError("Cambió el destino Node. Se conserva")
+    source.rename(root / "node")
     activate_native_paths()
     return True
+
+
+def install_npm_provider(provider, ui, run=probe, launch=execute, which=shutil.which, *,
+                         release=None, previous=None, quiescent=None):
+    key = provider["tool"]
+    release = release or candidate(provider, ui)
+    root = provider_directory()
+    prefix = root / "npm"
+    target = npm_folder(prefix, provider)
+    try:
+        if not release or not confirm_release(ui, provider, release, previous):
+            return False
+        with provider_lock() as lock, tempfile.TemporaryDirectory(dir=root) as tmp:
+            stage = Path(tmp)
+            if not prepare_node(ui, release["engine"], stage, which):
+                return False
+            if not (owned_directory(prefix, create=True, private=True)
+                    and owned_directory(prefix / "bin", create=True) and owned_directory(target.parent, create=True)):
+                raise VersionError("Prefijo npm inseguro")
+            sdk = build_toolchains()
+            archive = stage / "package.tgz"
+            sdk.download(release["url"], release["digest"], archive, sha512=True)
+            npm = which("npm")
+            command = [npm, "install", "--global", "--prefix", str(stage), "--engine-strict",
+                       "--install-strategy=nested", "--ignore-scripts", "--no-audit", "--no-fund",
+                       "--registry", REGISTRY, str(archive)]
+            subprocess.run(command, cwd=stage, env=installer_environment(stage), check=True,
+                           stdin=subprocess.DEVNULL, capture_output=True, pass_fds=(lock,))
+            source = npm_folder(stage, provider)
+            if release.get("native"):
+                native = release["native"]
+                sdk.download(native["url"], native["digest"], stage / "native")
+                if not owned_directory(source / "bin", create=True):
+                    raise VersionError("Destino Infisical inseguro")
+                extract_binary(key, stage / "native", source / "bin/infisical")
+            links = package_links(source, provider, release["version"])
+            npm_dependencies(source, npm, stage, lock)
+            old = package_links(target, provider, previous) if previous else {}
+            if previous and links != old:
+                raise VersionError("Cambió el mapa de ejecutables npm. Se conserva el prefijo")
+            if not previous and any(os.path.lexists(prefix / "bin" / name) for name in links):
+                raise VersionError("Hay ejecutables ajenos en el prefijo npm")
+            if binary_version(key, source / links[key], run=run) != release["version"]:
+                raise VersionError("La versión del paquete npm no coincide con su binario")
+            with replacement(provider, target, previous, quiescent, run=run):
+                source.rename(target)
+                created = []
+                try:
+                    if not previous:
+                        for name, path in links.items():
+                            link = prefix / "bin" / name
+                            link.symlink_to(os.path.relpath(target / path, link.parent))
+                            created.append(link)
+                    activate_native_paths()
+                    if managed_version(provider, run=run) != release["version"]:
+                        raise VersionError("Versión efectiva npm sin confirmar")
+                except BaseException:
+                    for link in created:
+                        link.unlink()
+                    raise
+            return True
+    except INSTALL_ERRORS as exc:
+        return install_error(ui, key, exc)
 
 
 def git_identity(run):
@@ -2578,17 +2876,98 @@ APT_REQUESTS = {("git",): 41, ("gh",): 42, ("adb",): 43,
                 ("unzip",): 44, ("gpg",): 45, ("unzip", "gpg"): 46}
 
 
-def install_apt_packages(name, packages, ui):
+def apt_versions(key):
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": "/nonexistent"}
+    rc, policy = probe(["/usr/bin/apt-cache", "policy", key], env=env, cwd="/")
+    values = re.findall(r"(?m)^  (?:Installed|Candidate): (\(none\)|[0-9][a-zA-Z0-9.+:~-]*)$", policy)
+    if rc or len(values) != 2 or values[1] == "(none)":
+        raise VersionError("Candidata APT no disponible. Actualiza los índices desde Windows")
+    previous, version = values
+    if previous == "(none)":
+        return None, version, "Instalar"
+    rc, files = probe(["/usr/bin/dpkg-query", "-L", key], env=env, cwd="/")
+    if rc or "/usr/bin/" + key not in files.splitlines():
+        raise VersionError("El ejecutable no pertenece al paquete del sistema")
+    rc, _ = probe(["/usr/bin/dpkg", "--compare-versions", previous, "lt", version], env=env, cwd="/")
+    if rc == 0:
+        return previous, version, "Actualizar"
+    if rc != 1:
+        raise VersionError("Versiones APT no comparables")
+    return previous, version, "Actualizado" if previous == version else "Instalada superior"
+
+
+def provider_versions(provider, ui):
+    key = provider["tool"]
+    binary = shutil.which(key) if key != "tunnel-client" else None
+    if "apt" in provider:
+        previous, version, state = apt_versions(key)
+        details = ["APT · índices locales de Ubuntu"]
+        if binary and (not previous or Path(binary).resolve() != Path("/usr/bin", key).resolve()):
+            details.append("Ejecutable externo · " + (binary_version(key, binary) or "versión no comparable"))
+            state = "Instalación externa conservada"
+        elif previous:
+            effective = binary_version(key, binary) if binary else None
+            if not effective:
+                state = "Incompatible o fuera del PATH"
+            else:
+                details.append("Binario efectivo · " + effective)
+        return previous, dict(version=version), state, details
+    previous = managed_version(provider)
+    effective = previous or (binary_version(key, binary) if binary else None)
+    details = []
+    release = candidate(provider, ui)
+    if not release:
+        return effective, None, "Consulta oficial no disponible", details
+    if release.get("engine"):
+        details.append("Requisito Node · " + release["engine"])
+    if previous:
+        local = tuple(map(int, previous.split(".")))
+        remote = tuple(map(int, release["version"].split(".")))
+        state = "Actualizar" if local < remote else "Actualizado" if local == remote else "Instalada superior"
+    elif binary:
+        state = "Instalación externa conservada" if effective else "Incompatible o no comparable"
+    elif os.path.lexists(managed_binary(provider)):
+        state = "Instalación no verificable. Se conserva"
+    else:
+        state = "Instalar"
+    return effective, release, state, details
+
+
+def apply_version(name, provider, ui, release, previous, quiescent):
+    key = provider["tool"]
+    if previous and not quiescent():
+        raise VersionError("Detén Local Bridge y cierra operaciones locales antes de actualizar")
+    if not previous and key != "tunnel-client" and shutil.which(key):
+        raise VersionError("Cambió el PATH. Vuelve a consultar")
+    if "apt" in provider:
+        if apt_versions(key)[:2] != (previous, release["version"]):
+            raise VersionError("Cambió la candidata APT. Vuelve a consultar")
+        return install_apt_packages(name, (key,), ui, upgrade=bool(previous), version=release["version"])
+    options = dict(release=release, previous=previous, quiescent=quiescent)
+    if "package" in provider:
+        return install_npm_provider(provider, ui, **options)
+    if "release" in provider:
+        return install_release(key, ui, **options)
+    return install_cloud(key, name, ui, **options)
+
+
+def install_apt_packages(name, packages, ui, *, upgrade=False, version=None):
     if platform.system() != "Linux" or not ubuntu() or packages not in APT_REQUESTS:
         return False
     if os.environ.get("LUCHTAR_CONSOLE") != "1":
         ui.show(name, ["Esta sesión operativa no puede solicitar instalaciones en Ubuntu.",
                        "Nunca introduzcas aquí una contraseña de administración."])
         return False
-    if ui.confirm("Preparar " + name, ["Windows pedirá autorización para instalar " + ", ".join(packages),
-                                       "Después podrás continuar con Configurar en esta integración."]):
-        # Unwind provider locks and close the operational PTY before consent.
-        raise SystemExit(APT_REQUESTS[packages])
+    code = APT_REQUESTS[packages]
+    if (upgrade or version) and code > 43:
+        return False
+    action = "actualizar" if upgrade else "instalar"
+    if ui.confirm("Preparar " + name, [
+            "Windows pedirá autorización para " + action + " en Ubuntu · " + ", ".join(packages),
+            "Candidata APT · " + version if version else "Se consultarán los índices de Ubuntu.",
+            "Incluye dependencias. Vuelve a consultar al regresar a esta integración."]):
+        # No terminal input, version or package strings cross into Windows.
+        raise SystemExit(code + 10 if upgrade else code + 20 if version else code)
     return None
 
 
@@ -2599,146 +2978,98 @@ def prepare_aws_install(ui):
     return install_apt_packages("prerrequisitos de AWS CLI v2", missing, ui)
 
 
-def install_cloud(key, name, ui):
-    """Optional user-local installation. The currently installed tool wins."""
-    if platform.system() != "Linux" or os.getuid() == 0:
-        ui.show(name, ["Prerrequisitos del instalador: usa Linux/WSL con un usuario sin privilegios."])
-        return False
+def install_cloud(key, name, ui, *, release=None, previous=None, quiescent=None):
+    provider = NATIVE[name]
     target = provider_directory() / key
-    if not owned_directory(target.parent, create=True, private=True):
-        ui.show(name, ["Destino de instalación: directorio privado no disponible. Revisa el prefijo gestionado."])
-        return False
-    fd = os.open(target.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return _install_cloud(key, name, ui, target, fd)
-    finally:
-        os.close(fd)
-
-
-def _install_cloud(key, name, ui, target, lock):
-    # AWS links and OCI shebangs can embed the final path. A private marker
-    # written by this installer identifies only its unfinished destinations.
     marker = target / INSTALL_MARKER
-    retry = False
-    if os.path.lexists(target):
-        if owned_directory(target, private=True):
-            try:
-                info = marker.lstat()
-                retry = (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-                         and stat.S_IMODE(info.st_mode) == 0o600
-                         and info.st_nlink == 1 and info.st_size == 0)
-            except FileNotFoundError:
-                pass
-        if not retry:
-            ui.show(name, [
-                "La ruta de instalación ya existe. Se conservó su contenido.",
-                "Reutiliza la herramienta en PATH o revisa manualmente esa ruta antes de reintentar."])
-            return False
-    if not ui.confirm(("Reintentar " if retry else "Instalar ") + name, [
-            "Instalación opcional en el espacio del usuario, sin configurar cuentas.",
-            CLOUD_DOCS[key]]):
-        return None
-    if key == "aws":
-        ready = prepare_aws_install(ui)
-        if ready is not True:
-            return ready
-    archive = GCLOUD_ARCHIVE.get(platform.machine()) if key == "gcloud" else None
-    if key == "gcloud" and archive is None:
-        ui.show(name, ["Arquitectura de instalación no admitida. Los archivos fijados requieren x86_64 o aarch64."])
-        return False
-    owns_target = False
     stage = "Preparación del destino privado"
-    reason = None
     try:
-        if key != "gcloud":
-            if retry:
-                shutil.rmtree(target)
-            target.mkdir(mode=0o700)
-            owns_target = True
-            marker.touch(mode=0o600, exist_ok=False)
-        with tempfile.TemporaryDirectory(dir=target.parent, prefix=".cloud-install-") as tmp:
-            folder = Path(tmp)
-            env = {**installer_environment(Path.home()), "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
-            # Keep the lock with the installer if the TUI dies while it runs.
-            run_options = {"cwd": folder, "env": env, "check": True, "pass_fds": (lock,),
-                           "capture_output": True, "text": True, "errors": "replace"}
-            candidate = target
+        with provider_lock() as lock:
+            retry = (not previous and owned_directory(target, private=True)
+                     and private_provider_file(marker, limit=0))
+            if not previous and os.path.lexists(target) and not retry:
+                raise VersionError("La ruta de instalación ya existe. Se conservó su contenido")
+            release = release or candidate(provider, ui)
+            if not release:
+                return False
+            if not confirm_release(ui, provider, release, previous):
+                return None
             if key == "aws":
-                stage = "Descarga del instalador AWS"
-                source = folder / "install.sh"
-                download("https://awscli.amazonaws.com/v2/install.sh", source)
-                # AWS verifies the signed CLI bundle with its embedded signing key.
-                env.update(XDG_DATA_HOME=str(target), XDG_BIN_HOME=str(target / "bin"))
-                command = ["bash", str(source)]
-                stage = "Instalador oficial AWS"
-            elif key == "oci":
-                stage = "Preparación del venv OCI"
-                subprocess.run([sys.executable, "-m", "venv", str(target)], **run_options)
-                command = [str(target / "bin/python"), "-m", "pip", "install", "oci-cli==3.97.1"]
-                stage = "Instalación del paquete OCI"
-            else:
-                arch, digest = archive
-                source = folder / "gcloud.tar.gz"
-                url = ("https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/"
-                       f"google-cloud-cli-{GCLOUD_VERSION}-linux-{arch}.tar.gz")
-                stage = "Descarga del archivo de gcloud"
-                download(url, source)
-                stage = "Integridad SHA-256 de gcloud"
-                checksum = hashlib.sha256()
-                with source.open("rb") as stream:
-                    for block in iter(lambda: stream.read(1024 * 1024), b""):
-                        checksum.update(block)
-                if checksum.hexdigest() != digest:
-                    reason = "el archivo no coincide con el digest fijado"
-                    raise ValueError
-                candidate = folder / "google-cloud-sdk"
-                command = ["tar", "-xzf", str(source), "-C", str(folder)]
-                stage = "Extracción del archivo de gcloud"
-            subprocess.run(command, **run_options)
-            tool = key
-            stage = "Comprobación de versión"
-            version = subprocess.run([str(candidate / "bin" / tool), "--version"],
-                                     env=installer_environment(folder), check=True, capture_output=True, text=True,
-                                     pass_fds=(lock,), timeout=45, errors="replace")
-            if key == "aws" and not (version.stdout or version.stderr).startswith("aws-cli/2."):
-                reason = "se requiere AWS CLI v2"
-                raise ValueError
-            if key == "gcloud" and version.stdout.splitlines()[:1] != [f"Google Cloud SDK {GCLOUD_VERSION}"]:
-                reason = "el binario no informó la versión fijada de gcloud"
-                raise ValueError
-            stage = "Publicación del binario verificado"
-            if key == "gcloud":
-                if os.path.lexists(target):
-                    raise FileExistsError(target)
-                candidate.rename(target)
-            else:
-                if key == "oci":
-                    binaries = target / "cli-bin"
-                    binaries.mkdir(mode=0o700)
-                    (binaries / tool).symlink_to("../bin/oci")
-                marker.unlink()
+                ready = prepare_aws_install(ui)
+                if ready is not True:
+                    return ready
+            with tempfile.TemporaryDirectory(dir=target.parent, prefix=".cloud-install-") as tmp:
+                folder = Path(tmp)
+                env = installer_environment(folder)
+                options = dict(cwd=folder, env=env, check=True, pass_fds=(lock,), stdin=subprocess.DEVNULL,
+                               capture_output=True)
+                version = release["version"]
+                if key == "aws":
+                    stage = "Descarga del instalador AWS"
+                    source = folder / "install.sh"
+                    source.write_bytes(build_toolchains().metadata(release["url"], 1024 ** 2))
+                    env.update(XDG_DATA_HOME=str(target), XDG_BIN_HOME=str(target / "bin"))
+                    # The official installer verifies the versioned bundle with its embedded key.
+                    command = ["bash", str(source), "--version", version]
+                else:
+                    stage = "Descarga y comprobación SHA-256 de " + key
+                    source = folder / release["url"].split("/")[-1]
+                    sdk = build_toolchains()
+                    sdk.download(release["url"], release["digest"], source)
+                    if key == "gcloud":
+                        sdk.extract(source, folder / "content", False)
+                        source = folder / "content/google-cloud-sdk"
+                        source.chmod(0o700)
+                        identity = source / "VERSION"
+                        if (identity.is_symlink() or not identity.is_file() or identity.stat().st_size > 128
+                                or identity.read_text(encoding="ascii").strip() != version):
+                            raise VersionError("El archivo no contiene la versión oficial de gcloud")
+                        if binary_version(key, source / "bin/gcloud") != version:
+                            raise VersionError("El binario no informó la versión oficial de gcloud")
+                    else:
+                        command = [str(target / "bin/python"), "-I", "-m", "pip", "--isolated",
+                                   "--disable-pip-version-check", "--no-input", "install",
+                                   "--index-url", "https://pypi.org/simple", str(source)]
+                if retry:
+                    target.rename(folder / "partial")
+                # OCI shebangs and AWS links embed the final prefix. Keep the predecessor
+                # outside the temporary tree until the final executable is confirmed.
+                with replacement(provider, target, previous, quiescent):
+                    if key == "gcloud":
+                        source.rename(target)
+                    else:
+                        target.mkdir(mode=0o700)
+                        marker.touch(mode=0o600, exist_ok=False)
+                        if key == "oci":
+                            stage = "Preparación del venv OCI"
+                            subprocess.run([sys.executable, "-I", "-m", "venv", str(target)], **options)
+                        stage = "Instalador oficial " + key
+                        subprocess.run(command, **options)
+                        if key == "oci":
+                            (target / "cli-bin").mkdir(mode=0o700)
+                            (target / "cli-bin/oci").symlink_to("../bin/oci")
+                    stage = "Comprobación de versión"
+                    binary = managed_binary(provider)
+                    if not binary.resolve(strict=True).is_relative_to(target) or binary_version(key, binary) != version:
+                        raise VersionError("El binario no informó la versión oficial de " + key)
+                    record_release(target, key, release, binary)
+                    if key != "gcloud":
+                        marker.unlink()
+                    activate_native_paths()
+                    if managed_version(provider) != version:
+                        raise VersionError("Versión efectiva sin confirmar en PATH")
         return True
-    except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
-        if owns_target and owned_directory(target, private=True):
-            shutil.rmtree(target)
-        if isinstance(exc, KeyboardInterrupt):
-            raise
-        ui.show(name, [f"{stage}: {reason or subprocess_failure(exc)}.",
-                       "Revisa el requisito de esa etapa y vuelve a Configurar para reintentar."])
-        return False
-
-
-def download(url, dest):
-    with urllib.request.urlopen(url, timeout=45) as source, dest.open("xb") as target:
-        shutil.copyfileobj(source, target)
+    except INSTALL_ERRORS as exc:
+        return install_error(ui, name, exc if isinstance(exc, VersionError) else
+                             VersionError(stage + " · " + subprocess_failure(exc)))
 
 
 def installer_environment(home):
     # Installation and version probes need no provider credentials.
     env = {name: value for name, value in os.environ.items()
            if name in {"PATH", "TERM", "LANG", "TZ", "LC_ALL", "LC_CTYPE"}}
-    return {**env, "HOME": str(home), "XDG_CACHE_HOME": str(home / ".cache"), "DO_NOT_TRACK": "1"}
+    return {**env, "HOME": str(home), "XDG_CACHE_HOME": str(home / ".cache"), "DO_NOT_TRACK": "1",
+            "NO_COLOR": "1", "NO_UPDATE_NOTIFIER": "1", "CLOUDSDK_CORE_DISABLE_USAGE_REPORTING": "true"}
 
 
 def prepare_native_tool(name, provider, ui, *, run, launch, which, status=None):
@@ -2765,7 +3096,13 @@ def prepare_native_tool(name, provider, ui, *, run, launch, which, status=None):
         elif provider.get("release"):
             ok = install_release(provider["release"], ui, launch)
         elif package:
-            ok = install_apt_packages(name, (package,), ui)
+            try:
+                previous, version, action = apt_versions(package)
+            except VersionError as exc:
+                return install_error(ui, name, exc)
+            if previous or action != "Instalar":
+                return install_error(ui, name, VersionError("El paquete APT ya está instalado. Revisa el PATH"))
+            ok = install_apt_packages(name, (package,), ui, version=version)
             if ok is None:
                 return False
         else:
@@ -2845,7 +3182,9 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
     if launch is None:
         launch = lambda args, **kwargs: execute(args, cwd=root, **kwargs)
     which = which or shutil.which
-    if not prepare_native_tool(name, provider, ui, run=run, launch=launch, which=which):
+    # Version detection and preparation must not use the session runner.
+    if not prepare_native_tool(name, provider, ui, run=probe if native_run is None else native_run,
+                               launch=launch, which=which):
         return
     if name == "Codex" and not edit and not prepare_codex(ui, run):
         return False

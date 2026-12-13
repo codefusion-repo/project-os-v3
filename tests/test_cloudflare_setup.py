@@ -65,7 +65,10 @@ class CloudflareSetup(unittest.TestCase):
                 self.assertNotIn("CLOUDFLARE_API_TOKEN", options["env"])
                 self.assertEqual(options["env"]["HOME"], str(options["cwd"]))
                 self.assertNotEqual(options["cwd"], self.home)
-                return subprocess.CompletedProcess(args, 0, "4.171.0\n")
+                return subprocess.CompletedProcess(args, 0, "4.222.0\n")
+            if args[-1] == "--help":
+                self.assertNotIn("CLOUDFLARE_API_TOKEN", options["env"])
+                return subprocess.CompletedProcess(args, 0, "--env-file --config --bundle --autoconfig")
             self.assertNotIn(TOKEN, " ".join(args))
             self.assertIn("--no-bundle", args)
             self.assertIn("--no-autoconfig", args)
@@ -80,10 +83,46 @@ class CloudflareSetup(unittest.TestCase):
               patch.object(setup, "read_cloudflare_token", return_value=(TOKEN, None))):
             self.assertEqual(setup.cloudflare_command(["deploy", f"--config={self.config}", "--no-bundle"]), 0)
             self.assertEqual(os.environ["PATH"], str(self.home))
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_count, 3)
         for call in run.call_args_list:
             self.assertEqual(call.args[0][0], str(self.wrangler))
             self.assertNotIn(str(self.home), call.kwargs["env"]["PATH"].split(os.pathsep))
+
+    def test_autoconfig_capability_is_required_only_for_deploy(self):
+        # Official Wrangler versions upload help does not expose autoconfig.
+        def wrangler(args, **options):
+            if args[-1] == "--version":
+                return subprocess.CompletedProcess(args, 0, "4.173.1")
+            if args[-1] == "--help":
+                self.assertNotIn("CLOUDFLARE_API_TOKEN", options["env"])
+                return subprocess.CompletedProcess(args, 0, "--env-file --config --bundle")
+            self.assertNotIn("--no-autoconfig", args)
+            self.assertEqual(options["env"]["CLOUDFLARE_API_TOKEN"], TOKEN)
+            return subprocess.CompletedProcess(args, 0)
+        with (patch.object(setup.subprocess, "run", side_effect=wrangler) as run,
+              patch.object(setup, "read_cloudflare_token", return_value=(TOKEN, None)) as token):
+            self.assertEqual(setup.cloudflare_command(["deploy", f"--config={self.config}", "--no-bundle"]), 1)
+            token.assert_not_called()
+            self.assertEqual(setup.cloudflare_command(["versions", "upload", f"--config={self.config}",
+                                                        "--no-bundle"]), 0)
+            token.assert_called_once()
+            self.assertEqual(run.call_count, 5)
+
+    def test_publication_capability_prefixes_do_not_release_token(self):
+        for command in (["deploy"], ["versions", "upload"]):
+            for bad, correct in (("--env-file-name", "--env-file"), ("--config-extra", "--config"),
+                                 ("--bundle-mode", "--bundle"), ("--autoconfig-extra", "--autoconfig")):
+                if correct == "--autoconfig" and command[0] != "deploy":
+                    continue
+                help_text = "--env-file --config --bundle --autoconfig".replace(correct, bad)
+                with (self.subTest(command=command, bad=bad),
+                      patch.object(setup.subprocess, "run", side_effect=[
+                          subprocess.CompletedProcess([], 0, "4.173.1"),
+                          subprocess.CompletedProcess([], 0, help_text)]) as run,
+                      patch.object(setup, "read_cloudflare_token") as token):
+                    self.assertEqual(setup.cloudflare_command([*command, "--no-bundle", f"--config={self.config}"]), 1)
+                    token.assert_not_called()
+                    self.assertEqual(run.call_count, 2)
 
     def test_unverified_wrangler_never_receives_the_token(self):
         workspace = self.home / "project"
@@ -125,15 +164,17 @@ class CloudflareSetup(unittest.TestCase):
     def test_publication_requires_reviewed_version_and_rechecks_config(self):
         args = ["versions", "upload", "--no-bundle", f"--config={self.config}"]
 
-        def change_config(*_, **__):
+        def change_config(args, **__):
+            if args[-1] == "--help":
+                return subprocess.CompletedProcess([], 0, "--env-file --config --bundle --autoconfig")
             self.config.write_text('{"main":"changed.js"}')
             return subprocess.CompletedProcess([], 0, "4.171.0")
 
         with (patch.object(setup, "read_cloudflare_token", return_value=(TOKEN, None)) as token,
               patch.object(setup.subprocess, "run", return_value=subprocess.CompletedProcess(
-                  [], 0, "4.170.0")) as run):
+                  [], 0, "5.0.0")) as run):
             self.assertEqual(setup.cloudflare_command(args), 1)
             token.assert_not_called()
             run.side_effect = change_config
             self.assertEqual(setup.cloudflare_command(args), 1)
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_count, 3)

@@ -434,6 +434,11 @@ if [[ ${!#} == session ]]; then
     exit
 fi
 [[ -s active ]] && kill -0 "$(cat active)" || exit 93
+if [[ $6 == /usr/bin/env && $7 == -i && $8 == LC_ALL=C && $9 == /usr/bin/apt-cache && ${10} == policy ]]; then
+    [[ $# == 11 && ${11} == gh ]] || exit 89
+    printf 'gh:\n  Installed: 2.0-1\n  Candidate: 2.1-1\n'
+    exit
+fi
 if [[ $5 == --user ]]; then
     [[ $6 == root && $7 == --exec && $8 == /usr/bin/env && $9 == -i && ${10} == /usr/local/sbin/luchtar && ${11} == apt ]] || exit 92
     if read -r injected; then exit 91; fi
@@ -449,8 +454,9 @@ exit "$code"
 '@
     [IO.File]::WriteAllText($script:Wsl, $fake)
     & /bin/chmod 700 $script:Wsl
-    function Confirm-Packages($Name, $Packages) {
+    function Confirm-Packages($Name, $Packages, $Version) {
         Assert-True ($Name -ceq 'Otra Ubuntu') 'destino humano'
+        if ($Version) { Assert-True ($Version -ceq '2.1-1') 'candidata exacta visible en Windows' }
         $script:Proposals += $Packages
         $script:Job += [IO.File]::ReadAllText("$dir/active").Trim()
         if ($script:Drop) {
@@ -482,10 +488,15 @@ exit "$code"
     [IO.File]::WriteAllText("$dir/codes", "99`n")
     Assert-Blocked { Open-Luchtar 'Otra Ubuntu' } 'Revisa la instalacion'
     Assert-Blocked { Open-Luchtar 'otra" --user root' } 'invalido'
+    [IO.File]::WriteAllText("$dir/codes", "52`n62`n0`n")
+    Open-Luchtar 'Otra Ubuntu'
+    $calls = [IO.File]::ReadAllLines("$dir/calls")
+    Assert-True (($calls -match ' apt upgrade gh 2[.]1-1$').Count -eq 1) 'upgrade exacto consentido'
+    Assert-True (($calls -match ' apt install gh 2[.]1-1$').Count -eq 1) 'instalacion exacta consentida'
     $script:Drop = $true
     [IO.File]::WriteAllText("$dir/codes", "42`n")
     Assert-Blocked { Open-Luchtar 'Otra Ubuntu' } 'perdio la sesion'
-    Assert-True ([IO.File]::ReadAllLines("$dir/apt").Count -eq 5) 'sin elevacion ante perdida de sesion o propuesta ajena'
+    Assert-True ([IO.File]::ReadAllLines("$dir/apt").Count -eq 7) 'sin elevacion ante perdida de sesion o propuesta ajena'
 } finally {
     [IO.Directory]::Delete($dir, $true)
 }

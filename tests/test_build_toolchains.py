@@ -28,10 +28,12 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(sdk, "metadata", return_value=json.dumps(flutter).encode()):
             self.assertEqual(sdk.release("flutter", "aarch64")[2], "c" * 64)
         jdk = [{"binary": {"architecture": "x64", "os": "linux", "image_type": "jdk",
-                           "package": {"link": "https://github.com/adoptium/temurin17-binaries/releases/download/fixture/jdk.tar.gz",
-                                       "checksum": "d" * 64}}, "version": {"semver": "17.0.21.1+2"}}]
+                           "package": {"link": "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz",
+                                       "name": "OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz",
+                                       "checksum": "d" * 64}}, "version": {
+                                           "semver": "17.0.21+100000002", "openjdk_version": "17.0.21.1+2"}}]
         with patch.object(sdk, "metadata", return_value=json.dumps(jdk).encode()):
-            self.assertEqual(sdk.release("jdk", "x86_64")[2], "d" * 64)
+            self.assertEqual(sdk.release("jdk", "x86_64")[::2], ("17.0.21.1+2", "d" * 64))
         jdk[0]["binary"]["package"]["link"] = "https://github.com/other/release"
         with patch.object(sdk, "metadata", return_value=json.dumps(jdk).encode()):
             with self.assertRaises(ValueError):
@@ -39,7 +41,17 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(sdk, "metadata", return_value=json.dumps(
                 {"version": "9.9.3", "final": True, "checksum": "e" * 64}).encode()):
             self.assertEqual(sdk.release("gradle", "x86_64")[2], "e" * 64)
-        self.assertEqual(sdk.release("android", "x86_64")[2], sdk.ANDROID_SHA)
+        filename = "commandlinetools-linux-777_latest.zip"
+        xml = f"""<repository><remotePackage path="cmdline-tools;latest"><channelRef ref="channel-0"/>
+            <archives><archive><host-os>linux</host-os><complete><url>{filename}</url>
+            <checksum type="sha1">{"1"*40}</checksum></complete></archive></archives></remotePackage></repository>"""
+        page = f"<tr><td>{filename}</td><td>{'a'*64}</td></tr>"
+        with patch.object(sdk, "metadata", side_effect=[xml.encode(), page.encode()]):
+            self.assertEqual(sdk.release("android", "x86_64")[:3],
+                             ("777", "https://dl.google.com/android/repository/" + filename, "a" * 64))
+        with patch.object(sdk, "metadata", side_effect=[xml.encode(), page.replace("777", "778").encode()]):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                sdk.release("android", "x86_64")
         with self.assertRaises(ValueError):
             sdk.release("android", "aarch64")
 
@@ -120,13 +132,66 @@ class LifecycleTests(unittest.TestCase):
             with patch.object(Path, "rename", fail_publish):
                 self.assertFalse(sdk.manage(setup, "gradle", "update", self.ui, quiescent=lambda: True))
             self.assertEqual(sdk.receipt(setup, "gradle")["version"], "1.0")
-            sdk.manage(setup, "gradle", "update", self.ui, quiescent=lambda: True)
+            with patch.object(sdk, "observe", return_value=(True, [])):
+                self.assertTrue(sdk.manage(setup, "gradle", "update", self.ui, quiescent=lambda: True))
             self.assertEqual(sdk.receipt(setup, "gradle")["version"], "2.0")
+            self.assertFalse((self.root / ".previous-gradle").exists())
             self.assertTrue(sdk.manage(setup, "gradle", "remove", self.ui, quiescent=lambda: True))
             external = self.root / "gradle"
             external.mkdir()
             self.assertFalse(sdk.manage(setup, "gradle", "remove", self.ui, quiescent=lambda: True))
             self.assertTrue(external.exists())
+
+    def test_failed_effective_sdk_update_retains_previous_release(self):
+        for tool in ("jdk", "android"):
+            with self.subTest(tool=tool):
+                previous = self.managed(tool, "1.0")
+                if tool == "android":
+                    (previous / "cmdline-tools/latest").mkdir(parents=True)
+                    (previous / "cmdline-tools/latest/version").write_text("1.0")
+                    (previous / "licenses").mkdir()
+                    (previous / "licenses/fixture").write_text("accepted")
+                else:
+                    (previous / "version").write_text("1.0")
+                with (patch.object(sdk, "release", return_value=("2.0", "https://nodejs.org/fixture", "b"*64, None)),
+                      patch.object(sdk, "staged_source", side_effect=self.stage),
+                      patch.object(sdk, "observe", return_value=(False, ["pending"])),
+                      patch.object(sdk, "android_packages", return_value=True)):
+                    self.assertFalse(sdk._manage(setup, tool, "update", self.ui, quiescent=lambda: True))
+                    backup = self.root / (".previous-" + tool)
+                    self.assertEqual(json.loads((backup / sdk.MARKER).read_text())["version"], "1.0")
+                    old = backup / ("latest/version" if tool == "android" else "version")
+                    self.assertEqual(old.read_text(), "1.0")
+                    self.assertEqual(sdk.receipt(setup, tool)["version"], "2.0")
+                    self.assertFalse(sdk._manage(setup, tool, "update", self.ui, quiescent=lambda: True))
+                    if tool == "android":
+                        self.assertEqual((previous / "licenses/fixture").read_text(), "accepted")
+
+    def test_same_release_requires_effective_managed_sdk(self):
+        root = self.managed("node", "v24.22.3")
+        for name in ("node", "npm", "npx"):
+            binary = root / "bin" / name
+            binary.parent.mkdir(exist_ok=True)
+            binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o700)
+        foreign = self.home / "foreign"
+        foreign.write_text("fixture")
+        with (patch.object(sdk, "release", return_value=("v24.22.3", "https://nodejs.org/fixture", "a"*64, None)),
+              patch.object(sdk, "staged_source") as staged,
+              patch.object(sdk.shutil, "which") as which,
+              patch.object(sdk, "version_probe") as version):
+            which.side_effect = lambda name: str(root / "bin" / name)
+            version.side_effect = lambda provider, binary, flag: (0, "24.22.3" if Path(binary).name == "node" else "11.1.0", "")
+            self.assertTrue(sdk.manage(setup, "node", "update", self.ui, quiescent=lambda: True))
+            which.side_effect = lambda name: None if name == "node" else str(root / "bin" / name)
+            self.assertFalse(sdk.manage(setup, "node", "update", self.ui, quiescent=lambda: True))
+            which.side_effect = lambda name: str(foreign if name == "node" else root / "bin" / name)
+            self.assertFalse(sdk.manage(setup, "node", "update", self.ui, quiescent=lambda: True))
+            which.side_effect = lambda name: str(root / "bin" / name)
+            version.side_effect = lambda *args: (0, "24.22.2", "")
+            self.assertFalse(sdk.manage(setup, "node", "update", self.ui, quiescent=lambda: True))
+            staged.assert_not_called()
+            self.assertEqual(sdk.receipt(setup, "node")["version"], "v24.22.3")
 
     def test_node_and_jdk_dependencies_preserved(self):
         node = self.managed("node")
@@ -212,6 +277,18 @@ class RecoveryTests(unittest.TestCase):
         with patch.object(sdk.subprocess, "run", return_value=result):
             self.assertEqual(sdk.version_probe(setup, "/fixture/java", "-version")[:2], (0, "17.0.21.1"))
 
+    def test_version_probe_isolates_environment_and_parses_full_node_version(self):
+        def run(args, **kwargs):
+            self.assertEqual(kwargs["env"]["HOME"], str(kwargs["cwd"]))
+            self.assertNotEqual(kwargs["env"]["HOME"], str(Path.home()))
+            self.assertNotIn("FIXTURE_SECRET", kwargs["env"])
+            self.assertNotIn("NODE_OPTIONS", kwargs["env"])
+            self.assertEqual(kwargs["env"]["PATH"], os.environ["PATH"])
+            return Mock(returncode=0, stdout="v24.22.3\n", stderr="")
+        with (patch.dict(os.environ, {"FIXTURE_SECRET": "fixture", "NODE_OPTIONS": "fixture"}),
+              patch.object(sdk.subprocess, "run", side_effect=run)):
+            self.assertEqual(sdk.version_probe(setup, "/fixture/node", "--version")[:2], (0, "24.22.3"))
+
     def test_tree_identity_detects_modified_files_and_links(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -265,7 +342,36 @@ class ReleaseReceiptTests(unittest.TestCase):
                         binary.parent.mkdir(parents=True, exist_ok=True)
                         binary.write_text("#!/bin/sh\n")
                         binary.chmod(0o700)
+                    if tool == "android":
+                        (target / folder / "source.properties").write_text("Pkg.Revision=22.0")
+                    elif tool == "jdk":
+                        (target / folder / "release").write_text('JAVA_RUNTIME_VERSION="' + release_version + '"\n')
                 with patch.object(sdk, "download"), patch.object(sdk, "extract", side_effect=extracted), \
                         patch.object(sdk, "version_probe", return_value=(0, observed_version, "")):
                     source = sdk.staged_source(setup, Mock(), tool, stage, release_version, url, "a" * 64, folder)
                 self.assertEqual(json.loads((source / sdk.MARKER).read_text())["version"], release_version)
+                if tool == "jdk":
+                    (source / "release").write_text('JAVA_RUNTIME_VERSION="17.0.21.1+9"\n')
+                    with self.assertRaisesRegex(sdk.ToolchainError, "build JDK"):
+                        sdk.expected_version(tool, source, release_version)
+
+    def test_staged_node_uses_complete_native_version(self):
+        for output, valid in (("v24.22.3", True), ("v24.22.4", False)):
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as name:
+                stage = Path(name)
+                def extract(archive, target, zipped):
+                    for binary in ("node", "npm", "npx"):
+                        path = target / "sdk/bin" / binary
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text("#!/bin/sh\n")
+                        path.chmod(0o700)
+                def run(args, **kwargs):
+                    return Mock(returncode=0, stdout=output if Path(args[0]).name == "node" else "11.1.0", stderr="")
+                with (patch.object(sdk, "download"), patch.object(sdk, "extract", side_effect=extract),
+                      patch.object(sdk.subprocess, "run", side_effect=run)):
+                    args = (setup, Mock(), "node", stage, "v24.22.3", "https://nodejs.org/fixture.tar.xz", "a"*64, "sdk")
+                    if valid:
+                        self.assertTrue((sdk.staged_source(*args) / sdk.MARKER).exists())
+                    else:
+                        with self.assertRaisesRegex(sdk.ToolchainError, "no corresponde"):
+                            sdk.staged_source(*args)
