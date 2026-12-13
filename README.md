@@ -8,25 +8,14 @@
 
 ## Instalar y actualizar
 
-Necesitas Windows con virtualización y soporte WSL2, Internet por HTTPS y PowerShell de 64 bits (5.1 o 7, FullLanguage). Usa una sesión de Windows de confianza cuya política permita el script descargado sin firma. Si lo bloquea, detente y consulta al administrador. Conserva la política y la marca de descarga. No necesitas Git ni una Ubuntu previa.
+Necesitas Windows con virtualización y soporte WSL2, Internet por HTTPS y PowerShell de 64 bits (5.1 o 7, FullLanguage). Usa una sesión de Windows de confianza cuya política permita el script descargado sin firma. Si lo bloquea, detente y consulta al administrador. Conserva la política de ejecución. No necesitas Git ni una Ubuntu previa.
 
 ### Registrar el comando una vez
 
-Cuando el sitio y el instalador estén publicados juntos, copia el bloque completo en PowerShell. Necesitas `curl.exe` y una carpeta de datos locales privada que admita la marca de Internet. Revisa el archivo en la ruta que aparece y responde `s` si aceptas ejecutarlo.
+Cuando el sitio y el instalador estén publicados juntos, abre PowerShell en una carpeta privada nueva y vacía y ejecuta:
 
 ```powershell
-& {
-    $ErrorActionPreference = 'Stop'
-    $base = [Environment]::GetFolderPath('LocalApplicationData')
-    $dir = New-Item -ItemType Directory -Path $base -Name ([guid]::NewGuid())
-    $file = Join-Path $dir.FullName 'luchtar-install.ps1'
-    $url = 'https://luchtar.codefusion.cl/luchtar-install.ps1'
-    $raw = 'https://raw.githubusercontent.com/codefusion-repo/project-os-v3/main/luchtar-install.ps1'
-    $result = curl.exe -q -fsSL --proto '=https' --max-redirs 1 -o $file -w '%{http_code} %{url_effective}' $url
-    if ($LASTEXITCODE -ne 0 -or $result -cne "200 $raw") { throw 'Descarga no confirmada' }
-    Set-Content -LiteralPath $file -Stream Zone.Identifier -Encoding Ascii -Value '[ZoneTransfer]','ZoneId=3'
-    if ((Read-Host "Ejecutar $file [s/N]") -eq 's') { & $file }
-}
+curl.exe -fsSL -o luchtar-install.ps1 https://luchtar.codefusion.cl/luchtar-install.ps1; if ($LASTEXITCODE -eq 0) { .\luchtar-install.ps1 }
 ```
 
 Confirma el registro en el PATH de usuario. El instalador coteja sus bytes con main y comprueba conflictos de nombre antes de registrar el comando. Si otra consola todavía no lo encuentra, vuelve a iniciar sesión en Windows.

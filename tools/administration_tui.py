@@ -1355,7 +1355,7 @@ class Administration:
             return False
         try:
             updated = self.local.distribution_gate("install", confirm=self.ui.confirm, startup=startup)
-        except (self.local.ProjectError, OSError, subprocess.SubprocessError) as exc:
+        except (self.local.ProjectError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
             message = str(exc) if isinstance(exc, self.local.ProjectError) else "Consulta la recuperación local."
             self.ui.show("Actualización", [message])
             if startup and self.local.managed_revision(self.root) != current:

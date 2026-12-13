@@ -1757,16 +1757,17 @@ class ContextualBridgeMenu(unittest.TestCase):
                     update.assert_not_called()
 
     def test_startup_failure_only_exits_if_the_installation_changed(self):
-        for remaining in ("a" * 40, None):
-            admin, ui = self.admin(["exit"])
-            with (patch.object(tui.os.path, "lexists", return_value=False),
-                  patch.object(admin.local, "managed_revision", side_effect=["a" * 40, remaining]),
-                  patch.object(setup, "installed_revision", return_value="a" * 40),
-                  patch.object(admin.local, "distribution_gate", side_effect=OSError) as install):
-                self.start(admin, {})
-            install.assert_called_once_with("install", confirm=ui.confirm, startup=True)
-            self.assertEqual(ui.menu.called, bool(remaining))
-            self.assertEqual("Recuperación" in str(ui.shown), remaining is None)
+        for error in (OSError, KeyboardInterrupt):
+            for remaining in ("a" * 40, None, "b" * 40):
+                admin, ui = self.admin(["exit"])
+                with (patch.object(tui.os.path, "lexists", return_value=False),
+                      patch.object(admin.local, "managed_revision", side_effect=["a" * 40, remaining]),
+                      patch.object(setup, "installed_revision", return_value="a" * 40),
+                      patch.object(admin.local, "distribution_gate", side_effect=error) as install):
+                    self.start(admin, {})
+                install.assert_called_once_with("install", confirm=ui.confirm, startup=True)
+                self.assertEqual(ui.menu.called, remaining == "a" * 40)
+                self.assertEqual("Recuperación" in str(ui.shown), remaining != "a" * 40)
 
     def test_startup_bridge_uses_coordinator_and_only_confirms_success_for_exact_request(self):
         ident = "b" * 64

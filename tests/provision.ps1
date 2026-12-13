@@ -6,10 +6,10 @@ function Assert-True($Condition, $Label) {
 }
 # Check the published command's syntax without executing documentation in CI.
 $readme = Get-Content -Raw (Join-Path $PSScriptRoot '../README.md')
-$registration = [regex]::Match($readme, '(?s)```powershell\r?\n(& \{.*?\})\r?\n```')
+$registration = [regex]::Match($readme, '(?m)^curl\.exe -fsSL[^\r\n]+')
 Assert-True $registration.Success 'bloque de registro'
 $parseErrors = $null
-$null = [Management.Automation.Language.Parser]::ParseInput($registration.Groups[1].Value, [ref]$null, [ref]$parseErrors)
+$null = [Management.Automation.Language.Parser]::ParseInput($registration.Value, [ref]$null, [ref]$parseErrors)
 Assert-True (!$parseErrors) 'sintaxis del registro'
 
 function Assert-Blocked([scriptblock]$Action, $Reason) {
