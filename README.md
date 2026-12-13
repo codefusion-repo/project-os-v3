@@ -12,13 +12,13 @@ Necesitas Windows compatible con WSL2, virtualización habilitada, conexión a I
 
 ### Registrar el comando una vez
 
-Cuando el sitio y el instalador estén publicados juntos, abre PowerShell en una carpeta privada nueva y vacía y ejecuta:
+Abre PowerShell en una carpeta vacía y ejecuta:
 
 ```powershell
 curl.exe -fsSL -o luchtar-install.ps1 https://luchtar.codefusion.cl/luchtar-install.ps1; if ($LASTEXITCODE -eq 0) { .\luchtar-install.ps1 }
 ```
 
-Confirma el registro en el PATH de usuario. El instalador coteja sus bytes con main y comprueba conflictos de nombre antes de registrar el comando. Si otra consola todavía no lo encuentra, vuelve a iniciar sesión en Windows.
+Confirma el registro del comando.
 
 ### Instalar y volver a abrir
 
