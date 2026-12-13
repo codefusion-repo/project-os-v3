@@ -88,6 +88,14 @@ def temurin_github(arch):
     return version, safe_url(url), digest[7:], None
 
 
+def node_checksum(base, filename):
+    rows = [line.split() for line in metadata(base + "SHASUMS256.txt", 65536).decode("ascii").splitlines()]
+    hashes = [row[0] for row in rows if len(row) == 2 and row[1].lstrip("*") == filename]
+    if len(hashes) != 1 or not DIGEST.fullmatch(hashes[0]):
+        raise ToolchainError("Checksum Node no confirmado")
+    return hashes[0]
+
+
 def release(tool, machine=None):
     arch = {"x86_64": "x64", "aarch64": "arm64"}.get(machine or platform.machine())
     if not arch:
@@ -100,11 +108,7 @@ def release(tool, machine=None):
         folder = "node-" + version + "-linux-" + arch
         filename = folder + ".tar.xz"
         url = base + version + "/" + filename
-        rows = [line.split() for line in metadata(base + version + "/SHASUMS256.txt", 65536).decode("ascii").splitlines()]
-        hashes = [row[0] for row in rows if len(row) == 2 and row[1].lstrip("*") == filename]
-        if len(hashes) != 1:
-            raise ValueError("Checksum Node no confirmado")
-        digest = hashes[0]
+        digest = node_checksum(base + version + "/", filename)
     elif tool == "flutter":
         base = "https://storage.googleapis.com/flutter_infra_release/releases/"
         data = json.loads(metadata(base + "releases_linux.json"))
@@ -415,17 +419,7 @@ def historical_node_release(provider, directory):
     folder = "node-" + version + "-linux-" + arch
     filename = folder + ".tar.xz"
     base = "https://nodejs.org/dist/" + version + "/"
-    # Reuse the reviewed historical pin when possible; otherwise query the
-    # official checksum for the exact observed version, not latest.
-    pin = provider.RELEASES["node"].get(platform.machine())
-    if pin and version == "v" + provider.NODE_VERSION:
-        digest = pin[1]
-    else:
-        rows = [line.split() for line in metadata(base + "SHASUMS256.txt", 65536).decode("ascii").splitlines()]
-        matches = [row[0] for row in rows if len(row) == 2 and row[1].lstrip("*") == filename]
-        if len(matches) != 1 or not DIGEST.fullmatch(matches[0]):
-            raise ToolchainError("No se confirmó el SHA-256 de Node histórico")
-        digest = matches[0]
+    digest = node_checksum(base, filename)
     return version, base + filename, digest, folder
 
 

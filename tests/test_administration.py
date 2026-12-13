@@ -770,6 +770,44 @@ printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
         self.assertEqual([call.args[0] for call in installer.call_args_list], ["node", "supabase"])
         launch.assert_not_called()
 
+    def test_node_provider_reuses_dynamic_toolchain_release_and_checks_version(self):
+        import hashlib
+        import io
+        import types
+
+        if os.geteuid() == 0:
+            self.skipTest("Provider install fixture requires an unprivileged user")
+        data = b"synthetic Node archive"
+        digest = hashlib.sha256(data).hexdigest()
+        with (tempfile.TemporaryDirectory() as path,
+              patch.object(Path, "home", return_value=Path(path)),
+              patch.object(setup.platform, "machine", return_value="x86_64"),
+              patch.object(setup, "ubuntu", return_value=True),
+              patch.dict(os.environ, {"PATH": "/usr/bin:/bin"})):
+            for version, observed in (("v24.100.1", "v24.100.0"), ("v24.101.0", "v24.101.0")):
+                name = "node-" + version + "-linux-x64"
+                url = f"https://nodejs.org/dist/{version}/{name}.tar.xz"
+                release = Mock(return_value=(version, url, digest, name))
+
+                def extract(args):
+                    binary = Path(args[args.index("-C") + 1]) / name / "bin/node"
+                    binary.parent.mkdir(parents=True)
+                    binary.write_text("#!/bin/sh\\n")
+                    binary.chmod(0o700)
+                    return 0
+
+                with (patch.object(setup, "build_toolchains", return_value=types.SimpleNamespace(release=release)),
+                      patch.object(setup.urllib.request, "urlopen", return_value=io.BytesIO(data)) as fetch):
+                    ok = setup.install_release("node", RecordingUI(), extract, run=lambda _: (0, observed))
+                release.assert_called_once_with("node", "x86_64")
+                self.assertEqual(fetch.call_args.args[0], url)
+                self.assertEqual(ok, version == observed)
+                dst = setup.provider_directory() / "node"
+                self.assertEqual(dst.exists(), ok)
+                if ok:
+                    receipt = json.loads((dst / ".project-os-toolchain.json").read_text())
+                    self.assertEqual(receipt, {"tool": "node", "version": version, "sha256": digest, "url": url})
+
     def test_release_digest_failure_keeps_managed_paths_unpublished_and_retry_works(self):
         import hashlib
         import io

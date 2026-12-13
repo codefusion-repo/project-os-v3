@@ -399,17 +399,12 @@ def ubuntu():
 
 
 # Official, versioned Linux archives. Pin the published digests before extracting.
-NODE_VERSION = "24.22.3"
 SUPABASE_VERSION = "3.4.0"
 TUNNEL_VERSION = "0.0.21"
 RELEASES = {
     "tunnel-client": {
         "x86_64": ("amd64", "9e91a539e3ae1c436d499f216a1d7514b3c86cc7779032f41b2a05821d74b03a"),
         "aarch64": ("arm64", "78a5202e0737199208a0c3e8f7c123805634546b0a587b83303b973b7f56aca6"),
-    },
-    "node": {
-        "x86_64": ("x64", "4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb"),
-        "aarch64": ("arm64", "6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c"),
     },
     "supabase": {
         "x86_64": ("amd64", "d82f8fc8a1611c45b9422b10378f61df614325f7e25624acda3704544513d6ac"),
@@ -2113,19 +2108,24 @@ def ensure_tunnel(ui, *, run=probe, launch=execute):
 
 
 def install_release(tool, ui, launch, *, confirm=True, run=probe):
-    arch = RELEASES[tool].get(platform.machine())
-    if not arch or not ubuntu() or os.getuid() == 0 or (tool != "tunnel-client" and not shutil.which("tar")):
+    arch = platform.machine()
+    if (arch not in ("x86_64", "aarch64") or not ubuntu() or os.getuid() == 0
+            or (tool != "tunnel-client" and not shutil.which("tar"))):
         ui.show(tool, ["Se requiere Ubuntu Linux x64/ARM64, tar y un usuario sin privilegios."])
         return False
-    suffix, expected = arch
     if tool == "node":
-        name = f"node-v{NODE_VERSION}-linux-{suffix}"
-        url = f"https://nodejs.org/dist/v{NODE_VERSION}/{name}.tar.xz"
-    elif tool == "tunnel-client":
+        try:
+            node_version, url, expected, name = build_toolchains().release("node", arch)
+        except (OSError, ValueError, KeyError, TypeError, StopIteration):
+            ui.show(tool, ["No se confirmó la release oficial compatible de Node. Se conserva el entorno."])
+            return False
+    else:
+        suffix, expected = RELEASES[tool][arch]
+    if tool == "tunnel-client":
         name = None
         url = (f"https://github.com/openai/tunnel-client/releases/download/v{TUNNEL_VERSION}/"
                f"tunnel-client-v{TUNNEL_VERSION}-linux-{suffix}.zip")
-    else:
+    elif tool == "supabase":
         name = None
         url = (f"https://github.com/supabase/cli/releases/download/v{SUPABASE_VERSION}/"
                f"supabase_{SUPABASE_VERSION}_linux_{suffix}.tar.gz")
@@ -2191,10 +2191,13 @@ def install_release(tool, ui, launch, *, confirm=True, run=probe):
             if not binary.is_file() or not os.access(binary, os.X_OK) or os.path.lexists(destination):
                 raise ValueError("Release binary unavailable")
             if tool == "node":
+                rc, observed = run([str(binary), "--version"])
+                if rc or observed.strip() != node_version:
+                    raise ValueError("Release executable version mismatch")
                 marker = source / ".project-os-toolchain.json"
                 fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
                 with os.fdopen(fd, "w") as stream:
-                    json.dump({"tool": tool, "version": "v" + NODE_VERSION, "sha256": expected, "url": url}, stream)
+                    json.dump({"tool": tool, "version": node_version, "sha256": expected, "url": url}, stream)
                 source.chmod(0o700)
             source.rename(destination)
     except (OSError, ValueError, zipfile.BadZipFile):
