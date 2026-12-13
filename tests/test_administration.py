@@ -1737,6 +1737,73 @@ class ContextualBridgeMenu(unittest.TestCase):
             consent.assert_called_once_with("Reintentar alta del runtime", ["Revisión " + sha])
             execute.assert_called_once_with(["/bin/bash", str(bridge / "scripts/install.sh"), sha, wheel])
 
+    def start(self, admin, status, *, console="1", resume="home"):
+        with (patch.dict(os.environ, {"LUCHTAR_CONSOLE": console, "LUCHTAR_RETURN": resume}),
+              patch.object(Path, "is_file", return_value=False),
+              patch.object(setup, "use_service_environment"), patch.object(setup, "activate_native_paths"),
+              patch.object(admin, "status", return_value=status), patch.object(admin, "native")):
+            self.assertEqual(admin.run(), 0)
+
+    def test_startup_checks_once_only_for_daily_windows_entry(self):
+        for console, resume in (("1", "installed"), ("1", ""), ("1", "repair"), ("1", "ADB"), ("", "home"),
+                                ("1", "home")):
+            admin, ui = self.admin(["integrations", "exit"])
+            with (patch.object(admin, "update", return_value=False) as update,
+                  patch.object(admin, "integrations")):
+                self.start(admin, {}, console=console, resume=resume)
+                if console == "1" and resume == "home":
+                    update.assert_called_once_with(startup_status={})
+                else:
+                    update.assert_not_called()
+
+    def test_startup_failure_only_exits_if_the_installation_changed(self):
+        for remaining in ("a" * 40, None):
+            admin, ui = self.admin(["exit"])
+            with (patch.object(tui.os.path, "lexists", return_value=False),
+                  patch.object(admin.local, "managed_revision", side_effect=["a" * 40, remaining]),
+                  patch.object(setup, "installed_revision", return_value="a" * 40),
+                  patch.object(admin.local, "distribution_gate", side_effect=OSError) as install):
+                self.start(admin, {})
+            install.assert_called_once_with("install", confirm=ui.confirm, startup=True)
+            self.assertEqual(ui.menu.called, bool(remaining))
+            self.assertEqual("Recuperación" in str(ui.shown), remaining is None)
+
+    def test_startup_bridge_uses_coordinator_and_only_confirms_success_for_exact_request(self):
+        ident = "b" * 64
+        offered = {"state": "available", "after": "none", "request_id": ident,
+                   "expected_sha": "1" * 40, "target_sha": "2" * 40, "wheel_sha256": "3" * 64, "ci_run_id": 123}
+        for outcome in ("declined", "SUCCEEDED", "BLOCKED", "ACCEPTED"):
+            admin, ui = self.admin(["exit"], consent=outcome != "declined")
+            replies = [(0, {"state": "NOT_FOUND"}), (0, offered), (0, {"state": outcome, "id": ident})]
+            with (patch.object(admin, "python", return_value="/fixture/python"),
+                  patch.object(setup, "bridge_local", side_effect=replies) as command):
+                self.start(admin, self.state())
+            self.assertEqual([c.args[2] for c in command.call_args_list],
+                             ["update-status", "update-info"] + ([] if outcome == "declined" else ["update-apply"]))
+            self.assertEqual(len(ui.confirmations), 1)
+            self.assertEqual(ui.menu.called, outcome != "SUCCEEDED")
+            self.assertEqual("Actualización completada" in str(ui.shown), outcome == "SUCCEEDED")
+            if outcome == "SUCCEEDED":
+                self.assertIn("Vuelve a ejecutar luchtar", str(ui.shown))
+
+    def test_startup_preserves_bridge_permissions_and_recovery(self):
+        for status in (self.state(maintenance_enabled=False), self.state(maintenance_state="RUNNING"),
+                       self.state(maintenance_state="LOCAL_RECOVERY_REQUIRED")):
+            admin, ui = self.admin(["exit"])
+            with patch.object(setup, "bridge_local") as command:
+                self.start(admin, status)
+                command.assert_not_called()
+            self.assertFalse(ui.confirmations)
+            self.assertEqual(bool(ui.shown), status["maintenance_state"] == "LOCAL_RECOVERY_REQUIRED")
+        for info in ((1, {}), (0, {"state": "current"}), (0, {"state": "not_authorized"}),
+                     (0, {"state": "unverified"})):
+            admin, ui = self.admin(["exit"])
+            with (patch.object(admin, "python", return_value="/fixture/python"),
+                  patch.object(setup, "bridge_local", side_effect=[(0, {"state": "NOT_FOUND"}), info])):
+                self.start(admin, self.state())
+            self.assertFalse(ui.confirmations or ui.shown)
+            ui.menu.assert_called_once()
+
     def test_update_reconciles_lost_reply_and_uses_real_state_on_restart(self):
         admin, ui = self.admin([])
         predecessor, ident = "a" * 64, "b" * 64
@@ -1956,7 +2023,7 @@ class ContextualBridgeMenu(unittest.TestCase):
               patch.object(setup, "installed_revision", return_value=current),
               patch.object(admin.local, "distribution_gate", return_value=True) as install):
             self.assertTrue(admin.update())
-            install.assert_called_once_with("install", confirm=ui.confirm)
+            install.assert_called_once_with("install", confirm=ui.confirm, startup=False)
             install.side_effect = admin.local.ProjectError("CI sin verificar")
             self.assertFalse(admin.update())
             self.assertIn("CI sin verificar", str(ui.shown))

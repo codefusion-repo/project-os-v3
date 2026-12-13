@@ -1,6 +1,7 @@
 """Policy for the protected canonical main and its exact integrated CI."""
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -45,7 +46,7 @@ def canonical_json(endpoint):
             if response.status != 200 or response.geturl() != url or len(payload) > 1024 * 1024:
                 raise ValueError()
             return json.loads(payload)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, http.client.HTTPException) as exc:
         raise ProjectError("No se pudo consultar evidencia pública del repositorio canónico.") from exc
 
 
@@ -477,7 +478,7 @@ def retire_attempt(kit, launcher, snapshot, confirm, lock_fd, reason):
     return True
 
 
-def standalone(kit, launcher, confirm, snapshot, lock_fd, *, recover=None):
+def standalone(kit, launcher, confirm, snapshot, lock_fd, *, recover=None, startup=False):
     state, attempt, tree = snapshot
     head, bound, integrated = state
     if not attempt and (head != bound or integrated != bound):
@@ -503,10 +504,14 @@ def standalone(kit, launcher, confirm, snapshot, lock_fd, *, recover=None):
         if attempt:
             check_git_main(kit, target)
     except ProjectError as exc:
+        if startup:
+            return False  # No eligible revision could be established before consent.
         if attempt and attempt[0] != "initial":
             return retire_attempt(kit, launcher, snapshot, confirm, lock_fd, str(exc))
         raise
     if approved is None:
+        if startup:
+            return False
         return current_ui(kit, launcher, bound, confirm, lock_fd)
     if not confirm("Reanudar instalación" if attempt else "Actualizar Luchtar",
                    ["Revisión " + target, "Si hace falta, se reparará el entorno UI instalado."]):
@@ -548,14 +553,14 @@ def publish_installation(kit, launcher, ui, first, bound, target, approved, lock
     print("Luchtar instalado · " + target)
 
 
-def install(confirm=terminal_consent, *, source=None, recover=None):
+def install(confirm=terminal_consent, *, source=None, recover=None, startup=False):
     home = Path.home()
     kit = managed_path()
     launcher = home / ".local/bin/project-os"
     if source is not None and (source == kit or source in kit.parents or kit in source.parents):
         raise ProjectError("Ejecuta install.sh desde un clon separado de la distribución gestionada.")
     installation_parent(kit, home)
-    if recover or os.path.lexists(kit):
+    if recover or startup or os.path.lexists(kit):
         # Do not hold the Git lock across a systemd dispatch. Bridge uses its
         # own admission lock and the coordinator acquires this lock for writes.
         with installation_lock(kit) as lock_fd:
@@ -565,11 +570,13 @@ def install(confirm=terminal_consent, *, source=None, recover=None):
                 private_dir(guard)
             pending_bridge = present(guard / "active.json")
             managed_bridge = pending_bridge or present(bridge / ".venv") or present(home / ".project-os-bridge")
+            if startup and (managed_bridge or present(kit / PENDING)):
+                raise ProjectError("Revisa el estado de instalación en Actualización antes de continuar.")
             if recover or not managed_bridge:
                 snapshot = checkout(kit, launcher=launcher)
                 if managed_bridge and snapshot[1]:
                     raise ProjectError("Intento de distribución en conflicto con Bridge. Se conserva.")
-                return standalone(kit, launcher, confirm, snapshot, lock_fd, recover=recover)
+                return standalone(kit, launcher, confirm, snapshot, lock_fd, recover=recover, startup=startup)
             (_, bound, _), _, _ = checkout(kit)
         return bridge_update(kit, bound, confirm)
     if os.path.lexists(home / ".project-os-bridge"):

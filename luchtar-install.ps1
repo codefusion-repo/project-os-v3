@@ -392,7 +392,8 @@ function Start-Luchtar($Name, $Selection) {
             throw 'Cambio global pendiente. Guarda el trabajo y reinicia la VM de WSL antes de repetir.'
         }
     }
-    if ($create -or !(Test-Luchtar $Name)) {
+    $prepare = $create -or !(Test-Luchtar $Name)
+    if ($prepare) {
         $action = if ($create) { 'Crear Ubuntu 24.04 WSL2 y preparar' } else { 'Preparar' }
         if ((Read-Host "$action $Name con root e instalar Luchtar [s/N]") -ne 's') { throw 'Preparacion cancelada.' }
         $sha = Get-OfficialMain
@@ -406,7 +407,7 @@ function Start-Luchtar($Name, $Selection) {
         Start-Ubuntu $Name $payload $values $path $initial
         if (!(Test-Luchtar $Name)) { throw 'Revisa el usuario predeterminado y la instalacion.' }
     }
-    Open-Luchtar $Name $Selection $saved
+    Open-Luchtar $Name $Selection $saved $prepare
 }
 
 # Neither the terminal nor its input queue can accept this dialog. Only a
@@ -456,7 +457,7 @@ function Start-IsolatedWsl($Name, $Packages) {
     return [Diagnostics.Process]::Start($info)
 }
 
-function Open-Luchtar([string]$Name, $Selection, $Saved) {
+function Open-Luchtar([string]$Name, $Selection, $Saved, $Prepared) {
     Assert-Name $Name
     $requests = @{41='git'; 42='gh'; 43='adb'; 44='unzip'; 45='gpg'; 46='unzip gpg';
                   50='refresh'; 51='upgrade git'; 52='upgrade gh'; 53='upgrade adb'; 54='refresh';
@@ -465,7 +466,7 @@ function Open-Luchtar([string]$Name, $Selection, $Saved) {
     try {
         if ($session.StandardOutput.BaseStream.ReadByte() -ne 46) { throw 'Revisa la instalacion de Ubuntu y su sesion.' }
         if ($Selection -and $Name -ne $Saved) { [IO.File]::WriteAllText($Selection, $Name) }
-        $menu = if ($Reparar) { 'repair' } else { 'home' }
+        $menu = if ($Reparar) { 'repair' } elseif ($Prepared) { 'installed' } else { 'home' }
         while (!$session.HasExited) {
             & $script:Wsl --distribution $Name --cd '~' --exec /usr/local/sbin/luchtar open $menu
             $code = $LASTEXITCODE

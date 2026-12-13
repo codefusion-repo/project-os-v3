@@ -4,6 +4,14 @@
 function Assert-True($Condition, $Label) {
     if (!$Condition) { throw "Fallo de fixture: $Label" }
 }
+# Check the published command's syntax without executing documentation in CI.
+$readme = Get-Content -Raw (Join-Path $PSScriptRoot '../README.md')
+$registration = [regex]::Match($readme, '(?s)```powershell\r?\n(& \{.*?\})\r?\n```')
+Assert-True $registration.Success 'bloque de registro'
+$parseErrors = $null
+$null = [Management.Automation.Language.Parser]::ParseInput($registration.Groups[1].Value, [ref]$null, [ref]$parseErrors)
+Assert-True (!$parseErrors) 'sintaxis del registro'
+
 function Assert-Blocked([scriptblock]$Action, $Reason) {
     try { & $Action } catch {
         if ($_.Exception.Message -notmatch $Reason) { throw }
@@ -359,11 +367,13 @@ other=custom
     & {
         function Get-OfficialMain { $script:Downloads++; return ('a' * 40) }
         function Invoke-RestMethod { return @{content='Zml4dHVyZQ=='} }
-        function Open-Luchtar($Name, $Selection, $Saved) {
+        function Open-Luchtar($Name, $Selection, $Saved, $Prepared) {
+            $script:Prepared += $Prepared
             $script:Opened += $Name
             [IO.File]::WriteAllText($Selection, $Name)
         }
         $script:Opened = @()
+        $script:Prepared = @()
         $script:Names = 'Otra Ubuntu'
         $script:Generation = 2
         $script:Downloads = 0
@@ -394,6 +404,7 @@ other=custom
         $root = @($script:Calls -match '^--distribution Luchtar --user root')
         Assert-True ($root.Count -eq 2 -and $root[0].EndsWith(' new') -and $root[1].EndsWith(' 1000')) 'OOBE y recuperacion root tras reinicio'
         Assert-True ($script:Downloads -eq 1 -and $script:Opened.Count -eq 2) 'apertura sin repetir bootstrap'
+        Assert-True (($script:Prepared -join ',') -ceq 'True,False') 'distinguir alta de inicio cotidiano'
         $script:Generation = 1
         Assert-Blocked { Start-Luchtar '' $selection } 'destino'
         Assert-Blocked { Start-Luchtar 'Otra' $selection } 'nombre'

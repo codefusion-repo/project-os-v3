@@ -12,6 +12,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = Path("local-bridge/src/project_os_bridge")
@@ -610,6 +611,26 @@ service.prepare_ui(current, target)
         candidate = base / hashlib.sha256(lock.read_bytes()).hexdigest()
         self.assertTrue((candidate / ".project-os-v3").is_file())
         self.assertEqual(self.git(self.kit, "show-ref"), refs)
+
+    def test_startup_only_offers_an_eligible_update(self):
+        self.bootstrap_ui()
+        install = run_path(str(self.kit / POLICY))["install"]
+        confirm = Mock(return_value=False)
+        with patch.dict(os.environ, self.env):
+            self.assertFalse(install(confirm, startup=True))  # current
+            target = self.next_main()
+            for failure in ({"offline": True}, {"expired": True}):
+                self.set_evidence(**failure)
+                self.assertFalse(install(confirm, startup=True))
+            confirm.assert_not_called()
+            self.set_evidence()
+            self.assertFalse(install(confirm, startup=True))
+            confirm.assert_called_once()
+            self.assertIn("Revisión " + target, confirm.call_args.args[1])
+            self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
+            confirm.return_value = True
+            self.assertTrue(install(confirm, startup=True))
+            self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), target)
 
     def test_noop_preserves_refs_launcher_profile_and_ui(self):
         self.bootstrap_ui()

@@ -12,13 +12,24 @@ Necesitas Windows con virtualización y soporte WSL2, Internet por HTTPS y Power
 
 ### Registrar el comando una vez
 
-Descarga el [instalador oficial](https://raw.githubusercontent.com/codefusion-repo/project-os-v3/main/luchtar-install.ps1) y guárdalo como `luchtar-install.ps1` en una carpeta privada nueva. Abre PowerShell en esa carpeta.
+Cuando el sitio y el instalador estén publicados juntos, copia el bloque completo en PowerShell. Necesitas `curl.exe` y una carpeta de datos locales privada que admita la marca de Internet. Revisa el archivo en la ruta que aparece y responde `s` si aceptas ejecutarlo.
 
 ```powershell
-.\luchtar-install.ps1
+& {
+    $ErrorActionPreference = 'Stop'
+    $base = [Environment]::GetFolderPath('LocalApplicationData')
+    $dir = New-Item -ItemType Directory -Path $base -Name ([guid]::NewGuid())
+    $file = Join-Path $dir.FullName 'luchtar-install.ps1'
+    $url = 'https://luchtar.codefusion.cl/luchtar-install.ps1'
+    $raw = 'https://raw.githubusercontent.com/codefusion-repo/project-os-v3/main/luchtar-install.ps1'
+    $result = curl.exe -q -fsSL --proto '=https' --max-redirs 1 -o $file -w '%{http_code} %{url_effective}' $url
+    if ($LASTEXITCODE -ne 0 -or $result -cne "200 $raw") { throw 'Descarga no confirmada' }
+    Set-Content -LiteralPath $file -Stream Zone.Identifier -Encoding Ascii -Value '[ZoneTransfer]','ZoneId=3'
+    if ((Read-Host "Ejecutar $file [s/N]") -eq 's') { & $file }
+}
 ```
 
-Acepta el registro. El instalador coteja sus bytes con main y comprueba conflictos de nombre antes de registrar el comando. Si otra consola todavía no lo encuentra, vuelve a iniciar sesión en Windows.
+Confirma el registro en el PATH de usuario. El instalador coteja sus bytes con main y comprueba conflictos de nombre antes de registrar el comando. Si otra consola todavía no lo encuentra, vuelve a iniciar sesión en Windows.
 
 ### Instalar y volver a abrir
 
@@ -30,17 +41,38 @@ luchtar
 
 - **Primer inicio.** Si falta WSL, acepta su habilitación. Para crear la distribución se requiere WSL 2.4.10 o posterior. Pulsa Intro para crear o usar **Luchtar**, o escribe el nombre exacto de una Ubuntu 24.04 LTS dedicada y de confianza en WSL2. Se recordará la selección.
 - **Preparación.** Guarda el trabajo de todas las distribuciones antes de aceptar cambios globales de recursos o red. Revisa el destino y autoriza la preparación administrativa. Si se exige reiniciar, hazlo y repite `luchtar`. Luchtar prepara systemd, Git y Python, desactiva el montaje automático y la integración con Windows y utiliza una cuenta operativa sin privilegios (`projectos` en un alta nueva). Si Ubuntu pide crear otra cuenta, cancela y revisa el alta.
-- **Al abrir la TUI**, usa **Entorno y diagnóstico** para consultar el sistema, la seguridad y las herramientas. En **Actualización** consulta e instala revisiones verificadas de Luchtar. Si falta evidencia de la versión, conserva la instalación.
-- **Si ya preparaste Local Bridge**, la actualización utiliza su coordinador y requiere la sesión de GitHub CLI de sistema, acceso local habilitado y permiso de mantenimiento remoto. Revisa los Jobs antes de continuar. Solo si aceptas ambos alcances, usa **Integraciones → Local Bridge → Reconectar** y **Opciones avanzadas → Habilitar mantenimiento remoto del kit**, vuelve a **Actualización** y confirma la revisión propuesta. Si no quieres conceder esos permisos, conserva la instalación; no son necesarios para usar la TUI sin Bridge.
+- **En los siguientes inicios**, Luchtar te ofrece instalar una revisión nueva si puede verificarla. Puedes rechazarla. Sin conexión, evidencia o permiso de mantenimiento se abre la instalación sana. Tras una actualización correcta, vuelve a ejecutar `luchtar`. En la TUI puedes consultar **Entorno y diagnóstico** y buscar revisiones manualmente en **Actualización**.
+- **Con Local Bridge preparado**, el coordinador requiere una sesión de GitHub CLI de sistema (`gh`), acceso local habilitado y permiso de mantenimiento remoto. Revisa los Jobs antes de continuar. Solo si aceptas ambos alcances, usa **Integraciones → Local Bridge → Reconectar** y **Opciones avanzadas → Habilitar mantenimiento remoto del kit**. Puedes solicitar la actualización desde la TUI o desde Browser con autorización. Si la solicitud queda en curso, comprueba el resultado en **Job Monitor** antes de salir. Actualizar el entorno Ubuntu no renueva el [comando de Windows](local-bridge/SECURITY.md#consola-de-administración).
 
 ### Configurar herramientas
 
-En **Integraciones**, elige una herramienta y pulsa **Configurar**. Revisa la instalación propuesta, inicia sesión con una cuenta dedicada cuando corresponda y pulsa **Verificar**. Comprueba el permiso sobre el recurso concreto antes de usarlo. Solo configura lo que necesites.
+En **Integraciones**, elige solo lo que necesites. Las acciones varían según la herramienta.
 
-- **Git y GitHub** permite autorizar GitHub CLI en el navegador y editar el autor de los commits por separado. Para mantenimiento de Bridge prepara también `gh` de sistema y su sesión.
-- **Herramientas de compilación** prepara Node, Flutter, Java, Android y Gradle. Usa la versión que requiere tu proyecto. **Consultar versiones** en una integración permite comprobar su propia actualización.
-- Para servicios cloud, selecciona la cuenta y el destino nativos. En Infisical usa Universal Auth para agentes y la sesión personal solo cuando corresponda. Introduce credenciales únicamente en el flujo del proveedor o el campo oculto indicado.
-- **Codex es una CLI opcional**. Autoriza la configuración autónoma solo si aceptas que actúe sin confirmación con todo el acceso del usuario WSL, incluidas sus sesiones.
+- **Configurar** prepara la herramienta y reutiliza tu sesión cuando es posible.
+- **Reconectar** permite volver a autenticar la cuenta o restablecer el acceso.
+- **Consultar versiones** permite instalar o actualizar la herramienta.
+- **Verificar** consulta el estado de la herramienta o la sesión.
+- **Desconectar** retira la sesión o el acceso local.
+
+| Categoría | Integraciones |
+|---|---|
+| Desarrollo y versionado | Git y GitHub |
+| Agentes | Codex |
+| Conexión | Local Bridge |
+| Secretos | Infisical |
+| Backend | Supabase, Firebase |
+| Despliegue | Vercel, Cloudflare, Netlify |
+| Infraestructura | AWS CLI v2, OCI CLI, Google Cloud CLI |
+| Archivos y comunicación | Google Drive, Resend |
+| Móvil | ADB |
+
+En **Herramientas de compilación**, prepara las versiones de Node, Flutter, Java, Android y Gradle que requiera tu proyecto.
+
+Usa una cuenta dedicada y comprueba el destino y el permiso sobre cada recurso. Introduce credenciales solo en el flujo del proveedor o en el campo oculto indicado.
+
+- En **Git y GitHub**, autoriza GitHub CLI en el navegador. El autor de los commits se configura por separado.
+- En **Infisical**, usa Universal Auth para agentes y selecciona la sesión personal solo cuando corresponda.
+- **Codex** es una CLI opcional. Autoriza la configuración autónoma solo si aceptas que actúe sin confirmación con todo el acceso del usuario WSL, incluidas sus sesiones.
 
 Si se necesitan paquetes de Ubuntu, revisa el destino y los paquetes en el diálogo de Windows. Haz clic en **Confirmar** o **Cancelar**. Al volver a la integración, elige **Configurar** para continuar. Nunca escribas una contraseña administrativa en la TUI.
 
