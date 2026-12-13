@@ -83,6 +83,15 @@ Revisa vigencia de CA y servidor y saldo conjunto de auditoría (4 MiB). Espera 
 
 Con `renewal_pending` o `archive_pending` conserva la guarda, mantén el servicio detenido y repite la misma acción. El archivo pendiente deja saldo cero. La renovación sustituye candidatos vencidos y sin guarda inicia otra renovación. Comprueba el estado antes de reconectar, luego HTTPS local y `health` autenticado.
 
+## Desinstalar Luchtar
+
+La retirada no necesita otro instalador. Distingue el registro de Windows, el entorno Ubuntu y las cuentas externas.
+
+1. Si configuraste Bridge, revisa Jobs y mantenimiento, usa **Integraciones → Local Bridge → Desconectar** y confirma la parada y limpieza. Revoca las autorizaciones de WorkOS, el complemento/túnel y las sesiones de proveedores que ya no necesites en sus servicios. Guarda tus repositorios, artefactos y otros datos antes de retirar el entorno.
+2. En Windows identifica el destino exacto con el nombre que seleccionaste y la lista de WSL. Si quieres eliminar la Ubuntu dedicada, expórtala primero a un archivo privado y verifica el respaldo mediante los [comandos nativos de WSL](https://learn.microsoft.com/windows/wsl/basic-commands). Solo entonces utiliza `wsl --unregister NOMBRE`, sustituyendo NOMBRE por la distribución dedicada que decidiste eliminar. **Esta operación borra todos los datos de esa distribución**, incluidos proyectos, sesiones y herramientas. No la uses sobre una Ubuntu que quieras conservar ni sobre otras distribuciones. Si prefieres conservarla, puedes mantenerla desconectada como respaldo; no se promete revertir automáticamente su preparación ni los paquetes instalados.
+3. En las variables de entorno de usuario de Windows retira solo la entrada correspondiente a `%LOCALAPPDATA%\Luchtar` del PATH. Identifica y elimina únicamente los archivos propios `luchtar.ps1` y `distribution.txt` (si existe) de esa carpeta y la copia descargada de `luchtar-install.ps1`. Conserva archivos ajenos. Abre una consola nueva y confirma que `Get-Command luchtar -All` ya no resuelve el launcher retirado.
+4. Conserva WSL, otras distribuciones, herramientas y configuraciones globales que utilicen otros proyectos. Si necesitas restaurar `.wslconfig`, reconcilia primero cambios posteriores con el respaldo; no lo borres por rutina. Las cuentas y datos de los proveedores no se eliminan al desinstalar localmente.
+
 ## Herramientas y SDKs
 
 Comprueba el hook idempotente de `.bashrc` y el perfil Bash de login efectivo. Revisa perfiles enlazados o inseguros sin sustituirlos. Compara `command -v` en una shell nueva, **Entorno y diagnóstico → SDKs y herramientas de build** y un Job. Para variables exclusivas de la shell usa rutas absolutas en [environment.d](https://freedesktop.org/software/systemd/man/latest/environment.d.html) del usuario. Recarga el gestor, reabre la TUI y reconecta sin Jobs. El runner incluye al final el bin del venv para `project-os-drive` y `project-os-resend`. El mantenimiento usa rutas fijas.

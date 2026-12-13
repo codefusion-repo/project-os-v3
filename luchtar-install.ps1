@@ -225,7 +225,7 @@ function Set-WslPolicy($Path, $Support, [switch]$UseNat) {
 function Assert-HostPolicy {
     if (![Environment]::Is64BitProcess -or $PSVersionTable.PSVersion -lt [version]'5.1' -or
         $ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage' -or
-        (Get-ExecutionPolicy) -in 'Restricted','AllSigned','Bypass') {
+        (Get-ExecutionPolicy) -eq 'Bypass') {
         throw 'Se requiere PowerShell de 64 bits con una politica compatible con el script oficial.'
     }
 }

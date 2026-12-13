@@ -8,7 +8,7 @@
 
 ## Instalar y actualizar
 
-Necesitas Windows con virtualización y soporte WSL2, Internet por HTTPS y PowerShell de 64 bits (5.1 o 7, FullLanguage). Usa una sesión de Windows de confianza cuya política permita el script descargado sin firma. Si lo bloquea, detente y consulta al administrador. Conserva la política de ejecución. No necesitas Git ni una Ubuntu previa.
+Necesitas Windows compatible con WSL2, virtualización habilitada, conexión a Internet y PowerShell de 64 bits (5.1 o 7). Luchtar prepara el entorno; no necesitas Git ni una Ubuntu previa.
 
 ### Registrar el comando una vez
 
@@ -125,9 +125,13 @@ Guarda el código en el sistema de archivos Linux. **Proyectos** permite recorda
 
 Para incidencias persistentes consulta [recuperación y aceptación](local-bridge/WSL-VALIDATION.md). La aceptación física de la instalación limpia sigue pendiente.
 
+## Desinstalar Luchtar
+
+Desconecta Local Bridge si lo usas, guarda tus proyectos y sigue la [desinstalación del entorno dedicado](local-bridge/WSL-VALIDATION.md#desinstalar-luchtar). No elimines una distribución con datos que quieras conservar.
+
 ## Referencias
 
-[Contratos y CLI técnica](docs/PRODUCT.md) · [MCP y artefactos](local-bridge/README.md) · [Seguridad del entorno](local-bridge/SECURITY.md) · [Despliegue web](local-bridge/WEB-DEPLOYMENT.md)
+[Contratos y CLI técnica](docs/PRODUCT.md) · [MCP y artefactos](local-bridge/README.md) · [Seguridad del entorno](local-bridge/SECURITY.md) · [Privacidad](local-bridge/SECURITY.md#privacidad) · [Despliegue web](local-bridge/WEB-DEPLOYMENT.md)
 
 [Contribuir](CONTRIBUTING.md) · [Conducta](CODE_OF_CONDUCT.md) · [Gobernanza](GOVERNANCE.md) · [Soporte](SUPPORT.md) · [Reporte privado de vulnerabilidades](SECURITY.md)
 

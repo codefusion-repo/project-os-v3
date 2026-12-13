@@ -283,11 +283,12 @@ other=custom
     $script:Calls = @()
     & {
         function Get-ExecutionPolicy { return $policy }
-        foreach ($policy in 'Restricted','AllSigned','Bypass') {
-            Assert-Blocked { Assert-HostPolicy } 'politica'
+        $policy = 'Bypass'
+        Assert-Blocked { Assert-HostPolicy } 'politica'
+        # The host, not this fixture, enforces Restricted and AllSigned on invocation.
+        foreach ($policy in 'Restricted','AllSigned','RemoteSigned','Unrestricted') {
+            Assert-HostPolicy
         }
-        $policy = 'RemoteSigned'
-        Assert-HostPolicy
         $bytes = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot '../luchtar-install.ps1'))
         function Invoke-RestMethod($Uri, $MaximumRedirection) {
             Assert-True ($MaximumRedirection -eq 0) 'sin redireccion'
