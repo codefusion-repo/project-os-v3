@@ -784,6 +784,17 @@ printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
                     with self.assertRaises(ValueError):
                         setup.official_release(setup.NATIVE["Google Cloud CLI"])
 
+    def test_native_detection_uses_credential_free_version_probe(self):
+        def run(args, **kwargs):
+            self.assertEqual(kwargs["env"]["HOME"], str(kwargs["cwd"]))
+            self.assertNotEqual(kwargs["env"]["HOME"], str(Path.home()))
+            self.assertNotIn("FIXTURE_SECRET", kwargs["env"])
+            self.assertNotIn("CLOUDFLARE_API_TOKEN", kwargs["env"])
+            return subprocess.CompletedProcess(args, 0, "4.173.1", "")
+        with (patch.dict(os.environ, {"FIXTURE_SECRET": "fixture", "CLOUDFLARE_API_TOKEN": "fixture"}),
+              patch.object(setup.subprocess, "run", side_effect=run)):
+            self.assertEqual(setup.native_detect(setup.NATIVE["Cloudflare"], which=lambda _: "/fixture/wrangler"), "Instalado")
+
     def test_tunnel_build_metadata_is_not_a_prerelease_or_version_mismatch(self):
         sha = "a"*40
         for output, expected in (("0.0.23+"+sha+" (git sha: "+sha+")", "0.0.23"),
@@ -2193,6 +2204,20 @@ class ToolchainNavigation(unittest.TestCase):
         with patch.object(module, "receipt", return_value={"version": "v24.23.0"}):
             admin.toolchain(module, "node")
         self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["configure", "verify", "versions", "update", "remove", "back"])
+
+    def test_version_menu_does_not_claim_current_when_effective_sdk_unconfirmed(self):
+        ui = Mock()
+        admin = tui.Administration(selector, setup, ui=ui)
+        module = setup.build_toolchains()
+        ui.menu.side_effect = ["versions", "back"]
+        with (patch.object(module, "receipt", return_value={"version": "v24.22.3"}),
+              patch.object(module, "release", return_value=("v24.22.3", "fixture", "a"*64, None)),
+              patch.object(module, "observe", return_value=(False, ["node · fuera de PATH"])),
+              patch.object(module, "manage") as manage):
+            admin.toolchain(module, "node")
+        self.assertIn("SDK administrado pendiente de verificación", ui.show.call_args.args[1])
+        self.assertNotIn("Actualizado", ui.show.call_args.args[1])
+        manage.assert_not_called()
 
     def test_quiescence_requires_confirmed_stop_and_zero_jobs(self):
         admin = tui.Administration(selector, setup, ui=Mock())

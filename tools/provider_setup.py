@@ -384,7 +384,7 @@ def native_detect(provider, *, run=probe, which=shutil.which):
     tool = provider["tool"]
     if not which(tool):
         return "Ausente"
-    code, output = run([tool, provider.get("version", "--version")])
+    code, output = version_output([tool, provider.get("version", "--version")], run=run)
     if code == 0 and tool == "aws" and output.strip().startswith("aws-cli/1."):
         return "AWS CLI v1"
     compatible = code == 0 and (tool != "aws" or output.strip().startswith("aws-cli/2."))
@@ -1323,7 +1323,7 @@ def cloudflare_command(args):
                 required = ("env-file", "config", "(?:no-)?bundle")
                 if args[0] == "deploy":
                     required += ("(?:no-)?autoconfig",)
-                if any(not re.search(r"(?<!\S)--" + flag + r"\b", help_text) for flag in required):
+                if any(not re.search(r"(?<!\S)--" + flag + r"(?=\s|=|,|$)", help_text) for flag in required):
                     raise ValueError("WRANGLER_PUBLICATION_VERSION")
             if not publication and not re.search(r"(?m)^\s*--env-file\s", probe_wrangler("--help")):
                 raise ValueError("WRANGLER_ENV_FILE_REQUIRED")
@@ -2181,11 +2181,14 @@ def candidate(provider, ui):
                                   "Se conserva lo instalado. Vuelve a consultar."])
 
 
-def binary_version(key, binary, *, run=probe):
+def version_output(argv, *, run=probe):
     with tempfile.TemporaryDirectory(dir="/tmp") as folder:
-        argv = [str(binary), "version" if key == "adb" else "--version"]
-        rc, output = (run(argv, cwd=folder, env=installer_environment(Path(folder)), timeout=45)
-                      if run is probe else run(argv))
+        return (run(argv, cwd=folder, env=installer_environment(Path(folder)), timeout=45)
+                if run is probe else run(argv))
+
+
+def binary_version(key, binary, *, run=probe):
+    rc, output = version_output([str(binary), "version" if key == "adb" else "--version"], run=run)
     if rc:
         return None
     prefix = {"aws": r"aws-cli/", "gcloud": r"Google Cloud SDK ", "codex": r"codex(?:-cli)? ",

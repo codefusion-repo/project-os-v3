@@ -1,4 +1,5 @@
 """Native SDK administration: official archives, private staging, no project or auth writes."""
+from contextlib import nullcontext
 import fcntl
 import hashlib
 import json
@@ -288,22 +289,46 @@ def stderr_reason(output):
 
 def version_probe(provider, binary, flag, *, env=None, cwd=None, timeout=30):
     try:
-        result = subprocess.run([str(binary), flag], env=env if env is not None else
-                                provider.native_environment([str(binary), flag]),
-                                cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                errors="replace", timeout=timeout)
+        with (tempfile.TemporaryDirectory(dir="/tmp") if env is None else nullcontext(cwd)) as directory:
+            result = subprocess.run([str(binary), flag],
+                                    env=provider.installer_environment(Path(directory)) if env is None else env,
+                                    cwd=directory, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                    errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         return 1, "", "Tiempo de espera agotado"
     except OSError as exc:
         return 1, "", "No se pudo ejecutar (errno " + str(exc.errno) + ")"
     output = result.stdout + "\n" + result.stderr
-    match = re.search(r"\b\d+(?:\.\d+){1,3}(?:[-+][A-Za-z0-9.]+)?", output)
-    return result.returncode, match[0] if match else "", stderr_reason(result.stderr)
+    match = re.search(r"\bv?(\d+(?:\.\d+){1,3}(?:[-+][A-Za-z0-9.]+)?)", output)
+    return result.returncode, match[1] if match else "", stderr_reason(result.stderr)
+
+
+def expected_version(tool, root, version):
+    if tool == "jdk":
+        properties = (root / "release").read_text()
+        if re.findall(r'(?m)^JAVA_RUNTIME_VERSION="([^"\n]+)"$', properties) != [version]:
+            raise ToolchainError("El build JDK no corresponde a la release")
+    if tool == "android":
+        properties = (root / "cmdline-tools/latest/source.properties").read_text()
+        match = re.search(r"(?m)^Pkg\.Revision\s*=\s*([0-9.]+)\s*$", properties)
+        if not match:
+            raise ToolchainError("Revision de sdkmanager no confirmada")
+        return match[1]
+    return version.removeprefix("v").split("+")[0]
 
 
 def observe(provider, tool):
     lines, ok = [], True
-    for name in TOOLS[tool][1]:
+    managed = receipt(provider, tool)
+    root = provider.provider_directory() / tool
+    expected = None
+    if managed:
+        try:
+            expected = expected_version(tool, root, managed["version"])
+        except (OSError, ValueError):
+            ok = False
+            lines.append("Identidad del SDK administrado sin confirmar.")
+    for index, name in enumerate(TOOLS[tool][1]):
         path = shutil.which(name)
         if not path:
             lines.append(name + " · fuera de PATH")
@@ -311,9 +336,20 @@ def observe(provider, tool):
             continue
         arg = "version" if name == "adb" else "-version" if name in ("java", "javac") else "--version"
         rc, version, reason = version_probe(provider, path, arg)
-        lines.append(name + (" · verificado" + (" " + version if version else "") if rc == 0 else
+        verified = rc == 0 and bool(version)
+        if managed:
+            binary = root / ("cmdline-tools/latest/bin/sdkmanager" if name == "sdkmanager"
+                             else "platform-tools/adb" if name == "adb" else "bin/" + name)
+            try:
+                verified = (verified and binary.resolve(strict=True).is_relative_to(root)
+                            and Path(path).resolve(strict=True) == binary.resolve(strict=True))
+            except (OSError, RuntimeError):
+                verified = False
+            if tool == "jdk" or index == 0:
+                verified = verified and expected is not None and version == expected
+        lines.append(name + (" · verificado " + version if verified else
                              " · sin verificar (exit " + str(rc) + "; " + reason + ")"))
-        ok = ok and rc == 0
+        ok = ok and verified
     if tool == "android":
         root, _ = android_root(provider)
         root = root or Path("/nonexistent")
@@ -404,6 +440,7 @@ def staged_source(provider, ui, tool, stage, version, url, digest, folder):
         env["JAVA_HOME"] = str(source)
     if tool == "android":
         env["ANDROID_HOME"] = env["ANDROID_SDK_ROOT"] = str(source)
+    expected = expected_version(tool, source, version)
     for binary in binaries:
         flag = "-version" if tool == "jdk" else "--version"
         ui.progress("Verificando " + binary.name + "…")
@@ -411,16 +448,6 @@ def staged_source(provider, ui, tool, stage, version, url, digest, folder):
         if rc:
             raise ToolchainError(binary.name + " falló (exit " + str(rc) + "): " + reason)
         if tool == "jdk" or binary == binaries[0]:
-            expected = version.removeprefix("v").split("+")[0]
-            if tool == "jdk" and binary == binaries[0]:
-                properties = (source / "release").read_text()
-                builds = re.findall(r'(?m)^JAVA_RUNTIME_VERSION="([^"\n]+)"$', properties)
-                if builds != [version]:
-                    raise ToolchainError("El build JDK no corresponde a la release")
-            if tool == "android":
-                properties = (source / "cmdline-tools/latest/source.properties").read_text()
-                expected = re.search(r"(?m)^Pkg\.Revision\s*=\s*([0-9.]+)\s*$", properties)
-                expected = expected[1] if expected else None
             if not observed_version or observed_version != expected:
                 raise ToolchainError("La versión de " + binary.name + " no corresponde a la release")
         ui.progress(binary.name + " · versión " + (observed_version or "disponible"))
@@ -641,8 +668,10 @@ def _manage(provider, tool, action, ui, *, quiescent):
                     raise ToolchainError("Versión instalada superior o equivalente. Se conserva el SDK")
                 if previous["sha256"] != digest:
                     raise ToolchainError("Cambió el digest de la misma release. Se conserva el SDK")
-                ui.show(title, ["Release administrada al día · " + version])
-                return True
+                ok, lines = observe(provider, tool)
+                ui.show(title, [("Release administrada al día · " + version) if ok else
+                                "SDK administrado pendiente de verificación. Se conserva.", *lines])
+                return ok
             details = [
                 "Versión: " + version, "Fuente: " + url, "SHA-256: " + digest, "Destino: " + str(dst),
                 "Se verifica la release antes de sustituir el SDK; el anterior se conserva si falla la preparación.",
@@ -664,15 +693,13 @@ def _manage(provider, tool, action, ui, *, quiescent):
                 # Update Android command-line tools only; keep all packages and licenses.
                 if previous and tool == "android":
                     current = dst / "cmdline-tools/latest"
-                    current.rename(backup)
-                    try:
-                        (source / "cmdline-tools/latest").rename(current)
-                        os.replace(source / MARKER, dst / MARKER)
-                    except BaseException:
-                        if current.exists():
-                            current.rename(stage / "failed")
-                        backup.rename(current)
-                        raise
+                    # Keep both the former command-line tools and their receipt
+                    # together until the new effective SDK is confirmed.
+                    backup.mkdir(mode=0o700)
+                    shutil.copy2(dst / MARKER, backup / MARKER)
+                    current.rename(backup / "latest")
+                    (source / "cmdline-tools/latest").rename(current)
+                    os.replace(source / MARKER, dst / MARKER)
                 else:
                     if previous:
                         dst.rename(backup)
@@ -682,16 +709,22 @@ def _manage(provider, tool, action, ui, *, quiescent):
                         if previous:
                             backup.rename(dst)
                         raise
-                if backup.exists():
-                    shutil.rmtree(backup)
         provider.activate_native_paths()
         if action == "remove":
             ui.show(title, ["SDK retirado. Abre otra shell y reconecta el Bridge."])
             return True
         if tool == "android":
             stage_name = "Instalar componentes Android"
-            return android_packages(provider, ui, dst, quiescent=quiescent if previous else lambda: True)
+            if not android_packages(provider, ui, dst, quiescent=quiescent if previous else lambda: True):
+                return False
+            # platform-tools can appear only after the native component install.
+            provider.activate_native_paths()
+        stage_name = "Verificar SDK efectivo"
         ok, lines = observe(provider, tool)
+        if ok and backup.exists():
+            shutil.rmtree(backup)
+        if not ok and backup.exists():
+            lines = [*lines, "Versión anterior retenida; conserva ambos directorios y revisa el estado."]
         ui.show(title, [*lines, "Abre otra shell y reconecta el Bridge para aplicar el entorno."])
         return ok
     except (OSError, ValueError, TypeError, KeyError, StopIteration, RuntimeError, ET.ParseError, subprocess.TimeoutExpired, tarfile.TarError, zipfile.BadZipFile) as exc:

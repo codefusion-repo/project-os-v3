@@ -108,6 +108,22 @@ class CloudflareSetup(unittest.TestCase):
             token.assert_called_once()
             self.assertEqual(run.call_count, 5)
 
+    def test_publication_capability_prefixes_do_not_release_token(self):
+        for command in (["deploy"], ["versions", "upload"]):
+            for bad, correct in (("--env-file-name", "--env-file"), ("--config-extra", "--config"),
+                                 ("--bundle-mode", "--bundle"), ("--autoconfig-extra", "--autoconfig")):
+                if correct == "--autoconfig" and command[0] != "deploy":
+                    continue
+                help_text = "--env-file --config --bundle --autoconfig".replace(correct, bad)
+                with (self.subTest(command=command, bad=bad),
+                      patch.object(setup.subprocess, "run", side_effect=[
+                          subprocess.CompletedProcess([], 0, "4.173.1"),
+                          subprocess.CompletedProcess([], 0, help_text)]) as run,
+                      patch.object(setup, "read_cloudflare_token") as token):
+                    self.assertEqual(setup.cloudflare_command([*command, "--no-bundle", f"--config={self.config}"]), 1)
+                    token.assert_not_called()
+                    self.assertEqual(run.call_count, 2)
+
     def test_unverified_wrangler_never_receives_the_token(self):
         workspace = self.home / "project"
         workspace.mkdir()

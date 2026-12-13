@@ -531,11 +531,12 @@ class Administration:
             if action == "versions":
                 try:
                     version = module.release(key)[0]
-                    _, observed = module.observe(self.providers, key)
+                    verified, observed = module.observe(self.providers, key)
                     lines = [*info, *observed, "Candidata · " + version]
                     if receipt:
                         installed, candidate = map(module.release_order, (receipt["version"], version))
-                        lines.append("Actualización disponible" if installed < candidate else
+                        lines.append("SDK administrado pendiente de verificación" if not verified else
+                                     "Actualización disponible" if installed < candidate else
                                      "Actualizado" if installed == candidate else "Instalada superior")
                     self.ui.show(name, lines)
                 except (*self.providers.INSTALL_ERRORS, module.ET.ParseError) as exc:
