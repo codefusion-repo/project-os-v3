@@ -26,6 +26,17 @@ fi
 
 # Ubuntu normally has both. Only these two can be needed to verify the entry.
 if [ ! -x /usr/bin/python3.12 ] || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
+    # We cannot yet run the verified planner. GNU ls marks extended ACLs
+    # with "+" after the mode. Stop before even bootstrap APT if uncertain.
+    if [ -e /etc/wsl.conf ] && ! ls -dn /etc /etc/wsl.conf | awk -v gid="$(id -g)" '
+        length($1) != 10 { exit 1 }
+        $1 ~ /^d/ && substr($1, 7, 1) ~ /[sS]/ { gid = $4 }
+        $1 ~ /^-/ { file_gid = $4 }
+        END { if (NR != 2 || file_gid == "" || file_gid != gid) exit 1 }'
+    then
+        echo 'Revisa el grupo y las ACL de /etc/wsl.conf y /etc antes de preparar Python y certificados.' >&2
+        exit 1
+    fi
     printf 'Se necesitan Python 3.12 y certificados de Ubuntu para verificar main. ¿Preparar con APT? [s/N] '
     read -r answer
     [ "$answer" = s ] || exit 1

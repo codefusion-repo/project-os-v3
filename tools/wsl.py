@@ -337,6 +337,13 @@ def provision(source, sha, atomic_file, expected):
     fresh = initial == "new"
     name, create = operator(config(old).get("user", {}).get("default"), fresh)
     new = configured(old, name)
+    if info and new != old:
+        # atomic_file creates a new inode in /etc and copies only the mode.
+        parent = CONF.parent.stat()
+        gid = parent.st_gid if parent.st_mode & stat.S_ISGID else os.getegid()
+        require(info.st_gid == gid and "system.posix_acl_access" not in os.listxattr(CONF)
+                and "system.posix_acl_default" not in os.listxattr(CONF.parent),
+                "No se puede conservar el grupo o la ACL de /etc/wsl.conf. Se conserva el archivo.")
     packages = base_missing()
     entry = installed_source((source / "wsl.py").read_bytes(), name)
     publish = entry != entry_bytes(name)

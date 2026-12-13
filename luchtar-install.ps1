@@ -88,16 +88,35 @@ function Get-KiB([string]$Size, [switch]$Memory) {
 }
 
 function Get-WslPlan([string]$Text, $Support, [switch]$UseNat) {
-    $lines = [regex]::Split($Text, '(?<=\n)')
+    $lines = [regex]::Split($Text, '(?<=\n)|(?<=\r)(?!\n)')
     $section = ''
     $values = @{}
     $changes = @()
     for ($i = 0; $i -lt $lines.Count; $i++) {
         $line = $lines[$i]
-        if ($line -match '^\s*\[([^\]]+)\]') { $section = $Matches[1]; continue }
-        if ($section -ne 'wsl2' -or $line -notmatch '^(\s*(\w+)\s*=\s*)([^#;\r\n]*?)(\s*(?:[#;].*)?\s*)$') { continue }
+        # WSL 2.6.1 configfile.cpp: only space/tab and #. A continuation can
+        # consume a section or setting that looks independent on the next line.
+        if ($line -notmatch '^[ \t]*(?:\[|(?:networkingMode|firewall|memory|processors|swap)[ \t]*=)') { continue }
+        if ($i -gt 0 -and $lines[$i-1] -match '(?<!\\)(?:\\\\)*\\[\r\n]+\z' -and $lines[$i-1] -notmatch '^[^"#]*#') {
+            throw 'Continuacion ambigua en .wslconfig. Revisa el archivo.'
+        }
+        if ($line -match '^[ \t]*\[') {
+            if ($line -cnotmatch '^[ \t]*\[([A-Za-z][A-Za-z0-9]*)\][ \t]*(?:#.*)?[\r\n]*\z') {
+                throw 'Seccion ambigua en .wslconfig. Revisa el archivo.'
+            }
+            $section = $Matches[1]
+            continue
+        }
+        if ($section -notin 'wsl2','experimental' -or
+            $line -cnotmatch '^([ \t]*([A-Za-z0-9]+)[ \t]*=[ \t]*)([^#;\r\n]*?)([ \t]*(?:[#;].*)?[\r\n]*)\z') { continue }
         $prefix, $key, $value, $suffix = $Matches[1], $Matches[2], $Matches[3], $Matches[4]
-        if ($key -notin 'memory','processors','swap','firewall','networkingMode') { continue }
+        # WslCoreConfig shares each network key across both sections.
+        if ($key -in 'firewall','networkingMode') {
+            if ($suffix -match '^[ \t]*;' -or $value -cnotmatch '^[A-Za-z0-9]*(?:"[A-Za-z0-9]*"[A-Za-z0-9]*)*$') {
+                throw "Valor ambiguo de $key en .wslconfig. Revisa el archivo."
+            }
+            $value = $value.Replace('"', '')
+        } elseif ($section -ne 'wsl2') { continue }
         if ($values.ContainsKey($key)) { throw "Clave duplicada en .wslconfig: $key. Revisa el archivo." }
         $wanted = $value
         if ($key -eq 'networkingMode' -and !$Support.Network) {
@@ -110,7 +129,8 @@ function Get-WslPlan([string]$Text, $Support, [switch]$UseNat) {
         }
         switch ($key) {
             firewall {
-                if ($value -ne 'true') {
+                if ($value -notin 'true','1') {
+                    if ($value -notin 'false','0') { throw 'Valor ambiguo de firewall en .wslconfig.' }
                     if (-not $Support.Network) { throw 'Revisa firewall y compatibilidad de Windows antes de continuar.' }
                     $wanted = 'true'
                 }
@@ -212,7 +232,7 @@ function Assert-Wsl2($Name) {
 }
 
 function New-Luchtar {
-    if (!$script:Support.Named -or (Get-WslText @('--help')) -notmatch '--name') {
+    if (!$script:Support.Named) {
         throw 'Actualiza WSL para instalar Ubuntu 24.04 con nombre Luchtar.'
     }
     # Do not run a pre-existing cloud-init recipe on the new instance.

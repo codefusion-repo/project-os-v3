@@ -31,11 +31,15 @@ function Invoke-WslFixture {
             return 'WSL 2.6.1.0'
         }
         '--status' { return 'WSL2' }
-        '--help' { return '--install --name' }
+        '--help' { $global:LASTEXITCODE = -1; return '--install --name' }
         '--list --running --quiet' { return $script:Active }
         '--list --all --quiet' { return $script:Names }
         '--list --verbose' { return "* Otra Ubuntu Running 2" + [Environment]::NewLine + "  Luchtar Stopped $script:Generation" }
-        '--install Ubuntu-24.04 --name Luchtar --version 2 --no-launch' { $script:Names = "Otra Ubuntu`nLuchtar"; return }
+        '--install Ubuntu-24.04 --name Luchtar --version 2 --no-launch' {
+            if ($script:InstallCode) { $global:LASTEXITCODE = $script:InstallCode; return }
+            $script:Names = "Otra Ubuntu`nLuchtar"
+            return
+        }
         '--terminate Luchtar' { return }
         default {
             if ($args[0] -ne '--distribution' -or $args[1] -notin 'Luchtar','Otra Ubuntu' -or
@@ -159,6 +163,55 @@ other=custom
         [Convert]::ToBase64String([IO.File]::ReadAllBytes($_)) -ceq $before
     })) 'respaldo byte a byte y repeticion legacy'
     Assert-Blocked { Get-WslPlan "[wsl2]`nfirewall=false" $legacy } 'firewall'
+    # Both sections use the same native keys. An absent firewall defaults to true.
+    $script:Answer = 'n'
+    foreach ($policy in @(
+        "[experimental] # old`r`nNetworkingMode = `"NAT`"`r`nFirewall=1 # keep`r`nmemory=foreign",
+        "[EXPERIMENTAL]`nnetworkingMode=mirrored`n[wsl2]`nfirewall=`"TrUe`"",
+        "[experimental]`nnetworkingMode=NAT`n[other]`nfirewall=false",
+        "[wsl2]`nkernelCommandLine=one \`ntwo`n# keep \`n[experimental]`nnetworkingMode=nat`nfirewall=tr`"u`"e"
+    )) {
+        [IO.File]::WriteAllText($file, $policy, $encoding)
+        $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file))
+        $values = Set-WslPolicy $file $Support
+        Assert-True ($values.networkingMode -in 'nat','mirrored' -and !$values.memory -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -ceq $before) 'alias compatible intacto'
+    }
+    foreach ($policy in @(
+        "[experimental]`nfirewall=0`n[wsl2]`nFirewall=true",
+        "[wsl2]`nnetworkingMode=mirrored`n[experimental]`nNetworkingMode=NAT",
+        "[wsl2]`n[ other ]`nfirewall=false",
+        "[experimental]`nfirewall=fal\`nse",
+        "[experimental]`nfirewall=false ; invalid",
+        "[wsl2]`nother=x\`n[other]`nfirewall=false"
+    )) {
+        [IO.File]::WriteAllText($file, $policy)
+        Assert-Blocked { Set-WslPolicy $file $Support -UseNat } 'duplicada|ambigu'
+        Assert-True ([IO.File]::ReadAllText($file) -ceq $policy) 'sin mutacion ambigua'
+    }
+    $nat = "[experimental]`nnetworkingMode=NAT`nfirewall=0 # keep"
+    [IO.File]::WriteAllText($file, $nat)
+    Assert-Blocked { Set-WslPolicy $file $Support } 'Archivo original intacto'
+    Assert-True ([IO.File]::ReadAllText($file) -ceq $nat -and
+        [IO.Directory]::GetFiles($dir, '*.bak').Count -eq 3) 'rechazo sin cambios ni copias'
+    $script:Answer = 's'
+    $null = Set-WslPolicy $file $Support
+    Assert-True ([IO.File]::ReadAllText($file) -ceq $nat.Replace('=0','=true')) 'NAT antiguo protegido'
+    $mixed = "[wsl2]`nnetworkingMode=mirrored`n[experimental]`nfirewall=false # keep`nother=custom"
+    $plan = Get-WslPlan $mixed $Support
+    Assert-True ($plan.Text -ceq $mixed.Replace('false','true')) 'mirrored tambien requiere firewall'
+    [IO.File]::WriteAllText($file, $mixed)
+    foreach ($script:Answer in 'n','s') {
+        $script:LinuxCode = 76
+        $reason = if ($script:Answer -eq 'n') { 'Archivo original intacto' } else { 'Comprueba la red NAT' }
+        Assert-Blocked { Start-Ubuntu Luchtar 'Zml4dHVyZQ==' $plan.Values $file existing } $reason
+        if ($script:Answer -eq 'n') { Assert-True ([IO.File]::ReadAllText($file) -ceq $mixed) 'rechazo NAT' }
+    }
+    $values = Set-WslPolicy $file $Support
+    $backups = [IO.Directory]::GetFiles($dir, '*.bak')
+    Assert-True ($values.networkingMode -eq 'nat' -and $values.firewall -eq 'true' -and
+        [IO.File]::ReadAllText($file) -ceq $mixed.Replace('mirrored','nat').Replace('false','true') -and
+        $backups.Count -eq 5 -and ($backups | Where-Object { [IO.File]::ReadAllText($_) -ceq $mixed })) 'fallback y copia'
     $script:Machine = @{TotalPhysicalMemory = 16GB; NumberOfLogicalProcessors = 8}
     $plan = Get-WslPlan "[wsl2]`nmemory=16777216T`nswap=18446744073709551614" $Support
     Assert-True (($plan.Changes -join ',') -ceq 'memory=8GB,swap=4GB') 'overflow de unidad o pagina de swap'
@@ -269,9 +322,16 @@ other=custom
         Assert-Blocked { New-Luchtar } 'cloud-init'
         Assert-True (![bool]($script:Calls -match '^--install')) 'receta ajena bloquea el alta'
         [IO.File]::Delete("$dir/.cloud-init/default.user-data")
+        $script:Support.Named = $false
+        Assert-Blocked { New-Luchtar } 'Actualiza WSL'
+        $script:Support.Named = $true
+        $script:InstallCode = -1
+        Assert-Blocked { New-Luchtar } 'No se confirmo el alta'
+        Assert-True ($script:Calls[-1] -match '^--install' -and $script:Names -eq 'Otra Ubuntu') 'fallo real de alta'
+        $script:InstallCode = 0
         Start-Luchtar '' $selection
         Start-Luchtar '' $selection
-        Assert-True (@($script:Calls -match '^--install').Count -eq 1) 'unica alta'
+        Assert-True ('--help' -notin $script:Calls -and @($script:Calls -match '^--install').Count -eq 2) 'un fallo y una alta sin ayuda'
         Assert-True (@($script:Calls -match '^--terminate Luchtar$').Count -eq 1) 'reinicio local'
         $root = @($script:Calls -match '^--distribution Luchtar --user root')
         Assert-True ($root.Count -eq 2 -and $root[0].EndsWith(' new') -and $root[1].EndsWith(' 1000')) 'OOBE y recuperacion root tras reinicio'

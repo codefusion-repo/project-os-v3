@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import socket
 import stat
+import struct
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -17,6 +18,9 @@ from test_administration import ROOT, load, setup, tui
 
 wsl = load("wsl")
 SHA = "a" * 40
+# Linux POSIX ACL v2: owner rw, owning group none, named group read, mask read, other none.
+READ_ACL = struct.pack("<I", 2) + b"".join(struct.pack("<HHi", *entry) for entry in (
+    (1, 6, -1), (4, 0, -1), (8, 4, 65534), (16, 4, -1), (32, 0, -1)))
 
 
 class Preparation(unittest.TestCase):
@@ -131,6 +135,41 @@ class Preparation(unittest.TestCase):
             self.assertTrue(self.command.call_args.kwargs["capture"])
             self.assertEqual(self.command.call_args.args[:3], ("/usr/bin/setpriv", "--reuid", "worker"))
 
+    def test_wsl_conf_group_and_acl_block_replacement_before_account_and_apt(self):
+        conf = self.root / "wsl.conf"
+        conf.write_text("[user]\ndefault=worker\n")
+        atomic = Mock()
+        shell = (ROOT / "provision.sh").read_text()
+        guard = shell[shell.index("if [ -e /etc/wsl.conf ]"):shell.index("    printf 'Se necesitan")]
+
+        def before_bootstrap_apt(gid):
+            return subprocess.run(["sh", "-ec", guard.replace("/etc", ".").replace("$(id -g)", str(gid))],
+                                  cwd=self.root, capture_output=True).returncode
+
+        self.assertEqual(before_bootstrap_apt(conf.stat().st_gid), 0)
+        with (patch.object(wsl, "CONF", conf), patch.object(wsl, "console"),
+              patch.object(wsl, "trusted", side_effect=lambda path, **_: path.stat()),
+              patch.object(wsl, "operator", return_value=("worker", True)),
+              patch.object(wsl, "prepare_operator") as prepare, patch.object(wsl, "apt") as apt,
+              patch("builtins.input") as consent):
+            for kind in ("group", "acl"):
+                gid = conf.stat().st_gid
+                if kind == "acl":
+                    os.setxattr(conf, "system.posix_acl_access", READ_ACL)
+                else:
+                    gid += 1  # Simulate a replacement with a different GID.
+                with self.subTest(kind=kind), patch.object(os, "getegid", return_value=gid):
+                    self.assertEqual(before_bootstrap_apt(gid), 1)
+                    with self.assertRaisesRegex(SystemExit, "grupo o la ACL"):
+                        wsl.provision(self.root, SHA, atomic, ["new"])
+                    self.assertEqual(conf.read_text(), "[user]\ndefault=worker\n")
+            consent.assert_not_called()
+            prepare.assert_not_called()
+            apt.assert_not_called()
+            self.command.assert_not_called()
+            atomic.assert_not_called()
+            self.assertEqual(os.getxattr(conf, "system.posix_acl_access"), READ_ACL)
+
     def test_windows_preparation_restart_then_install_with_same_identity(self):
         conf = self.root / "wsl.conf"
         entry = self.root / "luchtar"
@@ -159,8 +198,12 @@ class Preparation(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "predeterminado"):
                 wsl.provision(self.root, SHA, atomic, [*limits, "0"])
             install.assert_not_called()
-            for _ in range(2):
-                wsl.provision(self.root, SHA, atomic, [*limits, "1102"])
+            # No replacement required. Both the ACL and a different group are compatible.
+            os.setxattr(conf, "system.posix_acl_access", READ_ACL)
+            with patch.object(os, "getegid", return_value=conf.stat().st_gid + 1):
+                for _ in range(2):
+                    wsl.provision(self.root, SHA, atomic, [*limits, "1102"])
+            self.assertEqual(os.getxattr(conf, "system.posix_acl_access"), READ_ACL)
             self.command.assert_not_called()
             self.assertEqual(atomic.call_count, 2)
             self.assertEqual(effective.call_args.args[1], limits)
