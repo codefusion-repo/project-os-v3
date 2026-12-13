@@ -2162,8 +2162,11 @@ def official_release(provider):
     suffix = "-linux-" + ("arm" if arch == "arm64" else machine) + ".tar.gz"
     filename = "google-cloud-cli-" + version + suffix
     page = sdk.metadata(CLOUD_DOCS["gcloud"]).decode()
-    # Google publishes a moving alias. Download only the exact version and require the same hash.
-    digest = sdk.table_checksum(page, filename if filename in page else "google-cloud-cli" + suffix)
+    # Google's published Linux alias can have different archive bytes from
+    # the version-named URL. Never use its checksum for another filename.
+    if filename not in page:
+        filename = "google-cloud-cli" + suffix
+    digest = sdk.table_checksum(page, filename)
     return dict(version=version, url=base + "downloads/" + filename, digest=digest)
 
 
@@ -2188,6 +2191,12 @@ def binary_version(key, binary, *, run=probe):
               "tunnel-client": r"tunnel-client ", "git": r"git version ", "gh": r"gh version ",
               "adb": r"Android Debug Bridge version "}.get(key, "")
     first = output.strip().split("\n", 1)[0]
+    if key == "tunnel-client":
+        # Official releases may append build metadata and repeat the Git SHA.
+        build = re.fullmatch(r"(?:tunnel-client )?v?(" + STABLE.pattern
+                             + r")\+([0-9a-f]{40}) \(git sha: \2\)", first)
+        if build:
+            return build[1]
     match = re.fullmatch(r"(?:" + prefix + r")?v?(" + STABLE.pattern + r")(?:\s+.*)?", first)
     return match[1] if match else None
 
@@ -2204,6 +2213,17 @@ def managed_binary(provider):
 
 def npm_folder(prefix, provider):
     return prefix / "lib/node_modules" / provider["package"]
+
+
+def npm_dependencies(source, npm, home, lock):
+    """Verify the selected package is self-contained before moving its tree."""
+    for path in source.rglob("*"):
+        if path.is_symlink() and (Path(os.readlink(path)).is_absolute()
+                                  or not path.resolve(strict=True).is_relative_to(source)):
+            raise VersionError("Dependencia npm fuera del paquete preparado")
+    subprocess.run([npm, "ls", "--all", "--omit=dev", "--offline", "--global=false",
+                    "--prefix", str(source)], cwd=home, env=installer_environment(home),
+                   check=True, stdin=subprocess.DEVNULL, capture_output=True, pass_fds=(lock,))
 
 
 def package_links(directory, provider, version):
@@ -2437,6 +2457,8 @@ def prepare_node(ui, engine, stage, which):
             or not node_compatible(source / "bin/node", source / "bin/npm", engine, stage)):
         raise VersionError("Node oficial incompatible con la release npm")
     sdk.write_receipt(source, "node", version, url, digest)
+    if os.path.lexists(root / "node"):
+        raise VersionError("Cambió el destino Node. Se conserva")
     source.rename(root / "node")
     activate_native_paths()
     return True
@@ -2462,8 +2484,10 @@ def install_npm_provider(provider, ui, run=probe, launch=execute, which=shutil.w
             sdk = build_toolchains()
             archive = stage / "package.tgz"
             sdk.download(release["url"], release["digest"], archive, sha512=True)
-            command = [which("npm"), "install", "--global", "--prefix", str(stage), "--engine-strict",
-                       "--ignore-scripts", "--no-audit", "--no-fund", "--registry", REGISTRY, str(archive)]
+            npm = which("npm")
+            command = [npm, "install", "--global", "--prefix", str(stage), "--engine-strict",
+                       "--install-strategy=nested", "--ignore-scripts", "--no-audit", "--no-fund",
+                       "--registry", REGISTRY, str(archive)]
             subprocess.run(command, cwd=stage, env=installer_environment(stage), check=True,
                            stdin=subprocess.DEVNULL, capture_output=True, pass_fds=(lock,))
             source = npm_folder(stage, provider)
@@ -2474,6 +2498,7 @@ def install_npm_provider(provider, ui, run=probe, launch=execute, which=shutil.w
                     raise VersionError("Destino Infisical inseguro")
                 extract_binary(key, stage / "native", source / "bin/infisical")
             links = package_links(source, provider, release["version"])
+            npm_dependencies(source, npm, stage, lock)
             old = package_links(target, provider, previous) if previous else {}
             if previous and links != old:
                 raise VersionError("Cambió el mapa de ejecutables npm. Se conserva el prefijo")
@@ -2875,8 +2900,12 @@ def provider_versions(provider, ui):
         if binary and (not previous or Path(binary).resolve() != Path("/usr/bin", key).resolve()):
             details.append("Ejecutable externo · " + (binary_version(key, binary) or "versión no comparable"))
             state = "Instalación externa conservada"
-        elif previous and (not binary or not binary_version(key, binary)):
-            state = "Incompatible o fuera del PATH"
+        elif previous:
+            effective = binary_version(key, binary) if binary else None
+            if not effective:
+                state = "Incompatible o fuera del PATH"
+            else:
+                details.append("Binario efectivo · " + effective)
         return previous, dict(version=version), state, details
     previous = managed_version(provider)
     effective = previous or (binary_version(key, binary) if binary else None)
@@ -2986,6 +3015,10 @@ def install_cloud(key, name, ui, *, release=None, previous=None, quiescent=None)
                         sdk.extract(source, folder / "content", False)
                         source = folder / "content/google-cloud-sdk"
                         source.chmod(0o700)
+                        identity = source / "VERSION"
+                        if (identity.is_symlink() or not identity.is_file() or identity.stat().st_size > 128
+                                or identity.read_text(encoding="ascii").strip() != version):
+                            raise VersionError("El archivo no contiene la versión oficial de gcloud")
                         if binary_version(key, source / "bin/gcloud") != version:
                             raise VersionError("El binario no informó la versión oficial de gcloud")
                     else:

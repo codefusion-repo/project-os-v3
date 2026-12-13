@@ -718,6 +718,187 @@ printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
                 release.assert_not_called()
             self.assertEqual(manager.call_args.args[0][-1], "Environment")
 
+    def test_provider_metadata_resolves_new_releases_and_rejects_unverified(self):
+        import base64
+        sdk = setup.build_toolchains()
+        provider = setup.NATIVE["Codex"]
+        supabase = setup.NATIVE["Supabase"]
+        for version in ("0.172.0", "0.177.1"):
+            npm = {"name": provider["package"], "version": version, "bin": {"codex": "bin/codex.js"},
+                   "engines": {"node": ">=16"}, "os": ["linux"], "cpu": ["x64"],
+                   "dist": {"tarball": f"https://registry.npmjs.org/@openai/codex/-/codex-{version}.tgz",
+                            "integrity": "sha512-" + base64.b64encode(b"x"*64).decode()}}
+            with patch.object(sdk, "metadata", return_value=json.dumps(npm).encode()):
+                self.assertEqual(setup.npm_release(sdk, provider, "amd64")["version"], version)
+            for bad in ({"version": version+"-rc.1"}, {"cpu": ["arm64"]},
+                        {"engines": {"node": "not-a-range!"}}, {"dist": {"tarball": "https://other.invalid/a"}}):
+                with (patch.object(sdk, "metadata", return_value=json.dumps({**npm, **bad}).encode()),
+                      self.assertRaises((setup.VersionError, KeyError))):
+                    setup.npm_release(sdk, provider, "amd64")
+        for version in ("3.10.0", "3.11.0"):
+            tag = "v"+version
+            filename = f"supabase_{version}_linux_amd64.tar.gz"
+            asset = {"name": filename, "state": "uploaded", "digest": "sha256:"+"a"*64,
+                     "browser_download_url": f"https://github.com/supabase/cli/releases/download/{tag}/{filename}"}
+            release = {"tag_name": tag, "draft": False, "prerelease": False, "assets": [asset]}
+            with patch.object(sdk, "metadata", return_value=json.dumps(release).encode()):
+                self.assertEqual(setup.github_release(sdk, supabase["release"], "amd64")["version"], version)
+                with self.assertRaises(setup.VersionError):
+                    setup.github_release(sdk, "supabase", "arm64")
+            for bad in ({**release, "prerelease": True}, {**release, "assets": [{**asset, "digest": None}]}):
+                with (patch.object(sdk, "metadata", return_value=json.dumps(bad).encode()),
+                      self.assertRaises(setup.VersionError)):
+                    setup.github_release(sdk, "supabase", "amd64")
+        with (patch.object(setup, "build_toolchains", return_value=sdk),
+              patch.object(setup.platform, "machine", return_value="x86_64"),
+              patch.object(setup.platform, "system", return_value="Linux")):
+            for version in ("2.40.1", "2.41.0"):
+                with patch.object(sdk, "metadata", return_value=version.encode()):
+                    self.assertEqual(setup.official_release(setup.NATIVE["AWS CLI v2"])["version"], version)
+            with patch.object(sdk, "metadata", return_value=b"3.0.0"):
+                with self.assertRaises(setup.VersionError):
+                    setup.official_release(setup.NATIVE["AWS CLI v2"])
+            for version in ("3.100.0", "3.101.0"):
+                filename = f"oci_cli-{version}-py3-none-any.whl"
+                wheel = {"filename": filename, "packagetype": "bdist_wheel", "yanked": False,
+                         "requires_python": ">=3.8", "digests": {"sha256": "b"*64},
+                         "url": f"https://files.pythonhosted.org/packages/ab/cd/{'a'*60}/{filename}"}
+                metadata = {"info": {"name": "oci-cli", "version": version}, "urls": [wheel]}
+                with patch.object(sdk, "metadata", return_value=json.dumps(metadata).encode()):
+                    self.assertEqual(setup.official_release(setup.NATIVE["OCI CLI"])["version"], version)
+                for bad in ({"requires_python": ">=99"}, {"yanked": True}, {"digests": {"sha256": "bad"}}):
+                    with patch.object(sdk, "metadata", return_value=json.dumps(
+                            {**metadata, "urls": [{**wheel, **bad}]}).encode()):
+                        with self.assertRaises(setup.VersionError):
+                            setup.official_release(setup.NATIVE["OCI CLI"])
+            for version in ("600.0.0", "601.0.0"):
+                filename = f"google-cloud-cli-{version}-linux-x86_64.tar.gz"
+                page = f"<tr><td>{filename}</td><td>{'c'*64}</td></tr>"
+                for published in (filename, "google-cloud-cli-linux-x86_64.tar.gz"):
+                    actual_page = page.replace(filename, published)
+                    with patch.object(sdk, "metadata", side_effect=[json.dumps({"version": version}).encode(), actual_page.encode()]):
+                        candidate = setup.official_release(setup.NATIVE["Google Cloud CLI"])
+                        self.assertEqual(candidate["version"], version)
+                        self.assertTrue(candidate["url"].endswith("/" + published))
+                with patch.object(sdk, "metadata", side_effect=[json.dumps({"version": version}).encode(), b"<html/>"]):
+                    with self.assertRaises(ValueError):
+                        setup.official_release(setup.NATIVE["Google Cloud CLI"])
+
+    def test_tunnel_build_metadata_is_not_a_prerelease_or_version_mismatch(self):
+        sha = "a"*40
+        for output, expected in (("0.0.23+"+sha+" (git sha: "+sha+")", "0.0.23"),
+                                 ("0.0.24", "0.0.24"),
+                                 ("0.0.23-rc.1", None),
+                                 ("0.0.23+"+sha+" (git sha: "+"b"*40+")", None)):
+            self.assertEqual(setup.binary_version("tunnel-client", "/fixture/tunnel",
+                                                  run=lambda _: (0, output)), expected)
+
+    def test_provider_version_states_and_apply_are_separate_from_auth(self):
+        provider = setup.NATIVE["Codex"]
+        release = {"version": "0.177.1", "url": "fixture", "engine": ">=16"}
+        ui = RecordingUI()
+        with (patch.object(setup.shutil, "which", return_value="/fixture/codex"),
+              patch.object(setup, "candidate", return_value=release),
+              patch.object(setup, "managed_version") as current,
+              patch.object(setup, "binary_version", return_value="0.177.0"),
+              patch.object(setup, "install_npm_provider") as install,
+              patch.object(setup, "native_setup") as auth):
+            for version, state in (("0.172.0", "Actualizar"), ("0.177.1", "Actualizado"),
+                                   ("0.177.2", "Instalada superior"), (None, "Instalación externa conservada")):
+                current.return_value = version
+                self.assertEqual(setup.provider_versions(provider, ui)[2], state)
+            install.assert_not_called()
+            with self.assertRaises(setup.VersionError):
+                setup.apply_version("Codex", provider, ui, release, "0.172.0", lambda: False)
+            install.assert_not_called()
+            self.assertTrue(setup.apply_version("Codex", provider, ui, release, "0.172.0", lambda: True))
+            self.assertEqual(install.call_args.kwargs["previous"], "0.172.0")
+            self.assertEqual(install.call_args.kwargs["release"], release)
+            auth.assert_not_called()
+
+    def test_npm_update_preserves_session_prefix_and_bundled_dependencies(self):
+        import hashlib
+        import io
+        import tarfile
+        if not shutil.which("node") or not shutil.which("npm") or os.geteuid() == 0:
+            self.skipTest("Requires native Node/npm and unprivileged fixture owner")
+        native_path = os.environ["PATH"]
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            with patch.dict(os.environ, {"HOME": folder, "PATH": native_path,
+                                        "CODEX_HOME": str(home / ".codex"),
+                                        "CODEX_API_KEY": "fixture-only"}, clear=True):
+                session = home / ".codex"
+                session.mkdir(mode=0o700)
+                auth = session / "auth.json"
+                auth.write_bytes(b'{"fixture":"preserve"}')
+                auth.chmod(0o600)
+                other = setup.provider_directory() / "npm/bin/foreign"
+                self.assertTrue(setup.owned_directory(other.parent, create=True))
+                other.write_text("unselected")
+                before = auth.read_bytes()
+                provider = setup.NATIVE["Codex"]
+                sdk = setup.build_toolchains()
+                def archive(version):
+                    output = io.BytesIO()
+                    def add(bundle, name, data, mode=0o600):
+                        body = data.encode()
+                        item = tarfile.TarInfo("package/" + name)
+                        item.size, item.mode = len(body), mode
+                        bundle.addfile(item, io.BytesIO(body))
+                    with tarfile.open(fileobj=output, mode="w:gz") as bundle:
+                        add(bundle, "package.json", json.dumps({
+                            "name": provider["package"], "version": version,
+                            "bin": {"codex": "bin/codex.js"}, "engines": {"node": ">=16"},
+                            "dependencies": {"fixture-dependency": "1.0.0"},
+                            "bundleDependencies": ["fixture-dependency"],
+                            "scripts": {"postinstall": "exit 99"}}))
+                        add(bundle, "bin/codex.js",
+                            "#!/usr/bin/env node\nconsole.log('codex-cli '+require('fixture-dependency'))\n", 0o700)
+                        add(bundle, "node_modules/fixture-dependency/package.json", json.dumps({
+                            "name": "fixture-dependency", "version": "1.0.0", "main": "index.js"}))
+                        add(bundle, "node_modules/fixture-dependency/index.js",
+                            "module.exports=" + json.dumps(version))
+                    return output.getvalue()
+                def install(version, previous=None, quiescent=lambda: True, consent=True):
+                    data = archive(version)
+                    release = {"version": version, "url": "https://registry.npmjs.org/fixture.tgz",
+                               "digest": hashlib.sha512(data).hexdigest(), "engine": ">=16"}
+                    def fetch(url, digest, path, *, sha512=False):
+                        self.assertTrue(sha512)
+                        self.assertEqual(digest, hashlib.sha512(data).hexdigest())
+                        path.write_bytes(data)
+                    with (patch.object(setup, "build_toolchains", return_value=sdk),
+                          patch.object(sdk, "download", side_effect=fetch)):
+                        return setup.install_npm_provider(provider, RecordingUI(consent=consent),
+                            release=release, previous=previous, quiescent=quiescent)
+                self.assertTrue(install("0.172.0"))
+                binary = setup.managed_binary(provider)
+                self.assertEqual(setup.managed_version(provider), "0.172.0")
+                self.assertFalse(install("0.177.1", "0.172.0", quiescent=lambda: False))
+                self.assertFalse(install("0.177.1", "0.172.0", consent=False))
+                self.assertEqual(setup.managed_version(provider), "0.172.0")
+                self.assertTrue(install("0.177.1", "0.172.0"))
+                self.assertEqual(setup.managed_version(provider), "0.177.1")
+                self.assertEqual(setup.binary_version("codex", binary), "0.177.1")
+                self.assertFalse(install("0.172.0", "0.177.1"))
+                self.assertEqual(auth.read_bytes(), before)
+                self.assertEqual(other.read_text(), "unselected")
+                self.assertEqual(auth.stat().st_mode & 0o777, 0o600)
+                self.assertFalse((setup.provider_directory() / ".previous-codex").exists())
+
+    def test_npm_dependency_links_cannot_escape_package(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source"
+            source.mkdir()
+            outside = Path(folder) / "outside"
+            outside.write_text("fixture")
+            (source / "dependency").symlink_to(outside)
+            with patch.object(setup.subprocess, "run") as run:
+                with self.assertRaisesRegex(setup.VersionError, "fuera del paquete"):
+                    setup.npm_dependencies(source, "/bin/npm", source, 99)
+                run.assert_not_called()
+
     def test_incompatible_node_cancel_stops_only_selected_provider_and_supabase_uses_release(self):
         ui = RecordingUI(consent=False)
         installed = set()

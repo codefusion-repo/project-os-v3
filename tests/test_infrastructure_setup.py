@@ -177,6 +177,7 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
 
                 def fake_extract(archive, folder, zipped):
                     write_cli(folder / "google-cloud-sdk/bin/gcloud", "Google Cloud SDK 2.70.1")
+                    (folder / "google-cloud-sdk/VERSION").write_text("2.70.1\n")
 
                 native_run = subprocess.run
                 def fake_run(command, **kwargs):
@@ -254,15 +255,18 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         with patch.object(setup.platform, "machine", return_value="riscv64"), self.assertRaises(setup.VersionError):
             setup.official_release(setup.NATIVE[name])
         def extract(archive, folder, zipped):
-            (folder / "google-cloud-sdk").mkdir(parents=True)
+            root = folder / "google-cloud-sdk"
+            root.mkdir(parents=True)
+            (root / "VERSION").write_text("1.0.0")
         with (patch.object(self.sdk, "opened", return_value=io.BytesIO(b"bad")),
               patch.object(self.sdk, "extract", side_effect=extract) as unpack):
             self.assertFalse(setup.install_cloud("gcloud", name, self.ui))
             self.assertIn("SHA-256", str(self.ui.show.call_args))
             unpack.assert_not_called()
-            with patch.object(self.sdk, "download"), patch.object(setup, "binary_version", return_value="1.0.0"):
+            with patch.object(self.sdk, "download"), patch.object(setup, "binary_version", return_value="1.0.0") as version:
                 self.assertFalse(setup.install_cloud("gcloud", name, self.ui))
                 self.assertIn("versión oficial", str(self.ui.show.call_args))
+                version.assert_not_called()
         self.assertFalse(target.exists())
 
     def test_aws_existing_keys_verify_before_replacing_only_default_keys(self):

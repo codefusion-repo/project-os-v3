@@ -160,9 +160,15 @@ def release(tool, machine=None):
         item = next(x for x in data if x["binary"]["architecture"] == cpu
                     and x["binary"]["image_type"] == "jdk" and x["binary"]["os"] == "linux")
         package = item["binary"]["package"]
-        version, url, digest = item["version"]["semver"], package["link"], package["checksum"]
-        if not re.fullmatch(r"17\.\d+\.\d+(?:\.\d+)?\+\d+", version) or not url.startswith(
-                "https://github.com/adoptium/temurin17-binaries/releases/download/"):
+        # Adoptium's semver field encodes patch releases into a synthetic
+        # build number. Use the actual OpenJDK release and exact asset name.
+        version, url, digest = item["version"]["openjdk_version"], package["link"], package["checksum"]
+        filename = "OpenJDK17U-jdk_" + cpu + "_linux_hotspot_" + version.replace("+", "_") + ".tar.gz"
+        prefix = "https://github.com/adoptium/temurin17-binaries/releases/download/"
+        from urllib.parse import unquote
+        if (not re.fullmatch(r"17\.\d+\.\d+(?:\.\d+)?\+\d+", version)
+                or package["name"] != filename or not url.startswith(prefix)
+                or unquote(url[len(prefix):]) != "jdk-" + version + "/" + filename):
             raise ValueError("Release Temurin inesperada")
         folder = None
     elif tool == "gradle":
@@ -404,8 +410,13 @@ def staged_source(provider, ui, tool, stage, version, url, digest, folder):
         rc, observed_version, reason = version_probe(provider, binary, flag, env=env, cwd=stage, timeout=180)
         if rc:
             raise ToolchainError(binary.name + " falló (exit " + str(rc) + "): " + reason)
-        if binary == binaries[0]:
+        if tool == "jdk" or binary == binaries[0]:
             expected = version.removeprefix("v").split("+")[0]
+            if tool == "jdk" and binary == binaries[0]:
+                properties = (source / "release").read_text()
+                builds = re.findall(r'(?m)^JAVA_RUNTIME_VERSION="([^"\n]+)"$', properties)
+                if builds != [version]:
+                    raise ToolchainError("El build JDK no corresponde a la release")
             if tool == "android":
                 properties = (source / "cmdline-tools/latest/source.properties").read_text()
                 expected = re.search(r"(?m)^Pkg\.Revision\s*=\s*([0-9.]+)\s*$", properties)

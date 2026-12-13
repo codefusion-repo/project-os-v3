@@ -8,12 +8,12 @@ En Integraciones configura la cuenta dedicada de Vercel, Cloudflare, Netlify o F
 
 | Proveedor | Paquete de setup | Requisito Node del release | Consulta nativa |
 |---|---|---|---|
-| Vercel | vercel (existente) | según release | `vercel whoami` |
-| Cloudflare | wrangler@4.171.0 | >=22.12.0 | `project-os-v3 cloudflare --verify` |
-| Netlify | netlify-cli@27.23.0 | >=22.13.0 | `netlify api getCurrentUser` |
-| Firebase | firebase-tools@15.38.1 | >=20.0.0 | `firebase login:list` y `firebase projects:list --account <cuenta>` |
+| Vercel | vercel | según release | `vercel whoami` |
+| Cloudflare | wrangler (canal estable 4.x) | según release | `project-os-v3 cloudflare --verify` |
+| Netlify | netlify-cli | según release | `netlify api getCurrentUser` |
+| Firebase | firebase-tools | según release | `firebase login:list` y `firebase projects:list --account <cuenta>` |
 
-El Node LTS 24 gestionado es compatible según los metadatos de releases; conserva instalaciones ajenas y toolchains en uso. Las versiones son pins de instalación inicial. Para la publicación precompilada de Cloudflare se comprueba Wrangler 4.171.0, la versión validada para ese recorrido. Verifica versiones, identidad, plan y permisos efectivos antes de operar. Evita pasar tokens como argumentos o publicar logs sensibles.
+El Node LTS 24 gestionado se comprueba contra engines.node de la release seleccionada. Conserva instalaciones ajenas y toolchains en uso. En Consultar versiones se resuelve el candidato oficial con SHA-512; no se fija la release en el catálogo. Para la publicación precompilada de Cloudflare se exige Wrangler 4 estable con las capacidades de aislamiento requeridas. Verifica versiones, identidad, plan y permisos efectivos antes de operar. Evita pasar tokens como argumentos o publicar logs sensibles.
 
 El canal de publicación requiere una CLI que admita `--env-file`. El selector pasa un archivo vacío explícito, por lo que Wrangler omite `.env`, `.env.local` y sus variantes para el entorno elegido, también para las variables de proyecto que dependan de esos archivos. Conserva el directorio operativo, el entorno elegido con `--env` y las variables declaradas en la configuración de Wrangler. [Variables de Wrangler](https://developers.cloudflare.com/workers/wrangler/system-environment-variables/).
 
@@ -61,7 +61,7 @@ project-os-v3 cloudflare deploy --config=publish.json --no-bundle
 
 Elige `versions upload` para cargar una versión sin activarla. `deploy` también la activa y aplica la configuración de despliegue. El comando admite las opciones largas `--env`, `--dry-run`, `--outdir`, `--outfile`, `--message` y `--tag` una vez cada una después del comando. Define la entrada y los assets en el JSON. La configuración admite JSON estricto sin claves duplicadas. Excluye `build.command`, Containers, Sites y Pages del nivel superior y de las secciones `env`. Si usas Cap'n Proto, apunta a un esquema compilado con `unsafe.capnp.compiled_schema`.
 
-El comando comprueba la configuración explícita y resuelve Wrangler y su intérprete desde el prefijo gestionado o el sistema antes de leer el API token. Vuelve a comparar los bytes de la configuración antes de lanzar Wrangler con un entorno restringido. Mantén la configuración y los artefactos estables hasta terminar el comando. La comparación reduce sustituciones accidentales y asume que el proyecto y los procesos del mismo usuario WSL son confiables. Wrangler conserva los prompts nativos y todavía inspecciona el formato del Worker, los módulos, los sourcemaps y los assets durante la publicación. La comprobación de versión acota la semántica validada de configuración explícita, `--no-bundle` y `--env-file=/dev/null` a 4.171.0.
+El comando comprueba la configuración explícita y resuelve Wrangler y su intérprete desde el prefijo gestionado o el sistema antes de leer el API token. Vuelve a comparar los bytes de la configuración antes de lanzar Wrangler con un entorno restringido. Mantén la configuración y los artefactos estables hasta terminar el comando. La comparación reduce sustituciones accidentales y asume que el proyecto y los procesos del mismo usuario WSL son confiables. Wrangler conserva los prompts nativos y todavía inspecciona el formato del Worker, los módulos, los sourcemaps y los assets durante la publicación. Se comprueban la familia estable 4 y las opciones de configuración explícita, no-bundle, no-autoconfig y env-file antes de entregar el token. La presencia de opciones no acredita por sí sola un nuevo ciclo de despliegue real; verifica el comportamiento de cada release antes de producción.
 
 ## Evidencia, fallos y costos
 

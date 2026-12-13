@@ -450,9 +450,14 @@ class Administration:
 
     def lifecycle_lock(self, replacing):
         # Same per-user lock as project_os_bridge.lifecycle.exclusive_lifecycle.
-        if replacing and os.path.lexists(self.instance):
-            return self.providers.private_lock(Path(f"/run/user/{os.getuid()}/project-os-bridge-lifecycle.lock"))
-        return nullcontext()
+        if not replacing:
+            return nullcontext()
+        directory = Path(f"/run/user/{os.getuid()}")
+        info = directory.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or directory.resolve(strict=True) != directory):
+            raise PermissionError("Runtime de lifecycle inseguro")
+        return self.providers.private_lock(directory / "project-os-bridge-lifecycle.lock")
 
     def versions(self, name, provider):
         title = "Versiones · " + name
@@ -526,7 +531,8 @@ class Administration:
             if action == "versions":
                 try:
                     version = module.release(key)[0]
-                    lines = [*info, "Candidata · " + version]
+                    _, observed = module.observe(self.providers, key)
+                    lines = [*info, *observed, "Candidata · " + version]
                     if receipt:
                         installed, candidate = map(module.release_order, (receipt["version"], version))
                         lines.append("Actualización disponible" if installed < candidate else

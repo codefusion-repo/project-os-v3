@@ -28,10 +28,12 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(sdk, "metadata", return_value=json.dumps(flutter).encode()):
             self.assertEqual(sdk.release("flutter", "aarch64")[2], "c" * 64)
         jdk = [{"binary": {"architecture": "x64", "os": "linux", "image_type": "jdk",
-                           "package": {"link": "https://github.com/adoptium/temurin17-binaries/releases/download/fixture/jdk.tar.gz",
-                                       "checksum": "d" * 64}}, "version": {"semver": "17.0.21.1+2"}}]
+                           "package": {"link": "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz",
+                                       "name": "OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz",
+                                       "checksum": "d" * 64}}, "version": {
+                                           "semver": "17.0.21+100000002", "openjdk_version": "17.0.21.1+2"}}]
         with patch.object(sdk, "metadata", return_value=json.dumps(jdk).encode()):
-            self.assertEqual(sdk.release("jdk", "x86_64")[2], "d" * 64)
+            self.assertEqual(sdk.release("jdk", "x86_64")[::2], ("17.0.21.1+2", "d" * 64))
         jdk[0]["binary"]["package"]["link"] = "https://github.com/other/release"
         with patch.object(sdk, "metadata", return_value=json.dumps(jdk).encode()):
             with self.assertRaises(ValueError):

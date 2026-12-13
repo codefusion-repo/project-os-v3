@@ -1,5 +1,5 @@
 """No system changes. Only fixture files, simulated identities and terminal transitions."""
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 import hashlib
 import io
 import json
@@ -465,6 +465,7 @@ class Console(unittest.TestCase):
     def test_versioned_apt_rejects_candidate_change_before_mutation(self):
         user = SimpleNamespace(pw_uid=1000, pw_gid=1000)
         with (patch.object(wsl, "apt_candidate", return_value="2:2.1-1"),
+              patch.object(wsl, "apt_lifecycle", return_value=nullcontext(123)),
               patch.object(wsl, "command") as command):
             for upgrade in (True, False):
                 with self.assertRaisesRegex(SystemExit, "Cambió la candidata"):
@@ -472,10 +473,12 @@ class Console(unittest.TestCase):
             command.assert_not_called()
 
     def test_versioned_apt_uses_consented_version_without_refresh(self):
-        user = SimpleNamespace(pw_uid=1000, pw_gid=1000)
+        user = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/fixture")
         version = "2:2.1-1"
         with (patch.object(wsl, "apt_candidate", return_value=version),
+              patch.object(wsl.os.path, "lexists", return_value=False),
               patch.object(wsl.os, "access", return_value=False),
+              patch.object(wsl, "apt_lifecycle", return_value=nullcontext(123)) as lock,
               patch.object(wsl, "command", return_value=SimpleNamespace(stdout=version)) as command):
             wsl.change_provider("gh", version, user, upgrade=False)
             self.assertEqual(command.call_args_list[0].args,
@@ -486,13 +489,60 @@ class Console(unittest.TestCase):
             command.reset_mock()
             command.side_effect = [
                 SimpleNamespace(stdout="2:2.0-1"), SimpleNamespace(stdout=""),
-                SimpleNamespace(stdout="inactive"), SimpleNamespace(stdout=""),
+                SimpleNamespace(stdout="ActiveState=inactive\nJob=\n"), SimpleNamespace(stdout=""),
                 SimpleNamespace(stdout=version)]
             wsl.change_provider("gh", version, user, upgrade=True)
             self.assertEqual(command.call_args_list[3].args,
                 ("/usr/bin/apt-get", "install", "--no-install-recommends", "--no-remove",
                  "--only-upgrade", "-y", "gh=" + version))
             self.assertFalse(any("update" in call.args for call in command.call_args_list))
+            lock.assert_called_once_with(user)
+            self.assertEqual(command.call_args_list[3].kwargs["pass_fds"], (123,))
+            for state in ("ActiveState=active\nJob=\n", "ActiveState=inactive\nJob=42\n",
+                          "ActiveState=inactive\n"):
+                command.reset_mock()
+                command.side_effect = [SimpleNamespace(stdout="2:2.0-1"),
+                                       SimpleNamespace(stdout=""), SimpleNamespace(stdout=state)]
+                with self.assertRaisesRegex(SystemExit, "Detén Local Bridge"):
+                    wsl.change_provider("gh", version, user, upgrade=True)
+                self.assertEqual(command.call_count, 3)
+
+    def test_versioned_apt_rechecks_unconfirmed_jobs_after_consent(self):
+        user = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/fixture")
+        with (patch.object(wsl, "apt_candidate", return_value="2.1-1"),
+              patch.object(wsl.os.path, "lexists", return_value=True),
+              patch.object(wsl, "apt_lifecycle", return_value=nullcontext(99)),
+              patch.object(wsl, "command") as command):
+            state = {"prepared": True, "jobs_unverified": False, "active_jobs": 0,
+                     "unconfirmed_process_trees": 1, "service": {"active": "inactive", "pending_job": False},
+                     "maintenance_state": "idle"}
+            command.side_effect = [SimpleNamespace(stdout="2.0-1"), SimpleNamespace(stdout=""),
+                SimpleNamespace(stdout="ActiveState=inactive\nJob=\n"),
+                SimpleNamespace(stdout=json.dumps(state))]
+            with self.assertRaisesRegex(SystemExit, "Jobs o mantenimiento"):
+                wsl.change_provider("gh", "2.1-1", user, upgrade=True)
+            self.assertEqual(command.call_count, 4)
+            args = command.call_args.args
+            self.assertEqual(args[:5], ("/usr/bin/setpriv", "--reuid", "1000", "--regid", "1000"))
+            self.assertIn("project_os_bridge.admin", args)
+            self.assertEqual(args[-1], "status")
+
+    def test_apt_lifecycle_refuses_busy_or_unsafe_lock_without_root_open(self):
+        user = SimpleNamespace(pw_uid=1000)
+        directory = Mock(st_mode=stat.S_IFDIR | 0o700, st_uid=1000)
+        lock = Mock(st_mode=stat.S_IFREG | 0o600, st_uid=1000, st_nlink=1)
+        with (patch.object(wsl.Path, "lstat", return_value=directory),
+              patch.object(wsl.Path, "resolve", autospec=True, side_effect=lambda p, **_: p),
+              patch.object(os, "seteuid") as identity,
+              patch.object(os, "open", return_value=99) as opened,
+              patch.object(os, "fstat", return_value=lock),
+              patch.object(os, "close") as closed,
+              patch.object(wsl.fcntl, "flock", side_effect=BlockingIOError)):
+            with self.assertRaisesRegex(SystemExit, "Lifecycle ocupado"), wsl.apt_lifecycle(user):
+                self.fail("Busy lock was accepted")
+            self.assertEqual(identity.call_args_list, [call(1000), call(0)])
+            self.assertTrue(opened.call_args.args[1] & os.O_NOFOLLOW)
+            closed.assert_called_once_with(99)
 
     def test_existing_sdk_git_repair_and_refusal_without_administration(self):
         ui = Mock()
