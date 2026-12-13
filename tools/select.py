@@ -464,11 +464,12 @@ def render(operation, selected, context, locator, operations, skills, templates,
     paths = ['PROJECT_OS.md', f'workflows/{operation}.md', *[f'skills/{name}/SKILL.md' for name in selected]]
     out.extend(['## Instrucciones para el agente', '',
                 'Identifica los repositorios necesarios para la tarea dentro del alcance indicado; inspecciona solo los pertinentes. '
-                'En cada repositorio, lee su AGENTS.md principal si está disponible para sus reglas técnicas. '
+                'En cada repositorio, lee su AGENTS.md principal si está disponible: entrada de terminal y notas técnicas. '
                 'Todos los proyectos usan la misma metodología de la instalación central; no mezcles revisiones ni sigas pins históricos. '
                 'Recupera desde codefusion-repo/project-os-v3, en la referencia central indicada, los documentos de abajo; '
                 'verifica la referencia y que los documentos sean accesibles. Lee PROJECT_OS.md como metodología obligatoria; '
-                'aplica el workflow, las skills, el adapter y los templates pertinentes de esa versión. '
+                'aplica rigurosamente el workflow, las skills y los templates pertinentes de esa versión. '
+                'Aplica el adapter de tu superficie; si el de terminal está incorporado a AGENTS.md, no lo recuperes por separado. '
                 'Verifica la procedencia y disponibilidad del SHA central antes de aplicarlo. '
                 'Si faltan instrucciones o acceso, informa el límite sin inventar su contenido y continúa solo lo seguro.', '',
                 'Verifica por separado permisos, visibilidad, rama, cambios y autorización de cada repositorio; su inclusión en el proyecto no concede escritura. '
@@ -511,7 +512,7 @@ def adoption_prompt(revision, repositories=None, scope=None, project_name=''):
 
 Identifica los repositorios necesarios y comprueba de manera independiente visibilidad, permisos, rama, cambios y autorizaciones de cada uno. Recupera sus unidades GitHub pertinentes. Consulta las instrucciones del kit en el SHA indicado. No copies el kit al proyecto ni publiques asociaciones privadas o rutas locales sin autorización.
 
-Inspecciona AGENTS.md y las instrucciones secundarias en cada repositorio pertinente. Usa la metodología central verificada, no una versión del proyecto. Conserva reglas técnicas propias y especializadas; reemplaza instrucciones operativas v2 o copias antiguas contradictorias por un único bootstrap principal por repositorio. Incluye en AGENTS.md un bootstrap mínimo que referencie el repositorio canónico, PROJECT_OS.md y adapters/terminal-agent.md de la revisión central vigente y verificable, sin pin por proyecto. No copies el contenido operativo del adapter ni de la metodología; retira marcadores históricos de versión y copias operativas obsoletas en esta adaptación autorizada. Carga workflows, skills, adapter y templates desde esa misma revisión; aplica seguridad, permisos y trazabilidad centrales. No insertes rutas locales. No elimines archivos desconocidos; haz inventario de los componentes obsoletos y no los retires si la operación solicitada no incluye ese borrado.
+Inspecciona AGENTS.md y las instrucciones secundarias en cada repositorio pertinente. Usa la metodología central verificada, no una versión del proyecto. Copia íntegramente en AGENTS.md el contenido de adapters/terminal-agent.md del SHA central verificado y añade, si existen, las reglas propias bajo una sección final «Notas técnicas del proyecto». Reemplaza el bootstrap anterior y las copias operativas obsoletas sin duplicar instrucciones; conserva reglas técnicas compatibles y especializadas. No copies PROJECT_OS.md, workflows, skills ni templates: recupéralos de la revisión central aplicable, sin pin por proyecto. El adapter de terminal ya incorporado no se recupera de nuevo durante el encargo. Retira marcadores históricos en esta adaptación autorizada; aplica seguridad, permisos y trazabilidad centrales. No insertes rutas locales. No elimines archivos desconocidos; haz inventario de los componentes obsoletos y no los retires si la operación solicitada no incluye ese borrado.
 
 Incorpora `.project-os/` a .gitignore; verifica si ya hay archivos privados versionados sin leerlos ni exponerlos y prepara una corrección revisable. No crees configuración privada del dispositivo del PM desde otro entorno. Documenta relaciones multirrepositorio solo si son verificadas, necesarias y su divulgación está autorizada. Preserva instrucciones y archivos ajenos.
 

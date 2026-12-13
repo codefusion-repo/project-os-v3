@@ -54,8 +54,10 @@ class Structure(unittest.TestCase):
         shared = (ROOT / 'PROJECT_OS.md').read_text()
         for name in ('execution', 'review', 'decision'):
             self.assertIn(f'templates/{name}.md', shared)
-        for adapter in ('terminal-agent.md', 'browser-chat.md'):
-            self.assertIn('../PROJECT_OS.md', (ROOT / 'adapters' / adapter).read_text())
+        browser = (ROOT / 'adapters/browser-chat.md').read_text()
+        terminal = (ROOT / 'adapters/terminal-agent.md').read_text()
+        self.assertIn('../PROJECT_OS.md', browser)
+        self.assertIn('https://github.com/codefusion-repo/project-os-v3/blob/main/PROJECT_OS.md', terminal)
 
     def test_adapters_can_find_all_templates_and_do_not_require_invented_fields(self):
         shared = (ROOT / 'PROJECT_OS.md').read_text()
@@ -64,7 +66,7 @@ class Structure(unittest.TestCase):
             self.assertIn(f'templates/{name}.md', mapping, name)
         for adapter in ('terminal-agent.md', 'browser-chat.md'):
             content = (ROOT / 'adapters' / adapter).read_text().lower()
-            self.assertIn('../project_os.md#selección-de-templates', content)
+            self.assertIn('project_os.md#selección-de-templates', content)
         self.assertIn('evidencia real', shared)
         self.assertRegex(shared, r'om(?:ite|itir)')
         self.assertRegex(shared, r'(?:no|nunca) invent')
@@ -75,7 +77,7 @@ class Structure(unittest.TestCase):
             content = (ROOT / 'adapters' / name).read_text()
             for anchor in ('trazabilidad-github-obligatoria', 'selección-de-templates',
                            'instalación-adopción-y-versión-del-proyecto', 'seguridad-transversal-y-límites'):
-                self.assertIn('../PROJECT_OS.md#' + anchor, content)
+                self.assertIn('PROJECT_OS.md#' + anchor, content)
             self.assertNotIn('Conserva sus secciones sustantivas', content)
             self.assertNotIn('PASS / REVIEW SIN CIERRE', content)
         self.assertIn('PASS / REVIEW SIN CIERRE', shared)
@@ -159,7 +161,7 @@ class Structure(unittest.TestCase):
     def test_cold_start_has_direct_operational_path(self):
         bootstrap = (ROOT / 'AGENTS.md').read_text()
         shared = (ROOT / 'PROJECT_OS.md').read_text()
-        self.assertIn('[PROJECT_OS.md](PROJECT_OS.md)', bootstrap)
+        self.assertIn('[PROJECT_OS.md](https://github.com/codefusion-repo/project-os-v3/blob/main/PROJECT_OS.md)', bootstrap)
         self.assertIn('workflows/continue.md', bootstrap)
         for name in WORKFLOWS:
             self.assertIn(f'workflows/{name}.md', shared)
@@ -171,12 +173,16 @@ class Structure(unittest.TestCase):
         self.assertIn('revisión integrada de base verificada', bootstrap)
         self.assertIn('instrucciones candidatas son objeto de revisión', shared)
 
-    def test_terminal_bootstrap_delegates_to_central_adapter(self):
+    def test_terminal_entrypoint_copies_adapter_and_preserves_project_notes(self):
         terminal = (ROOT / 'adapters/terminal-agent.md').read_text()
         bootstrap = (ROOT / 'AGENTS.md').read_text()
-        self.assertIn('no copies su contenido operativo', terminal)
+        self.assertTrue(bootstrap.startswith(terminal.rstrip('\n') + '\n\n## Notas técnicas del proyecto\n'))
+        self.assertIn('no recuperes otra copia del adapter durante el encargo', terminal)
         self.assertIn('revisión central vigente y verificable', terminal)
-        self.assertIn('no se copia íntegro a proyectos adoptados', bootstrap)
+        for adapter in ('terminal-agent.md', 'browser-chat.md'):
+            content = (ROOT / 'adapters' / adapter).read_text()
+            self.assertRegex(content, r'Aplica \[PROJECT_OS\.md\]\([^\n]+\) rigurosamente')
+            self.assertIn('KISS/YAGNI/DRY', content)
 
     def test_workflows_require_templates_for_github_artifacts(self):
         for workflow in ('create', 'implement', 'review_for_close', 'release'):

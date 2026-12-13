@@ -585,7 +585,7 @@ def save_workspace(directory, checkouts, name=None):
     return save_config(directory, data, expected=existing)
 
 
-BOOTSTRAP = """# Project OS
+LEGACY_BOOTSTRAP = """# Project OS
 
 Referencia canónica: codefusion-repo/project-os-v3.
 Lee PROJECT_OS.md y adapters/terminal-agent.md de la instalación central vigente y verificable.
@@ -602,8 +602,9 @@ def adopt_checkout(root, central, revision, *, preview=False):
     if private_tracked(root / ".project-os"):
         raise ProjectError("Hay configuración privada versionada. Requiere una corrección separada.")
     verify_canonical(central, revision)
-    for document in ("PROJECT_OS.md", "adapters/terminal-agent.md"):
-        git_document(central, revision, document)
+    git_document(central, revision, "PROJECT_OS.md", isolated=True)
+    adapter = git_document(central, revision, "adapters/terminal-agent.md", isolated=True).rstrip("\n") + "\n"
+    notes = "\n## Notas técnicas del proyecto\n\n"
     changes = []
     for name in ("AGENTS.md", ".gitignore"):
         target = root / name
@@ -619,11 +620,15 @@ def adopt_checkout(root, central, revision, *, preview=False):
                 original, mode = stream.read(), stat.S_IMODE(info.st_mode)
         content = (original or b"").decode("utf-8")
         if name == "AGENTS.md":
-            if "codefusion-repo/project-os-v3" in content and "PROJECT_OS.md" in content:
+            if content == adapter or content.startswith(adapter + notes):
                 continue
-            if "Project-OS-Version" in content or "Project OS v2" in content:
+            if content.startswith(LEGACY_BOOTSTRAP):
+                content = content[len(LEGACY_BOOTSTRAP):].lstrip("\n")
+            if ("codefusion-repo/project-os-v3" in content and "PROJECT_OS.md" in content
+                    or "Project-OS-Version" in content or "Project OS v2" in content
+                    or content.startswith("# Adapter: agente de terminal")):
                 raise ProjectError("Usa el encargo de adopción para reconciliar instrucciones anteriores.")
-            updated = BOOTSTRAP + ("\n" + content if content else "")
+            updated = adapter + (notes + content if content else "")
         else:
             if "/.project-os/" in content.splitlines()[-1:]:
                 continue

@@ -1193,12 +1193,25 @@ class LocalProjects(unittest.TestCase):
             root = Path(directory)
             repo = self.git_repo(root, "first")
             instructions = repo / "AGENTS.md"
-            instructions.write_text("# Technical rules\nUse the existing test command.\n")
-            with patch.object(local, "verify_canonical"), patch.object(local, "git_document"):
+            technical = "# Technical rules\nUse the existing test command.\n"
+            instructions.write_text(technical)
+            adapter = (ROOT / "adapters/terminal-agent.md").read_text()
+            expected = adapter.rstrip("\n") + "\n\n## Notas técnicas del proyecto\n\n" + technical
+            with (patch.object(local, "verify_canonical"),
+                  patch.object(local, "git_document", side_effect=lambda root, revision, path, **kwargs: (root / path).read_text())):
+                self.assertEqual(local.adopt_checkout(repo, ROOT, "f" * 40, preview=True), ["AGENTS.md", ".gitignore"])
+                self.assertEqual(instructions.read_text(), technical)
                 self.assertEqual(local.adopt_checkout(repo, ROOT, "f" * 40), ["AGENTS.md", ".gitignore"])
+                self.assertEqual(instructions.read_text(), expected)
                 self.assertEqual(local.adopt_checkout(repo, ROOT, "f" * 40), [])
-            self.assertIn("Use the existing test command.", instructions.read_text())
-            self.assertIn("adapters/terminal-agent.md", instructions.read_text())
+                instructions.write_text(local.LEGACY_BOOTSTRAP + "\n" + technical)
+                self.assertEqual(local.adopt_checkout(repo, ROOT, "f" * 40), ["AGENTS.md"])
+                self.assertEqual(instructions.read_text(), expected)
+                ambiguous = "# Adapter: agente de terminal\n\nReglas mezcladas.\n"
+                instructions.write_text(ambiguous)
+                with self.assertRaises(local.ProjectError):
+                    local.adopt_checkout(repo, ROOT, "f" * 40)
+                self.assertEqual(instructions.read_text(), ambiguous)
             self.assertEqual(local.git(repo, "check-ignore", ".project-os/config.json").returncode, 0)
 
 def local_admin_fixture(home):
