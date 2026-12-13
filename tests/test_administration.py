@@ -119,6 +119,7 @@ class Providers(unittest.TestCase):
             if name == "Infisical":
                 ui.menu = Mock(return_value="browser")
             with (self.subTest(name=name), patch.object(setup, "prepare_native_gh", return_value=True),
+                  patch.object(setup, "prepare_codex", return_value=True),
                   patch.object(setup, "github_https_ready", return_value=True)):
                 setup.native_setup(name, provider, ui, root=ROOT, which=lambda _: "/usr/bin/tool",
                     run=lambda args: (0, json.dumps({"sessions": [{"principalType": "user",
