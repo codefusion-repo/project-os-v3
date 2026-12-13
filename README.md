@@ -12,10 +12,13 @@ Necesitas Windows con virtualización y soporte WSL2, Internet por HTTPS y Power
 
 ### Registrar el comando una vez
 
-1. Abre [main en el repositorio oficial](https://github.com/codefusion-repo/project-os-v3/tree/main) por HTTPS. Abre el último commit de **main**, copia su SHA completo (40 caracteres) y elige **Browse files**. Abre `luchtar-install.ps1` en esa revisión.
-2. Elige **Raw**. Comprueba que la dirección sea `https://raw.githubusercontent.com/codefusion-repo/project-os-v3/SHA/luchtar-install.ps1` con ese SHA exacto. Guarda ese único archivo con su nombre original en una carpeta privada nueva. Ábrelo como texto, revisa el contenido frente al archivo de GitHub y déjalo sin editar. Si dudas del origen o hay diferencias, no lo ejecutes.
-3. Abre PowerShell en esa carpeta y ejecuta `.\luchtar-install.ps1`. Comprueba el SHA mostrado y acepta con **s** el registro en tu PATH de usuario. El script coteja sus bytes con main y comprueba conflictos de nombre.
-4. Antes del primer uso en tu consola habitual, `Get-Command luchtar -All` debe mostrar únicamente `%LOCALAPPDATA%\Luchtar\luchtar.ps1`. Si todavía no aparece, vuelve a iniciar sesión en Windows. Ante otra resolución, detente.
+Descarga el [instalador oficial](https://raw.githubusercontent.com/codefusion-repo/project-os-v3/main/luchtar-install.ps1) y guárdalo como `luchtar-install.ps1` en una carpeta privada nueva. Abre PowerShell en esa carpeta.
+
+```powershell
+.\luchtar-install.ps1
+```
+
+Acepta el registro. El instalador coteja sus bytes con main y comprueba conflictos de nombre antes de registrar el comando. Si otra consola todavía no lo encuentra, vuelve a iniciar sesión en Windows.
 
 ### Instalar y volver a abrir
 
@@ -27,7 +30,8 @@ luchtar
 
 - **Primer inicio.** Si falta WSL, acepta su habilitación. Para crear la distribución se requiere WSL 2.4.10 o posterior. Pulsa Intro para crear o usar **Luchtar**, o escribe el nombre exacto de una Ubuntu 24.04 LTS dedicada y de confianza en WSL2. Se recordará la selección.
 - **Preparación.** Guarda el trabajo de todas las distribuciones antes de aceptar cambios globales de recursos o red. Revisa el destino y autoriza la preparación administrativa. Si se exige reiniciar, hazlo y repite `luchtar`. Luchtar prepara systemd, Git y Python, desactiva el montaje automático y la integración con Windows y utiliza una cuenta operativa sin privilegios (`projectos` en un alta nueva). Si Ubuntu pide crear otra cuenta, cancela y revisa el alta.
-- **Al abrir la TUI**, usa **Entorno y diagnóstico** para consultar el sistema, la seguridad y las herramientas. En **Actualización** consulta e instala revisiones verificadas de Luchtar. Si falta evidencia de la versión, conserva la instalación y espera a que se confirme.
+- **Al abrir la TUI**, usa **Entorno y diagnóstico** para consultar el sistema, la seguridad y las herramientas. En **Actualización** consulta e instala revisiones verificadas de Luchtar. Si falta evidencia de la versión, conserva la instalación.
+- **Si ya preparaste Local Bridge**, la actualización utiliza su coordinador y requiere la sesión de GitHub CLI de sistema, acceso local habilitado y permiso de mantenimiento remoto. Revisa los Jobs antes de continuar. Solo si aceptas ambos alcances, usa **Integraciones → Local Bridge → Reconectar** y **Opciones avanzadas → Habilitar mantenimiento remoto del kit**, vuelve a **Actualización** y confirma la revisión propuesta. Si no quieres conceder esos permisos, conserva la instalación; no son necesarios para usar la TUI sin Bridge.
 
 ### Configurar herramientas
 
@@ -69,7 +73,7 @@ Elige **Reconectar** solo si aceptas dar a esa identidad acceso a un terminal co
 
 ### 4. Autorizar el complemento y probarlo
 
-1. En [Plugins de ChatGPT](https://chatgpt.com/plugins) pulsa **+ → Add custom MCP server**. Ponle un nombre, selecciona **Connection → Tunnel** y el túnel asociado. Elige **OAuth** con **CIMD**. Si se pide emisor, introduce el dominio AuthKit. Revisa la advertencia, acepta si corresponde y pulsa **Create as a plugin**. Instálalo en el workspace autorizado e completa el inicio de sesión y el consentimiento de WorkOS con el usuario dedicado.
+1. En [Plugins de ChatGPT](https://chatgpt.com/plugins) pulsa **+ → Add custom MCP server**. Ponle un nombre, selecciona **Connection → Tunnel** y el túnel asociado. Elige **OAuth** con **CIMD**. Si se pide emisor, introduce el dominio AuthKit. Revisa la advertencia, acepta si corresponde y pulsa **Create as a plugin**. Instálalo en el workspace autorizado y completa el inicio de sesión y el consentimiento de WorkOS con el usuario dedicado.
 2. Selecciónalo con `@` en una conversación. Pide consultar `health` y confirma la revisión y el estado. En Local Bridge pulsa **Actualizar estado** y comprueba la conexión de esa sesión. Pide `methodology_context` con el workflow, skills y templates pertinentes. Antes de modificar nada verifica `complete=true` y el SHA aplicable. Si el estado es limitado, resuelve el diagnóstico antes de enviar trabajo.
 3. Prueba un Job sin efectos externos. En un alta nueva puedes pedir lo siguiente, ajustando primero la carpeta si tu usuario es otro.
 

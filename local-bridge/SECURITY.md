@@ -4,7 +4,7 @@ El terminal remoto comparte la identidad y autoridad del usuario operativo. Un p
 
 ## Consola de administración
 
-La [adquisición inicial](../README.md#registrar-el-comando-una-vez) confía en GitHub por HTTPS, la revisión seleccionada en main y un equipo de confianza. La URL Raw con SHA fija el objeto antes de ejecutarlo. El cotejo posterior con la API detecta desfases. Ninguno aporta una firma independiente. Protege también perfiles, módulos, PATH y la carpeta de descarga.
+La [adquisición inicial](../README.md#registrar-el-comando-una-vez) confía en la URL oficial de GitHub por HTTPS, main y un equipo de confianza. El script descargado se ejecuta bajo esa confianza y coteja sus bytes con main antes del registro. Este cotejo no es una firma independiente ni una verificación previa a la ejecución. No uses archivos de otras fuentes. Protege también perfiles, módulos, PATH y la carpeta de descarga.
 
 El registro conserva el tipo y las variables del PATH, añade la carpeta al final y rechaza archivos distintos o enlazados. No edita perfiles. Un alias, función o ejecutable puede interceptar el nombre antes de que el script compruebe la [precedencia](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_command_precedence). [RemoteSigned](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_execution_policies) puede bloquear el archivo de Internet. Se rechazan Restricted, AllSigned y Bypass. Para renovar, identifica y aparta exclusivamente la copia registrada antes de repetir la adquisición. Para retirar, quita solo su entrada del PATH y conserva archivos ajenos. `distribution.txt` guarda la selección sin cambiar el destino global de WSL.
 
