@@ -29,6 +29,11 @@ class InfrastructureSetup(unittest.TestCase):
         self.enterContext(patch.object(Path, "home", return_value=self.home))
         self.ui = Mock()
         self.ui.confirm.return_value = True
+        self.sdk = setup.build_toolchains()
+        self.enterContext(patch.object(setup, "build_toolchains", return_value=self.sdk))
+        self.enterContext(patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}))
+        self.release = {"version": "2.70.1", "url": "https://fixture.invalid/cli.whl", "digest": "a" * 64}
+        self.enterContext(patch.object(setup, "candidate", return_value=self.release))
 
     def test_aws_v1_offers_v2_only_in_free_managed_destination(self):
         native = self.home / "bin"
@@ -80,7 +85,7 @@ class InfrastructureSetup(unittest.TestCase):
                   patch.dict(os.environ, {"LUCHTAR_CONSOLE": "1"}),
                   patch.object(setup, "ubuntu", return_value=True),
                   patch.object(shutil, "which", side_effect=lambda tool: None if tool in missing else tool),
-                  patch.object(setup, "execute") as launch, patch.object(setup, "download") as download):
+                  patch.object(setup, "execute") as launch, patch.object(self.sdk, "metadata") as download):
                 self.ui.confirm.side_effect = [True, False, True, True]
                 self.assertIsNone(setup.install_cloud("aws", "AWS CLI v2", self.ui))
                 with self.assertRaises(SystemExit) as exit:
@@ -96,11 +101,11 @@ class InfrastructureSetup(unittest.TestCase):
                 self.assertTrue(sentinel.exists())
                 download.assert_not_called()
         with (patch.object(shutil, "which", side_effect=lambda tool: "/usr/bin/" + tool),
-              patch.object(setup, "download", side_effect=OSError("fixture")) as download):
+              patch.object(self.sdk, "metadata", side_effect=OSError("fixture")) as download):
             self.assertFalse(setup.install_cloud("aws", "AWS CLI v2", self.ui))
             self.assertIn("Descarga del instalador AWS", str(self.ui.show.call_args))
             download.assert_called_once()
-            self.assertFalse(target.exists())
+            self.assertTrue(sentinel.exists())
 
     def test_aws_tui_reuses_compatible_cli_and_offers_install_for_v1_or_retry(self):
         admin = tui.Administration(selector, setup, ui=self.ui)
@@ -139,10 +144,14 @@ from test_infrastructure_setup import CLOUD_NAMES, setup
 def pause(*args, **kwargs):
     print("started", flush=True)
     time.sleep(60)
-with (patch.object(setup, "download", side_effect=pause),
+sdk = Mock()
+sdk.metadata.return_value = b"fixture"
+sdk.download.side_effect = pause if sys.argv[1] == "gcloud" else None
+with (patch.object(setup, "build_toolchains", return_value=sdk),
       patch.object(setup.subprocess, "run", side_effect=pause),
       patch.object(setup, "prepare_aws_install", return_value=True)):
-    setup.install_cloud(sys.argv[1], CLOUD_NAMES[sys.argv[1]], Mock())
+    setup.install_cloud(sys.argv[1], CLOUD_NAMES[sys.argv[1]], Mock(),
+                        release={"version":"2.70.1", "url":"fixture.whl", "digest":"a"*64})
 """
                 with subprocess.Popen([sys.executable, "-B", "-c", script, key], cwd=ROOT,
                                       env={**os.environ, "HOME": str(self.home), "PYTHONPATH": "tests"},
@@ -161,50 +170,42 @@ with (patch.object(setup, "download", side_effect=pause),
                 else:
                     self.assertTrue((target / setup.INSTALL_MARKER).is_file())
 
-                def fake_download(url, location):
-                    self.assertTrue(url.startswith(("https://awscli.amazonaws.com/", "https://dl.google.com/")))
-                    location.write_bytes(b"cloud-archive-fixture")
+                def write_cli(path, value):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("#!/bin/sh\necho '" + value + "'\n")
+                    path.chmod(0o700)
 
+                def fake_extract(archive, folder, zipped):
+                    write_cli(folder / "google-cloud-sdk/bin/gcloud", "Google Cloud SDK 2.70.1")
+
+                native_run = subprocess.run
                 def fake_run(command, **kwargs):
-                    executable = Path(command[0])
                     self.assertNotIn("sudo", command)
+                    self.assertNotIn("AWS_CLI_INSTALL_SKIP_SIGNATURE_VERIFICATION", kwargs["env"])
+                    self.assertNotEqual(kwargs["env"]["HOME"], str(self.home))
                     if command[-1] == "--version":
-                        self.assertEqual(executable, target / "bin" / tool if key != "gcloud"
-                                         else executable.parents[2] / "google-cloud-sdk/bin/gcloud")
-                        if key == "aws":
-                            self.assertTrue(executable.is_symlink())
-                            return result(output=executable.read_text())
-                        return result(output="Google Cloud SDK 594.0.1" if key == "gcloud" else "fixture version")
-                    if key == "oci" and command[1:3] == ["-m", "venv"]:
-                        (target / "bin").mkdir()
+                        return native_run(command, **kwargs)
+                    if key == "oci" and "venv" in command:
                         for name in ("python", "python3", "pip"):
-                            binary = target / "bin" / name
-                            binary.write_text("#!/bin/sh\nexit 99\n")
-                            binary.chmod(0o700)
-                    elif key == "gcloud":
-                        self.assertEqual(command[:2], ["tar", "-xzf"])
-                        (Path(command[-1]) / "google-cloud-sdk").mkdir()
+                            write_cli(target / "bin" / name, "fixture")
                     elif key == "aws":
                         self.assertEqual(kwargs["env"]["XDG_BIN_HOME"], str(target / "bin"))
+                        self.assertEqual(command[-2:], ["--version", "2.70.1"])
                         binary = target / "aws-cli/v2/current/aws"
-                        binary.parent.mkdir(parents=True)
-                        binary.write_text("aws-cli/2.0.0")
+                        write_cli(binary, "aws-cli/2.70.1")
                         (target / "bin").mkdir()
                         (target / "bin/aws").symlink_to(binary)
                     else:
-                        self.assertEqual(command[-2:], ["install", "oci-cli==3.97.1"])
-                        binary = target / "bin/oci"
-                        binary.write_text(f"#!{target / 'bin/python'}\n")
-                        binary.chmod(0o700)
+                        self.assertEqual(command[-2], "https://pypi.org/simple")
+                        self.assertEqual(Path(command[-1]).name, "cli.whl")
+                        write_cli(target / "bin/oci", "2.70.1")
                     return result()
 
-                digest = setup.hashlib.sha256(b"cloud-archive-fixture").hexdigest()
-                with patch.object(setup, "download", side_effect=fake_download), \
-                        patch.object(setup.subprocess, "run", side_effect=fake_run), \
-                        patch.object(setup, "prepare_aws_install", return_value=True), \
-                        patch.object(setup.platform, "machine", return_value="x86_64"), \
-                        patch.dict(setup.GCLOUD_ARCHIVE, x86_64=("x86_64", digest)), \
-                        patch.object(setup.hashlib, "file_digest", create=True, side_effect=AttributeError):
+                with (patch.object(self.sdk, "metadata", return_value=b"fixture"),
+                      patch.object(self.sdk, "download"), patch.object(self.sdk, "extract", side_effect=fake_extract),
+                      patch.object(setup.subprocess, "run", side_effect=fake_run),
+                      patch.object(setup, "prepare_aws_install", return_value=True),
+                      patch.dict(os.environ, {"AWS_CLI_INSTALL_SKIP_SIGNATURE_VERIFICATION": "true"})):
                     self.assertTrue(setup.install_cloud(key, CLOUD_NAMES[key], self.ui))
                     self.assertFalse(setup.install_cloud(key, CLOUD_NAMES[key], self.ui))
                 self.assertTrue(target.is_dir())
@@ -236,12 +237,12 @@ with (patch.object(setup, "download", side_effect=pause),
         self.assertEqual((external / "owner-data").read_text(), "keep")
         for key in ("oci", "gcloud"):
             with self.subTest(key=key):
-                with patch.object(setup, "download", side_effect=OSError), \
+                with patch.object(self.sdk, "download", side_effect=OSError), \
                         patch.object(setup.subprocess, "run", side_effect=OSError):
                     self.assertFalse(setup.install_cloud(key, CLOUD_NAMES[key], self.ui))
                 self.assertFalse((setup.provider_directory() / key).exists())
         self.ui.confirm.return_value = False
-        with patch.object(setup, "download") as download:
+        with patch.object(self.sdk, "download") as download:
             self.assertIsNone(setup.install_cloud("oci", "OCI CLI", self.ui))
             download.assert_not_called()
 
@@ -249,23 +250,19 @@ with (patch.object(setup, "download", side_effect=pause),
     def test_gcloud_install_rejects_architecture_digest_and_wrong_version_before_publication(self):
         name = "Google Cloud CLI"
         target = setup.provider_directory() / "gcloud"
-        content = b"fixture archive"
-        with (patch.object(setup.platform, "machine", return_value="riscv64"),
-              patch.object(setup, "download") as download):
-            self.assertFalse(setup.install_cloud("gcloud", name, self.ui))
-            self.assertIn("Arquitectura", str(self.ui.show.call_args))
-            download.assert_not_called()
-        with (patch.object(setup.platform, "machine", return_value="x86_64"),
-              patch.object(setup, "download", side_effect=lambda _, path: path.write_bytes(content)),
-              patch.object(setup.subprocess, "run") as execute):
+        import io
+        with patch.object(setup.platform, "machine", return_value="riscv64"), self.assertRaises(setup.VersionError):
+            setup.official_release(setup.NATIVE[name])
+        def extract(archive, folder, zipped):
+            (folder / "google-cloud-sdk").mkdir(parents=True)
+        with (patch.object(self.sdk, "opened", return_value=io.BytesIO(b"bad")),
+              patch.object(self.sdk, "extract", side_effect=extract) as unpack):
             self.assertFalse(setup.install_cloud("gcloud", name, self.ui))
             self.assertIn("SHA-256", str(self.ui.show.call_args))
-            execute.assert_not_called()
-            digest = setup.hashlib.sha256(content).hexdigest()
-            with patch.dict(setup.GCLOUD_ARCHIVE, x86_64=("x86_64", digest)):
-                execute.side_effect = [result(), result(output="Google Cloud SDK 1.0.0")]
+            unpack.assert_not_called()
+            with patch.object(self.sdk, "download"), patch.object(setup, "binary_version", return_value="1.0.0"):
                 self.assertFalse(setup.install_cloud("gcloud", name, self.ui))
-                self.assertIn("versión fijada", str(self.ui.show.call_args))
+                self.assertIn("versión oficial", str(self.ui.show.call_args))
         self.assertFalse(target.exists())
 
     def test_aws_existing_keys_verify_before_replacing_only_default_keys(self):

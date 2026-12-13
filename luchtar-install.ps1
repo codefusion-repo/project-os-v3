@@ -411,7 +411,7 @@ function Start-Luchtar($Name, $Selection) {
 
 # Neither the terminal nor its input queue can accept this dialog. Only a
 # fresh mouse click on the Windows desktop can authorize a specific proposal.
-function Confirm-Packages($Name, $Packages) {
+function Confirm-Packages($Name, $Packages, $Version) {
     Add-Type -AssemblyName System.Windows.Forms
     $form = [Windows.Forms.Form]@{
         Text = 'Luchtar - Ubuntu'; StartPosition = 'CenterScreen'; TopMost = $true
@@ -419,12 +419,15 @@ function Confirm-Packages($Name, $Packages) {
         Width = 480; Height = 205
     }
     try {
+        $effect = if ($Packages -eq 'refresh') { 'Actualizar solo los indices APT' }
+        elseif ($Version) { "$Packages = $Version (APT, con dependencias, sin actualizar indices)" }
+        else { "Actualizar indices e instalar con APT los paquetes que falten y sus dependencias: $Packages" }
         $label = [Windows.Forms.Label]@{
             Left = 18; Top = 16; Width = 430; Height = 85; UseMnemonic = $false
-            Text = "Ubuntu ($Name)`r`n`r`nActualizar indices e instalar con APT los paquetes que falten y sus dependencias: $Packages"
+            Text = "Ubuntu ($Name)`r`n`r`n$effect"
         }
         $cancel = [Windows.Forms.Button]@{Text='Cancelar'; Left=205; Top=110; Width=110; DialogResult='Cancel'}
-        $approve = [Windows.Forms.Button]@{Text='Instalar'; Left=325; Top=110; Width=110; TabStop=$false}
+        $approve = [Windows.Forms.Button]@{Text='Confirmar'; Left=325; Top=110; Width=110; TabStop=$false}
         $approve.Add_MouseClick({
             param($button, $eventArgs)
             if ($eventArgs.Button -eq [Windows.Forms.MouseButtons]::Left) { $button.FindForm().DialogResult = 'OK' }
@@ -437,7 +440,8 @@ function Confirm-Packages($Name, $Packages) {
 }
 
 function Start-IsolatedWsl($Name, $Packages) {
-    # Only fixed arguments from this script. Never pass a TUI-provided string.
+    # Fixed actions/packages and, for versioned APT, the validated candidate read
+    # by Windows from system metadata. Never pass a TUI-provided string.
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $script:Wsl
     $info.UseShellExecute = $false
@@ -454,7 +458,9 @@ function Start-IsolatedWsl($Name, $Packages) {
 
 function Open-Luchtar([string]$Name, $Selection, $Saved) {
     Assert-Name $Name
-    $requests = @{41='git'; 42='gh'; 43='adb'; 44='unzip'; 45='gpg'; 46='unzip gpg'}
+    $requests = @{41='git'; 42='gh'; 43='adb'; 44='unzip'; 45='gpg'; 46='unzip gpg';
+                  50='refresh'; 51='upgrade git'; 52='upgrade gh'; 53='upgrade adb'; 54='refresh';
+                  61='install git'; 62='install gh'; 63='install adb'}
     $session = Start-IsolatedWsl $Name
     try {
         if ($session.StandardOutput.BaseStream.ReadByte() -ne 46) { throw 'Revisa la instalacion de Ubuntu y su sesion.' }
@@ -467,12 +473,29 @@ function Open-Luchtar([string]$Name, $Selection, $Saved) {
             if (!$requests.ContainsKey($code)) { throw 'No se pudo abrir Luchtar. Revisa la instalacion y usa luchtar -Reparar si corresponde.' }
             if ($session.HasExited) { break }
             $packages = $requests[$code]
-            $menu = if ($code -eq 41 -and $menu -eq 'repair') { 'repair' } elseif ($code -le 42) { 'Git y GitHub' } elseif ($code -eq 43) { 'ADB' } else { 'AWS CLI v2' }
-            if (!(Confirm-Packages $Name $packages)) {
+            $menu = if ($code -eq 41 -and $menu -eq 'repair') { 'repair' } elseif ($code -in 41,42,50,51,52,61,62) { 'Git y GitHub' } elseif ($code -in 43,53,54,63) { 'ADB' } else { 'AWS CLI v2' }
+            $version = $null
+            if ($code -in 51,52,53,61,62,63) {
+                try {
+                    # Read only from the selected distro, using fixed system binaries
+                    # and no inherited APT configuration or user-supplied strings.
+                    $package = ($packages -split ' ')[1]
+                    $policy = Get-WslText @('--distribution',$Name,'--cd','/','--exec',
+                        '/usr/bin/env','-i','LC_ALL=C','/usr/bin/apt-cache','policy',$package)
+                    $matches = [regex]::Matches($policy, '(?m)^  Candidate: ([0-9][a-zA-Z0-9.+:~-]{0,255})\r?$')
+                    if ($matches.Count -ne 1) { throw 'Candidata APT no confirmada.' }
+                    $version = $matches[0].Groups[1].Value
+                } catch {
+                    Write-Warning 'Candidata APT no confirmada. Actualiza los indices y vuelve a consultar.'
+                    continue
+                }
+            }
+            if (!(Confirm-Packages $Name $packages $version)) {
                 if ($code -eq 41) { throw 'Git es necesario para abrir Luchtar.' }
                 continue
             }
             if ($session.HasExited) { break }
+            if ($version) { $packages += ' ' + $version }
             $apt = Start-IsolatedWsl $Name $packages
             try {
                 $apt.StandardInput.Close()

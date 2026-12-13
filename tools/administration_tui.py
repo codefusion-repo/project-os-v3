@@ -1,7 +1,7 @@
 """Administration menus for the Project OS installation."""
 import asyncio
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import json
 import os
@@ -439,7 +439,7 @@ class Administration:
         if not os.path.lexists(self.instance):
             return True
         status = self.status()
-        if status.get("unavailable"):
+        if status.get("unavailable") or status.get("jobs_unverified") or status.get("mutation_reason"):
             return False
         if status.get("prepared") is False:
             return True
@@ -447,6 +447,41 @@ class Administration:
         return (service.get("active") == "inactive" and service.get("pending_job") is False
                 and status.get("active_jobs") == 0 and status.get("unconfirmed_process_trees") == 0
                 and status.get("maintenance_state") in ("idle", "SUCCEEDED", "BLOCKED", "FAILED", "ROLLED_BACK"))
+
+    def lifecycle_lock(self, replacing):
+        # Same per-user lock as project_os_bridge.lifecycle.exclusive_lifecycle.
+        if replacing and os.path.lexists(self.instance):
+            return self.providers.private_lock(Path(f"/run/user/{os.getuid()}/project-os-bridge-lifecycle.lock"))
+        return nullcontext()
+
+    def versions(self, name, provider):
+        title = "Versiones · " + name
+        try:
+            try:
+                previous, release, state, details = self.providers.provider_versions(provider, self.ui)
+            except self.providers.VersionError as exc:
+                previous, release, state, details = None, None, str(exc), []
+            info = [state_row("Instalada", previous or ("Ausente" if state == "Instalar" else "Sin confirmar")),
+                    state_row("Candidata", release["version"] if release else "No disponible"),
+                    "Actualización disponible" if state == "Actualizar" else state, *details]
+            options = []
+            if state in ("Actualizar", "Instalar"):
+                options.append(("apply", state + " — Preparar solo la herramienta, sin autenticar"))
+            if "apt" in provider and os.environ.get("LUCHTAR_CONSOLE") == "1":
+                options.append(("refresh", "Actualizar índices APT — Solicitar desde Windows"))
+            choice = self.ui.menu(title, options + [("back", "Volver")], descriptions=info)
+            if choice == "refresh" and self.ui.confirm(title, ["Windows pedirá confirmar la actualización de índices."]):
+                raise SystemExit(54 if name == "ADB" else 50)
+            if choice == "apply" and release and state in ("Actualizar", "Instalar"):
+                with self.lifecycle_lock(previous):
+                    ok = self.providers.apply_version(name, provider, self.ui, release, previous,
+                                                      self.toolchains_quiescent)
+                self.ui.show(title, [("Versión efectiva verificada · " + release["version"]) if ok else
+                                     "Operación pendiente. Comprueba la versión antes de reintentar."])
+        except (KeyboardInterrupt, EOFError):
+            self.ui.show(title, ["Operación cancelada. Comprueba el estado."])
+        except self.providers.INSTALL_ERRORS as exc:
+            self.providers.install_error(self.ui, title, exc)
 
     def toolchains(self):
         module = self.providers.build_toolchains()
@@ -478,7 +513,8 @@ class Administration:
             else:
                 info.append("Instalaciones preexistentes se reutilizan; no se sobrescriben ni eliminan.")
             options = [("configure", "Configurar — Instalar o reutilizar herramientas"),
-                       ("verify", "Verificar — Consultar versiones y componentes")]
+                       ("verify", "Verificar — Consultar versiones y componentes"),
+                       ("versions", "Consultar versión oficial — Sin instalar")]
             if receipt:
                 options.extend([("update", "Actualizar — Consultar release oficial y preparar reemplazo"),
                                 ("remove", "Desinstalar — Retirar únicamente el SDK administrado")])
@@ -487,7 +523,23 @@ class Administration:
             action = self.ui.menu(name, options + [("back", "Volver")], descriptions=info)
             if action in (None, "back"):
                 return
-            module.manage(self.providers, key, action, self.ui, quiescent=self.toolchains_quiescent)
+            if action == "versions":
+                try:
+                    version = module.release(key)[0]
+                    lines = [*info, "Candidata · " + version]
+                    if receipt:
+                        installed, candidate = map(module.release_order, (receipt["version"], version))
+                        lines.append("Actualización disponible" if installed < candidate else
+                                     "Actualizado" if installed == candidate else "Instalada superior")
+                    self.ui.show(name, lines)
+                except (*self.providers.INSTALL_ERRORS, module.ET.ParseError) as exc:
+                    self.ui.show(name, ["Consulta no disponible · " + module.error_detail(exc)])
+                continue
+            try:
+                with self.lifecycle_lock(receipt and action != "verify"):
+                    module.manage(self.providers, key, action, self.ui, quiescent=self.toolchains_quiescent)
+            except OSError as exc:
+                self.providers.install_error(self.ui, name, exc)
 
     def netlify_pat(self):
         provider = self.providers.NATIVE["Netlify"]
@@ -553,11 +605,20 @@ class Administration:
                     info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
                 options += [("verify", "Verificar — Consultar estado y sesión"),
                             ("disconnect", "Desconectar — Retirar sesión local")]
+            options.append(("versions", "Consultar versiones — " + provider["tool"] + " · Instalar o actualizar"))
+            if github:
+                options.append(("git-versions", "Consultar versiones — git · Instalar o actualizar"))
             info.extend(self.providers.PROVIDER_GUIDANCE[name])
             choice = self.ui.menu(name, options + [("back", "Volver")], descriptions=info)
             if choice in (None, "back"):
                 return
             last_verification = None
+            if choice in ("versions", "git-versions"):
+                if choice == "git-versions":
+                    self.versions("Git", self.providers.NATIVE["Git"])
+                else:
+                    self.versions(native_name, provider)
+                continue
             try:
                 with self.native_cwd(name) as cwd:
                     if choice in ("configure", "repair"):
@@ -716,11 +777,14 @@ class Administration:
                 info.append("Mantenimiento: " + maintenance + " · consulta Job Monitor.")
             if status.get("unconfirmed_process_trees"):
                 info.append("Limpieza de procesos pendiente · revisa Job Monitor y la unidad de usuario.")
+            options.append(("versions", "Consultar versiones — tunnel-client · Instalar o actualizar"))
             info.extend(self.providers.PROVIDER_GUIDANCE["Local Bridge"])
             choice = self.ui.menu("Local Bridge", options + [("refresh", "Actualizar estado"), ("back", "Volver")], descriptions=info)
             if choice in (None, "back"):
                 return
-            if choice == "configure":
+            if choice == "versions":
+                self.versions("tunnel-client", self.providers.TUNNEL)
+            elif choice == "configure":
                 if prepared:
                     self.ui.show("Local Bridge", [
                         "La instancia HTTPS y el túnel ya están configurados.",

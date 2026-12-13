@@ -204,6 +204,36 @@ def apt(packages):
             "--no-upgrade", "-y", *packages, detached=True)
 
 
+def apt_candidate(package):
+    output = command("/usr/bin/apt-cache", "policy", package, capture=True).stdout
+    versions = re.findall(r"(?m)^  Candidate: ([0-9][a-zA-Z0-9.+:~-]*)$", output)
+    require(len(versions) == 1, "No se confirmó la candidata APT.")
+    return versions[0]
+
+
+def change_provider(package, version, user, *, upgrade):
+    def installed():
+        return command("/usr/bin/dpkg-query", "-W", "-f=${Version}", package, capture=True).stdout
+
+    # The candidate is selected by Windows from system APT metadata and shown
+    # in the native confirmation. Never refresh indexes in this transaction.
+    require(apt_candidate(package) == version, "Cambió la candidata. Consulta la nueva versión y confirma otra vez.")
+    if upgrade:
+        command("/usr/bin/dpkg", "--compare-versions", installed(), "lt", version, detached=True)
+        # Recheck after Windows consent. Query the user manager only as the operator.
+        uid = str(user.pw_uid)
+        service = command("/usr/bin/setpriv", "--reuid", uid, "--regid", str(user.pw_gid), "--init-groups",
+                          "--no-new-privs", "/usr/bin/env", "-i", "XDG_RUNTIME_DIR=/run/user/" + uid,
+                          "/usr/bin/systemctl", "--user", "show", "project-os-bridge.service",
+                          "--property=ActiveState", "--value", capture=True)
+        require(service.stdout.strip() == "inactive", "Detén Local Bridge antes de actualizar.")
+    else:
+        require(not os.access("/usr/bin/" + package, os.X_OK), "El paquete ya está disponible. Consulta otra vez.")
+    command("/usr/bin/apt-get", "install", "--no-install-recommends", "--no-remove",
+            "--only-upgrade" if upgrade else "--no-upgrade", "-y", package + "=" + version, detached=True)
+    require(installed() == version, "No se confirmó la versión instalada.")
+
+
 def base_missing():
     return tuple(p for p in BASE if command("/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status}", p,
                                            capture=True, check=False).stdout != "installed")
@@ -376,7 +406,10 @@ def provision(source, sha, atomic_file, expected):
 def dispatch(name, action, args):
     user = account(name)
     if action == "apt":
-        require(os.getuid() == os.geteuid() == 0 and tuple(args) in PACKAGES
+        versioned = (len(args) == 3 and args[0] in ("install", "upgrade")
+                     and args[1] in ("git", "gh", "adb")
+                     and re.fullmatch(r"[0-9][a-zA-Z0-9.+:~-]{0,255}", args[2]))
+        require(os.getuid() == os.geteuid() == 0 and (tuple(args) in PACKAGES or versioned or args == ["refresh"])
                 and not os.isatty(0), "Solicitud de paquetes inválida.")
         os.chdir("/")
         os.environ.clear()
@@ -384,7 +417,15 @@ def dispatch(name, action, args):
         os.umask(0o022)
         operational(user)
         effective(CONF.stat().st_mtime, [])
-        apt(tuple(p for p in args if not os.access("/usr/bin/" + p, os.X_OK)))
+        if args == ["refresh"]:
+            command("/usr/bin/apt-get", "update", "--error-on=any", detached=True)
+            return
+        if versioned:
+            action, package, version = args
+            change_provider(package, version, user, upgrade=action == "upgrade")
+            args = [package]
+        else:
+            apt(tuple(p for p in args if not os.access("/usr/bin/" + p, os.X_OK)))
         require(all(os.access("/usr/bin/" + p, os.X_OK) for p in args),
                 "No se confirmó la instalación de los paquetes.")
         return

@@ -129,15 +129,13 @@ class Providers(unittest.TestCase):
                 self.assertIn("Autenticación verificada", str(ui.shown))
                 self.assertNotIn("sensitive vendor output", str(ui.shown))
 
-    def test_web_cli_catalog_and_native_node_minimum(self):
-        expected = {"Cloudflare": ("wrangler", "wrangler@4.171.0", (22, 12, 0)),
-                    "Netlify": ("netlify", "netlify-cli@27.23.0", (22, 13, 0)),
-                    "Firebase": ("firebase", "firebase-tools@15.38.1", 20)}
-        for name, (tool, package, minimum) in expected.items():
+    def test_web_cli_catalog_resolves_requirements_from_registry(self):
+        for name, tool, package in (("Cloudflare", "wrangler", "wrangler"),
+                                    ("Netlify", "netlify", "netlify-cli"),
+                                    ("Firebase", "firebase", "firebase-tools")):
             provider = setup.NATIVE[name]
             with self.subTest(name=name):
-                self.assertEqual((provider["tool"], provider["package"], provider["node_min"]),
-                                 (tool, package, minimum))
+                self.assertEqual((provider["tool"], provider["package"]), (tool, package))
                 self.assertEqual(setup.native_detect(provider, which=lambda _: None), "Ausente")
                 if name == "Cloudflare":
                     self.assertFalse({"login", "logout", "verify"} & provider.keys())
@@ -148,12 +146,6 @@ class Providers(unittest.TestCase):
                     }[name])
                     self.assertFalse(setup.native_verify(name, provider, RecordingUI(), root=ROOT,
                                                          run=lambda _: (1, "private output")))
-        for name, version in (("Cloudflare", "v22.11.0"), ("Netlify", "v22.12.0"), ("Firebase", "v18.20.0")):
-            with self.subTest(name=name), patch.object(setup, "install_release", return_value=False) as install:
-                self.assertFalse(setup.install_npm_provider(setup.NATIVE[name], RecordingUI(),
-                    lambda args: (0, version), Mock(side_effect=AssertionError("No package install")),
-                    lambda _: "/fixture/bin"))
-                install.assert_called_once()
         for tool, override in (("netlify", "NETLIFY_AUTH_TOKEN"), ("firebase", "FIREBASE_TOKEN"),
                                ("codex", "CODEX_API_KEY"), ("supabase", "SUPABASE_ACCESS_TOKEN"),
                                ("vercel", "VERCEL_TOKEN")):
@@ -614,49 +606,27 @@ class Providers(unittest.TestCase):
     def test_clean_selected_npm_provider_uses_private_prefix_and_verified_node(self):
         with tempfile.TemporaryDirectory() as path, patch.object(Path, "home", return_value=Path(path)):
             ui = RecordingUI()
-            installed = {"node": False, "codex": False}
-            commands = []
-
-            def which(tool):
-                return "/fixture/bin/" + tool if installed.get(tool if tool != "npm" else "node") else None
-
+            provider = setup.NATIVE["Codex"]
             def run(args):
-                if args == ["node", "--version"]:
-                    return 0, "v24.22.3"
                 if args == ["codex", "app-server", "--print-startup-config"]:
                     return 0, '{"configRequirements":{"requirements":null}}'
                 return 0, ""
 
-            def release(tool, _, launch):
-                self.assertEqual(tool, "node")
-                installed["node"] = True
-                return True
-
-            def launch(command):
-                commands.append(command)
-                self.assertTrue((setup.provider_directory() / "npm/bin").is_dir())
-                installed["codex"] = True
-                return 0
-
-            with (patch.object(setup, "install_release", side_effect=release) as install,
+            with (patch.object(setup, "install_npm_provider", return_value=True) as install,
                   patch.object(setup.platform, "release", return_value="microsoft-standard-WSL2"),
-                  patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "LUCHTAR_CONSOLE": "1"}, clear=True)):
-                provider = setup.NATIVE["Codex"]
+                  patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "LUCHTAR_CONSOLE": "1"}, clear=True),
+                  patch.object(setup, "native_detect", side_effect=["Ausente"] + ["Instalado"] * 6)):
                 self.assertTrue(setup.native_setup("Codex", provider, ui, root=ROOT,
-                                                 run=run, launch=launch, which=which))
+                                                 run=run, launch=Mock(), which=Mock()))
                 config = Path(path) / ".codex/config.toml"
                 self.assertEqual(config.read_text(), 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n')
                 self.assertEqual(config.stat().st_mode & 0o777, 0o600)
                 before = config.stat()
                 self.assertTrue(setup.native_setup("Codex", provider, ui, root=ROOT,
-                                                 run=run, launch=launch, which=which))
+                                                 run=run, launch=Mock(), which=Mock()))
                 self.assertEqual(config.stat().st_ino, before.st_ino)
                 self.assertEqual(config.stat().st_mtime_ns, before.st_mtime_ns)
                 install.assert_called_once()
-            self.assertEqual(commands, [["npm", "install", "--global", "--prefix",
-                str(setup.provider_directory() / "npm"), "--engine-strict",
-                "--registry", "https://registry.npmjs.org", setup.NATIVE["Codex"]["package"]]])
-            self.assertEqual(setup.provider_directory().stat().st_mode & 0o777, 0o700)
 
     def test_codex_configure_preserves_custom_home_options_and_policy(self):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -742,10 +712,9 @@ printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
                 self.assertEqual(shutil.which("project-os-drive"), str(client_bin / "project-os-drive"))
                 self.assertEqual(shutil.which("project-os-resend"), str(client_bin / "project-os-resend"))
                 self.assertEqual(os.get_exec_path()[-1], str(client_bin))
-                self.assertTrue(setup.install_npm_provider(setup.NATIVE["Codex"], RecordingUI(), setup.probe,
-                                                          lambda cmd: setup.probe(cmd)[0], shutil.which))
-                self.assertEqual(shutil.which("codex"), str(setup.provider_directory() / "npm/bin/codex"))
-                self.assertEqual(setup.probe(["codex", "--version"]), (0, "codex via native Node\n"))
+                with patch.object(setup, "node_compatible", return_value=True) as compatible:
+                    self.assertTrue(setup.prepare_node(RecordingUI(), ">=16", home, shutil.which))
+                    compatible.assert_called_once_with(str(node), str(npm), ">=16", home)
                 release.assert_not_called()
             self.assertEqual(manager.call_args.args[0][-1], "Environment")
 
@@ -762,116 +731,83 @@ printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
             installed.add(tool)
             return True
         launch = Mock(side_effect=AssertionError("No installation or login should be launched"))
-        with patch.object(setup, "install_release", side_effect=release) as installer:
+        with (patch.object(setup, "install_release", side_effect=release) as installer,
+              patch.object(setup, "candidate", return_value={"version": "100.0.0", "url": "fixture"})):
             self.assertIsNone(setup.native_setup("Vercel", setup.NATIVE["Vercel"], ui, root=ROOT,
                                                 run=run, launch=launch, which=which))
             self.assertTrue(setup.native_setup("Supabase", setup.NATIVE["Supabase"], ui, root=ROOT,
                                               run=run, launch=launch, which=which))
-        self.assertEqual([call.args[0] for call in installer.call_args_list], ["node", "supabase"])
+        self.assertEqual([call.args[0] for call in installer.call_args_list], ["supabase"])
         launch.assert_not_called()
 
     def test_node_provider_reuses_dynamic_toolchain_release_and_checks_version(self):
-        import hashlib
-        import io
-        import types
-
-        if os.geteuid() == 0:
-            self.skipTest("Provider install fixture requires an unprivileged user")
-        data = b"synthetic Node archive"
-        digest = hashlib.sha256(data).hexdigest()
-        with (tempfile.TemporaryDirectory() as path,
-              patch.object(Path, "home", return_value=Path(path)),
-              patch.object(setup.platform, "machine", return_value="x86_64"),
-              patch.object(setup, "ubuntu", return_value=True),
-              patch.dict(os.environ, {"PATH": "/usr/bin:/bin"})):
-            for version, observed in (("v24.100.1", "v24.100.0"), ("v24.101.0", "v24.101.0")):
+        sdk = setup.build_toolchains()
+        with (tempfile.TemporaryDirectory() as path, patch.object(Path, "home", return_value=Path(path)),
+              patch.object(setup, "build_toolchains", return_value=sdk), patch.dict(os.environ, {"PATH": "/bin"})):
+            root = setup.provider_directory()
+            root.mkdir(mode=0o700, parents=True)
+            stage = root / "stage"
+            stage.mkdir()
+            for version, observed in (("v24.100.1", "24.100.0"), ("v24.101.0", "24.101.0")):
                 name = "node-" + version + "-linux-x64"
                 url = f"https://nodejs.org/dist/{version}/{name}.tar.xz"
-                release = Mock(return_value=(version, url, digest, name))
-
-                def extract(args):
-                    binary = Path(args[args.index("-C") + 1]) / name / "bin/node"
+                def extract(archive, target, zipped):
+                    binary = target / name / "bin/node"
                     binary.parent.mkdir(parents=True)
-                    binary.write_text("#!/bin/sh\\n")
+                    binary.write_text("#!/bin/sh\necho v" + observed)
                     binary.chmod(0o700)
-                    return 0
+                with (patch.object(sdk, "release", return_value=(version, url, "a" * 64, name)) as release,
+                      patch.object(sdk, "download") as fetch, patch.object(sdk, "extract", side_effect=extract),
+                      patch.object(setup, "node_compatible", side_effect=[False, True])):
+                    if version == "v" + observed:
+                        self.assertTrue(setup.prepare_node(RecordingUI(), ">=16", stage, lambda _: None))
+                    else:
+                        with self.assertRaises(setup.VersionError):
+                            setup.prepare_node(RecordingUI(), ">=16", stage, lambda _: None)
+                release.assert_called_once_with("node")
+                self.assertEqual(fetch.call_args.args[:2], (url, "a" * 64))
+                self.assertEqual((root / "node").exists(), version == "v" + observed)
+            self.assertEqual(sdk.receipt(setup, "node"), {"tool": "node", "version": version,
+                                                          "sha256": "a" * 64, "url": url})
 
-                with (patch.object(setup, "build_toolchains", return_value=types.SimpleNamespace(release=release)),
-                      patch.object(setup.urllib.request, "urlopen", return_value=io.BytesIO(data)) as fetch):
-                    ok = setup.install_release("node", RecordingUI(), extract, run=lambda _: (0, observed))
-                release.assert_called_once_with("node", "x86_64")
-                self.assertEqual(fetch.call_args.args[0], url)
-                self.assertEqual(ok, version == observed)
-                dst = setup.provider_directory() / "node"
-                self.assertEqual(dst.exists(), ok)
-                if ok:
-                    receipt = json.loads((dst / ".project-os-toolchain.json").read_text())
-                    self.assertEqual(receipt, {"tool": "node", "version": version, "sha256": digest, "url": url})
-
-    def test_release_digest_failure_keeps_managed_paths_unpublished_and_retry_works(self):
+    def test_release_digest_failure_retry_reuse_and_tampering(self):
         import hashlib
-        import io
-
-        with tempfile.TemporaryDirectory() as path, patch.object(Path, "home", return_value=Path(path)):
-            ui = RecordingUI()
-            data = b"synthetic archive bytes"
-            digest = hashlib.sha256(data).hexdigest()
-            launch = Mock()
-
-            def extract(args):
-                self.assertEqual(args[0:2], ["tar", "-xf"])
-                binary = Path(args[args.index("-C") + 1]) / "supabase"
-                binary.write_text("#!/bin/sh\nexit 0\n")
-                binary.chmod(0o700)
-                return 0
-
-            with (patch.object(setup.platform, "machine", return_value="x86_64"),
-                  patch.object(setup, "ubuntu", return_value=True),
-                  patch.object(setup.os, "getuid", return_value=Path(path).stat().st_uid or 1),
-                  patch.dict(setup.RELEASES, {"supabase": {"x86_64": ("amd64", digest)}}),
-                  patch.object(setup.urllib.request, "urlopen", side_effect=[io.BytesIO(b"corrupt"), io.BytesIO(data)]) as url,
-                  patch.dict(os.environ, {"PATH": "/usr/bin:/bin"})):
-                if os.geteuid() == 0:
-                    # The real installer explicitly rejects root, including in test environments.
-                    self.skipTest("Provider install fixture requires an unprivileged user")
-                self.assertFalse(setup.install_release("supabase", ui, launch))
-                launch.assert_not_called()
-                self.assertFalse((setup.provider_directory() / "supabase").exists())
-                self.assertTrue(setup.install_release("supabase", ui, extract))
-                self.assertIn(str(setup.provider_directory() / "supabase"), os.environ["PATH"])
-                self.assertFalse(setup.install_release("supabase", ui, launch))
-                self.assertEqual(url.call_count, 2)
-
-    def test_tunnel_archive_digest_and_reuse(self):
-        import hashlib
-        import io
+        import tarfile
         import zipfile
-        if os.geteuid() == 0:
-            self.skipTest("Provider install fixture requires an unprivileged user")
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as bundle:
-            bundle.writestr("release/tunnel-client", b"synthetic executable")
-        payload = archive.getvalue()
-        digest = hashlib.sha256(payload).hexdigest()
-        ui = RecordingUI()
-        with (tempfile.TemporaryDirectory() as path,
-              patch.object(Path, "home", return_value=Path(path)),
-              patch.object(setup.platform, "machine", return_value="x86_64"),
-              patch.object(setup, "ubuntu", return_value=True),
-              patch.dict(setup.RELEASES, {"tunnel-client": {"x86_64": ("amd64", digest)}}),
-              patch.object(setup.urllib.request, "urlopen", side_effect=[io.BytesIO(b"corrupt"), io.BytesIO(payload)]) as url,
-              patch.dict(os.environ, {"PATH": "/usr/bin:/bin"})):
-            run = lambda _: (0, setup.TUNNEL_VERSION)
-            launch = Mock(side_effect=AssertionError("No external extraction"))
-            self.assertIsNone(setup.ensure_tunnel(ui, run=run, launch=launch))
-            binary = setup.ensure_tunnel(ui, run=run, launch=launch)
-            self.assertIsNotNone(binary)
-            self.assertEqual(binary.read_bytes(), b"synthetic executable")
-            self.assertEqual(setup.ensure_tunnel(ui, run=run, launch=launch), binary)
-            self.assertEqual(url.call_count, 2)
-            binary.write_bytes(b"changed")
-            self.assertIsNone(setup.installed_tunnel(run=run))
-            launch.assert_not_called()
+
+        for key in ("supabase", "tunnel-client"):
+            archive = io.BytesIO()
+            binary = b"#!/bin/sh\necho 2.20.1\n"
+            if key == "tunnel-client":
+                with zipfile.ZipFile(archive, "w") as bundle:
+                    bundle.writestr("release/tunnel-client", binary)
+            else:
+                with tarfile.open(fileobj=archive, mode="w:gz") as bundle:
+                    info = tarfile.TarInfo(key)
+                    info.size = len(binary)
+                    bundle.addfile(info, io.BytesIO(binary))
+            payload = archive.getvalue()
+            sdk = setup.build_toolchains()
+            release = dict(version="2.20.1", url="fixture", digest=hashlib.sha256(payload).hexdigest())
+            ui = RecordingUI()
+            with (self.subTest(key=key), tempfile.TemporaryDirectory() as path,
+                  patch.object(Path, "home", return_value=Path(path)), patch.object(setup, "ubuntu", return_value=True),
+                  patch.object(setup, "build_toolchains", return_value=sdk),
+                  patch.object(setup, "candidate", return_value=release),
+                  patch.object(sdk, "opened", side_effect=[io.BytesIO(b"corrupt"), io.BytesIO(payload)]) as fetch,
+                  patch.dict(os.environ, {"PATH": "/usr/bin:/bin"})):
+                self.assertFalse(setup.install_release(key, ui))
+                self.assertFalse((setup.provider_directory() / key).exists())
+                self.assertTrue(setup.install_release(key, ui), ui.shown)
+                target = setup.provider_directory() / key / key
+                if key == "tunnel-client":
+                    self.assertEqual(setup.ensure_tunnel(ui), target)
+                    target.write_bytes(b"changed")
+                    self.assertIsNone(setup.installed_tunnel())
+                else:
+                    self.assertEqual(shutil.which(key), str(target))
+                    self.assertFalse(setup.install_release(key, ui))
+                self.assertEqual(fetch.call_count, 2)
 
     def test_github_https_login_compatible_and_no_ssh_provider(self):
         self.assertNotIn("Git SSH", setup.NATIVE)
@@ -1338,7 +1274,8 @@ class CleanInstallRegressions(unittest.TestCase):
                 self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
                 directory.rmdir()
                 other = home / "other"
-                other.mkdir(mode=0o755)
+                other.mkdir()
+                other.chmod(0o755)  # Fixture mode independent of the operator's umask.
                 directory.symlink_to(other, target_is_directory=True)
                 self.assertFalse(setup.prepare_native_gh(RecordingUI()))
                 self.assertEqual(other.stat().st_mode & 0o777, 0o755)
@@ -1414,7 +1351,7 @@ class CleanInstallRegressions(unittest.TestCase):
             admin.native("Codex")
         self.assertEqual([call.kwargs["edit"] for call in configure.call_args_list], [False, True])
         self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
-                         ["Configurar", "Reconectar", "Verificar", "Desconectar", "Volver"])
+                         ["Configurar", "Reconectar", "Verificar", "Desconectar", "Consultar versiones", "Volver"])
         verify.assert_called_once()
         disconnect.assert_called_once()
 
@@ -1526,7 +1463,7 @@ class ContextualBridgeMenu(unittest.TestCase):
         with patch.object(admin, "status", return_value=self.state()):
             admin.bridge()
         self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
-                         ["Configurar", "Verificar", "Reconectar", "Desconectar", "Opciones avanzadas", "Actualizar estado", "Volver"])
+                         ["Configurar", "Verificar", "Reconectar", "Desconectar", "Opciones avanzadas", "Consultar versiones", "Actualizar estado", "Volver"])
 
     def test_bridge_configure_retries_initial_journal_with_partial_runtime(self):
         admin, ui = self.admin(["configure", "back"])
@@ -1731,7 +1668,7 @@ class ContextualBridgeMenu(unittest.TestCase):
                 patch.object(admin, "action", return_value=True) as action:
             admin.bridge()
         self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
-                         ["Verificar", "Desconectar", "Actualizar estado", "Volver"])
+                         ["Verificar", "Desconectar", "Consultar versiones", "Actualizar estado", "Volver"])
         action.assert_called_once_with("service", "stop")
 
     def test_reconnect_calls_the_single_serialized_native_action(self):
@@ -1824,7 +1761,7 @@ class ContextualBridgeMenu(unittest.TestCase):
         with patch.object(admin, "status", return_value={}), \
                 patch.object(admin, "prepare_bridge") as prepare:
             admin.bridge()
-        self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]], ["Configurar", "Verificar", "Actualizar estado", "Volver"])
+        self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]], ["Configurar", "Verificar", "Consultar versiones", "Actualizar estado", "Volver"])
         prepare.assert_called_once()
 
 
@@ -1973,7 +1910,7 @@ class ProviderGuidanceAndCleanup(unittest.TestCase):
             admin.native("Infisical")
         configure.assert_not_called()
         self.assertEqual([key for key, _ in ui.menu.call_args.args[1]],
-                         ["configure", "repair", "verify", "disconnect", "back"])
+                         ["configure", "repair", "verify", "disconnect", "versions", "back"])
         self.assertTrue(set(setup.PROVIDER_GUIDANCE["Infisical"]).issubset(ui.menu.call_args.kwargs["descriptions"]))
 
     def test_clear_only_visible_terminal_and_never_redirected_output(self):
@@ -2070,11 +2007,11 @@ class ToolchainNavigation(unittest.TestCase):
         ui.menu.return_value = "back"
         with patch.object(module, "receipt", return_value=None), patch.object(module, "legacy_node", return_value=False), patch.object(module, "manage") as manage:
             admin.toolchain(module, "node")
-        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["configure", "verify", "back"])
+        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["configure", "verify", "versions", "back"])
         manage.assert_not_called()
         with patch.object(module, "receipt", return_value={"version": "v24.23.0"}):
             admin.toolchain(module, "node")
-        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["configure", "verify", "update", "remove", "back"])
+        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["configure", "verify", "versions", "update", "remove", "back"])
 
     def test_quiescence_requires_confirmed_stop_and_zero_jobs(self):
         admin = tui.Administration(selector, setup, ui=Mock())

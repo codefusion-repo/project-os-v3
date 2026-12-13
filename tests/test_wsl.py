@@ -438,7 +438,9 @@ class Console(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 wsl.dispatch("worker", "apt", ["gh"])
             tty.return_value = False
-            for args in ([], ["gh", "git"], ["gh;sh"], ["--help"]):
+            for args in ([], ["gh", "git"], ["gh;sh"], ["--help"], ["upgrade", "gh"],
+                         ["upgrade", "gh", "2;sh"], ["install", "unzip", "2.0"],
+                         ["upgrade", "git", "--allow-downgrades"]):
                 with self.assertRaises(SystemExit):
                     wsl.dispatch("worker", "apt", args)
             run.assert_not_called()
@@ -460,6 +462,38 @@ class Console(unittest.TestCase):
             wsl.dispatch("worker", "apt", ["unzip", "gpg"])
             self.assertEqual(run.call_count, 2)
 
+    def test_versioned_apt_rejects_candidate_change_before_mutation(self):
+        user = SimpleNamespace(pw_uid=1000, pw_gid=1000)
+        with (patch.object(wsl, "apt_candidate", return_value="2:2.1-1"),
+              patch.object(wsl, "command") as command):
+            for upgrade in (True, False):
+                with self.assertRaisesRegex(SystemExit, "Cambió la candidata"):
+                    wsl.change_provider("gh", "2:2.0-1", user, upgrade=upgrade)
+            command.assert_not_called()
+
+    def test_versioned_apt_uses_consented_version_without_refresh(self):
+        user = SimpleNamespace(pw_uid=1000, pw_gid=1000)
+        version = "2:2.1-1"
+        with (patch.object(wsl, "apt_candidate", return_value=version),
+              patch.object(wsl.os, "access", return_value=False),
+              patch.object(wsl, "command", return_value=SimpleNamespace(stdout=version)) as command):
+            wsl.change_provider("gh", version, user, upgrade=False)
+            self.assertEqual(command.call_args_list[0].args,
+                ("/usr/bin/apt-get", "install", "--no-install-recommends", "--no-remove",
+                 "--no-upgrade", "-y", "gh=" + version))
+            self.assertEqual(command.call_args_list[1].args,
+                ("/usr/bin/dpkg-query", "-W", "-f=${Version}", "gh"))
+            command.reset_mock()
+            command.side_effect = [
+                SimpleNamespace(stdout="2:2.0-1"), SimpleNamespace(stdout=""),
+                SimpleNamespace(stdout="inactive"), SimpleNamespace(stdout=""),
+                SimpleNamespace(stdout=version)]
+            wsl.change_provider("gh", version, user, upgrade=True)
+            self.assertEqual(command.call_args_list[3].args,
+                ("/usr/bin/apt-get", "install", "--no-install-recommends", "--no-remove",
+                 "--only-upgrade", "-y", "gh=" + version))
+            self.assertFalse(any("update" in call.args for call in command.call_args_list))
+
     def test_existing_sdk_git_repair_and_refusal_without_administration(self):
         ui = Mock()
         with (patch.object(setup, "ubuntu", return_value=True), patch.dict(os.environ, {"LUCHTAR_CONSOLE": ""}),
@@ -479,6 +513,11 @@ class Console(unittest.TestCase):
                     with self.assertRaises(SystemExit) as result:
                         setup.install_apt_packages(package, (package,), ui)
                     self.assertEqual(result.exception.code, code)
+                    for upgrade in (False, True):
+                        with self.assertRaises(SystemExit) as result:
+                            setup.install_apt_packages(package, (package,), ui,
+                                                       version="2.1-1", upgrade=upgrade)
+                        self.assertEqual(result.exception.code, code + (10 if upgrade else 20))
 
     def test_provisioned_operator_does_not_offer_a_second_human_menu(self):
         ui = Mock()

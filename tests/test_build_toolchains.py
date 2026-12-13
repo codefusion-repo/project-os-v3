@@ -39,7 +39,17 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(sdk, "metadata", return_value=json.dumps(
                 {"version": "9.9.3", "final": True, "checksum": "e" * 64}).encode()):
             self.assertEqual(sdk.release("gradle", "x86_64")[2], "e" * 64)
-        self.assertEqual(sdk.release("android", "x86_64")[2], sdk.ANDROID_SHA)
+        filename = "commandlinetools-linux-777_latest.zip"
+        xml = f"""<repository><remotePackage path="cmdline-tools;latest"><channelRef ref="channel-0"/>
+            <archives><archive><host-os>linux</host-os><complete><url>{filename}</url>
+            <checksum type="sha1">{"1"*40}</checksum></complete></archive></archives></remotePackage></repository>"""
+        page = f"<tr><td>{filename}</td><td>{'a'*64}</td></tr>"
+        with patch.object(sdk, "metadata", side_effect=[xml.encode(), page.encode()]):
+            self.assertEqual(sdk.release("android", "x86_64")[:3],
+                             ("777", "https://dl.google.com/android/repository/" + filename, "a" * 64))
+        with patch.object(sdk, "metadata", side_effect=[xml.encode(), page.replace("777", "778").encode()]):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                sdk.release("android", "x86_64")
         with self.assertRaises(ValueError):
             sdk.release("android", "aarch64")
 
@@ -265,6 +275,8 @@ class ReleaseReceiptTests(unittest.TestCase):
                         binary.parent.mkdir(parents=True, exist_ok=True)
                         binary.write_text("#!/bin/sh\n")
                         binary.chmod(0o700)
+                    if tool == "android":
+                        (target / folder / "source.properties").write_text("Pkg.Revision=22.0")
                 with patch.object(sdk, "download"), patch.object(sdk, "extract", side_effect=extracted), \
                         patch.object(sdk, "version_probe", return_value=(0, observed_version, "")):
                     source = sdk.staged_source(setup, Mock(), tool, stage, release_version, url, "a" * 64, folder)

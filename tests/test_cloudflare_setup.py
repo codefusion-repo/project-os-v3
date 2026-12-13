@@ -65,7 +65,10 @@ class CloudflareSetup(unittest.TestCase):
                 self.assertNotIn("CLOUDFLARE_API_TOKEN", options["env"])
                 self.assertEqual(options["env"]["HOME"], str(options["cwd"]))
                 self.assertNotEqual(options["cwd"], self.home)
-                return subprocess.CompletedProcess(args, 0, "4.171.0\n")
+                return subprocess.CompletedProcess(args, 0, "4.222.0\n")
+            if args[-1] == "--help":
+                self.assertNotIn("CLOUDFLARE_API_TOKEN", options["env"])
+                return subprocess.CompletedProcess(args, 0, "--env-file --config --bundle --autoconfig")
             self.assertNotIn(TOKEN, " ".join(args))
             self.assertIn("--no-bundle", args)
             self.assertIn("--no-autoconfig", args)
@@ -80,7 +83,7 @@ class CloudflareSetup(unittest.TestCase):
               patch.object(setup, "read_cloudflare_token", return_value=(TOKEN, None))):
             self.assertEqual(setup.cloudflare_command(["deploy", f"--config={self.config}", "--no-bundle"]), 0)
             self.assertEqual(os.environ["PATH"], str(self.home))
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_count, 3)
         for call in run.call_args_list:
             self.assertEqual(call.args[0][0], str(self.wrangler))
             self.assertNotIn(str(self.home), call.kwargs["env"]["PATH"].split(os.pathsep))
@@ -125,15 +128,17 @@ class CloudflareSetup(unittest.TestCase):
     def test_publication_requires_reviewed_version_and_rechecks_config(self):
         args = ["versions", "upload", "--no-bundle", f"--config={self.config}"]
 
-        def change_config(*_, **__):
+        def change_config(args, **__):
+            if args[-1] == "--help":
+                return subprocess.CompletedProcess([], 0, "--env-file --config --bundle --autoconfig")
             self.config.write_text('{"main":"changed.js"}')
             return subprocess.CompletedProcess([], 0, "4.171.0")
 
         with (patch.object(setup, "read_cloudflare_token", return_value=(TOKEN, None)) as token,
               patch.object(setup.subprocess, "run", return_value=subprocess.CompletedProcess(
-                  [], 0, "4.170.0")) as run):
+                  [], 0, "5.0.0")) as run):
             self.assertEqual(setup.cloudflare_command(args), 1)
             token.assert_not_called()
             run.side_effect = change_config
             self.assertEqual(setup.cloudflare_command(args), 1)
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_count, 3)
