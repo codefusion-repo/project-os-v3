@@ -27,7 +27,9 @@ En PowerShell ejecuta **`luchtar`**.
 
 En **Integraciones → Configurar**, acepta la preparación si falta alguna herramienta. Si hacen falta paquetes de Ubuntu, revisa el destino y los paquetes en la ventana de Windows y haz clic en **Instalar** o **Cancelar**. Volverás automáticamente a la integración. Elige **Configurar** para continuar o reintentar. Si falta Git, se ofrece repararlo antes de abrir el menú. Nunca escribas una contraseña de administración en la TUI. Comprueba los Jobs antes de salir.
 
-Usa **Actualización** en la TUI. Si se interrumpió el alta, vuelve a ejecutar `luchtar`. Para [recuperar una UI dañada](local-bridge/WSL-VALIDATION.md#mantenimiento-y-recuperación) usa `luchtar -Reparar` en una consola de confianza. El instalador interno sigue acreditando main, CI y receipt.
+En **Integraciones → Codex → Configurar**, autoriza la ejecución autónoma solo en el WSL dedicado. La CLI podrá actuar sin pedir aprobación con todo el acceso del usuario operativo. La TUI ofrece añadir los valores predeterminados a `config.toml` antes del login opcional. [Configuración y comprobación por Job](local-bridge/WSL-VALIDATION.md#configuración-y-recuperación-de-sesiones-nativas)
+
+Usa **Actualización** en la TUI. Si se interrumpe el alta o una actualización, repite `luchtar`. Una actualización ya publicada se confirma localmente. Si no se puede acreditar el intento pendiente, puedes autorizar la restauración de la versión anterior. Toda publicación nueva exige main protegido, SHA exacto, CI de push y receipt vigente. Para [reparar el entorno de la UI instalada](local-bridge/WSL-VALIDATION.md#mantenimiento-y-recuperación) usa `luchtar -Reparar`.
 
 La única distribución privada queda en `~/.local/share/luchtar` del usuario operativo. [Instalación opcional de Bridge](local-bridge/README.md#instalación-limpia) · [Confianza y recuperación](local-bridge/WSL-VALIDATION.md#mantenimiento-y-recuperación)
 
