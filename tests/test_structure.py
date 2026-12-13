@@ -18,7 +18,7 @@ class Structure(unittest.TestCase):
                      'tools/select.py', 'tests/test_select.py', 'tests/test_structure.py',
                      '.github/workflows/selector-ci.yml']:
             self.assertTrue((ROOT / path).is_file(), path)
-        self.assertEqual({p.name for p in (ROOT / 'docs').iterdir()}, {'PRODUCT.md'})
+        self.assertEqual({p.name for p in (ROOT / 'docs').iterdir()}, {'PRODUCT.md', 'luchtar.svg'})
         self.assertEqual({p.stem for p in (ROOT / 'workflows').glob('*.md')}, WORKFLOWS)
         self.assertEqual({p.parent.name for p in (ROOT / 'skills').glob('*/SKILL.md')}, SKILLS)
         self.assertEqual({p.stem for p in (ROOT / 'templates').glob('*.md')}, TEMPLATES)
@@ -122,7 +122,7 @@ class Structure(unittest.TestCase):
     def test_delegated_publication_and_private_recovery_are_in_shared_contract(self):
         shared = (ROOT / "PROJECT_OS.md").read_text()
         self.assertIn("ejecutor responsable de una tarea delegada publica directamente", shared)
-        self.assertIn("Browser comprueba las referencias y revisa la ejecución independientemente", shared)
+        self.assertIn("El orquestador comprueba las referencias y revisa la ejecución independientemente", shared)
         self.assertIn("conserva el informe técnico completo privadamente", shared)
         for path in ("adapters/terminal-agent.md", "adapters/browser-chat.md", "workflows/implement.md"):
             self.assertIn("#trazabilidad-github-obligatoria", (ROOT / path).read_text())
@@ -189,7 +189,7 @@ class Structure(unittest.TestCase):
             if '.git' in path.parts or '.project-os' in path.parts:
                 continue
             content = re.sub(r'```.*?```', '', path.read_text(), flags=re.S)
-            for target in re.findall(r'(?<!!)\[[^\]]+\]\(([^\s)]+)(?:\s+[^)]*)?\)', content):
+            for target in re.findall(r'\[[^\]]+\]\(([^\s)]+)(?:\s+[^)]*)?\)', content):
                 parsed = urlsplit(target)
                 if parsed.scheme:
                     continue

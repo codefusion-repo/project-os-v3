@@ -1,4 +1,4 @@
-# Contribuir a Project OS v3
+# Contribuir a Luchtar
 
 Gracias por contribuir. Lee [AGENTS.md](AGENTS.md), [PROJECT_OS.md](PROJECT_OS.md) y [código de conducta](CODE_OF_CONDUCT.md). La metodología define el trabajo verificable; no concede permisos sobre sistemas ni cuentas.
 
@@ -10,11 +10,11 @@ Clona o bifurca el repositorio público, trabaja desde una revisión integrada y
 git clone https://github.com/codefusion-repo/project-os-v3.git
 cd project-os-v3
 python3 -m venv .venv
-.venv/bin/python -m pip install prompt_toolkit==3.0.53
+.venv/bin/python -m pip install --only-binary=:all: --require-hashes -r tools/requirements-ui.lock
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-El entorno de pruebas anterior no es una instalación operativa del launcher. Usa un entorno de desarrollo separado de la instalación central. Para el Bridge sigue [su contrato e instalación](local-bridge/README.md), [validación WSL](local-bridge/WSL-VALIDATION.md) y [CI existente](.github/workflows/selector-ci.yml). No ejecutes pruebas destructivas en una instalación activa. Los tests de Bridge en CI se ejecutan contra el wheel instalado.
+El entorno de pruebas anterior no es una instalación operativa de Luchtar. Usa un entorno de desarrollo separado de la instalación central. Para el Bridge sigue [el contrato MCP](local-bridge/README.md), [validación WSL](local-bridge/WSL-VALIDATION.md) y [CI existente](.github/workflows/selector-ci.yml). No ejecutes pruebas destructivas en una instalación activa. Los tests de Bridge en CI se ejecutan contra el wheel instalado.
 
 ## Propuestas y pull requests
 

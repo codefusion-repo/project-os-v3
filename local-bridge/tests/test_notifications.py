@@ -389,6 +389,9 @@ class NotificationTests(unittest.TestCase):
                 with self.subTest(state=state):
                     p=resend.email_body(kind,ident,state,self.now())
                     self.assertIn(resend.COLORS[state],p["html"])
+                    self.assertIn("LUCHTAR by CodeFusion",p["html"])
+                    self.assertTrue(p["subject"].startswith("Luchtar | "))
+                    self.assertTrue(p["text"].startswith("Luchtar — "))
                     self.assertIn(state,p["text"])
                     self.assertNotIn("None",p["text"])
 

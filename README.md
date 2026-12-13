@@ -1,59 +1,138 @@
-# Project OS v3
+# Luchtar by CodeFusion
 
-Proyecto open source mantenido por [CodeFusion](https://github.com/codefusion-repo). Código y documentación propios bajo [Apache License 2.0](LICENSE). La [política de marca](TRADEMARKS.md) distingue las distribuciones oficiales de las derivadas.
+**Tu entorno de ingeniería para trabajar con ChatGPT.** Luchtar prepara Ubuntu en WSL2, reúne tus herramientas nativas en una interfaz de terminal (TUI) y permite ejecutar tareas autorizadas desde ChatGPT mediante Local Bridge MCP. **Project OS** es la metodología de Luchtar para planificar, implementar, probar y revisar con evidencia.
 
-Metodología común y entorno de desarrollo para agentes. Browser puede trabajar remotamente mediante GitHub Connector o usar el terminal general del Bridge en WSL. Codex CLI es opcional. La interfaz administrativa configura herramientas y observa Jobs.
+![Luchtar reúne cinco componentes independientes. Project OS aporta la metodología, Local Bridge conecta ChatGPT, la TUI administra el entorno, las herramientas nativas ejecutan el trabajo y la guía prepara WSL2.](docs/luchtar.svg)
 
-## Estado del proyecto
-
-La arquitectura de producción cuenta con [aceptación operativa C01–C10](https://github.com/codefusion-repo/project-os-v3/issues/117#issuecomment-7455433897). Los ciclos reales de preview, publicación y restauración de Vercel, Cloudflare, Netlify y Firebase Hosting cuentan con [aceptación operativa](https://github.com/codefusion-repo/project-os-v3/issues/80#issuecomment-7457008764). El desarrollo continúa en GitHub. El canal vigente es main protegido. Consulta el [contrato de producto](docs/PRODUCT.md). No se garantiza estabilidad de todas las integraciones ni soporte comercial. El entorno de producción utiliza WSL2 dedicado; no se requiere acceso a cuentas ni proyectos privados de CodeFusion.
+[Proyecto independiente de CodeFusion](https://luchtar.codefusion.cl/es/), sin afiliación a OpenAI. El acceso depende de tu plan, permisos y configuración. Puedes usar la TUI sin ChatGPT o trabajar en GitHub mediante GitHub Connector sin conectar tu equipo.
 
 ## Instalar y actualizar
 
+Necesitas Windows compatible con WSL2, virtualización habilitada, conexión a Internet y PowerShell de 64 bits (5.1 o 7). Luchtar prepara el entorno; no necesitas Git ni una Ubuntu previa.
+
 ### Registrar el comando una vez
 
-Desde Windows, guarda [luchtar-install.ps1 del main oficial](https://raw.githubusercontent.com/codefusion-repo/project-os-v3/main/luchtar-install.ps1) con ese nombre en una carpeta privada nueva. Comprueba la dirección, el [origen y la política de scripts](local-bridge/SECURITY.md#consola-de-administración) antes de ejecutarlo. Usa PowerShell 7 o Windows PowerShell 5.1 de 64 bits en esa carpeta. No necesitas Git ni Bridge.
+Abre PowerShell en una carpeta vacía y ejecuta:
 
-Ejecuta `.\luchtar-install.ps1` y acepta el registro. Se coteja el archivo con el SHA actual de main y se agrega la carpeta privada al PATH de tu usuario. En otra sesión, comprueba con `Get-Command luchtar -All` que solo aparece `%LOCALAPPDATA%\Luchtar\luchtar.ps1`. Si Windows aún conserva el PATH anterior, vuelve a iniciar sesión. Ante una colisión o bloqueo de política, detente y revisa el origen.
+```powershell
+curl.exe -fsSL -o luchtar-install.ps1 https://luchtar.codefusion.cl/luchtar-install.ps1; if ($LASTEXITCODE -eq 0) { .\luchtar-install.ps1 }
+```
+
+Confirma el registro del comando.
 
 ### Instalar y volver a abrir
 
-En PowerShell ejecuta **`luchtar`**.
+En PowerShell usa siempre el mismo comando.
 
-- Si falta WSL, acepta su habilitación en Windows. Si exige reiniciar, guarda tu trabajo y repite `luchtar` después.
-- La primera vez, pulsa Intro para crear o reutilizar **Luchtar**. Para usar otra Ubuntu 24.04 LTS WSL2 dedicada y de confianza, escribe su nombre exacto. También puedes elegirla con `luchtar "Mi Ubuntu"`. Se recuerda el destino tras validar la sesión. Si desaparece, revisa el nombre antes de elegir otro.
-- Revisa la [configuración global de WSL2](local-bridge/WSL-VALIDATION.md#aprovisionar-y-repetir) y autoriza los cambios necesarios. Guarda el trabajo antes de permitir que se termine el destino. Windows usa root durante la preparación. El alta nueva crea solo `projectos`, sin sudo. Si Ubuntu pide crear una cuenta interactiva, cancela y revisa la inicialización.
-- Tras instalar se abre la TUI. En adelante, `luchtar` abre la misma interfaz sin pedir una contraseña administrativa.
-
-En **Integraciones → Configurar**, acepta la preparación si falta alguna herramienta. Si hacen falta paquetes de Ubuntu, revisa el destino y los paquetes en la ventana de Windows y haz clic en **Confirmar** o **Cancelar**. Volverás automáticamente a la integración. Elige **Configurar** para continuar o reintentar. Si falta Git, se ofrece repararlo antes de abrir el menú. Nunca escribas una contraseña de administración en la TUI. Comprueba los Jobs antes de salir.
-
-En **Integraciones → Consultar versiones**, consulta la versión instalada y la candidata oficial. Instala o actualiza únicamente la herramienta seleccionada, con consentimiento, sin volver a autenticar por rutina. Las consultas no instalan; si falta integridad o compatibilidad, se conserva lo existente. Para APT, refresca índices por separado y confirma la candidata exacta en Windows. Detén Bridge y cierra operaciones locales antes de reemplazar herramientas. Consulta los [canales, integridad y recuperación](local-bridge/WSL-VALIDATION.md#versiones-de-proveedores).
-
-En **Integraciones → Codex → Configurar**, autoriza la ejecución autónoma solo en el WSL dedicado. La CLI podrá actuar sin pedir aprobación con todo el acceso del usuario operativo. La TUI ofrece añadir los valores predeterminados a `config.toml` antes del login opcional. [Configuración y comprobación por Job](local-bridge/WSL-VALIDATION.md#configuración-y-recuperación-de-sesiones-nativas)
-
-Usa **Actualización** en la TUI. Si se interrumpe el alta o una actualización, repite `luchtar`. Una actualización ya publicada se confirma localmente. Si no se puede acreditar el intento pendiente, puedes autorizar la restauración de la versión anterior. Toda publicación nueva exige main protegido, SHA exacto, CI de push y receipt vigente. Para [reparar el entorno de la UI instalada](local-bridge/WSL-VALIDATION.md#mantenimiento-y-recuperación) usa `luchtar -Reparar`.
-
-La única distribución privada queda en `~/.local/share/luchtar` del usuario operativo. [Instalación opcional de Bridge](local-bridge/README.md#instalación-limpia) · [Confianza y recuperación](local-bridge/WSL-VALIDATION.md#mantenimiento-y-recuperación)
-
-## Usar la metodología
-
-Lee [PROJECT_OS.md](PROJECT_OS.md) y [AGENTS.md](AGENTS.md). En repositorios adoptados conserva las reglas técnicas y referencia la instalación central vigente. Browser puede recuperar la metodología mediante `methodology_context` cuando Bridge está disponible. También puedes leer Markdown directamente o preparar un prompt privado con la CLI.
-
-```sh
-project-os-v3 --list
-project-os-v3 --repo owner/repo --workflow implement --locator 42
+```powershell
+luchtar
 ```
 
-La intención y la autorización de la superficie delimitan efectos. Para trabajo versionado conserva issue, rama, PR, revisión y evidencia según el workflow. Un prototipo local descartable puede trabajarse y entregarse sin repositorio.
+- **Primer inicio.** Si falta WSL, acepta su habilitación. Para crear la distribución se requiere WSL 2.4.10 o posterior. Pulsa Intro para crear o usar **Luchtar**, o escribe el nombre exacto de una Ubuntu 24.04 LTS dedicada y de confianza en WSL2. Se recordará la selección.
+- **Preparación.** Guarda el trabajo de todas las distribuciones antes de aceptar cambios globales de recursos o red. Revisa el destino y autoriza la preparación administrativa. Si se exige reiniciar, hazlo y repite `luchtar`. Luchtar prepara systemd, Git y Python, desactiva el montaje automático y la integración con Windows y utiliza una cuenta operativa sin privilegios (`projectos` en un alta nueva). Si Ubuntu pide crear otra cuenta, cancela y revisa el alta.
+- **En los siguientes inicios**, Luchtar te ofrece instalar una revisión nueva si puede verificarla. Puedes rechazarla. Sin conexión, evidencia o permiso de mantenimiento se abre la instalación sana. Tras una actualización correcta, vuelve a ejecutar `luchtar`. En la TUI puedes consultar **Entorno y diagnóstico** y buscar revisiones manualmente en **Actualización**.
+- **Con Local Bridge preparado**, el coordinador requiere una sesión de GitHub CLI de sistema (`gh`), acceso local habilitado y permiso de mantenimiento remoto. Revisa los Jobs antes de continuar. Solo si aceptas ambos alcances, usa **Integraciones → Local Bridge → Reconectar** y **Opciones avanzadas → Habilitar mantenimiento remoto del kit**. Puedes solicitar la actualización desde la TUI o desde Browser con autorización. Si la solicitud queda en curso, comprueba el resultado en **Job Monitor** antes de salir. Actualizar el entorno Ubuntu no renueva el [comando de Windows](local-bridge/SECURITY.md#consola-de-administración).
 
-## Desarrollo del kit
+### Configurar herramientas
 
-Usa la revisión central integrada, el workflow y las reglas del checkout. La aceptación operativa de producción se registra en GitHub. La configuración local y las credenciales permanecen privadas. [Producto](docs/PRODUCT.md) · [Contrato Bridge](local-bridge/README.md) · [Seguridad](local-bridge/SECURITY.md)
+En **Integraciones**, elige solo lo que necesites. Las acciones varían según la herramienta.
 
-## Comunidad y licencia
+- **Configurar** prepara la herramienta y reutiliza tu sesión cuando es posible.
+- **Reconectar** permite volver a autenticar la cuenta o restablecer el acceso.
+- **Consultar versiones** permite instalar o actualizar la herramienta.
+- **Verificar** consulta el estado de la herramienta o la sesión.
+- **Desconectar** retira la sesión o el acceso local.
 
-- [Contribuir](CONTRIBUTING.md) · [Código de conducta](CODE_OF_CONDUCT.md) · [Gobernanza](GOVERNANCE.md).
-- [Soporte](SUPPORT.md) · [Reporte privado de vulnerabilidades](SECURITY.md).
-- [Apache-2.0](LICENSE) · [Avisos](NOTICE) · [Componentes de terceros](THIRD_PARTY_NOTICES.md) · [Marca](TRADEMARKS.md).
+| Categoría | Integraciones |
+|---|---|
+| Desarrollo y versionado | Git y GitHub |
+| Agentes | Codex |
+| Conexión | Local Bridge |
+| Secretos | Infisical |
+| Backend | Supabase, Firebase |
+| Despliegue | Vercel, Cloudflare, Netlify |
+| Infraestructura | AWS CLI v2, OCI CLI, Google Cloud CLI |
+| Archivos y comunicación | Google Drive, Resend |
+| Móvil | ADB |
 
-El software puede utilizarse, modificarse y distribuirse comercialmente según Apache-2.0. El nombre y la identidad oficial no se licencian como marca mediante Apache-2.0. Los servicios de terceros tienen sus propios términos.
+En **Herramientas de compilación**, prepara las versiones de Node, Flutter, Java, Android y Gradle que requiera tu proyecto.
+
+Usa una cuenta dedicada y comprueba el destino y el permiso sobre cada recurso. Introduce credenciales solo en el flujo del proveedor o en el campo oculto indicado.
+
+- En **Git y GitHub**, autoriza GitHub CLI en el navegador. El autor de los commits se configura por separado.
+- En **Infisical**, usa Universal Auth para agentes y selecciona la sesión personal solo cuando corresponda.
+- **Codex** es una CLI opcional. Autoriza la configuración autónoma solo si aceptas que actúe sin confirmación con todo el acceso del usuario WSL, incluidas sus sesiones.
+
+Si se necesitan paquetes de Ubuntu, revisa el destino y los paquetes en el diálogo de Windows. Haz clic en **Confirmar** o **Cancelar**. Al volver a la integración, elige **Configurar** para continuar. Nunca escribas una contraseña administrativa en la TUI.
+
+## Conectar con ChatGPT
+
+Este paso es opcional. Necesitas ChatGPT web con permiso para añadir y usar servidores MCP personalizados, una organización de OpenAI Platform, un entorno WorkOS con AuthKit y Connect y salida HTTPS desde WSL. Comprueba las restricciones del workspace, incluido Lockdown, con su administrador. El propietario de la organización de Platform o su administrador de roles concede los permisos del túnel por separado.
+
+### 1. Crear el túnel
+
+1. En [Platform → Tunnels](https://platform.openai.com/settings/organization/tunnels), crea o elige un túnel dedicado y asócialo al workspace de ChatGPT. Para crear o editar necesitas **Tunnels Read + Manage**. Guarda su ID y la URL MCP exacta `https://api.openai.com/v1/mcp/ID_DEL_TUNEL`, sin barra final.
+2. En [API keys](https://platform.openai.com/settings/organization/api-keys) crea una clave de ejecución **Restricted** con **Tunnels Read + Use**. El titular y quien selecciona el túnel al crear el complemento necesitan ese permiso de uso. Reserva la clave para el campo oculto de la TUI. Nunca la envíes al chat.
+
+### 2. Preparar WorkOS
+
+1. En [WorkOS Dashboard](https://dashboard.workos.com/) crea o selecciona el entorno dedicado. Habilita el inicio de sesión alojado de AuthKit y copia su dominio, por ejemplo `https://ejemplo.authkit.app`, sin barra final. En **Users** crea o invita un usuario dedicado, comprueba que puede iniciar sesión y copia su ID `user_…`.
+2. En **Connect → Configuration** activa **Client ID Metadata Document (CIMD)**. Registra como **Resource Indicator** la URL MCP exacta del túnel. Si restringes clientes, permite `https://chatgpt.com/oauth/client.json`. ChatGPT publica ahí su redirección. Usa OAuth sin crear un callback manual ni un secreto estático. Bridge exige `openid` y admite `profile`, `email` y `offline_access`. No necesitas una clave administrativa de WorkOS.
+
+### 3. Preparar Local Bridge
+
+En la TUI abre **Integraciones → Local Bridge → Configurar**. Revisa el SHA y acepta instalar el runtime verificado si falta. Sigue el asistente de HTTPS local y autoriza la preparación del cliente oficial del túnel.
+
+| Campo | Qué introducir |
+|---|---|
+| Dominio AuthKit | El dominio HTTPS alojado de WorkOS |
+| URL MCP del complemento | La misma URL registrada como Resource Indicator |
+| ID de usuario WorkOS (oculto) | El ID de Users, distinto del correo y la organización |
+| Clave runtime de OpenAI (oculta) | La clave restringida del túnel |
+
+Elige **Reconectar** solo si aceptas dar a esa identidad acceso a un terminal con los archivos, la red y las sesiones del usuario WSL. Usa **Verificar** para consultar el servicio y HTTPS local. El túnel inicia conexiones salientes. No abras puertos entrantes. El servicio activo todavía no acredita una conexión autenticada.
+
+### 4. Autorizar el complemento y probarlo
+
+1. En [Plugins de ChatGPT](https://chatgpt.com/plugins) pulsa **+ → Add custom MCP server**. Ponle un nombre, selecciona **Connection → Tunnel** y el túnel asociado. Elige **OAuth** con **CIMD**. Si se pide emisor, introduce el dominio AuthKit. Revisa la advertencia, acepta si corresponde y pulsa **Create as a plugin**. Instálalo en el workspace autorizado y completa el inicio de sesión y el consentimiento de WorkOS con el usuario dedicado.
+2. Selecciónalo con `@` en una conversación. Pide consultar `health` y confirma la revisión y el estado. En Local Bridge pulsa **Actualizar estado** y comprueba la conexión de esa sesión. Pide `methodology_context` con el workflow, skills y templates pertinentes. Antes de modificar nada verifica `complete=true` y el SHA aplicable. Si el estado es limitado, resuelve el diagnóstico antes de enviar trabajo.
+3. Prueba un Job sin efectos externos. En un alta nueva puedes pedir lo siguiente, ajustando primero la carpeta si tu usuario es otro.
+
+   > Autorizo un único Job de prueba en `/home/projectos`. Usa `submit_terminal_job` con `command: ["pwd"]` y una `request_key` nueva. Consulta `get_job_status` y `get_job_evidence`. Indica el ID, la salida, el código de salida y la limpieza.
+
+   En **Job Monitor** busca el mismo ID. Espera la carpeta elegida, código 0 y limpieza confirmada.
+
+[Guía del túnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) · [Permisos](https://github.com/openai/tunnel-client/blob/master/docs/permissions.md) · [AuthKit MCP](https://workos.com/docs/authkit/mcp) · [Complementos privados](https://developers.openai.com/api/docs/guides/custom-mcp-server)
+
+## Trabajo cotidiano
+
+Guarda el código en el sistema de archivos Linux. **Proyectos** permite recordar carpetas sin conceder acceso. Indica al agente el resultado, la carpeta o repositorio y los efectos autorizados. Puedes pedir un prototipo local, compilar y probar un proyecto o preparar un PR con evidencia. [Project OS](PROJECT_OS.md) organiza el trabajo desde las reglas de cada repositorio hasta la revisión.
+
+- Sigue hasta siete Jobs compatibles en **Job Monitor**. La misma clave y entrada recuperan el Job original. Para cancelar usa `cancel_job`. Ante una interrupción pide `reconcile_job` y comprueba la limpieza y los efectos remotos antes de reintentar.
+- Para conservar un archivo pide registrarlo como artefacto. Verifica el tamaño y SHA-256 de la descarga. Un Job exitoso por sí solo no acredita entrega.
+- Antes de salir o reemplazar herramientas revisa los Jobs. **Desconectar** retira acceso y detiene Bridge, puede interrumpir tareas y conserva el historial. Revoca por separado las autorizaciones de WorkOS y los proveedores cuando corresponda.
+
+## Si algo falla
+
+| Síntoma | Siguiente paso |
+|---|---|
+| Alta o actualización interrumpida | Reabre con `luchtar`. Si ofrece restaurar la versión anterior, revisa el intento antes de consentir. Para reparar solo la interfaz instalada usa `luchtar -Reparar`. Conserva el ID de mantenimiento y los respaldos. |
+| Herramienta ausente o sin acceso | Consulta **Entorno y diagnóstico** y **Verificar** en la integración. Distingue ruta, sesión y permiso del recurso. |
+| Complemento ausente o túnel desconectado | Comprueba instalación, workspace, asociación, salida HTTPS y **Local Bridge → Verificar**. Si falla TLS revisa CA, vigencia y auditoría. Mantén la validación activa. |
+| 403 en Platform | Para gestionar revisa **Read + Manage**. Para seleccionar o ejecutar revisa **Read + Use**, también en la clave runtime. |
+| 401 en MCP | Revisa consentimiento, usuario, emisor, cliente, expiración y audiencia exacta. Reautoriza y prueba `health`. |
+| 403 en MCP con token válido | El acceso local está retirado. Comprueba Jobs y mantenimiento antes de autorizar **Reconectar**. |
+
+Para incidencias persistentes consulta [recuperación y aceptación](local-bridge/WSL-VALIDATION.md). La aceptación física de la instalación limpia sigue pendiente.
+
+## Desinstalar Luchtar
+
+Desconecta Local Bridge si lo usas, guarda tus proyectos y sigue la [desinstalación del entorno dedicado](local-bridge/WSL-VALIDATION.md#desinstalar-luchtar). No elimines una distribución con datos que quieras conservar.
+
+## Referencias
+
+[Contratos y CLI técnica](docs/PRODUCT.md) · [MCP y artefactos](local-bridge/README.md) · [Seguridad del entorno](local-bridge/SECURITY.md) · [Privacidad](local-bridge/SECURITY.md#privacidad) · [Despliegue web](local-bridge/WEB-DEPLOYMENT.md)
+
+[Contribuir](CONTRIBUTING.md) · [Conducta](CODE_OF_CONDUCT.md) · [Gobernanza](GOVERNANCE.md) · [Soporte](SUPPORT.md) · [Reporte privado de vulnerabilidades](SECURITY.md)
+
+[Apache-2.0](LICENSE) · [Avisos](NOTICE) · [Componentes de terceros](THIRD_PARTY_NOTICES.md) · [Marca](TRADEMARKS.md). La licencia del software permite uso comercial y no concede derechos sobre la marca.

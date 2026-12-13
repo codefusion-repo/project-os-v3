@@ -436,7 +436,7 @@ def render(operation, selected, context, locator, operations, skills, templates,
                 source(skills[name])
         finally:
             TRACK_SOURCE = False
-    out = [MARKER, '# Prompt operativo Project OS v3', '',
+    out = [MARKER, '# Prompt operativo Project OS', '',
            f'**Proyecto:** {project_name or "No indicado"}',
            f'**Repositorios conocidos (sin verificar):** {", ".join(visible_repositories) if visible_repositories else "No indicados dentro del alcance"}',
            f'**Alcance explícito:** {", ".join(scope) if scope else "No restringido; identifica los repositorios necesarios para la tarea."}',
@@ -500,7 +500,7 @@ def adoption_prompt(revision, repositories=None, scope=None, project_name=''):
     scope = list(scope or [])
     visible_repositories = [repo for repo in repositories if not scope or repo.casefold() in {entry.casefold() for entry in scope}]
     text = f'''{MARKER}
-# Adaptar proyecto a Project OS v3
+# Adoptar la metodología Project OS
 
 **Proyecto:** {project_name or "No indicado"}
 **Repositorios conocidos (sin verificar):** {", ".join(visible_repositories) if visible_repositories else "No indicados dentro del alcance"}
@@ -1076,7 +1076,7 @@ def main(argv=None):
             if len(argv) == 3 and argv[1] == "--verify":
                 return provider.integration_verify(ROOT, argv[2])
             if argv[1:]:
-                print("Uso: project-os-v3 integrations [--verify PROVEEDOR]", file=sys.stderr)
+                print("Uso: project-os integrations [--verify PROVEEDOR]", file=sys.stderr)
                 return 2
             print(json.dumps(provider.integration_inventory(ROOT), ensure_ascii=False))
             return 0
@@ -1089,10 +1089,10 @@ def main(argv=None):
             print("NETLIFY_IDENTITY_VERIFIED" if result == 0 else "NETLIFY_ACCESS_UNCONFIRMED")
             return result
         if not argv[1:]:
-            print("Uso: project-os-v3 netlify --verify | <comando nativo>", file=sys.stderr)
+            print("Uso: project-os netlify --verify | <comando nativo>", file=sys.stderr)
             return 2
         return provider.netlify_command(argv[1:])
-    parser = Parser(description='Genera prompts Markdown sin ejecutar operaciones.')
+    parser = Parser(prog='project-os', description='Genera prompts Markdown sin ejecutar operaciones.')
     parser.add_argument('--list', action='store_true', help='listar operaciones y skills')
     parser.add_argument('--project', help='raíz local del proyecto o workspace')
     parser.add_argument('--adopt', action='store_true', help='preparar encargo de adaptación')
@@ -1102,7 +1102,7 @@ def main(argv=None):
     parser.add_argument('--name', help='nombre local del proyecto (con --configure)')
     parser.add_argument('--checkout', action='append', help='checkout local owner/repo=/ruta (con --configure)')
     parser.add_argument('--repo', action='append', help='repositorio owner/repo; repetir para varios (alcance temporal, o agregar con --configure)')
-    parser.add_argument('--workflow', help='operación (default: continue); review/close fueron reemplazadas por review_for_close')
+    parser.add_argument('--workflow', help='operación (por defecto: continue)')
     parser.add_argument('--skill', action='append', default=[])
     parser.add_argument('--locator', help='número o URL de issue/PR')
     parser.add_argument('--objective', help='entrada principal de la operación')
@@ -1111,9 +1111,10 @@ def main(argv=None):
     parser.add_argument('--output-dir', help='carpeta de salida explícita')
     parser.add_argument('--prototype', action='store_true', help='implement + rapid-prototype')
     parser.add_argument('--providers', choices=('terminal', 'chatgpt', 'both'), help='guía de configuración y comprobación de proveedores con consentimiento')
-    parser.epilog = ('Inventario: project-os-v3 integrations. '
-                     'Infisical: project-os-v3 infisical --verify machine|user. '
-                     'Netlify mediante Infisical: project-os-v3 netlify --verify | <comando nativo>.')
+    parser.epilog = ('Inventario: project-os integrations. '
+                     'Infisical: project-os infisical --verify machine|user. '
+                     'Cloudflare: project-os cloudflare --verify. Recuperación: project-os bridge-local status. '
+                     'Netlify mediante Infisical: project-os netlify --verify | <comando nativo>.')
     args = parser.parse_args(argv)
     try:
         if args.providers:

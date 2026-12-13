@@ -225,7 +225,7 @@ function Set-WslPolicy($Path, $Support, [switch]$UseNat) {
 function Assert-HostPolicy {
     if (![Environment]::Is64BitProcess -or $PSVersionTable.PSVersion -lt [version]'5.1' -or
         $ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage' -or
-        (Get-ExecutionPolicy) -in 'Restricted','AllSigned','Bypass') {
+        (Get-ExecutionPolicy) -eq 'Bypass') {
         throw 'Se requiere PowerShell de 64 bits con una politica compatible con el script oficial.'
     }
 }
@@ -261,7 +261,7 @@ function New-Luchtar {
 function Test-Luchtar($Name) {
     # Only explicit --exec. Never start an interactive distro OOBE or a root menu.
     $probe = '/usr/bin/grep -qx ID=ubuntu /etc/os-release && /usr/bin/grep -Pqx ''VERSION_ID=\x2224[.]04\x22'' /etc/os-release || exit 2; ' +
-             'test $(/usr/bin/id -u) -ne 0 && test -x /usr/local/sbin/luchtar && test -x ~/.local/bin/project-os-v3 && test -d ~/.local/share/luchtar/.git'
+             'test $(/usr/bin/id -u) -ne 0 && test -x /usr/local/sbin/luchtar && test -x ~/.local/bin/project-os && test -d ~/.local/share/luchtar/.git'
     & $script:Wsl --distribution $Name --cd / --exec /bin/sh -c $probe
     if ($LASTEXITCODE -notin 0,1) { throw "No se confirmo Ubuntu 24.04 en $Name. Se conserva el destino." }
     return $LASTEXITCODE -eq 0
@@ -392,7 +392,8 @@ function Start-Luchtar($Name, $Selection) {
             throw 'Cambio global pendiente. Guarda el trabajo y reinicia la VM de WSL antes de repetir.'
         }
     }
-    if ($create -or !(Test-Luchtar $Name)) {
+    $prepare = $create -or !(Test-Luchtar $Name)
+    if ($prepare) {
         $action = if ($create) { 'Crear Ubuntu 24.04 WSL2 y preparar' } else { 'Preparar' }
         if ((Read-Host "$action $Name con root e instalar Luchtar [s/N]") -ne 's') { throw 'Preparacion cancelada.' }
         $sha = Get-OfficialMain
@@ -406,7 +407,7 @@ function Start-Luchtar($Name, $Selection) {
         Start-Ubuntu $Name $payload $values $path $initial
         if (!(Test-Luchtar $Name)) { throw 'Revisa el usuario predeterminado y la instalacion.' }
     }
-    Open-Luchtar $Name $Selection $saved
+    Open-Luchtar $Name $Selection $saved $prepare
 }
 
 # Neither the terminal nor its input queue can accept this dialog. Only a
@@ -456,7 +457,7 @@ function Start-IsolatedWsl($Name, $Packages) {
     return [Diagnostics.Process]::Start($info)
 }
 
-function Open-Luchtar([string]$Name, $Selection, $Saved) {
+function Open-Luchtar([string]$Name, $Selection, $Saved, $Prepared) {
     Assert-Name $Name
     $requests = @{41='git'; 42='gh'; 43='adb'; 44='unzip'; 45='gpg'; 46='unzip gpg';
                   50='refresh'; 51='upgrade git'; 52='upgrade gh'; 53='upgrade adb'; 54='refresh';
@@ -465,7 +466,7 @@ function Open-Luchtar([string]$Name, $Selection, $Saved) {
     try {
         if ($session.StandardOutput.BaseStream.ReadByte() -ne 46) { throw 'Revisa la instalacion de Ubuntu y su sesion.' }
         if ($Selection -and $Name -ne $Saved) { [IO.File]::WriteAllText($Selection, $Name) }
-        $menu = if ($Reparar) { 'repair' } else { 'home' }
+        $menu = if ($Reparar) { 'repair' } elseif ($Prepared) { 'installed' } else { 'home' }
         while (!$session.HasExited) {
             & $script:Wsl --distribution $Name --cd '~' --exec /usr/local/sbin/luchtar open $menu
             $code = $LASTEXITCODE

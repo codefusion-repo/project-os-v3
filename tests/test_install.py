@@ -12,6 +12,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = Path("local-bridge/src/project_os_bridge")
@@ -164,7 +165,7 @@ def canonical_json(endpoint):
         clone_env = {**self.env, "GIT_CONFIG_COUNT": "1",
                      "GIT_CONFIG_KEY_0": f"url.{self.remote}.insteadOf", "GIT_CONFIG_VALUE_0": ORIGIN}
         subprocess.run(["git", "clone", ORIGIN], cwd=self.home, env=clone_env, check=True, capture_output=True)
-        self.launcher = self.home / ".local/bin/project-os-v3"
+        self.launcher = self.home / ".local/bin/project-os"
 
     def git(self, root, *args):
         return subprocess.run(["/usr/bin/git", "-C", root, *args], check=True,
@@ -254,7 +255,7 @@ def canonical_json(endpoint):
             text = (self.home / name).read_text()
             self.assertEqual(text.count("# Project OS v3 managed tool PATH"), 1)
             self.assertIn(str(self.kit / "tools/native-path.sh"), text)
-        shell = subprocess.run(["/bin/bash", "--noprofile", "-ic", "command -v project-os-v3"],
+        shell = subprocess.run(["/bin/bash", "--noprofile", "-ic", "command -v project-os"],
                                cwd=self.cwd, env=self.env, text=True, capture_output=True)
         self.assertEqual(shell.stdout.strip(), str(self.launcher), shell.stderr)
         native = self.home / ".local/share/project-os-v3/providers/node/bin/node"
@@ -611,6 +612,26 @@ service.prepare_ui(current, target)
         self.assertTrue((candidate / ".project-os-v3").is_file())
         self.assertEqual(self.git(self.kit, "show-ref"), refs)
 
+    def test_startup_only_offers_an_eligible_update(self):
+        self.bootstrap_ui()
+        install = run_path(str(self.kit / POLICY))["install"]
+        confirm = Mock(return_value=False)
+        with patch.dict(os.environ, self.env):
+            self.assertFalse(install(confirm, startup=True))  # current
+            target = self.next_main()
+            for failure in ({"offline": True}, {"expired": True}):
+                self.set_evidence(**failure)
+                self.assertFalse(install(confirm, startup=True))
+            confirm.assert_not_called()
+            self.set_evidence()
+            self.assertFalse(install(confirm, startup=True))
+            confirm.assert_called_once()
+            self.assertIn("Revisión " + target, confirm.call_args.args[1])
+            self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
+            confirm.return_value = True
+            self.assertTrue(install(confirm, startup=True))
+            self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), target)
+
     def test_noop_preserves_refs_launcher_profile_and_ui(self):
         self.bootstrap_ui()
         target = self.next_main()
@@ -813,6 +834,22 @@ service.prepare_ui(current, target)
         self.remote.rename(self.home / "offline")
         self.assertNotEqual(self.install().returncode, 0)
         self.assertFalse(self.kit.exists())
+
+    def test_command_collision_and_technical_help(self):
+        self.launcher.parent.mkdir(parents=True)
+        self.launcher.write_bytes(b"foreign command")
+        self.launcher.chmod(0o700)
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertEqual(self.launcher.read_bytes(), b"foreign command")
+        self.assertFalse(self.kit.exists())
+        self.launcher.unlink()
+        self.bootstrap_ui()
+        self.assertFalse(self.launcher.with_name("project-os-v3").exists())
+        help_text = subprocess.check_output([self.launcher, "--help"], env=self.env, text=True)
+        self.assertIn("usage: project-os ", help_text)
+        self.assertNotIn("project-os-v3", help_text)
+        for command in ("integrations", "infisical", "netlify", "cloudflare", "bridge-local"):
+            self.assertIn("project-os " + command, " ".join(help_text.split()))
 
     def test_launcher_symlink_preserved(self):
         self.launcher.parent.mkdir(parents=True)

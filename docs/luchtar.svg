@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="600" height="288" viewBox="0 0 600 288"
+     role="img" aria-labelledby="title desc" font-family="Arial, sans-serif" text-anchor="middle">
+  <title id="title">Luchtar by CodeFusion</title>
+  <desc id="desc">Cinco componentes independientes. Project OS es la metodología de ingeniería.
+    Local Bridge MCP conecta ChatGPT, la TUI administra el entorno, las herramientas nativas
+    ejecutan tareas y la guía de WSL2 prepara Ubuntu.</desc>
+  <rect width="600" height="288" rx="14" fill="#0C0F14"/>
+  <g transform="translate(116 10) scale(.44)" fill="none" stroke-width="11" stroke="white">
+    <path d="M12 8V72L24 84H88"/>
+    <path d="M30 8V54L42 66H88" stroke="#39D0FF"/>
+    <path d="M48 8V36L60 48H88"/>
+  </g>
+  <text x="244" y="40" font-size="28" font-weight="bold" letter-spacing="1" fill="#F3F5F7">LUCHTAR</text>
+  <text x="412" y="39" font-size="19" fill="#C9D1DA">by CodeFusion</text>
+  <g fill="#1B2430" stroke="#39D0FF" stroke-width="2">
+    <rect x="16" y="62" width="568" height="52" rx="8" stroke="#C8F169"/>
+    <rect x="16" y="126" width="278" height="67" rx="8"/>
+    <rect x="306" y="126" width="278" height="67" rx="8"/>
+    <rect x="16" y="205" width="278" height="67" rx="8"/>
+    <rect x="306" y="205" width="278" height="67" rx="8"/>
+  </g>
+  <g font-weight="bold" font-size="21" fill="#F3F5F7">
+    <text x="137" y="96" fill="#C8F169" font-size="26">Project OS</text>
+    <text x="155" y="154">Local Bridge MCP</text>
+    <text x="445" y="154">TUI administrativa</text>
+    <text x="155" y="233">Herramientas nativas</text>
+    <text x="445" y="233">Guía de WSL2</text>
+  </g>
+  <g font-size="21" fill="#D6E0EA">
+    <text x="393" y="95">Metodología de ingeniería</text>
+    <text x="155" y="180">Conecta ChatGPT</text>
+    <text x="445" y="180">Configura el entorno</text>
+    <text x="155" y="259">Ejecutan tareas</text>
+    <text x="445" y="259">Prepara Ubuntu</text>
+  </g>
+</svg>

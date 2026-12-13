@@ -1,4 +1,4 @@
-"""Administration menus for the Project OS installation."""
+"""Administration menus for Luchtar."""
 import asyncio
 from collections import Counter
 from contextlib import contextmanager, nullcontext
@@ -32,8 +32,8 @@ STYLE = Style.from_dict({
     "pending": "#d0bd85", "error": "#e89b91",
     "prompt": "bold fg:#a6c8ff",
 })
-TITLE = "PROJECT OS v3"
-SUBTITLE = "Agent Development Environment"
+TITLE = "LUCHTAR"
+SUBTITLE = "by CodeFusion · Entorno de ingeniería"
 
 
 def clean(value):
@@ -377,6 +377,12 @@ class Administration:
         focus = None
         while True:
             status = self.status()
+            if focus is None and resume == "home" and os.environ.get("LUCHTAR_CONSOLE") == "1":
+                try:
+                    if self.update(startup_status=status):
+                        return 0
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, EOFError, KeyboardInterrupt):
+                    self.ui.show("Actualización", ["Consulta el estado local antes de reintentar."])
             choice = self.ui.menu("Menú principal", [
                 ("projects", "Proyectos — Agregar y administrar carpetas vinculadas (opcional)"),
                 ("integrations", "Integraciones — Instalar y conectar proveedores"),
@@ -875,7 +881,7 @@ class Administration:
             if choice in (None, "back"):
                 return
             if self.ui.confirm("Cambiar acceso al mantenimiento remoto", [
-                    "La opción permite solicitar reemplazo del runtime de Project OS con revisión y CI verificados."]):
+                    "La opción permite solicitar reemplazo del runtime de Luchtar con revisión y CI verificados."]):
                 self.action("maintenance-access", "disable" if enabled else "enable")
 
     @staticmethod
@@ -1218,9 +1224,18 @@ class Administration:
                     break
                 offset = log["next_cursor"]
 
-    def update(self):
-        status = self.status()
+    def update(self, *, startup_status=None):
+        startup = startup_status is not None
+        status = startup_status if startup else self.status()
+        reopen = ("Actualización completada. Vuelve a ejecutar luchtar." if startup
+                  else "Distribución actualizada. Reabre la TUI.")
+        if startup and status.get("maintenance_state") in ("LOCAL_RECOVERY_REQUIRED", "state_unreadable"):
+            self.ui.show("Actualización", ["Revisa la recuperación en Actualización.", status["maintenance_state"]])
+            return False
         if status.get("prepared"):
+            if startup and (not status.get("maintenance_enabled")
+                            or status.get("maintenance_state") in ("ACCEPTED", "RUNNING")):
+                return False
             python = self.python()
             if not python:
                 return False
@@ -1232,6 +1247,8 @@ class Administration:
                 return value if rc == 0 else None
 
             previous = query("update-status")
+            if startup and not previous:
+                return False
             recovery_required = previous and previous["state"] == "LOCAL_RECOVERY_REQUIRED"
             recovered = recovery_required and previous.get("recovery", {}).get("state") == "LOCAL_READY"
             confirm_failure = (recovery_required and not recovered
@@ -1241,6 +1258,9 @@ class Administration:
                          or recovered or confirm_failure or previous.get("archive_pending")
                          or previous.get("outcome_pending"))):
                 ident = previous["id"]
+                if startup:
+                    self.ui.show("Actualización", ["Revisa la solicitud pendiente en Actualización.", *self.evidence(previous)])
+                    return False
                 if self.ui.confirm("Reconciliar solicitud local", [
                         f'Solicitud {ident} · {previous["state"]}.',
                         "Confirmar el resultado y su diagnóstico, si la evidencia lo permite.",
@@ -1268,7 +1288,9 @@ class Administration:
                 return False
             observed = previous.get("id", "none")
             result = query("update-info")
-            if not result or result["state"] != "available":
+            if not result or result.get("state") != "available":
+                if startup:
+                    return False
                 actions = {
                     "admission": "Comprueba el receipt y el registro local de mantenimiento.",
                     "github_main": "Comprueba acceso a main canónico con la sesión GitHub nativa.",
@@ -1316,7 +1338,12 @@ class Administration:
                     self.ui.show("Actualización", ["La unidad de mantenimiento sigue ocupada.",
                                                    "Solicitud no registrada para " + ident + "."])
                     return False
-                self.ui.show("Actualización", self.evidence(reply))
+                lines = self.evidence(reply)
+                if reply["state"] == "SUCCEEDED":
+                    lines.insert(0, reopen)
+                elif startup and reply["state"] in ("ACCEPTED", "RUNNING"):
+                    lines.insert(0, "Comprueba el resultado en Job Monitor. Tras SUCCEEDED, sal y vuelve a ejecutar luchtar.")
+                self.ui.show("Actualización", lines)
                 return reply["state"] == "SUCCEEDED"
             return False
         if status.get("unavailable") or os.path.lexists(self.root / "local-bridge/.venv"):
@@ -1327,13 +1354,16 @@ class Administration:
             self.ui.show("Actualización", ["El recibo de la distribución y su checkout no coinciden."])
             return False
         try:
-            updated = self.local.distribution_gate("install", confirm=self.ui.confirm)
-        except (self.local.ProjectError, OSError, subprocess.SubprocessError) as exc:
+            updated = self.local.distribution_gate("install", confirm=self.ui.confirm, startup=startup)
+        except (self.local.ProjectError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
             message = str(exc) if isinstance(exc, self.local.ProjectError) else "Consulta la recuperación local."
             self.ui.show("Actualización", [message])
+            if startup and self.local.managed_revision(self.root) != current:
+                self.ui.show("Recuperación", ["La instalación cambió. Vuelve a ejecutar luchtar para comprobarla."])
+                return True
             return False
-        self.ui.show("Actualización", ["Distribución actualizada. Reabre la TUI." if updated
-                                      else "Se conserva la versión instalada."])
+        if updated or not startup:
+            self.ui.show("Actualización", [reopen if updated else "Se conserva la versión instalada."])
         return updated
 
     @staticmethod

@@ -269,7 +269,7 @@ def guide(mode, run=probe, out=print):
     """Print installation capabilities for noninteractive setups."""
     if mode not in MODES:
         raise ValueError("Modo inválido")
-    out("Project OS — configuración de proveedores de la instalación")
+    out("Luchtar — configuración de proveedores de la instalación")
     for name in ("git", "gh", "python3", "codex", "infisical", "vercel", "wrangler", "netlify", "firebase", "aws", "oci", "gcloud", "adb", "systemctl"):
         rc, _ = version_output([name, "--version"], run=run)
         out(name + ": " + ("AVAILABLE" if rc == 0 else "UNAVAILABLE_OR_FAILED"))
@@ -278,7 +278,7 @@ def guide(mode, run=probe, out=print):
     if mode in ("chatgpt", "both"):
         out("ChatGPT: usa GitHub Connector para trabajo remoto. Local Bridge es opcional.")
         out("En Integraciones → Local Bridge prepara HTTPS y WorkOS y comprueba health autenticado.")
-    out("Consulta README.md, local-bridge/WORKOS.md y WSL-VALIDATION.md.")
+    out("Consulta README.md y local-bridge/WSL-VALIDATION.md.")
     out("AVAILABLE indica que se pudo ejecutar el binario. Verifica la sesión nativa en Integraciones.")
     return 0
 
@@ -336,7 +336,7 @@ PROVIDER_GUIDANCE = {
         "Resource Indicator: URL MCP pública exacta del conector. Clave runtime del túnel: Read + Use.",
         "Configura OAuth/CIMD en ChatGPT con el dominio AuthKit sin barra final.",
         "Introduce los valores privados solo en la TUI local. Reconectar reutiliza la instancia.",
-        "Comprueba health autenticado desde Browser. Guía: local-bridge/WORKOS.md."),
+        "Comprueba health autenticado desde Browser. Guía: README.md, Conectar con ChatGPT."),
     "Infisical": (
         "Usuario: navegador/SSO o CLI. Machine Identity: habilita Universal Auth en Infisical.",
         "Selecciona la instancia HTTPS correcta y prepara Client ID y Client Secret.",
@@ -357,7 +357,7 @@ PROVIDER_GUIDANCE = {
         "Verificar consulta la identidad; no vincula proyectos ni ejecuta despliegues."),
     "Cloudflare": (
         "Introduce un API token de mínimo alcance en el campo oculto. Usa la cuenta y el Worker explícitos.",
-        "Usa project-os-v3 cloudflare para publicar artefactos precompilados. Verificar consulta el API token."),
+        "Usa project-os cloudflare para publicar artefactos precompilados. Verificar consulta el API token."),
     "Netlify": (
         "Conecta mediante OAuth nativo. Las referencias PAT existentes en Infisical se administran aparte.",
         "Verificar consulta la identidad real; los sitios, permisos y créditos se comprueban al desplegar."),
@@ -440,7 +440,7 @@ def prepare_native_gh(ui, *, verify_only=False, approved=False):
                     return False
                 if not approved:
                     if not ui.confirm("Preparar sesión GitHub", [
-                            "Project OS crea el directorio nativo de gh con permisos privados (0700).",
+                            "Luchtar crea el directorio nativo de gh con permisos privados (0700).",
                             "No crea otra sesión ni almacén de tokens."]):
                         return False
                     approved = True
@@ -469,7 +469,7 @@ def prepare_native_gh(ui, *, verify_only=False, approved=False):
             if verify_only:
                 return False
             if not approved and not ui.confirm("Proteger sesión GitHub", [
-                    "Project OS restringe el directorio nativo de gh a su propietario (0700).",
+                    "Luchtar restringe el directorio nativo de gh a su propietario (0700).",
                     "No cambia credenciales ni permisos de otros archivos."]):
                 return False
             os.fchmod(fd, 0o700)
@@ -491,7 +491,7 @@ def prepare_native_gh(ui, *, verify_only=False, approved=False):
     except (OSError, ValueError):
         if ui is not None:
             ui.show("Git y GitHub", [
-                "Project OS no pudo preparar la configuración nativa de forma segura.",
+                "Luchtar no pudo preparar la configuración nativa de forma segura.",
                 "Comprueba GH_CONFIG_DIR/XDG_CONFIG_HOME: directorio propio fuera de Git, hosts.yml privado y config.yml seguro.",
                 "No se copiaron ni reemplazaron credenciales."])
         return False
@@ -816,7 +816,7 @@ def infisical_command(args):
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", options.env or "")
             or not re.fullmatch(r"/[A-Za-z0-9_./-]{0,512}", options.path)
             or ".." in options.path.split("/")):
-        print("Uso: project-os-v3 infisical --verify machine|user | --machine run --projectId ID --env ENTORNO [--path RUTA] -- PROGRAMA",
+        print("Uso: project-os infisical --verify machine|user | --machine run --projectId ID --env ENTORNO [--path RUTA] -- PROGRAMA",
               file=sys.stderr)
         return 2
     try:
@@ -905,7 +905,7 @@ def netlify_command(args, *, reference=None, verify=False):
         return subprocess.run([executable, *args], env=env, check=False).returncode
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         if not verify:
-            print("NETLIFY_ACCESS_UNCONFIRMED: revisa la referencia y ejecuta project-os-v3 netlify --verify", file=sys.stderr)
+            print("NETLIFY_ACCESS_UNCONFIRMED: revisa la referencia y ejecuta project-os netlify --verify", file=sys.stderr)
         return 1
 
 
@@ -1032,8 +1032,8 @@ def configure_infisical(ui, root, launch, *, run=None, reuse=False, machine_only
         return None
     values = dict(zip(INFISICAL_MACHINE_KEYS, (domain, client_id, secret)))
     if not ui.confirm("Configurar Machine Identity", [
-            "Project OS confirmará Universal Auth por HTTPS en " + domain + ".",
-            "Si funciona, Project OS guardará únicamente los inputs nativos en un archivo 0600 del usuario.",
+            "Luchtar confirmará Universal Auth por HTTPS en " + domain + ".",
+            "Si funciona, Luchtar guardará únicamente los inputs nativos en un archivo 0600 del usuario.",
             "No se guarda un token ni se alteran las sesiones de usuario o el entorno global."]):
         return None
     try:
@@ -1944,7 +1944,7 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
                 "route": route or verify.split(" ", 1)[0], "verify": verify}
 
     def native_method(name, native_name, tool):
-        return method(name, "project-os-v3 integrations --verify " + shlex.quote(native_name),
+        return method(name, "project-os integrations --verify " + shlex.quote(native_name),
                       route=tool)
 
     def available(tools):
@@ -1963,24 +1963,24 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
             methods = [method("workos_oauth", "MCP health (authenticated Browser only)",
                               configured(instance / "oauth.json"), route="authenticated Local Bridge")]
             # Local status is not a WorkOS authentication proof.
-            local_status = "project-os-v3 integrations --verify 'Local Bridge'"
+            local_status = "project-os integrations --verify 'Local Bridge'"
         elif name == "Infisical":
-            methods = [method("universal_auth", "project-os-v3 infisical --verify machine", machine(),
-                              route="project-os-v3 infisical --machine run"),
-                       method("user_session", "project-os-v3 infisical --verify user",
+            methods = [method("universal_auth", "project-os infisical --verify machine", machine(),
+                              route="project-os infisical --machine run"),
+                       method("user_session", "project-os infisical --verify user",
                               user_metadata(home / ".infisical/infisical-config.json"), route="infisical")]
         elif name == "Netlify":
             methods = [native_method("native_oauth", "Netlify", "netlify"),
-                       method("pat_via_infisical", "project-os-v3 netlify --verify", machine(pat=True), route="project-os-v3 netlify")]
+                       method("pat_via_infisical", "project-os netlify --verify", machine(pat=True), route="project-os netlify")]
         elif name == "Cloudflare":
-            methods = [method("api_token", "project-os-v3 cloudflare --verify",
-                              configured(cloudflare_token_path(), limit=4096), route="project-os-v3 cloudflare")]
+            methods = [method("api_token", "project-os cloudflare --verify",
+                              configured(cloudflare_token_path(), limit=4096), route="project-os cloudflare")]
         elif name == "Resend":
             tools = ("project-os-resend",)
             methods = [method("api_key", "project-os-resend verify", configured(config / "resend/session.json"))]
         elif name == "Google Drive":
             tools = ("project-os-drive",)
-            methods = [method("desktop_oauth", "project-os-v3 integrations --verify 'Google Drive'",
+            methods = [method("desktop_oauth", "project-os integrations --verify 'Google Drive'",
                               configured(config / "drive/session.json"), route="project-os-drive")]
         elif name == "ADB":
             methods = [method("device_transport", "adb devices (may start ADB)")]
@@ -2822,7 +2822,7 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
             return False
         if method == "machine":
             if not ui.confirm("Retirar Machine Identity", [
-                    "Elimina los inputs de Universal Auth guardados por Project OS.",
+                    "Elimina los inputs de Universal Auth guardados por Luchtar.",
                     "No revoca las credenciales en el proveedor ni cierra la sesión de usuario."]):
                 return False
             try:
@@ -3283,7 +3283,7 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
                           ["Completa el consentimiento en la CLI o navegador oficial.",
                            "La sesión nativa puede cambiar; el proveedor puede no conservarla si falla el proceso.",
                            "No se garantiza rollback de la sesión nativa. Verifica el resultado antes de operar.",
-                           *(["Git HTTPS reutilizará esta sesión y configurará su helper global. Project OS prepara los permisos del directorio nativo."] if name == "GitHub CLI" else [])]):
+                           *(["Git HTTPS reutilizará esta sesión y configurará su helper global. Luchtar prepara los permisos del directorio nativo."] if name == "GitHub CLI" else [])]):
             return
         login = list(provider["login"])
         if edit and run([*(login[:3] if name == "GitHub CLI" else login), "--help"])[0]:

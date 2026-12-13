@@ -1,6 +1,6 @@
 # Componentes y licencias de terceros
 
-Project OS v3 licencia su código y documentación propios bajo [Apache-2.0](LICENSE). No relicencia software de terceros. El wheel del Bridge contiene el paquete propio; las dependencias se instalan como distribuciones independientes desde sus fuentes oficiales y no se incorporan al wheel del proyecto. Los locks fijan versiones y hashes; cada distribución conserva sus archivos de licencia y avisos.
+Luchtar licencia su código y documentación propios bajo [Apache-2.0](LICENSE). No relicencia software de terceros. El wheel del Bridge contiene el paquete propio; las dependencias se instalan como distribuciones independientes desde sus fuentes oficiales y no se incorporan al wheel del proyecto. Los locks fijan versiones y hashes; cada distribución conserva sus archivos de licencia y avisos.
 
 ## Dependencias observadas
 

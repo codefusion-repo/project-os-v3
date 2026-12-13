@@ -4,6 +4,14 @@
 function Assert-True($Condition, $Label) {
     if (!$Condition) { throw "Fallo de fixture: $Label" }
 }
+# Check the published command's syntax without executing documentation in CI.
+$readme = Get-Content -Raw (Join-Path $PSScriptRoot '../README.md')
+$registration = [regex]::Match($readme, '(?m)^curl\.exe -fsSL[^\r\n]+')
+Assert-True $registration.Success 'bloque de registro'
+$parseErrors = $null
+$null = [Management.Automation.Language.Parser]::ParseInput($registration.Value, [ref]$null, [ref]$parseErrors)
+Assert-True (!$parseErrors) 'sintaxis del registro'
+
 function Assert-Blocked([scriptblock]$Action, $Reason) {
     try { & $Action } catch {
         if ($_.Exception.Message -notmatch $Reason) { throw }
@@ -275,11 +283,12 @@ other=custom
     $script:Calls = @()
     & {
         function Get-ExecutionPolicy { return $policy }
-        foreach ($policy in 'Restricted','AllSigned','Bypass') {
-            Assert-Blocked { Assert-HostPolicy } 'politica'
+        $policy = 'Bypass'
+        Assert-Blocked { Assert-HostPolicy } 'politica'
+        # The host, not this fixture, enforces Restricted and AllSigned on invocation.
+        foreach ($policy in 'Restricted','AllSigned','RemoteSigned','Unrestricted') {
+            Assert-HostPolicy
         }
-        $policy = 'RemoteSigned'
-        Assert-HostPolicy
         $bytes = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot '../luchtar-install.ps1'))
         function Invoke-RestMethod($Uri, $MaximumRedirection) {
             Assert-True ($MaximumRedirection -eq 0) 'sin redireccion'
@@ -339,14 +348,14 @@ other=custom
             $repoDir = "$dir/.local/share/luchtar/.git"
             $null = [IO.Directory]::CreateDirectory($repoDir)
             $null = [IO.Directory]::CreateDirectory("$dir/.local/bin")
-            foreach ($bin in './entry','.local/bin/project-os-v3') {
+            foreach ($bin in './entry','.local/bin/project-os') {
                 & /bin/touch $bin
                 & /bin/chmod 700 $bin
             }
             Assert-True (Test-Luchtar Luchtar) 'instalacion disponible'
             & /bin/touch "$repoDir/project-os-ui-pending"
             Assert-True (Test-Luchtar Luchtar) 'journal con launcher se resuelve sin bootstrap'
-            [IO.File]::Delete("$dir/.local/bin/project-os-v3")
+            [IO.File]::Delete("$dir/.local/bin/project-os")
             Assert-True (!(Test-Luchtar Luchtar)) 'alta incompleta sin launcher requiere instalador'
         } finally {
             Pop-Location
@@ -359,11 +368,13 @@ other=custom
     & {
         function Get-OfficialMain { $script:Downloads++; return ('a' * 40) }
         function Invoke-RestMethod { return @{content='Zml4dHVyZQ=='} }
-        function Open-Luchtar($Name, $Selection, $Saved) {
+        function Open-Luchtar($Name, $Selection, $Saved, $Prepared) {
+            $script:Prepared += $Prepared
             $script:Opened += $Name
             [IO.File]::WriteAllText($Selection, $Name)
         }
         $script:Opened = @()
+        $script:Prepared = @()
         $script:Names = 'Otra Ubuntu'
         $script:Generation = 2
         $script:Downloads = 0
@@ -394,6 +405,7 @@ other=custom
         $root = @($script:Calls -match '^--distribution Luchtar --user root')
         Assert-True ($root.Count -eq 2 -and $root[0].EndsWith(' new') -and $root[1].EndsWith(' 1000')) 'OOBE y recuperacion root tras reinicio'
         Assert-True ($script:Downloads -eq 1 -and $script:Opened.Count -eq 2) 'apertura sin repetir bootstrap'
+        Assert-True (($script:Prepared -join ',') -ceq 'True,False') 'distinguir alta de inicio cotidiano'
         $script:Generation = 1
         Assert-Blocked { Start-Luchtar '' $selection } 'destino'
         Assert-Blocked { Start-Luchtar 'Otra' $selection } 'nombre'

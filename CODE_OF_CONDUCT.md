@@ -1,6 +1,6 @@
 # Código de conducta
 
-La comunidad de Project OS v3 busca colaboración respetuosa, accesible y centrada en evidencia. Se aplica a issues, PRs, discusiones y demás interacciones oficiales.
+La comunidad de Luchtar busca colaboración respetuosa, accesible y centrada en evidencia. Se aplica a issues, PRs, discusiones y demás interacciones oficiales.
 
 Se espera trato respetuoso, críticas técnicas concretas, buena fe, respeto de la privacidad y aceptación de diferencias. No se toleran acoso, amenazas, discriminación, ataques personales, divulgación de datos privados, spam ni suplantación.
 

@@ -44,6 +44,7 @@ class RecordingUI:
         self.consented = consent
         self.shown = []
         self.progress_events = []
+        self.confirmations = []
 
     def clear(self):
         pass
@@ -54,7 +55,8 @@ class RecordingUI:
     def show(self, title, lines):
         self.shown.append((title, lines))
 
-    def confirm(self, *_):
+    def confirm(self, *args):
+        self.confirmations.append(args)
         return self.consented
 
 
@@ -1071,7 +1073,10 @@ printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
             directory = home / ".config" / "gh"
             with patch.object(Path, "home", return_value=home), patch.dict(os.environ, {
                     "GH_CONFIG_DIR": str(directory)}):
-                self.assertFalse(setup.prepare_native_gh(RecordingUI(False)))
+                ui = RecordingUI(False)
+                self.assertFalse(setup.prepare_native_gh(ui))
+                self.assertIn("Luchtar crea el directorio nativo de gh", str(ui.confirmations))
+                self.assertNotIn("Project OS", str(ui.confirmations))
                 self.assertFalse(directory.exists())
                 self.assertTrue(setup.prepare_native_gh(RecordingUI()))
                 self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
@@ -1079,7 +1084,10 @@ printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
                 hosts.touch(mode=0o600)
                 hosts.write_text("fixture")
                 directory.chmod(0o751)
-                self.assertFalse(setup.prepare_native_gh(RecordingUI(False)))
+                ui = RecordingUI(False)
+                self.assertFalse(setup.prepare_native_gh(ui))
+                self.assertIn("Luchtar restringe el directorio nativo de gh", str(ui.confirmations))
+                self.assertNotIn("Project OS", str(ui.confirmations))
                 self.assertEqual(directory.stat().st_mode & 0o777, 0o751)
                 self.assertTrue(setup.prepare_native_gh(RecordingUI()))
                 self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
@@ -1547,6 +1555,9 @@ class CleanInstallRegressions(unittest.TestCase):
                   patch.object(setup, "infisical_json", return_value={"accessToken": "fixture-access"}) as https,
                   patch.dict(os.environ, {"PATH": folder})):
                 self.assertEqual(setup.configure_infisical(ui, ROOT, run), "machine")
+                self.assertIn("Luchtar confirmará Universal Auth", str(ui.confirmations))
+                self.assertIn("Luchtar guardará únicamente los inputs nativos", str(ui.confirmations))
+                self.assertNotIn("Project OS", str(ui.confirmations))
                 https.assert_called_once_with("https://eu.infisical.com", "/api/v1/auth/universal-auth/login",
                                               payload={"clientId": "fixture-id", "clientSecret": "fixture-secret"})
                 run.assert_not_called()
@@ -1561,6 +1572,8 @@ class CleanInstallRegressions(unittest.TestCase):
             self.assertEqual(setup.read_infisical_machine(), values)
             ui.menu = Mock(return_value="machine")
             self.assertTrue(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT))
+            self.assertIn("guardados por Luchtar", str(ui.confirmations))
+            self.assertNotIn("Project OS", str(ui.confirmations))
             self.assertIsNone(setup.read_infisical_machine())
 
     def test_infisical_browser_login_is_not_forced_interactive(self):
@@ -1723,6 +1736,74 @@ class ContextualBridgeMenu(unittest.TestCase):
                 admin.bridge()
             consent.assert_called_once_with("Reintentar alta del runtime", ["Revisión " + sha])
             execute.assert_called_once_with(["/bin/bash", str(bridge / "scripts/install.sh"), sha, wheel])
+
+    def start(self, admin, status, *, console="1", resume="home"):
+        with (patch.dict(os.environ, {"LUCHTAR_CONSOLE": console, "LUCHTAR_RETURN": resume}),
+              patch.object(Path, "is_file", return_value=False),
+              patch.object(setup, "use_service_environment"), patch.object(setup, "activate_native_paths"),
+              patch.object(admin, "status", return_value=status), patch.object(admin, "native")):
+            self.assertEqual(admin.run(), 0)
+
+    def test_startup_checks_once_only_for_daily_windows_entry(self):
+        for console, resume in (("1", "installed"), ("1", ""), ("1", "repair"), ("1", "ADB"), ("", "home"),
+                                ("1", "home")):
+            admin, ui = self.admin(["integrations", "exit"])
+            with (patch.object(admin, "update", return_value=False) as update,
+                  patch.object(admin, "integrations")):
+                self.start(admin, {}, console=console, resume=resume)
+                if console == "1" and resume == "home":
+                    update.assert_called_once_with(startup_status={})
+                else:
+                    update.assert_not_called()
+
+    def test_startup_failure_only_exits_if_the_installation_changed(self):
+        for error in (OSError, KeyboardInterrupt):
+            for remaining in ("a" * 40, None, "b" * 40):
+                admin, ui = self.admin(["exit"])
+                with (patch.object(tui.os.path, "lexists", return_value=False),
+                      patch.object(admin.local, "managed_revision", side_effect=["a" * 40, remaining]),
+                      patch.object(setup, "installed_revision", return_value="a" * 40),
+                      patch.object(admin.local, "distribution_gate", side_effect=error) as install):
+                    self.start(admin, {})
+                install.assert_called_once_with("install", confirm=ui.confirm, startup=True)
+                self.assertEqual(ui.menu.called, remaining == "a" * 40)
+                self.assertEqual("Recuperación" in str(ui.shown), remaining != "a" * 40)
+
+    def test_startup_bridge_uses_coordinator_and_only_confirms_success_for_exact_request(self):
+        ident = "b" * 64
+        offered = {"state": "available", "after": "none", "request_id": ident,
+                   "expected_sha": "1" * 40, "target_sha": "2" * 40, "wheel_sha256": "3" * 64, "ci_run_id": 123}
+        for outcome in ("declined", "SUCCEEDED", "BLOCKED", "ACCEPTED"):
+            admin, ui = self.admin(["exit"], consent=outcome != "declined")
+            replies = [(0, {"state": "NOT_FOUND"}), (0, offered), (0, {"state": outcome, "id": ident})]
+            with (patch.object(admin, "python", return_value="/fixture/python"),
+                  patch.object(setup, "bridge_local", side_effect=replies) as command):
+                self.start(admin, self.state())
+            self.assertEqual([c.args[2] for c in command.call_args_list],
+                             ["update-status", "update-info"] + ([] if outcome == "declined" else ["update-apply"]))
+            self.assertEqual(len(ui.confirmations), 1)
+            self.assertEqual(ui.menu.called, outcome != "SUCCEEDED")
+            self.assertEqual("Actualización completada" in str(ui.shown), outcome == "SUCCEEDED")
+            if outcome == "SUCCEEDED":
+                self.assertIn("Vuelve a ejecutar luchtar", str(ui.shown))
+
+    def test_startup_preserves_bridge_permissions_and_recovery(self):
+        for status in (self.state(maintenance_enabled=False), self.state(maintenance_state="RUNNING"),
+                       self.state(maintenance_state="LOCAL_RECOVERY_REQUIRED")):
+            admin, ui = self.admin(["exit"])
+            with patch.object(setup, "bridge_local") as command:
+                self.start(admin, status)
+                command.assert_not_called()
+            self.assertFalse(ui.confirmations)
+            self.assertEqual(bool(ui.shown), status["maintenance_state"] == "LOCAL_RECOVERY_REQUIRED")
+        for info in ((1, {}), (0, {"state": "current"}), (0, {"state": "not_authorized"}),
+                     (0, {"state": "unverified"})):
+            admin, ui = self.admin(["exit"])
+            with (patch.object(admin, "python", return_value="/fixture/python"),
+                  patch.object(setup, "bridge_local", side_effect=[(0, {"state": "NOT_FOUND"}), info])):
+                self.start(admin, self.state())
+            self.assertFalse(ui.confirmations or ui.shown)
+            ui.menu.assert_called_once()
 
     def test_update_reconciles_lost_reply_and_uses_real_state_on_restart(self):
         admin, ui = self.admin([])
@@ -1943,7 +2024,7 @@ class ContextualBridgeMenu(unittest.TestCase):
               patch.object(setup, "installed_revision", return_value=current),
               patch.object(admin.local, "distribution_gate", return_value=True) as install):
             self.assertTrue(admin.update())
-            install.assert_called_once_with("install", confirm=ui.confirm)
+            install.assert_called_once_with("install", confirm=ui.confirm, startup=False)
             install.side_effect = admin.local.ProjectError("CI sin verificar")
             self.assertFalse(admin.update())
             self.assertIn("CI sin verificar", str(ui.shown))
@@ -2311,9 +2392,12 @@ class IntegrationDiscovery(unittest.TestCase):
         user.write_text("fixture-user@example.invalid")
         result = collect()
         methods = result["integrations"]["Infisical"]["authentication"]
+        self.assertEqual(methods[0]["route"], "project-os infisical --machine run")
+        self.assertEqual(methods[1]["verify"], "project-os infisical --verify user")
         self.assertEqual([method["configuration"] for method in methods], ["configured", "unknown"])
         self.assertEqual([method["state"] for method in methods], ["not_assessed", "not_assessed"])
         serialized = json.dumps(result)
+        self.assertNotIn("project-os-v3 ", serialized)
         for private in ("fixture-id", "fixture-secret", "eu.infisical.com",
                         "fixture-resource-id", "fixture-user", "/fixture/private/location"):
             self.assertNotIn(private, serialized)

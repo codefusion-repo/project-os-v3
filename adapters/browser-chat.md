@@ -18,7 +18,7 @@ Respeta la vía indicada por el PM. Si no, elige según alcance, evidencia, capa
 
 Evita concurrencia sobre un checkout. Antes de cambiar de ejecutor confirma fin y reconcilia archivos, refs y efectos.
 
-Tras el contexto central, si falta evidencia pertinente usa `operational_diagnostics(section="integrations")`. Si falta la sección, usa el launcher instalado o una ruta nativa verificable e indica el límite. PATH y configuración no acreditan acceso. En Infisical elige Universal Auth. Verifica el método y recurso pertinentes mediante Job autorizado. [Rutas](../local-bridge/README.md#descubrimiento-de-integraciones)
+Tras el contexto central, si falta evidencia pertinente usa `operational_diagnostics(section="integrations")`. Si falta la sección, usa `project-os integrations` o una ruta nativa verificable e indica el límite. PATH y configuración no acreditan acceso. En Infisical elige Universal Auth. Verifica el método y recurso pertinentes mediante Job autorizado. [Rutas](../docs/PRODUCT.md#descubrimiento-de-integraciones)
 
 ### Invocación de Codex en WSL dedicado
 

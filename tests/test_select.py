@@ -510,7 +510,7 @@ class AdministrationTerminal(unittest.TestCase):
                     data.extend(os.read(master, 65536))
             try:
                 wait_for("Esc volver".encode())
-                for fragment in ("PROJECT OS v3", "Menú principal", "Local Bridge",
+                for fragment in ("LUCHTAR", "Menú principal", "Local Bridge",
                                  "Conexión Browser comprobada", "última verificación:",
                                  "Agregar y administrar carpetas vinculadas (opcional)",
                                  "Instalar y conectar proveedores", "Consultar ejecuciones y resultados",
