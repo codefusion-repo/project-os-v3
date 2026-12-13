@@ -21,7 +21,7 @@ try:
         policy = stream.read(128 * 1024)
 except OSError:
     raise SystemExit("No se pudo leer el verificador del clon oficial.") from None
-if sha256(policy).hexdigest() != "1253745d68e36449955bbae73ac9a35c6aa6a7616d67df48d1be67ac7e6ee0f2":
+if sha256(policy).hexdigest() != "7d59696f25403662c64e2aed27b1d538b524030663848f5560b2d82b1060aa4e":
     raise SystemExit("El verificador no coincide con el acreditado por install.sh.")
 scope = {"__name__": "distribution", "__file__": str(verifier)}
 exec(compile(policy, str(verifier), "exec"), scope)

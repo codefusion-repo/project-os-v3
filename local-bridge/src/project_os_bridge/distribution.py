@@ -413,7 +413,7 @@ def bridge_update(kit, head, confirm):
             or previous["state"] == "LOCAL_RECOVERY_REQUIRED" and not previous.get("archived")
             or previous.get("outcome_pending") or previous.get("archive_pending")):
         ident = previous["id"]
-        raise ProjectError(f"Mantenimiento pendiente. Consulta project-os-v3 bridge-local update-status {ident}.")
+        raise ProjectError(f"Mantenimiento pendiente. Consulta project-os bridge-local update-status {ident}.")
     python = provider.bridge_runtime(kit)
     if not python:
         raise ProjectError("El runtime Bridge no se pudo acreditar. Usa la recuperación local.")
@@ -428,7 +428,7 @@ def bridge_update(kit, head, confirm):
             (current, bound, _), _, _ = checkout(kit)
             if current != head or bound != head or present(kit / PENDING):
                 raise ProjectError("La publicación de la distribución cambió. Se conserva.")
-            return current_ui(kit, Path.home() / ".local/bin/project-os-v3", head, confirm, lock_fd)
+            return current_ui(kit, Path.home() / ".local/bin/project-os", head, confirm, lock_fd)
     if result.get("state") != "available":
         raise ProjectError("Actualización Bridge indisponible: " + result.get("state", "sin verificar") + ".")
     after = previous.get("id", "none")
@@ -551,7 +551,7 @@ def publish_installation(kit, launcher, ui, first, bound, target, approved, lock
 def install(confirm=terminal_consent, *, source=None, recover=None):
     home = Path.home()
     kit = managed_path()
-    launcher = home / ".local/bin/project-os-v3"
+    launcher = home / ".local/bin/project-os"
     if source is not None and (source == kit or source in kit.parents or kit in source.parents):
         raise ProjectError("Ejecuta install.sh desde un clon separado de la distribución gestionada.")
     installation_parent(kit, home)

@@ -339,14 +339,14 @@ other=custom
             $repoDir = "$dir/.local/share/luchtar/.git"
             $null = [IO.Directory]::CreateDirectory($repoDir)
             $null = [IO.Directory]::CreateDirectory("$dir/.local/bin")
-            foreach ($bin in './entry','.local/bin/project-os-v3') {
+            foreach ($bin in './entry','.local/bin/project-os') {
                 & /bin/touch $bin
                 & /bin/chmod 700 $bin
             }
             Assert-True (Test-Luchtar Luchtar) 'instalacion disponible'
             & /bin/touch "$repoDir/project-os-ui-pending"
             Assert-True (Test-Luchtar Luchtar) 'journal con launcher se resuelve sin bootstrap'
-            [IO.File]::Delete("$dir/.local/bin/project-os-v3")
+            [IO.File]::Delete("$dir/.local/bin/project-os")
             Assert-True (!(Test-Luchtar Luchtar)) 'alta incompleta sin launcher requiere instalador'
         } finally {
             Pop-Location

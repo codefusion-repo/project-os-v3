@@ -261,7 +261,7 @@ function New-Luchtar {
 function Test-Luchtar($Name) {
     # Only explicit --exec. Never start an interactive distro OOBE or a root menu.
     $probe = '/usr/bin/grep -qx ID=ubuntu /etc/os-release && /usr/bin/grep -Pqx ''VERSION_ID=\x2224[.]04\x22'' /etc/os-release || exit 2; ' +
-             'test $(/usr/bin/id -u) -ne 0 && test -x /usr/local/sbin/luchtar && test -x ~/.local/bin/project-os-v3 && test -d ~/.local/share/luchtar/.git'
+             'test $(/usr/bin/id -u) -ne 0 && test -x /usr/local/sbin/luchtar && test -x ~/.local/bin/project-os && test -d ~/.local/share/luchtar/.git'
     & $script:Wsl --distribution $Name --cd / --exec /bin/sh -c $probe
     if ($LASTEXITCODE -notin 0,1) { throw "No se confirmo Ubuntu 24.04 en $Name. Se conserva el destino." }
     return $LASTEXITCODE -eq 0

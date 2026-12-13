@@ -1059,7 +1059,7 @@ class Maintenance:
         return head, branch
 
     def verify_launcher(self, head, alternate=None):
-        launcher = Path.home() / ".local/bin/project-os-v3"
+        launcher = Path.home() / ".local/bin/project-os"
         if launcher.resolve(strict=True) != launcher or launcher.lstat().st_mode & 0o7777 != 0o700:
             raise RuntimeError("Launcher publication incomplete")
         for parent in launcher.parents:
@@ -1338,7 +1338,7 @@ class Maintenance:
             integrated_head = integrated[0]
             alternate = target if integrated_head == target else None
             if not self.verify_launcher(bound, alternate):
-                launcher = Path.home() / ".local/bin/project-os-v3"
+                launcher = Path.home() / ".local/bin/project-os"
                 distribution_ui.publish(self.kit, bound, launcher, alternate)
             if bound != head:
                 if head != target or bound not in git(self.kit, "rev-list", "--first-parent", target).splitlines():

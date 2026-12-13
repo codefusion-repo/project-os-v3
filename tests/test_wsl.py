@@ -239,7 +239,7 @@ class Preparation(unittest.TestCase):
         runtime.mkdir()
         bus = self.enterContext(socket.socket(socket.AF_UNIX))
         bus.bind(str(runtime / "bus"))
-        launcher = self.root / ".local/bin/project-os-v3"
+        launcher = self.root / ".local/bin/project-os"
         launcher.parent.mkdir(parents=True)
         launcher.write_text('#!/bin/bash\necho "$LUCHTAR_CONSOLE $LUCHTAR_RETURN" >> "$HOME/runs"\nexit 46\n')
         launcher.chmod(0o700)
@@ -329,7 +329,7 @@ class Preparation(unittest.TestCase):
             self.assertIn("--login", first.args)
             self.assertEqual(first.args[-1], "worker")
             self.assertIn("exec ./install.sh", first.args[-2])
-            self.assertIn("command -v project-os-v3", second.args[-2])
+            self.assertIn("command -v project-os", second.args[-2])
             self.assertIn(SHA, second.args[-2])
             self.assertNotIn("PATH=", second.args[-2])
             self.command.return_value.returncode = 1

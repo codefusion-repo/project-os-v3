@@ -422,7 +422,7 @@ def install(name, source, sha):
             "Instalación pendiente. Consulta el diagnóstico del instalador y repite la entrada.")
     require(as_operator(name, f"""
 set -eu
-test "$(command -v project-os-v3)" = "$HOME/.local/bin/project-os-v3"
+test "$(command -v project-os)" = "$HOME/.local/bin/project-os"
 test "$(/usr/bin/git -C "$HOME/.local/share/luchtar" rev-parse refs/project-os/installed-v1)" = {sha}
 """) == 0, "Launcher o revisión pendiente. Revisa el perfil y el estado de mantenimiento.")
 
@@ -512,7 +512,7 @@ def dispatch(name, action, args):
             raise SystemExit(41)
         os.environ["LUCHTAR_CONSOLE"] = "1"
         os.environ["LUCHTAR_RETURN"] = args[0]
-        checks += 'exec "$HOME/.local/bin/project-os-v3"'
+        checks += 'exec "$HOME/.local/bin/project-os"'
     os.execl("/bin/bash", "bash", "--noprofile", "--norc", "-p", "-c", checks)
 
 
