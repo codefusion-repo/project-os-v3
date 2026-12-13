@@ -4,7 +4,7 @@
 
 En una distribución nueva y dedicada, confirma WSL2, usuario no root, systemd de usuario y los límites de [seguridad](SECURITY.md). Las opciones `[automount] enabled=false` y `[interop] enabled=false` con `appendWindowsPath=false` requieren comprobar los efectos tras reiniciar la distribución. Usa herramientas nativas ya instaladas cuando sean apropiadas.
 
-1. Ejecuta la [entrada pública](../README.md#instalar-y-actualizar) y sigue la [preparación opcional de Bridge](README.md#instalación-limpia) si corresponde. Guarda SHA y hash de wheel observados y comprueba que las preferencias pueden comenzar vacías.
+1. Ejecuta la [entrada pública](../README.md#instalar-y-actualizar) y sigue la [preparación opcional de Bridge](../README.md#conectar-con-chatgpt) si corresponde. Guarda SHA y hash de wheel observados y comprueba que las preferencias pueden comenzar vacías.
 2. Prepara la instancia privada y conecta Browser. Correlaciona el estado local del servicio con una llamada autenticada `health`. Comprueba el SHA y `complete` de la metodología. Comprueba el resultado autenticado antes de trabajar.
 
 ## Aprovisionar y repetir
@@ -111,7 +111,7 @@ Si se interrumpe una operación, deja el servicio detenido y consulta su estado 
 
 Si el servicio pierde un Job, consulta `get_job_evidence` y `reconcile_job`. La lectura `health` distingue capacidad perdida del dispatcher, mantenimiento y cwd solapados. Si queda limpieza sin confirmar, verifica el estado de la unidad. Una parada local autorizada puede vaciar su cgroup tras la pérdida del dueño. Verifica la parada, conecta explícitamente si corresponde y comprueba que el Job anterior conserva `INTERRUPTED`. Si falta evidencia de la frontera, conserva la incertidumbre hasta un resultado durable o cambio de boot. Revocar o parar durante mantenimiento conserva sus registros y puede requerir recuperación local del runtime. Verifica por separado los efectos en proveedores. El runner nunca reejecuta trabajo despachado. Para artefactos usa el registro original, comprueba los bytes y reconcilia los efectos de entrega mediante el identificador nativo guardado.
 
-Ver [contrato Bridge](README.md), [WorkOS](WORKOS.md) y [operación remota WSL](REMOTE-WSL.md).
+Ver [contrato Bridge](README.md) y [conexión y primer uso desde ChatGPT](../README.md#conectar-con-chatgpt).
 
 
 ### Configuración y recuperación de sesiones nativas
@@ -139,7 +139,7 @@ En Proyectos → Agregar carpeta, comprueba que aparecen checkouts del home no v
 
 ### Guías contextuales y limpieza de pantalla
 
-Cada menú de Integraciones incluye preparación, autenticación y límites propios del proveedor. **Google Drive** permite configurar, reconectar, verificar o retirar la credencial de entrega de Bridge, con la guía de Google Cloud y JSON Desktop; Infisical distingue SSO y Universal Auth; Local Bridge remite a WORKOS.md. Verificar no sustituye una prueba de acceso a recursos o entrega. Al volver de menús y reconocer resultados, se limpia la vista visible del terminal sin borrar scrollback ni logs de Jobs; las salidas nativas de configuración se conservan hasta reconocer el resultado.
+Cada menú de Integraciones incluye preparación, autenticación y límites propios del proveedor. **Google Drive** permite configurar, reconectar, verificar o retirar la credencial de entrega de Bridge, con la guía de Google Cloud y JSON Desktop; Infisical distingue SSO y Universal Auth; Local Bridge remite a la sección Conectar con ChatGPT del README principal. Verificar no sustituye una prueba de acceso a recursos o entrega. Al volver de menús y reconocer resultados, se limpia la vista visible del terminal sin borrar scrollback ni logs de Jobs; las salidas nativas de configuración se conservan hasta reconocer el resultado.
 
 ### Versiones de proveedores
 

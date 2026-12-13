@@ -1,4 +1,4 @@
-# Gobernanza de Project OS v3
+# Gobernanza de Luchtar
 
 La distribución oficial está mantenida por CodeFusion a través de la cuenta [codefusion-repo](https://github.com/codefusion-repo), propietaria del [repositorio](https://github.com/codefusion-repo/project-os-v3). Las contribuciones conservan los derechos de sus titulares y se reciben según [Apache-2.0](LICENSE), sin cesión automática de copyright.
 

@@ -436,7 +436,7 @@ def render(operation, selected, context, locator, operations, skills, templates,
                 source(skills[name])
         finally:
             TRACK_SOURCE = False
-    out = [MARKER, '# Prompt operativo Project OS v3', '',
+    out = [MARKER, '# Prompt operativo Project OS', '',
            f'**Proyecto:** {project_name or "No indicado"}',
            f'**Repositorios conocidos (sin verificar):** {", ".join(visible_repositories) if visible_repositories else "No indicados dentro del alcance"}',
            f'**Alcance explícito:** {", ".join(scope) if scope else "No restringido; identifica los repositorios necesarios para la tarea."}',
@@ -500,7 +500,7 @@ def adoption_prompt(revision, repositories=None, scope=None, project_name=''):
     scope = list(scope or [])
     visible_repositories = [repo for repo in repositories if not scope or repo.casefold() in {entry.casefold() for entry in scope}]
     text = f'''{MARKER}
-# Adaptar proyecto a Project OS v3
+# Adoptar la metodología Project OS
 
 **Proyecto:** {project_name or "No indicado"}
 **Repositorios conocidos (sin verificar):** {", ".join(visible_repositories) if visible_repositories else "No indicados dentro del alcance"}

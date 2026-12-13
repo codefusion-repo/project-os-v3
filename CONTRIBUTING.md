@@ -1,4 +1,4 @@
-# Contribuir a Project OS v3
+# Contribuir a Luchtar
 
 Gracias por contribuir. Lee [AGENTS.md](AGENTS.md), [PROJECT_OS.md](PROJECT_OS.md) y [código de conducta](CODE_OF_CONDUCT.md). La metodología define el trabajo verificable; no concede permisos sobre sistemas ni cuentas.
 

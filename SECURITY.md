@@ -2,7 +2,7 @@
 
 ## Versiones soportadas
 
-Project OS v3 está en desarrollo activo. La revisión integrada actual de main y la instalación central compatible con el receipt verificado son el objetivo de correcciones de seguridad. No se promete soporte de ramas históricas ni un SLA. Consulta [releases](https://github.com/codefusion-repo/project-os-v3/releases) y [contrato de producto](docs/PRODUCT.md).
+Luchtar está en desarrollo activo. La revisión integrada actual de main y la instalación central compatible con el receipt verificado son el objetivo de correcciones de seguridad. No se promete soporte de ramas históricas ni un SLA. Consulta [releases](https://github.com/codefusion-repo/project-os-v3/releases) y [contrato de producto](docs/PRODUCT.md).
 
 ## Reporte privado
 

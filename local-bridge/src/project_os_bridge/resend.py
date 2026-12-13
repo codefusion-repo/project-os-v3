@@ -300,7 +300,7 @@ def email_body(kind, ident, state, ended, *, metadata=None, include_label=False)
             add("Recipient receipt", "Unverified — use your authorized Drive account")
         note = ("Recorded terminal outcome. Successful execution does not establish "
                 "a verified deployment, review, merge, artifact availability or recipient delivery. "
-                "Consult private Project OS evidence.")
+                "Consult private Luchtar evidence.")
     else:
         for key,title in (("expected_sha","Previous revision"),("target_sha","Target revision")):
             value=metadata.get(key)
@@ -331,14 +331,14 @@ def email_body(kind, ident, state, ended, *, metadata=None, include_label=False)
             'style="padding:24px 12px"><tr><td align="center"><table role="presentation" '
             'width="100%" style="max-width:560px;background:#ffffff;border-radius:16px;'
             'border:1px solid #e2e8f0"><tr><td style="padding:28px">'
-            '<p style="font-size:12px;font-weight:bold;letter-spacing:2px;color:#475569">PROJECT OS</p>'
+            '<p style="font-size:12px;font-weight:bold;letter-spacing:2px;color:#475569">LUCHTAR by CodeFusion</p>'
             '<span style="font-weight:bold;color:' + COLORS[state] + '">' + html.escape(state)
             + '</span><h1 style="font-size:24px;line-height:1.3">' + html.escape(operation)
             + '</h1><table role="presentation" width="100%">' + rows + '</table>' + buttons + '<hr style="border:0;'
             'border-top:1px solid #e2e8f0"><p style="font-size:13px;line-height:1.6;color:#475569">'
             + html.escape(note) + '</p></td></tr></table></td></tr></table></body></html>')
-    return {"subject":"Project OS | " + state + " | " + operation,
-            "html":body,"text":"Project OS — " + state + " | " + operation + "\n"
+    return {"subject":"Luchtar | " + state + " | " + operation,
+            "html":body,"text":"Luchtar — " + state + " | " + operation + "\n"
             + "\n".join(k + ": " + v for k,v in details)
             + "".join("\n" + name + ": " + url for url,name in links.items()) + "\n\n" + note}
 

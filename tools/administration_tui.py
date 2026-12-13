@@ -1,4 +1,4 @@
-"""Administration menus for the Project OS installation."""
+"""Administration menus for Luchtar."""
 import asyncio
 from collections import Counter
 from contextlib import contextmanager, nullcontext
@@ -32,8 +32,8 @@ STYLE = Style.from_dict({
     "pending": "#d0bd85", "error": "#e89b91",
     "prompt": "bold fg:#a6c8ff",
 })
-TITLE = "PROJECT OS v3"
-SUBTITLE = "Agent Development Environment"
+TITLE = "LUCHTAR"
+SUBTITLE = "by CodeFusion · Entorno de ingeniería"
 
 
 def clean(value):
@@ -875,7 +875,7 @@ class Administration:
             if choice in (None, "back"):
                 return
             if self.ui.confirm("Cambiar acceso al mantenimiento remoto", [
-                    "La opción permite solicitar reemplazo del runtime de Project OS con revisión y CI verificados."]):
+                    "La opción permite solicitar reemplazo del runtime de Luchtar con revisión y CI verificados."]):
                 self.action("maintenance-access", "disable" if enabled else "enable")
 
     @staticmethod

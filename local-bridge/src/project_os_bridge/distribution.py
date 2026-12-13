@@ -394,7 +394,7 @@ def current_ui(kit, launcher, revision, confirm, lock_fd, *, committed=False):
         sync_dir(kit / ".git")
         print("Publicación de la distribución confirmada.")
         return True
-    print("Entorno UI reparado." if repaired else "Project OS v3 está al día.")
+    print("Entorno UI reparado." if repaired else "Luchtar está al día.")
     return repaired
 
 
@@ -508,7 +508,7 @@ def standalone(kit, launcher, confirm, snapshot, lock_fd, *, recover=None):
         raise
     if approved is None:
         return current_ui(kit, launcher, bound, confirm, lock_fd)
-    if not confirm("Reanudar instalación" if attempt else "Actualizar Project OS v3",
+    if not confirm("Reanudar instalación" if attempt else "Actualizar Luchtar",
                    ["Revisión " + target, "Si hace falta, se reparará el entorno UI instalado."]):
         return False
     evidence(target, expected=approved)
@@ -545,7 +545,7 @@ def publish_installation(kit, launcher, ui, first, bound, target, approved, lock
             INSTALL_REF, target, bound, lock_fd=lock_fd)
     (kit / PENDING).unlink()
     sync_dir(kit / ".git")
-    print("Project OS v3 instalado · " + target)
+    print("Luchtar instalado · " + target)
 
 
 def install(confirm=terminal_consent, *, source=None, recover=None):
@@ -576,7 +576,7 @@ def install(confirm=terminal_consent, *, source=None, recover=None):
         raise ProjectError("Existe una instancia privada sin distribución vinculada. Se conserva.")
     target = canonical_main()
     approved = evidence(target)
-    if not confirm("Instalar Project OS v3", ["Revisión " + target, "Destino " + str(kit)]):
+    if not confirm("Instalar Luchtar", ["Revisión " + target, "Destino " + str(kit)]):
         return False
     evidence(target, expected=approved)
     installation_parent(kit, home, create=True)

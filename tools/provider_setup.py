@@ -269,7 +269,7 @@ def guide(mode, run=probe, out=print):
     """Print installation capabilities for noninteractive setups."""
     if mode not in MODES:
         raise ValueError("Modo inválido")
-    out("Project OS — configuración de proveedores de la instalación")
+    out("Luchtar — configuración de proveedores de la instalación")
     for name in ("git", "gh", "python3", "codex", "infisical", "vercel", "wrangler", "netlify", "firebase", "aws", "oci", "gcloud", "adb", "systemctl"):
         rc, _ = version_output([name, "--version"], run=run)
         out(name + ": " + ("AVAILABLE" if rc == 0 else "UNAVAILABLE_OR_FAILED"))
@@ -278,7 +278,7 @@ def guide(mode, run=probe, out=print):
     if mode in ("chatgpt", "both"):
         out("ChatGPT: usa GitHub Connector para trabajo remoto. Local Bridge es opcional.")
         out("En Integraciones → Local Bridge prepara HTTPS y WorkOS y comprueba health autenticado.")
-    out("Consulta README.md, local-bridge/WORKOS.md y WSL-VALIDATION.md.")
+    out("Consulta README.md y local-bridge/WSL-VALIDATION.md.")
     out("AVAILABLE indica que se pudo ejecutar el binario. Verifica la sesión nativa en Integraciones.")
     return 0
 
@@ -336,7 +336,7 @@ PROVIDER_GUIDANCE = {
         "Resource Indicator: URL MCP pública exacta del conector. Clave runtime del túnel: Read + Use.",
         "Configura OAuth/CIMD en ChatGPT con el dominio AuthKit sin barra final.",
         "Introduce los valores privados solo en la TUI local. Reconectar reutiliza la instancia.",
-        "Comprueba health autenticado desde Browser. Guía: local-bridge/WORKOS.md."),
+        "Comprueba health autenticado desde Browser. Guía: README.md, Conectar con ChatGPT."),
     "Infisical": (
         "Usuario: navegador/SSO o CLI. Machine Identity: habilita Universal Auth en Infisical.",
         "Selecciona la instancia HTTPS correcta y prepara Client ID y Client Secret.",
