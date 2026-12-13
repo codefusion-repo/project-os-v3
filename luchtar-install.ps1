@@ -261,8 +261,7 @@ function New-Luchtar {
 function Test-Luchtar($Name) {
     # Only explicit --exec. Never start an interactive distro OOBE or a root menu.
     $probe = '/usr/bin/grep -qx ID=ubuntu /etc/os-release && /usr/bin/grep -Pqx ''VERSION_ID=\x2224[.]04\x22'' /etc/os-release || exit 2; ' +
-             'test $(/usr/bin/id -u) -ne 0 && test -x /usr/local/sbin/luchtar && test -x ~/.local/bin/project-os-v3 && test -d ~/.local/share/luchtar/.git && ' +
-             'test ! -e ~/.local/share/luchtar/.git/project-os-ui-pending'
+             'test $(/usr/bin/id -u) -ne 0 && test -x /usr/local/sbin/luchtar && test -x ~/.local/bin/project-os-v3 && test -d ~/.local/share/luchtar/.git'
     & $script:Wsl --distribution $Name --cd / --exec /bin/sh -c $probe
     if ($LASTEXITCODE -notin 0,1) { throw "No se confirmo Ubuntu 24.04 en $Name. Se conserva el destino." }
     return $LASTEXITCODE -eq 0
@@ -393,7 +392,7 @@ function Start-Luchtar($Name, $Selection) {
             throw 'Cambio global pendiente. Guarda el trabajo y reinicia la VM de WSL antes de repetir.'
         }
     }
-    if ($create -or !(Test-Luchtar $Name) -or $Reparar) {
+    if ($create -or !(Test-Luchtar $Name)) {
         $action = if ($create) { 'Crear Ubuntu 24.04 WSL2 y preparar' } else { 'Preparar' }
         if ((Read-Host "$action $Name con root e instalar Luchtar [s/N]") -ne 's') { throw 'Preparacion cancelada.' }
         $sha = Get-OfficialMain
@@ -460,7 +459,7 @@ function Open-Luchtar([string]$Name, $Selection, $Saved) {
     try {
         if ($session.StandardOutput.BaseStream.ReadByte() -ne 46) { throw 'Revisa la instalacion de Ubuntu y su sesion.' }
         if ($Selection -and $Name -ne $Saved) { [IO.File]::WriteAllText($Selection, $Name) }
-        $menu = 'home'
+        $menu = if ($Reparar) { 'repair' } else { 'home' }
         while (!$session.HasExited) {
             & $script:Wsl --distribution $Name --cd '~' --exec /usr/local/sbin/luchtar open $menu
             $code = $LASTEXITCODE
@@ -468,7 +467,7 @@ function Open-Luchtar([string]$Name, $Selection, $Saved) {
             if (!$requests.ContainsKey($code)) { throw 'No se pudo abrir Luchtar. Revisa la instalacion y usa luchtar -Reparar si corresponde.' }
             if ($session.HasExited) { break }
             $packages = $requests[$code]
-            $menu = if ($code -le 42) { 'Git y GitHub' } elseif ($code -eq 43) { 'ADB' } else { 'AWS CLI v2' }
+            $menu = if ($code -eq 41 -and $menu -eq 'repair') { 'repair' } elseif ($code -le 42) { 'Git y GitHub' } elseif ($code -eq 43) { 'ADB' } else { 'AWS CLI v2' }
             if (!(Confirm-Packages $Name $packages)) {
                 if ($code -eq 41) { throw 'Git es necesario para abrir Luchtar.' }
                 continue

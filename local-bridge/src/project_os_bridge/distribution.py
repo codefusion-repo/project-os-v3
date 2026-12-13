@@ -222,26 +222,6 @@ def installation_parent(kit, home, *, create=False):
         raise ProjectError("La instalación debe estar fuera de un proyecto Git.")
 
 
-def reject_legacy_installation(home):
-    legacy = home / "project-os-v3"
-    if legacy.is_symlink() or not legacy.is_dir():
-        return
-    git_dir = legacy / ".git"
-    if (not git_dir.is_symlink() and git_dir.is_dir()
-            and (present(git_dir / "project-os-ui-pending")
-                 or present(git_dir / INSTALL_REF)
-                 or present(git_dir / "packed-refs") and legacy_receipt(legacy))):
-        raise ProjectError("Se detectó una distribución prototipo en ~/project-os-v3. "
-                           "Se conserva; consulta el límite de instalación en la guía de recuperación.")
-
-
-def legacy_receipt(legacy):
-    try:
-        return bool(SHA.fullmatch(git(legacy, "show-ref", "--verify", "--hash", INSTALL_REF)))
-    except subprocess.CalledProcessError:
-        return False
-
-
 def private_file(path, limit, *, mode=None):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
@@ -408,7 +388,7 @@ def current_ui(kit, launcher, revision, confirm, lock_fd, *, committed=False):
     ui.check_launcher(kit, launcher, revision)
     repaired = ui.prepare(kit, revision, previous=revision, lock_fd=lock_fd, confirm_repair=confirm)
     if repaired is None:
-        return False
+        return None
     if committed:
         (kit / PENDING).unlink()
         sync_dir(kit / ".git")
@@ -493,15 +473,21 @@ def retire_attempt(kit, launcher, snapshot, confirm, lock_fd, reason):
         destination = archive.with_name(f"{archive.name}-{suffix}")
     publish_new(kit / PENDING, destination)
     sync_dir(kit / ".git")
-    print("Publicación previa restaurada · " + first + ". Ejecuta de nuevo ./install.sh para actualizar.")
+    print("Publicación previa restaurada · " + first + ". Usa Actualización en la TUI para actualizar.")
     return True
 
 
-def standalone(kit, launcher, confirm, snapshot, lock_fd):
+def standalone(kit, launcher, confirm, snapshot, lock_fd, *, recover=None):
     state, attempt, tree = snapshot
     head, bound, integrated = state
     if not attempt and (head != bound or integrated != bound):
         raise ProjectError("HEAD o el ref integrado difieren de la distribución instalada. Se conserva.")
+    if recover:
+        if bound != recover:
+            raise ProjectError("Cambió la instalación. Repite la entrada.")
+        if not attempt:
+            # UI only, including a runtime installed before instance setup.
+            return current_ui(kit, launcher, bound, confirm, lock_fd) is not None
     if attempt and head == bound == attempt[1] and attempt[0] != "initial":
         # The installed ref is the commit point. Main is no longer needed.
         return current_ui(kit, launcher, bound, confirm, lock_fd, committed=True)
@@ -562,14 +548,14 @@ def publish_installation(kit, launcher, ui, first, bound, target, approved, lock
     print("Project OS v3 instalado · " + target)
 
 
-def install(confirm=terminal_consent, *, source=None):
+def install(confirm=terminal_consent, *, source=None, recover=None):
     home = Path.home()
     kit = managed_path()
     launcher = home / ".local/bin/project-os-v3"
     if source is not None and (source == kit or source in kit.parents or kit in source.parents):
         raise ProjectError("Ejecuta install.sh desde un clon separado de la distribución gestionada.")
     installation_parent(kit, home)
-    if os.path.lexists(kit):
+    if recover or os.path.lexists(kit):
         # Do not hold the Git lock across a systemd dispatch. Bridge uses its
         # own admission lock and the coordinator acquires this lock for writes.
         with installation_lock(kit) as lock_fd:
@@ -579,11 +565,13 @@ def install(confirm=terminal_consent, *, source=None):
                 private_dir(guard)
             pending_bridge = present(guard / "active.json")
             managed_bridge = pending_bridge or present(bridge / ".venv") or present(home / ".project-os-bridge")
-            if not managed_bridge:
-                return standalone(kit, launcher, confirm, checkout(kit, launcher=launcher), lock_fd)
+            if recover or not managed_bridge:
+                snapshot = checkout(kit, launcher=launcher)
+                if managed_bridge and snapshot[1]:
+                    raise ProjectError("Intento de distribución en conflicto con Bridge. Se conserva.")
+                return standalone(kit, launcher, confirm, snapshot, lock_fd, recover=recover)
             (_, bound, _), _, _ = checkout(kit)
         return bridge_update(kit, bound, confirm)
-    reject_legacy_installation(home)
     if os.path.lexists(home / ".project-os-bridge"):
         raise ProjectError("Existe una instancia privada sin distribución vinculada. Se conserva.")
     target = canonical_main()
@@ -619,12 +607,12 @@ def install(confirm=terminal_consent, *, source=None):
     return True
 
 
-def main(*, source=None):
+def main(*, source=None, recover=None):
     if len(sys.argv) != 1 or sys.platform != "linux" or os.getuid() == 0 or sys.version_info[:2] < (3, 9):
         raise SystemExit("Usa la entrada oficial sin argumentos en Linux/WSL con Python y un usuario sin privilegios.")
     os.umask(0o077)
     try:
-        install(source=source)
+        return install(source=source, recover=recover)
     except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
         message = str(exc) if isinstance(exc, ProjectError) else (
             "No se pudo completar la instalación. Conserva la evidencia y consulta la recuperación local.")

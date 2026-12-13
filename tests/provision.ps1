@@ -345,7 +345,9 @@ other=custom
             }
             Assert-True (Test-Luchtar Luchtar) 'instalacion disponible'
             & /bin/touch "$repoDir/project-os-ui-pending"
-            Assert-True (!(Test-Luchtar Luchtar)) 'publicacion pendiente'
+            Assert-True (Test-Luchtar Luchtar) 'journal con launcher se resuelve sin bootstrap'
+            [IO.File]::Delete("$dir/.local/bin/project-os-v3")
+            Assert-True (!(Test-Luchtar Luchtar)) 'alta incompleta sin launcher requiere instalador'
         } finally {
             Pop-Location
             $env:HOME = $oldHome
@@ -406,8 +408,9 @@ other=custom
         Start-Luchtar '' $selection
         Assert-True (($script:Opened -join ',') -ceq 'Luchtar,Luchtar,Otra Ubuntu,Otra Ubuntu') 'destino seleccionado y recordado'
         $Reparar = $true
-        $script:Answer = 'n'
-        Assert-Blocked { Start-Luchtar '' $selection } 'cancelada'
+        $before = $script:Downloads
+        Start-Luchtar '' $selection
+        Assert-True ($script:Downloads -eq $before -and $script:Opened.Count -eq 5) 'reparar sin preparar root'
         $script:Names = 'Luchtar'
         Assert-Blocked { Start-Luchtar '' $selection } 'nombre'
         Assert-True (!($script:Calls -match 'shutdown|unregister|--terminate Otra')) 'coexistencia'
@@ -460,7 +463,9 @@ exit "$code"
     $script:Job = @()
     [IO.File]::WriteAllText("$dir/codes", "0`n")
     $savedFile = Join-Path $dir 'distribution.txt'
+    $Reparar = $true
     Open-Luchtar 'Otra Ubuntu' $savedFile
+    $Reparar = $false
     Assert-True ([IO.File]::ReadAllText($savedFile) -ceq 'Otra Ubuntu') 'destino tras login verificado'
     Assert-True (![IO.File]::Exists("$dir/apt") -and !$script:Proposals.Count) 'apertura sin autorizacion'
     Assert-True ([IO.File]::Exists("$dir/closed")) 'salida y limpieza'
@@ -472,7 +477,7 @@ exit "$code"
     Assert-True (($script:Proposals -join ',') -ceq 'unzip gpg,unzip gpg,unzip gpg,gh,adb,git') 'propuestas cerradas'
     Assert-True ($apt.Count -eq 5 -and !(($script:Job + $apt) -ne $closed)) 'misma sesion al cancelar, fallar, instalar y volver'
     Assert-True (([IO.File]::ReadAllLines("$dir/menus") -join ',') -ceq
-        'home,home,AWS CLI v2,AWS CLI v2,AWS CLI v2,Git y GitHub,ADB,Git y GitHub') 'regreso automatico'
+        'repair,home,AWS CLI v2,AWS CLI v2,AWS CLI v2,Git y GitHub,ADB,Git y GitHub') 'regreso automatico'
     Assert-True (![IO.File]::Exists("$dir/active")) 'fin de sesion'
     [IO.File]::WriteAllText("$dir/codes", "99`n")
     Assert-Blocked { Open-Luchtar 'Otra Ubuntu' } 'Revisa la instalacion'

@@ -90,15 +90,25 @@ def main():
         argv = provider["local_source_command"](kit, revision, "project_os_bridge.admin", sys.executable)
         os.execv(argv[0], [*argv, "--root", str(home / ".project-os-bridge"), *action])
 
-    selector = kit / "tools/select.py"
-    if (not bound_launcher or git("rev-parse", "HEAD").rstrip(b"\n") != bound
-            or os.path.lexists(kit / ".git/project-os-ui-pending")
-            or selector.resolve(strict=True) != selector or selector.read_bytes() != blob("tools/select.py")):
-        raise ValueError()
     relative = "local-bridge/src/project_os_bridge/distribution.py"
     filename = str(kit / relative)
     policy = {"__file__": filename, "__name__": "distribution"}
     exec(compile(blob(relative), filename, "exec"), policy)
+    pending = kit / policy["PENDING"]
+    if (not args and os.environ.get("LUCHTAR_CONSOLE") == "1"
+            and (os.path.lexists(pending) or os.environ.get("LUCHTAR_RETURN") == "repair")):
+        # Only installed policy, even if a cut already replaced this launcher.
+        if policy["main"](recover=revision):
+            os.environ.pop("LUCHTAR_RETURN", None)
+            sys.stdout.flush()
+            os.execv(launcher, [str(launcher)])
+        return
+
+    selector = kit / "tools/select.py"
+    if (not bound_launcher or git("rev-parse", "HEAD").rstrip(b"\n") != bound
+            or os.path.lexists(pending)
+            or selector.resolve(strict=True) != selector or selector.read_bytes() != blob("tools/select.py")):
+        raise ValueError()
     ui = policy["load_blob"](kit, revision, policy["UI"])
     python = ui.environment(kit, revision)
     os.execv(python, [str(python), "-I", "-B", str(selector), *args])
