@@ -384,8 +384,7 @@ def effective(since, expected, *, quiet=False):
     require(memory > 0 and processors > 0 and any(p.name != "lo" for p in Path("/sys/class/net").iterdir()),
             "Revisa los recursos y la red de WSL desde Windows.")
     if expected:
-        mode, ram, cpu, disk, stamp = (v if v != "-" else "" for v in expected)
-        require(int(stamp) <= boot + 1, "Cambio global pendiente. Guarda el trabajo y reinicia la VM WSL.")
+        mode, ram, cpu, disk = (v if v != "-" else "" for v in expected)
         if mode:
             observed = command("/usr/bin/wslinfo", "--networking-mode", capture=True).stdout.strip().lower()
             require(mode == observed, f"Red efectiva {observed}. Revisa .wslconfig y reinicia WSL.")

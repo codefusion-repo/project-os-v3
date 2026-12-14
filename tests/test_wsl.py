@@ -303,7 +303,7 @@ class Preparation(unittest.TestCase):
         entry = self.root / "luchtar"
         (self.root / "wsl.py").write_bytes(b"fixture")
         user = SimpleNamespace(pw_name="worker", pw_dir=str(self.root), pw_uid=1102)
-        limits = ["nat", "-", "2", "-", "1"]
+        limits = ["nat", "-", "2", "-"]
         def write(path, data, mode, **_):
             path.write_bytes(data)
             path.chmod(mode)
@@ -355,7 +355,7 @@ class Preparation(unittest.TestCase):
         entry = self.root / "luchtar"
         (self.root / "wsl.py").write_bytes(b"fixture")
         user = SimpleNamespace(pw_name="projectos", pw_uid=1000)
-        limits = ["nat", "-", "2", "-", "1"]
+        limits = ["nat", "-", "2", "-"]
         def write(path, data, mode, **_):
             path.write_bytes(data)
             path.chmod(mode)
@@ -383,7 +383,7 @@ class Preparation(unittest.TestCase):
         files = {"/proc/1/stat": "1 (systemd) " + "0 " * 20, "/proc/uptime": "100 0",
                  "/proc/1/comm": "systemd\n", "/proc/self/mountinfo": "1 2 3 4 / - ext4 fs",
                  "/proc/meminfo": "MemTotal: 8100000 kB\nSwapTotal: 4194300 kB\n"}
-        expected = ["mirrored", "8388608", "4", "4194304", "50"]
+        expected = ["mirrored", "8388608", "4", "4194304"]
         self.command.return_value.stdout = "mirrored"
         with (patch.object(Path, "read_text", lambda path: files[str(path)]),
               patch.object(Path, "glob", return_value=[]),
@@ -391,7 +391,7 @@ class Preparation(unittest.TestCase):
               patch.object(wsl.time, "time", return_value=200),
               patch.object(wsl.os, "sched_getaffinity", return_value=set(range(4)))):
             wsl.effective(50, expected)
-            for values in (["nat", *expected[1:]], [*expected[:2], "8", *expected[3:]], [*expected[:4], "190"]):
+            for values in (["nat", *expected[1:]], [*expected[:2], "8", expected[3]], [expected[0], "4000000", *expected[2:]], [*expected[:3], "0"]):
                 with self.assertRaises(SystemExit):
                     wsl.effective(50, values)
             with self.assertRaises(SystemExit):
@@ -540,14 +540,14 @@ class Preparation(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory
         actual = Path.lstat
         parent = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
-        with (patch.object(wsl.sys, "argv", ["", str(ROOT / "provision.sh"), "nat", "-", "2", "-", "1", SHA + ":" + digest, "new"]),
+        with (patch.object(wsl.sys, "argv", ["", str(ROOT / "provision.sh"), "nat", "-", "2", "-", SHA + ":" + digest, "new"]),
               patch.object(Path, "lstat", lambda path: parent if path == Path("/opt") else actual(path)),
               patch.object(tempfile, "TemporaryDirectory", side_effect=lambda **_: temporary(dir=self.root)),
               patch.object(namespace["runpy"], "run_path", side_effect=staged)):
             namespace["bootstrap"]()
             gate["evidence"].assert_called_once_with(SHA)
             self.assertEqual(provision.call_args.args[1], SHA)
-            self.assertEqual(provision.call_args.args[3], ["nat", "-", "2", "-", "1", "new"])
+            self.assertEqual(provision.call_args.args[3], ["nat", "-", "2", "-", "new"])
             with patch.object(parent, "st_uid", 1001), self.assertRaisesRegex(SystemExit, "/opt"):
                 namespace["bootstrap"]()
             with patch.dict(contents, {"wsl.py": contents["wsl.py"] + b"# changed"}), self.assertRaisesRegex(SystemExit, "fuente administrativa"):

@@ -20,9 +20,14 @@ function Assert-Blocked([scriptblock]$Action, $Reason) {
     throw "Se esperaba bloqueo: $Reason"
 }
 function Get-CimInstance { return $script:Machine }
+function Get-Process($Name, $ErrorAction) {
+    Assert-True ($Name -eq 'vmmemWSL') 'consulta solo VM WSL'
+    if ($script:ResidualVm) { return @{ StartTime = $script:VmStart } }
+}
 function Read-Host($Prompt) {
     $script:Prompts++
     if ($Prompt -like 'Nombre de Ubuntu*') { return $script:Choice }
+    if ($script:NewDistroOnConsent -and $Prompt -like 'Crear Ubuntu*') { $script:Names = 'Otra Ubuntu' }
     return $script:Answer
 }
 function Start-Process([string]$FilePath, [string[]]$ArgumentList, [string]$Verb, [switch]$Wait, [switch]$PassThru) {
@@ -45,7 +50,14 @@ function Invoke-WslFixture {
         '--list --verbose' { return "* Otra Ubuntu Running 2" + [Environment]::NewLine + "  Luchtar Stopped $script:Generation" }
         '--install Ubuntu-24.04 --name Luchtar --version 2 --no-launch' {
             if ($script:InstallCode) { $global:LASTEXITCODE = $script:InstallCode; return }
-            $script:Names = "Otra Ubuntu`nLuchtar"
+            Assert-True ($script:Names -or !$script:ResidualVm) 'no crear sobre VM residual de un host vacio'
+            $script:Names = if ($script:Names) { "Otra Ubuntu`nLuchtar" } else { 'Luchtar' }
+            return
+        }
+        '--shutdown' {
+            Assert-True (!$script:Names -and !$script:Active) 'sin parada global con distribuciones'
+            if ($script:ShutdownCode) { $global:LASTEXITCODE = $script:ShutdownCode; return }
+            $script:ResidualVm = $false
             return
         }
         '--terminate Luchtar' { return }
@@ -108,7 +120,9 @@ try {
     $script:Machine.NumberOfLogicalProcessors = 5
     $script:Active = 'Otra'
     Assert-Blocked { Set-WslPolicy $file $Support } 'Configuracion global pendiente'
+    Assert-True (!(Test-Path $file) -and '--shutdown' -notin $script:Calls) 'sin escritura ni parada ajena'
     $script:Active = ''
+    $null = Set-WslPolicy $file $Support
     $same = [IO.File]::ReadAllText($file)
     $script:Machine = $null
     $null = Set-WslPolicy $file $Support
@@ -156,7 +170,7 @@ other=custom
     Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -ceq $before) 'existente en bytes intacto'
     $script:LinuxCode = 0
     Start-Ubuntu Luchtar 'Zml4dHVyZQ==' $existing $file existing ('a' * 40)
-    Assert-True ($script:Calls[-1] -match 'Zml4dHVyZQ== - 8388608 - 2097152 [0-9]+ a{40}:a{64} 1000$') 'limites efectivos en KiB'
+    Assert-True ($script:Calls[-1] -match 'Zml4dHVyZQ== - 8388608 - 2097152 a{40}:a{64} 1000$') 'limites efectivos en KiB'
     $unsupported = $compatible + "`r`nnetworkingMode=mirrored # keep"
     [IO.File]::WriteAllText($file, $unsupported, $encoding)
     $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file))
@@ -510,8 +524,10 @@ print(hashlib.sha256(source + b"\n").hexdigest())
         $script:Names = 'Luchtar'
         Assert-Blocked { Start-Luchtar '' $selection } 'nombre'
         Assert-True (!($script:Calls -match 'shutdown|unregister|--terminate Otra')) 'coexistencia'
-        # No selection or second consent on a genuinely empty host.
+        # A clean inventory can coexist with a residual shared VM.
         $script:Names = ''
+        $script:ResidualVm = $true
+        $script:VmStart = $null
         $script:Probe = 1
         $script:LinuxCode = 75
         $script:Active = ''
@@ -522,11 +538,37 @@ print(hashlib.sha256(source + b"\n").hexdigest())
         $before = $script:Prompts
         $downloads = $script:Downloads
         Assert-Blocked { Start-Luchtar '' $clean } 'Preparacion cancelada'
-        Assert-True ($script:Prompts -eq $before + 1 -and !(Test-Path $file) -and $script:Downloads -eq $downloads) 'rechazo del plan sin efectos'
+        Assert-True ($script:Prompts -eq $before + 1 -and !(Test-Path $file) -and $script:Downloads -eq $downloads -and $script:ResidualVm) 'rechazo del plan sin efectos'
         $script:Answer = 's'
+        $script:NewDistroOnConsent = $true
+        Assert-Blocked { Start-Luchtar '' $clean } 'Cambio el inventario WSL'
+        Assert-True ($script:ResidualVm -and !(Test-Path $file) -and '--shutdown' -notin $script:Calls) 'no cerrar VM si aparece otra distribucion'
+        $script:NewDistroOnConsent = $false
+        $script:Names = ''
+        $script:ShutdownCode = 1
+        $start = $script:Calls.Count
+        Assert-Blocked { Start-Luchtar '' $clean } 'No se pudo cerrar la VM WSL'
+        Assert-True ($script:ResidualVm -and !(Test-Path $file) -and
+            !($script:Calls[$start..($script:Calls.Count - 1)] -match '^--install')) 'fallo de cierre antes de escribir o crear'
+        $script:ShutdownCode = 0
         $before = $script:Prompts
+        $start = $script:Calls.Count
         Start-Luchtar '' $clean
+        $calls = @($script:Calls[$start..($script:Calls.Count - 1)])
+        Assert-True ([Array]::IndexOf($calls, '--shutdown') -ge 0 -and
+            [Array]::IndexOf($calls, '--shutdown') -lt [Array]::IndexOf($calls, '--install Ubuntu-24.04 --name Luchtar --version 2 --no-launch') -and
+            @($calls -eq '--shutdown').Count -eq 1 -and !$script:ResidualVm) 'parada global nativa antes del alta'
         Assert-True ($script:Prompts -eq $before + 1 -and [IO.File]::ReadAllText($clean) -eq 'Luchtar') 'alta limpia con un consentimiento de preparacion'
+        # A live compatible installation does not need global maintenance.
+        $script:ResidualVm = $true
+        $before = $script:Prompts
+        $start = $script:Calls.Count
+        Start-Luchtar '' $clean
+        Assert-True ($script:Prompts -eq $before -and
+            '--shutdown' -notin $script:Calls[$start..($script:Calls.Count - 1)]) 'sin parada ni consentimiento para apertura sana'
+        $script:Probe = 1
+        Assert-Blocked { Start-Luchtar '' $clean } 'No se confirmo el estado de la VM WSL'
+        $script:ResidualVm = $false
     }
 
     # Actual redirected subprocess, real EOF cleanup, no WSL, packages or Windows UI.
