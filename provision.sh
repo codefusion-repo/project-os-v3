@@ -66,8 +66,8 @@ def bootstrap():
     sha = json.loads(get("https://api.github.com/repos/" + repo + "/git/ref/heads/main"))["object"]["sha"]
     if not re.fullmatch("[0-9a-f]{40}", sha):
         raise ValueError()
-    def official(path):
-        return get("https://raw.githubusercontent.com/" + repo + "/" + sha + "/" + path)
+    def official(path, revision=sha):
+        return get("https://raw.githubusercontent.com/" + repo + "/" + revision + "/" + path)
 
     if Path(sys.argv[1]).read_bytes() != official("provision.sh"):
         raise SystemExit("La entrada no coincide con main. Vuelve a obtenerla del remoto oficial.")
@@ -94,15 +94,16 @@ def bootstrap():
         if metadata["type"] != "file" or metadata["sha"] != oid:
             raise SystemExit("El código administrativo no coincide con el blob de main.")
         # The same verified policy gates dispatch offline as the operator.
-        first, rest = code.split(b"\n", 1)
-        admin.write_bytes(first + b"\nPOLICY = " + repr(policy).encode() + b"\n" + rest)
+        admin.write_bytes(gate["administrative_source"](code, policy))
         if gate["canonical_main"]() != sha:
             raise SystemExit("main cambió durante la preparación. Repite la entrada.")
         # Only the installer needs execute permission. The operator cannot edit this source.
         for path in source.rglob("*"):
             path.chmod(0o755 if path.is_dir() or path.name == "install.sh" else 0o644)
         source.chmod(0o755)
-        runpy.run_path(str(admin))["provision"](source, sha, gate["atomic_file"], sys.argv[2:])
+        runpy.run_path(str(admin))["provision"](source, sha, gate["atomic_file"], sys.argv[2:],
+                                               verify_previous=lambda previous:
+                                                   gate["previous_administrative_source"](previous, sha, official))
 
 try:
     bootstrap()

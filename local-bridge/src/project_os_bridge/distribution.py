@@ -75,6 +75,31 @@ def integrated_run(run, sha):
             and run["repository"]["id"] == REPO_ID and run["head_repository"]["id"] == REPO_ID)
 
 
+def administrative_source(code, policy):
+    first, rest = code.split(b"\n", 1)
+    return first + b"\nPOLICY = " + repr(policy).encode() + b"\n" + rest
+
+
+def previous_administrative_source(previous, current, official, *, api=None):
+    """Recognize prior official bytes for replacement, never for execution."""
+    api = api or canonical_json
+    page = 1
+    while True:
+        runs = api(f"actions/workflows/{WORKFLOW_ID}/runs?event=push&branch=main"
+                   f"&status=success&per_page=100&page={page}")["workflow_runs"]
+        for run in runs:
+            revision = run["head_sha"]
+            if (revision == current or not SHA.fullmatch(revision)
+                    or not integrated_run(run, revision)
+                    or run["status"] != "completed" or run["conclusion"] != "success"):
+                continue
+            if previous == administrative_source(official("tools/wsl.py", revision), official(POLICY, revision)):
+                return True
+        if len(runs) < 100:
+            return False
+        page += 1
+
+
 @contextmanager
 def public_check(_step):
     try:
@@ -178,24 +203,8 @@ def parse_receipt(raw):
     return data
 
 
-def fixed_launcher_name(kit, revision):
-    # Older policies publish a literal path. Read the blob without executing it.
-    source = blob(kit, revision, POLICY)
-    for name in ("project-os-v3", "project-os"):
-        if f'".local/bin/{name}"'.encode() in source:
-            return name
-
-
-def launcher_path(*, initial=False):
-    # A retained Bridge runtime can still require the original physical name.
-    # Existence selects a path only. The caller must verify its installed blob.
-    current = Path.home() / ".local/bin" / "project-os"
-    previous = current.with_name("project-os-v3")
-    if not present(previous):
-        return current
-    if initial or present(current):
-        raise ProjectError("Conflicto de comandos. Se conservan los archivos. Revisa su procedencia.")
-    return previous
+def launcher_path():
+    return Path.home() / ".local/bin/project-os"
 
 
 def git(kit, *args, raw=False, lock_fd=None):
@@ -635,7 +644,7 @@ def install(confirm=terminal_consent, *, source=None, recover=None, startup=Fals
         git(stage, "remote", "add", "origin", ORIGIN)
         fetch_main(stage, target)
         ui = load_blob(stage, target, UI)
-        launcher = launcher_path(initial=True)
+        launcher = launcher_path()
         ui.check_launcher(stage, launcher, target, missing=True)
         git(stage, "reset", "--quiet", "--hard", target)
         git(stage, "update-ref", INTEGRATED_REF, target)

@@ -20,12 +20,6 @@ from types import SimpleNamespace
 CONSOLE = Path("/usr/local/sbin/luchtar")
 CONF = Path("/etc/wsl.conf")
 HOMES = Path("/home")
-# Integrated administrative sources before the non-privileged session checks.
-PREVIOUS = {
-    "1665edf7f1656a6837c3350eb4c4e9e5116f50c8b60bfc22615344cc64bd0754",  # 610a3a28
-    "61a353bd58fa0402ab953511d44336cd8fef1b3d8dda3024c6dd668315a037cb",  # ea965ed5
-    "5a6846c041bfcdd57514eaa98cfe198206eb56d974792508caf7318c61d94424",  # b0b69349
-}
 SYSTEM = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LC_ALL": "C.UTF-8",
           "TERM": "xterm-256color"}
 # No command or configuration from the user installation runs as root.
@@ -462,7 +456,7 @@ def installed_source(data, name):
     return data + b"\n# Luchtar SHA256 " + digest + b"\n"
 
 
-def entry_bytes(name, *, renewing=None):
+def entry_bytes(name, *, renewing=None, verify_previous=None):
     info = trusted(CONSOLE, missing=True)
     if not info:
         return None
@@ -471,7 +465,7 @@ def entry_bytes(name, *, renewing=None):
     # Only preparation may replace a binding to a prior account or orphaned home.
     # wsl.conf may already contain the new name after an interrupted write.
     if renewing is not None:
-        require(code == renewing or hashlib.sha256(code).hexdigest() in PREVIOUS,
+        require(code == renewing or verify_previous is not None and verify_previous(code),
                 "Entrada protegida desconocida. Verifica su procedencia o selecciona otra Ubuntu.")
         names = {p.pw_name for p in pwd.getpwall() if 1000 <= p.pw_uid < 65534}
         names.update(p.name for p in HOMES.iterdir() if re.fullmatch(r"[a-z_][a-z0-9_-]*", p.name))
@@ -496,23 +490,6 @@ def launcher(*, repair=False):
         raise SystemExit("Revisa el origen, bloqueo, refs, recibo y comando de la instalación. Se conserva.") from None
 
 
-def missing_launcher(policy, kit, bound, path):
-    # Only a lost file needs name reconstruction. Fixed-name consumers may
-    # still be installed or retained for rollback after the UI advances.
-    revisions = {bound}
-    bridge = kit / "local-bridge"
-    for runtime in (bridge / ".venv", bridge / ".venv-install.rollback/previous"):
-        receipt = runtime / policy.RECEIPT
-        if policy.present(receipt):
-            policy.private_dir(runtime)
-            sha = policy.parse_receipt(policy.private_file(receipt, 1024))["sha"]
-            require(policy.first_parent(kit, sha, bound), "Revisa el recibo de Bridge.")
-            revisions.add(sha)
-    names = {policy.fixed_launcher_name(kit, sha) for sha in revisions} - {None}
-    require(len(names) <= 1, "Los runtimes requieren comandos incompatibles. Revisa la recuperación de Bridge.")
-    return path.with_name(names.pop()) if names else path
-
-
 def checked_launcher(policy, *, repair=False):
     kit = policy.managed_path()
     policy.installation_parent(kit, Path.home())
@@ -522,15 +499,13 @@ def checked_launcher(policy, *, repair=False):
         (head, bound, integrated), attempt, _ = snapshot
         if not attempt and not policy.present(path):
             require(head == bound == integrated, "Falta el launcher y los refs difieren. Revisa la recuperación.")
-            path = missing_launcher(policy, kit, bound, path)
             require(policy.terminal_consent("Falta el launcher. ¿Restaurar solo " + str(path) + "?",
                                             ["Revisión instalada " + bound]), "Restauración cancelada.")
             require(policy.checkout(kit, launcher=path) == snapshot and not policy.present(policy.launcher_path()),
                     "Cambió la instalación. Se conserva.")
             policy.load_blob(kit, bound, policy.UI).publish(kit, bound, path, bound, missing=True)
         if attempt or repair:
-            # Older launchers cannot request repair. The pinned installer uses
-            # current_ui for a clean installation and reconciles a journal once.
+            # Repair the installed UI or reconcile the pending publication.
             require(not (attempt and policy.bridge_present(kit)), "Intento de distribución en conflicto con Bridge. Se conserva.")
             os.umask(0o077)
             require(policy.standalone(kit, path, policy.terminal_consent, snapshot, lock, recover=bound),
@@ -547,7 +522,7 @@ def install(name, source, sha):
     require(as_operator(name, f"""
 kit="$HOME/.local/share/luchtar"
 if ! test -e "$kit" || (test -f "$kit/.git/project-os-ui-pending" &&
-    ! test -e "$HOME/.local/bin/project-os" && ! test -e "$HOME/.local/bin/project-os-v3"); then
+    ! test -e "$HOME/.local/bin/project-os" && ! test -L "$HOME/.local/bin/project-os"); then
     cd {shlex.quote(str(source))}
     ./install.sh
     test "$(/usr/bin/git -C "$kit" rev-parse refs/project-os/installed-v1)" = {sha}
@@ -556,7 +531,7 @@ exec /usr/bin/python3.12 -ISB -c 'import runpy; runpy.run_path("/usr/local/sbin/
 """) == 0, "Instalación pendiente. Consulta el diagnóstico del instalador y repite la entrada.")
 
 
-def provision(source, sha, atomic_file, expected):
+def provision(source, sha, atomic_file, expected, *, verify_previous=None):
     console()
     info = trusted(CONF, missing=True)
     old = CONF.read_bytes().decode() if info else ""
@@ -574,7 +549,7 @@ def provision(source, sha, atomic_file, expected):
     packages = base_missing()
     code = (source / "wsl.py").read_bytes()
     entry = installed_source(code, name)
-    prior = entry_bytes(name, renewing=code)
+    prior = entry_bytes(name, renewing=code, verify_previous=verify_previous)
     publish = entry != prior or policy_changed()
     print("Crear" if create else "Reutilizar", f"cuenta operativa sin sudo: {name} (home privado).")
     if new != old:
@@ -595,7 +570,10 @@ def provision(source, sha, atomic_file, expected):
     # Publish the consented system changes together, before the distro restart.
     # Both session and APT check effective isolation before use.
     if publish:
-        require(entry_bytes(name, renewing=code) == prior, "Cambió la entrada protegida. Repite la preparación.")
+        # Recheck the already accredited bytes and binding, not the remote history again.
+        require(entry_bytes(name, renewing=code, verify_previous=lambda old: prior is not None and
+                            old == prior.rpartition(b"\n# Luchtar SHA256 ")[0]) == prior,
+                "Cambió la entrada protegida. Repite la preparación.")
         atomic_file(CONSOLE, entry, mode=0o755, replace=prior is not None)
     require(entry_bytes(name) == entry, "No se confirmó la entrada administrativa.")
     if new != old or initial != str(account(name).pw_uid):

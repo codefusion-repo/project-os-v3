@@ -208,12 +208,6 @@ class UpgradeTests(unittest.TestCase):
     def test_public_cli_rolls_back_and_rebuilds_same_approved_wheel(self):
         self.public_cli_recovery()
 
-    def test_historical_runtime_upgrade_and_rollback(self):
-        self.public_cli_recovery(historical="1016549b")
-
-    def test_historical_runtime_recovery_before_installed_ref(self):
-        self.public_cli_recovery(historical="610a3a28", publication_cut=True)
-
     def test_public_cli_confirms_physical_rollback_before_journal_release(self):
         self.public_cli_recovery(rollback_cut="after_restore")
 
@@ -299,7 +293,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertTrue((self.backup / "previous").exists())
 
     def public_cli_recovery(self, *, failed=False, cut=False, interrupted_stage=None, rollback_cut=None,
-                            publication_cut=False, historical=None):
+                            publication_cut=False):
         # Real CLI parser, Git identity, SQLite and filesystem/locks. Mock only
         # external host state and package building.
         def git(*args):
@@ -317,19 +311,10 @@ class UpgradeTests(unittest.TestCase):
         for relative in ("tools/launcher.py", "tools/project_local.py", "tools/requirements-ui.lock",
                          "local-bridge/scripts/upgrade.py",
                          *(f"local-bridge/src/project_os_bridge/{name}.py"
-                           for name in ("core", "private_paths", "maintenance_guard", "distribution", "distribution_ui"))):
+                           for name in ("core", "private_paths", "maintenance_guard", "distribution", "distribution_ui", "maintenance"))):
             dest = self.kit / relative
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / relative, dest)
-        if historical:
-            # Load the predecessor as an installed script, with its own policy.
-            package = Path("local-bridge/src/project_os_bridge")
-            files = [Path("tools/launcher.py"), *(package / (name + ".py") for name in
-                     ("maintenance", "distribution", "distribution_ui", "maintenance_guard", "github_transport"))]
-            for relative in files:
-                (self.kit / relative).write_bytes(subprocess.check_output(
-                    ["git", "show", f"{historical}:{relative}"], cwd=source))
-            predecessor = run_path(str(self.kit / package / "maintenance.py"))["Maintenance"]
         base = self.kit / ".venv"
         base.mkdir(mode=0o700)
         ui_env = base / hashlib.sha256((self.kit / "tools/requirements-ui.lock").read_bytes()).hexdigest()
@@ -349,10 +334,7 @@ class UpgradeTests(unittest.TestCase):
         git("update-ref", upgrade.INTEGRATED_REF, self.old_sha)
         old_source = launcher_src.read_bytes()
         (self.kit / "tracked").write_text("second")
-        if historical:
-            for relative in files:
-                shutil.copyfile(source / relative, self.kit / relative)
-        elif publication_cut:
+        if publication_cut:
             with launcher_src.open("a") as stream:
                 stream.write("\n# Changed launcher for interrupted publication.\n")
         git("commit", "-qam", "second")
@@ -360,7 +342,7 @@ class UpgradeTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         fixture = Path(temp.name).resolve()
-        launcher = self.home / ".local/bin" / ("project-os-v3" if historical else "project-os")
+        launcher = self.home / ".local/bin/project-os"
         launcher.parent.mkdir(parents=True)
         launcher.write_bytes(old_source)
         launcher.chmod(0o700)
@@ -417,19 +399,9 @@ class UpgradeTests(unittest.TestCase):
              patch.object(upgrade, "lock", side_effect=local_lock), \
              patch.object(upgrade, "approved_direct_install"), \
              patch.object(upgrade, "build_runner", return_value=build):
-            installed = (predecessor if historical else m.Maintenance)(root, self.kit)
-            if historical:
-                self.assertTrue(installed.verify_launcher(self.old_sha))
-                self.assertFalse(launcher.with_name("project-os").exists())
+            installed = m.Maintenance(root, self.kit)
             if publication_cut:
                 self.publication_cut_recovery(cli, git, installed, launcher, old_launcher[2])
-                if historical:
-                    entry = run_path(str(source / "tools/wsl.py"))
-                    with self.assertRaisesRegex(m.distribution.ProjectError, "ref integrado"):
-                        entry["checked_launcher"](m.distribution, repair=True)
-                    self.assertEqual(git("rev-parse", upgrade.INTEGRATED_REF), self.sha)
-                    self.assertTrue(installed.verify_launcher(self.old_sha))
-                    self.assertFalse(launcher.with_name("project-os").exists())
                 self.assertFalse(loaded)
                 return
             if failed:
@@ -447,28 +419,12 @@ class UpgradeTests(unittest.TestCase):
             cli("fence")
             args = ("--expected-wheel", self.wheel, "--previous-sha", self.old_sha,
                     "--previous-wheel", self.old_wheel)
-            if historical:
-                collision = launcher.with_name("project-os")
-                collision.symlink_to(launcher)
-                with self.assertRaises(SystemExit):
-                    cli("upgrade", *args)
-                self.assertTrue(collision.is_symlink())
-                self.assertFalse(builds)
-                self.assertEqual(git("rev-parse", upgrade.INSTALL_REF), self.old_sha)
-                collision.unlink()
             cli("upgrade", *args)
             cli("release")
             self.assertEqual(git("rev-parse", upgrade.INSTALL_REF), self.sha)
             self.assertEqual(git("rev-parse", upgrade.INTEGRATED_REF), self.sha)
-            if historical:
+            if not rollback_cut:
                 self.rollback_preflight(m.Maintenance(root, self.kit), launcher)
-                self.assertNotEqual(launcher.read_bytes(), old_source)
-                # Losing the command must not invalidate the retained runtime.
-                entry = run_path(str(source / "tools/wsl.py"))
-                launcher.unlink()
-                with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="s"):
-                    self.assertEqual(entry["checked_launcher"](m.distribution), (launcher, launcher_src.read_bytes()))
-                self.assertFalse(launcher.with_name("project-os").exists())
             cli("fence")
             before_restore = rollback_cut == "before_restore"
             intact = before_restore or rollback_cut == "before_archive"
@@ -492,11 +448,9 @@ class UpgradeTests(unittest.TestCase):
                                                (self.old_sha, self.old_wheel))
             self.assertEqual(upgrade.identity(self.venv)["receipt"]["sha"], installed_sha)
             self.assertEqual(git("rev-parse", "HEAD"), self.sha)
-            if historical:
-                # Restore changes the runtime receipt, not the installed UI ref.
+            if not intact:
                 self.assertTrue(installed.verify_launcher(self.sha))
                 self.assertEqual(installed.bound_checkout(m.receipt(self.venv)), (self.sha, "main"))
-                old_launcher = (launcher.stat().st_ino, launcher.stat().st_mtime_ns, launcher.read_bytes())
             service = m.Maintenance(root, self.kit)
             ident = "b" * 64
             record = {"request": m.request("rollback", self.sha, self.old_sha, self.old_wheel, None, ident),
@@ -614,9 +568,9 @@ class UpgradeTests(unittest.TestCase):
         receipt.write_bytes(b'{"sha":"duplicate",' + original[1:])
         blocked("invalid-backup")
         receipt.write_bytes(original)
-        modern = launcher.rename(launcher.with_name("project-os"))
-        blocked("wrong-name")
-        modern.rename(launcher)
+        saved = launcher.rename(launcher.with_name("fixture-saved"))
+        blocked("missing-launcher")
+        saved.rename(launcher)
         with patch.object(service, "lifecycle"):
             self.assertEqual(service.preflight(service.current()), (self.sha, "main", list(m.FLAGS)))
         for name in (m.FLAG, *m.FLAGS):

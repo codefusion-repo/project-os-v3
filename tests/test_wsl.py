@@ -133,12 +133,12 @@ class Preparation(unittest.TestCase):
         self.assertEqual(orphan.stat().st_mode & 0o777, 0o700)
         self.assertEqual((orphan / "private").read_bytes(), b"original")
 
-    def test_rebind_historical_entry_after_interrupted_config_without_adopting_foreign_code(self):
+    def test_renew_entry_after_interrupted_config_without_adopting_foreign_code(self):
         conf, entry = self.root / "wsl.conf", self.root / "luchtar"
         conf.write_text(wsl.configured("", "projectos"))
         code = (ROOT / "tools/wsl.py").read_bytes()
         (self.root / "wsl.py").write_bytes(code)
-        previous = subprocess.check_output(["git", "show", "610a3a28:tools/wsl.py"], cwd=ROOT)
+        previous = code + b"\n# Previous verified source.\n"
         users = [SimpleNamespace(pw_name=name, pw_uid=uid, pw_gid=uid, pw_dir=str(self.root), pw_shell="/bin/bash")
                  for uid, name in enumerate(("projectos", "worker"), 1000)]
         entry.write_bytes(wsl.installed_source(b"foreign", "projectos"))
@@ -149,7 +149,7 @@ class Preparation(unittest.TestCase):
             path.write_bytes(data)
             path.chmod(mode)
         def prepare():
-            wsl.provision(self.root, SHA, write, ["1001"])
+            wsl.provision(self.root, SHA, write, ["1001"], verify_previous=lambda old: old == previous)
         self.command.return_value.returncode = 0
         with (patch.object(wsl, "CONF", conf), patch.object(wsl, "CONSOLE", entry),
               patch.object(wsl, "console"), patch.object(wsl, "trusted", side_effect=lambda p, **_: p.lstat()),

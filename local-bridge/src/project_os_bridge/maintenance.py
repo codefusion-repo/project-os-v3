@@ -1044,10 +1044,8 @@ class Maintenance:
             raise PermissionError("Unverified installed revision")
         return head, branch
 
-    def verify_launcher(self, head, alternate=None, *, runtime=None):
+    def verify_launcher(self, head, alternate=None):
         launcher = distribution.launcher_path()
-        if runtime and distribution.fixed_launcher_name(self.kit, runtime) not in (None, launcher.name):
-            raise ValueError("Incompatible rollback launcher")
         if launcher.resolve(strict=True) != launcher or launcher.lstat().st_mode & 0o7777 != 0o700:
             raise RuntimeError("Launcher publication incomplete")
         for parent in launcher.parents:
@@ -1157,7 +1155,7 @@ class Maintenance:
                 # recovery instead; don't strand the operator without status.
                 git(self.kit, "cat-file", "-e", target + ":local-bridge/src/project_os_bridge/maintenance.py")
             coordinator["require_production_revision"](self.kit, target)
-            self.verify_launcher(head, runtime=None if update else target)
+            self.verify_launcher(head)
         if update:
             with diagnostic_step("checkout"):
                 self.prepare_ui(head, target)

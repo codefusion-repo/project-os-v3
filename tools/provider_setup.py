@@ -42,15 +42,7 @@ STABLE = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 TUNNEL = {"tool": "tunnel-client", "release": "tunnel-client"}
 
 
-def launcher_name():
-    # Display only, including metadata-only inventory without running Git.
-    current = Path.home() / ".local/bin/project-os"
-    previous = current.with_name("project-os-v3")
-    if os.path.lexists(previous):
-        if os.path.lexists(current) or previous.is_symlink() or not previous.is_file():
-            return "[conflicto de comandos]"
-        return previous.name
-    return current.name
+LAUNCHER_NAME = "project-os"
 
 
 def native_environment(args):
@@ -827,7 +819,7 @@ def infisical_command(args):
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", options.env or "")
             or not re.fullmatch(r"/[A-Za-z0-9_./-]{0,512}", options.path)
             or ".." in options.path.split("/")):
-        print(f"Uso: {launcher_name()} infisical --verify machine|user | --machine run --projectId ID --env ENTORNO [--path RUTA] -- PROGRAMA",
+        print(f"Uso: {LAUNCHER_NAME} infisical --verify machine|user | --machine run --projectId ID --env ENTORNO [--path RUTA] -- PROGRAMA",
               file=sys.stderr)
         return 2
     try:
@@ -916,7 +908,7 @@ def netlify_command(args, *, reference=None, verify=False):
         return subprocess.run([executable, *args], env=env, check=False).returncode
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         if not verify:
-            print(f"NETLIFY_ACCESS_UNCONFIRMED: revisa la referencia y ejecuta {launcher_name()} netlify --verify", file=sys.stderr)
+            print(f"NETLIFY_ACCESS_UNCONFIRMED: revisa la referencia y ejecuta {LAUNCHER_NAME} netlify --verify", file=sys.stderr)
         return 1
 
 
@@ -1925,7 +1917,7 @@ def build_toolchains():
 
 def integration_inventory(root, *, which=shutil.which, toolchains=None):
     """Metadata-only observation shared by the TUI, installed launcher and MCP."""
-    launcher = launcher_name()
+    launcher = LAUNCHER_NAME
     home = Path.home()
     config = home / ".config/project-os"
     instance = home / ".project-os-bridge"

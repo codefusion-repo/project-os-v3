@@ -1080,7 +1080,7 @@ def main(argv=None):
             if len(argv) == 3 and argv[1] == "--verify":
                 return provider.integration_verify(ROOT, argv[2])
             if argv[1:]:
-                print(f"Uso: {provider.launcher_name()} integrations [--verify PROVEEDOR]", file=sys.stderr)
+                print(f"Uso: {provider.LAUNCHER_NAME} integrations [--verify PROVEEDOR]", file=sys.stderr)
                 return 2
             print(json.dumps(provider.integration_inventory(ROOT), ensure_ascii=False))
             return 0
@@ -1093,7 +1093,7 @@ def main(argv=None):
             print("NETLIFY_IDENTITY_VERIFIED" if result == 0 else "NETLIFY_ACCESS_UNCONFIRMED")
             return result
         if not argv[1:]:
-            print(f"Uso: {provider.launcher_name()} netlify --verify | <comando nativo>", file=sys.stderr)
+            print(f"Uso: {provider.LAUNCHER_NAME} netlify --verify | <comando nativo>", file=sys.stderr)
             return 2
         return provider.netlify_command(argv[1:])
     prog = 'project-os'

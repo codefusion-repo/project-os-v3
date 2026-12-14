@@ -2385,16 +2385,6 @@ class IntegrationDiscovery(unittest.TestCase):
         self.assertEqual([method["configuration"] for method in methods], ["configured", "unknown"])
         self.assertEqual([method["state"] for method in methods], ["not_assessed", "not_assessed"])
         serialized = json.dumps(result)
-        self.assertNotIn("project-os-v3 ", serialized)
-        current = self.home / ".local/bin/project-os"
-        current.parent.mkdir(parents=True)
-        current.write_text("foreign")
-        current.with_name("project-os-v3").touch(mode=0o700)
-        conflict = json.dumps(collect())
-        self.assertIn("conflicto", conflict)
-        self.assertNotIn("project-os ", conflict)
-        self.assertNotIn("project-os-v3 ", conflict)
-        self.assertEqual(current.read_text(), "foreign")
         for private in ("fixture-id", "fixture-secret", "eu.infisical.com",
                         "fixture-resource-id", "fixture-user", "/fixture/private/location"):
             self.assertNotIn(private, serialized)

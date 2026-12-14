@@ -258,13 +258,12 @@ function New-Luchtar {
 }
 
 function Test-Luchtar($Name) {
-    # Old entries cannot enforce the session policy. Never dispatch them,
-    # even when the default user and both executables appear usable.
+    # The current protected entry must match before dispatch.
     $probe = '/usr/bin/grep -qx ID=ubuntu /etc/os-release && /usr/bin/grep -Pqx ''VERSION_ID=\x2224[.]04\x22'' /etc/os-release || exit 2; ' +
              'entry=/usr/local/sbin/luchtar; test $(/usr/bin/id -u) -ne 0 && test -x $entry && test -d ~/.local/share/luchtar/.git && ' +
-             '(test ! -e ~/.local/share/luchtar/.git/project-os-ui-pending || test -x ~/.local/bin/project-os || test -x ~/.local/bin/project-os-v3) && ' +
+             '(test ! -e ~/.local/share/luchtar/.git/project-os-ui-pending || test -x ~/.local/bin/project-os) && ' +
              '/usr/bin/tail -n 1 $entry | /usr/bin/grep -Eq ''^# Luchtar SHA256 [0-9a-f]{64}$'' && ' +
-             '/usr/bin/head -n -1 $entry | /usr/bin/sha256sum | /usr/bin/grep -q ^8a9e85680939cfa4c234bafe985a499bc3159e3531a40b99214544fc61fecad2'
+             '/usr/bin/head -n -1 $entry | /usr/bin/sha256sum | /usr/bin/grep -q ^6d3232f20d3168a94897ca7f5f4a362005730d2ae3f7615d9ecf1277c88f165a'
     & $script:Wsl --distribution $Name --cd / --exec /bin/sh -c $probe
     if ($LASTEXITCODE -notin 0,1) { throw "No se confirmo Ubuntu 24.04 en $Name. Se conserva el destino." }
     return $LASTEXITCODE -eq 0
@@ -318,18 +317,21 @@ function Get-OfficialMain($LocalBytes = [Convert]::ToBase64String([IO.File]::Rea
     return $sha
 }
 
-# History identifies a file we may replace. Only current main supplies new code.
+# Only official integrated bytes can be replaced; no list of prior versions.
 function Assert-PreviousLauncher($Bytes, $Sha) {
-    # First-parent integrations that changed this file (not feature commits).
-    foreach ($revision in 'b0b6934937a0f72c1bf3de0968a2dc3648f5942f',
-                          'ea965ed5e488a6a738737912313f5ab4f426d7ee',
-                          '610a3a28d3ea7867bb964326036f32145e79a12c') {
-        if ($revision -ceq $Sha -or $Bytes -cne (Get-OfficialFile $revision 'luchtar-install.ps1')) { continue }
-        $url = "$script:Repo/actions/workflows/selector-ci.yml/runs?event=push&branch=main&status=success&head_sha=$revision"
-        foreach ($run in (Invoke-RestMethod $url -MaximumRedirection 0).workflow_runs) {
-            if ($run.head_sha -ceq $revision -and $run.head_repository.full_name -ceq 'codefusion-repo/project-os-v3' -and
-                $run.event -ceq 'push' -and $run.head_branch -ceq 'main' -and $run.conclusion -ceq 'success') { return }
+    $repoName = $script:Repo.Substring('https://api.github.com/repos/'.Length)
+    for ($page = 1; ; $page++) {
+        $url = "$script:Repo/actions/workflows/selector-ci.yml/runs?event=push&branch=main&status=success&per_page=100&page=$page"
+        $runs = @((Invoke-RestMethod $url -MaximumRedirection 0).workflow_runs)
+        foreach ($run in $runs) {
+            $revision = $run.head_sha
+            if ($revision -cnotmatch '^[0-9a-f]{40}$' -or $revision -ceq $Sha -or
+                $run.head_repository.full_name -cne $repoName -or $run.event -cne 'push' -or
+                $run.head_branch -cne 'main' -or $run.status -cne 'completed' -or
+                $run.conclusion -cne 'success') { continue }
+            if ($Bytes -ceq (Get-OfficialFile $revision 'luchtar-install.ps1')) { return }
         }
+        if ($runs.Count -lt 100) { break }
     }
     throw 'No se acredito el archivo existente. Se conserva. Revisa su procedencia y el historial de main.'
 }

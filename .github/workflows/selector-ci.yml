@@ -15,7 +15,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 0  # Exercise previously integrated installer blobs.
       - name: Test Windows provisioning with WSL and hardware doubles
         shell: pwsh
         run: ./tests/provision.ps1
@@ -34,7 +33,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 0  # Load the installed runtime from historical Git blobs.
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

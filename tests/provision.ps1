@@ -313,17 +313,17 @@ other=custom
         $this.Writes++
     }
     & {
-      $historical = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("'fixture'"))
-      $official = $historical
-      $run = @{event='push'; head_branch='main'; head_sha='610a3a28d3ea7867bb964326036f32145e79a12c'; conclusion='success'
+      $priorSource = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("'fixture'"))
+      $official = $priorSource
+      $run = @{event='push'; head_branch='main'; head_sha=('a' * 40); status='completed'; conclusion='success'
                head_repository=@{full_name='codefusion-repo/project-os-v3'}}
       function Invoke-RestMethod($Uri, $MaximumRedirection) {
           if ($Uri -eq "$script:Repo/git/ref/heads/main") { return @{object=@{sha=('b' * 40)}} }
           if ($Uri -like "$script:Repo/actions/workflows/*") {
-              Assert-True ($Uri.EndsWith("head_sha=" + $run.head_sha)) 'solo push de la revision coincidente'
+              Assert-True ($Uri.EndsWith("event=push&branch=main&status=success&per_page=100&page=1")) 'consulta de pushes integrados'
               return @{workflow_runs=@($run)}
           }
-          $value = if ($Uri.EndsWith("?ref=" + $run.head_sha)) { $historical } else { $official }
+          $value = if ($Uri.EndsWith("?ref=" + $run.head_sha)) { $priorSource } else { $official }
           return @{type='file'; encoding='base64'; content=$value}
       }
       $script:Answer = 's'
@@ -348,6 +348,9 @@ other=custom
         $run.event = 'pull_request'
         Assert-Blocked { Register-Luchtar $source $target $key } 'archivo existente'
         $run.event = 'push'
+        $run.head_repository.full_name = 'foreign/repo'
+        Assert-Blocked { Register-Luchtar $source $target $key } 'archivo existente'
+        $run.head_repository.full_name = 'codefusion-repo/project-os-v3'
         $script:Answer = 'n'
         Assert-Blocked { Register-Luchtar $source $target $key } 'cancelado'
         Assert-True ([IO.File]::ReadAllText($target) -ceq "'fixture'") 'conservar anterior'
@@ -396,15 +399,13 @@ other=custom
             }
             $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
             & /usr/bin/python3 -ISB -c @'
-import runpy, sys, subprocess
+import runpy, sys
 from pathlib import Path
 root = Path(sys.argv[1])
 bind = runpy.run_path(str(root / "tools/wsl.py"))["installed_source"]
-old = subprocess.check_output(["git", "show", "610a3a28:tools/wsl.py"], cwd=root)
-Path("old-entry").write_bytes(bind(old, "worker"))
-first, rest = (root / "tools/wsl.py").read_bytes().split(b"\n", 1)
-policy = (root / "local-bridge/src/project_os_bridge/distribution.py").read_bytes()
-Path("entry").write_bytes(bind(first + b"\nPOLICY = " + repr(policy).encode() + b"\n" + rest, "worker"))
+policy_path = root / "local-bridge/src/project_os_bridge/distribution.py"
+source = runpy.run_path(str(policy_path))["administrative_source"]((root / "tools/wsl.py").read_bytes(), policy_path.read_bytes())
+Path("entry").write_bytes(bind(source, "worker"))
 '@ $root
             Assert-True ($LASTEXITCODE -eq 0 -and (Test-Luchtar Luchtar)) 'entrada actual reconocida'
             [IO.File]::Move("$dir/.local/bin/project-os", "$dir/saved")
@@ -413,10 +414,8 @@ Path("entry").write_bytes(bind(first + b"\nPOLICY = " + repr(policy).encode() + 
             Assert-True (!(Test-Luchtar Luchtar)) 'alta interrumpida antes de publicar'
             [IO.File]::Move("$dir/saved", "$dir/.local/bin/project-os")
             Assert-True (Test-Luchtar Luchtar) 'journal con launcher se resuelve sin bootstrap'
-            [IO.File]::Move("$dir/.local/bin/project-os", "$dir/.local/bin/project-os-v3")
-            Assert-True (Test-Luchtar Luchtar) 'comando anterior bajo la entrada vigente'
-            [IO.File]::WriteAllBytes("$dir/entry", [IO.File]::ReadAllBytes("$dir/old-entry"))
-            Assert-True (!(Test-Luchtar Luchtar)) 'entrada historica sin controles de privilegios no se despacha'
+            [IO.File]::WriteAllText("$dir/entry", 'foreign')
+            Assert-True (!(Test-Luchtar Luchtar)) 'entrada ajena no se despacha'
         } finally {
             Pop-Location
             $env:HOME = $oldHome
