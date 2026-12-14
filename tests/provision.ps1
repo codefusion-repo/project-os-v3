@@ -315,12 +315,15 @@ other=custom
     & {
       $historical = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("'fixture'"))
       $official = $historical
-      $run = @{event='push'; head_branch='main'; head_sha=('a' * 40); conclusion='success'
+      $run = @{event='push'; head_branch='main'; head_sha='610a3a28d3ea7867bb964326036f32145e79a12c'; conclusion='success'
                head_repository=@{full_name='codefusion-repo/project-os-v3'}}
       function Invoke-RestMethod($Uri, $MaximumRedirection) {
           if ($Uri -eq "$script:Repo/git/ref/heads/main") { return @{object=@{sha=('b' * 40)}} }
-          if ($Uri -like "$script:Repo/actions/workflows/*") { return @{workflow_runs=@($run)} }
-          $value = if ($Uri.EndsWith("?ref=" + ('a' * 40))) { $historical } else { $official }
+          if ($Uri -like "$script:Repo/actions/workflows/*") {
+              Assert-True ($Uri.EndsWith("head_sha=" + $run.head_sha)) 'solo push de la revision coincidente'
+              return @{workflow_runs=@($run)}
+          }
+          $value = if ($Uri.EndsWith("?ref=" + $run.head_sha)) { $historical } else { $official }
           return @{type='file'; encoding='base64'; content=$value}
       }
       $script:Answer = 's'
@@ -391,14 +394,25 @@ other=custom
                 & /bin/touch $bin
                 & /bin/chmod 700 $bin
             }
-            Assert-True (Test-Luchtar Luchtar) 'instalacion disponible'
+            $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+            & /usr/bin/python3 -ISB -c @'
+import runpy, sys, subprocess
+from pathlib import Path
+root = Path(sys.argv[1])
+bind = runpy.run_path(str(root / "tools/wsl.py"))["installed_source"]
+old = subprocess.check_output(["git", "show", "610a3a28:tools/wsl.py"], cwd=root)
+Path("old-entry").write_bytes(bind(old, "worker"))
+first, rest = (root / "tools/wsl.py").read_bytes().split(b"\n", 1)
+policy = (root / "local-bridge/src/project_os_bridge/distribution.py").read_bytes()
+Path("entry").write_bytes(bind(first + b"\nPOLICY = " + repr(policy).encode() + b"\n" + rest, "worker"))
+'@ $root
+            Assert-True ($LASTEXITCODE -eq 0 -and (Test-Luchtar Luchtar)) 'entrada actual reconocida'
             & /bin/touch "$repoDir/project-os-ui-pending"
             Assert-True (Test-Luchtar Luchtar) 'journal con launcher se resuelve sin bootstrap'
             [IO.File]::Move("$dir/.local/bin/project-os", "$dir/.local/bin/project-os-v3")
-            [IO.File]::WriteAllText("$dir/entry", 'exec ~/.local/bin/project-os-v3')
-            Assert-True (Test-Luchtar Luchtar) 'entrada anterior funcional sin preparacion'
-            [IO.File]::Delete("$dir/.local/bin/project-os-v3")
-            Assert-True (!(Test-Luchtar Luchtar)) 'alta incompleta sin launcher requiere instalador'
+            Assert-True (Test-Luchtar Luchtar) 'comando anterior bajo la entrada vigente'
+            [IO.File]::WriteAllBytes("$dir/entry", [IO.File]::ReadAllBytes("$dir/old-entry"))
+            Assert-True (!(Test-Luchtar Luchtar)) 'entrada historica sin controles de privilegios no se despacha'
         } finally {
             Pop-Location
             $env:HOME = $oldHome
@@ -468,6 +482,12 @@ other=custom
         $before = $script:Downloads
         Start-Luchtar '' $selection
         Assert-True (!(Test-Path -LiteralPath $file) -and $script:Downloads -eq $before -and $script:Opened.Count -eq 5) 'reparar sin preparar root'
+        $script:Probe = 1
+        $script:Active = 'Otra'
+        $before = $script:Prompts
+        Assert-Blocked { Start-Luchtar '' $selection } 'Configuracion global pendiente'
+        Assert-True ($script:Prompts -eq $before + 1) 'solo consentimiento global antes de la pausa'
+        $script:Active = ''
         $script:Names = 'Luchtar'
         Assert-Blocked { Start-Luchtar '' $selection } 'nombre'
         Assert-True (!($script:Calls -match 'shutdown|unregister|--terminate Otra')) 'coexistencia'
@@ -481,8 +501,16 @@ other=custom
 set -eu
 cd "${0%/*}"
 echo "$*" >> calls
+case "$1" in
+    --version) echo "WSL 2.6.1.0"; exit ;;
+    --list) if [[ $2 == --verbose ]]; then echo "Otra Ubuntu Running 2"; else echo "Otra Ubuntu"; fi; exit ;;
+esac
 [[ $1 == --distribution && $2 == "Otra Ubuntu" ]] || exit 95
+if [[ $5 == --exec && $6 == /bin/sh ]]; then exit 0; fi
+if [[ $5 == --exec && $6 == /usr/bin/id ]]; then echo 1000; exit; fi
+if [[ $3 == --user && $4 == root && -f broken-session ]]; then mv broken-session prepared; exit; fi
 if [[ ${!#} == session ]]; then
+    [[ ! -f broken-session ]] || exit 1
     [[ $# == 7 && $5 == --exec ]] || exit 94
     echo "$$" > active
     printf .
@@ -554,6 +582,28 @@ exit "$code"
     [IO.File]::WriteAllText("$dir/codes", "42`n")
     Assert-Blocked { Open-Luchtar 'Otra Ubuntu' } 'perdio la sesion'
     Assert-True ([IO.File]::ReadAllLines("$dir/apt").Count -eq 7) 'sin elevacion ante perdida de sesion o propuesta ajena'
+    # Positive probe, failed login before any menu, explicit repair, then no-op.
+    & {
+        function Get-OfficialMain { return ('b' * 40) }
+        function Get-OfficialFile { return 'Zml4dHVyZQ==' }
+        [IO.File]::WriteAllText("$dir/broken-session", 'fixture')
+        [IO.File]::WriteAllText("$dir/codes", "0`n0`n")
+        [IO.File]::WriteAllText($file, "[wsl2]`n")
+        $Reparar = $false
+        Assert-Blocked { Start-Luchtar '' $savedFile } 'Reparar'
+        $Reparar = $true
+        $script:Answer = 'n'
+        Assert-Blocked { Start-Luchtar '' $savedFile } 'cancelada'
+        Assert-True ([IO.File]::Exists("$dir/broken-session")) 'sin preparar al rechazar'
+        $script:Answer = 's'
+        Start-Luchtar '' $savedFile
+        $Reparar = $false
+        $before = $script:Prompts
+        Start-Luchtar '' $savedFile
+        $calls = [IO.File]::ReadAllLines("$dir/calls")
+        Assert-True ($script:Prompts -eq $before -and @($calls -match '^--distribution Otra Ubuntu --user root').Count -eq 1 -and
+            ([IO.File]::ReadAllLines("$dir/menus")[-2..-1] -join ',') -ceq 'repair,home') 'recuperacion y apertura sana'
+    }
 } finally {
     [IO.Directory]::Delete($dir, $true)
 }

@@ -636,26 +636,89 @@ service.prepare_ui(current, target)
             self.assertTrue(install(confirm, startup=True))
             self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), target)
 
-    def test_recover_renamed_command_from_installed_blob_without_product_update(self):
-        self.bootstrap_ui()
-        previous = self.launcher.with_name("project-os-v3")
-        self.launcher.rename(previous)
-        original = previous.read_bytes()
-        self.next_main()
-        self.set_evidence(offline=True)
-        refs = self.git(self.kit, "show-ref")
-        previous.write_bytes(b"foreign")
-        self.assertNotEqual(self.install().returncode, 0)
-        self.assertFalse(self.launcher.exists())
-        previous.write_bytes(original)
-        self.install(reply="n")
-        self.assertFalse(self.launcher.exists())
-        result = self.install()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(previous.read_bytes(), original)
-        self.assertEqual(self.launcher.read_bytes(), original)
-        self.assertEqual(self.git(self.kit, "show-ref"), refs)
-        self.assertIn("fixture TUI", self.install(menu="home").stdout)
+    def test_historical_install_update_reopen_and_repair(self):
+        # Use the actual old installer and launcher, with only transport and
+        # the UI wheel supplied by the same fixtures as a fresh installation.
+        old = "610a3a28d3ea7867bb964326036f32145e79a12c"
+        paths = (POLICY, Path("tools/launcher.py"))
+        modern = {p: (self.staging / p).read_bytes() for p in paths}
+        for p in paths:
+            (self.staging / p).write_bytes(subprocess.check_output(["git", "show", f"{old}:{p}"], cwd=ROOT))
+        first = self.next_main()
+        fixture = run_path(str(self.clone / POLICY))
+        install = run_path(str(self.staging / POLICY))["install"]
+        old_path = self.launcher.with_name("project-os-v3")
+        entry = run_path(str(ROOT / "tools/wsl.py"), init_globals={"POLICY": (ROOT / POLICY).read_bytes()})
+        launcher = entry["launcher"]
+        previous = os.umask(0o077)
+        self.addCleanup(os.umask, previous)
+        with patch.dict(os.environ, self.env), patch.dict(install.__globals__, {
+                "git": fixture["git"], "canonical_json": fixture["canonical_json"]}):
+            self.assertTrue(install(lambda *_: True, source=self.clone))
+            self.assertEqual(launcher(), (old_path, (self.staging / paths[1]).read_bytes()))
+            self.assertFalse(self.launcher.exists())
+            # A foreign executable or link must survive preparation and never run.
+            script = entry["install"].__globals__
+            def login(name, body):
+                return subprocess.run(["/bin/bash", "-ec", body.replace(
+                    "/usr/local/sbin/luchtar", str(protected))], env=self.env, capture_output=True).returncode
+            protected = self.home / "entry"
+            protected.write_bytes(b"POLICY = " + repr((ROOT / POLICY).read_bytes()).encode() + b"\n" +
+                                  (ROOT / "tools/wsl.py").read_bytes())
+            with patch.dict(script, {"as_operator": login}):
+                entry["install"]("worker", self.clone, first)
+                self.launcher.write_text('#!/bin/sh\ntouch "$HOME/foreign-ran"\n')
+                self.launcher.chmod(0o700)
+                for _ in range(2):
+                    with self.assertRaises(SystemExit):
+                        entry["install"]("worker", self.clone, first)
+                    self.assertTrue(self.launcher.is_file())
+                self.assertFalse((self.home / "foreign-ran").exists())
+                self.launcher.unlink()
+                self.launcher.symlink_to(old_path)
+                with self.assertRaises(SystemExit):
+                    entry["install"]("worker", self.clone, first)
+                self.assertTrue(self.launcher.is_symlink())
+                self.launcher.unlink()
+
+            for p in paths:
+                (self.staging / p).write_bytes(modern[p])
+            target = self.next_main()
+            ref = self.kit / ".git/refs/project-os/installed-v1.lock"
+            ref.touch()
+            with self.assertRaises(subprocess.CalledProcessError):
+                install(lambda *_: True)
+            self.assertEqual(launcher(), (old_path, modern[paths[1]]))
+            self.assertFalse(self.launcher.exists())
+            ref.unlink()
+            # Another interruption after the ref but before journal retirement.
+            journal = self.kit / ".git/project-os-ui-pending"
+            unlink = Path.unlink
+            def interrupt(path, **options):
+                if path == journal:
+                    raise InterruptedError()
+                return unlink(path, **options)
+            with patch.object(Path, "unlink", interrupt), self.assertRaises(InterruptedError):
+                install(lambda *_: True)
+            self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/installed-v1"), target)
+            self.assertTrue(journal.exists())
+            with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", side_effect=["n", "s"]):
+                with self.assertRaisesRegex(SystemExit, "cancelado"):
+                    launcher()
+                self.assertTrue(old_path.is_file())
+                self.assertFalse(journal.exists())
+                self.assertEqual(launcher(), (self.launcher, modern[paths[1]]))
+                self.assertFalse(old_path.exists())
+                self.assertEqual(launcher()[0], self.launcher)
+            self.set_evidence(offline=True)
+            self.assertIn("fixture TUI", self.install(menu="home").stdout)
+            package, = (self.kit / ".venv").glob("*/lib/python*/site-packages/prompt_toolkit")
+            shutil.rmtree(package)
+            result = self.install(menu="repair")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Entorno UI reparado", result.stdout)
+            self.assertIn("fixture TUI", result.stdout)
+            self.assertFalse(old_path.exists())
 
     def test_noop_preserves_refs_launcher_profile_and_ui(self):
         self.bootstrap_ui()

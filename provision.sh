@@ -93,7 +93,9 @@ def bootstrap():
         oid = hashlib.sha1(b"blob " + str(len(code)).encode() + b"\0" + code).hexdigest()
         if metadata["type"] != "file" or metadata["sha"] != oid:
             raise SystemExit("El código administrativo no coincide con el blob de main.")
-        admin.write_bytes(code)
+        # The same verified policy gates dispatch offline as the operator.
+        first, rest = code.split(b"\n", 1)
+        admin.write_bytes(first + b"\nPOLICY = " + repr(policy).encode() + b"\n" + rest)
         if gate["canonical_main"]() != sha:
             raise SystemExit("main cambió durante la preparación. Repite la entrada.")
         # Only the installer needs execute permission. The operator cannot edit this source.

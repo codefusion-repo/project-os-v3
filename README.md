@@ -117,7 +117,7 @@ Guarda el código en el sistema de archivos Linux. **Proyectos** permite recorda
 
 | Síntoma | Siguiente paso |
 |---|---|
-| Alta o actualización interrumpida | Reabre con `luchtar`. Si ofrece restaurar la versión anterior, revisa el intento antes de consentir. Para reparar solo la interfaz instalada usa `luchtar -Reparar`. Conserva el ID de mantenimiento y los respaldos. |
+| Alta o actualización interrumpida | Reabre con `luchtar`. Si ofrece restaurar la versión anterior, revisa el intento antes de consentir. Si falla la sesión o la interfaz, usa `luchtar -Reparar`. Si la sesión funciona, solo se comprueba la interfaz instalada. Si no abre, revisa el plan de preparación antes de consentir. Conserva el ID de mantenimiento y los respaldos. |
 | Herramienta ausente o sin acceso | Consulta **Entorno y diagnóstico** y **Verificar** en la integración. Distingue ruta, sesión y permiso del recurso. |
 | Complemento ausente o túnel desconectado | Comprueba instalación, workspace, asociación, salida HTTPS y **Local Bridge → Verificar**. Si falla TLS revisa CA, vigencia y auditoría. Mantén la validación activa. |
 | 403 en Platform | Para gestionar revisa **Read + Manage**. Para seleccionar o ejecutar revisa **Read + Use**, también en la clave runtime. |

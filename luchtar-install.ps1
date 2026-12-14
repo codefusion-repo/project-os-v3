@@ -258,10 +258,13 @@ function New-Luchtar {
 }
 
 function Test-Luchtar($Name) {
-    # Only explicit --exec. Never start an interactive distro OOBE or a root menu.
+    # Old entries cannot enforce the session policy. Never dispatch them,
+    # even when the default user and both executables appear usable.
     $probe = '/usr/bin/grep -qx ID=ubuntu /etc/os-release && /usr/bin/grep -Pqx ''VERSION_ID=\x2224[.]04\x22'' /etc/os-release || exit 2; ' +
-             'test $(/usr/bin/id -u) -ne 0 && test -x /usr/local/sbin/luchtar && test -d ~/.local/share/luchtar/.git || exit 1; ' +
-             'if /usr/bin/grep -q ''exec .*/bin/project-os-v3'' /usr/local/sbin/luchtar; then test -x ~/.local/bin/project-os-v3; else test -x ~/.local/bin/project-os; fi'
+             'entry=/usr/local/sbin/luchtar; test $(/usr/bin/id -u) -ne 0 && test -x $entry && test -d ~/.local/share/luchtar/.git && ' +
+             '(test -x ~/.local/bin/project-os || test -x ~/.local/bin/project-os-v3) && ' +
+             '/usr/bin/tail -n 1 $entry | /usr/bin/grep -Eq ''^# Luchtar SHA256 [0-9a-f]{64}$'' && ' +
+             '/usr/bin/head -n -1 $entry | /usr/bin/sha256sum | /usr/bin/grep -q ^a65a7a67a0ea9e58af7b686920442344c34b2d9736de49a637a3c7318c8d2cfb'
     & $script:Wsl --distribution $Name --cd / --exec /bin/sh -c $probe
     if ($LASTEXITCODE -notin 0,1) { throw "No se confirmo Ubuntu 24.04 en $Name. Se conserva el destino." }
     return $LASTEXITCODE -eq 0
@@ -317,17 +320,15 @@ function Get-OfficialMain($LocalBytes = [Convert]::ToBase64String([IO.File]::Rea
 
 # History identifies a file we may replace. Only current main supplies new code.
 function Assert-PreviousLauncher($Bytes, $Sha) {
-    $url = "$script:Repo/actions/workflows/selector-ci.yml/runs?event=push&branch=main&status=success&per_page=100"
-    $runs = (Invoke-RestMethod $url -MaximumRedirection 0).workflow_runs
-    foreach ($run in $runs) {
-        if ($run.head_sha -ceq $Sha -or $run.head_sha -cnotmatch '^[0-9a-f]{40}$' -or
-            $run.head_repository.full_name -cne 'codefusion-repo/project-os-v3' -or
-            $run.event -cne 'push' -or $run.head_branch -cne 'main' -or $run.conclusion -cne 'success') { continue }
-        try {
-            if ($Bytes -ceq (Get-OfficialFile $run.head_sha 'luchtar-install.ps1')) { return }
-        } catch {
-            if ($_.Exception.Response.StatusCode -eq 404) { break } # Before the Windows entry existed.
-            throw
+    # First-parent integrations that changed this file (not feature commits).
+    foreach ($revision in 'b0b6934937a0f72c1bf3de0968a2dc3648f5942f',
+                          'ea965ed5e488a6a738737912313f5ab4f426d7ee',
+                          '610a3a28d3ea7867bb964326036f32145e79a12c') {
+        if ($revision -ceq $Sha -or $Bytes -cne (Get-OfficialFile $revision 'luchtar-install.ps1')) { continue }
+        $url = "$script:Repo/actions/workflows/selector-ci.yml/runs?event=push&branch=main&status=success&head_sha=$revision"
+        foreach ($run in (Invoke-RestMethod $url -MaximumRedirection 0).workflow_runs) {
+            if ($run.head_sha -ceq $revision -and $run.head_repository.full_name -ceq 'codefusion-repo/project-os-v3' -and
+                $run.event -ceq 'push' -and $run.head_branch -ceq 'main' -and $run.conclusion -ceq 'success') { return }
         }
     }
     throw 'No se acredito el archivo existente. Se conserva. Revisa su procedencia y el historial de main.'
@@ -450,25 +451,27 @@ function Start-Luchtar($Name, $Selection) {
             }
         }
     }
-    $prepare = $create -or !(Test-Luchtar $Name)
-    if ($prepare) {
-        $action = if ($create) { 'Crear Ubuntu 24.04 WSL2 y preparar' } else { 'Inspeccionar' }
-        if ((Read-Host "$action $Name como root desde Windows (Python 3.12 y certificados via APT si faltan) [s/N]") -ne 's') {
-            throw 'Preparacion cancelada. Repite luchtar para continuar.'
-        }
-        if ($null -eq $values) { $values = Set-WslPolicy $path $script:Support }
-        $sha = Get-OfficialMain
-        $payload = Get-OfficialFile $sha 'provision.sh'
-        if ($payload -cnotmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Entrada Ubuntu no disponible.' }
-        $initial = 'existing'
-        if ($create) {
-            New-Luchtar
-            $initial = 'new'
-        }
-        Start-Ubuntu $Name $payload $values $path $initial
-        if (!(Test-Luchtar $Name)) { throw 'Revisa el usuario predeterminado y la instalacion.' }
+    if (!$create -and (Test-Luchtar $Name)) {
+        $retry = $false
+        Open-Luchtar $Name $Selection $saved $false ([ref]$retry)
+        if (!$retry) { return }
     }
-    Open-Luchtar $Name $Selection $saved $prepare
+    if ($null -eq $values) { $values = Set-WslPolicy $path $script:Support }
+    $action = if ($create) { 'Crear Ubuntu 24.04 WSL2 y preparar' } else { 'Inspeccionar' }
+    if ((Read-Host "$action $Name como root desde Windows (Python 3.12 y certificados via APT si faltan) [s/N]") -ne 's') {
+        throw 'Preparacion cancelada. Repite luchtar para continuar.'
+    }
+    $sha = Get-OfficialMain
+    $payload = Get-OfficialFile $sha 'provision.sh'
+    if ($payload -cnotmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Entrada Ubuntu no disponible.' }
+    $initial = 'existing'
+    if ($create) {
+        New-Luchtar
+        $initial = 'new'
+    }
+    Start-Ubuntu $Name $payload $values $path $initial
+    if (!(Test-Luchtar $Name)) { throw 'Revisa el usuario predeterminado y la instalacion.' }
+    Open-Luchtar $Name $Selection $saved $true
 }
 
 # Neither the terminal nor its input queue can accept this dialog. Only a
@@ -518,14 +521,20 @@ function Start-IsolatedWsl($Name, $Packages) {
     return [Diagnostics.Process]::Start($info)
 }
 
-function Open-Luchtar([string]$Name, $Selection, $Saved, $Prepared) {
+function Open-Luchtar([string]$Name, $Selection, $Saved, $Prepared, $Retry) {
     Assert-Name $Name
     $requests = @{41='git'; 42='gh'; 43='adb'; 44='unzip'; 45='gpg'; 46='unzip gpg';
                   50='refresh'; 51='upgrade git'; 52='upgrade gh'; 53='upgrade adb'; 54='refresh';
                   61='install git'; 62='install gh'; 63='install adb'}
     $session = Start-IsolatedWsl $Name
     try {
-        if ($session.StandardOutput.BaseStream.ReadByte() -ne 46) { throw 'Revisa la instalacion de Ubuntu y su sesion.' }
+        if ($session.StandardOutput.BaseStream.ReadByte() -ne 46) {
+            if ($Reparar -and $Retry) {
+                $Retry.Value = $true
+                return
+            }
+            throw 'Revisa la sesion y el aislamiento de Ubuntu. Usa luchtar -Reparar para revalidar la preparacion.'
+        }
         if ($Selection -and $Name -ne $Saved) { [IO.File]::WriteAllText($Selection, $Name) }
         $menu = if ($Reparar) { 'repair' } elseif ($Prepared) { 'installed' } else { 'home' }
         while (!$session.HasExited) {
