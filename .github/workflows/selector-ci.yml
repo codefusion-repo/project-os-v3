@@ -102,6 +102,43 @@ jobs:
       - name: Verify exact runtime closure and audit with locked tooling
         run: bash local-bridge/scripts/ci-dependency-evidence.sh runtime
 
+      - name: Temporary real dependency maintenance validation
+        run: |
+          set -euo pipefail
+          /usr/bin/python3.12 -VV
+          if ! command -v uv >/dev/null; then
+            /usr/bin/python3.12 -m venv "$RUNNER_TEMP/uv-validation"
+            "$RUNNER_TEMP/uv-validation/bin/python" -I -m pip --isolated --disable-pip-version-check --no-input install --index-url https://pypi.org/simple --only-binary=:all: uv==0.10.0
+            export PATH="$RUNNER_TEMP/uv-validation/bin:$PATH"
+          fi
+          uv --version
+          (
+            set -euo pipefail
+            package=mcp
+            compile() {
+              env -i PATH="$PATH" HOME="$HOME" uv --no-config pip compile \
+                --python /usr/bin/python3.12 --python-platform x86_64-unknown-linux-gnu \
+                --no-python-downloads --default-index https://pypi.org/simple \
+                --only-binary :all: --generate-hashes --no-header --no-annotate \
+                --upgrade-package "$package" "$@"
+            }
+            compile --group local-bridge/pyproject.toml:bootstrap -o local-bridge/requirements-bootstrap.lock
+            compile local-bridge/pyproject.toml -o local-bridge/requirements-linux-py312.lock
+            /usr/bin/python3.12 -c 'import tomllib; print(*tomllib.load(open("local-bridge/pyproject.toml","rb"))["build-system"]["requires"], sep="\n")' |
+              compile - -o local-bridge/requirements-build.lock
+            compile --group local-bridge/pyproject.toml:audit \
+              --constraint local-bridge/requirements-bootstrap.lock --no-emit-package pip \
+              -o local-bridge/requirements-audit.lock
+            compile --group local-bridge/pyproject.toml:ui -o tools/requirements-ui.lock
+          )
+          git diff --stat -- local-bridge tools/requirements-ui.lock
+          /usr/bin/python3.12 -m venv "$RUNNER_TEMP/dependency-validation"
+          for lock in local-bridge/requirements-bootstrap.lock local-bridge/requirements-linux-py312.lock local-bridge/requirements-build.lock tools/requirements-ui.lock; do
+            "$RUNNER_TEMP/dependency-validation/bin/python" -I -m pip --isolated --disable-pip-version-check --no-input download --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r "$lock" -d "$RUNNER_TEMP/validation-wheels"
+          done
+          "$RUNNER_TEMP/dependency-validation/bin/python" -I -m pip --isolated --disable-pip-version-check --no-input download --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r local-bridge/requirements-audit.lock -r local-bridge/requirements-bootstrap.lock -d "$RUNNER_TEMP/validation-wheels"
+          echo 'REAL_DEPENDENCY_MAINTENANCE_PASS'
+
   build-backend-evidence:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
