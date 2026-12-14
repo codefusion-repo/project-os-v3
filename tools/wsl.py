@@ -504,8 +504,8 @@ def checked_launcher(policy, *, repair=False):
             require(head == bound == integrated, "Falta el launcher y los refs difieren. Revisa la recuperación.")
             require(policy.terminal_consent("Falta el launcher. ¿Restaurar solo " + str(path) + "?",
                                             ["Revisión instalada " + bound]), "Restauración cancelada.")
-            require(policy.checkout(kit, launcher=path) == snapshot and not policy.present(policy.launcher_path()),
-                    "Cambió la instalación. Se conserva.")
+            require(policy.checkout(kit, launcher=path) == snapshot and not policy.present(path)
+                    and policy.launcher_path() == path, "Cambió la instalación. Se conserva.")
             policy.load_blob(kit, bound, policy.UI).publish(kit, bound, path, bound, missing=True)
         if attempt or repair:
             # Repair the installed UI or reconcile the pending publication.
