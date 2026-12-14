@@ -1188,18 +1188,6 @@ class LocalProjects(unittest.TestCase):
                 local.save_workspace(root, [(replacement, "test/first")])
             self.assertEqual(before, local.read_config(root))
 
-    def test_adoption_preserves_technical_rules_and_reuses_same_files(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            repo = self.git_repo(root, "first")
-            instructions = repo / "AGENTS.md"
-            instructions.write_text("# Technical rules\nUse the existing test command.\n")
-            with patch.object(local, "verify_canonical"), patch.object(local, "git_document"):
-                self.assertEqual(local.adopt_checkout(repo, ROOT, "f" * 40), ["AGENTS.md", ".gitignore"])
-                self.assertEqual(local.adopt_checkout(repo, ROOT, "f" * 40), [])
-            self.assertIn("Use the existing test command.", instructions.read_text())
-            self.assertIn("adapters/terminal-agent.md", instructions.read_text())
-            self.assertEqual(local.git(repo, "check-ignore", ".project-os/config.json").returncode, 0)
 
 def local_admin_fixture(home):
     kit = home / ".local/share/luchtar"

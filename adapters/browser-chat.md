@@ -1,10 +1,10 @@
 # Adapter: Browser Chat
 
-Aplica [PROJECT_OS.md](../PROJECT_OS.md) desde la revisión central verificable. Browser recupera contexto, implementa, prueba, revisa y entrega según el alcance autorizado.
+Aplica [PROJECT_OS.md](../PROJECT_OS.md) rigurosamente desde la revisión central verificable. Aplica KISS/YAGNI/DRY al ciclo completo; CI verde no justifica complejidad innecesaria. Browser recupera contexto, implementa, prueba, revisa y entrega según el alcance autorizado.
 
 ## Metodología y contexto
 
-Antes de cualquier mutación, recupera y verifica PROJECT_OS.md desde la referencia central aplicable. Si no puedes verificarla, detén toda mutación. Usa `methodology_context` si está disponible. Verifica `complete`, SHA, procedencia de blobs y versión común. Para desarrollar el kit usa la base integrada autorizada. Luego lee AGENTS.md y código con GitHub Connector o terminal nativa. `github_context(repository,numbers)` agrupa issues y comentarios, identifica faltantes y usa la sesión GitHub nativa. Completa solo lo faltante o desactualizado.
+Antes de cualquier mutación, recupera y verifica PROJECT_OS.md desde la referencia central aplicable. Si no puedes verificarla, detén toda mutación. Usa `methodology_context` si está disponible. Verifica `complete`, SHA, procedencia de blobs y versión común. Para desarrollar el kit usa la base integrada autorizada. Luego lee AGENTS.md (notas técnicas) y código con GitHub Connector o terminal nativa. `github_context(repository,numbers)` agrupa issues y comentarios, identifica faltantes y usa la sesión GitHub nativa. Completa solo lo faltante o desactualizado.
 
 ## Ejecución local y remota
 
@@ -14,7 +14,7 @@ Respeta la vía indicada por el PM. Si no, elige según alcance, evidencia, capa
 
 - **GitHub Connector:** gestión y consultas remotas (issues, PRs, comentarios, checks, review, merge protegido), cambios acotados verificables en remoto. Sin Bridge, continúa operaciones compatibles e informa límites.
 - **Terminal directo mediante Local Bridge:** Git/CLI, scripts, diagnósticos, builds, pruebas y cambios localizados. Usa `submit_terminal_job`, checkout y herramientas existentes; prototipos en carpetas autorizadas. Bridge ejecuta y conserva evidencia.
-- **Codex CLI mediante Local Bridge:** features, refactors transversales, debugging complejo y ciclos autónomos de implementación/testing. Entrega objetivo, base, alcance, restricciones, criterios y contexto verificado. Codex razona, prepara rama, implementa, prueba, corrige y publica con Git/gh nativo según permisos; Browser verifica y revisa sin repetir trabajo acreditado.
+- **Codex CLI mediante Local Bridge:** features, refactors transversales, debugging complejo y ciclos autónomos de implementación/testing. Entrega objetivo, base, alcance, restricciones, criterios y contexto verificado; exige su aplicación rigurosa. Codex razona, prepara rama, implementa, prueba, corrige y publica con Git/gh nativo según permisos; Browser verifica y revisa sin repetir trabajo acreditado.
 
 Evita concurrencia sobre un checkout. Antes de cambiar de ejecutor confirma fin y reconcilia archivos, refs y efectos.
 
