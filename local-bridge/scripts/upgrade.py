@@ -1181,7 +1181,7 @@ def main():
                             raise PermissionError("Maintenance request differs from verified candidate")
                     bound, integrated = distribution_refs(kit, args.reviewed_sha)
                     ui = distribution_ui(kit, args.reviewed_sha)
-                    launcher = Path.home() / ".local/bin/project-os"
+                    launcher = ui.policy.launcher_path()
                     ui.check_launcher(kit, launcher, bound)
                     if args.maintenance_request is None:
                         ui.prepare(kit, args.reviewed_sha, previous=bound, lock_fd=ui_fd)

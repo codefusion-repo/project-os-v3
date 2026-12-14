@@ -28,7 +28,6 @@ FLAG = "allow-remote-maintenance"
 FLAGS = ("allow-browser",)
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 PATH = re.compile(r"/[A-Za-z0-9_./-]+")
-RECEIPT = ".project-os-bridge-install.json"
 UNIT = "project-os-bridge-maintenance.service"
 # Journal message IDs from systemd's sd-messages.h.
 UNIT_STARTED = "39f53479d3a045ac8e11786248231fbf"
@@ -81,6 +80,7 @@ else:
 
 REPO, ORIGIN = distribution.REPO, distribution.ORIGIN
 SHA, DIGEST = distribution.SHA, distribution.DIGEST
+RECEIPT, unique = distribution.RECEIPT, distribution.unique
 
 
 class CommandFailure(RuntimeError):
@@ -219,15 +219,6 @@ def revoke_browser(root):
     sync_dir(state)
 
 
-def unique(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate field")
-        result[key] = value
-    return result
-
-
 def read_json(path, limit=16384):
     return json.loads(private_bytes(path, limit), object_pairs_hook=unique)
 
@@ -258,12 +249,7 @@ def save(path, data):
 
 
 def receipt(venv):
-    data = read_json(venv / RECEIPT, 1024)
-    if (not isinstance(data, dict) or set(data) != {"sha", "wheel_sha256"}
-            or not isinstance(data["sha"], str) or not SHA.fullmatch(data["sha"])
-            or not isinstance(data["wheel_sha256"], str) or not DIGEST.fullmatch(data["wheel_sha256"])):
-        raise ValueError("Invalid receipt")
-    return data
+    return distribution.parse_receipt(private_bytes(venv / RECEIPT, 1024))
 
 
 def request_id(key):
@@ -1059,7 +1045,7 @@ class Maintenance:
         return head, branch
 
     def verify_launcher(self, head, alternate=None):
-        launcher = Path.home() / ".local/bin/project-os"
+        launcher = distribution.launcher_path()
         if launcher.resolve(strict=True) != launcher or launcher.lstat().st_mode & 0o7777 != 0o700:
             raise RuntimeError("Launcher publication incomplete")
         for parent in launcher.parents:
@@ -1338,7 +1324,7 @@ class Maintenance:
             integrated_head = integrated[0]
             alternate = target if integrated_head == target else None
             if not self.verify_launcher(bound, alternate):
-                launcher = Path.home() / ".local/bin/project-os"
+                launcher = distribution.launcher_path()
                 distribution_ui.publish(self.kit, bound, launcher, alternate)
             if bound != head:
                 if head != target or bound not in git(self.kit, "rev-list", "--first-parent", target).splitlines():

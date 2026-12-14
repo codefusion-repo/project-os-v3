@@ -407,7 +407,11 @@ policy = (root / "local-bridge/src/project_os_bridge/distribution.py").read_byte
 Path("entry").write_bytes(bind(first + b"\nPOLICY = " + repr(policy).encode() + b"\n" + rest, "worker"))
 '@ $root
             Assert-True ($LASTEXITCODE -eq 0 -and (Test-Luchtar Luchtar)) 'entrada actual reconocida'
+            [IO.File]::Move("$dir/.local/bin/project-os", "$dir/saved")
+            Assert-True (Test-Luchtar Luchtar) 'restaurar launcher ausente como operador sin bootstrap'
             & /bin/touch "$repoDir/project-os-ui-pending"
+            Assert-True (!(Test-Luchtar Luchtar)) 'alta interrumpida antes de publicar'
+            [IO.File]::Move("$dir/saved", "$dir/.local/bin/project-os")
             Assert-True (Test-Luchtar Luchtar) 'journal con launcher se resuelve sin bootstrap'
             [IO.File]::Move("$dir/.local/bin/project-os", "$dir/.local/bin/project-os-v3")
             Assert-True (Test-Luchtar Luchtar) 'comando anterior bajo la entrada vigente'

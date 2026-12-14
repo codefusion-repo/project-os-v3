@@ -30,6 +30,10 @@ def launcher_directory(path, *, create=False):
 
 
 def check_launcher(kit, launcher, bound, alternate=None, *, missing=False):
+    # A historical installer can call this target UI with its own policy.
+    other = "project-os" if launcher.name == "project-os-v3" else "project-os-v3"
+    if policy.present(launcher.with_name(other)):
+        raise policy.ProjectError("Conflicto de comandos. Se conservan ambos archivos.")
     try:
         launcher_directory(launcher.parent)
         actual = policy.private_file(launcher, 65536, mode=0o700)

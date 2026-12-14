@@ -483,8 +483,6 @@ def entry_bytes(name, *, renewing=None):
 
 
 def launcher():
-    # Run exclusively as the operator. Older installed policies publish only
-    # project-os-v3, including when the target already uses the new name.
     require(os.getuid() == os.geteuid() != 0, "Se requiere el operador.")
     # provision.sh includes the pinned policy for offline verification.
     scope = {"__name__": "distribution"}
@@ -494,44 +492,54 @@ def launcher():
         return checked_launcher(policy)
     except policy.ProjectError as error:
         raise SystemExit(str(error)) from None
-    except (OSError, subprocess.SubprocessError):
-        raise SystemExit("Revisa el origen, bloqueo, refs y comando de la instalación. Se conserva.") from None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise SystemExit("Revisa el origen, bloqueo, refs, recibo y comando de la instalación. Se conserva.") from None
+
+
+def missing_launcher(policy, kit, bound, path):
+    # Only a lost file needs name reconstruction. Fixed-name consumers may
+    # still be installed or retained for rollback after the UI advances.
+    revisions = {bound}
+    bridge = kit / "local-bridge"
+    for runtime in (bridge / ".venv", bridge / ".venv-install.rollback/previous"):
+        receipt = runtime / policy.RECEIPT
+        if policy.present(receipt):
+            policy.private_dir(runtime)
+            sha = policy.parse_receipt(policy.private_file(receipt, 1024))["sha"]
+            require(policy.first_parent(kit, sha, bound), "Revisa el recibo de Bridge.")
+            revisions.add(sha)
+    # The old distribution policy contains its literal publication path.
+    if any(b'".local/bin/project-os-v3"' in policy.blob(kit, sha, policy.POLICY) for sha in revisions):
+        path = path.with_name("project-os-v3")
+    return path
 
 
 def checked_launcher(policy):
     kit = policy.managed_path()
     policy.installation_parent(kit, Path.home())
-    current = Path.home() / ".local/bin/project-os"
-    previous = current.with_name("project-os-v3")
     with policy.installation_lock(kit) as lock:
-        path = previous if policy.present(previous) else current
-        if path == previous and policy.present(current):
-            raise SystemExit("Conflicto de comandos. Se conservan ambos archivos. Revisa su procedencia.")
-        (head, bound, integrated), attempt, _ = policy.checkout(kit, launcher=path)
-        ui = policy.load_blob(kit, bound, policy.UI)
-        actual = ui.check_launcher(kit, path, bound, integrated if attempt else None)
-        if path == current:
-            return path, actual
+        path = policy.launcher_path()
+        snapshot = policy.checkout(kit, launcher=path)
+        (head, bound, integrated), attempt, _ = snapshot
         if attempt:
-            if bound != attempt[1] or attempt[0] == "initial":
-                return path, actual  # The predecessor still owns this journal.
-            # The old installer committed the new ref just before a cut.
-            # Finish its journal under the recorded path before renaming.
-            require(not any(policy.present(p) for p in (kit / "local-bridge/.venv",
-                        kit / "local-bridge/.venv-install.guard/active.json", Path.home() / ".project-os-bridge")),
-                    "Intento de distribución en conflicto con Bridge. Se conserva.")
-            require(policy.current_ui(kit, path, bound, policy.terminal_consent, lock, committed=True),
+            # RC1 predates the launcher's recover argument. Reuse the pinned
+            # installer with the validated journal, before dispatching any UI.
+            require(not policy.bridge_present(kit), "Intento de distribución en conflicto con Bridge. Se conserva.")
+            os.umask(0o077)
+            require(policy.standalone(kit, path, policy.terminal_consent, snapshot, lock, recover=bound),
                     "Recuperación pendiente. Repite la entrada.")
-        if policy.git(kit, "rev-parse", bound + ":" + policy.LAUNCHER) == (
-                "00f3ff4c22af4afda6c8d2fb9eb75cff34241a2c"):  # #169 and #171
-            return path, actual
-        require(head == bound == integrated, "Publicación pendiente. Revisa los refs instalados.")
-        require(policy.terminal_consent("Renombrar project-os-v3 a project-os", ["Revisión " + bound]),
-                "Cambio cancelado. Se conserva el comando anterior.")
-        ui.check_launcher(kit, previous, bound)
-        policy.publish_new(previous, current)
-        policy.sync_dir(current.parent)
-        return current, actual
+            (head, bound, integrated), attempt, _ = policy.checkout(kit, launcher=path)
+            require(not attempt and head == bound == integrated, "Publicación pendiente. Revisa los refs.")
+        ui = policy.load_blob(kit, bound, policy.UI)
+        if not policy.present(path):
+            require(head == bound == integrated, "Falta el launcher y los refs difieren. Revisa la recuperación.")
+            path = missing_launcher(policy, kit, bound, path)
+            require(policy.terminal_consent("Falta el launcher. ¿Restaurar solo " + str(path) + "?",
+                                            ["Revisión instalada " + bound]), "Restauración cancelada.")
+            require(policy.checkout(kit, launcher=path) == snapshot and not policy.present(policy.launcher_path()),
+                    "Cambió la instalación. Se conserva.")
+            ui.publish(kit, bound, path, bound, missing=True)
+        return path, ui.check_launcher(kit, path, bound)
 
 
 def install(name, source, sha):

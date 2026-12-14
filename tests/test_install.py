@@ -6,6 +6,7 @@ import json
 import os
 import pty
 from runpy import run_path
+from types import SimpleNamespace
 import shutil
 import subprocess
 import tempfile
@@ -84,9 +85,7 @@ class Installer(unittest.TestCase):
             '    if os.environ.get("LUCHTAR_CONSOLE") == "1": print("fixture TUI")\n    else: sys.exit(main())'))
         self.evidence = self.home / "ci-evidence"
         self.set_evidence()
-        ui = self.staging / PACKAGE / "distribution_ui.py"
-        ui.write_text(ui.read_text().replace(
-            '"--index-url", "https://pypi.org/simple"', f'"--no-index", "--find-links", {str(self.wheels)!r}'))
+        self.use_local_wheel()
         helper = self.staging / POLICY
         source = helper.read_text().replace('["/usr/bin/git", "-C"', f'[{str(self.transport / "git")!r}, "-C"')
         mocked_api = f"""
@@ -176,6 +175,11 @@ def canonical_json(endpoint):
         self.git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                  "commit", "-qm", message)
         return self.git(root, "rev-parse", "HEAD")
+
+    def use_local_wheel(self):
+        ui = self.staging / PACKAGE / "distribution_ui.py"
+        ui.write_text(ui.read_text().replace(
+            '"--index-url", "https://pypi.org/simple"', f'"--no-index", "--find-links", {str(self.wheels)!r}'))
 
     def set_evidence(self, **changes):
         self.evidence.write_text(json.dumps(changes))
@@ -637,13 +641,19 @@ service.prepare_ui(current, target)
             self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), target)
 
     def test_historical_install_update_reopen_and_repair(self):
+        self.historical_update("610a3a28")
+
+    def test_rc1_install_update_reopen_and_repair(self):
+        self.historical_update("1016549b")
+
+    def historical_update(self, old):
         # Use the actual old installer and launcher, with only transport and
         # the UI wheel supplied by the same fixtures as a fresh installation.
-        old = "610a3a28d3ea7867bb964326036f32145e79a12c"
-        paths = (POLICY, Path("tools/launcher.py"))
+        paths = (POLICY, Path("tools/launcher.py"), PACKAGE / "distribution_ui.py")
         modern = {p: (self.staging / p).read_bytes() for p in paths}
         for p in paths:
             (self.staging / p).write_bytes(subprocess.check_output(["git", "show", f"{old}:{p}"], cwd=ROOT))
+        self.use_local_wheel()
         first = self.next_main()
         fixture = run_path(str(self.clone / POLICY))
         install = run_path(str(self.staging / POLICY))["install"]
@@ -656,6 +666,10 @@ service.prepare_ui(current, target)
                 "git": fixture["git"], "canonical_json": fixture["canonical_json"]}):
             self.assertTrue(install(lambda *_: True, source=self.clone))
             self.assertEqual(launcher(), (old_path, (self.staging / paths[1]).read_bytes()))
+            self.assertFalse(self.launcher.exists())
+            old_path.unlink()
+            with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="s"):
+                self.assertEqual(launcher(), (old_path, (self.staging / paths[1]).read_bytes()))
             self.assertFalse(self.launcher.exists())
             # A foreign executable or link must survive preparation and never run.
             script = entry["install"].__globals__
@@ -688,7 +702,10 @@ service.prepare_ui(current, target)
             ref.touch()
             with self.assertRaises(subprocess.CalledProcessError):
                 install(lambda *_: True)
-            self.assertEqual(launcher(), (old_path, modern[paths[1]]))
+            self.assertEqual(old_path.read_bytes(), modern[paths[1]])
+            with (patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="n"),
+                  self.assertRaisesRegex(SystemExit, "pendiente")):
+                entry["checked_launcher"](SimpleNamespace(**fixture))
             self.assertFalse(self.launcher.exists())
             ref.unlink()
             # Another interruption after the ref but before journal retirement.
@@ -699,17 +716,18 @@ service.prepare_ui(current, target)
                     raise InterruptedError()
                 return unlink(path, **options)
             with patch.object(Path, "unlink", interrupt), self.assertRaises(InterruptedError):
-                install(lambda *_: True)
+                with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="s"):
+                    entry["checked_launcher"](SimpleNamespace(**fixture))
             self.assertEqual(self.git(self.kit, "rev-parse", "refs/project-os/installed-v1"), target)
             self.assertTrue(journal.exists())
-            with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", side_effect=["n", "s"]):
-                with self.assertRaisesRegex(SystemExit, "cancelado"):
-                    launcher()
-                self.assertTrue(old_path.is_file())
-                self.assertFalse(journal.exists())
-                self.assertEqual(launcher(), (self.launcher, modern[paths[1]]))
-                self.assertFalse(old_path.exists())
-                self.assertEqual(launcher()[0], self.launcher)
+            self.assertEqual(launcher(), (old_path, modern[paths[1]]))
+            self.assertFalse(journal.exists())
+            self.assertFalse(self.launcher.exists())
+            self.launcher = old_path
+            help_text = subprocess.check_output([old_path, "--help"], env=self.env, text=True)
+            self.assertIn("project-os-v3 bridge-local", " ".join(help_text.split()))
+            inventory = subprocess.check_output([old_path, "integrations"], env=self.env, text=True)
+            self.assertIn("project-os-v3 integrations --verify", inventory)
             self.set_evidence(offline=True)
             self.assertIn("fixture TUI", self.install(menu="home").stdout)
             package, = (self.kit / ".venv").glob("*/lib/python*/site-packages/prompt_toolkit")
@@ -718,7 +736,52 @@ service.prepare_ui(current, target)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("Entorno UI reparado", result.stdout)
             self.assertIn("fixture TUI", result.stdout)
-            self.assertFalse(old_path.exists())
+            self.assertTrue(old_path.is_file())
+            self.assertFalse(old_path.with_name("project-os").exists())
+
+    def test_restore_missing_launcher_without_journal(self):
+        self.bootstrap_ui()
+        entry = run_path(str(ROOT / "tools/wsl.py"), init_globals={"POLICY": (ROOT / POLICY).read_bytes()})
+        launcher = entry["launcher"]
+        expected = self.launcher.read_bytes()
+        self.launcher.unlink()
+        self.set_evidence(offline=True)
+        previous = self.launcher.with_name("project-os-v3")
+        refs = self.git(self.kit, "show-ref")
+        with patch.dict(os.environ, self.env), patch("sys.stdin.isatty", return_value=True):
+            with patch("builtins.input", return_value="n"), self.assertRaisesRegex(SystemExit, "cancelada"):
+                launcher()
+            self.assertFalse(self.launcher.exists())
+            def conflict(_):
+                with self.assertRaises(BlockingIOError), run_path(str(ROOT / POLICY))["installation_lock"](self.kit):
+                    self.fail("restoration prompt without lock")
+                previous.symlink_to(self.launcher)
+                return "s"
+            with patch("builtins.input", conflict), self.assertRaisesRegex(SystemExit, "Cambió"):
+                launcher()
+            self.assertTrue(previous.is_symlink())
+            self.assertFalse(self.launcher.exists())
+            previous.unlink()
+            self.git(self.kit, "remote", "set-url", "origin", "foreign")
+            with self.assertRaisesRegex(SystemExit, "origen"):
+                launcher()
+            self.git(self.kit, "remote", "set-url", "origin", ORIGIN)
+            integrated = "refs/project-os/integrated-main-v1"
+            later = self.git(self.kit, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                             "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "later")
+            self.git(self.kit, "update-ref", integrated, later)
+            with self.assertRaisesRegex(SystemExit, "refs difieren"):
+                launcher()
+            self.git(self.kit, "update-ref", integrated, self.sha)
+            self.assertFalse(self.launcher.exists())
+            with patch("builtins.input", return_value="s") as consent:
+                self.assertEqual(launcher(), (self.launcher, expected))
+                self.assertEqual(launcher(), (self.launcher, expected))
+                consent.assert_called_once()
+            self.assertEqual(self.launcher.stat().st_mode & 0o777, 0o700)
+            self.assertFalse(previous.exists())
+            self.assertEqual(self.git(self.kit, "show-ref"), refs)
+            self.assertIn("fixture TUI", self.install(menu="home").stdout)
 
     def test_noop_preserves_refs_launcher_profile_and_ui(self):
         self.bootstrap_ui()

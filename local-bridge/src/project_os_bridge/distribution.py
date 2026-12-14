@@ -150,6 +150,7 @@ INTEGRATED_REF = "refs/project-os/integrated-main-v1"
 POLICY = "local-bridge/src/project_os_bridge/distribution.py"
 UI = "local-bridge/src/project_os_bridge/distribution_ui.py"
 LAUNCHER = "tools/launcher.py"
+RECEIPT = ".project-os-bridge-install.json"
 PENDING = ".git/project-os-ui-pending"
 HOST = "/usr/bin/python3"
 MANAGED_DIRECTORY = ".local/share/luchtar"
@@ -157,6 +158,36 @@ MANAGED_DIRECTORY = ".local/share/luchtar"
 
 def managed_path():
     return Path.home() / MANAGED_DIRECTORY
+
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate field")
+        result[key] = value
+    return result
+
+
+def parse_receipt(raw):
+    data = json.loads(raw, object_pairs_hook=unique)
+    if (not isinstance(data, dict) or set(data) != {"sha", "wheel_sha256"}
+            or not isinstance(data["sha"], str) or not SHA.fullmatch(data["sha"])
+            or not isinstance(data["wheel_sha256"], str) or not DIGEST.fullmatch(data["wheel_sha256"])):
+        raise ValueError("Invalid receipt")
+    return data
+
+
+def launcher_path(*, initial=False):
+    # A retained Bridge runtime can still require the original physical name.
+    # Existence selects a path only. The caller must verify its installed blob.
+    current = Path.home() / ".local/bin/project-os"
+    previous = current.with_name("project-os-v3")
+    if not present(previous):
+        return current
+    if initial or present(current):
+        raise ProjectError("Conflicto de comandos. Se conservan los archivos. Revisa su procedencia.")
+    return previous
 
 
 def git(kit, *args, raw=False, lock_fd=None):
@@ -414,7 +445,7 @@ def bridge_update(kit, head, confirm):
             or previous["state"] == "LOCAL_RECOVERY_REQUIRED" and not previous.get("archived")
             or previous.get("outcome_pending") or previous.get("archive_pending")):
         ident = previous["id"]
-        raise ProjectError(f"Mantenimiento pendiente. Consulta project-os bridge-local update-status {ident}.")
+        raise ProjectError(f"Mantenimiento pendiente. Consulta {launcher_path().name} bridge-local update-status {ident}.")
     python = provider.bridge_runtime(kit)
     if not python:
         raise ProjectError("El runtime Bridge no se pudo acreditar. Usa la recuperación local.")
@@ -429,7 +460,7 @@ def bridge_update(kit, head, confirm):
             (current, bound, _), _, _ = checkout(kit)
             if current != head or bound != head or present(kit / PENDING):
                 raise ProjectError("La publicación de la distribución cambió. Se conserva.")
-            return current_ui(kit, Path.home() / ".local/bin/project-os", head, confirm, lock_fd)
+            return current_ui(kit, launcher_path(), head, confirm, lock_fd)
     if result.get("state") != "available":
         raise ProjectError("Actualización Bridge indisponible: " + result.get("state", "sin verificar") + ".")
     after = previous.get("id", "none")
@@ -553,10 +584,17 @@ def publish_installation(kit, launcher, ui, first, bound, target, approved, lock
     print("Luchtar instalado · " + target)
 
 
+def bridge_present(kit):
+    bridge = kit / "local-bridge"
+    guard = bridge / ".venv-install.guard"
+    if present(guard):
+        private_dir(guard)
+    return present(guard / "active.json") or present(bridge / ".venv") or present(Path.home() / ".project-os-bridge")
+
+
 def install(confirm=terminal_consent, *, source=None, recover=None, startup=False):
     home = Path.home()
     kit = managed_path()
-    launcher = home / ".local/bin/project-os"
     if source is not None and (source == kit or source in kit.parents or kit in source.parents):
         raise ProjectError("Ejecuta install.sh desde un clon separado de la distribución gestionada.")
     installation_parent(kit, home)
@@ -564,12 +602,8 @@ def install(confirm=terminal_consent, *, source=None, recover=None, startup=Fals
         # Do not hold the Git lock across a systemd dispatch. Bridge uses its
         # own admission lock and the coordinator acquires this lock for writes.
         with installation_lock(kit) as lock_fd:
-            bridge = kit / "local-bridge"
-            guard = bridge / ".venv-install.guard"
-            if present(guard):
-                private_dir(guard)
-            pending_bridge = present(guard / "active.json")
-            managed_bridge = pending_bridge or present(bridge / ".venv") or present(home / ".project-os-bridge")
+            launcher = launcher_path()
+            managed_bridge = bridge_present(kit)
             if startup and (managed_bridge or present(kit / PENDING)):
                 raise ProjectError("Revisa el estado de instalación en Actualización antes de continuar.")
             if recover or not managed_bridge:
@@ -593,6 +627,7 @@ def install(confirm=terminal_consent, *, source=None, recover=None, startup=Fals
         git(stage, "remote", "add", "origin", ORIGIN)
         fetch_main(stage, target)
         ui = load_blob(stage, target, UI)
+        launcher = launcher_path(initial=True)
         ui.check_launcher(stage, launcher, target, missing=True)
         git(stage, "reset", "--quiet", "--hard", target)
         git(stage, "update-ref", INTEGRATED_REF, target)

@@ -262,9 +262,9 @@ function Test-Luchtar($Name) {
     # even when the default user and both executables appear usable.
     $probe = '/usr/bin/grep -qx ID=ubuntu /etc/os-release && /usr/bin/grep -Pqx ''VERSION_ID=\x2224[.]04\x22'' /etc/os-release || exit 2; ' +
              'entry=/usr/local/sbin/luchtar; test $(/usr/bin/id -u) -ne 0 && test -x $entry && test -d ~/.local/share/luchtar/.git && ' +
-             '(test -x ~/.local/bin/project-os || test -x ~/.local/bin/project-os-v3) && ' +
+             '(test ! -e ~/.local/share/luchtar/.git/project-os-ui-pending || test -x ~/.local/bin/project-os || test -x ~/.local/bin/project-os-v3) && ' +
              '/usr/bin/tail -n 1 $entry | /usr/bin/grep -Eq ''^# Luchtar SHA256 [0-9a-f]{64}$'' && ' +
-             '/usr/bin/head -n -1 $entry | /usr/bin/sha256sum | /usr/bin/grep -q ^a65a7a67a0ea9e58af7b686920442344c34b2d9736de49a637a3c7318c8d2cfb'
+             '/usr/bin/head -n -1 $entry | /usr/bin/sha256sum | /usr/bin/grep -q ^6ffb49515769bd32b8a457bbe8334244b0807c760a6135edc3f3d1c6a9488f46'
     & $script:Wsl --distribution $Name --cd / --exec /bin/sh -c $probe
     if ($LASTEXITCODE -notin 0,1) { throw "No se confirmo Ubuntu 24.04 en $Name. Se conserva el destino." }
     return $LASTEXITCODE -eq 0
