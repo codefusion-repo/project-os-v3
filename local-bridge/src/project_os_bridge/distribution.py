@@ -203,8 +203,52 @@ def parse_receipt(raw):
     return data
 
 
+PUBLIC_LAUNCHER = "luchtar"
+
+
 def launcher_path():
-    return Path.home() / ".local/bin/project-os"
+    directory = Path.home() / ".local/bin"
+    path = directory / PUBLIC_LAUNCHER
+    legacy = directory / "project-os"
+    if present(legacy):
+        if present(path):
+            raise ProjectError("Hay dos rutas de launcher. Se conservan; revisa su procedencia.")
+        # Keep the existing publication path through the old transaction.
+        return legacy
+    return path
+
+
+def relocate_launcher(kit, path, revision):
+    """Retire the prior public name only after a committed, compatible update."""
+    if path != Path.home() / ".local/bin/project-os":
+        return
+    with installation_lock(kit):
+        if checkout(kit, launcher=path)[:2] != ((revision, revision, revision), None):
+            return
+        if launcher_path() != path:
+            raise ProjectError("Cambió la ruta del launcher. Se conserva.")
+        bridge = kit / "local-bridge"
+        runtime = bridge / ".venv"
+        backup = bridge / ".venv-install.rollback"
+        # Older wheels use the old absolute filename, including on rollback.
+        # Do not rename until every immediately usable runtime understands it.
+        if present(bridge / ".venv-install.guard/active.json") or (
+                bridge_present(kit) and not present(runtime)):
+            return
+        for env in (runtime, backup / "previous", backup / "candidate"):
+            if present(env):
+                try:
+                    private_dir(env)
+                    receipt = parse_receipt(private_file(env / RECEIPT, 8192))
+                    if not first_parent(kit, receipt["sha"], revision) or (
+                            b'PUBLIC_LAUNCHER = "luchtar"' not in blob(kit, receipt["sha"], POLICY).splitlines()):
+                        return
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    return
+        ui = load_blob(kit, revision, UI)
+        ui.check_launcher(kit, path, revision)
+        publish_new(path, path.with_name(PUBLIC_LAUNCHER))
+        sync_dir(path.parent)
 
 
 def git(kit, *args, raw=False, lock_fd=None):
@@ -666,12 +710,12 @@ def install(confirm=terminal_consent, *, source=None, recover=None, startup=Fals
     return True
 
 
-def main(*, source=None, recover=None):
+def main(*, source=None, recover=None, confirm=None):
     if len(sys.argv) != 1 or sys.platform != "linux" or os.getuid() == 0 or sys.version_info[:2] < (3, 9):
         raise SystemExit("Usa la entrada oficial sin argumentos en Linux/WSL con Python y un usuario sin privilegios.")
     os.umask(0o077)
     try:
-        return install(source=source, recover=recover)
+        return install(confirm or terminal_consent, source=source, recover=recover)
     except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
         message = str(exc) if isinstance(exc, ProjectError) else (
             "No se pudo completar la instalación. Conserva la evidencia y consulta la recuperación local.")

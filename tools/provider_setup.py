@@ -42,7 +42,7 @@ STABLE = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 TUNNEL = {"tool": "tunnel-client", "release": "tunnel-client"}
 
 
-LAUNCHER_NAME = "project-os"
+LAUNCHER_NAME = "luchtar"
 
 
 def native_environment(args):

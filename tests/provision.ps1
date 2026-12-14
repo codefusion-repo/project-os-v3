@@ -393,7 +393,7 @@ other=custom
             $repoDir = "$dir/.local/share/luchtar/.git"
             $null = [IO.Directory]::CreateDirectory($repoDir)
             $null = [IO.Directory]::CreateDirectory("$dir/.local/bin")
-            foreach ($bin in './entry','.local/bin/project-os') {
+            foreach ($bin in './entry','.local/bin/luchtar') {
                 & /bin/touch $bin
                 & /bin/chmod 700 $bin
             }
@@ -408,11 +408,11 @@ source = runpy.run_path(str(policy_path))["administrative_source"]((root / "tool
 Path("entry").write_bytes(bind(source, "worker"))
 '@ $root
             Assert-True ($LASTEXITCODE -eq 0 -and (Test-Luchtar Luchtar)) 'entrada actual reconocida'
-            [IO.File]::Move("$dir/.local/bin/project-os", "$dir/saved")
+            [IO.File]::Move("$dir/.local/bin/luchtar", "$dir/saved")
             Assert-True (Test-Luchtar Luchtar) 'restaurar launcher ausente como operador sin bootstrap'
             & /bin/touch "$repoDir/project-os-ui-pending"
             Assert-True (!(Test-Luchtar Luchtar)) 'alta interrumpida antes de publicar'
-            [IO.File]::Move("$dir/saved", "$dir/.local/bin/project-os")
+            [IO.File]::Move("$dir/saved", "$dir/.local/bin/luchtar")
             Assert-True (Test-Luchtar Luchtar) 'journal con launcher se resuelve sin bootstrap'
             [IO.File]::WriteAllText("$dir/entry", 'foreign')
             Assert-True (!(Test-Luchtar Luchtar)) 'entrada ajena no se despacha'
@@ -457,14 +457,16 @@ Path("entry").write_bytes(bind(source, "worker"))
         Assert-Blocked { New-Luchtar } 'No se confirmo el alta'
         Assert-True ($script:Calls[-1] -match '^--install' -and $script:Names -eq 'Otra Ubuntu') 'fallo real de alta'
         $script:InstallCode = 0
+        $before = $script:Prompts
         Start-Luchtar '' $selection
+        Assert-True ($script:Prompts -eq $before + 2) 'seleccion existente y un consentimiento de alta; reinicio automatico'
         $before = $script:Prompts
         Start-Luchtar '' $selection
         Assert-True ($script:Prompts -eq $before) 'apertura directa sin volver a consentir'
         Assert-True ('--help' -notin $script:Calls -and @($script:Calls -match '^--install').Count -eq 2) 'un fallo y una alta sin ayuda'
         Assert-True (@($script:Calls -match '^--terminate Luchtar$').Count -eq 1) 'reinicio local'
         $root = @($script:Calls -match '^--distribution Luchtar --user root')
-        Assert-True ($root.Count -eq 2 -and $root[0].EndsWith(' new') -and $root[1].EndsWith(' 1000')) 'OOBE y recuperacion root tras reinicio'
+        Assert-True ($root.Count -eq 2 -and $root[0].EndsWith(' new-approved') -and $root[1].EndsWith(' approved:1000')) 'OOBE y recuperacion root tras reinicio'
         Assert-True ($script:Downloads -eq 1 -and $script:Opened.Count -eq 2) 'apertura sin repetir bootstrap'
         Assert-True (($script:Prepared -join ',') -ceq 'True,False') 'distinguir alta de inicio cotidiano'
         $script:Generation = 1

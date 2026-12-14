@@ -62,6 +62,11 @@ def commands(root):
     # the venv path even when sys.executable is a symlink to host Python.
     venv_bin = Path(sys.prefix) / "bin"
     paths = [path for path in (*managed, *native, *fallback) if path != venv_bin]
+    local_bin = home / ".local/bin"
+    admin_bin = Path("/usr/local/sbin")
+    if (local_bin / "luchtar").is_file() and admin_bin in paths:
+        paths = [path for path in paths if path != local_bin]
+        paths.insert(paths.index(admin_bin), local_bin)
     env = {"PATH": os.pathsep.join(map(str, dict.fromkeys((*paths, venv_bin)))),
            "HOME": str(home), "LC_ALL": "C", "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"}
     for name in ("GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",

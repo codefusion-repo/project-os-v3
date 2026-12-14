@@ -174,7 +174,8 @@ function Get-WslPlan([string]$Text, $Support, [switch]$UseNat) {
     return @{ Text = $lines -join ''; Changes = $changes; Values = $values }
 }
 
-function Set-WslPolicy($Path, $Support, [switch]$UseNat) {
+function Set-WslPolicy($Path, $Support, [switch]$UseNat, [switch]$CreateLuchtar) {
+    $prepare = 'Crear Ubuntu 24.04 WSL2 Luchtar, preparar projectos sin sudo, instalar dependencias base via APT, aplicar aislamiento y systemd, instalar Luchtar oficial y reiniciar solo la nueva distribucion'
     $utf8 = [Text.UTF8Encoding]::new($false, $true)
     $exists = Test-Path -LiteralPath $Path
     if ($exists) {
@@ -192,16 +193,22 @@ function Set-WslPolicy($Path, $Support, [switch]$UseNat) {
         $original = New-WslConfig $Support
     }
     $plan = Get-WslPlan $original $Support -UseNat:$UseNat
-    if ($exists -and !$plan.Changes.Count) { return $plan.Values }
+    if ($exists -and !$plan.Changes.Count) {
+        if ($CreateLuchtar -and (Read-Host "$prepare [s/N]") -ne 's') { throw 'Preparacion cancelada.' }
+        return $plan.Values
+    }
     $tmp = "$Path.$([guid]::NewGuid())"
     if ($exists) {
         $backup = "$tmp.bak"
         Write-Host "Correcciones para TODAS las distribuciones WSL2: $($plan.Changes -join ', '). Copia: $backup"
-        if ((Read-Host 'Aplicar cambios globales [s/N]') -ne 's') { throw 'Correccion pendiente. Archivo original intacto.' }
+        if (!$CreateLuchtar -and (Read-Host 'Aplicar cambios globales [s/N]') -ne 's') { throw 'Correccion pendiente. Archivo original intacto.' }
     } else {
         Write-Host "Nueva .wslconfig para todas las distribuciones WSL2:"
         Write-Host $plan.Text
-        if ((Read-Host 'Crear archivo global [s/N]') -ne 's') { throw 'Configuracion global pendiente.' }
+        if (!$CreateLuchtar -and (Read-Host 'Crear archivo global [s/N]') -ne 's') { throw 'Configuracion global pendiente.' }
+    }
+    if ($CreateLuchtar -and (Read-Host "$prepare y aplicar la configuracion global mostrada [s/N]") -ne 's') {
+        throw 'Preparacion cancelada. Configuracion original intacta.'
     }
     try {
         [IO.File]::WriteAllText($tmp, ($bom + $plan.Text), $utf8)
@@ -261,9 +268,9 @@ function Test-Luchtar($Name) {
     # The current protected entry must match before dispatch.
     $probe = '/usr/bin/grep -qx ID=ubuntu /etc/os-release && /usr/bin/grep -Pqx ''VERSION_ID=\x2224[.]04\x22'' /etc/os-release || exit 2; ' +
              'entry=/usr/local/sbin/luchtar; test $(/usr/bin/id -u) -ne 0 && test -x $entry && test -d ~/.local/share/luchtar/.git && ' +
-             '(test ! -e ~/.local/share/luchtar/.git/project-os-ui-pending || test -x ~/.local/bin/project-os) && ' +
+             '(test ! -e ~/.local/share/luchtar/.git/project-os-ui-pending || (test -x ~/.local/bin/luchtar || test -x ~/.local/bin/project-os)) && ' +
              '/usr/bin/tail -n 1 $entry | /usr/bin/grep -Eq ''^# Luchtar SHA256 [0-9a-f]{64}$'' && ' +
-             '/usr/bin/head -n -1 $entry | /usr/bin/sha256sum | /usr/bin/grep -q ^95252a63d01a1b160da435a07989816ce7ce1c634c9ccb04bb295f384afd3e1d'
+             '/usr/bin/head -n -1 $entry | /usr/bin/sha256sum | /usr/bin/grep -q ^6725c1a7d264428eae1b52ef6a147f892ab4ee193200056d66e8715cb16535c0'
     & $script:Wsl --distribution $Name --cd / --exec /bin/sh -c $probe
     if ($LASTEXITCODE -notin 0,1) { throw "No se confirmo Ubuntu 24.04 en $Name. Se conserva el destino." }
     return $LASTEXITCODE -eq 0
@@ -286,12 +293,18 @@ function Start-Ubuntu($Name, $Payload, $Values, $Path, $Initial) {
     if ($Initial -eq 'existing') { $Initial = Get-DefaultUid $Name }
     & $script:Wsl @params $Initial
     if ($LASTEXITCODE -eq 75) {
-        if ((Read-Host "Espera a que terminen los Jobs y guarda el trabajo. Terminar solo $Name y reanudar [s/N]") -ne 's') {
+        if ($Initial -ne 'new-approved' -and (Read-Host "Espera a que terminen los Jobs y guarda el trabajo. Terminar solo $Name y reanudar [s/N]") -ne 's') {
             throw "Reinicio de $Name pendiente. Cuando sea seguro, termina la distribucion y repite luchtar."
         }
+        Write-Host "Reiniciando solo $Name para aplicar la preparacion."
         & $script:Wsl --terminate $Name
         if ($LASTEXITCODE) { throw "No se pudo terminar $Name." }
-        & $script:Wsl @params (Get-DefaultUid $Name)
+        $uid = Get-DefaultUid $Name
+        if ($Initial -eq 'new-approved') {
+            if ($uid -ne '1000') { throw 'No se confirmo la cuenta inicial. Repite la preparacion.' }
+            $uid = 'approved:1000'
+        }
+        & $script:Wsl @params $uid
     }
     if ($LASTEXITCODE -eq 76 -and $mode -eq 'mirrored') {
         $null = Set-WslPolicy $Path $script:Support -UseNat
@@ -430,6 +443,7 @@ function Start-Luchtar($Name, $Selection) {
     $explicit = [bool]$Name
     if (!$Name) {
         if ($saved) { $Name = $saved }
+        elseif (!@($names | Where-Object { $_ }).Count) { $Name = 'Luchtar' }
         else {
             Write-Host "Distribuciones existentes: $($names -join ', ')"
             $Name = Read-Host 'Nombre de Ubuntu dedicada y de confianza [Luchtar]'
@@ -445,7 +459,7 @@ function Start-Luchtar($Name, $Selection) {
     $path = Join-Path $env:USERPROFILE '.wslconfig'
     $values = $null
     if (Test-Path -LiteralPath $path) {
-        $values = Set-WslPolicy $path $script:Support
+        $values = Set-WslPolicy $path $script:Support -CreateLuchtar:$create
         $modified = (Get-Item -Force -LiteralPath $path).LastWriteTimeUtc
         foreach ($vm in (Get-Process -Name vmmemWSL -ErrorAction SilentlyContinue)) {
             if ($vm.StartTime -and $modified -gt $vm.StartTime.ToUniversalTime()) {
@@ -458,9 +472,8 @@ function Start-Luchtar($Name, $Selection) {
         Open-Luchtar $Name $Selection $saved $false ([ref]$retry)
         if (!$retry) { return }
     }
-    if ($null -eq $values) { $values = Set-WslPolicy $path $script:Support }
-    $action = if ($create) { 'Crear Ubuntu 24.04 WSL2 y preparar' } else { 'Inspeccionar' }
-    if ((Read-Host "$action $Name como root desde Windows (Python 3.12 y certificados via APT si faltan) [s/N]") -ne 's') {
+    if ($null -eq $values) { $values = Set-WslPolicy $path $script:Support -CreateLuchtar:$create }
+    if (!$create -and (Read-Host "Inspeccionar $Name como root desde Windows (Python 3.12 y certificados via APT si faltan) [s/N]") -ne 's') {
         throw 'Preparacion cancelada. Repite luchtar para continuar.'
     }
     $sha = Get-OfficialMain
@@ -469,7 +482,7 @@ function Start-Luchtar($Name, $Selection) {
     $initial = 'existing'
     if ($create) {
         New-Luchtar
-        $initial = 'new'
+        $initial = 'new-approved'
     }
     Start-Ubuntu $Name $payload $values $path $initial
     if (!(Test-Luchtar $Name)) { throw 'Revisa el usuario predeterminado y la instalacion.' }

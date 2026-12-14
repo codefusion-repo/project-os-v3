@@ -2380,8 +2380,8 @@ class IntegrationDiscovery(unittest.TestCase):
         user.write_text("fixture-user@example.invalid")
         result = collect()
         methods = result["integrations"]["Infisical"]["authentication"]
-        self.assertEqual(methods[0]["route"], "project-os infisical --machine run")
-        self.assertEqual(methods[1]["verify"], "project-os infisical --verify user")
+        self.assertEqual(methods[0]["route"], "luchtar infisical --machine run")
+        self.assertEqual(methods[1]["verify"], "luchtar infisical --verify user")
         self.assertEqual([method["configuration"] for method in methods], ["configured", "unknown"])
         self.assertEqual([method["state"] for method in methods], ["not_assessed", "not_assessed"])
         serialized = json.dumps(result)

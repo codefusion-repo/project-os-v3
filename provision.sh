@@ -12,7 +12,7 @@ if [ "$(id -u)" != 0 ] || [ ! -t 0 ] || [ ! -t 1 ] || [ ! -t 2 ] ||
 fi
 
 [ "$#" = 6 ] || exit 1
-case "$6" in new) ;; ""|*[!0-9]*) exit 1 ;; esac
+case "$6" in new|new-approved|approved:1000) ;; ""|*[!0-9]*) exit 1 ;; esac
 # Reject a still-running VM even on a retry with an unchanged file.
 if [ "$5" -gt "$(($(date +%s) - $(cut -d. -f1 /proc/uptime) + 1))" ]; then
     echo 'Cambio global pendiente. Guarda el trabajo y reinicia la VM WSL.' >&2

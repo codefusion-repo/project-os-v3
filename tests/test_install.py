@@ -164,7 +164,7 @@ def canonical_json(endpoint):
         clone_env = {**self.env, "GIT_CONFIG_COUNT": "1",
                      "GIT_CONFIG_KEY_0": f"url.{self.remote}.insteadOf", "GIT_CONFIG_VALUE_0": ORIGIN}
         subprocess.run(["git", "clone", ORIGIN], cwd=self.home, env=clone_env, check=True, capture_output=True)
-        self.launcher = self.home / ".local/bin/project-os"
+        self.launcher = self.home / ".local/bin/luchtar"
 
     def git(self, root, *args):
         return subprocess.run(["/usr/bin/git", "-C", root, *args], check=True,
@@ -259,7 +259,7 @@ def canonical_json(endpoint):
             text = (self.home / name).read_text()
             self.assertEqual(text.count("# Project OS v3 managed tool PATH"), 1)
             self.assertIn(str(self.kit / "tools/native-path.sh"), text)
-        shell = subprocess.run(["/bin/bash", "--noprofile", "-ic", "command -v project-os"],
+        shell = subprocess.run(["/bin/bash", "--noprofile", "-ic", "command -v luchtar"],
                                cwd=self.cwd, env=self.env, text=True, capture_output=True)
         self.assertEqual(shell.stdout.strip(), str(self.launcher), shell.stderr)
         native = self.home / ".local/share/project-os-v3/providers/node/bin/node"
@@ -270,6 +270,22 @@ def canonical_json(endpoint):
                                cwd=self.cwd, env=self.env, text=True, capture_output=True)
         self.assertEqual(shell.stdout.strip(), str(native), shell.stderr)
         self.assertNotEqual(self.install(cwd=self.kit).returncode, 0)
+
+    def test_verified_legacy_launcher_moves_once_without_overwriting_a_collision(self):
+        self.assertEqual(self.install().returncode, 0)
+        legacy = self.launcher.with_name("project-os")
+        self.launcher.rename(legacy)
+        source = legacy.read_bytes()
+        self.launcher.write_bytes(b"foreign")
+        blocked = subprocess.run([legacy, "--list"], env=self.env, capture_output=True)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertEqual(self.launcher.read_bytes(), b"foreign")
+        self.assertEqual(legacy.read_bytes(), source)
+        self.launcher.unlink()
+        result = subprocess.run([legacy, "--list"], env=self.env, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(legacy.exists())
+        self.assertEqual(self.launcher.read_bytes(), source)
 
     def test_update_fast_forwards_only_after_exact_gate_and_preserves_launcher(self):
         self.bootstrap_ui()
@@ -927,9 +943,9 @@ service.prepare_ui(current, target)
         self.launcher.unlink()
         self.bootstrap_ui()
         help_text = subprocess.check_output([self.launcher, "--help"], env=self.env, text=True)
-        self.assertIn("usage: project-os ", help_text)
+        self.assertIn("usage: luchtar ", help_text)
         for command in ("integrations", "infisical", "netlify", "cloudflare", "bridge-local"):
-            self.assertIn("project-os " + command, " ".join(help_text.split()))
+            self.assertIn("luchtar " + command, " ".join(help_text.split()))
 
     def test_launcher_symlink_preserved(self):
         self.launcher.parent.mkdir(parents=True)

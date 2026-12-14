@@ -342,7 +342,7 @@ class UpgradeTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         fixture = Path(temp.name).resolve()
-        launcher = self.home / ".local/bin/project-os"
+        launcher = self.home / ".local/bin/luchtar"
         launcher.parent.mkdir(parents=True)
         launcher.write_bytes(old_source)
         launcher.chmod(0o700)

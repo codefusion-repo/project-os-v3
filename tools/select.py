@@ -1096,7 +1096,7 @@ def main(argv=None):
             print(f"Uso: {provider.LAUNCHER_NAME} netlify --verify | <comando nativo>", file=sys.stderr)
             return 2
         return provider.netlify_command(argv[1:])
-    prog = 'project-os'
+    prog = 'luchtar'
     if ROOT == project_local.managed_path() and ('-h' in argv or '--help' in argv):
         try:
             prog = project_local.distribution_gate('launcher_path').name

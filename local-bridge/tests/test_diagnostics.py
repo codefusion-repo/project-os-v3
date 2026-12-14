@@ -263,7 +263,7 @@ class DiagnosticsTests(unittest.TestCase):
             git("update-ref", "refs/project-os/installed-v1", older)
             git("update-ref", "refs/project-os/integrated-main-v1", older)
             record = {"request": {"target_sha": head}, "previous": source_receipt}
-            launcher = home / ".local/bin/project-os"
+            launcher = home / ".local/bin/luchtar"
             launcher.parent.mkdir(parents=True)
             launcher.parent.chmod(0o755)
             launcher.touch(mode=0o700)

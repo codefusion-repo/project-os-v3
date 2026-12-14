@@ -109,6 +109,7 @@ def main():
             or os.path.lexists(pending)
             or selector.resolve(strict=True) != selector or selector.read_bytes() != blob("tools/select.py")):
         raise ValueError()
+    policy["relocate_launcher"](kit, launcher, revision)
     ui = policy["load_blob"](kit, revision, policy["UI"])
     python = ui.environment(kit, revision)
     os.execv(python, [str(python), "-I", "-B", str(selector), *args])

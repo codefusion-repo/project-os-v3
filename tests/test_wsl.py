@@ -204,6 +204,11 @@ class Preparation(unittest.TestCase):
         for status, listing, expected in (
             (0, "(ALL : ALL) ALL", True),
             (1, "User worker is not allowed to run sudo on host.", False),
+            (0, "User worker is not allowed to run sudo on host.\n", False),
+            (0, "User another is not allowed to run sudo on host.", True),
+            (0, "User worker is not allowed to run sudo on host.\n(ALL) /bin/sh", True),
+            (1, "User worker is not allowed to run sudo on host.\nsudo: policy error", None),
+            (2, "User worker is not allowed to run sudo on host.", None),
             (0, "(ALL) NOPASSWD: ALL", True),
             (0, "(ALL) /bin/sh", True),
             (1, "sudo: policy plugin error", None),
@@ -214,6 +219,15 @@ class Preparation(unittest.TestCase):
                     wsl.sudo_access("worker")
             else:
                 self.assertIs(wsl.sudo_access("worker"), expected)
+
+    @unittest.skipUnless(os.environ.get("GITHUB_ACTIONS") == "true", "Native sudo on the disposable CI runner")
+    def test_native_sudo_denial_from_root_listing(self):
+        result = subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/env", "LC_ALL=C.UTF-8",
+                                 "/usr/bin/sudo", "-n", "-l", "-U", "nobody"],
+                                text=True, capture_output=True, check=False)
+        self.assertIn("User nobody is not allowed to run sudo on ", result.stdout + result.stderr)
+        self.command.return_value = result
+        self.assertIs(wsl.sudo_access("nobody"), False)
 
     def test_operator_identity_tty_groups_and_socket_probe(self):
         worker = SimpleNamespace(pw_uid=1001, pw_name="worker", pw_gid=1001, pw_dir=str(self.root))

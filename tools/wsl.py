@@ -73,8 +73,11 @@ def console():
 
 def sudo_access(name):
     result = command("/usr/bin/sudo", "-n", "-l", "-U", name, capture=True, check=False)
-    listing = result.stdout + result.stderr
-    if result.returncode == 1 and re.search(rf"User {re.escape(name)} is not allowed to run sudo on ", listing):
+    listing = (result.stdout + "\n" + result.stderr).strip()
+    # Accept the complete native denial for this account, with either observed
+    # exit status. Additional diagnostics or grants never establish denial.
+    if result.returncode in (0, 1) and re.fullmatch(
+            rf"User {re.escape(name)} is not allowed to run sudo on [^\r\n]+\.", listing):
         return False
     require(result.returncode == 0, f"Política sudo indeterminada para {name}.")
     return True  # Any grant disqualifies the account, including partial and passwordless rules.
@@ -516,15 +519,35 @@ def checked_launcher(policy, *, repair=False):
         return path, ui.check_launcher(kit, path, bound)
 
 
-def install(name, source, sha):
+def install(name, source, sha, *, approved=False):
     require(re.fullmatch("[0-9a-f]{40}", sha), "SHA inválido.")
+    # The root-private source was already verified against the official entry,
+    # its pinned policy and integrated CI. Reuse its user-side installer and
+    # carry the Windows consent only for the exact initial publication.
+    entry = "./install.sh"
+    if approved:
+        code = """
+import runpy, sys
+from pathlib import Path
+source = Path(sys.argv.pop(1))
+sha = sys.argv.pop(1)
+gate = runpy.run_path(str(source / "local-bridge/src/project_os_bridge/distribution.py"))
+def confirm(title, lines):
+    if title == "Instalar Luchtar" and lines == ["Revisión " + sha, "Destino " + str(gate["managed_path"]())]:
+        print(title, *lines, sep=chr(10))
+        return True
+    return gate["terminal_consent"](title, lines)
+raise SystemExit(0 if gate["main"](source=source, confirm=confirm) else 1)
+"""
+        entry = f"/usr/bin/python3 -I -B -c {shlex.quote(code)} {shlex.quote(str(source))} {sha}"
     # Never drive product maintenance just to finish system preparation.
     require(as_operator(name, f"""
 kit="$HOME/.local/share/luchtar"
 if ! test -e "$kit" || (test -f "$kit/.git/project-os-ui-pending" &&
+    ! test -e "$HOME/.local/bin/luchtar" && ! test -L "$HOME/.local/bin/luchtar" &&
     ! test -e "$HOME/.local/bin/project-os" && ! test -L "$HOME/.local/bin/project-os"); then
     cd {shlex.quote(str(source))}
-    ./install.sh
+    {entry}
     test "$(/usr/bin/git -C "$kit" rev-parse refs/project-os/installed-v1)" = {sha}
 fi
 exec /usr/bin/python3.12 -ISB -c 'import runpy; runpy.run_path("/usr/local/sbin/luchtar")["launcher"]()'
@@ -536,8 +559,15 @@ def provision(source, sha, atomic_file, expected, *, verify_previous=None):
     info = trusted(CONF, missing=True)
     old = CONF.read_bytes().decode() if info else ""
     *limits, initial = expected
-    fresh = initial == "new"
+    fresh = initial in ("new", "new-approved")
+    approved = initial == "new-approved"
+    resumed = initial == "approved:1000"
+    if resumed:
+        initial = "1000"
     name, create = operator(config(old).get("user", {}).get("default"), fresh)
+    if resumed:
+        require(not create and name == "projectos" and account(name).pw_uid == 1000,
+                "Cambió la cuenta del alta. Repite la preparación desde Windows.")
     new = configured(old, name)
     if info and new != old:
         # atomic_file creates a new inode in /etc and copies only the mode.
@@ -558,7 +588,7 @@ def provision(source, sha, atomic_file, expected, *, verify_previous=None):
         print("APT de Ubuntu y dependencias necesarias:", *packages)
     if publish:
         print("Vincular la entrada protegida", CONSOLE, "a", name)
-    if new != old or publish or packages or create:
+    if (new != old or publish or packages or create) and not approved:
         require(input("¿Aplicar estos cambios en Ubuntu? [s/N] ") == "s", "Preparación cancelada.")
     prepare_operator(name, create, fresh)
     apt(packages)
@@ -581,7 +611,10 @@ def provision(source, sha, atomic_file, expected, *, verify_previous=None):
         raise SystemExit(RESTART)
     effective(CONF.stat().st_mtime, limits)
     verify_session(name)
-    install(name, source, sha)
+    if resumed:
+        install(name, source, sha, approved=True)
+    else:
+        install(name, source, sha)
 
 
 def dispatch(name, action, args):
