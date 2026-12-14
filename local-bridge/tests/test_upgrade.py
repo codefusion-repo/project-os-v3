@@ -450,7 +450,11 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual(git("rev-parse", "HEAD"), self.sha)
             if not intact:
                 self.assertTrue(installed.verify_launcher(self.sha))
-                self.assertEqual(installed.bound_checkout(m.receipt(self.venv)), (self.sha, "main"))
+                if rollback_cut:
+                    with self.assertRaisesRegex(PermissionError, "Unverified installed revision"):
+                        installed.bound_checkout(m.receipt(self.venv))
+                else:
+                    self.assertEqual(installed.bound_checkout(m.receipt(self.venv)), (self.sha, "main"))
             service = m.Maintenance(root, self.kit)
             ident = "b" * 64
             record = {"request": m.request("rollback", self.sha, self.old_sha, self.old_wheel, None, ident),
@@ -533,6 +537,7 @@ class UpgradeTests(unittest.TestCase):
                 self.assertEqual(builds, [self.sha])
                 self.assertFalse(loaded)
                 return
+            self.assertEqual(installed.bound_checkout(m.receipt(self.venv)), (self.sha, "main"))
             saved_candidate = upgrade.identity(self.backup / "candidate")
             cli("fence")
             cli("upgrade", *args)
