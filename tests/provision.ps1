@@ -496,6 +496,23 @@ Path("entry").write_bytes(bind(source, "worker"))
         $script:Names = 'Luchtar'
         Assert-Blocked { Start-Luchtar '' $selection } 'nombre'
         Assert-True (!($script:Calls -match 'shutdown|unregister|--terminate Otra')) 'coexistencia'
+        # No selection or second consent on a genuinely empty host.
+        $script:Names = ''
+        $script:Probe = 1
+        $script:LinuxCode = 75
+        $script:Active = ''
+        $script:Choice = 'Otra Ubuntu'
+        $clean = Join-Path $dir 'clean-selection'
+        [IO.File]::Delete($file)
+        $script:Answer = 'n'
+        $before = $script:Prompts
+        $downloads = $script:Downloads
+        Assert-Blocked { Start-Luchtar '' $clean } 'Preparacion cancelada'
+        Assert-True ($script:Prompts -eq $before + 1 -and !(Test-Path $file) -and $script:Downloads -eq $downloads) 'rechazo del plan sin efectos'
+        $script:Answer = 's'
+        $before = $script:Prompts
+        Start-Luchtar '' $clean
+        Assert-True ($script:Prompts -eq $before + 1 -and [IO.File]::ReadAllText($clean) -eq 'Luchtar') 'alta limpia con un consentimiento de preparacion'
     }
 
     # Actual redirected subprocess, real EOF cleanup, no WSL, packages or Windows UI.

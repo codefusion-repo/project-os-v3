@@ -350,6 +350,35 @@ class Preparation(unittest.TestCase):
             self.assertEqual(session.call_args_list, [call("worker")] * 2)
             self.assertEqual(install.call_args_list, [call("worker", self.root, SHA)] * 2)
 
+    def test_fresh_windows_consent_is_not_repeated_in_ubuntu(self):
+        conf = self.root / "wsl.conf"
+        entry = self.root / "luchtar"
+        (self.root / "wsl.py").write_bytes(b"fixture")
+        user = SimpleNamespace(pw_name="projectos", pw_uid=1000)
+        limits = ["nat", "-", "2", "-", "1"]
+        def write(path, data, mode, **_):
+            path.write_bytes(data)
+            path.chmod(mode)
+        with (patch.object(wsl, "CONF", conf), patch.object(wsl, "CONSOLE", entry),
+              patch.object(wsl, "console"), patch.object(wsl, "trusted",
+                  side_effect=lambda path, **_: path.lstat() if path.exists() else None),
+              patch.object(wsl, "policy_changed", return_value=False),
+              patch.object(wsl, "operator", side_effect=[("projectos", True), ("projectos", False)]),
+              patch.object(wsl, "account", return_value=user),
+              patch.object(wsl, "prepare_operator"), patch.object(wsl, "operational"),
+              patch.object(wsl, "base_missing", return_value=()), patch.object(wsl, "apt"),
+              patch.object(wsl, "effective"), patch.object(wsl, "verify_session"),
+              patch.object(wsl, "install") as install, patch("builtins.input") as consent,
+              patch.object(wsl.pwd, "getpwall", return_value=[user])):
+            with self.assertRaises(SystemExit) as restart:
+                wsl.provision(self.root, SHA, write, [*limits, "new-approved"])
+            self.assertEqual(restart.exception.code, wsl.RESTART)
+            consent.assert_not_called()
+            install.assert_not_called()
+            wsl.provision(self.root, SHA, write, [*limits, "approved:1000"])
+            consent.assert_not_called()
+            install.assert_called_once_with("projectos", self.root, SHA, approved=True)
+
     def test_effects_override_configuration(self):
         files = {"/proc/1/stat": "1 (systemd) " + "0 " * 20, "/proc/uptime": "100 0",
                  "/proc/1/comm": "systemd\n", "/proc/self/mountinfo": "1 2 3 4 / - ext4 fs",
