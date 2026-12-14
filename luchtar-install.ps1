@@ -588,7 +588,9 @@ function Start-IsolatedWsl($Name, $Packages) {
     $info.FileName = $script:Wsl
     $info.UseShellExecute = $false
     $info.RedirectStandardInput = $true
-    $info.Arguments = '--distribution "' + $Name + '" --cd / '
+    # WSL can reject unnecessary literal quotes in ProcessStartInfo.Arguments.
+    $argument = if ($Name -match '\s') { '"' + $Name + '"' } else { $Name }
+    $info.Arguments = '--distribution ' + $argument + ' --cd / '
     if ($Packages) {
         $info.Arguments += '--user root --exec /usr/bin/env -i /usr/local/sbin/luchtar apt ' + $Packages
     } else {
@@ -605,12 +607,28 @@ function Open-Luchtar([string]$Name, $Selection, $Saved, $Prepared, $Retry) {
                   61='install git'; 62='install gh'; 63='install adb'}
     $session = Start-IsolatedWsl $Name
     try {
-        if ($session.StandardOutput.BaseStream.ReadByte() -ne 46) {
+        $first = $session.StandardOutput.BaseStream.ReadByte()
+        if ($first -ne 46) {
+            $session.StandardInput.Close()
+            # WSL errors can arrive on stdout in UTF-16LE. Retain the native
+            # error identifier, not arbitrary subprocess output.
+            $reason = 'Revisa la sesion y el aislamiento de Ubuntu. Usa luchtar -Reparar para revalidar la preparacion.'
+            if ($first -ge 0) {
+                $output = [IO.MemoryStream]::new()
+                try {
+                    $output.WriteByte([byte]$first)
+                    $session.StandardOutput.BaseStream.CopyTo($output)
+                    $bytes = $output.ToArray()
+                } finally { $output.Dispose() }
+                $encoding = if ($bytes.Length -gt 1 -and $bytes[1] -eq 0) { [Text.Encoding]::Unicode } else { [Text.Encoding]::UTF8 }
+                if ($encoding.GetString($bytes) -match 'Wsl/[A-Za-z0-9_/-]+') { $reason += " ($($Matches[0]))" }
+            }
             if ($Reparar -and $Retry) {
+                Write-Warning $reason
                 $Retry.Value = $true
                 return
             }
-            throw 'Revisa la sesion y el aislamiento de Ubuntu. Usa luchtar -Reparar para revalidar la preparacion.'
+            throw $reason
         }
         if ($Selection -and $Name -ne $Saved) { [IO.File]::WriteAllText($Selection, $Name) }
         $menu = if ($Reparar) { 'repair' } elseif ($Prepared) { 'installed' } else { 'home' }

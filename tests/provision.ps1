@@ -541,11 +541,15 @@ case "$1" in
     --version) echo "WSL 2.6.1.0"; exit ;;
     --list) if [[ $2 == --verbose ]]; then echo "Otra Ubuntu Running 2"; else echo "Otra Ubuntu"; fi; exit ;;
 esac
-[[ $1 == --distribution && $2 == "Otra Ubuntu" ]] || exit 95
+[[ $1 == --distribution && ( $2 == "Otra Ubuntu" || $2 == Luchtar ) ]] || exit 95
 if [[ $5 == --exec && $6 == /bin/sh ]]; then exit 0; fi
 if [[ $5 == --exec && $6 == /usr/bin/id ]]; then echo 1000; exit; fi
 if [[ $3 == --user && $4 == root && -f broken-session ]]; then mv broken-session prepared; exit; fi
 if [[ ${!#} == session ]]; then
+    if [[ -f native-error ]]; then
+        printf 'No distro.\r\nWsl/Service/WSL_E_DISTRO_NOT_FOUND\r\n' | /usr/bin/iconv -f UTF-8 -t UTF-16LE
+        exit 255
+    fi
     [[ ! -f broken-session ]] || exit 1
     [[ $# == 7 && $5 == --exec ]] || exit 94
     echo "$$" > active
@@ -640,6 +644,32 @@ exit "$code"
         Assert-True ($script:Prompts -eq $before -and @($calls -match '^--distribution Otra Ubuntu --user root').Count -eq 1 -and
             ([IO.File]::ReadAllLines("$dir/menus")[-2..-1] -join ',') -ceq 'repair,home') 'recuperacion y apertura sana'
     }
+
+    # Check the actual raw command line, not just argv after the Unix parser.
+    # WSL on Windows rejected quotes around the simple name during E01.
+    foreach ($name in 'Luchtar','Otra Ubuntu') {
+        $expected = if ($name -eq 'Luchtar') { 'Luchtar' } else { '"Otra Ubuntu"' }
+        $session = Start-IsolatedWsl $name
+        try {
+            Assert-True ($session.StartInfo.Arguments -ceq "--distribution $expected --cd / --exec /usr/local/sbin/luchtar session") 'argumento session sin comillas innecesarias'
+            Assert-True ($session.StandardOutput.BaseStream.ReadByte() -eq 46) 'sesion con nombre exacto'
+            $apt = Start-IsolatedWsl $name 'git'
+            try {
+                Assert-True ($apt.StartInfo.Arguments -ceq "--distribution $expected --cd / --user root --exec /usr/bin/env -i /usr/local/sbin/luchtar apt git") 'argumento apt sin comillas innecesarias'
+                $apt.StandardInput.Close()
+                $apt.WaitForExit()
+                Assert-True ($apt.ExitCode -eq 0) 'apt en sesion exacta'
+            } finally { $apt.Dispose() }
+        } finally {
+            $session.StandardInput.Close()
+            $session.WaitForExit()
+            $session.Dispose()
+        }
+    }
+    [IO.File]::WriteAllText("$dir/native-error", 'fixture')
+    $unselected = Join-Path $dir 'native-error-selection'
+    Assert-Blocked { Open-Luchtar 'Luchtar' $unselected } 'Wsl/Service/WSL_E_DISTRO_NOT_FOUND'
+    Assert-True (!(Test-Path $unselected)) 'fallo nativo no acredita sesion ni seleccion'
 } finally {
     [IO.Directory]::Delete($dir, $true)
 }
