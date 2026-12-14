@@ -612,11 +612,19 @@ function Open-Luchtar([string]$Name, $Selection, $Saved, $Prepared, $Retry) {
             $session.StandardInput.Close()
             # WSL errors can arrive on stdout in UTF-16LE. Retain the native
             # error identifier, not arbitrary subprocess output.
-            $detail = ([string][char]([Math]::Max(0, $first)) + $session.StandardOutput.ReadToEnd()).Replace([string][char]0, '')
             $reason = 'Revisa la sesion y el aislamiento de Ubuntu. Usa luchtar -Reparar para revalidar la preparacion.'
-            if ($detail -match 'Wsl/[A-Za-z0-9_/-]+') { $reason += " ($($Matches[0]))" }
+            if ($first -ge 0) {
+                $output = [IO.MemoryStream]::new()
+                try {
+                    $output.WriteByte([byte]$first)
+                    $session.StandardOutput.BaseStream.CopyTo($output)
+                    $bytes = $output.ToArray()
+                } finally { $output.Dispose() }
+                $encoding = if ($bytes.Length -gt 1 -and $bytes[1] -eq 0) { [Text.Encoding]::Unicode } else { [Text.Encoding]::UTF8 }
+                if ($encoding.GetString($bytes) -match 'Wsl/[A-Za-z0-9_/-]+') { $reason += " ($($Matches[0]))" }
+            }
             if ($Reparar -and $Retry) {
-                if ($detail -match 'Wsl/[A-Za-z0-9_/-]+') { Write-Warning $Matches[0] }
+                Write-Warning $reason
                 $Retry.Value = $true
                 return
             }
