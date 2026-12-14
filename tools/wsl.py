@@ -482,14 +482,14 @@ def entry_bytes(name, *, renewing=None):
     return data
 
 
-def launcher():
+def launcher(*, repair=False):
     require(os.getuid() == os.geteuid() != 0, "Se requiere el operador.")
     # provision.sh includes the pinned policy for offline verification.
     scope = {"__name__": "distribution"}
     exec(compile(POLICY, "distribution.py", "exec"), scope)
     policy = SimpleNamespace(**scope)
     try:
-        return checked_launcher(policy)
+        return checked_launcher(policy, repair=repair)
     except policy.ProjectError as error:
         raise SystemExit(str(error)) from None
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -508,37 +508,36 @@ def missing_launcher(policy, kit, bound, path):
             sha = policy.parse_receipt(policy.private_file(receipt, 1024))["sha"]
             require(policy.first_parent(kit, sha, bound), "Revisa el recibo de Bridge.")
             revisions.add(sha)
-    # The old distribution policy contains its literal publication path.
-    if any(b'".local/bin/project-os-v3"' in policy.blob(kit, sha, policy.POLICY) for sha in revisions):
-        path = path.with_name("project-os-v3")
-    return path
+    names = {policy.fixed_launcher_name(kit, sha) for sha in revisions} - {None}
+    require(len(names) <= 1, "Los runtimes requieren comandos incompatibles. Revisa la recuperación de Bridge.")
+    return path.with_name(names.pop()) if names else path
 
 
-def checked_launcher(policy):
+def checked_launcher(policy, *, repair=False):
     kit = policy.managed_path()
     policy.installation_parent(kit, Path.home())
     with policy.installation_lock(kit) as lock:
         path = policy.launcher_path()
         snapshot = policy.checkout(kit, launcher=path)
         (head, bound, integrated), attempt, _ = snapshot
-        if attempt:
-            # RC1 predates the launcher's recover argument. Reuse the pinned
-            # installer with the validated journal, before dispatching any UI.
-            require(not policy.bridge_present(kit), "Intento de distribución en conflicto con Bridge. Se conserva.")
-            os.umask(0o077)
-            require(policy.standalone(kit, path, policy.terminal_consent, snapshot, lock, recover=bound),
-                    "Recuperación pendiente. Repite la entrada.")
-            (head, bound, integrated), attempt, _ = policy.checkout(kit, launcher=path)
-            require(not attempt and head == bound == integrated, "Publicación pendiente. Revisa los refs.")
-        ui = policy.load_blob(kit, bound, policy.UI)
-        if not policy.present(path):
+        if not attempt and not policy.present(path):
             require(head == bound == integrated, "Falta el launcher y los refs difieren. Revisa la recuperación.")
             path = missing_launcher(policy, kit, bound, path)
             require(policy.terminal_consent("Falta el launcher. ¿Restaurar solo " + str(path) + "?",
                                             ["Revisión instalada " + bound]), "Restauración cancelada.")
             require(policy.checkout(kit, launcher=path) == snapshot and not policy.present(policy.launcher_path()),
                     "Cambió la instalación. Se conserva.")
-            ui.publish(kit, bound, path, bound, missing=True)
+            policy.load_blob(kit, bound, policy.UI).publish(kit, bound, path, bound, missing=True)
+        if attempt or repair:
+            # Older launchers cannot request repair. The pinned installer uses
+            # current_ui for a clean installation and reconciles a journal once.
+            require(not (attempt and policy.bridge_present(kit)), "Intento de distribución en conflicto con Bridge. Se conserva.")
+            os.umask(0o077)
+            require(policy.standalone(kit, path, policy.terminal_consent, snapshot, lock, recover=bound),
+                    "Recuperación pendiente. Repite la entrada.")
+            (head, bound, integrated), attempt, _ = policy.checkout(kit, launcher=path)
+            require(not attempt and head == bound == integrated, "Publicación pendiente. Revisa los refs.")
+        ui = policy.load_blob(kit, bound, policy.UI)
         return path, ui.check_launcher(kit, path, bound)
 
 
@@ -653,9 +652,10 @@ def dispatch(name, action, args):
             "Revisa la sesión de usuario.")
     if not os.access("/usr/bin/git", os.X_OK):
         raise SystemExit(41)
-    path, actual = launcher()
+    repair = args[0] == "repair"
+    path, actual = launcher(repair=repair)
     os.environ["LUCHTAR_CONSOLE"] = "1"
-    os.environ["LUCHTAR_RETURN"] = args[0]
+    os.environ["LUCHTAR_RETURN"] = "" if repair else args[0]
     # Execute the checked bytes, never reopen a mutable path for code.
     sys.argv = [str(path)]
     exec(compile(actual, str(path), "exec"), {"__name__": "__main__", "__file__": str(path)})

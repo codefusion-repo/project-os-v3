@@ -46,7 +46,11 @@ def launcher_name():
     # Display only, including metadata-only inventory without running Git.
     current = Path.home() / ".local/bin/project-os"
     previous = current.with_name("project-os-v3")
-    return previous.name if not os.path.lexists(current) and not previous.is_symlink() and previous.is_file() else current.name
+    if os.path.lexists(previous):
+        if os.path.lexists(current) or previous.is_symlink() or not previous.is_file():
+            return "[conflicto de comandos]"
+        return previous.name
+    return current.name
 
 
 def native_environment(args):
@@ -3371,16 +3375,14 @@ def bridge_observer(root):
                 pass
             else:
                 return None
-        info = receipt.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
-                or info.st_nlink != 1 or info.st_size > 1024):
-            return None
-        installed = json.loads(receipt.read_text(encoding="utf-8"))
-        sha = installed["sha"]
-        if (set(installed) != {"sha", "wheel_sha256"} or not re.fullmatch(r"[0-9a-f]{40}", sha)
-                or not re.fullmatch(r"[0-9a-f]{64}", installed["wheel_sha256"])):
-            return None
-        return python, sha
+        source = globals().get("policy")
+        if source is None:
+            # Bridge diagnostics loads this catalog directly from its bound checkout.
+            from runpy import run_path
+            from types import SimpleNamespace
+            path = Path(__file__).parents[1] / "local-bridge/src/project_os_bridge/distribution.py"
+            source = SimpleNamespace(**run_path(str(path)))
+        return python, source.parse_receipt(source.private_file(receipt, 1024))
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -3390,17 +3392,15 @@ def bridge_runtime(root, *, run=probe):
     runtime = bridge_observer(root)
     if not runtime:
         return None
-    python, sha = runtime
+    python, receipt = runtime
     try:
         local = distribution_support(root, run=run)
         head = local["managed_revision"](root, clean=True)
         if not head:
             return None
-        if sha != head:
-            receipt = json.loads((python.parents[1] / ".project-os-bridge-install.json").read_bytes())
-            if receipt["sha"] != sha or not local["retained_rollback"](
-                    root, receipt, head, Path.home() / ".project-os-bridge"):
-                return None
+        if receipt["sha"] != head and not local["retained_rollback"](
+                root, receipt, head, Path.home() / ".project-os-bridge"):
+            return None
         return python
     except (OSError, ValueError, KeyError, TypeError):
         return None

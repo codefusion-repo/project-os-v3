@@ -100,6 +100,9 @@ def load_tool(name, *, relative=None):
             raise ValueError('La fuente operativa no coincide con la revisión instalada.')
     module = ModuleType(name)
     module.__file__ = str(path)
+    if name == "provider_setup":
+        # Keep the verified policy for the session, as distribution.load_blob does.
+        module.policy = load_tool("distribution", relative="local-bridge/src/project_os_bridge/distribution.py")
     exec(compile(source, str(path), 'exec'), module.__dict__)
     return module
 SOURCE_VERSION = None

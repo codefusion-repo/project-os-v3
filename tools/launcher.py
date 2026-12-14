@@ -118,4 +118,6 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, subprocess.SubprocessError):
-        raise SystemExit("No se pudo verificar la distribución instalada. Consulta la recuperación local.") from None
+        raise SystemExit("No se pudo verificar la distribución instalada. Revisa refs, permisos y launcher. "
+                         "Para la interfaz usa luchtar -Reparar. Si hay mantenimiento pendiente, "
+                         "conserva el ID y consulta la recuperación local de Bridge.") from None

@@ -44,7 +44,7 @@ Repite `luchtar`. Una entrada histórica sin controles de sesión requiere renov
 | Ref instalado ya publicado | Confirma launcher y entorno localmente, incluso sin transporte. Verifica retirada de la guarda. |
 | Actualización pendiente antes del ref | Reanuda solo con el mismo main y evidencia vigente. Si avanzó, caducó el receipt o falta transporte, consiente retirar el intento. Comprueba refs, launcher y entorno anteriores y journal archivado como `.git/project-os-ui-retired-SHA` con sufijo libre si procede. Reintenta tras liberarse un bloqueo Git solo con el árbol exacto del intento. |
 | Alta sin predecesor y main avanzado | Retiro asistido bajo bloqueo exclusivo de `.git`. Exige journal privado `initial` completo, origen correcto, rama limpia, HEAD y ambos refs en el SHA registrado y ausencia de instancia y runtime Bridge. Si hay launcher, verifica modo privado 0700 y bytes del blob de ese SHA. Archívalo dentro de `.git` y mueve la distribución completa a un directorio privado hermano, sin sobrescribir. Comprueba journal, checkout, refs y rutas liberadas antes de repetir el alta. Detente ante cualquier discrepancia. |
-| UI dañada sin journal | En PowerShell ejecuta `luchtar -Reparar`. Autoriza reparar solo el lock instalado si procede. Puede requerir PyPI. Verifica importación aislada, mismos refs y runtime intacto, también con Bridge sin instancia. Una actualización repara primero el entorno vigente. Si falla el lock nuevo debe seguir disponible el anterior. |
+| UI dañada sin journal | Con HEAD y ambos refs iguales ejecuta `luchtar -Reparar` en PowerShell. La entrada vigente ofrece reparar el entorno del lock instalado antes de abrir la interfaz, incluso en RC1 antes de actualizar. Cancela y comprueba que conserva los archivos. Al aceptar puede requerir PyPI. Verifica importación aislada, mismos refs y runtime intacto, también con Bridge sin instancia. Si falla el lock nuevo debe seguir disponible el anterior. |
 
 Prueba el rechazo de main distinto o evidencia ausente, incompleta o vencida (retención del artefacto de CI de 90 días). Comprueba que no se ejecutan módulos candidatos antes de acreditar la publicación.
 
@@ -59,7 +59,9 @@ Prueba el rechazo de main distinto o evidencia ausente, incompleta o vencida (re
 
 Consulta la solicitud original en **Actualización** o Job Monitor. Un rollback restaura únicamente el respaldo inmediato verificable de `local-bridge/.venv-install.rollback`. La reaplicación reconstruye con la evidencia vigente de main. **Autorizar un nuevo intento** requiere resultado terminal y unidad transitoria libre, incluso durante avisos. El siguiente intento puede desplazar el respaldo. Los archivos desplazados y parciales se conservan como evidencia.
 
-Comprueba que el coordinador del destino verifica y publica sobre la misma ruta, también al actualizar desde RC1 o #169. Interrumpe antes del ref instalado y verifica la recuperación del blob anterior. Tras una actualización completa y rollback del runtime, comprueba que el verificador restaurado acepta el launcher del ref instalado.
+Antes de solicitar mantenimiento remoto desde RC1 o #169, inspecciona **ambas** rutas con `ls -ld ~/.local/bin/project-os ~/.local/bin/project-os-v3`. En esas versiones solo debe existir `project-os-v3`. Si hay dos entradas, incluso enlaces rotos, conserva ambas y aclara su procedencia antes de continuar. El runtime histórico solo comprueba su propio nombre y el coordinador de destino puede detectar el conflicto tras la parada. Si ya hay una solicitud, sigue la recuperación por ID con el launcher acreditado.
+
+Comprueba que el coordinador publica en la misma ruta. Antes del rollback, un respaldo inválido o un nombre incompatible con el predecesor debe dejar la solicitud en `BLOCKED` durante `preflight`, con acceso y servicio intactos. Tras un rollback sano verifica que el runtime restaurado acepta el launcher del ref instalado.
 
 Desde Ubuntu sustituye `project-os` por `project-os-v3` si conservas ese comando. Utiliza el ID original de 64 caracteres hexadecimales. El launcher admite también `project-os bridge-local disconnect` para retirar acceso.
 
@@ -67,6 +69,8 @@ Desde Ubuntu sustituye `project-os` por `project-os-v3` si conservas ese comando
 2. Con mantenimiento libre, ejecuta `project-os bridge-local stop`. Comprueba con `project-os bridge-local status` la unidad exacta detenida y el acceso retirado. Espera cola y limpiezas vacías.
 3. Ejecuta `project-os bridge-local update-recover ID`. Verifica receipts, digests, journal, escritores y bloqueos. En una actualización confirma el predecesor intacto o restaura su respaldo si falló el runtime nuevo. En rollback confirma el destino ya restaurado o conserva el runtime intacto y su respaldo si no empezó la restauración física (transacción `installed` sin journal físico en `quiescing`, `stopped`, `fenced` o `restoring`).
 4. Espera `LOCAL_READY` y `archived: true`. Contrasta el receipt efectivo con el destino solicitado. Comprueba auditoría, registro OAuth y diagnóstico archivado por ID en `service/maintenance`. Si pierdes la respuesta repite con el mismo ID. Código 1 deja pendiente el conflicto. Reconecta explícitamente tras verificar la recuperación.
+
+Un corte entre la publicación del ref integrado y la del instalado puede dejar `integrated-main-v1` adelantado tras recuperar el predecesor. Si HEAD, `installed-v1` y el launcher vuelven a coincidir, comprueba la apertura normal y reintenta la actualización verificada de Bridge cuando proceda. En ese estado `-Reparar` conserva la divergencia y no reconstruye la UI. Si tampoco abre, usa `bridge-local` para consultar el estado y conserva el ID y los respaldos para diagnóstico. No fuerces los refs.
 
 ### Renovar TLS o archivar auditoría
 

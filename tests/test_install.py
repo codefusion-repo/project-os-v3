@@ -432,7 +432,11 @@ def canonical_json(endpoint):
             "require_no_installation"]
         observe = run_path(str(self.kit / "tools/provider_setup.py"))["bridge_observer"]
         require_no_installation(python)
-        self.assertEqual(observe(self.kit), (python, self.sha))
+        self.assertEqual(observe(self.kit), (python, json.loads(receipt_bytes)))
+        for field in ("sha", "wheel_sha256"):
+            receipt.write_bytes(b'{"' + field.encode() + b'":"duplicate",' + receipt_bytes[1:])
+            self.assertIsNone(observe(self.kit))
+        receipt.write_bytes(receipt_bytes)
         active.touch(mode=0o600)
         active.write_bytes(before)
         guard.chmod(0o600)
@@ -671,6 +675,22 @@ service.prepare_ui(current, target)
             with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="s"):
                 self.assertEqual(launcher(), (old_path, (self.staging / paths[1]).read_bytes()))
             self.assertFalse(self.launcher.exists())
+            # RC1 ignores "repair" at dispatch. Repair its unfinished UI before
+            # the first update, without replacing its launcher or either ref.
+            if old == "1016549b":
+                marker, = (self.kit / ".venv").glob("*/.project-os-v3")
+                marker.unlink()
+                refs = self.git(self.kit, "show-ref")
+                with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", side_effect=["n", "s"]) as consent:
+                    with self.assertRaises(SystemExit):
+                        launcher(repair=True)
+                    self.assertFalse(marker.exists())
+                    self.assertEqual(launcher(repair=True), (old_path, (self.staging / paths[1]).read_bytes()))
+                    self.assertEqual(consent.call_count, 2)
+                self.assertTrue(marker.is_file())
+                self.assertEqual(self.git(self.kit, "show-ref"), refs)
+                self.assertIn("fixture TUI", subprocess.check_output([old_path], text=True,
+                              env=dict(self.env, LUCHTAR_CONSOLE="1")))
             # A foreign executable or link must survive preparation and never run.
             script = entry["install"].__globals__
             def login(name, body):
@@ -730,12 +750,6 @@ service.prepare_ui(current, target)
             self.assertIn("project-os-v3 integrations --verify", inventory)
             self.set_evidence(offline=True)
             self.assertIn("fixture TUI", self.install(menu="home").stdout)
-            package, = (self.kit / ".venv").glob("*/lib/python*/site-packages/prompt_toolkit")
-            shutil.rmtree(package)
-            result = self.install(menu="repair")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("Entorno UI reparado", result.stdout)
-            self.assertIn("fixture TUI", result.stdout)
             self.assertTrue(old_path.is_file())
             self.assertFalse(old_path.with_name("project-os").exists())
 

@@ -367,7 +367,7 @@ class Preparation(unittest.TestCase):
         bus.bind(str(runtime / "bus"))
         self.enterContext(patch.object(wsl, "operational"))
         self.enterContext(patch.object(wsl, "launcher", return_value=(self.root / "project-os",
-            b'import os; raise SystemExit(46 if os.environ["LUCHTAR_RETURN"] else 1)')))
+            b'import os; raise SystemExit(os.environ["LUCHTAR_RETURN"])')))
         self.enterContext(patch.object(wsl.sys, "argv", []))
         user = SimpleNamespace(pw_uid=uid)
         self.enterContext(patch.object(wsl, "account", return_value=user))
@@ -437,18 +437,21 @@ class Preparation(unittest.TestCase):
                 with native("session", []) as session:
                     self.assertEqual(wsl.as_operator("worker", "exit 0") == 0, accepted or failure == "foreign")
                     self.assertEqual(session.stdout.read(1), b"." if accepted else b"")
-                    for menu in ("home", "AWS CLI v2"):
+                    for menu in ("home", "AWS CLI v2", "repair"):
                         run = subprocess.run
                         def bash(args):
                             return run([*args[:-1], script(args[-1], True)], env=environment(), capture_output=True)
                         with patch.object(subprocess, "run", side_effect=bash), self.assertRaises(SystemExit) as exit:
                             wsl.dispatch("worker", "open", [menu])
-                        self.assertEqual(exit.exception.code, 46 if accepted else "Revisa la sesión de usuario.")
                         if accepted:
+                            wsl.launcher.assert_called_with(repair=menu == "repair")
+                            self.assertEqual(exit.exception.code, "" if menu == "repair" else menu)
                             self.assertIsNone(session.poll())
+                        else:
+                            self.assertEqual(exit.exception.code, "Revisa la sesión de usuario.")
                 self.assertTrue(session.stdin.closed and session.stdout.closed)
                 self.assertIsNotNone(session.returncode)
-        self.assertEqual(wsl.launcher.call_count, 4)
+        self.assertEqual(wsl.launcher.call_count, 6)
 
     def test_exact_source_and_fresh_login_before_ui(self):
         self.command.return_value.returncode = 0

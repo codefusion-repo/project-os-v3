@@ -178,10 +178,18 @@ def parse_receipt(raw):
     return data
 
 
+def fixed_launcher_name(kit, revision):
+    # Older policies publish a literal path. Read the blob without executing it.
+    source = blob(kit, revision, POLICY)
+    for name in ("project-os-v3", "project-os"):
+        if f'".local/bin/{name}"'.encode() in source:
+            return name
+
+
 def launcher_path(*, initial=False):
     # A retained Bridge runtime can still require the original physical name.
     # Existence selects a path only. The caller must verify its installed blob.
-    current = Path.home() / ".local/bin/project-os"
+    current = Path.home() / ".local/bin" / "project-os"
     previous = current.with_name("project-os-v3")
     if not present(previous):
         return current

@@ -264,7 +264,7 @@ function Test-Luchtar($Name) {
              'entry=/usr/local/sbin/luchtar; test $(/usr/bin/id -u) -ne 0 && test -x $entry && test -d ~/.local/share/luchtar/.git && ' +
              '(test ! -e ~/.local/share/luchtar/.git/project-os-ui-pending || test -x ~/.local/bin/project-os || test -x ~/.local/bin/project-os-v3) && ' +
              '/usr/bin/tail -n 1 $entry | /usr/bin/grep -Eq ''^# Luchtar SHA256 [0-9a-f]{64}$'' && ' +
-             '/usr/bin/head -n -1 $entry | /usr/bin/sha256sum | /usr/bin/grep -q ^6ffb49515769bd32b8a457bbe8334244b0807c760a6135edc3f3d1c6a9488f46'
+             '/usr/bin/head -n -1 $entry | /usr/bin/sha256sum | /usr/bin/grep -q ^8a9e85680939cfa4c234bafe985a499bc3159e3531a40b99214544fc61fecad2'
     & $script:Wsl --distribution $Name --cd / --exec /bin/sh -c $probe
     if ($LASTEXITCODE -notin 0,1) { throw "No se confirmo Ubuntu 24.04 en $Name. Se conserva el destino." }
     return $LASTEXITCODE -eq 0

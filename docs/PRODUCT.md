@@ -22,7 +22,9 @@ El instalador interno `install.sh` fija el SHA-256 de `local-bridge/src/project_
 
 ## Descubrimiento de integraciones
 
-En Ubuntu, `project-os integrations` devuelve metadatos locales. `project-os integrations --verify PROVEEDOR` ejecuta el verificador anunciado por el inventario. Puede consultar al proveedor. Para Local Bridge solo observa la unidad y el mantenimiento. Para Google Drive no realiza entregas. Verifica por separado el permiso del recurso.
+En Ubuntu, `project-os integrations` devuelve metadatos locales. Si coexisten ambos nombres del launcher, el inventario indica el conflicto. Conserva los archivos y [revisa su procedencia](../local-bridge/WSL-VALIDATION.md#actualización-y-rollback-de-bridge) antes de ejecutar comandos. Un receipt con campos repetidos no acredita el runtime.
+
+`project-os integrations --verify PROVEEDOR` ejecuta el verificador anunciado por el inventario. Puede consultar al proveedor. Para Local Bridge solo observa la unidad y el mantenimiento. Para Google Drive no realiza entregas. Verifica por separado el permiso del recurso.
 
 ```sh
 project-os infisical --verify machine

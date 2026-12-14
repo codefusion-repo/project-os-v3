@@ -316,9 +316,9 @@ class Administration:
             return {}
         observer = self.providers.bridge_observer(self.root)
         if observer:
-            python, revision = observer
+            python, receipt = observer
             status = self.providers.bridge_query(python, self.instance, "status")
-            if status and status.get("revision") == revision:
+            if status and status.get("revision") == receipt["sha"]:
                 if not self.python():
                     status["mutation_reason"] = "distribution_unverified"
                 return status
