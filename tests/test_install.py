@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import urllib.error
 import zipfile
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -921,6 +922,14 @@ service.prepare_ui(current, target)
                 install(rejected, expected_revision="f" * 40, initial_approved=True)
             self.assertFalse(self.kit.exists())
             rejected.assert_not_called()
+            # A new attempt or expired receipt after root preparation must
+            # still block this publication, even with preauthorized consent.
+            for failure in ({"status": "in_progress"}, {"expired": True}, {"api_main": "b" * 40}):
+                self.set_evidence(**failure)
+                with self.assertRaises(policy["ProjectError"]):
+                    install(rejected, expected_revision=self.sha, initial_approved=True)
+                self.assertFalse(self.kit.exists())
+            self.set_evidence()
             # A successful preauthorized initial publication asks no questions.
             mask = os.umask(0o077)
             try:
@@ -937,6 +946,21 @@ service.prepare_ui(current, target)
                 install(rejected, expected_revision=self.sha, initial_approved=True)
             self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
             rejected.assert_not_called()
+
+    def test_public_evidence_reports_quota_without_retrying(self):
+        policy = run_path(str(ROOT / POLICY))
+        for status, headers, message in (
+            (403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1797293012"}, "Cuota pública agotada.*1797293012"),
+            (429, {"Retry-After": "60"}, "Límite de solicitudes.*60 s"),
+            (403, {}, "GitHub HTTP 403\\. Conserva"),
+        ):
+            error = urllib.error.HTTPError("https://api.github.com/", status, "fixture", headers, None)
+            opener = Mock()
+            opener.open.side_effect = error
+            with patch("urllib.request.build_opener", return_value=opener):
+                with self.assertRaisesRegex(policy["ProjectError"], message):
+                    policy["canonical_main"]()
+            opener.open.assert_called_once()
 
     def test_unintegrated_official_blob_is_rejected_before_execution(self):
         sentinel = self.home / "unintegrated-verifier"

@@ -383,6 +383,9 @@ class Preparation(unittest.TestCase):
                 wsl.provision(self.root, SHA, None, [*limits, "approved:1000"])
             with patch.object(user, "pw_uid", 1001), self.assertRaisesRegex(SystemExit, "Cambió"):
                 wsl.provision(self.root, SHA, None, [*limits, "approved:1000"])
+            conf.write_text(conf.read_text().replace("enabled=false", "enabled=true", 1))
+            with self.assertRaisesRegex(SystemExit, "Cambió"):
+                wsl.provision(self.root, SHA, None, [*limits, "approved:1000"])
             install.assert_called_once()
 
     def test_effects_override_configuration(self):

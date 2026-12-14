@@ -66,7 +66,12 @@ def bootstrap():
     sha, expected_digest = sys.argv[6].split(":")
     if not re.fullmatch("[0-9a-f]{40}", sha) or not re.fullmatch("[0-9a-f]{64}", expected_digest):
         raise ValueError()
-    if sys.argv[7] == "approved:1000":
+    resumed = sys.argv[7] == "approved:1000"
+    name = "local-bridge/src/project_os_bridge/distribution.py"
+    def official(path, revision=sha):
+        return get("https://raw.githubusercontent.com/" + repo + "/" + revision + "/" + path)
+
+    if resumed:
         # Same Windows invocation, after its authorized restart. The protected
         # entry already contains the exact administrative code and policy.
         entry = Path("/usr/local/sbin/luchtar")
@@ -85,34 +90,20 @@ def bootstrap():
             raise SystemExit("La entrada administrativa cambió. Repite desde Windows.")
         scope = {"__name__": "wsl_continuation", "__file__": str(entry)}
         exec(compile(administrative, str(entry), "exec"), scope)
-        with tempfile.TemporaryDirectory(dir="/opt") as directory:
-            source = Path(directory)
-            verifier = source / "local-bridge/src/project_os_bridge/distribution.py"
-            verifier.parent.mkdir(parents=True)
-            verifier.write_bytes(scope["POLICY"])
-            admin = source / "wsl.py"
-            admin.write_bytes(administrative)
-            for path in source.rglob("*"):
-                path.chmod(0o755 if path.is_dir() else 0o644)
-            source.chmod(0o755)
-            scope["provision"](source, sha, None, sys.argv[2:6] + sys.argv[7:])
-        return
-    if json.loads(get("https://api.github.com/repos/" + repo + "/git/ref/heads/main"))["object"]["sha"] != sha:
-        raise SystemExit("main cambió durante la preparación. Repite la entrada.")
-    def official(path, revision=sha):
-        return get("https://raw.githubusercontent.com/" + repo + "/" + revision + "/" + path)
-
-    if Path(sys.argv[1]).read_bytes() != official("provision.sh"):
-        raise SystemExit("La entrada no coincide con main. Vuelve a obtenerla del remoto oficial.")
-    name = "local-bridge/src/project_os_bridge/distribution.py"
-    policy = official(name)
-    code = official("tools/wsl.py")
-    first, rest = code.split(b"\n", 1)
-    administrative = (first + b"\nPOLICY = __import__(\"base64\").b64decode(\""
-                      + base64.b64encode(policy) + b"\")\n" + rest)
-    # Compare the source approved by Windows before executing downloaded code.
-    if hashlib.sha256(administrative + b"\n").hexdigest() != expected_digest:
-        raise SystemExit("La fuente administrativa cambió. Repite el registro oficial.")
+        policy = scope["POLICY"]
+    else:
+        if json.loads(get("https://api.github.com/repos/" + repo + "/git/ref/heads/main"))["object"]["sha"] != sha:
+            raise SystemExit("main cambió durante la preparación. Repite la entrada.")
+        if Path(sys.argv[1]).read_bytes() != official("provision.sh"):
+            raise SystemExit("La entrada no coincide con main. Vuelve a obtenerla del remoto oficial.")
+        policy = official(name)
+        code = official("tools/wsl.py")
+        first, rest = code.split(b"\n", 1)
+        administrative = (first + b"\nPOLICY = __import__(\"base64\").b64decode(\""
+                          + base64.b64encode(policy) + b"\")\n" + rest)
+        # Compare the source approved by Windows before executing downloaded code.
+        if hashlib.sha256(administrative + b"\n").hexdigest() != expected_digest:
+            raise SystemExit("La fuente administrativa cambió. Repite el registro oficial.")
     with tempfile.TemporaryDirectory(dir="/opt") as directory:
         source = Path(directory)
         verifier = source / name
@@ -120,16 +111,20 @@ def bootstrap():
         verifier.write_bytes(policy)
         admin = source / "wsl.py"
         admin.write_bytes(administrative)
-        gate = runpy.run_path(str(verifier))
-        try:
-            run, wheel = gate["evidence"](sha)
-        except gate["ProjectError"] as error:
-            raise SystemExit(str(error)) from None
-        print(f"main {sha} · CI {run} · wheel {wheel}", flush=True)
+        if not resumed:
+            gate = runpy.run_path(str(verifier))
+            try:
+                run, wheel = gate["evidence"](sha)
+            except gate["ProjectError"] as error:
+                raise SystemExit(str(error)) from None
+            print(f"main {sha} · CI {run} · wheel {wheel}", flush=True)
         # The operator can read but cannot edit the verified stage.
         for path in source.rglob("*"):
             path.chmod(0o755 if path.is_dir() else 0o644)
         source.chmod(0o755)
+        if resumed:
+            scope["provision"](source, sha, None, sys.argv[2:6] + sys.argv[7:])
+            return
         runpy.run_path(str(admin))["provision"](source, sha, gate["atomic_file"], sys.argv[2:6] + sys.argv[7:],
                                                verify_previous=lambda previous:
                                                    gate["previous_administrative_source"](previous, sha, official))

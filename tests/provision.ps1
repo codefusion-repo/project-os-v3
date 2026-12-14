@@ -328,7 +328,7 @@ other=custom
         $this.Writes++
     }
     & {
-      function Get-AdministrativeDigest($Sha) { return ('f' * 64) }
+      $adminFixture = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("# fixture`n"))
       $priorSource = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("'fixture'"))
       $official = $priorSource
       $script:RegistrationRequests = 0
@@ -341,7 +341,9 @@ other=custom
               Assert-True ($Uri.EndsWith("event=push&branch=main&status=success&per_page=100&page=1")) 'consulta de pushes integrados'
               return @{workflow_runs=@($run)}
           }
-          $value = if ($Uri.EndsWith("?ref=" + $run.head_sha)) { $priorSource } else { $official }
+          $value = if ($Uri -like '*/contents/tools/wsl.py?ref=*' -or
+              $Uri -like '*/contents/local-bridge/src/project_os_bridge/distribution.py?ref=*') { $adminFixture }
+              elseif ($Uri.EndsWith("?ref=" + $run.head_sha)) { $priorSource } else { $official }
           return @{type='file'; encoding='base64'; content=$value}
       }
       $script:Answer = 's'
@@ -351,15 +353,16 @@ other=custom
         Assert-Blocked { Register-Luchtar $source $target $key } 'Conflicto'
         Remove-Item Function:luchtar
         Assert-True (!(Test-Path $target) -and !$key.Writes) 'sin reemplazar comando'
+        $expectedDigest = Get-AdministrativeDigest ('b' * 40)
         $script:RegistrationRequests = 0
         Register-Luchtar $source $target $key
-        Assert-True ($script:RegistrationRequests -eq 3) 'registro con digest simulado: dos main y una descarga de launcher'
+        Assert-True ($script:RegistrationRequests -eq 5) 'registro: dos main y tres archivos oficiales'
         Register-Luchtar $source $target $key
         Assert-True ($key.Writes -eq 1 -and $key.Raw -ceq ('%USERPROFILE%\Tools;' + (Split-Path $target))) 'PATH original y registro unico'
         $resolved = & "$PSHOME/pwsh" -NoProfile -Command '(Get-Command luchtar).Path; luchtar'
         Assert-True ($LASTEXITCODE -eq 0 -and $resolved[0] -ceq $target -and $resolved[1] -ceq 'fixture') 'resolucion en sesion nueva'
         Assert-True ($script:Prompts -eq 1) 'registro idempotente sin reconfirmar'
-        Assert-True ((Read-AdministrativeDigest $target) -ceq ('f' * 64)) 'evidencia generada al registrar'
+        Assert-True ((Read-AdministrativeDigest $target) -ceq $expectedDigest) 'evidencia generada al registrar'
         $receipt = Join-Path (Split-Path $target) 'administrative.sha256'
         $record = [IO.File]::ReadAllText($receipt)
         [IO.File]::WriteAllText($receipt, ('0' * 64) + ':' + ('f' * 64))
