@@ -116,9 +116,11 @@ norm=lambda s: re.sub(r'[-_.]+','-',s).lower()
 expected={}
 for file in ('requirements-linux-py312.lock','requirements-build.lock','requirements-bootstrap.lock'):
     for line in (Path('local-bridge')/file).read_text().splitlines():
-        if not line or line.startswith('#'): continue
+        if not re.match(r'^[A-Za-z0-9_.-]+==', line): continue
         name,version=line.split()[0].split('==')
-        expected[norm(name)]=version
+        key=norm(name)
+        assert key not in expected, 'Duplicate lock entry'
+        expected[key]=version
 actual={norm(d.metadata['Name']): d.version for d in distributions()}
 assert set(actual)==set(expected)|{'project-os-local-bridge'}, 'Unexpected installed distribution set'
 assert all(actual[name]==version for name,version in expected.items()), 'Installed version mismatch'
@@ -139,8 +141,11 @@ print("INSTALL_RECEIPT_PASS")
 PY
 [ -z "$(git status --porcelain --untracked-files=normal)" ]
 echo 'CI INSTALL AND NEGATIVE CONTROLS PASS'
-# Compare installed retained source files with the exact publishing commit
-# recorded by PyPI. Data only: never import or execute downloaded source.
+# The historical applicability decision is bound to this reviewed upstream.
+# Future pip versions must pass the normal audit, not inherit this exception.
+legacy_version="$(python3 -I -c 'import runpy; print(runpy.run_path("local-bridge/scripts/bootstrap_verify.py")["LEGACY_VERSION"])')"
+installed_pip="$("$venv/bin/python" -I -c 'from importlib.metadata import version; print(version("pip"))')"
+if [ "$installed_pip" = "$legacy_version" ]; then
 upstream=191854fba83d1c69534f974564af85632372d995
 source_check="$(mktemp -d "$RUNNER_TEMP/bootstrap-source.XXXXXXXX")"
 mkdir "$source_check/pkg_resources"
@@ -158,6 +163,8 @@ for name in ("vendor.txt", "pkg_resources/LICENSE", "pkg_resources/__init__.py")
         raise SystemExit("Upstream source mismatch")
     print("BOOTSTRAP_UPSTREAM_MATCH", name, hashlib.sha256(data).hexdigest())
 PY
+
+fi
 
 # Audit the actual installed pip and its declared vendored packages separately.
 "$venv/bin/python" -I - "$RUNNER_TEMP/bootstrap-audit.txt" <<'PY'

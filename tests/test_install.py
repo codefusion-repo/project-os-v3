@@ -68,7 +68,8 @@ class Installer(unittest.TestCase):
         self.approved_wheel = self.ui_wheel.read_bytes()
         shutil.copytree(ROOT / "tools", self.staging / "tools", ignore=shutil.ignore_patterns("__pycache__"))
         (self.staging / "tools/requirements-ui.lock").write_text(
-            f"prompt-toolkit==3.0.53 --hash=sha256:{hashlib.sha256(self.approved_wheel).hexdigest()}\n")
+            "prompt-toolkit==3.0.53 " + chr(92) + "\n    --hash=sha256:"
+            + hashlib.sha256(self.approved_wheel).hexdigest() + "\n")
         shutil.copytree(ROOT / "local-bridge/src", self.staging / "local-bridge/src",
                         ignore=shutil.ignore_patterns("__pycache__"))
         for name in ("PROJECT_OS.md", "workflows", "templates", "skills", "adapters"):
