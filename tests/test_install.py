@@ -140,8 +140,8 @@ def canonical_json(endpoint):
         fixture_entry = self.staging / entry.name
         transport = (
             "def official_policy(revision):\n"
-            f'    return subprocess.check_output(["/usr/bin/git", "--git-dir", {str(self.remote)!r}, '
-            f'"show", revision + ":" + {str(POLICY)!r}])\n'
+            f'    return subprocess.check_output(["/usr/bin/git", "--git-dir", {json.dumps(str(self.remote))}, '
+            f'"show", revision + ":" + {json.dumps(str(POLICY))}])\n'
         )
         fixture_entry.write_text(script[:start] + transport + script[end:])
         fixture_entry.chmod(0o755)
