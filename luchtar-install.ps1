@@ -460,7 +460,8 @@ function Register-Luchtar($Source, $Target, $Key) {
         } finally { [IO.File]::Delete($tmp) }
     }
     if ($oldReceipt -cne $record) {
-        if ((Get-OfficialMain $current) -cne $sha) { throw 'Cambio main. Repite el registro.' }
+        # If the launcher was replaced, the staged bytes already passed this check.
+        if ($old -ceq $current -and (Get-OfficialMain $current) -cne $sha) { throw 'Cambio main. Repite el registro.' }
         $tmp = "$dir.$([guid]::NewGuid()).tmp"
         try {
             [IO.File]::WriteAllText($tmp, $record, [Text.UTF8Encoding]::new($false))
@@ -472,9 +473,9 @@ function Register-Luchtar($Source, $Target, $Key) {
                     [IO.File]::ReadAllText($receipt) -cne $oldReceipt) {
                     throw 'Cambio la evidencia administrativa. Se conserva.'
                 }
-                [IO.File]::Replace($tmp, $receipt, $null)
+                [IO.File]::Replace($tmp, $receipt, "$tmp.bak")
             }
-        } finally { [IO.File]::Delete($tmp) }
+        } finally { [IO.File]::Delete($tmp); [IO.File]::Delete("$tmp.bak") }
     }
     try {
         if ($dir -notin ($previous -split $separator)) { $env:PATH = "$previous$separator$dir" }

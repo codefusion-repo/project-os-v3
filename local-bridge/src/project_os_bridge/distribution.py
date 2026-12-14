@@ -230,13 +230,17 @@ def publish_public_launcher(kit, path, revision):
     """Expose one verified executable under the public name on legacy installs."""
     if path != Path.home() / ".local/bin/project-os":
         return
+    public = path.with_name(PUBLIC_LAUNCHER)
+    if present(public):
+        if launcher_path() != path:
+            raise ProjectError("Alias de launcher ajeno. Se conserva.")
+        return
     with installation_lock(kit):
         if checkout(kit, launcher=path)[:2] != ((revision, revision, revision), None):
             return
         if launcher_path() != path:
             raise ProjectError("Cambió la ruta del launcher. Se conserva.")
         load_blob(kit, revision, UI).check_launcher(kit, path, revision)
-        public = path.with_name(PUBLIC_LAUNCHER)
         if not present(public):
             public.symlink_to(path.name)
             sync_dir(path.parent)

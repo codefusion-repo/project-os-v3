@@ -156,7 +156,7 @@ other=custom
     Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -ceq $before) 'existente en bytes intacto'
     $script:LinuxCode = 0
     Start-Ubuntu Luchtar 'Zml4dHVyZQ==' $existing $file existing ('a' * 40)
-    Assert-True ($script:Calls[-1] -match 'Zml4dHVyZQ== - 8388608 - 2097152 [0-9]+ 1000$') 'limites efectivos en KiB'
+    Assert-True ($script:Calls[-1] -match 'Zml4dHVyZQ== - 8388608 - 2097152 [0-9]+ a{40}:a{64} 1000$') 'limites efectivos en KiB'
     $unsupported = $compatible + "`r`nnetworkingMode=mirrored # keep"
     [IO.File]::WriteAllText($file, $unsupported, $encoding)
     $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file))

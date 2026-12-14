@@ -295,6 +295,8 @@ def canonical_json(endpoint):
         self.assertEqual(os.readlink(self.launcher), "project-os")
         result = subprocess.run([self.launcher, "--list"], env=self.env, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+        help_text = subprocess.check_output([self.launcher, "--help"], env=self.env, text=True)
+        self.assertIn("usage: luchtar ", help_text)
 
     def test_update_fast_forwards_only_after_exact_gate_and_preserves_launcher(self):
         self.bootstrap_ui()
