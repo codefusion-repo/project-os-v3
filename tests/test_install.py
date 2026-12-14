@@ -136,13 +136,26 @@ def canonical_json(endpoint):
         helper.write_text(source.replace('if __name__ == "__main__":', mocked_api + '\nif __name__ == "__main__":'))
         entry = ROOT / "install.sh"
         script = entry.read_text()
-        start = script.index("def official_policy(revision):")
-        end = script.index("\ntry:\n", start)
+        start = script.index("def official_get(url, limit):")
+        end = script.index("\ndef official_policy(revision):", start)
         fixture_entry = self.staging / entry.name
+        remote = json.dumps(str(self.remote))
+        policy = json.dumps(str(POLICY))
         transport = (
-            "def official_policy(revision):\n"
-            f'    return subprocess.check_output(["/usr/bin/git", "--git-dir", {json.dumps(str(self.remote))}, '
-            f'"show", revision + ":" + {json.dumps(str(POLICY))}])\n'
+            "def official_get(url, limit):\n"
+            "    from urllib.parse import urlsplit, parse_qs\n"
+            f"    remote = {remote}\n"
+            '    if url.startswith("https://api.github.com/"):\n'
+            '        revision = parse_qs(urlsplit(url).query)["head_sha"][0]\n'
+            '        integrated = subprocess.check_output(["/usr/bin/git", "--git-dir", remote, '
+            '"rev-list", "--first-parent", "refs/heads/main"], text=True).splitlines()\n'
+            '        repo = {"full_name": "codefusion-repo/project-os-v3"}\n'
+            '        runs = [{"id": 42, "path": ".github/workflows/selector-ci.yml", "event": "push", '
+            '"head_branch": "main", "head_sha": revision, "repository": repo, "head_repository": repo, '
+            '"status": "completed", "conclusion": "success"}] if revision in integrated else []\n'
+            '        return json.dumps({"total_count": len(runs), "workflow_runs": runs}).encode()\n'
+            '    revision = urlsplit(url).path.split("/")[3]\n'
+            f'    return subprocess.check_output(["/usr/bin/git", "--git-dir", remote, "show", revision + ":" + {policy}])\n'
         )
         fixture_entry.write_text(script[:start] + transport + script[end:])
         fixture_entry.chmod(0o755)
@@ -920,6 +933,20 @@ service.prepare_ui(current, target)
                 install(rejected, expected_revision=self.sha, initial_approved=True)
             self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
             rejected.assert_not_called()
+
+    def test_unintegrated_official_blob_is_rejected_before_execution(self):
+        sentinel = self.home / "unintegrated-verifier"
+        with (self.staging / POLICY).open("a") as stream:
+            stream.write(f"\nPath({str(sentinel)!r}).touch()\n")
+        revision = self.commit(self.staging, "unintegrated policy")
+        self.git(self.staging, "push", "-q", str(self.remote), "HEAD:next")
+        self.git(self.clone, "fetch", str(self.remote), "next")
+        self.git(self.clone, "checkout", "--detach", revision)
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No se pudo acreditar el verificador", result.stderr)
+        self.assertFalse(sentinel.exists())
+        self.assertFalse(self.kit.exists())
 
     def test_source_verifier_tampering_is_rejected_before_execution(self):
         sentinel = self.home / "uncredited-verifier"
