@@ -54,15 +54,17 @@ strict_audit() {
   echo
   echo "RAW_AUDIT_END $name"
   python3 -I local-bridge/scripts/audit_report.py "$pins" "$report" "$rc" || return 1
-  if [ "$name" = bootstrap-vendors ] && [ "$rc" -eq 1 ]; then
-    # Only the exact historical approved artifact/records can use this decision.
-    # A clean new release needs no exception; other findings remain blocking.
-    local installed
+  if [ "$name" = bootstrap-vendors ]; then
+    local installed legacy_version
     local -a wheels=("$audit_dir"/pip-*-py3-none-any.whl)
     [ "${#wheels[@]}" -eq 1 ] && [ -f "${wheels[0]}" ] || return 1
-    installed="$("$bootstrap_python" -I -c 'import importlib.util,pathlib; print(pathlib.Path(importlib.util.find_spec("pip").origin).parent)')" || return 1
-    python3 -I local-bridge/scripts/bootstrap_applicability.py "${wheels[0]}" "$bootstrap_lock" "$installed" "$pins" "$report" "$diagnostics" "$rc" || return 1
-    return 0
+    legacy_version="$(python3 -I -c 'import runpy; print(runpy.run_path("local-bridge/scripts/bootstrap_verify.py")["LEGACY_VERSION"])')" || return 1
+    if [ "${wheels[0]##*/}" = "pip-$legacy_version-py3-none-any.whl" ]; then
+      # Retain exact artifact and installed-byte evidence even for a clean scan.
+      installed="$("$bootstrap_python" -I -c 'import importlib.util,pathlib; print(pathlib.Path(importlib.util.find_spec("pip").origin).parent)')" || return 1
+      python3 -I local-bridge/scripts/bootstrap_applicability.py "${wheels[0]}" "$bootstrap_lock" "$installed" "$pins" "$report" "$diagnostics" "$rc" || return 1
+      return 0
+    fi
   fi
   return "$rc"
 }

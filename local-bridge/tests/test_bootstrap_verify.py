@@ -64,6 +64,10 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(wheel.read_bytes(), data)
             self.assertIn("/99.0/json", fetch.call_args_list[0].args[0])
         wheel.unlink()
+        with patch.object(module, "fetch", side_effect=[json.dumps(release).encode(), b"changed"]):
+            with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                module.download(self.root, self.lock)
+        self.assertFalse(wheel.exists())
         release["urls"][0]["url"] = "https://example.invalid/" + wheel.name
         with patch.object(module, "fetch", return_value=json.dumps(release).encode()) as fetch:
             with self.assertRaisesRegex(ValueError, "official origin"):
