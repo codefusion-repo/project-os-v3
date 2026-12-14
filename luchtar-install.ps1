@@ -209,8 +209,8 @@ function Set-WslPolicy($Path, $Support, [switch]$UseNat, [switch]$CreateLuchtar,
         }
     }
     if ($CreateLuchtar) {
-        if ($change) { $prepare += ', aplicar la configuracion global mostrada' }
-        if ($EmptyHost) { $prepare += ', cerrar primero la VM WSL sin distribuciones (guarda el trabajo de cualquier otra carga WSL)' }
+        if ($change -or $EmptyHost) { $prepare += ', aplicar la configuracion global de WSL' }
+        if ($EmptyHost) { Write-Host 'El alta cierra WSL. Guarda cualquier trabajo en WSL antes de continuar.' }
         if ((Read-Host "$prepare [s/N]") -ne 's') { throw 'Preparacion cancelada. Configuracion original intacta.' }
     } elseif ($exists) {
         if ((Read-Host 'Aplicar cambios globales [s/N]') -ne 's') { throw 'Correccion pendiente. Archivo original intacto.' }
