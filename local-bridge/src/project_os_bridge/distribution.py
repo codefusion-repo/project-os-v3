@@ -1,4 +1,5 @@
 """Policy for the protected canonical main and its exact integrated CI."""
+import base64
 import fcntl
 import hashlib
 import http.client
@@ -77,7 +78,8 @@ def integrated_run(run, sha):
 
 def administrative_source(code, policy):
     first, rest = code.split(b"\n", 1)
-    return first + b"\nPOLICY = " + repr(policy).encode() + b"\n" + rest
+    return (first + b"\nPOLICY = __import__(\"base64\").b64decode(\""
+            + base64.b64encode(policy) + b"\")\n" + rest)
 
 
 def previous_administrative_source(previous, current, official, *, api=None):
@@ -93,7 +95,10 @@ def previous_administrative_source(previous, current, official, *, api=None):
                     or not integrated_run(run, revision)
                     or run["status"] != "completed" or run["conclusion"] != "success"):
                 continue
-            if previous == administrative_source(official("tools/wsl.py", revision), official(POLICY, revision)):
+            code, policy = official("tools/wsl.py", revision), official(POLICY, revision)
+            first, rest = code.split(b"\n", 1)
+            legacy = first + b"\nPOLICY = " + repr(policy).encode() + b"\n" + rest
+            if previous in (administrative_source(code, policy), legacy):
                 return True
         if len(runs) < 100:
             return False
@@ -203,8 +208,42 @@ def parse_receipt(raw):
     return data
 
 
+PUBLIC_LAUNCHER = "luchtar"
+
+
 def launcher_path():
-    return Path.home() / ".local/bin/project-os"
+    directory = Path.home() / ".local/bin"
+    public = directory / PUBLIC_LAUNCHER
+    legacy = directory / "project-os"
+    if public.is_symlink():
+        if os.readlink(public) != legacy.name or not present(managed_path()):
+            raise ProjectError("Alias de launcher ajeno. Se conserva.")
+        return legacy
+    if present(legacy):
+        if present(public):
+            raise ProjectError("Hay dos rutas de launcher. Se conservan; revisa su procedencia.")
+        return legacy
+    return public
+
+
+def publish_public_launcher(kit, path, revision):
+    """Expose one verified executable under the public name on legacy installs."""
+    if path != Path.home() / ".local/bin/project-os":
+        return
+    public = path.with_name(PUBLIC_LAUNCHER)
+    if present(public):
+        if launcher_path() != path:
+            raise ProjectError("Alias de launcher ajeno. Se conserva.")
+        return
+    with installation_lock(kit):
+        if checkout(kit, launcher=path)[:2] != ((revision, revision, revision), None):
+            return
+        if launcher_path() != path:
+            raise ProjectError("Cambió la ruta del launcher. Se conserva.")
+        load_blob(kit, revision, UI).check_launcher(kit, path, revision)
+        if not present(public):
+            public.symlink_to(path.name)
+            sync_dir(path.parent)
 
 
 def git(kit, *args, raw=False, lock_fd=None):
@@ -462,7 +501,7 @@ def bridge_update(kit, head, confirm):
             or previous["state"] == "LOCAL_RECOVERY_REQUIRED" and not previous.get("archived")
             or previous.get("outcome_pending") or previous.get("archive_pending")):
         ident = previous["id"]
-        raise ProjectError(f"Mantenimiento pendiente. Consulta {launcher_path().name} bridge-local update-status {ident}.")
+        raise ProjectError(f"Mantenimiento pendiente. Consulta {PUBLIC_LAUNCHER} bridge-local update-status {ident}.")
     python = provider.bridge_runtime(kit)
     if not python:
         raise ProjectError("El runtime Bridge no se pudo acreditar. Usa la recuperación local.")
@@ -526,7 +565,8 @@ def retire_attempt(kit, launcher, snapshot, confirm, lock_fd, reason):
     return True
 
 
-def standalone(kit, launcher, confirm, snapshot, lock_fd, *, recover=None, startup=False):
+def standalone(kit, launcher, confirm, snapshot, lock_fd, *, recover=None, startup=False,
+               expected_revision=None, initial_approved=False):
     state, attempt, tree = snapshot
     head, bound, integrated = state
     if not attempt and (head != bound or integrated != bound):
@@ -544,6 +584,8 @@ def standalone(kit, launcher, confirm, snapshot, lock_fd, *, recover=None, start
         return retire_attempt(kit, launcher, snapshot, confirm, lock_fd, "El retiro anterior quedó interrumpido.")
     try:
         target = canonical_main()
+        if expected_revision is not None and target != expected_revision:
+            raise ProjectError("main cambió respecto del alta autorizada. Se conserva.")
         if attempt and target != attempt[1]:
             if attempt[0] == "initial":
                 raise ProjectError("main difiere del alta pendiente " + attempt[1] + ". Consulta su retiro local.")
@@ -561,7 +603,7 @@ def standalone(kit, launcher, confirm, snapshot, lock_fd, *, recover=None, start
         if startup:
             return False
         return current_ui(kit, launcher, bound, confirm, lock_fd)
-    if not confirm("Reanudar instalación" if attempt else "Actualizar Luchtar",
+    if not initial_approved and not confirm("Reanudar instalación" if attempt else "Actualizar Luchtar",
                    ["Revisión " + target, "Si hace falta, se reparará el entorno UI instalado."]):
         return False
     evidence(target, expected=approved)
@@ -609,7 +651,11 @@ def bridge_present(kit):
     return present(guard / "active.json") or present(bridge / ".venv") or present(Path.home() / ".project-os-bridge")
 
 
-def install(confirm=terminal_consent, *, source=None, recover=None, startup=False):
+def install(confirm=terminal_consent, *, source=None, recover=None, startup=False,
+            expected_revision=None, initial_approved=False):
+    if (initial_approved and expected_revision is None or
+            expected_revision is not None and (not SHA.fullmatch(expected_revision) or recover or startup)):
+        raise ProjectError("Autorización de alta inválida.")
     home = Path.home()
     kit = managed_path()
     if source is not None and (source == kit or source in kit.parents or kit in source.parents):
@@ -623,18 +669,28 @@ def install(confirm=terminal_consent, *, source=None, recover=None, startup=Fals
             managed_bridge = bridge_present(kit)
             if startup and (managed_bridge or present(kit / PENDING)):
                 raise ProjectError("Revisa el estado de instalación en Actualización antes de continuar.")
+            if expected_revision is not None and managed_bridge:
+                raise ProjectError("El alta no autoriza mantenimiento Bridge.")
             if recover or not managed_bridge:
                 snapshot = checkout(kit, launcher=launcher)
                 if managed_bridge and snapshot[1]:
                     raise ProjectError("Intento de distribución en conflicto con Bridge. Se conserva.")
-                return standalone(kit, launcher, confirm, snapshot, lock_fd, recover=recover, startup=startup)
+                if expected_revision is not None and (
+                        not snapshot[1] or snapshot[1][:2] != ("initial", expected_revision)):
+                    raise ProjectError("El alta no autoriza modificar una instalación existente.")
+                return standalone(kit, launcher, confirm, snapshot, lock_fd, recover=recover, startup=startup,
+                                  expected_revision=expected_revision, initial_approved=initial_approved)
             (_, bound, _), _, _ = checkout(kit)
         return bridge_update(kit, bound, confirm)
     if os.path.lexists(home / ".project-os-bridge"):
         raise ProjectError("Existe una instancia privada sin distribución vinculada. Se conserva.")
     target = canonical_main()
+    if expected_revision is not None and target != expected_revision:
+        raise ProjectError("main cambió respecto del alta autorizada. Se conserva.")
     approved = evidence(target)
-    if not confirm("Instalar Luchtar", ["Revisión " + target, "Destino " + str(kit)]):
+    if initial_approved:
+        print("Instalar Luchtar", "Revisión " + target, "Destino " + str(kit), sep="\n")
+    elif not confirm("Instalar Luchtar", ["Revisión " + target, "Destino " + str(kit)]):
         return False
     evidence(target, expected=approved)
     installation_parent(kit, home, create=True)
@@ -666,12 +722,13 @@ def install(confirm=terminal_consent, *, source=None, recover=None, startup=Fals
     return True
 
 
-def main(*, source=None, recover=None):
+def main(*, source=None, recover=None, expected_revision=None, initial_approved=False):
     if len(sys.argv) != 1 or sys.platform != "linux" or os.getuid() == 0 or sys.version_info[:2] < (3, 9):
         raise SystemExit("Usa la entrada oficial sin argumentos en Linux/WSL con Python y un usuario sin privilegios.")
     os.umask(0o077)
     try:
-        return install(source=source, recover=recover)
+        return install(source=source, recover=recover, expected_revision=expected_revision,
+                       initial_approved=initial_approved)
     except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
         message = str(exc) if isinstance(exc, ProjectError) else (
             "No se pudo completar la instalación. Conserva la evidencia y consulta la recuperación local.")

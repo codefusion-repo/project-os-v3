@@ -29,9 +29,9 @@ pip_run() {
   "${clean[@]}" "$python" -I -m pip --isolated --disable-pip-version-check --no-input --no-cache-dir "$@"
 }
 pip_run download --index-url https://pypi.org/simple --only-binary=:all: --require-hashes --no-deps -r "$lock" -d "$work/wheels"
-grep -v '^#' "$lock" | cut -d ' ' -f1 > "$work/pins.txt"
-python3 -I local-bridge/scripts/lock_wheels.py "$work/pins.txt" "$work/wheels" > "$work/candidate.lock"
-diff -u <(grep -v '^#' "$lock") "$work/candidate.lock"
+# pip --require-hashes already verifies each downloaded wheel. Read only
+# requirement lines (also supports standard multiline generated hash locks).
+awk '/^[[:alnum:]_.-]+==/ {print $1}' "$lock" > "$work/pins.txt"
 pip_run install --no-index --find-links "$work/wheels" --only-binary=:all: --require-hashes -r "$lock"
 pip_run check
 "$python" -I - "$work/pins.txt" local-bridge/requirements-bootstrap.lock <<'PY'
@@ -42,7 +42,7 @@ norm=lambda s:re.sub(r'[-_.]+','-',s).lower()
 expected={}
 for path in sys.argv[1:]:
     for line in Path(path).read_text().splitlines():
-        if line.strip() and not line.startswith("#"):
+        if re.match(r"^[A-Za-z0-9_.-]+==", line):
             name,version=line.split()[0].split("==")
             key=norm(name)
             if key in expected:

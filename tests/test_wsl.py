@@ -204,6 +204,11 @@ class Preparation(unittest.TestCase):
         for status, listing, expected in (
             (0, "(ALL : ALL) ALL", True),
             (1, "User worker is not allowed to run sudo on host.", False),
+            (0, "User worker is not allowed to run sudo on host.\n", False),
+            (0, "User another is not allowed to run sudo on host.", True),
+            (0, "User worker is not allowed to run sudo on host.\n(ALL) /bin/sh", True),
+            (1, "User worker is not allowed to run sudo on host.\nsudo: policy error", None),
+            (2, "User worker is not allowed to run sudo on host.", None),
             (0, "(ALL) NOPASSWD: ALL", True),
             (0, "(ALL) /bin/sh", True),
             (1, "sudo: policy plugin error", None),
@@ -214,6 +219,15 @@ class Preparation(unittest.TestCase):
                     wsl.sudo_access("worker")
             else:
                 self.assertIs(wsl.sudo_access("worker"), expected)
+
+    @unittest.skipUnless(os.environ.get("GITHUB_ACTIONS") == "true", "Native sudo on the disposable CI runner")
+    def test_native_sudo_denial_from_root_listing(self):
+        result = subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/env", "LC_ALL=C.UTF-8",
+                                 "/usr/bin/sudo", "-n", "-l", "-U", "nobody"],
+                                text=True, capture_output=True, check=False)
+        self.assertIn("User nobody is not allowed to run sudo on ", result.stdout + result.stderr)
+        self.command.return_value = result
+        self.assertIs(wsl.sudo_access("nobody"), False)
 
     def test_operator_identity_tty_groups_and_socket_probe(self):
         worker = SimpleNamespace(pw_uid=1001, pw_name="worker", pw_gid=1001, pw_dir=str(self.root))
@@ -335,6 +349,35 @@ class Preparation(unittest.TestCase):
             self.assertEqual(effective.call_args.args[1], limits)
             self.assertEqual(session.call_args_list, [call("worker")] * 2)
             self.assertEqual(install.call_args_list, [call("worker", self.root, SHA)] * 2)
+
+    def test_fresh_windows_consent_is_not_repeated_in_ubuntu(self):
+        conf = self.root / "wsl.conf"
+        entry = self.root / "luchtar"
+        (self.root / "wsl.py").write_bytes(b"fixture")
+        user = SimpleNamespace(pw_name="projectos", pw_uid=1000)
+        limits = ["nat", "-", "2", "-", "1"]
+        def write(path, data, mode, **_):
+            path.write_bytes(data)
+            path.chmod(mode)
+        with (patch.object(wsl, "CONF", conf), patch.object(wsl, "CONSOLE", entry),
+              patch.object(wsl, "console"), patch.object(wsl, "trusted",
+                  side_effect=lambda path, **_: path.lstat() if path.exists() else None),
+              patch.object(wsl, "policy_changed", return_value=False),
+              patch.object(wsl, "operator", side_effect=[("projectos", True), ("projectos", False)]),
+              patch.object(wsl, "account", return_value=user),
+              patch.object(wsl, "prepare_operator"), patch.object(wsl, "operational"),
+              patch.object(wsl, "base_missing", return_value=()), patch.object(wsl, "apt"),
+              patch.object(wsl, "effective"), patch.object(wsl, "verify_session"),
+              patch.object(wsl, "install") as install, patch("builtins.input") as consent,
+              patch.object(wsl.pwd, "getpwall", return_value=[user])):
+            with self.assertRaises(SystemExit) as restart:
+                wsl.provision(self.root, SHA, write, [*limits, "new-approved"])
+            self.assertEqual(restart.exception.code, wsl.RESTART)
+            consent.assert_not_called()
+            install.assert_not_called()
+            wsl.provision(self.root, SHA, write, [*limits, "approved:1000"])
+            consent.assert_not_called()
+            install.assert_called_once_with("projectos", self.root, SHA, approved=True)
 
     def test_effects_override_configuration(self):
         files = {"/proc/1/stat": "1 (systemd) " + "0 " * 20, "/proc/uptime": "100 0",
@@ -460,7 +503,8 @@ class Preparation(unittest.TestCase):
             first, = self.command.call_args_list
             self.assertIn("--login", first.args)
             self.assertEqual(first.args[-1], "worker")
-            self.assertIn("./install.sh", first.args[-2])
+            self.assertIn('expected_revision=sha, initial_approved=approved', first.args[-2])
+            self.assertNotIn("./install.sh", first.args[-2])
             self.assertIn('["launcher"]()', first.args[-2])
             self.assertIn(SHA, first.args[-2])
             self.assertNotIn("PATH=", first.args[-2])
@@ -468,7 +512,7 @@ class Preparation(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 wsl.install("worker", self.root, SHA)
 
-    def test_bootstrap_reuses_installer_pin_gate_and_rejects_drift(self):
+    def test_bootstrap_reuses_registered_source_gate_and_rejects_drift(self):
         shell = (ROOT / "provision.sh").read_text()
         script = shell.split("-ISB -c '", 1)[1].rsplit("'", 1)[0]
         compile(script, "provision.sh", "exec")
@@ -479,25 +523,24 @@ class Preparation(unittest.TestCase):
                      "atomic_file": Mock()})
         provision = Mock()
         contents = {"main": json.dumps({"object": {"sha": SHA}}).encode(),
-                    "provision.sh": shell.encode(), "install.sh": (ROOT / "install.sh").read_bytes(),
+                    "provision.sh": shell.encode(),
                     "distribution.py": (ROOT / "local-bridge/src/project_os_bridge/distribution.py").read_bytes(),
                     "wsl.py": (ROOT / "tools/wsl.py").read_bytes()}
-        code = contents["wsl.py"]
-        oid = hashlib.sha1(b"blob " + str(len(code)).encode() + b"\0" + code).hexdigest()
-        gate["canonical_json"] = Mock(return_value={"type": "file", "sha": oid})
+        administrative = gate["administrative_source"](contents["wsl.py"], contents["distribution.py"])
+        digest = hashlib.sha256(administrative + b"\n").hexdigest()
 
         def staged(path):
             if path.endswith("distribution.py"):
                 return gate
             data = Path(path).read_bytes()
             compile(data, path, "exec")
-            self.assertIn(hashlib.sha256(data + b"\n").hexdigest(), (ROOT / "luchtar-install.ps1").read_text())
+            self.assertEqual(hashlib.sha256(data + b"\n").hexdigest(), digest)
             return {"provision": provision}
         namespace["get"] = lambda url: contents[url.split("/")[-1]]
         temporary = tempfile.TemporaryDirectory
         actual = Path.lstat
         parent = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
-        with (patch.object(wsl.sys, "argv", ["", str(ROOT / "provision.sh"), "nat", "-", "2", "-", "1", "new"]),
+        with (patch.object(wsl.sys, "argv", ["", str(ROOT / "provision.sh"), "nat", "-", "2", "-", "1", SHA + ":" + digest, "new"]),
               patch.object(Path, "lstat", lambda path: parent if path == Path("/opt") else actual(path)),
               patch.object(tempfile, "TemporaryDirectory", side_effect=lambda **_: temporary(dir=self.root)),
               patch.object(namespace["runpy"], "run_path", side_effect=staged)):
@@ -507,13 +550,14 @@ class Preparation(unittest.TestCase):
             self.assertEqual(provision.call_args.args[3], ["nat", "-", "2", "-", "1", "new"])
             with patch.object(parent, "st_uid", 1001), self.assertRaisesRegex(SystemExit, "/opt"):
                 namespace["bootstrap"]()
-            with patch.dict(contents, {"wsl.py": b"changed"}), self.assertRaisesRegex(SystemExit, "blob"):
+            with patch.dict(contents, {"wsl.py": contents["wsl.py"] + b"# changed"}), self.assertRaisesRegex(SystemExit, "fuente administrativa"):
+                namespace["bootstrap"]()
+            with patch.dict(contents, {"main": json.dumps({"object": {"sha": "b" * 40}}).encode()}), self.assertRaisesRegex(SystemExit, "cambió"):
                 namespace["bootstrap"]()
             gate["canonical_main"].return_value = "b" * 40
             with self.assertRaisesRegex(SystemExit, "cambió"):
                 namespace["bootstrap"]()
-            contents["distribution.py"] += b"# changed"
-            with self.assertRaisesRegex(SystemExit, "verificador"):
+            with patch.dict(contents, {"distribution.py": contents["distribution.py"] + b"# changed"}), self.assertRaisesRegex(SystemExit, "fuente administrativa"):
                 namespace["bootstrap"]()
             contents["provision.sh"] += b"# changed"
             with self.assertRaisesRegex(SystemExit, "entrada"):

@@ -12,7 +12,7 @@ from collections import Counter
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from audit_report import validate, norm
-from bootstrap_verify import verify
+from bootstrap_verify import LEGACY_VERSION, lock_identity, verify
 
 DIGEST = "f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13"
 COMPONENT_HASHES = {
@@ -59,7 +59,8 @@ def sha(data):
 def artifact_inventory(wheel, lock, installed):
     if wheel.is_symlink() or not wheel.is_file() or wheel.stat().st_size > 5_000_000:
         raise ValueError("Invalid approved wheel")
-    if lock.read_text().split() != ["pip==26.3", "--hash=sha256:" + DIGEST]:
+    version, digests = lock_identity(lock)
+    if version != LEGACY_VERSION or DIGEST not in digests:
         raise ValueError("Disposition lock mismatch")
     if sha(wheel.read_bytes()) != DIGEST:
         raise ValueError("Disposition artifact mismatch")
@@ -97,7 +98,7 @@ def artifact_inventory(wheel, lock, installed):
         if actual != expected:
             raise ValueError("Installed pip differs from approved wheel")
         vendor = z.read("pip/_vendor/vendor.txt").decode("utf-8")
-    pins = ["pip==26.3"] + [line.strip() for line in vendor.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    pins = [f"pip=={LEGACY_VERSION}"] + [line.strip() for line in vendor.splitlines() if line.strip() and not line.lstrip().startswith("#")]
     if len(pins) != 19:
         raise ValueError("Approved vendor inventory mismatch")
     return "\n".join(pins) + "\n"

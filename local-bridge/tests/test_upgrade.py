@@ -206,7 +206,7 @@ class UpgradeTests(unittest.TestCase):
 
 
     def test_public_cli_rolls_back_and_rebuilds_same_approved_wheel(self):
-        self.public_cli_recovery()
+        self.public_cli_recovery(legacy=True)
 
     def test_public_cli_confirms_physical_rollback_before_journal_release(self):
         self.public_cli_recovery(rollback_cut="after_restore")
@@ -293,7 +293,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertTrue((self.backup / "previous").exists())
 
     def public_cli_recovery(self, *, failed=False, cut=False, interrupted_stage=None, rollback_cut=None,
-                            publication_cut=False):
+                            publication_cut=False, legacy=False):
         # Real CLI parser, Git identity, SQLite and filesystem/locks. Mock only
         # external host state and package building.
         def git(*args):
@@ -342,7 +342,7 @@ class UpgradeTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         fixture = Path(temp.name).resolve()
-        launcher = self.home / ".local/bin/project-os"
+        launcher = self.home / ".local/bin" / ("project-os" if legacy else "luchtar")
         launcher.parent.mkdir(parents=True)
         launcher.write_bytes(old_source)
         launcher.chmod(0o700)
@@ -423,6 +423,12 @@ class UpgradeTests(unittest.TestCase):
             cli("release")
             self.assertEqual(git("rev-parse", upgrade.INSTALL_REF), self.sha)
             self.assertEqual(git("rev-parse", upgrade.INTEGRATED_REF), self.sha)
+            if legacy:
+                m.distribution.publish_public_launcher(self.kit, launcher, self.sha)
+                public = launcher.with_name("luchtar")
+                self.assertTrue(public.is_symlink())
+                self.assertEqual(os.readlink(public), "project-os")
+                self.assertEqual(public.read_bytes(), launcher.read_bytes())
             if not rollback_cut:
                 self.rollback_preflight(m.Maintenance(root, self.kit), launcher)
             cli("fence")
@@ -548,6 +554,9 @@ class UpgradeTests(unittest.TestCase):
             self.assertNotEqual(upgrade.identity(self.venv)["ino"], saved_candidate["ino"])
             self.assertEqual((launcher.stat().st_ino, launcher.stat().st_mtime_ns, launcher.read_bytes()),
                              old_launcher)
+            if legacy:
+                self.assertTrue(public.is_symlink())
+                self.assertEqual(public.read_bytes(), launcher.read_bytes())
             self.assertFalse(loaded)
 
     def rollback_preflight(self, service, launcher):

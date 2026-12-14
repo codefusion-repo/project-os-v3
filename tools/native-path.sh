@@ -2,6 +2,15 @@
 project_os_native_path() {
     local provider="$HOME/.local/share/project-os-v3/providers"
     local directory
+    # The root-owned /usr/local/sbin/luchtar is a private administrative entry.
+    # The user launcher must resolve before it without duplicating PATH entries.
+    if [ -x "$2/luchtar" ]; then
+        local rest=":${PATH:-}:"
+        while [[ "$rest" == *":$2:"* ]]; do rest="${rest//":$2:"/:}"; done
+        rest="${rest#:}"
+        rest="${rest%:}"
+        PATH="$2${rest:+:$rest}"
+    fi
     for directory in "$provider/aws/bin" "$provider/oci/cli-bin" "$provider/gcloud/bin" "$provider/gradle/bin" "$provider/android/platform-tools" "$provider/android/cmdline-tools/latest/bin" "$provider/jdk/bin" "$provider/flutter/bin" "$provider/supabase" "$provider/npm/bin" "$provider/node/bin"; do
         case ":${PATH:-}:" in *":$directory:"*) ;; *) PATH="$directory${PATH:+:$PATH}" ;; esac
     done

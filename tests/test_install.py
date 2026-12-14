@@ -68,7 +68,8 @@ class Installer(unittest.TestCase):
         self.approved_wheel = self.ui_wheel.read_bytes()
         shutil.copytree(ROOT / "tools", self.staging / "tools", ignore=shutil.ignore_patterns("__pycache__"))
         (self.staging / "tools/requirements-ui.lock").write_text(
-            f"prompt-toolkit==3.0.53 --hash=sha256:{hashlib.sha256(self.approved_wheel).hexdigest()}\n")
+            "prompt-toolkit==3.0.53 " + chr(92) + "\n    --hash=sha256:"
+            + hashlib.sha256(self.approved_wheel).hexdigest() + "\n")
         shutil.copytree(ROOT / "local-bridge/src", self.staging / "local-bridge/src",
                         ignore=shutil.ignore_patterns("__pycache__"))
         for name in ("PROJECT_OS.md", "workflows", "templates", "skills", "adapters"):
@@ -134,10 +135,29 @@ def canonical_json(endpoint):
 """
         helper.write_text(source.replace('if __name__ == "__main__":', mocked_api + '\nif __name__ == "__main__":'))
         entry = ROOT / "install.sh"
-        pinned = hashlib.sha256((ROOT / POLICY).read_bytes()).hexdigest()
-        self.assertIn(pinned, entry.read_text())
+        script = entry.read_text()
+        start = script.index("def official_get(url, limit):")
+        end = script.index("\ndef official_policy(revision):", start)
         fixture_entry = self.staging / entry.name
-        fixture_entry.write_text(entry.read_text().replace(pinned, hashlib.sha256(helper.read_bytes()).hexdigest()))
+        remote = json.dumps(str(self.remote))
+        policy = json.dumps(str(POLICY))
+        transport = (
+            "def official_get(url, limit):\n"
+            "    from urllib.parse import urlsplit, parse_qs\n"
+            f"    remote = {remote}\n"
+            '    if url.startswith("https://api.github.com/"):\n'
+            '        revision = parse_qs(urlsplit(url).query)["head_sha"][0]\n'
+            '        integrated = subprocess.check_output(["/usr/bin/git", "--git-dir", remote, '
+            '"rev-list", "--first-parent", "refs/heads/main"], text=True).splitlines()\n'
+            '        repo = {"full_name": "codefusion-repo/project-os-v3"}\n'
+            '        runs = [{"id": 42, "path": ".github/workflows/selector-ci.yml", "event": "push", '
+            '"head_branch": "main", "head_sha": revision, "repository": repo, "head_repository": repo, '
+            '"status": "completed", "conclusion": "success"}] if revision in integrated else []\n'
+            '        return json.dumps({"total_count": len(runs), "workflow_runs": runs}).encode()\n'
+            '    revision = urlsplit(url).path.split("/")[3]\n'
+            f'    return subprocess.check_output(["/usr/bin/git", "--git-dir", remote, "show", revision + ":" + {policy}])\n'
+        )
+        fixture_entry.write_text(script[:start] + transport + script[end:])
         fixture_entry.chmod(0o755)
         self.git(self.staging, "init", "-q", "-b", "main")
         self.commit(self.staging, "initial")
@@ -164,7 +184,7 @@ def canonical_json(endpoint):
         clone_env = {**self.env, "GIT_CONFIG_COUNT": "1",
                      "GIT_CONFIG_KEY_0": f"url.{self.remote}.insteadOf", "GIT_CONFIG_VALUE_0": ORIGIN}
         subprocess.run(["git", "clone", ORIGIN], cwd=self.home, env=clone_env, check=True, capture_output=True)
-        self.launcher = self.home / ".local/bin/project-os"
+        self.launcher = self.home / ".local/bin/luchtar"
 
     def git(self, root, *args):
         return subprocess.run(["/usr/bin/git", "-C", root, *args], check=True,
@@ -259,7 +279,7 @@ def canonical_json(endpoint):
             text = (self.home / name).read_text()
             self.assertEqual(text.count("# Project OS v3 managed tool PATH"), 1)
             self.assertIn(str(self.kit / "tools/native-path.sh"), text)
-        shell = subprocess.run(["/bin/bash", "--noprofile", "-ic", "command -v project-os"],
+        shell = subprocess.run(["/bin/bash", "--noprofile", "-ic", "command -v luchtar"],
                                cwd=self.cwd, env=self.env, text=True, capture_output=True)
         self.assertEqual(shell.stdout.strip(), str(self.launcher), shell.stderr)
         native = self.home / ".local/share/project-os-v3/providers/node/bin/node"
@@ -270,6 +290,27 @@ def canonical_json(endpoint):
                                cwd=self.cwd, env=self.env, text=True, capture_output=True)
         self.assertEqual(shell.stdout.strip(), str(native), shell.stderr)
         self.assertNotEqual(self.install(cwd=self.kit).returncode, 0)
+
+    def test_verified_legacy_launcher_exposes_public_name_without_overwriting_a_collision(self):
+        self.assertEqual(self.install().returncode, 0)
+        legacy = self.launcher.with_name("project-os")
+        self.launcher.rename(legacy)
+        source = legacy.read_bytes()
+        self.launcher.write_bytes(b"foreign")
+        blocked = subprocess.run([legacy, "--list"], env=self.env, capture_output=True)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertEqual(self.launcher.read_bytes(), b"foreign")
+        self.assertEqual(legacy.read_bytes(), source)
+        self.launcher.unlink()
+        result = subprocess.run([legacy, "--list"], env=self.env, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(legacy.read_bytes(), source)
+        self.assertTrue(self.launcher.is_symlink())
+        self.assertEqual(os.readlink(self.launcher), "project-os")
+        result = subprocess.run([self.launcher, "--list"], env=self.env, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        help_text = subprocess.check_output([self.launcher, "--help"], env=self.env, text=True)
+        self.assertIn("usage: luchtar ", help_text)
 
     def test_update_fast_forwards_only_after_exact_gate_and_preserves_launcher(self):
         self.bootstrap_ui()
@@ -757,6 +798,10 @@ service.prepare_ui(current, target)
         api = Mock(return_value={"workflow_runs": [run]})
         self.assertFalse(verify(source + b"foreign", current, official, api=api))
         self.assertTrue(verify(source, current, official, api=api))
+        code = sources["tools/wsl.py"]
+        first, rest = code.split(b"\n", 1)
+        legacy = first + b"\nPOLICY = " + repr(sources[policy["POLICY"]]).encode() + b"\n" + rest
+        self.assertTrue(verify(legacy, current, official, api=api))
         self.assertEqual([item.args for item in official.call_args_list[-2:]],
                          [("tools/wsl.py", previous), (policy["POLICY"], previous)])
 
@@ -867,6 +912,42 @@ service.prepare_ui(current, target)
         self.assertTrue(self.kit.is_symlink())
         self.assertFalse(self.launcher.exists())
 
+    def test_approved_initial_is_exact_and_never_authorizes_an_update(self):
+        policy = run_path(str(self.staging / POLICY))
+        install = policy["install"]
+        rejected = Mock(side_effect=AssertionError("unexpected consent"))
+        with patch.dict(os.environ, {"HOME": str(self.home)}):
+            with self.assertRaisesRegex(policy["ProjectError"], "main cambió"):
+                install(rejected, expected_revision="f" * 40, initial_approved=True)
+            self.assertFalse(self.kit.exists())
+            rejected.assert_not_called()
+            # A successful preauthorized initial publication asks no questions.
+            mask = os.umask(0o077)
+            try:
+                self.assertTrue(install(rejected, expected_revision=self.sha, initial_approved=True))
+            finally:
+                os.umask(mask)
+            self.assertTrue(self.launcher.is_file())
+            rejected.assert_not_called()
+            with self.assertRaisesRegex(policy["ProjectError"], "no autoriza"):
+                install(rejected, expected_revision=self.sha, initial_approved=True)
+            self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
+            rejected.assert_not_called()
+
+    def test_unintegrated_official_blob_is_rejected_before_execution(self):
+        sentinel = self.home / "unintegrated-verifier"
+        with (self.staging / POLICY).open("a") as stream:
+            stream.write(f"\nPath({str(sentinel)!r}).touch()\n")
+        revision = self.commit(self.staging, "unintegrated policy")
+        self.git(self.staging, "push", "-q", str(self.remote), "HEAD:next")
+        self.git(self.clone, "fetch", str(self.remote), "next")
+        self.git(self.clone, "checkout", "--detach", revision)
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No se pudo acreditar el verificador", result.stderr)
+        self.assertFalse(sentinel.exists())
+        self.assertFalse(self.kit.exists())
+
     def test_source_verifier_tampering_is_rejected_before_execution(self):
         sentinel = self.home / "uncredited-verifier"
         with (self.clone / POLICY).open("a") as stream:
@@ -927,9 +1008,9 @@ service.prepare_ui(current, target)
         self.launcher.unlink()
         self.bootstrap_ui()
         help_text = subprocess.check_output([self.launcher, "--help"], env=self.env, text=True)
-        self.assertIn("usage: project-os ", help_text)
+        self.assertIn("usage: luchtar ", help_text)
         for command in ("integrations", "infisical", "netlify", "cloudflare", "bridge-local"):
-            self.assertIn("project-os " + command, " ".join(help_text.split()))
+            self.assertIn("luchtar " + command, " ".join(help_text.split()))
 
     def test_launcher_symlink_preserved(self):
         self.launcher.parent.mkdir(parents=True)
