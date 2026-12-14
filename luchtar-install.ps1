@@ -174,7 +174,7 @@ function Get-WslPlan([string]$Text, $Support, [switch]$UseNat) {
     return @{ Text = $lines -join ''; Changes = $changes; Values = $values }
 }
 
-function Set-WslPolicy($Path, $Support, [switch]$UseNat, [switch]$CreateLuchtar) {
+function Set-WslPolicy($Path, $Support, [switch]$UseNat, [switch]$CreateLuchtar, [switch]$EmptyHost) {
     $prepare = 'Crear Ubuntu 24.04 WSL2 Luchtar, preparar projectos sin sudo, instalar dependencias base via APT, aplicar aislamiento y systemd, instalar Luchtar oficial y reiniciar solo la nueva distribucion'
     $utf8 = [Text.UTF8Encoding]::new($false, $true)
     $exists = Test-Path -LiteralPath $Path
@@ -193,23 +193,46 @@ function Set-WslPolicy($Path, $Support, [switch]$UseNat, [switch]$CreateLuchtar)
         $original = New-WslConfig $Support
     }
     $plan = Get-WslPlan $original $Support -UseNat:$UseNat
-    if ($exists -and !$plan.Changes.Count) {
-        if ($CreateLuchtar -and (Read-Host "$prepare [s/N]") -ne 's') { throw 'Preparacion cancelada.' }
-        return $plan.Values
-    }
+    $change = !$exists -or $plan.Changes.Count -gt 0
+    if (!$change -and !$CreateLuchtar) { return $plan.Values }
     $tmp = "$Path.$([guid]::NewGuid())"
-    if ($exists) {
-        $backup = "$tmp.bak"
-        Write-Host "Correcciones para TODAS las distribuciones WSL2: $($plan.Changes -join ', '). Copia: $backup"
-        if (!$CreateLuchtar -and (Read-Host 'Aplicar cambios globales [s/N]') -ne 's') { throw 'Correccion pendiente. Archivo original intacto.' }
-    } else {
-        Write-Host "Nueva .wslconfig para todas las distribuciones WSL2:"
-        Write-Host $plan.Text
-        if (!$CreateLuchtar -and (Read-Host 'Crear archivo global [s/N]') -ne 's') { throw 'Configuracion global pendiente.' }
+    if ($change) {
+        if ($exists) {
+            $backup = "$tmp.bak"
+            Write-Host "Correcciones para TODAS las distribuciones WSL2: $($plan.Changes -join ', '). Copia: $backup"
+        } else {
+            Write-Host "Nueva .wslconfig para todas las distribuciones WSL2:"
+            Write-Host $plan.Text
+        }
+        if (!$EmptyHost) {
+            Write-Host 'Guarda el trabajo de todas las cargas WSL. Si la VM sigue activa, cierrala con wsl --shutdown antes de confirmar (desde otra consola).'
+        }
     }
-    if ($CreateLuchtar -and (Read-Host "$prepare y aplicar la configuracion global mostrada [s/N]") -ne 's') {
-        throw 'Preparacion cancelada. Configuracion original intacta.'
+    if ($CreateLuchtar) {
+        if ($change) { $prepare += ', aplicar la configuracion global mostrada' }
+        if ($EmptyHost) { $prepare += ', cerrar primero la VM WSL sin distribuciones (guarda el trabajo de cualquier otra carga WSL)' }
+        if ((Read-Host "$prepare [s/N]") -ne 's') { throw 'Preparacion cancelada. Configuracion original intacta.' }
+    } elseif ($exists) {
+        if ((Read-Host 'Aplicar cambios globales [s/N]') -ne 's') { throw 'Correccion pendiente. Archivo original intacto.' }
+    } elseif ((Read-Host 'Crear archivo global [s/N]') -ne 's') {
+        throw 'Configuracion global pendiente.'
     }
+    if ($EmptyHost) {
+        # --terminate/--unregister do not guarantee that the shared VM stopped.
+        # This global operation belongs only to the consented empty-host plan.
+        if ((Get-WslText @('--list','--all','--quiet')) -or (Get-WslText @('--list','--running','--quiet'))) {
+            throw 'Cambio el inventario WSL. No se cerro la VM ni se cambio la configuracion. Repite luchtar.'
+        }
+        & $script:Wsl --shutdown
+        if ($LASTEXITCODE) { throw 'No se pudo cerrar la VM WSL. No se creo Ubuntu ni se cambio la configuracion.' }
+        if ((Get-WslText @('--list','--all','--quiet')) -or (Get-WslText @('--list','--running','--quiet'))) {
+            throw 'Cambio el inventario WSL. No se creo Ubuntu ni se cambio la configuracion. Repite luchtar.'
+        }
+    } elseif ($change -and ((Get-WslText @('--list','--running','--quiet')) -or
+        (Get-Process -Name vmmemWSL -ErrorAction SilentlyContinue))) {
+        throw 'Configuracion global pendiente. Guarda el trabajo, cierra WSL y repite. Archivo original intacto.'
+    }
+    if (!$change) { return $plan.Values }
     try {
         [IO.File]::WriteAllText($tmp, ($bom + $plan.Text), $utf8)
         if ($exists) {
@@ -221,10 +244,6 @@ function Set-WslPolicy($Path, $Support, [switch]$UseNat, [switch]$CreateLuchtar)
             [IO.File]::Move($tmp, $Path)
         }
     } finally { [IO.File]::Delete($tmp) }
-    $active = Get-WslText @('--list','--running','--quiet')
-    if ($active) {
-        throw 'Configuracion global pendiente. Guarda el trabajo de todas las distribuciones, cierra WSL y repite tras reiniciar la VM.'
-    }
     return $plan.Values
 }
 
@@ -289,11 +308,10 @@ function Start-Ubuntu($Name, $Payload, $Values, $Path, $Initial, $Sha) {
     }
     $mode = if ($Values.networkingMode -in 'nat','mirrored') { $Values.networkingMode.ToLowerInvariant() } else { '-' }
     $cpu = if ($Values.processors) { $Values.processors } else { '-' }
-    $stamp = ([DateTimeOffset](Get-Item -Force -LiteralPath $Path).LastWriteTimeUtc).ToUnixTimeSeconds()
     $prepare = 'set -eu; umask 077; d=$(mktemp -d /run/luchtar.XXXXXXXX); trap ''rm -f $d/start; rmdir $d'' EXIT; printf %s $1 | base64 -d >$d/start; shift; /bin/sh $d/start $@'
     $params = @('--distribution',$Name,'--user','root','--cd','/','--exec',
                 '/usr/bin/env','-i','PATH=/usr/sbin:/usr/bin:/sbin:/bin','HOME=/root','/bin/sh','-c',
-                $prepare,'sh',$Payload,$mode,(Get-KiB $Values.memory -Memory),$cpu,(Get-KiB $Values.swap),$stamp,
+                $prepare,'sh',$Payload,$mode,(Get-KiB $Values.memory -Memory),$cpu,(Get-KiB $Values.swap),
                 "$($Sha):$($script:AdministrativeDigest)")
     if ($Initial -eq 'existing') { $Initial = Get-DefaultUid $Name }
     & $script:Wsl @params $Initial
@@ -519,13 +537,21 @@ function Start-Luchtar($Name, $Selection) {
     }
     if (!$create) { Assert-Wsl2 $Name }
     $path = Join-Path $env:USERPROFILE '.wslconfig'
+    $emptyHost = $create -and !@($names | Where-Object { $_ }).Count
     $values = $null
+    $unknownGlobal = $false
     if (Test-Path -LiteralPath $path) {
-        $values = Set-WslPolicy $path $script:Support -CreateLuchtar:$create
-        $modified = (Get-Item -Force -LiteralPath $path).LastWriteTimeUtc
-        foreach ($vm in (Get-Process -Name vmmemWSL -ErrorAction SilentlyContinue)) {
-            if ($vm.StartTime -and $modified -gt $vm.StartTime.ToUniversalTime()) {
-                throw 'Cambio global pendiente. Guarda el trabajo y reinicia la VM de WSL antes de repetir.'
+        $values = Set-WslPolicy $path $script:Support -CreateLuchtar:$create -EmptyHost:$emptyHost
+        if (!$emptyHost) {
+            # On an already running VM, external edits may require a restart
+            # even when the file is compatible. This is not the fresh-host gate.
+            $modified = (Get-Item -Force -LiteralPath $path).LastWriteTimeUtc
+            foreach ($vm in (Get-Process -Name vmmemWSL -ErrorAction SilentlyContinue)) {
+                try { $started = $vm.StartTime } catch { $started = $null }
+                if (!$started) { $unknownGlobal = $true }
+                elseif ($modified -gt $started.ToUniversalTime()) {
+                    throw 'Cambio global pendiente. Guarda el trabajo y reinicia la VM de WSL antes de repetir.'
+                }
             }
         }
     }
@@ -534,7 +560,10 @@ function Start-Luchtar($Name, $Selection) {
         Open-Luchtar $Name $Selection $saved $false ([ref]$retry)
         if (!$retry) { return }
     }
-    if ($null -eq $values) { $values = Set-WslPolicy $path $script:Support -CreateLuchtar:$create }
+    if ($unknownGlobal) {
+        throw 'No se confirmo el estado de la VM WSL. Guarda el trabajo, cierra WSL y repite la preparacion.'
+    }
+    if ($null -eq $values) { $values = Set-WslPolicy $path $script:Support -CreateLuchtar:$create -EmptyHost:$emptyHost }
     if (!$create -and (Read-Host "Inspeccionar $Name como root desde Windows (Python 3.12 y certificados via APT si faltan) [s/N]") -ne 's') {
         throw 'Preparacion cancelada. Repite luchtar para continuar.'
     }
@@ -543,6 +572,10 @@ function Start-Luchtar($Name, $Selection) {
     if ($payload -cnotmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Entrada Ubuntu no disponible.' }
     $initial = 'existing'
     if ($create) {
+        if ($emptyHost -and ((Get-WslText @('--list','--all','--quiet')) -or
+            (Get-WslText @('--list','--running','--quiet')))) {
+            throw 'Cambio el inventario WSL. No se creo Ubuntu. Repite luchtar.'
+        }
         New-Luchtar
         $initial = 'new-approved'
     }

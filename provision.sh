@@ -11,14 +11,9 @@ if [ "$(id -u)" != 0 ] || [ ! -t 0 ] || [ ! -t 1 ] || [ ! -t 2 ] ||
     exit 1
 fi
 
-[ "$#" = 7 ] || exit 1
-printf '%s\n' "$6" | grep -Eq '^[0-9a-f]{40}:[0-9a-f]{64}$' || exit 1
-case "$7" in new|new-approved|approved:1000) ;; ""|*[!0-9]*) exit 1 ;; esac
-# Reject a still-running VM even on a retry with an unchanged file.
-if [ "$5" -gt "$(($(date +%s) - $(cut -d. -f1 /proc/uptime) + 1))" ]; then
-    echo 'Cambio global pendiente. Guarda el trabajo y reinicia la VM WSL.' >&2
-    exit 1
-fi
+[ "$#" = 6 ] || exit 1
+printf '%s\n' "$5" | grep -Eq '^[0-9a-f]{40}:[0-9a-f]{64}$' || exit 1
+case "$6" in new|new-approved|approved:1000) ;; ""|*[!0-9]*) exit 1 ;; esac
 if [ "$1" = mirrored ] && { [ "$(wslinfo --networking-mode)" != mirrored ] ||
     ! getent ahosts api.github.com >/dev/null; }; then
     echo 'No se confirmó red mirrored con DNS. Revisa la red o prueba NAT.' >&2
@@ -64,7 +59,7 @@ def bootstrap():
     parent = Path("/opt").lstat()
     if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022:
         raise SystemExit("Se requiere /opt de root sin escritura de grupo ni de terceros.")
-    sha, expected_digest = sys.argv[7].split(":")
+    sha, expected_digest = sys.argv[6].split(":")
     if not re.fullmatch("[0-9a-f]{40}", sha) or not re.fullmatch("[0-9a-f]{64}", expected_digest):
         raise ValueError()
     if json.loads(get("https://api.github.com/repos/" + repo + "/git/ref/heads/main"))["object"]["sha"] != sha:
@@ -99,7 +94,7 @@ def bootstrap():
         for path in source.rglob("*"):
             path.chmod(0o755 if path.is_dir() else 0o644)
         source.chmod(0o755)
-        runpy.run_path(str(admin))["provision"](source, sha, gate["atomic_file"], sys.argv[2:7] + sys.argv[8:],
+        runpy.run_path(str(admin))["provision"](source, sha, gate["atomic_file"], sys.argv[2:6] + sys.argv[7:],
                                                verify_previous=lambda previous:
                                                    gate["previous_administrative_source"](previous, sha, official))
 
