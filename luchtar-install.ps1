@@ -588,7 +588,9 @@ function Start-IsolatedWsl($Name, $Packages) {
     $info.FileName = $script:Wsl
     $info.UseShellExecute = $false
     $info.RedirectStandardInput = $true
-    $info.Arguments = '--distribution "' + $Name + '" --cd / '
+    # WSL can reject unnecessary literal quotes in ProcessStartInfo.Arguments.
+    $argument = if ($Name -match '\s') { '"' + $Name + '"' } else { $Name }
+    $info.Arguments = '--distribution ' + $argument + ' --cd / '
     if ($Packages) {
         $info.Arguments += '--user root --exec /usr/bin/env -i /usr/local/sbin/luchtar apt ' + $Packages
     } else {
@@ -605,12 +607,20 @@ function Open-Luchtar([string]$Name, $Selection, $Saved, $Prepared, $Retry) {
                   61='install git'; 62='install gh'; 63='install adb'}
     $session = Start-IsolatedWsl $Name
     try {
-        if ($session.StandardOutput.BaseStream.ReadByte() -ne 46) {
+        $first = $session.StandardOutput.BaseStream.ReadByte()
+        if ($first -ne 46) {
+            $session.StandardInput.Close()
+            # WSL errors can arrive on stdout in UTF-16LE. Retain the native
+            # error identifier, not arbitrary subprocess output.
+            $detail = ([string][char]([Math]::Max(0, $first)) + $session.StandardOutput.ReadToEnd()).Replace([string][char]0, '')
+            $reason = 'Revisa la sesion y el aislamiento de Ubuntu. Usa luchtar -Reparar para revalidar la preparacion.'
+            if ($detail -match 'Wsl/[A-Za-z0-9_/-]+') { $reason += " ($($Matches[0]))" }
             if ($Reparar -and $Retry) {
+                if ($detail -match 'Wsl/[A-Za-z0-9_/-]+') { Write-Warning $Matches[0] }
                 $Retry.Value = $true
                 return
             }
-            throw 'Revisa la sesion y el aislamiento de Ubuntu. Usa luchtar -Reparar para revalidar la preparacion.'
+            throw $reason
         }
         if ($Selection -and $Name -ne $Saved) { [IO.File]::WriteAllText($Selection, $Name) }
         $menu = if ($Reparar) { 'repair' } elseif ($Prepared) { 'installed' } else { 'home' }
