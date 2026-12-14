@@ -1096,7 +1096,8 @@ def main(argv=None):
             print(f"Uso: {provider.LAUNCHER_NAME} netlify --verify | <comando nativo>", file=sys.stderr)
             return 2
         return provider.netlify_command(argv[1:])
-    parser = Parser(prog=provider.LAUNCHER_NAME, description='Genera prompts Markdown sin ejecutar operaciones.')
+    prog = 'luchtar'
+    parser = Parser(prog=prog, description='Genera prompts Markdown sin ejecutar operaciones.')
     parser.add_argument('--list', action='store_true', help='listar operaciones y skills')
     parser.add_argument('--project', help='raíz local del proyecto o workspace')
     parser.add_argument('--adopt', action='store_true', help='preparar encargo de adaptación')

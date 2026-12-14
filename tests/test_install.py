@@ -907,8 +907,14 @@ service.prepare_ui(current, target)
                 install(rejected, expected_revision="f" * 40, initial_approved=True)
             self.assertFalse(self.kit.exists())
             rejected.assert_not_called()
-            # The normal installation has already committed its exact revision.
-            self.bootstrap_ui()
+            # A successful preauthorized initial publication asks no questions.
+            mask = os.umask(0o077)
+            try:
+                self.assertTrue(install(rejected, expected_revision=self.sha, initial_approved=True))
+            finally:
+                os.umask(mask)
+            self.assertTrue(self.launcher.is_file())
+            rejected.assert_not_called()
             with self.assertRaisesRegex(policy["ProjectError"], "no autoriza"):
                 install(rejected, expected_revision=self.sha, initial_approved=True)
             self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)

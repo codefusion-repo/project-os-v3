@@ -501,7 +501,7 @@ def bridge_update(kit, head, confirm):
             or previous["state"] == "LOCAL_RECOVERY_REQUIRED" and not previous.get("archived")
             or previous.get("outcome_pending") or previous.get("archive_pending")):
         ident = previous["id"]
-        raise ProjectError(f"Mantenimiento pendiente. Consulta {launcher_path().name} bridge-local update-status {ident}.")
+        raise ProjectError(f"Mantenimiento pendiente. Consulta {PUBLIC_LAUNCHER} bridge-local update-status {ident}.")
     python = provider.bridge_runtime(kit)
     if not python:
         raise ProjectError("El runtime Bridge no se pudo acreditar. Usa la recuperación local.")
