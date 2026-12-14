@@ -344,9 +344,14 @@ function Get-OfficialFile($Sha, $File) {
     return $entry.content -replace '\s',''
 }
 
-function Get-OfficialMain($LocalBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($PSCommandPath))) {
+function Get-MainRevision {
     $sha = (Invoke-RestMethod "$script:Repo/git/ref/heads/main" -MaximumRedirection 0).object.sha
     if ($sha -cnotmatch '^[0-9a-f]{40}$') { throw 'No se confirmo main.' }
+    return $sha
+}
+
+function Get-OfficialMain($LocalBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($PSCommandPath))) {
+    $sha = Get-MainRevision
     if ($LocalBytes -cne (Get-OfficialFile $sha 'luchtar-install.ps1')) {
         throw 'Repite el registro con luchtar-install.ps1 del main oficial. Conserva el comando anterior.'
     }
@@ -465,7 +470,8 @@ function Register-Luchtar($Source, $Target, $Key) {
         [IO.File]::Copy($Source, $tmp, $false)
         try {
             $staged = [Convert]::ToBase64String([IO.File]::ReadAllBytes($tmp))
-            if ((Get-OfficialMain $staged) -cne $sha) { throw 'Cambio main. Repite el registro.' }
+            if ($staged -cne $current) { throw 'Cambio el archivo descargado. Repite el registro.' }
+            if ((Get-MainRevision) -cne $sha) { throw 'Cambio main. Repite el registro.' }
             if ($null -eq $old) {
                 [IO.File]::Move($tmp, $Target)
             } else {
@@ -479,7 +485,10 @@ function Register-Luchtar($Source, $Target, $Key) {
     }
     if ($oldReceipt -cne $record) {
         # If the launcher was replaced, the staged bytes already passed this check.
-        if ($old -ceq $current -and (Get-OfficialMain $current) -cne $sha) { throw 'Cambio main. Repite el registro.' }
+        if ($old -ceq $current -and ((Get-MainRevision) -cne $sha -or
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($Target)) -cne $current)) {
+            throw 'Cambio main o el archivo registrado. Repite el registro.'
+        }
         $tmp = "$dir.$([guid]::NewGuid()).tmp"
         try {
             [IO.File]::WriteAllText($tmp, $record, [Text.UTF8Encoding]::new($false))
@@ -730,6 +739,33 @@ if ($MyInvocation.InvocationName -ne '.') {
         Start-Luchtar $Distribution (Join-Path $dir 'distribution.txt')
         exit 0
     } catch {
+        $response = $_.Exception.Response
+        if ($response -and [int]$response.StatusCode -in 403,429) {
+            $headers = $response.Headers
+            $remaining = $reset = $retry = $null
+            if ($headers -is [System.Net.WebHeaderCollection]) {
+                $remaining = $headers['X-RateLimit-Remaining']
+                $reset = $headers['X-RateLimit-Reset']
+                $retry = $headers['Retry-After']
+            } else {
+                foreach ($header in $headers) {
+                    switch ($header.Key) {
+                        'X-RateLimit-Remaining' { $remaining = @($header.Value)[0] }
+                        'X-RateLimit-Reset' { $reset = @($header.Value)[0] }
+                        'Retry-After' { $retry = @($header.Value)[0] }
+                    }
+                }
+            }
+            if ($remaining -eq '0') {
+                [Console]::Error.WriteLine('Cuota publica GitHub agotada. Conserva la instalacion y repite tras el restablecimiento.')
+                if ($reset -match '^\d{1,10}$') {
+                    [Console]::Error.WriteLine("Restablecimiento: $([DateTimeOffset]::FromUnixTimeSeconds([long]$reset).ToLocalTime())")
+                }
+            } elseif ([int]$response.StatusCode -eq 429 -or $retry) {
+                [Console]::Error.WriteLine('GitHub limito las solicitudes. Conserva la instalacion y repite mas tarde.')
+                if ($retry -match '^\d{1,10}$') { [Console]::Error.WriteLine("Retry-After: $retry segundos") }
+            }
+        }
         [Console]::Error.WriteLine($_.Exception.Message)
         exit 1
     }

@@ -553,13 +553,20 @@ def provision(source, sha, atomic_file, expected, *, verify_previous=None):
     *limits, initial = expected
     fresh = initial in ("new", "new-approved")
     approved = initial == "new-approved"
-    resumed = initial == "approved:1000"
-    if resumed:
-        initial = "1000"
+    if initial == "approved:1000":
+        name = "projectos"
+        user = account(name)
+        require(info and user.pw_uid == 1000 and configured(old, name) == old,
+                "Cambió la cuenta o configuración del alta. Repite la preparación desde Windows.")
+        require(entry_bytes(name) == installed_source((source / "wsl.py").read_bytes(), name)
+                and not policy_changed() and not base_missing(),
+                "Cambió la preparación del alta. Repite desde Windows.")
+        operational(user)
+        effective(info.st_mtime, limits)
+        verify_session(name)
+        install(name, source, sha, approved=True)
+        return
     name, create = operator(config(old).get("user", {}).get("default"), fresh)
-    if resumed:
-        require(not create and name == "projectos" and account(name).pw_uid == 1000,
-                "Cambió la cuenta del alta. Repite la preparación desde Windows.")
     new = configured(old, name)
     if info and new != old:
         # atomic_file creates a new inode in /etc and copies only the mode.
@@ -603,10 +610,7 @@ def provision(source, sha, atomic_file, expected, *, verify_previous=None):
         raise SystemExit(RESTART)
     effective(CONF.stat().st_mtime, limits)
     verify_session(name)
-    if resumed:
-        install(name, source, sha, approved=True)
-    else:
-        install(name, source, sha)
+    install(name, source, sha)
 
 
 def dispatch(name, action, args):

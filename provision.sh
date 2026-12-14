@@ -22,6 +22,10 @@ fi
 
 # Ubuntu normally has both. Only these two can be needed to verify the entry.
 if [ ! -x /usr/bin/python3.12 ] || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
+    if [ "$6" = approved:1000 ]; then
+        echo 'Cambió la preparación de Ubuntu. Repite la entrada desde Windows.' >&2
+        exit 1
+    fi
     # We cannot yet run the verified planner. GNU ls marks extended ACLs
     # with "+" after the mode. Stop before even bootstrap APT if uncertain.
     if [ -e /etc/wsl.conf ] && ! ls -dn /etc /etc/wsl.conf | awk -v gid="$(id -g)" '
@@ -62,44 +66,81 @@ def bootstrap():
     sha, expected_digest = sys.argv[6].split(":")
     if not re.fullmatch("[0-9a-f]{40}", sha) or not re.fullmatch("[0-9a-f]{64}", expected_digest):
         raise ValueError()
-    if json.loads(get("https://api.github.com/repos/" + repo + "/git/ref/heads/main"))["object"]["sha"] != sha:
-        raise SystemExit("main cambió durante la preparación. Repite la entrada.")
+    resumed = sys.argv[7] == "approved:1000"
+    name = "local-bridge/src/project_os_bridge/distribution.py"
     def official(path, revision=sha):
         return get("https://raw.githubusercontent.com/" + repo + "/" + revision + "/" + path)
 
-    if Path(sys.argv[1]).read_bytes() != official("provision.sh"):
-        raise SystemExit("La entrada no coincide con main. Vuelve a obtenerla del remoto oficial.")
-    name = "local-bridge/src/project_os_bridge/distribution.py"
-    policy = official(name)
-    code = official("tools/wsl.py")
-    first, rest = code.split(b"\n", 1)
-    administrative = (first + b"\nPOLICY = __import__(\"base64\").b64decode(\""
-                      + base64.b64encode(policy) + b"\")\n" + rest)
-    # Compare the source approved by Windows before executing downloaded code.
-    if hashlib.sha256(administrative + b"\n").hexdigest() != expected_digest:
-        raise SystemExit("La fuente administrativa cambió. Repite el registro oficial.")
+    if resumed:
+        # Same Windows invocation, after its authorized restart. The protected
+        # entry already contains the exact administrative code and policy.
+        entry = Path("/usr/local/sbin/luchtar")
+        for ancestor in reversed(entry.parents):
+            info = ancestor.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise SystemExit("Directorio de entrada protegido inseguro. Repite desde Windows.")
+        info = entry.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o755 or info.st_size > 524288):
+            raise SystemExit("Entrada administrativa insegura. Repite desde Windows.")
+        data = entry.read_bytes()
+        administrative, marker, binding = data.rpartition(b"\n# Luchtar SHA256 ")
+        if (not marker or hashlib.sha256(administrative + b"\n").hexdigest() != expected_digest
+                or binding != hashlib.sha256(b"projectos\0" + administrative).hexdigest().encode() + b"\n"):
+            raise SystemExit("La entrada administrativa cambió. Repite desde Windows.")
+        scope = {"__name__": "wsl_continuation", "__file__": str(entry)}
+        exec(compile(administrative, str(entry), "exec"), scope)
+        policy = scope["POLICY"]
+    else:
+        if json.loads(get("https://api.github.com/repos/" + repo + "/git/ref/heads/main"))["object"]["sha"] != sha:
+            raise SystemExit("main cambió durante la preparación. Repite la entrada.")
+        if Path(sys.argv[1]).read_bytes() != official("provision.sh"):
+            raise SystemExit("La entrada no coincide con main. Vuelve a obtenerla del remoto oficial.")
+        policy = official(name)
+        code = official("tools/wsl.py")
+        first, rest = code.split(b"\n", 1)
+        administrative = (first + b"\nPOLICY = __import__(\"base64\").b64decode(\""
+                          + base64.b64encode(policy) + b"\")\n" + rest)
+        # Compare the source approved by Windows before executing downloaded code.
+        if hashlib.sha256(administrative + b"\n").hexdigest() != expected_digest:
+            raise SystemExit("La fuente administrativa cambió. Repite el registro oficial.")
     with tempfile.TemporaryDirectory(dir="/opt") as directory:
         source = Path(directory)
         verifier = source / name
         verifier.parent.mkdir(parents=True)
         verifier.write_bytes(policy)
-        gate = runpy.run_path(str(verifier))
-        run, wheel = gate["evidence"](sha)
-        print(f"main {sha} · CI {run} · wheel {wheel}", flush=True)
         admin = source / "wsl.py"
         admin.write_bytes(administrative)
-        if gate["canonical_main"]() != sha:
-            raise SystemExit("main cambió durante la preparación. Repite la entrada.")
+        if not resumed:
+            gate = runpy.run_path(str(verifier))
+            try:
+                run, wheel = gate["evidence"](sha)
+            except gate["ProjectError"] as error:
+                raise SystemExit(str(error)) from None
+            print(f"main {sha} · CI {run} · wheel {wheel}", flush=True)
         # The operator can read but cannot edit the verified stage.
         for path in source.rglob("*"):
             path.chmod(0o755 if path.is_dir() else 0o644)
         source.chmod(0o755)
+        if resumed:
+            scope["provision"](source, sha, None, sys.argv[2:6] + sys.argv[7:])
+            return
         runpy.run_path(str(admin))["provision"](source, sha, gate["atomic_file"], sys.argv[2:6] + sys.argv[7:],
                                                verify_previous=lambda previous:
                                                    gate["previous_administrative_source"](previous, sha, official))
 
 try:
     bootstrap()
+except urllib.error.HTTPError as error:
+    remaining = error.headers.get("X-RateLimit-Remaining")
+    reset = error.headers.get("X-RateLimit-Reset", "")
+    retry = error.headers.get("Retry-After", "")
+    detail = ""
+    if error.code in (403, 429) and remaining == "0":
+        detail = " Cuota pública agotada." + (" Reset Unix UTC: " + reset if reset.isdecimal() else "")
+    elif error.code == 429 or error.code == 403 and retry:
+        detail = " Límite de solicitudes." + (" Retry-After: " + retry + " s" if retry.isdecimal() else "")
+    raise SystemExit(f"GitHub HTTP {error.code}.{detail} Conserva la preparación y repite cuando corresponda.") from None
 except (OSError, ValueError, KeyError, IndexError, KeyboardInterrupt, EOFError,
         configparser.Error, subprocess.SubprocessError):
     raise SystemExit("Preparación interrumpida. Revisa red, main, CI y requisitos de Ubuntu antes de repetir.") from None
