@@ -474,8 +474,9 @@ class Preparation(unittest.TestCase):
         compile(script, "provision.sh", "exec")
         namespace = {}
         exec(script.partition("\ntry:\n    bootstrap()")[0], namespace)
-        gate = {"evidence": Mock(return_value=(11, "f" * 64)), "canonical_main": Mock(return_value=SHA),
-                "atomic_file": Mock()}
+        gate = namespace["runpy"].run_path(str(ROOT / "local-bridge/src/project_os_bridge/distribution.py"))
+        gate.update({"evidence": Mock(return_value=(11, "f" * 64)), "canonical_main": Mock(return_value=SHA),
+                     "atomic_file": Mock()})
         provision = Mock()
         contents = {"main": json.dumps({"object": {"sha": SHA}}).encode(),
                     "provision.sh": shell.encode(), "install.sh": (ROOT / "install.sh").read_bytes(),
