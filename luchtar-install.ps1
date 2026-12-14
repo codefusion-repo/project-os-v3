@@ -265,12 +265,13 @@ function New-Luchtar {
 }
 
 function Test-Luchtar($Name) {
-    # The current protected entry must match before dispatch.
+    # The expected bytes were derived at official registration, not hardcoded.
+    if ($script:AdministrativeDigest -cnotmatch '^[0-9a-f]{64}$') { throw 'Repite el registro oficial de Luchtar.' }
     $probe = '/usr/bin/grep -qx ID=ubuntu /etc/os-release && /usr/bin/grep -Pqx ''VERSION_ID=\x2224[.]04\x22'' /etc/os-release || exit 2; ' +
              'entry=/usr/local/sbin/luchtar; test $(/usr/bin/id -u) -ne 0 && test -x $entry && test -d ~/.local/share/luchtar/.git && ' +
              '(test ! -e ~/.local/share/luchtar/.git/project-os-ui-pending || (test -x ~/.local/bin/luchtar || test -x ~/.local/bin/project-os)) && ' +
              '/usr/bin/tail -n 1 $entry | /usr/bin/grep -Eq ''^# Luchtar SHA256 [0-9a-f]{64}$'' && ' +
-             '/usr/bin/head -n -1 $entry | /usr/bin/sha256sum | /usr/bin/grep -q ^6725c1a7d264428eae1b52ef6a147f892ab4ee193200056d66e8715cb16535c0'
+             '/usr/bin/head -n -1 $entry | /usr/bin/sha256sum | /usr/bin/grep -q ^' + $script:AdministrativeDigest
     & $script:Wsl --distribution $Name --cd / --exec /bin/sh -c $probe
     if ($LASTEXITCODE -notin 0,1) { throw "No se confirmo Ubuntu 24.04 en $Name. Se conserva el destino." }
     return $LASTEXITCODE -eq 0
@@ -282,14 +283,18 @@ function Get-DefaultUid($Name) {
     return $uid
 }
 
-function Start-Ubuntu($Name, $Payload, $Values, $Path, $Initial) {
+function Start-Ubuntu($Name, $Payload, $Values, $Path, $Initial, $Sha) {
+    if ($Sha -cnotmatch '^[0-9a-f]{40}$' -or $script:AdministrativeDigest -cnotmatch '^[0-9a-f]{64}$') {
+        throw 'Revision administrativa no acreditada. Repite el registro oficial.'
+    }
     $mode = if ($Values.networkingMode -in 'nat','mirrored') { $Values.networkingMode.ToLowerInvariant() } else { '-' }
     $cpu = if ($Values.processors) { $Values.processors } else { '-' }
     $stamp = ([DateTimeOffset](Get-Item -Force -LiteralPath $Path).LastWriteTimeUtc).ToUnixTimeSeconds()
     $prepare = 'set -eu; umask 077; d=$(mktemp -d /run/luchtar.XXXXXXXX); trap ''rm -f $d/start; rmdir $d'' EXIT; printf %s $1 | base64 -d >$d/start; shift; /bin/sh $d/start $@'
     $params = @('--distribution',$Name,'--user','root','--cd','/','--exec',
                 '/usr/bin/env','-i','PATH=/usr/sbin:/usr/bin:/sbin:/bin','HOME=/root','/bin/sh','-c',
-                $prepare,'sh',$Payload,$mode,(Get-KiB $Values.memory -Memory),$cpu,(Get-KiB $Values.swap),$stamp)
+                $prepare,'sh',$Payload,$mode,(Get-KiB $Values.memory -Memory),$cpu,(Get-KiB $Values.swap),$stamp,
+                "$($Sha):$($script:AdministrativeDigest)")
     if ($Initial -eq 'existing') { $Initial = Get-DefaultUid $Name }
     & $script:Wsl @params $Initial
     if ($LASTEXITCODE -eq 75) {
@@ -328,6 +333,40 @@ function Get-OfficialMain($LocalBytes = [Convert]::ToBase64String([IO.File]::Rea
         throw 'Repite el registro con luchtar-install.ps1 del main oficial. Conserva el comando anterior.'
     }
     return $sha
+}
+
+function Get-Sha256([byte[]]$Bytes) {
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($algorithm.ComputeHash($Bytes)).Replace('-', '').ToLowerInvariant() }
+    finally { $algorithm.Dispose() }
+}
+
+function Get-AdministrativeDigest($Sha) {
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $code = $utf8.GetString([Convert]::FromBase64String((Get-OfficialFile $Sha 'tools/wsl.py')))
+    $policy = Get-OfficialFile $Sha 'local-bridge/src/project_os_bridge/distribution.py'
+    $null = [Convert]::FromBase64String($policy)
+    $newline = $code.IndexOf([char]10)
+    if ($newline -lt 0) { throw 'Fuente administrativa invalida.' }
+    $data = $code.Substring(0, $newline + 1) + 'POLICY = __import__("base64").b64decode("' +
+            $policy + '")' + [char]10 + $code.Substring($newline + 1) + [char]10
+    return Get-Sha256 ($utf8.GetBytes($data))
+}
+
+function Read-AdministrativeDigest($Target) {
+    $receipt = Join-Path (Split-Path -Parent $Target) 'administrative.sha256'
+    if (!(Test-Path -LiteralPath $receipt)) { throw 'Falta la evidencia administrativa. Repite el registro oficial.' }
+    $item = Get-Item -Force -LiteralPath $receipt
+    if ($item.PSIsContainer -or $item.LinkType -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint -or
+        $item.Length -ne 129) { throw 'Evidencia administrativa ajena. Se conserva.' }
+    $value = [IO.File]::ReadAllText($receipt)
+    if ($value -cnotmatch '^([0-9a-f]{64}):([0-9a-f]{64})$') { throw 'Evidencia administrativa invalida. Repite el registro oficial.' }
+    $launcherHash = $Matches[1]
+    $digest = $Matches[2]
+    if ($launcherHash -cne (Get-Sha256 ([IO.File]::ReadAllBytes($Target)))) {
+        throw 'La evidencia corresponde a otro launcher. Repite el registro oficial.'
+    }
+    return $digest
 }
 
 # Only official integrated bytes can be replaced; no list of prior versions.
@@ -380,10 +419,14 @@ function Register-Luchtar($Source, $Target, $Key) {
         $item = Get-Item -LiteralPath $dir -Force
         if (!$item.PSIsContainer -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint -or
             @(Get-ChildItem -Force -LiteralPath $dir | Where-Object {
-                $_.Name -notin 'luchtar.ps1','distribution.txt' -or $_.PSIsContainer -or $_.LinkType -or
+                $_.Name -notin 'luchtar.ps1','distribution.txt','administrative.sha256' -or $_.PSIsContainer -or $_.LinkType -or
                 $_.Attributes -band [IO.FileAttributes]::ReparsePoint
             }).Count) { throw 'Directorio ajeno o enlazado. Se conserva.' }
     }
+    $receipt = Join-Path $dir 'administrative.sha256'
+    $oldReceipt = if (Test-Path -LiteralPath $receipt) { [IO.File]::ReadAllText($receipt) }
+    $digest = Get-AdministrativeDigest $sha
+    $record = (Get-Sha256 ([Convert]::FromBase64String($current))) + ':' + $digest
     $old = if (Test-Path -LiteralPath $Target) { [Convert]::ToBase64String([IO.File]::ReadAllBytes($Target)) }
     $changes = @()
     if ($null -eq $old) { $changes += "crear $Target" }
@@ -392,6 +435,7 @@ function Register-Luchtar($Source, $Target, $Key) {
         $backup = "$dir.$([guid]::NewGuid()).bak"
         $changes += "renovar $Target (copia: $backup)"
     }
+    if ($oldReceipt -cne $record) { $changes += 'registrar la fuente administrativa oficial' }
     if ($raw -cne $next) { $changes += "agregar $dir al PATH de usuario" }
     if ($changes.Count -and (Read-Host "main $sha. $($changes -join ', ') [s/N]") -ne 's') {
         throw 'Registro cancelado. Repite el registro cuando quieras continuar.'
@@ -412,6 +456,23 @@ function Register-Luchtar($Source, $Target, $Key) {
                     throw 'Cambio el archivo registrado. Revisa el destino y repite el registro.'
                 }
                 [IO.File]::Replace($tmp, $Target, $backup)
+            }
+        } finally { [IO.File]::Delete($tmp) }
+    }
+    if ($oldReceipt -cne $record) {
+        if ((Get-OfficialMain $current) -cne $sha) { throw 'Cambio main. Repite el registro.' }
+        $tmp = "$dir.$([guid]::NewGuid()).tmp"
+        try {
+            [IO.File]::WriteAllText($tmp, $record, [Text.UTF8Encoding]::new($false))
+            if ($null -eq $oldReceipt) {
+                [IO.File]::Move($tmp, $receipt)
+            } else {
+                $item = Get-Item -Force -LiteralPath $receipt
+                if ($item.PSIsContainer -or $item.LinkType -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint -or
+                    [IO.File]::ReadAllText($receipt) -cne $oldReceipt) {
+                    throw 'Cambio la evidencia administrativa. Se conserva.'
+                }
+                [IO.File]::Replace($tmp, $receipt, $null)
             }
         } finally { [IO.File]::Delete($tmp) }
     }
@@ -484,7 +545,7 @@ function Start-Luchtar($Name, $Selection) {
         New-Luchtar
         $initial = 'new-approved'
     }
-    Start-Ubuntu $Name $payload $values $path $initial
+    Start-Ubuntu $Name $payload $values $path $initial $sha
     if (!(Test-Luchtar $Name)) { throw 'Revisa el usuario predeterminado y la instalacion.' }
     Open-Luchtar $Name $Selection $saved $true
 }
@@ -613,6 +674,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             exit 0
         }
         Assert-Resolution $target
+        $script:AdministrativeDigest = Read-AdministrativeDigest $target
         Start-Luchtar $Distribution (Join-Path $dir 'distribution.txt')
         exit 0
     } catch {

@@ -66,6 +66,7 @@ function Invoke-WslFixture {
 }
 
 $script:Wsl = 'Invoke-WslFixture'
+$script:AdministrativeDigest = 'a' * 64
 $script:Support = @{ Named = $true; Windows11 = $true; Network = $true; Modern = $true }
 $legacy = @{ Windows11 = $false; Network = $false; Modern = $false }
 $script:Calls = @()
@@ -154,7 +155,7 @@ other=custom
     $existing = Set-WslPolicy $file $legacy
     Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -ceq $before) 'existente en bytes intacto'
     $script:LinuxCode = 0
-    Start-Ubuntu Luchtar 'Zml4dHVyZQ==' $existing $file existing
+    Start-Ubuntu Luchtar 'Zml4dHVyZQ==' $existing $file existing ('a' * 40)
     Assert-True ($script:Calls[-1] -match 'Zml4dHVyZQ== - 8388608 - 2097152 [0-9]+ 1000$') 'limites efectivos en KiB'
     $unsupported = $compatible + "`r`nnetworkingMode=mirrored # keep"
     [IO.File]::WriteAllText($file, $unsupported, $encoding)
@@ -268,7 +269,7 @@ other=custom
     foreach ($script:Answer in 'n','s') {
         $script:LinuxCode = 76
         $reason = if ($script:Answer -eq 'n') { 'Archivo original intacto' } else { 'Comprueba la red NAT' }
-        Assert-Blocked { Start-Ubuntu Luchtar 'Zml4dHVyZQ==' $plan.Values $file existing } $reason
+        Assert-Blocked { Start-Ubuntu Luchtar 'Zml4dHVyZQ==' $plan.Values $file existing ('a' * 40) } $reason
         if ($script:Answer -eq 'n') { Assert-True ([IO.File]::ReadAllText($file) -ceq $mixed) 'rechazo NAT' }
     }
     $values = Set-WslPolicy $file $Support
@@ -313,6 +314,7 @@ other=custom
         $this.Writes++
     }
     & {
+      function Get-AdministrativeDigest($Sha) { return ('f' * 64) }
       $priorSource = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("'fixture'"))
       $official = $priorSource
       $run = @{event='push'; head_branch='main'; head_sha=('a' * 40); status='completed'; conclusion='success'
@@ -339,6 +341,12 @@ other=custom
         $resolved = & "$PSHOME/pwsh" -NoProfile -Command '(Get-Command luchtar).Path; luchtar'
         Assert-True ($LASTEXITCODE -eq 0 -and $resolved[0] -ceq $target -and $resolved[1] -ceq 'fixture') 'resolucion en sesion nueva'
         Assert-True ($script:Prompts -eq 1) 'registro idempotente sin reconfirmar'
+        Assert-True ((Read-AdministrativeDigest $target) -ceq ('f' * 64)) 'evidencia generada al registrar'
+        $receipt = Join-Path (Split-Path $target) 'administrative.sha256'
+        $record = [IO.File]::ReadAllText($receipt)
+        [IO.File]::WriteAllText($receipt, ('0' * 64) + ':' + ('f' * 64))
+        Assert-Blocked { Read-AdministrativeDigest $target } 'otro launcher'
+        [IO.File]::WriteAllText($receipt, $record)
         $choiceFile = Join-Path (Split-Path $target) 'distribution.txt'
         [IO.File]::WriteAllText($choiceFile, 'Otra Ubuntu')
         $registeredPath = $env:PATH
@@ -398,15 +406,21 @@ other=custom
                 & /bin/chmod 700 $bin
             }
             $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-            & /usr/bin/python3 -ISB -c @'
-import runpy, sys
+            function Get-OfficialFile($Sha, $File) {
+                return [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $root $File)))
+            }
+            $script:AdministrativeDigest = Get-AdministrativeDigest ('a' * 40)
+            $actual = & /usr/bin/python3 -ISB -c @'
+import hashlib, runpy, sys
 from pathlib import Path
 root = Path(sys.argv[1])
 bind = runpy.run_path(str(root / "tools/wsl.py"))["installed_source"]
 policy_path = root / "local-bridge/src/project_os_bridge/distribution.py"
 source = runpy.run_path(str(policy_path))["administrative_source"]((root / "tools/wsl.py").read_bytes(), policy_path.read_bytes())
 Path("entry").write_bytes(bind(source, "worker"))
+print(hashlib.sha256(source + b"\n").hexdigest())
 '@ $root
+            Assert-True ($actual -ceq $script:AdministrativeDigest) 'digest Windows coincide con bytes de Ubuntu'
             Assert-True ($LASTEXITCODE -eq 0 -and (Test-Luchtar Luchtar)) 'entrada actual reconocida'
             [IO.File]::Move("$dir/.local/bin/luchtar", "$dir/saved")
             Assert-True (Test-Luchtar Luchtar) 'restaurar launcher ausente como operador sin bootstrap'

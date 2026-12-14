@@ -503,7 +503,8 @@ class Preparation(unittest.TestCase):
             first, = self.command.call_args_list
             self.assertIn("--login", first.args)
             self.assertEqual(first.args[-1], "worker")
-            self.assertIn("./install.sh", first.args[-2])
+            self.assertIn('expected_revision=sha, initial_approved=approved', first.args[-2])
+            self.assertNotIn("./install.sh", first.args[-2])
             self.assertIn('["launcher"]()', first.args[-2])
             self.assertIn(SHA, first.args[-2])
             self.assertNotIn("PATH=", first.args[-2])
@@ -511,7 +512,7 @@ class Preparation(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 wsl.install("worker", self.root, SHA)
 
-    def test_bootstrap_reuses_installer_pin_gate_and_rejects_drift(self):
+    def test_bootstrap_reuses_registered_source_gate_and_rejects_drift(self):
         shell = (ROOT / "provision.sh").read_text()
         script = shell.split("-ISB -c '", 1)[1].rsplit("'", 1)[0]
         compile(script, "provision.sh", "exec")
@@ -522,25 +523,24 @@ class Preparation(unittest.TestCase):
                      "atomic_file": Mock()})
         provision = Mock()
         contents = {"main": json.dumps({"object": {"sha": SHA}}).encode(),
-                    "provision.sh": shell.encode(), "install.sh": (ROOT / "install.sh").read_bytes(),
+                    "provision.sh": shell.encode(),
                     "distribution.py": (ROOT / "local-bridge/src/project_os_bridge/distribution.py").read_bytes(),
                     "wsl.py": (ROOT / "tools/wsl.py").read_bytes()}
-        code = contents["wsl.py"]
-        oid = hashlib.sha1(b"blob " + str(len(code)).encode() + b"\0" + code).hexdigest()
-        gate["canonical_json"] = Mock(return_value={"type": "file", "sha": oid})
+        administrative = gate["administrative_source"](contents["wsl.py"], contents["distribution.py"])
+        digest = hashlib.sha256(administrative + b"\n").hexdigest()
 
         def staged(path):
             if path.endswith("distribution.py"):
                 return gate
             data = Path(path).read_bytes()
             compile(data, path, "exec")
-            self.assertIn(hashlib.sha256(data + b"\n").hexdigest(), (ROOT / "luchtar-install.ps1").read_text())
+            self.assertEqual(hashlib.sha256(data + b"\n").hexdigest(), digest)
             return {"provision": provision}
         namespace["get"] = lambda url: contents[url.split("/")[-1]]
         temporary = tempfile.TemporaryDirectory
         actual = Path.lstat
         parent = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
-        with (patch.object(wsl.sys, "argv", ["", str(ROOT / "provision.sh"), "nat", "-", "2", "-", "1", "new"]),
+        with (patch.object(wsl.sys, "argv", ["", str(ROOT / "provision.sh"), "nat", "-", "2", "-", "1", SHA + ":" + digest, "new"]),
               patch.object(Path, "lstat", lambda path: parent if path == Path("/opt") else actual(path)),
               patch.object(tempfile, "TemporaryDirectory", side_effect=lambda **_: temporary(dir=self.root)),
               patch.object(namespace["runpy"], "run_path", side_effect=staged)):
@@ -550,13 +550,14 @@ class Preparation(unittest.TestCase):
             self.assertEqual(provision.call_args.args[3], ["nat", "-", "2", "-", "1", "new"])
             with patch.object(parent, "st_uid", 1001), self.assertRaisesRegex(SystemExit, "/opt"):
                 namespace["bootstrap"]()
-            with patch.dict(contents, {"wsl.py": b"changed"}), self.assertRaisesRegex(SystemExit, "blob"):
+            with patch.dict(contents, {"wsl.py": contents["wsl.py"] + b"# changed"}), self.assertRaisesRegex(SystemExit, "fuente administrativa"):
+                namespace["bootstrap"]()
+            with patch.dict(contents, {"main": json.dumps({"object": {"sha": "b" * 40}}).encode()}), self.assertRaisesRegex(SystemExit, "cambió"):
                 namespace["bootstrap"]()
             gate["canonical_main"].return_value = "b" * 40
             with self.assertRaisesRegex(SystemExit, "cambió"):
                 namespace["bootstrap"]()
-            contents["distribution.py"] += b"# changed"
-            with self.assertRaisesRegex(SystemExit, "verificador"):
+            with patch.dict(contents, {"distribution.py": contents["distribution.py"] + b"# changed"}), self.assertRaisesRegex(SystemExit, "fuente administrativa"):
                 namespace["bootstrap"]()
             contents["provision.sh"] += b"# changed"
             with self.assertRaisesRegex(SystemExit, "entrada"):

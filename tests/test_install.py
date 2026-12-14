@@ -134,10 +134,16 @@ def canonical_json(endpoint):
 """
         helper.write_text(source.replace('if __name__ == "__main__":', mocked_api + '\nif __name__ == "__main__":'))
         entry = ROOT / "install.sh"
-        pinned = hashlib.sha256((ROOT / POLICY).read_bytes()).hexdigest()
-        self.assertIn(pinned, entry.read_text())
+        script = entry.read_text()
+        start = script.index("def official_policy(revision):")
+        end = script.index("\ntry:\n", start)
         fixture_entry = self.staging / entry.name
-        fixture_entry.write_text(entry.read_text().replace(pinned, hashlib.sha256(helper.read_bytes()).hexdigest()))
+        transport = (
+            "def official_policy(revision):\n"
+            f'    return subprocess.check_output(["/usr/bin/git", "--git-dir", {str(self.remote)!r}, '
+            f'"show", revision + ":" + {str(POLICY)!r}])\n'
+        )
+        fixture_entry.write_text(script[:start] + transport + script[end:])
         fixture_entry.chmod(0o755)
         self.git(self.staging, "init", "-q", "-b", "main")
         self.commit(self.staging, "initial")
@@ -271,7 +277,7 @@ def canonical_json(endpoint):
         self.assertEqual(shell.stdout.strip(), str(native), shell.stderr)
         self.assertNotEqual(self.install(cwd=self.kit).returncode, 0)
 
-    def test_verified_legacy_launcher_moves_once_without_overwriting_a_collision(self):
+    def test_verified_legacy_launcher_exposes_public_name_without_overwriting_a_collision(self):
         self.assertEqual(self.install().returncode, 0)
         legacy = self.launcher.with_name("project-os")
         self.launcher.rename(legacy)
@@ -284,8 +290,11 @@ def canonical_json(endpoint):
         self.launcher.unlink()
         result = subprocess.run([legacy, "--list"], env=self.env, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(legacy.exists())
-        self.assertEqual(self.launcher.read_bytes(), source)
+        self.assertEqual(legacy.read_bytes(), source)
+        self.assertTrue(self.launcher.is_symlink())
+        self.assertEqual(os.readlink(self.launcher), "project-os")
+        result = subprocess.run([self.launcher, "--list"], env=self.env, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_update_fast_forwards_only_after_exact_gate_and_preserves_launcher(self):
         self.bootstrap_ui()
@@ -773,6 +782,10 @@ service.prepare_ui(current, target)
         api = Mock(return_value={"workflow_runs": [run]})
         self.assertFalse(verify(source + b"foreign", current, official, api=api))
         self.assertTrue(verify(source, current, official, api=api))
+        code = sources["tools/wsl.py"]
+        first, rest = code.split(b"\n", 1)
+        legacy = first + b"\nPOLICY = " + repr(sources[policy["POLICY"]]).encode() + b"\n" + rest
+        self.assertTrue(verify(legacy, current, official, api=api))
         self.assertEqual([item.args for item in official.call_args_list[-2:]],
                          [("tools/wsl.py", previous), (policy["POLICY"], previous)])
 
@@ -882,6 +895,22 @@ service.prepare_ui(current, target)
         self.assertNotEqual(self.install().returncode, 0)
         self.assertTrue(self.kit.is_symlink())
         self.assertFalse(self.launcher.exists())
+
+    def test_approved_initial_is_exact_and_never_authorizes_an_update(self):
+        policy = run_path(str(self.staging / POLICY))
+        install = policy["install"]
+        rejected = Mock(side_effect=AssertionError("unexpected consent"))
+        with patch.dict(os.environ, {"HOME": str(self.home)}):
+            with self.assertRaisesRegex(policy["ProjectError"], "main cambió"):
+                install(rejected, expected_revision="f" * 40, initial_approved=True)
+            self.assertFalse(self.kit.exists())
+            rejected.assert_not_called()
+            # The normal installation has already committed its exact revision.
+            self.bootstrap_ui()
+            with self.assertRaisesRegex(policy["ProjectError"], "no autoriza"):
+                install(rejected, expected_revision=self.sha, initial_approved=True)
+            self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
+            rejected.assert_not_called()
 
     def test_source_verifier_tampering_is_rejected_before_execution(self):
         sentinel = self.home / "uncredited-verifier"

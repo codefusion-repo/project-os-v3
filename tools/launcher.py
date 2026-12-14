@@ -60,6 +60,10 @@ def main():
         return source
 
     launcher = Path(__file__)
+    if launcher == home / ".local/bin/luchtar" and launcher.is_symlink():
+        if os.readlink(launcher) != "project-os":
+            raise ValueError()
+        launcher = launcher.with_name("project-os")
     info = launcher.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o700:
         raise ValueError()
@@ -109,7 +113,7 @@ def main():
             or os.path.lexists(pending)
             or selector.resolve(strict=True) != selector or selector.read_bytes() != blob("tools/select.py")):
         raise ValueError()
-    policy["relocate_launcher"](kit, launcher, revision)
+    policy["publish_public_launcher"](kit, launcher, revision)
     ui = policy["load_blob"](kit, revision, policy["UI"])
     python = ui.environment(kit, revision)
     os.execv(python, [str(python), "-I", "-B", str(selector), *args])

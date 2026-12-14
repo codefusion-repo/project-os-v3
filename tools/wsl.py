@@ -521,25 +521,18 @@ def checked_launcher(policy, *, repair=False):
 
 def install(name, source, sha, *, approved=False):
     require(re.fullmatch("[0-9a-f]{40}", sha), "SHA inválido.")
-    # The root-private source was already verified against the official entry,
-    # its pinned policy and integrated CI. Reuse its user-side installer and
-    # carry the Windows consent only for the exact initial publication.
-    entry = "./install.sh"
-    if approved:
-        code = """
+    # The protected stage contains the canonical policy verified by provision.sh.
+    code = """
 import runpy, sys
 from pathlib import Path
 source = Path(sys.argv.pop(1))
 sha = sys.argv.pop(1)
+approved = sys.argv.pop(1) == "1"
 gate = runpy.run_path(str(source / "local-bridge/src/project_os_bridge/distribution.py"))
-def confirm(title, lines):
-    if title == "Instalar Luchtar" and lines == ["Revisión " + sha, "Destino " + str(gate["managed_path"]())]:
-        print(title, *lines, sep=chr(10))
-        return True
-    return gate["terminal_consent"](title, lines)
-raise SystemExit(0 if gate["main"](source=source, confirm=confirm) else 1)
+raise SystemExit(0 if gate["main"](source=source, expected_revision=sha, initial_approved=approved) else 1)
 """
-        entry = f"/usr/bin/python3 -I -B -c {shlex.quote(code)} {shlex.quote(str(source))} {sha}"
+    entry = (f"/usr/bin/python3 -I -B -c {shlex.quote(code)} {shlex.quote(str(source))} "
+             f"{sha} {int(approved)}")
     # Never drive product maintenance just to finish system preparation.
     require(as_operator(name, f"""
 kit="$HOME/.local/share/luchtar"
