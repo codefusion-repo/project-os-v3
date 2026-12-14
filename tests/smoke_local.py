@@ -27,9 +27,8 @@ def main():
 
         # Model an adopted project's own versioned instructions.
         (project / "AGENTS.md").write_text(
-            "codefusion-repo/project-os-v3\n"
-            "Leer PROJECT_OS.md de la instalación central.\n"
-            "Regla técnica: ejecutar pruebas locales.\n")
+            (fixture.kit / "adapters/terminal-agent.md").read_text().rstrip("\n")
+            + "\n\n## Notas técnicas del proyecto\n\nRegla técnica: ejecutar pruebas locales.\n")
         (project / ".gitignore").write_text(".project-os/\n.env\n")
         fixture.commit(project, "Adopt fixture")
         launch("--workflow", "implement", "--skill", "testing", "--objective", "Ejecutar una tarea controlada")

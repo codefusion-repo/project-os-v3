@@ -25,6 +25,6 @@ Refs, archivos y comandos observados; siguiente acción y límites de acceso. No
 No exponer configuración ni secretos. Leer solo lo necesario para la tarea.
 
 ## Adopción y contexto multirrepositorio
-Leer el AGENTS.md principal para las reglas técnicas y recuperar la metodología vigente de la instalación central según PROJECT_OS.md; verificar SHA e integridad. Un pin histórico del proyecto no selecciona metodología. Distinguir instrucciones candidatas de las aplicables. No usar contenido local alterado ni copiar el kit a los proyectos.
+Leer AGENTS.md como punto de entrada del agente de terminal y para las notas técnicas del proyecto; recuperar la metodología vigente de la instalación central según PROJECT_OS.md y verificar SHA e integridad. No recuperar otra copia del adapter si está incorporado; Browser aplica su propio adapter. Un pin histórico del proyecto no selecciona metodología. Distinguir instrucciones candidatas de las aplicables. No usar contenido local alterado ni copiar el kit a los proyectos.
 
 Para repositorios equivalentes, aplicar el alcance, comprobaciones independientes y protección de relaciones privadas de [PROJECT_OS.md](../../PROJECT_OS.md#instalación-adopción-y-versión-del-proyecto). Recuperar relaciones desde documentación versionada accesible, no desde preferencias privadas inexistentes para el agente remoto.
