@@ -21,6 +21,7 @@ function Assert-Blocked([scriptblock]$Action, $Reason) {
 }
 function Get-CimInstance { return $script:Machine }
 function Read-Host($Prompt) {
+    $script:Prompts++
     if ($Prompt -like 'Nombre de Ubuntu*') { return $script:Choice }
     return $script:Answer
 }
@@ -38,7 +39,6 @@ function Invoke-WslFixture {
             if (!$script:Enabled) { $global:LASTEXITCODE = 1; return }
             return 'WSL 2.6.1.0'
         }
-        '--status' { return 'WSL2' }
         '--help' { $global:LASTEXITCODE = -1; return '--install --name' }
         '--list --running --quiet' { return $script:Active }
         '--list --all --quiet' { return $script:Names }
@@ -294,7 +294,7 @@ other=custom
             Assert-True ($MaximumRedirection -eq 0) 'sin redireccion'
             if ($Uri.EndsWith('/git/ref/heads/main')) { return @{object=@{sha=('b' * 40)}} }
             Assert-True ($Uri.EndsWith('luchtar-install.ps1?ref=' + ('b' * 40))) 'SHA exacto'
-            return @{content=[Convert]::ToBase64String($bytes)}
+            return @{type='file'; encoding='base64'; content=[Convert]::ToBase64String($bytes)}
         }
         Assert-True ((Get-OfficialMain) -ceq ('b' * 40)) 'entrada oficial'
         $bytes[0] = 0
@@ -312,7 +312,23 @@ other=custom
         $this.Raw = $args[1]
         $this.Writes++
     }
-    try {
+    & {
+      $priorSource = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("'fixture'"))
+      $official = $priorSource
+      $run = @{event='push'; head_branch='main'; head_sha=('a' * 40); status='completed'; conclusion='success'
+               head_repository=@{full_name='codefusion-repo/project-os-v3'}}
+      function Invoke-RestMethod($Uri, $MaximumRedirection) {
+          if ($Uri -eq "$script:Repo/git/ref/heads/main") { return @{object=@{sha=('b' * 40)}} }
+          if ($Uri -like "$script:Repo/actions/workflows/*") {
+              Assert-True ($Uri.EndsWith("event=push&branch=main&status=success&per_page=100&page=1")) 'consulta de pushes integrados'
+              return @{workflow_runs=@($run)}
+          }
+          $value = if ($Uri.EndsWith("?ref=" + $run.head_sha)) { $priorSource } else { $official }
+          return @{type='file'; encoding='base64'; content=$value}
+      }
+      $script:Answer = 's'
+      $script:Prompts = 0
+      try {
         function luchtar { throw 'ajeno' }
         Assert-Blocked { Register-Luchtar $source $target $key } 'Conflicto'
         Remove-Item Function:luchtar
@@ -322,13 +338,42 @@ other=custom
         Assert-True ($key.Writes -eq 1 -and $key.Raw -ceq ('%USERPROFILE%\Tools;' + (Split-Path $target))) 'PATH original y registro unico'
         $resolved = & "$PSHOME/pwsh" -NoProfile -Command '(Get-Command luchtar).Path; luchtar'
         Assert-True ($LASTEXITCODE -eq 0 -and $resolved[0] -ceq $target -and $resolved[1] -ceq 'fixture') 'resolucion en sesion nueva'
+        Assert-True ($script:Prompts -eq 1) 'registro idempotente sin reconfirmar'
+        $choiceFile = Join-Path (Split-Path $target) 'distribution.txt'
+        [IO.File]::WriteAllText($choiceFile, 'Otra Ubuntu')
+        $registeredPath = $env:PATH
+        [IO.File]::WriteAllText($source, "'updated'")
+        Assert-Blocked { Register-Luchtar $source $target $key } 'main oficial'
+        $official = [Convert]::ToBase64String([IO.File]::ReadAllBytes($source))
+        $run.event = 'pull_request'
+        Assert-Blocked { Register-Luchtar $source $target $key } 'archivo existente'
+        $run.event = 'push'
+        $run.head_repository.full_name = 'foreign/repo'
+        Assert-Blocked { Register-Luchtar $source $target $key } 'archivo existente'
+        $run.head_repository.full_name = 'codefusion-repo/project-os-v3'
+        $script:Answer = 'n'
+        Assert-Blocked { Register-Luchtar $source $target $key } 'cancelado'
+        Assert-True ([IO.File]::ReadAllText($target) -ceq "'fixture'") 'conservar anterior'
+        $script:Answer = 's'
+        Register-Luchtar $source $target $key
+        Register-Luchtar $source $target $key
+        $backup = [IO.Directory]::GetFiles($dir, 'private path.*.bak')
+        Assert-True ($backup.Count -eq 1 -and [IO.File]::ReadAllText($backup[0]) -ceq "'fixture'" -and
+            [IO.File]::ReadAllText($target) -ceq "'updated'" -and $key.Writes -eq 1 -and
+            $env:PATH -ceq $registeredPath -and [IO.File]::ReadAllText($choiceFile) -ceq 'Otra Ubuntu' -and
+            $script:Prompts -eq 3) 'renovar una vez conservando PATH, copia y seleccion'
+        [IO.File]::Delete($target)
+        $null = New-Item -ItemType SymbolicLink -Path $target -Target $source
+        Assert-Blocked { Register-Luchtar $source $target $key } 'enlazado|Conflicto'
+        [IO.File]::Delete($target)
         [IO.File]::WriteAllText($target, 'foreign')
         Assert-Blocked { Register-Luchtar $source $target $key } 'archivo existente'
         Assert-True ([IO.File]::ReadAllText($target) -ceq 'foreign') 'archivo ajeno'
         Set-Alias luchtar Get-Date
         Assert-Blocked { Assert-Resolution $target } 'Conflicto'
         Remove-Item Alias:luchtar
-    } finally { $env:PATH = $oldPath }
+      } finally { $env:PATH = $oldPath }
+    }
 
     # Execute the actual readiness probe against a temporary home and OS metadata.
     & {
@@ -352,11 +397,25 @@ other=custom
                 & /bin/touch $bin
                 & /bin/chmod 700 $bin
             }
-            Assert-True (Test-Luchtar Luchtar) 'instalacion disponible'
+            $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+            & /usr/bin/python3 -ISB -c @'
+import runpy, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+bind = runpy.run_path(str(root / "tools/wsl.py"))["installed_source"]
+policy_path = root / "local-bridge/src/project_os_bridge/distribution.py"
+source = runpy.run_path(str(policy_path))["administrative_source"]((root / "tools/wsl.py").read_bytes(), policy_path.read_bytes())
+Path("entry").write_bytes(bind(source, "worker"))
+'@ $root
+            Assert-True ($LASTEXITCODE -eq 0 -and (Test-Luchtar Luchtar)) 'entrada actual reconocida'
+            [IO.File]::Move("$dir/.local/bin/project-os", "$dir/saved")
+            Assert-True (Test-Luchtar Luchtar) 'restaurar launcher ausente como operador sin bootstrap'
             & /bin/touch "$repoDir/project-os-ui-pending"
+            Assert-True (!(Test-Luchtar Luchtar)) 'alta interrumpida antes de publicar'
+            [IO.File]::Move("$dir/saved", "$dir/.local/bin/project-os")
             Assert-True (Test-Luchtar Luchtar) 'journal con launcher se resuelve sin bootstrap'
-            [IO.File]::Delete("$dir/.local/bin/project-os")
-            Assert-True (!(Test-Luchtar Luchtar)) 'alta incompleta sin launcher requiere instalador'
+            [IO.File]::WriteAllText("$dir/entry", 'foreign')
+            Assert-True (!(Test-Luchtar Luchtar)) 'entrada ajena no se despacha'
         } finally {
             Pop-Location
             $env:HOME = $oldHome
@@ -367,7 +426,7 @@ other=custom
     # Exercise the actual coordinator without replacing the later session fixtures.
     & {
         function Get-OfficialMain { $script:Downloads++; return ('a' * 40) }
-        function Invoke-RestMethod { return @{content='Zml4dHVyZQ=='} }
+        function Invoke-RestMethod { return @{type='file'; encoding='base64'; content='Zml4dHVyZQ=='} }
         function Open-Luchtar($Name, $Selection, $Saved, $Prepared) {
             $script:Prepared += $Prepared
             $script:Opened += $Name
@@ -399,7 +458,9 @@ other=custom
         Assert-True ($script:Calls[-1] -match '^--install' -and $script:Names -eq 'Otra Ubuntu') 'fallo real de alta'
         $script:InstallCode = 0
         Start-Luchtar '' $selection
+        $before = $script:Prompts
         Start-Luchtar '' $selection
+        Assert-True ($script:Prompts -eq $before) 'apertura directa sin volver a consentir'
         Assert-True ('--help' -notin $script:Calls -and @($script:Calls -match '^--install').Count -eq 2) 'un fallo y una alta sin ayuda'
         Assert-True (@($script:Calls -match '^--terminate Luchtar$').Count -eq 1) 'reinicio local'
         $root = @($script:Calls -match '^--distribution Luchtar --user root')
@@ -419,10 +480,17 @@ other=custom
         Start-Luchtar 'Otra Ubuntu' $selection
         Start-Luchtar '' $selection
         Assert-True (($script:Opened -join ',') -ceq 'Luchtar,Luchtar,Otra Ubuntu,Otra Ubuntu') 'destino seleccionado y recordado'
+        [IO.File]::Delete($file)
         $Reparar = $true
         $before = $script:Downloads
         Start-Luchtar '' $selection
-        Assert-True ($script:Downloads -eq $before -and $script:Opened.Count -eq 5) 'reparar sin preparar root'
+        Assert-True (!(Test-Path -LiteralPath $file) -and $script:Downloads -eq $before -and $script:Opened.Count -eq 5) 'reparar sin preparar root'
+        $script:Probe = 1
+        $script:Active = 'Otra'
+        $before = $script:Prompts
+        Assert-Blocked { Start-Luchtar '' $selection } 'Configuracion global pendiente'
+        Assert-True ($script:Prompts -eq $before + 1) 'solo consentimiento global antes de la pausa'
+        $script:Active = ''
         $script:Names = 'Luchtar'
         Assert-Blocked { Start-Luchtar '' $selection } 'nombre'
         Assert-True (!($script:Calls -match 'shutdown|unregister|--terminate Otra')) 'coexistencia'
@@ -436,8 +504,16 @@ other=custom
 set -eu
 cd "${0%/*}"
 echo "$*" >> calls
+case "$1" in
+    --version) echo "WSL 2.6.1.0"; exit ;;
+    --list) if [[ $2 == --verbose ]]; then echo "Otra Ubuntu Running 2"; else echo "Otra Ubuntu"; fi; exit ;;
+esac
 [[ $1 == --distribution && $2 == "Otra Ubuntu" ]] || exit 95
+if [[ $5 == --exec && $6 == /bin/sh ]]; then exit 0; fi
+if [[ $5 == --exec && $6 == /usr/bin/id ]]; then echo 1000; exit; fi
+if [[ $3 == --user && $4 == root && -f broken-session ]]; then mv broken-session prepared; exit; fi
 if [[ ${!#} == session ]]; then
+    [[ ! -f broken-session ]] || exit 1
     [[ $# == 7 && $5 == --exec ]] || exit 94
     echo "$$" > active
     printf .
@@ -509,6 +585,28 @@ exit "$code"
     [IO.File]::WriteAllText("$dir/codes", "42`n")
     Assert-Blocked { Open-Luchtar 'Otra Ubuntu' } 'perdio la sesion'
     Assert-True ([IO.File]::ReadAllLines("$dir/apt").Count -eq 7) 'sin elevacion ante perdida de sesion o propuesta ajena'
+    # Positive probe, failed login before any menu, explicit repair, then no-op.
+    & {
+        function Get-OfficialMain { return ('b' * 40) }
+        function Get-OfficialFile { return 'Zml4dHVyZQ==' }
+        [IO.File]::WriteAllText("$dir/broken-session", 'fixture')
+        [IO.File]::WriteAllText("$dir/codes", "0`n0`n")
+        [IO.File]::WriteAllText($file, "[wsl2]`n")
+        $Reparar = $false
+        Assert-Blocked { Start-Luchtar '' $savedFile } 'Reparar'
+        $Reparar = $true
+        $script:Answer = 'n'
+        Assert-Blocked { Start-Luchtar '' $savedFile } 'cancelada'
+        Assert-True ([IO.File]::Exists("$dir/broken-session")) 'sin preparar al rechazar'
+        $script:Answer = 's'
+        Start-Luchtar '' $savedFile
+        $Reparar = $false
+        $before = $script:Prompts
+        Start-Luchtar '' $savedFile
+        $calls = [IO.File]::ReadAllLines("$dir/calls")
+        Assert-True ($script:Prompts -eq $before -and @($calls -match '^--distribution Otra Ubuntu --user root').Count -eq 1 -and
+            ([IO.File]::ReadAllLines("$dir/menus")[-2..-1] -join ',') -ceq 'repair,home') 'recuperacion y apertura sana'
+    }
 } finally {
     [IO.Directory]::Delete($dir, $true)
 }

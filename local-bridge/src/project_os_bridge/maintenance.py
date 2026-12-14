@@ -28,7 +28,6 @@ FLAG = "allow-remote-maintenance"
 FLAGS = ("allow-browser",)
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 PATH = re.compile(r"/[A-Za-z0-9_./-]+")
-RECEIPT = ".project-os-bridge-install.json"
 UNIT = "project-os-bridge-maintenance.service"
 # Journal message IDs from systemd's sd-messages.h.
 UNIT_STARTED = "39f53479d3a045ac8e11786248231fbf"
@@ -81,6 +80,7 @@ else:
 
 REPO, ORIGIN = distribution.REPO, distribution.ORIGIN
 SHA, DIGEST = distribution.SHA, distribution.DIGEST
+RECEIPT, unique = distribution.RECEIPT, distribution.unique
 
 
 class CommandFailure(RuntimeError):
@@ -219,15 +219,6 @@ def revoke_browser(root):
     sync_dir(state)
 
 
-def unique(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate field")
-        result[key] = value
-    return result
-
-
 def read_json(path, limit=16384):
     return json.loads(private_bytes(path, limit), object_pairs_hook=unique)
 
@@ -258,12 +249,7 @@ def save(path, data):
 
 
 def receipt(venv):
-    data = read_json(venv / RECEIPT, 1024)
-    if (not isinstance(data, dict) or set(data) != {"sha", "wheel_sha256"}
-            or not isinstance(data["sha"], str) or not SHA.fullmatch(data["sha"])
-            or not isinstance(data["wheel_sha256"], str) or not DIGEST.fullmatch(data["wheel_sha256"])):
-        raise ValueError("Invalid receipt")
-    return data
+    return distribution.parse_receipt(private_bytes(venv / RECEIPT, 1024))
 
 
 def request_id(key):
@@ -1059,7 +1045,7 @@ class Maintenance:
         return head, branch
 
     def verify_launcher(self, head, alternate=None):
-        launcher = Path.home() / ".local/bin/project-os"
+        launcher = distribution.launcher_path()
         if launcher.resolve(strict=True) != launcher or launcher.lstat().st_mode & 0o7777 != 0o700:
             raise RuntimeError("Launcher publication incomplete")
         for parent in launcher.parents:
@@ -1098,9 +1084,6 @@ class Maintenance:
             raise PermissionError("Unverified coordinator source")
         command("/usr/bin/python3", "-I", "-B", str(script), action, head, "--root", str(self.root),
                 "--bound-python", str(self.python), *args, timeout=1800, coordinator=True)
-
-    def rollback_tx(self):
-        return read_json(self.venv.parent / ".venv-install.rollback/transaction.json")
 
     def idle_jobs(self, *, check_schema=False):
         # Early read-only check to avoid a predictable service outage. The
@@ -1145,41 +1128,37 @@ class Maintenance:
             if set(profile) != {"tunnel", "tunnel_id"}:
                 raise ValueError("Unexpected service configuration")
         target = req["target_sha"]
-        if req["action"] == "update":
+        update = req["action"] == "update"
+        if update:
             approved_main(req)
             with diagnostic_step("git_fetch"):
                 git(self.kit, "fetch", "--no-tags", "--no-recurse-submodules", ORIGIN, "refs/heads/main")
                 if git(self.kit, "rev-parse", "FETCH_HEAD") != target:
                     raise ValueError("Main moved")
-            with diagnostic_step("git_ancestry"):
-                from runpy import run_path
-                coordinator = run_path(str(self.kit / "local-bridge/scripts/upgrade.py"))
-                coordinator["require_production_revision"](self.kit, target)
+        with diagnostic_step("git_ancestry" if update else "rollback_identity"):
+            from runpy import run_path
+            coordinator = run_path(str(self.kit / "local-bridge/scripts/upgrade.py"))
+            if update:
                 git(self.kit, "merge-base", "--is-ancestor", head, target)
                 if head != req["expected_sha"]:
                     git(self.kit, "merge-base", "--is-ancestor", req["expected_sha"], target)
-                self.verify_launcher(head)
-            with diagnostic_step("checkout"):
-                self.prepare_ui(head, target)
-
-        else:
-            # Do not fetch or choose an arbitrary historical revision. The
-            # existing transaction identifies the only eligible predecessor.
-            with diagnostic_step("rollback_identity"):
-                tx = self.rollback_tx()
-                if (head != req["expected_sha"] or tx["sha"] != head or tx["phase"] != "installed"
-                        or tx["root"] != str(self.root) or tx["wheel"] != record["previous"]["wheel_sha256"]
+            else:
+                # Avoid a predictable outage. Restore rechecks physical identity
+                # under the coordinator locks before moving either environment.
+                backup = self.venv.parent / coordinator["BACKUP"]
+                tx = coordinator["validate_completed"](self.venv, backup, head, self.python, self.root)
+                if (head != req["expected_sha"] or tx["phase"] != "installed"
+                        or tx["wheel"] != record["previous"]["wheel_sha256"]
                         or tx["prior"]["reviewed"] != {"sha": target, "wheel_sha256": req["wheel_sha256"]}):
                     raise ValueError("Rollback identity mismatch")
                 # A rollback that removes the remote maintenance API needs local
                 # recovery instead; don't strand the operator without status.
                 git(self.kit, "cat-file", "-e", target + ":local-bridge/src/project_os_bridge/maintenance.py")
-                # Exact clean reviewed checkout, same coordinator as the
-                # stopped-unit restore. Reject incompatibility before quiescing.
-                self.verify_launcher(head)
-                from runpy import run_path
-                guard = run_path(str(self.kit / "local-bridge/scripts/upgrade.py"))
-                guard["require_production_revision"](self.kit, target)
+            coordinator["require_production_revision"](self.kit, target)
+            self.verify_launcher(head)
+        if update:
+            with diagnostic_step("checkout"):
+                self.prepare_ui(head, target)
         with diagnostic_step("opt_ins"):
             flags = [name for name in FLAGS if os.path.lexists(self.state / name)]
             for name in flags:
@@ -1338,7 +1317,7 @@ class Maintenance:
             integrated_head = integrated[0]
             alternate = target if integrated_head == target else None
             if not self.verify_launcher(bound, alternate):
-                launcher = Path.home() / ".local/bin/project-os"
+                launcher = distribution.launcher_path()
                 distribution_ui.publish(self.kit, bound, launcher, alternate)
             if bound != head:
                 if head != target or bound not in git(self.kit, "rev-list", "--first-parent", target).splitlines():

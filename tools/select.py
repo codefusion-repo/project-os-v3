@@ -100,6 +100,9 @@ def load_tool(name, *, relative=None):
             raise ValueError('La fuente operativa no coincide con la revisión instalada.')
     module = ModuleType(name)
     module.__file__ = str(path)
+    if name == "provider_setup":
+        # Keep the verified policy for the session, as distribution.load_blob does.
+        module.policy = load_tool("distribution", relative="local-bridge/src/project_os_bridge/distribution.py")
     exec(compile(source, str(path), 'exec'), module.__dict__)
     return module
 SOURCE_VERSION = None
@@ -1077,7 +1080,7 @@ def main(argv=None):
             if len(argv) == 3 and argv[1] == "--verify":
                 return provider.integration_verify(ROOT, argv[2])
             if argv[1:]:
-                print("Uso: project-os integrations [--verify PROVEEDOR]", file=sys.stderr)
+                print(f"Uso: {provider.LAUNCHER_NAME} integrations [--verify PROVEEDOR]", file=sys.stderr)
                 return 2
             print(json.dumps(provider.integration_inventory(ROOT), ensure_ascii=False))
             return 0
@@ -1090,10 +1093,16 @@ def main(argv=None):
             print("NETLIFY_IDENTITY_VERIFIED" if result == 0 else "NETLIFY_ACCESS_UNCONFIRMED")
             return result
         if not argv[1:]:
-            print("Uso: project-os netlify --verify | <comando nativo>", file=sys.stderr)
+            print(f"Uso: {provider.LAUNCHER_NAME} netlify --verify | <comando nativo>", file=sys.stderr)
             return 2
         return provider.netlify_command(argv[1:])
-    parser = Parser(prog='project-os', description='Genera prompts Markdown sin ejecutar operaciones.')
+    prog = 'project-os'
+    if ROOT == project_local.managed_path() and ('-h' in argv or '--help' in argv):
+        try:
+            prog = project_local.distribution_gate('launcher_path').name
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise SystemExit('Revisa el comando y la instalación gestionada.') from None
+    parser = Parser(prog=prog, description='Genera prompts Markdown sin ejecutar operaciones.')
     parser.add_argument('--list', action='store_true', help='listar operaciones y skills')
     parser.add_argument('--project', help='raíz local del proyecto o workspace')
     parser.add_argument('--adopt', action='store_true', help='preparar encargo de adaptación')
@@ -1112,10 +1121,10 @@ def main(argv=None):
     parser.add_argument('--output-dir', help='carpeta de salida explícita')
     parser.add_argument('--prototype', action='store_true', help='implement + rapid-prototype')
     parser.add_argument('--providers', choices=('terminal', 'chatgpt', 'both'), help='guía de configuración y comprobación de proveedores con consentimiento')
-    parser.epilog = ('Inventario: project-os integrations. '
-                     'Infisical: project-os infisical --verify machine|user. '
-                     'Cloudflare: project-os cloudflare --verify. Recuperación: project-os bridge-local status. '
-                     'Netlify mediante Infisical: project-os netlify --verify | <comando nativo>.')
+    parser.epilog = (f'Inventario: {prog} integrations. '
+                     f'Infisical: {prog} infisical --verify machine|user. '
+                     f'Cloudflare: {prog} cloudflare --verify. Recuperación: {prog} bridge-local status. '
+                     f'Netlify mediante Infisical: {prog} netlify --verify | <comando nativo>.')
     args = parser.parse_args(argv)
     try:
         if args.providers:

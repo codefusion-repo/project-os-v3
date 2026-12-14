@@ -2035,7 +2035,7 @@ class ContextualBridgeMenu(unittest.TestCase):
         initial = self.state(browser_connection="2026-12-09T12:00:00+00:00")
         later = self.state(browser_connection=None)
         with (patch.object(tui.os.path, "lexists", return_value=True),
-              patch.object(setup, "bridge_observer", return_value=(Path("/fixture/python"), "a" * 40)),
+              patch.object(setup, "bridge_observer", return_value=(Path("/fixture/python"), {"sha": "a" * 40})),
               patch.object(setup, "bridge_query", side_effect=[initial, later]),
               patch.object(admin, "python", side_effect=[None, Path("/fixture/python")])):
             admin.bridge()
@@ -2385,7 +2385,6 @@ class IntegrationDiscovery(unittest.TestCase):
         self.assertEqual([method["configuration"] for method in methods], ["configured", "unknown"])
         self.assertEqual([method["state"] for method in methods], ["not_assessed", "not_assessed"])
         serialized = json.dumps(result)
-        self.assertNotIn("project-os-v3 ", serialized)
         for private in ("fixture-id", "fixture-secret", "eu.infisical.com",
                         "fixture-resource-id", "fixture-user", "/fixture/private/location"):
             self.assertNotIn(private, serialized)

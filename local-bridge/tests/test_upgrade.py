@@ -7,6 +7,7 @@ import sys
 import signal
 import time
 from pathlib import Path
+from runpy import run_path
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -310,7 +311,7 @@ class UpgradeTests(unittest.TestCase):
         for relative in ("tools/launcher.py", "tools/project_local.py", "tools/requirements-ui.lock",
                          "local-bridge/scripts/upgrade.py",
                          *(f"local-bridge/src/project_os_bridge/{name}.py"
-                           for name in ("core", "private_paths", "maintenance_guard", "distribution", "distribution_ui"))):
+                           for name in ("core", "private_paths", "maintenance_guard", "distribution", "distribution_ui", "maintenance"))):
             dest = self.kit / relative
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / relative, dest)
@@ -398,8 +399,9 @@ class UpgradeTests(unittest.TestCase):
              patch.object(upgrade, "lock", side_effect=local_lock), \
              patch.object(upgrade, "approved_direct_install"), \
              patch.object(upgrade, "build_runner", return_value=build):
+            installed = m.Maintenance(root, self.kit)
             if publication_cut:
-                self.publication_cut_recovery(cli, git, root, launcher, old_launcher[2])
+                self.publication_cut_recovery(cli, git, installed, launcher, old_launcher[2])
                 self.assertFalse(loaded)
                 return
             if failed:
@@ -421,6 +423,8 @@ class UpgradeTests(unittest.TestCase):
             cli("release")
             self.assertEqual(git("rev-parse", upgrade.INSTALL_REF), self.sha)
             self.assertEqual(git("rev-parse", upgrade.INTEGRATED_REF), self.sha)
+            if not rollback_cut:
+                self.rollback_preflight(m.Maintenance(root, self.kit), launcher)
             cli("fence")
             before_restore = rollback_cut == "before_restore"
             intact = before_restore or rollback_cut == "before_archive"
@@ -444,6 +448,13 @@ class UpgradeTests(unittest.TestCase):
                                                (self.old_sha, self.old_wheel))
             self.assertEqual(upgrade.identity(self.venv)["receipt"]["sha"], installed_sha)
             self.assertEqual(git("rev-parse", "HEAD"), self.sha)
+            if not intact:
+                self.assertTrue(installed.verify_launcher(self.sha))
+                if rollback_cut:
+                    with self.assertRaisesRegex(PermissionError, "Unverified installed revision"):
+                        installed.bound_checkout(m.receipt(self.venv))
+                else:
+                    self.assertEqual(installed.bound_checkout(m.receipt(self.venv)), (self.sha, "main"))
             service = m.Maintenance(root, self.kit)
             ident = "b" * 64
             record = {"request": m.request("rollback", self.sha, self.old_sha, self.old_wheel, None, ident),
@@ -526,6 +537,7 @@ class UpgradeTests(unittest.TestCase):
                 self.assertEqual(builds, [self.sha])
                 self.assertFalse(loaded)
                 return
+            self.assertEqual(installed.bound_checkout(m.receipt(self.venv)), (self.sha, "main"))
             saved_candidate = upgrade.identity(self.backup / "candidate")
             cli("fence")
             cli("upgrade", *args)
@@ -538,8 +550,39 @@ class UpgradeTests(unittest.TestCase):
                              old_launcher)
             self.assertFalse(loaded)
 
-    def publication_cut_recovery(self, cli, git, root, launcher, old_launcher):
-        service = m.Maintenance(root, self.kit)
+    def rollback_preflight(self, service, launcher):
+        m.save(service.root / "service/runtime.json", {"tunnel": "fixture", "tunnel_id": "fixture"})
+        for name in (m.FLAG, *m.FLAGS):
+            (service.state / name).touch(mode=0o600)
+
+        def blocked(key):
+            with (patch.object(service, "launch"), patch.object(service, "require_dispatch_slot"),
+                  patch.object(service, "lifecycle") as lifecycle, patch.object(service, "coordinator") as coordinator):
+                request = service.submit("rollback", self.sha, self.old_sha, self.old_wheel, None, key,
+                                         authorize=lambda: None)
+                self.assertFalse(service.run(request["id"]))
+            lifecycle.assert_called_once_with("status")
+            coordinator.assert_not_called()
+            status = service.status(key)
+            self.assertEqual((status["state"], status["stage"], status["diagnostic"]["step"]),
+                             ("BLOCKED", "preflight", "rollback_identity"))
+            self.assertTrue(service.enabled())
+
+        receipt = self.backup / "previous" / upgrade.RECEIPT
+        original = receipt.read_bytes()
+        receipt.write_bytes(b'{"sha":"duplicate",' + original[1:])
+        blocked("invalid-backup")
+        receipt.write_bytes(original)
+        saved = launcher.rename(launcher.with_name("fixture-saved"))
+        blocked("missing-launcher")
+        saved.rename(launcher)
+        with patch.object(service, "lifecycle"):
+            self.assertEqual(service.preflight(service.current()), (self.sha, "main", list(m.FLAGS)))
+        for name in (m.FLAG, *m.FLAGS):
+            (service.state / name).unlink()
+
+    def publication_cut_recovery(self, cli, git, service, launcher, old_launcher):
+        root = service.root
         ident = "d" * 64
         previous = upgrade.identity(self.venv)
         record = {"request": m.request("update", self.old_sha, self.sha, self.wheel, 1, ident),

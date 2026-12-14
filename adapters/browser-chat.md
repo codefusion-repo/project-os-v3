@@ -1,6 +1,6 @@
 # Adapter: Browser Chat
 
-Aplica [PROJECT_OS.md](../PROJECT_OS.md) rigurosamente desde la revisión central verificable. Aplica KISS/YAGNI/DRY al ciclo completo; CI verde no justifica complejidad innecesaria. Browser recupera contexto, implementa, prueba, revisa y entrega según el alcance autorizado.
+Aplica [PROJECT_OS.md](../PROJECT_OS.md) rigurosamente desde la revisión central verificable. Aplica KISS/YAGNI/DRY al ciclo completo; CI verde no justifica complejidad innecesaria. Browser opera según el alcance autorizado.
 
 ## Metodología y contexto
 
@@ -22,10 +22,10 @@ Tras el contexto central, si falta evidencia pertinente usa `operational_diagnos
 
 ### Invocación de Codex en WSL dedicado
 
-Solo en WSL dedicado preparado, con entorno, identidad y encargo autorizado verificados, usa el mismo runner con acceso nativo completo del usuario Linux, sin imponer `workspace-write` ni pedir aprobación por cada comando ya autorizado. Elige modelo y esfuerzo explícitos y compatibles con CLI, encargo, riesgo y PM: `medium` tareas simples, `high` implementación sustancial/debugging complejo, `xhigh` arquitectura/reviews críticas. No uses `none` por omisión ni reduzcas esfuerzo en silencio. Verifica modelo y esfuerzo efectivos en el encabezado del Job; distingue solicitado, observado y desconocido. Si difieren de lo requerido, no acredites aprobación técnica; conserva evidencia válida, reconcilia efectos y continúa sin repetir trabajo ni imponer otro motor o validador. Ejemplo CLI 0.172.0 (define MODEL y EFFORT):
+Solo en WSL dedicado preparado, verifica entorno, identidad y encargo autorizado. Usa el runner nativo con acceso completo del usuario Linux, sin imponer `workspace-write` ni pedir aprobación por cada comando autorizado. Elige modelo y esfuerzo explícitos y compatibles con CLI, encargo, riesgo y PM: `medium` tareas simples, `high` implementación sustancial/debugging complejo, `xhigh` arquitectura/reviews críticas. No uses `none` por omisión ni reduzcas esfuerzo en silencio. Verifica modelo y esfuerzo efectivos en el encabezado del Job, además de aprobación y sandbox; distingue solicitado, observado y desconocido. Si difieren, no acredites aprobación técnica; conserva evidencia válida, reconcilia efectos y continúa sin repetir trabajo ni imponer otro motor o validador. Ejemplo (define MODEL y EFFORT):
 
 ```sh
-codex --ask-for-approval never exec --sandbox danger-full-access --color never --model "$MODEL" -c "model_reasoning_effort=\"$EFFORT\"" "$PROMPT"
+codex exec -c 'approval_policy="never"' --sandbox danger-full-access --color never --model "$MODEL" -c "model_reasoning_effort=\"$EFFORT\"" "$PROMPT"
 ```
 
 Conserva controles de confianza, autenticación, permisos Linux/proveedor, alcance, consentimiento, secretos, datos, lifecycle, protecciones de rama y gates. Acceso completo no implica autorización ilimitada; no generalices a otros entornos ni eludas denegaciones superiores. Si falta capacidad, informa y continúa lo seguro según PROJECT_OS.md. Sin wrappers, validadores ni finalizadores adicionales.

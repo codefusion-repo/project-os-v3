@@ -15,15 +15,21 @@ import stat
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 CONSOLE = Path("/usr/local/sbin/luchtar")
 CONF = Path("/etc/wsl.conf")
+HOMES = Path("/home")
 SYSTEM = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LC_ALL": "C.UTF-8",
           "TERM": "xterm-256color"}
 # No command or configuration from the user installation runs as root.
 PACKAGES = {("git",), ("gh",), ("adb",), ("unzip",), ("gpg",), ("unzip", "gpg")}
 BASE = ("git", "python3.12", "python3.12-venv", "ca-certificates")
 RESTART = 75
+PRIVILEGED = {
+    "root", "sudo", "admin", "adm", "wheel", "docker", "lxd", "incus", "incus-admin",
+    "libvirt", "disk", "shadow", "podman", "systemd-journal", "kvm", "tty", "input",
+}
 
 
 def require(ok, message):
@@ -31,11 +37,15 @@ def require(ok, message):
         raise SystemExit(message)
 
 
+def trusted_parent(path):
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+            f"Directorio de sistema inseguro: {path}. Se conserva.")
+
+
 def trusted(path, *, missing=False):
     for parent in reversed(path.parents):
-        info = parent.lstat()
-        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
-                "Directorio de sistema inseguro. Se conserva.")
+        trusted_parent(parent)
     if not missing or os.path.lexists(path):
         info = path.lstat()
         require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
@@ -79,26 +89,43 @@ def account(name):
     info = home.lstat()
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == entry.pw_uid
             and home.resolve(strict=True) == home, "Home ajeno o enlazado. Se conserva.")
-    parent = home.parent.lstat()
-    require(parent.st_uid == 0 and not parent.st_mode & 0o022, "Directorio de homes inseguro.")
+    trusted_parent(home.parent)
     return entry
 
 
-def operational(entry):
+def check_groups(gids):
+    groups = PRIVILEGED.intersection(grp.getgrgid(g).gr_name for g in gids)
+    require(not groups, "Grupos incompatibles: " + ", ".join(sorted(groups)) + ".")
+
+
+def policy_changed():
+    # sudo -l as an unprivileged user can require a password even for a
+    # denial. Invalidate the root check on local sudoers or identity changes.
+    directory = Path("/etc/sudoers.d")
+    stamp = CONSOLE.stat().st_ctime_ns
+    return any(path.lstat().st_ctime_ns >= stamp for path in (
+        Path("/etc/sudoers"), directory, *directory.iterdir(), Path("/etc/group"), Path("/etc/passwd")))
+
+
+def operational(entry, *, native=False):
     name = entry.pw_name
-    require(all(os.fstat(fd).st_uid != entry.pw_uid for fd in range(3)),
+    require(native or all(os.fstat(fd).st_uid != entry.pw_uid for fd in range(3)),
             "Terminal operativa incompatible. Repite desde Windows.")
     require(sum(p.pw_uid == entry.pw_uid for p in pwd.getpwall()) == 1, "UID compartido.")
     require(stat.S_IMODE(Path(entry.pw_dir).lstat().st_mode) == 0o700,
             "Se requiere home privado (0700). Se mantienen los permisos existentes.")
-    groups = {grp.getgrgid(g).gr_name for g in os.getgrouplist(name, entry.pw_gid)}
-    require(not sudo_access(name) and not groups.intersection({
-        "root", "sudo", "admin", "adm", "wheel", "docker", "lxd", "incus", "incus-admin",
-        "libvirt", "disk", "shadow", "podman", "systemd-journal", "kvm", "tty", "input"}),
-        "La cuenta operativa tiene privilegios incompatibles. Se conservan sus permisos.")
-    # Inspect effective access (including ACLs) after dropping all identities.
-    check = command("/usr/bin/setpriv", "--reuid", name, "--regid", str(entry.pw_gid), "--init-groups",
-                    "--no-new-privs", "/usr/bin/python3.12", "-ISB", "-c", """
+    groups = set(os.getgrouplist(name, entry.pw_gid))
+    if native:
+        groups.update([os.getgid(), *os.getgroups()])
+    check_groups(groups)
+    if native:
+        require(not policy_changed(), "Cambió la política local. Revalida sudo con luchtar -Reparar.")
+    else:
+        require(not sudo_access(name), "La política sudo permite ejecutar comandos.")
+    # Inspect effective access (including ACLs) only as the operator.
+    drop = () if native else ("/usr/bin/setpriv", "--reuid", name, "--regid", str(entry.pw_gid),
+                              "--init-groups", "--no-new-privs")
+    check = command(*drop, "/usr/bin/python3.12", "-ISB", "-c", """
 import os, pwd, sys
 from pathlib import Path
 sockets = ('docker.sock', 'podman/podman.sock', 'containerd/containerd.sock',
@@ -110,11 +137,18 @@ paths.extend(p.pw_dir for p in pwd.getpwall() if p.pw_uid != os.getuid()
              and (p.pw_uid == 0 or 1000 <= p.pw_uid < 65534) and p.pw_dir.startswith('/'))
 status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
 if (os.getuid() != os.geteuid() or not os.getuid()
-        or any(int(status[key], 16) for key in ('CapEff', 'CapPrm', 'CapAmb'))
-        or any(os.access(p, os.W_OK) for p in paths)):
-    sys.exit(1)
+        or any(int(status[key], 16) for key in ('CapEff', 'CapPrm', 'CapAmb'))):
+    sys.exit(2)
+for path in paths:
+    if os.access(path, os.W_OK):
+        print(ascii(path))
+        sys.exit(3)
 """, capture=True, check=False)
-    require(check.returncode == 0, "Acceso privilegiado o indeterminado. Revisa grupos, ACL y sockets.")
+    if check.returncode == 2:
+        raise SystemExit("Identidad o capacidades privilegiadas.")
+    if check.returncode == 3:
+        raise SystemExit("Acceso de escritura incompatible: " + check.stdout.strip())
+    require(check.returncode == 0, "Acceso indeterminado. Revisa grupos, ACL y sockets.")
 
 
 def operator(default, fresh):
@@ -134,9 +168,17 @@ def operator(default, fresh):
             continue
         candidates.append(user.pw_name)
     if not candidates:
-        require(not any(p.pw_name == "projectos" for p in users) and not os.path.lexists("/home/projectos"),
-                "Cuenta o home projectos ocupado. Se conservan las cuentas y permisos.")
-        return "projectos", True
+        name = "projectos"
+        taken = PRIVILEGED | {p.pw_name for p in users} | {g.gr_name for g in grp.getgrall()}
+        if name in taken or os.path.lexists("/home/" + name):
+            require(not fresh, "Cuenta, grupo o home projectos ocupado. Revisa la inicialización de Ubuntu.")
+            name = input("projectos ocupado. Nombre libre para una cuenta nueva sin sudo (Intro cancela): ")
+            require(name, "Preparación cancelada. Se conservan las cuentas y los datos.")
+            require(re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name),
+                    "Usa hasta 32 letras minúsculas, cifras, _ o -, empezando por una letra.")
+            require(name not in taken and not os.path.lexists("/home/" + name),
+                    "Cuenta, grupo o home ocupado. Repite con otro nombre libre.")
+        return name, True
     if default in candidates:
         return default, False
     if len(candidates) == 1:
@@ -148,10 +190,22 @@ def operator(default, fresh):
 
 def prepare_operator(name, create, fresh):
     if create:
-        command("/usr/sbin/adduser", "--disabled-password", "--gecos", "", name)
+        # Never adopt or chmod a pre-existing home, even after a delayed confirmation.
+        home = HOMES / name
+        trusted_parent(home.parent)
+        require(not os.path.lexists(home), "Home ocupado. Se conserva. Repite con otro nombre libre.")
+        # Never let useradd recycle an orphan's owner or private group.
+        used = {p.pw_uid for p in pwd.getpwall()} | {g.gr_gid for g in grp.getgrall()}
+        for path in HOMES.iterdir():
+            info = path.lstat()
+            require(not stat.S_ISLNK(info.st_mode), "Home enlazado. Revisa los propietarios antes del alta.")
+            used.update((info.st_uid, info.st_gid))
+        uid = next((n for n in range(1000, 60001) if n not in used), None)
+        require(uid and (not fresh or uid == 1000), "Sin UID libre seguro. Revisa los homes de Ubuntu.")
+        command("/usr/sbin/useradd", "--uid", str(uid), "--create-home", "--home-dir", str(home), "--user-group",
+                "--shell", "/bin/bash", "-K", "HOME_MODE=0700", name)
     user = account(name)
-    if create:
-        os.chmod(user.pw_dir, 0o700, follow_symlinks=False)
+    require(not create or user.pw_uid == user.pw_gid == uid, "UID o GID de alta distinto del previsto.")
     require(not fresh or user.pw_uid == 1000, "UID inicial inesperado. Revisa OOBE desde Windows.")
     operational(user)
 
@@ -316,7 +370,9 @@ def effective(since, expected, *, quiet=False):
                   for p in Path("/proc/sys/fs/binfmt_misc").glob("WSLInterop*"))
     if (Path("/proc/1/comm").read_text().strip() != "systemd" or shared or interop
             or since > boot + start / os.sysconf("SC_CLK_TCK") + 1):
-        restart()
+        print("Revisa montajes, interop y systemd. Guarda el trabajo antes de reiniciar la distribución desde Windows.",
+              file=sys.stderr)
+        raise SystemExit(RESTART)
     memory = int(re.search(r"^MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)[1])
     swap = int(re.search(r"^SwapTotal:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)[1])
     processors = len(os.sched_getaffinity(0))
@@ -335,12 +391,6 @@ def effective(since, expected, *, quiet=False):
                 and (not ram or int(ram) * 0.8 <= memory <= int(ram))
                 and (not disk or int(disk) * 0.98 <= swap <= int(disk)),
                 "Recursos distintos de .wslconfig. Revisa los límites y reinicia WSL cuando sea seguro.")
-
-
-def restart():
-    print("Revisa montajes e interop. Guarda el trabajo y termina solo esta distribución desde Windows "
-          "con wsl --terminate <nombre>. Vuelve a abrirla y repite la entrada.")
-    raise SystemExit(RESTART)
 
 
 # Move only the runuser child out of the admin's user slice before
@@ -406,28 +456,82 @@ def installed_source(data, name):
     return data + b"\n# Luchtar SHA256 " + digest + b"\n"
 
 
-def entry_bytes(name):
+def entry_bytes(name, *, renewing=None, verify_previous=None):
     info = trusted(CONSOLE, missing=True)
-    if info:
-        data = CONSOLE.read_bytes()
-        require(stat.S_IMODE(info.st_mode) == 0o755 and
-                installed_source(data.rpartition(b"\n# Luchtar SHA256 ")[0], name) == data,
-                "La entrada es ajena, cambió la cuenta o hay daños. Revisa la preparación.")
-        return data
+    if not info:
+        return None
+    data = CONSOLE.read_bytes()
+    code = data.rpartition(b"\n# Luchtar SHA256 ")[0]
+    # Only preparation may replace a binding to a prior account or orphaned home.
+    # wsl.conf may already contain the new name after an interrupted write.
+    if renewing is not None:
+        require(code == renewing or verify_previous is not None and verify_previous(code),
+                "Entrada protegida desconocida. Verifica su procedencia o selecciona otra Ubuntu.")
+        names = {p.pw_name for p in pwd.getpwall() if 1000 <= p.pw_uid < 65534}
+        names.update(p.name for p in HOMES.iterdir() if re.fullmatch(r"[a-z_][a-z0-9_-]*", p.name))
+    else:
+        names = [name]
+    require(stat.S_IMODE(info.st_mode) == 0o755 and any(installed_source(code, n) == data for n in names),
+            "Vínculo de entrada inválido. Se conserva. Revisa la cuenta desde Windows.")
+    return data
+
+
+def launcher(*, repair=False):
+    require(os.getuid() == os.geteuid() != 0, "Se requiere el operador.")
+    # provision.sh includes the pinned policy for offline verification.
+    scope = {"__name__": "distribution"}
+    exec(compile(POLICY, "distribution.py", "exec"), scope)
+    policy = SimpleNamespace(**scope)
+    try:
+        return checked_launcher(policy, repair=repair)
+    except policy.ProjectError as error:
+        raise SystemExit(str(error)) from None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise SystemExit("Revisa el origen, bloqueo, refs, recibo y comando de la instalación. Se conserva.") from None
+
+
+def checked_launcher(policy, *, repair=False):
+    kit = policy.managed_path()
+    policy.installation_parent(kit, Path.home())
+    with policy.installation_lock(kit) as lock:
+        path = policy.launcher_path()
+        snapshot = policy.checkout(kit, launcher=path)
+        (head, bound, integrated), attempt, _ = snapshot
+        if not attempt and not policy.present(path):
+            require(head == bound == integrated, "Falta el launcher y los refs difieren. Revisa la recuperación.")
+            require(policy.terminal_consent("Falta el launcher. ¿Restaurar solo " + str(path) + "?",
+                                            ["Revisión instalada " + bound]), "Restauración cancelada.")
+            require(policy.checkout(kit, launcher=path) == snapshot and not policy.present(policy.launcher_path()),
+                    "Cambió la instalación. Se conserva.")
+            policy.load_blob(kit, bound, policy.UI).publish(kit, bound, path, bound, missing=True)
+        if attempt or repair:
+            # Repair the installed UI or reconcile the pending publication.
+            require(not (attempt and policy.bridge_present(kit)), "Intento de distribución en conflicto con Bridge. Se conserva.")
+            os.umask(0o077)
+            require(policy.standalone(kit, path, policy.terminal_consent, snapshot, lock, recover=bound),
+                    "Recuperación pendiente. Repite la entrada.")
+            (head, bound, integrated), attempt, _ = policy.checkout(kit, launcher=path)
+            require(not attempt and head == bound == integrated, "Publicación pendiente. Revisa los refs.")
+        ui = policy.load_blob(kit, bound, policy.UI)
+        return path, ui.check_launcher(kit, path, bound)
 
 
 def install(name, source, sha):
     require(re.fullmatch("[0-9a-f]{40}", sha), "SHA inválido.")
-    require(as_operator(name, "cd " + shlex.quote(str(source)) + " && exec ./install.sh") == 0,
-            "Instalación pendiente. Consulta el diagnóstico del instalador y repite la entrada.")
+    # Never drive product maintenance just to finish system preparation.
     require(as_operator(name, f"""
-set -eu
-test "$(command -v project-os)" = "$HOME/.local/bin/project-os"
-test "$(/usr/bin/git -C "$HOME/.local/share/luchtar" rev-parse refs/project-os/installed-v1)" = {sha}
-""") == 0, "Launcher o revisión pendiente. Revisa el perfil y el estado de mantenimiento.")
+kit="$HOME/.local/share/luchtar"
+if ! test -e "$kit" || (test -f "$kit/.git/project-os-ui-pending" &&
+    ! test -e "$HOME/.local/bin/project-os" && ! test -L "$HOME/.local/bin/project-os"); then
+    cd {shlex.quote(str(source))}
+    ./install.sh
+    test "$(/usr/bin/git -C "$kit" rev-parse refs/project-os/installed-v1)" = {sha}
+fi
+exec /usr/bin/python3.12 -ISB -c 'import runpy; runpy.run_path("/usr/local/sbin/luchtar")["launcher"]()'
+""") == 0, "Instalación pendiente. Consulta el diagnóstico del instalador y repite la entrada.")
 
 
-def provision(source, sha, atomic_file, expected):
+def provision(source, sha, atomic_file, expected, *, verify_previous=None):
     console()
     info = trusted(CONF, missing=True)
     old = CONF.read_bytes().decode() if info else ""
@@ -443,29 +547,40 @@ def provision(source, sha, atomic_file, expected):
                 and "system.posix_acl_default" not in os.listxattr(CONF.parent),
                 "No se puede conservar el grupo o la ACL de /etc/wsl.conf. Se conserva el archivo.")
     packages = base_missing()
-    entry = installed_source((source / "wsl.py").read_bytes(), name)
-    publish = entry != entry_bytes(name)
+    code = (source / "wsl.py").read_bytes()
+    entry = installed_source(code, name)
+    prior = entry_bytes(name, renewing=code, verify_previous=verify_previous)
+    publish = entry != prior or policy_changed()
     print("Crear" if create else "Reutilizar", f"cuenta operativa sin sudo: {name} (home privado).")
     if new != old:
         print(f"/etc/wsl.conf: systemd activo, sin automount, interop ni PATH Windows. Usuario {name}.")
     if packages:
         print("APT de Ubuntu y dependencias necesarias:", *packages)
     if publish:
-        print("Publicar la entrada local protegida", CONSOLE)
+        print("Vincular la entrada protegida", CONSOLE, "a", name)
     if new != old or publish or packages or create:
         require(input("¿Aplicar estos cambios en Ubuntu? [s/N] ") == "s", "Preparación cancelada.")
     prepare_operator(name, create, fresh)
     apt(packages)
     require(not base_missing(), "Faltan paquetes base. Revisa APT.")
+    if packages:
+        operational(account(name))
     if new != old:
         atomic_file(CONF, new.encode(), mode=info.st_mode & 0o777 if info else 0o644, replace=True)
-        restart()
-    require(initial == str(account(name).pw_uid), "Usuario predeterminado distinto del operativo. Revisa WSL.")
+    # Publish the consented system changes together, before the distro restart.
+    # Both session and APT check effective isolation before use.
+    if publish:
+        # Recheck the already accredited bytes and binding, not the remote history again.
+        require(entry_bytes(name, renewing=code, verify_previous=lambda old: prior is not None and
+                            old == prior.rpartition(b"\n# Luchtar SHA256 ")[0]) == prior,
+                "Cambió la entrada protegida. Repite la preparación.")
+        atomic_file(CONSOLE, entry, mode=0o755, replace=prior is not None)
+    require(entry_bytes(name) == entry, "No se confirmó la entrada administrativa.")
+    if new != old or initial != str(account(name).pw_uid):
+        print("Reinicia la distribución para aplicar el usuario operativo y el aislamiento.")
+        raise SystemExit(RESTART)
     effective(CONF.stat().st_mtime, limits)
     verify_session(name)
-    if publish:
-        atomic_file(CONSOLE, entry, mode=0o755, replace=True)
-    require(entry_bytes(name) == entry, "No se confirmó la entrada administrativa.")
     install(name, source, sha)
 
 
@@ -500,20 +615,28 @@ def dispatch(name, action, args):
             "Revisa el usuario predeterminado y el aislamiento de Ubuntu.")
     require(not re.search(r"(?:^|:)/mnt/[a-z](?:/|:|$)", os.environ.get("PATH", "")),
             "Se detectó PATH de Windows.")
+    require((action == "session" and not args) or
+            (action == "open" and len(args) == 1 and all(os.isatty(fd) for fd in range(3))),
+            "Abre Luchtar desde Windows.")
+    operational(user, native=True)
     checks = login_checks(name, native=True)
-    if action == "session" and not args:
+    if action == "session":
         # An open wsl.exe keeps the distro alive while the GUI awaits consent.
         effective(CONF.stat().st_mtime, [], quiet=True)
         checks += "printf .; read -r _ || :"
-    else:
-        require(action == "open" and len(args) == 1 and all(os.isatty(fd) for fd in range(3)),
-                "Abre Luchtar desde Windows.")
-        if not os.access("/usr/bin/git", os.X_OK):
-            raise SystemExit(41)
-        os.environ["LUCHTAR_CONSOLE"] = "1"
-        os.environ["LUCHTAR_RETURN"] = args[0]
-        checks += 'exec "$HOME/.local/bin/project-os"'
-    os.execl("/bin/bash", "bash", "--noprofile", "--norc", "-p", "-c", checks)
+        os.execl("/bin/bash", "bash", "--noprofile", "--norc", "-p", "-c", checks)
+        return
+    require(subprocess.run(["/bin/bash", "--noprofile", "--norc", "-p", "-c", checks]).returncode == 0,
+            "Revisa la sesión de usuario.")
+    if not os.access("/usr/bin/git", os.X_OK):
+        raise SystemExit(41)
+    repair = args[0] == "repair"
+    path, actual = launcher(repair=repair)
+    os.environ["LUCHTAR_CONSOLE"] = "1"
+    os.environ["LUCHTAR_RETURN"] = "" if repair else args[0]
+    # Execute the checked bytes, never reopen a mutable path for code.
+    sys.argv = [str(path)]
+    exec(compile(actual, str(path), "exec"), {"__name__": "__main__", "__file__": str(path)})
 
 
 def main():

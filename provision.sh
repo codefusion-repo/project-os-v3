@@ -37,11 +37,10 @@ if [ ! -x /usr/bin/python3.12 ] || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; 
         echo 'Revisa el grupo y las ACL de /etc/wsl.conf y /etc antes de preparar Python y certificados.' >&2
         exit 1
     fi
-    printf 'Se necesitan Python 3.12 y certificados de Ubuntu para verificar main. ¿Preparar con APT? [s/N] '
-    read -r answer
-    [ "$answer" = s ] || exit 1
+    # The Windows host already authorized these bootstrap prerequisites.
+    echo 'Preparando Python 3.12 y certificados de Ubuntu con APT.'
     apt-get update
-    apt-get install --no-install-recommends --no-upgrade -y python3.12 ca-certificates
+    apt-get install --no-install-recommends --no-remove --no-upgrade -y python3.12 ca-certificates
 fi
 exec /usr/bin/python3.12 -ISB -c '
 import configparser, hashlib, json, re, runpy, stat, subprocess, sys, tempfile, urllib.request
@@ -67,8 +66,8 @@ def bootstrap():
     sha = json.loads(get("https://api.github.com/repos/" + repo + "/git/ref/heads/main"))["object"]["sha"]
     if not re.fullmatch("[0-9a-f]{40}", sha):
         raise ValueError()
-    def official(path):
-        return get("https://raw.githubusercontent.com/" + repo + "/" + sha + "/" + path)
+    def official(path, revision=sha):
+        return get("https://raw.githubusercontent.com/" + repo + "/" + revision + "/" + path)
 
     if Path(sys.argv[1]).read_bytes() != official("provision.sh"):
         raise SystemExit("La entrada no coincide con main. Vuelve a obtenerla del remoto oficial.")
@@ -94,14 +93,17 @@ def bootstrap():
         oid = hashlib.sha1(b"blob " + str(len(code)).encode() + b"\0" + code).hexdigest()
         if metadata["type"] != "file" or metadata["sha"] != oid:
             raise SystemExit("El código administrativo no coincide con el blob de main.")
-        admin.write_bytes(code)
+        # The same verified policy gates dispatch offline as the operator.
+        admin.write_bytes(gate["administrative_source"](code, policy))
         if gate["canonical_main"]() != sha:
             raise SystemExit("main cambió durante la preparación. Repite la entrada.")
         # Only the installer needs execute permission. The operator cannot edit this source.
         for path in source.rglob("*"):
             path.chmod(0o755 if path.is_dir() or path.name == "install.sh" else 0o644)
         source.chmod(0o755)
-        runpy.run_path(str(admin))["provision"](source, sha, gate["atomic_file"], sys.argv[2:])
+        runpy.run_path(str(admin))["provision"](source, sha, gate["atomic_file"], sys.argv[2:],
+                                               verify_previous=lambda previous:
+                                                   gate["previous_administrative_source"](previous, sha, official))
 
 try:
     bootstrap()

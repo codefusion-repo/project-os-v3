@@ -42,6 +42,9 @@ STABLE = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 TUNNEL = {"tool": "tunnel-client", "release": "tunnel-client"}
 
 
+LAUNCHER_NAME = "project-os"
+
+
 def native_environment(args):
     tool = Path(args[0]).name
     if tool == "git" and args[1:2] == ["-C"]:
@@ -357,7 +360,7 @@ PROVIDER_GUIDANCE = {
         "Verificar consulta la identidad; no vincula proyectos ni ejecuta despliegues."),
     "Cloudflare": (
         "Introduce un API token de mínimo alcance en el campo oculto. Usa la cuenta y el Worker explícitos.",
-        "Usa project-os cloudflare para publicar artefactos precompilados. Verificar consulta el API token."),
+        "Usa el subcomando cloudflare para publicar artefactos precompilados. Verificar consulta el API token."),
     "Netlify": (
         "Conecta mediante OAuth nativo. Las referencias PAT existentes en Infisical se administran aparte.",
         "Verificar consulta la identidad real; los sitios, permisos y créditos se comprueban al desplegar."),
@@ -816,7 +819,7 @@ def infisical_command(args):
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", options.env or "")
             or not re.fullmatch(r"/[A-Za-z0-9_./-]{0,512}", options.path)
             or ".." in options.path.split("/")):
-        print("Uso: project-os infisical --verify machine|user | --machine run --projectId ID --env ENTORNO [--path RUTA] -- PROGRAMA",
+        print(f"Uso: {LAUNCHER_NAME} infisical --verify machine|user | --machine run --projectId ID --env ENTORNO [--path RUTA] -- PROGRAMA",
               file=sys.stderr)
         return 2
     try:
@@ -905,7 +908,7 @@ def netlify_command(args, *, reference=None, verify=False):
         return subprocess.run([executable, *args], env=env, check=False).returncode
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         if not verify:
-            print("NETLIFY_ACCESS_UNCONFIRMED: revisa la referencia y ejecuta project-os netlify --verify", file=sys.stderr)
+            print(f"NETLIFY_ACCESS_UNCONFIRMED: revisa la referencia y ejecuta {LAUNCHER_NAME} netlify --verify", file=sys.stderr)
         return 1
 
 
@@ -1914,6 +1917,7 @@ def build_toolchains():
 
 def integration_inventory(root, *, which=shutil.which, toolchains=None):
     """Metadata-only observation shared by the TUI, installed launcher and MCP."""
+    launcher = LAUNCHER_NAME
     home = Path.home()
     config = home / ".config/project-os"
     instance = home / ".project-os-bridge"
@@ -1944,7 +1948,7 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
                 "route": route or verify.split(" ", 1)[0], "verify": verify}
 
     def native_method(name, native_name, tool):
-        return method(name, "project-os integrations --verify " + shlex.quote(native_name),
+        return method(name, f"{launcher} integrations --verify " + shlex.quote(native_name),
                       route=tool)
 
     def available(tools):
@@ -1963,24 +1967,24 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
             methods = [method("workos_oauth", "MCP health (authenticated Browser only)",
                               configured(instance / "oauth.json"), route="authenticated Local Bridge")]
             # Local status is not a WorkOS authentication proof.
-            local_status = "project-os integrations --verify 'Local Bridge'"
+            local_status = f"{launcher} integrations --verify 'Local Bridge'"
         elif name == "Infisical":
-            methods = [method("universal_auth", "project-os infisical --verify machine", machine(),
-                              route="project-os infisical --machine run"),
-                       method("user_session", "project-os infisical --verify user",
+            methods = [method("universal_auth", f"{launcher} infisical --verify machine", machine(),
+                              route=f"{launcher} infisical --machine run"),
+                       method("user_session", f"{launcher} infisical --verify user",
                               user_metadata(home / ".infisical/infisical-config.json"), route="infisical")]
         elif name == "Netlify":
             methods = [native_method("native_oauth", "Netlify", "netlify"),
-                       method("pat_via_infisical", "project-os netlify --verify", machine(pat=True), route="project-os netlify")]
+                       method("pat_via_infisical", f"{launcher} netlify --verify", machine(pat=True), route=f"{launcher} netlify")]
         elif name == "Cloudflare":
-            methods = [method("api_token", "project-os cloudflare --verify",
-                              configured(cloudflare_token_path(), limit=4096), route="project-os cloudflare")]
+            methods = [method("api_token", f"{launcher} cloudflare --verify",
+                              configured(cloudflare_token_path(), limit=4096), route=f"{launcher} cloudflare")]
         elif name == "Resend":
             tools = ("project-os-resend",)
             methods = [method("api_key", "project-os-resend verify", configured(config / "resend/session.json"))]
         elif name == "Google Drive":
             tools = ("project-os-drive",)
-            methods = [method("desktop_oauth", "project-os integrations --verify 'Google Drive'",
+            methods = [method("desktop_oauth", f"{launcher} integrations --verify 'Google Drive'",
                               configured(config / "drive/session.json"), route="project-os-drive")]
         elif name == "ADB":
             methods = [method("device_transport", "adb devices (may start ADB)")]
@@ -3363,16 +3367,14 @@ def bridge_observer(root):
                 pass
             else:
                 return None
-        info = receipt.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
-                or info.st_nlink != 1 or info.st_size > 1024):
-            return None
-        installed = json.loads(receipt.read_text(encoding="utf-8"))
-        sha = installed["sha"]
-        if (set(installed) != {"sha", "wheel_sha256"} or not re.fullmatch(r"[0-9a-f]{40}", sha)
-                or not re.fullmatch(r"[0-9a-f]{64}", installed["wheel_sha256"])):
-            return None
-        return python, sha
+        source = globals().get("policy")
+        if source is None:
+            # Bridge diagnostics loads this catalog directly from its bound checkout.
+            from runpy import run_path
+            from types import SimpleNamespace
+            path = Path(__file__).parents[1] / "local-bridge/src/project_os_bridge/distribution.py"
+            source = SimpleNamespace(**run_path(str(path)))
+        return python, source.parse_receipt(source.private_file(receipt, 1024))
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -3382,17 +3384,15 @@ def bridge_runtime(root, *, run=probe):
     runtime = bridge_observer(root)
     if not runtime:
         return None
-    python, sha = runtime
+    python, receipt = runtime
     try:
         local = distribution_support(root, run=run)
         head = local["managed_revision"](root, clean=True)
         if not head:
             return None
-        if sha != head:
-            receipt = json.loads((python.parents[1] / ".project-os-bridge-install.json").read_bytes())
-            if receipt["sha"] != sha or not local["retained_rollback"](
-                    root, receipt, head, Path.home() / ".project-os-bridge"):
-                return None
+        if receipt["sha"] != head and not local["retained_rollback"](
+                root, receipt, head, Path.home() / ".project-os-bridge"):
+            return None
         return python
     except (OSError, ValueError, KeyError, TypeError):
         return None

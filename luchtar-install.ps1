@@ -29,7 +29,6 @@ function Initialize-Wsl {
     }
     if ($version -notmatch '(\d+\.\d+\.\d+(?:\.\d+)?)') { throw 'Version de WSL indeterminada. Comprueba wsl --version.' }
     $release = [version]$Matches[1]
-    $null = Get-WslText @('--status')
     $build = [Environment]::OSVersion.Version.Build
     return @{
         Named = $release -ge [version]'2.4.10'
@@ -259,9 +258,12 @@ function New-Luchtar {
 }
 
 function Test-Luchtar($Name) {
-    # Only explicit --exec. Never start an interactive distro OOBE or a root menu.
+    # The current protected entry must match before dispatch.
     $probe = '/usr/bin/grep -qx ID=ubuntu /etc/os-release && /usr/bin/grep -Pqx ''VERSION_ID=\x2224[.]04\x22'' /etc/os-release || exit 2; ' +
-             'test $(/usr/bin/id -u) -ne 0 && test -x /usr/local/sbin/luchtar && test -x ~/.local/bin/project-os && test -d ~/.local/share/luchtar/.git'
+             'entry=/usr/local/sbin/luchtar; test $(/usr/bin/id -u) -ne 0 && test -x $entry && test -d ~/.local/share/luchtar/.git && ' +
+             '(test ! -e ~/.local/share/luchtar/.git/project-os-ui-pending || test -x ~/.local/bin/project-os) && ' +
+             '/usr/bin/tail -n 1 $entry | /usr/bin/grep -Eq ''^# Luchtar SHA256 [0-9a-f]{64}$'' && ' +
+             '/usr/bin/head -n -1 $entry | /usr/bin/sha256sum | /usr/bin/grep -q ^95252a63d01a1b160da435a07989816ce7ce1c634c9ccb04bb295f384afd3e1d'
     & $script:Wsl --distribution $Name --cd / --exec /bin/sh -c $probe
     if ($LASTEXITCODE -notin 0,1) { throw "No se confirmo Ubuntu 24.04 en $Name. Se conserva el destino." }
     return $LASTEXITCODE -eq 0
@@ -284,8 +286,8 @@ function Start-Ubuntu($Name, $Payload, $Values, $Path, $Initial) {
     if ($Initial -eq 'existing') { $Initial = Get-DefaultUid $Name }
     & $script:Wsl @params $Initial
     if ($LASTEXITCODE -eq 75) {
-        if ((Read-Host "Guarda el trabajo antes de terminar solo $Name. Continuar [s/N]") -ne 's') {
-            throw "Reinicio de $Name pendiente."
+        if ((Read-Host "Espera a que terminen los Jobs y guarda el trabajo. Terminar solo $Name y reanudar [s/N]") -ne 's') {
+            throw "Reinicio de $Name pendiente. Cuando sea seguro, termina la distribucion y repite luchtar."
         }
         & $script:Wsl --terminate $Name
         if ($LASTEXITCODE) { throw "No se pudo terminar $Name." }
@@ -298,14 +300,40 @@ function Start-Ubuntu($Name, $Payload, $Values, $Path, $Initial) {
     if ($LASTEXITCODE) { throw 'Preparacion pendiente. Revisa el diagnostico de Ubuntu antes de repetir.' }
 }
 
-function Get-OfficialMain {
+function Get-OfficialFile($Sha, $File) {
+    $entry = Invoke-RestMethod "$script:Repo/contents/${File}?ref=$Sha" -MaximumRedirection 0
+    if ($entry.type -ne 'file' -or $entry.encoding -ne 'base64' -or !$entry.content) {
+        throw "No se confirmo $File en el repositorio oficial."
+    }
+    return $entry.content -replace '\s',''
+}
+
+function Get-OfficialMain($LocalBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($PSCommandPath))) {
     $sha = (Invoke-RestMethod "$script:Repo/git/ref/heads/main" -MaximumRedirection 0).object.sha
     if ($sha -cnotmatch '^[0-9a-f]{40}$') { throw 'No se confirmo main.' }
-    $entry = Invoke-RestMethod "$script:Repo/contents/luchtar-install.ps1?ref=$sha" -MaximumRedirection 0
-    if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($PSCommandPath)) -cne ($entry.content -replace '\s','')) {
-        throw 'Obten de nuevo luchtar-install.ps1 del main oficial.'
+    if ($LocalBytes -cne (Get-OfficialFile $sha 'luchtar-install.ps1')) {
+        throw 'Repite el registro con luchtar-install.ps1 del main oficial. Conserva el comando anterior.'
     }
     return $sha
+}
+
+# Only official integrated bytes can be replaced; no list of prior versions.
+function Assert-PreviousLauncher($Bytes, $Sha) {
+    $repoName = $script:Repo.Substring('https://api.github.com/repos/'.Length)
+    for ($page = 1; ; $page++) {
+        $url = "$script:Repo/actions/workflows/selector-ci.yml/runs?event=push&branch=main&status=success&per_page=100&page=$page"
+        $runs = @((Invoke-RestMethod $url -MaximumRedirection 0).workflow_runs)
+        foreach ($run in $runs) {
+            $revision = $run.head_sha
+            if ($revision -cnotmatch '^[0-9a-f]{40}$' -or $revision -ceq $Sha -or
+                $run.head_repository.full_name -cne $repoName -or $run.event -cne 'push' -or
+                $run.head_branch -cne 'main' -or $run.status -cne 'completed' -or
+                $run.conclusion -cne 'success') { continue }
+            if ($Bytes -ceq (Get-OfficialFile $revision 'luchtar-install.ps1')) { return }
+        }
+        if ($runs.Count -lt 100) { break }
+    }
+    throw 'No se acredito el archivo existente. Se conserva. Revisa su procedencia y el historial de main.'
 }
 
 function Assert-Resolution($Target, [switch]$Optional) {
@@ -319,7 +347,6 @@ function Assert-Resolution($Target, [switch]$Optional) {
 function Register-Luchtar($Source, $Target, $Key) {
     $dir = Split-Path -Parent $Target
     if ($dir -match '[;%]') { throw 'Ruta incompatible con PATH.' }
-    Assert-Resolution $Target -Optional
     $raw = $Key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
     $kind = if ($null -eq $raw) { 'ExpandString' } else { $Key.GetValueKind('Path') }
     if ($kind -notin 'String','ExpandString') { throw 'Tipo de PATH incompatible.' }
@@ -333,26 +360,57 @@ function Register-Luchtar($Source, $Target, $Key) {
             Where-Object { $_ }) -join $separator
         Assert-Resolution $Target -Optional
     } finally { $env:PATH = $previous }
+    if ((Get-Item -Force -LiteralPath $Source).LinkType) { throw 'Descarga enlazada. Usa una carpeta privada vacia.' }
+    $current = [Convert]::ToBase64String([IO.File]::ReadAllBytes($Source))
+    $sha = Get-OfficialMain $current
     if (Test-Path -LiteralPath $dir) {
         $item = Get-Item -LiteralPath $dir -Force
         if (!$item.PSIsContainer -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint -or
             @(Get-ChildItem -Force -LiteralPath $dir | Where-Object {
-                $_.Name -notin 'luchtar.ps1','distribution.txt' -or $_.PSIsContainer -or
+                $_.Name -notin 'luchtar.ps1','distribution.txt' -or $_.PSIsContainer -or $_.LinkType -or
                 $_.Attributes -band [IO.FileAttributes]::ReparsePoint
             }).Count) { throw 'Directorio ajeno o enlazado. Se conserva.' }
     }
-    if (Test-Path -LiteralPath $Target) {
-        if ((Get-FileHash -LiteralPath $Source).Hash -ne (Get-FileHash -LiteralPath $Target).Hash) {
-            throw "Se conserva el archivo existente. Revisa y aparta $Target antes de reemplazarlo."
-        }
-    } else {
+    $old = if (Test-Path -LiteralPath $Target) { [Convert]::ToBase64String([IO.File]::ReadAllBytes($Target)) }
+    $changes = @()
+    if ($null -eq $old) { $changes += "crear $Target" }
+    elseif ($old -cne $current) {
+        Assert-PreviousLauncher $old $sha
+        $backup = "$dir.$([guid]::NewGuid()).bak"
+        $changes += "renovar $Target (copia: $backup)"
+    }
+    if ($raw -cne $next) { $changes += "agregar $dir al PATH de usuario" }
+    if ($changes.Count -and (Read-Host "main $sha. $($changes -join ', ') [s/N]") -ne 's') {
+        throw 'Registro cancelado. Repite el registro cuando quieras continuar.'
+    }
+    if ($old -cne $current) {
         $null = [IO.Directory]::CreateDirectory($dir)
-        [IO.File]::Copy($Source, $Target, $false)
+        # Keep temporary and backup files off PATH. Copy also preserves Internet zone metadata.
+        $tmp = "$dir.$([guid]::NewGuid()).tmp"
+        [IO.File]::Copy($Source, $tmp, $false)
+        try {
+            $staged = [Convert]::ToBase64String([IO.File]::ReadAllBytes($tmp))
+            if ((Get-OfficialMain $staged) -cne $sha) { throw 'Cambio main. Repite el registro.' }
+            if ($null -eq $old) {
+                [IO.File]::Move($tmp, $Target)
+            } else {
+                if ((Get-Item -Force -LiteralPath $Target).LinkType -or
+                    [Convert]::ToBase64String([IO.File]::ReadAllBytes($Target)) -cne $old) {
+                    throw 'Cambio el archivo registrado. Revisa el destino y repite el registro.'
+                }
+                [IO.File]::Replace($tmp, $Target, $backup)
+            }
+        } finally { [IO.File]::Delete($tmp) }
     }
     try {
         if ($dir -notin ($previous -split $separator)) { $env:PATH = "$previous$separator$dir" }
         Assert-Resolution $Target
-        if ($raw -cne $next) { $Key.SetValue('Path', $next, $kind) }
+        if ($raw -cne $next) {
+            if ($raw -cne $Key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)) {
+                throw 'Cambio el PATH de usuario. Repite el registro.'
+            }
+            $Key.SetValue('Path', $next, $kind)
+        }
     } catch {
         $env:PATH = $previous
         throw
@@ -364,7 +422,7 @@ function Start-Luchtar($Name, $Selection) {
     $names = (Get-WslText @('--list','--all','--quiet')) -split '\r?\n'
     if (Test-Path -LiteralPath $Selection) {
         $file = Get-Item -LiteralPath $Selection -Force
-        if ($file.PSIsContainer -or $file.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        if ($file.PSIsContainer -or $file.LinkType -or $file.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw 'Seleccion enlazada o no regular. Se conserva.'
         }
         $saved = [IO.File]::ReadAllText($Selection)
@@ -385,29 +443,37 @@ function Start-Luchtar($Name, $Selection) {
     }
     if (!$create) { Assert-Wsl2 $Name }
     $path = Join-Path $env:USERPROFILE '.wslconfig'
-    $values = Set-WslPolicy $path $script:Support
-    $modified = (Get-Item -Force -LiteralPath $path).LastWriteTimeUtc
-    foreach ($vm in (Get-Process -Name vmmemWSL -ErrorAction SilentlyContinue)) {
-        if ($vm.StartTime -and $modified -gt $vm.StartTime.ToUniversalTime()) {
-            throw 'Cambio global pendiente. Guarda el trabajo y reinicia la VM de WSL antes de repetir.'
+    $values = $null
+    if (Test-Path -LiteralPath $path) {
+        $values = Set-WslPolicy $path $script:Support
+        $modified = (Get-Item -Force -LiteralPath $path).LastWriteTimeUtc
+        foreach ($vm in (Get-Process -Name vmmemWSL -ErrorAction SilentlyContinue)) {
+            if ($vm.StartTime -and $modified -gt $vm.StartTime.ToUniversalTime()) {
+                throw 'Cambio global pendiente. Guarda el trabajo y reinicia la VM de WSL antes de repetir.'
+            }
         }
     }
-    $prepare = $create -or !(Test-Luchtar $Name)
-    if ($prepare) {
-        $action = if ($create) { 'Crear Ubuntu 24.04 WSL2 y preparar' } else { 'Preparar' }
-        if ((Read-Host "$action $Name con root e instalar Luchtar [s/N]") -ne 's') { throw 'Preparacion cancelada.' }
-        $sha = Get-OfficialMain
-        $payload = (Invoke-RestMethod "$script:Repo/contents/provision.sh?ref=$sha" -MaximumRedirection 0).content -replace '\s',''
-        if ($payload -cnotmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Entrada Ubuntu no disponible.' }
-        $initial = 'existing'
-        if ($create) {
-            New-Luchtar
-            $initial = 'new'
-        }
-        Start-Ubuntu $Name $payload $values $path $initial
-        if (!(Test-Luchtar $Name)) { throw 'Revisa el usuario predeterminado y la instalacion.' }
+    if (!$create -and (Test-Luchtar $Name)) {
+        $retry = $false
+        Open-Luchtar $Name $Selection $saved $false ([ref]$retry)
+        if (!$retry) { return }
     }
-    Open-Luchtar $Name $Selection $saved $prepare
+    if ($null -eq $values) { $values = Set-WslPolicy $path $script:Support }
+    $action = if ($create) { 'Crear Ubuntu 24.04 WSL2 y preparar' } else { 'Inspeccionar' }
+    if ((Read-Host "$action $Name como root desde Windows (Python 3.12 y certificados via APT si faltan) [s/N]") -ne 's') {
+        throw 'Preparacion cancelada. Repite luchtar para continuar.'
+    }
+    $sha = Get-OfficialMain
+    $payload = Get-OfficialFile $sha 'provision.sh'
+    if ($payload -cnotmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Entrada Ubuntu no disponible.' }
+    $initial = 'existing'
+    if ($create) {
+        New-Luchtar
+        $initial = 'new'
+    }
+    Start-Ubuntu $Name $payload $values $path $initial
+    if (!(Test-Luchtar $Name)) { throw 'Revisa el usuario predeterminado y la instalacion.' }
+    Open-Luchtar $Name $Selection $saved $true
 }
 
 # Neither the terminal nor its input queue can accept this dialog. Only a
@@ -457,14 +523,20 @@ function Start-IsolatedWsl($Name, $Packages) {
     return [Diagnostics.Process]::Start($info)
 }
 
-function Open-Luchtar([string]$Name, $Selection, $Saved, $Prepared) {
+function Open-Luchtar([string]$Name, $Selection, $Saved, $Prepared, $Retry) {
     Assert-Name $Name
     $requests = @{41='git'; 42='gh'; 43='adb'; 44='unzip'; 45='gpg'; 46='unzip gpg';
                   50='refresh'; 51='upgrade git'; 52='upgrade gh'; 53='upgrade adb'; 54='refresh';
                   61='install git'; 62='install gh'; 63='install adb'}
     $session = Start-IsolatedWsl $Name
     try {
-        if ($session.StandardOutput.BaseStream.ReadByte() -ne 46) { throw 'Revisa la instalacion de Ubuntu y su sesion.' }
+        if ($session.StandardOutput.BaseStream.ReadByte() -ne 46) {
+            if ($Reparar -and $Retry) {
+                $Retry.Value = $true
+                return
+            }
+            throw 'Revisa la sesion y el aislamiento de Ubuntu. Usa luchtar -Reparar para revalidar la preparacion.'
+        }
         if ($Selection -and $Name -ne $Saved) { [IO.File]::WriteAllText($Selection, $Name) }
         $menu = if ($Reparar) { 'repair' } elseif ($Prepared) { 'installed' } else { 'home' }
         while (!$session.HasExited) {
@@ -516,18 +588,22 @@ function Open-Luchtar([string]$Name, $Selection, $Saved, $Prepared) {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    $script:Wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
-    Assert-HostPolicy
-    $dir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Luchtar'
-    $target = Join-Path $dir 'luchtar.ps1'
-    if ($PSCommandPath -ne $target) {
-        $sha = Get-OfficialMain
-        if ((Read-Host "main $sha. Registrar $target en PATH de usuario [s/N]") -ne 's') { return }
-        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
-        try { Register-Luchtar $PSCommandPath $target $key } finally { $key.Dispose() }
-        Write-Host 'Comando registrado. Ejecuta luchtar. Si otra consola no ve el cambio, vuelve a iniciar sesion en Windows.'
-        return
+    try {
+        $script:Wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
+        Assert-HostPolicy
+        $dir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Luchtar'
+        $target = Join-Path $dir 'luchtar.ps1'
+        if ($PSCommandPath -ne $target) {
+            $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+            try { Register-Luchtar $PSCommandPath $target $key } finally { $key.Dispose() }
+            Write-Host 'Comando registrado. Ejecuta luchtar. Si otra consola no ve el cambio, vuelve a iniciar sesion en Windows.'
+            exit 0
+        }
+        Assert-Resolution $target
+        Start-Luchtar $Distribution (Join-Path $dir 'distribution.txt')
+        exit 0
+    } catch {
+        [Console]::Error.WriteLine($_.Exception.Message)
+        exit 1
     }
-    Assert-Resolution $target
-    Start-Luchtar $Distribution (Join-Path $dir 'distribution.txt')
 }

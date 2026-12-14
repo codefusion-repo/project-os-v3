@@ -78,7 +78,7 @@ def main():
         elif action != ["disconnect"] and not (
                 len(action) == 2 and action[0] in ("update-status", "update-reconcile", "update-recover")
                 and re.fullmatch(r"[0-9a-f]{64}", action[1])):
-            raise SystemExit("Uso: project-os bridge-local status|disconnect|stop|update-status ID|update-reconcile ID|update-recover ID")
+            raise SystemExit(f"Uso: {launcher.name} bridge-local status|disconnect|stop|update-status ID|update-reconcile ID|update-recover ID")
         if action[0] == "update-status":
             action.insert(1, "--id")
         # Reuse the host-side admin loader even when HEAD, the UI and the
@@ -118,4 +118,6 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, subprocess.SubprocessError):
-        raise SystemExit("No se pudo verificar la distribución instalada. Consulta la recuperación local.") from None
+        raise SystemExit("No se pudo verificar la distribución instalada. Revisa refs, permisos y launcher. "
+                         "Para la interfaz usa luchtar -Reparar. Si hay mantenimiento pendiente, "
+                         "conserva el ID y consulta la recuperación local de Bridge.") from None
