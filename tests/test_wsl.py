@@ -363,7 +363,7 @@ class Preparation(unittest.TestCase):
               patch.object(wsl, "console"), patch.object(wsl, "trusted",
                   side_effect=lambda path, **_: path.lstat() if path.exists() else None),
               patch.object(wsl, "policy_changed", return_value=False),
-              patch.object(wsl, "operator", side_effect=[("projectos", True), ("projectos", False)]),
+              patch.object(wsl, "operator", return_value=("projectos", True)) as operator,
               patch.object(wsl, "account", return_value=user),
               patch.object(wsl, "prepare_operator"), patch.object(wsl, "operational"),
               patch.object(wsl, "base_missing", return_value=()), patch.object(wsl, "apt"),
@@ -375,9 +375,15 @@ class Preparation(unittest.TestCase):
             self.assertEqual(restart.exception.code, wsl.RESTART)
             consent.assert_not_called()
             install.assert_not_called()
-            wsl.provision(self.root, SHA, write, [*limits, "approved:1000"])
+            wsl.provision(self.root, SHA, None, [*limits, "approved:1000"])
             consent.assert_not_called()
+            operator.assert_called_once()
             install.assert_called_once_with("projectos", self.root, SHA, approved=True)
+            with patch.object(wsl, "policy_changed", return_value=True), self.assertRaisesRegex(SystemExit, "Cambió"):
+                wsl.provision(self.root, SHA, None, [*limits, "approved:1000"])
+            with patch.object(user, "pw_uid", 1001), self.assertRaisesRegex(SystemExit, "Cambió"):
+                wsl.provision(self.root, SHA, None, [*limits, "approved:1000"])
+            install.assert_called_once()
 
     def test_effects_override_configuration(self):
         files = {"/proc/1/stat": "1 (systemd) " + "0 " * 20, "/proc/uptime": "100 0",
@@ -536,7 +542,7 @@ class Preparation(unittest.TestCase):
             compile(data, path, "exec")
             self.assertEqual(hashlib.sha256(data + b"\n").hexdigest(), digest)
             return {"provision": provision}
-        namespace["get"] = lambda url: contents[url.split("/")[-1]]
+        namespace["get"] = Mock(side_effect=lambda url: contents[url.split("/")[-1]])
         temporary = tempfile.TemporaryDirectory
         actual = Path.lstat
         parent = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
@@ -546,6 +552,8 @@ class Preparation(unittest.TestCase):
               patch.object(namespace["runpy"], "run_path", side_effect=staged)):
             namespace["bootstrap"]()
             gate["evidence"].assert_called_once_with(SHA)
+            self.assertEqual(namespace["get"].call_count, 4)  # 1 REST + 3 Raw; evidence is mocked.
+            gate["canonical_main"].assert_not_called()
             self.assertEqual(provision.call_args.args[1], SHA)
             self.assertEqual(provision.call_args.args[3], ["nat", "-", "2", "-", "new"])
             with patch.object(parent, "st_uid", 1001), self.assertRaisesRegex(SystemExit, "/opt"):
@@ -554,15 +562,54 @@ class Preparation(unittest.TestCase):
                 namespace["bootstrap"]()
             with patch.dict(contents, {"main": json.dumps({"object": {"sha": "b" * 40}}).encode()}), self.assertRaisesRegex(SystemExit, "cambió"):
                 namespace["bootstrap"]()
-            gate["canonical_main"].return_value = "b" * 40
+            gate["evidence"].side_effect = gate["ProjectError"]("main cambió")
             with self.assertRaisesRegex(SystemExit, "cambió"):
                 namespace["bootstrap"]()
+            gate["evidence"].side_effect = None
             with patch.dict(contents, {"distribution.py": contents["distribution.py"] + b"# changed"}), self.assertRaisesRegex(SystemExit, "fuente administrativa"):
                 namespace["bootstrap"]()
             contents["provision.sh"] += b"# changed"
             with self.assertRaisesRegex(SystemExit, "entrada"):
                 namespace["bootstrap"]()
             provision.assert_called_once()
+
+    def test_bootstrap_continuation_uses_protected_bytes_without_network(self):
+        shell = (ROOT / "provision.sh").read_text()
+        script = shell.split("-ISB -c '", 1)[1].rsplit("'", 1)[0]
+        namespace = {}
+        exec(script.partition("\ntry:\n    bootstrap()")[0], namespace)
+        admin = (b'POLICY = b"fixture policy"\n'
+                 b'def provision(source, sha, atomic, expected):\n'
+                 b'    assert atomic is None and expected[-1] == "approved:1000"\n'
+                 b'    assert (source / "local-bridge/src/project_os_bridge/distribution.py").read_bytes() == POLICY\n'
+                 b'    raise SystemExit("continued")\n')
+        digest = hashlib.sha256(admin + b"\n").hexdigest()
+        data = wsl.installed_source(admin, "projectos")
+        entry = Path("/usr/local/sbin/luchtar")
+        actual = Path.lstat
+        read = Path.read_bytes
+        parent = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=0, st_nlink=1, st_size=len(data))
+        namespace["get"] = Mock(side_effect=AssertionError("unexpected network"))
+        temporary = tempfile.TemporaryDirectory
+        with (patch.object(wsl.sys, "argv", ["", str(ROOT / "provision.sh"), "nat", "-", "2", "-", SHA + ":" + digest, "approved:1000"]),
+              patch.object(Path, "lstat", lambda path: info if path == entry else
+                           parent if path in entry.parents or path == Path("/opt") else actual(path)),
+              patch.object(Path, "read_bytes", lambda path: data if path == entry else read(path)),
+              patch.object(tempfile, "TemporaryDirectory", side_effect=lambda **_: temporary(dir=self.root))):
+            with self.assertRaisesRegex(SystemExit, "continued"):
+                namespace["bootstrap"]()
+            with patch.object(info, "st_uid", 1000), self.assertRaisesRegex(SystemExit, "insegura"):
+                namespace["bootstrap"]()
+            with patch.object(parent, "st_mode", stat.S_IFDIR | 0o777), self.assertRaisesRegex(SystemExit, "inseguro|/opt"):
+                namespace["bootstrap"]()
+            data = wsl.installed_source(admin, "other")
+            with self.assertRaisesRegex(SystemExit, "cambió"):
+                namespace["bootstrap"]()
+            data = wsl.installed_source(admin + b"# changed", "projectos")
+            with self.assertRaisesRegex(SystemExit, "cambió"):
+                namespace["bootstrap"]()
+        namespace["get"].assert_not_called()
 
 
 class Console(unittest.TestCase):

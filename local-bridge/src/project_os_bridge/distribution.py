@@ -47,6 +47,15 @@ def canonical_json(endpoint):
             if response.status != 200 or response.geturl() != url or len(payload) > 1024 * 1024:
                 raise ValueError()
             return json.loads(payload)
+    except urllib.error.HTTPError as exc:
+        reset = exc.headers.get("X-RateLimit-Reset", "")
+        retry = exc.headers.get("Retry-After", "")
+        detail = ""
+        if exc.code in (403, 429) and exc.headers.get("X-RateLimit-Remaining") == "0":
+            detail = " Cuota pública agotada." + (" Reset Unix UTC: " + reset if reset.isdecimal() else "")
+        elif exc.code == 429 or exc.code == 403 and retry:
+            detail = " Límite de solicitudes." + (" Retry-After: " + retry + " s" if retry.isdecimal() else "")
+        raise ProjectError(f"GitHub HTTP {exc.code}.{detail} Conserva la instalación y repite cuando corresponda.") from exc
     except (OSError, ValueError, http.client.HTTPException) as exc:
         raise ProjectError("No se pudo consultar evidencia pública del repositorio canónico.") from exc
 
@@ -59,6 +68,8 @@ def canonical_main(*, api=None):
         if not SHA.fullmatch(sha):
             raise ValueError()
         return sha
+    except ProjectError:
+        raise
     except (KeyError, TypeError, ValueError) as exc:
         raise ProjectError("No se confirmó main del remoto oficial.") from exc
 
@@ -684,15 +695,18 @@ def install(confirm=terminal_consent, *, source=None, recover=None, startup=Fals
         return bridge_update(kit, bound, confirm)
     if os.path.lexists(home / ".project-os-bridge"):
         raise ProjectError("Existe una instancia privada sin distribución vinculada. Se conserva.")
-    target = canonical_main()
+    # The host already consented to this exact initial revision. evidence()
+    # verifies main itself; no second human wait or second CI read is needed.
+    target = expected_revision if initial_approved else canonical_main()
     if expected_revision is not None and target != expected_revision:
         raise ProjectError("main cambió respecto del alta autorizada. Se conserva.")
     approved = evidence(target)
     if initial_approved:
         print("Instalar Luchtar", "Revisión " + target, "Destino " + str(kit), sep="\n")
-    elif not confirm("Instalar Luchtar", ["Revisión " + target, "Destino " + str(kit)]):
-        return False
-    evidence(target, expected=approved)
+    else:
+        if not confirm("Instalar Luchtar", ["Revisión " + target, "Destino " + str(kit)]):
+            return False
+        evidence(target, expected=approved)
     installation_parent(kit, home, create=True)
     with tempfile.TemporaryDirectory(prefix=".project-os-bootstrap.", dir=kit.parent) as stage:
         stage = Path(stage)

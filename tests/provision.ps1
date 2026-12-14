@@ -331,9 +331,11 @@ other=custom
       function Get-AdministrativeDigest($Sha) { return ('f' * 64) }
       $priorSource = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("'fixture'"))
       $official = $priorSource
+      $script:RegistrationRequests = 0
       $run = @{event='push'; head_branch='main'; head_sha=('a' * 40); status='completed'; conclusion='success'
                head_repository=@{full_name='codefusion-repo/project-os-v3'}}
       function Invoke-RestMethod($Uri, $MaximumRedirection) {
+          $script:RegistrationRequests++
           if ($Uri -eq "$script:Repo/git/ref/heads/main") { return @{object=@{sha=('b' * 40)}} }
           if ($Uri -like "$script:Repo/actions/workflows/*") {
               Assert-True ($Uri.EndsWith("event=push&branch=main&status=success&per_page=100&page=1")) 'consulta de pushes integrados'
@@ -349,7 +351,9 @@ other=custom
         Assert-Blocked { Register-Luchtar $source $target $key } 'Conflicto'
         Remove-Item Function:luchtar
         Assert-True (!(Test-Path $target) -and !$key.Writes) 'sin reemplazar comando'
+        $script:RegistrationRequests = 0
         Register-Luchtar $source $target $key
+        Assert-True ($script:RegistrationRequests -eq 3) 'registro con digest simulado: dos main y una descarga de launcher'
         Register-Luchtar $source $target $key
         Assert-True ($key.Writes -eq 1 -and $key.Raw -ceq ('%USERPROFILE%\Tools;' + (Split-Path $target))) 'PATH original y registro unico'
         $resolved = & "$PSHOME/pwsh" -NoProfile -Command '(Get-Command luchtar).Path; luchtar'

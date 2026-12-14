@@ -917,14 +917,18 @@ service.prepare_ui(current, target)
         install = policy["install"]
         rejected = Mock(side_effect=AssertionError("unexpected consent"))
         with patch.dict(os.environ, {"HOME": str(self.home)}):
-            with self.assertRaisesRegex(policy["ProjectError"], "main cambió"):
+            with self.assertRaises(policy["ProjectError"]):
                 install(rejected, expected_revision="f" * 40, initial_approved=True)
             self.assertFalse(self.kit.exists())
             rejected.assert_not_called()
             # A successful preauthorized initial publication asks no questions.
             mask = os.umask(0o077)
             try:
-                self.assertTrue(install(rejected, expected_revision=self.sha, initial_approved=True))
+                original = install.__globals__["canonical_json"]
+                with patch.dict(install.__globals__, {"canonical_json": Mock(side_effect=original)}) as scope:
+                    self.assertTrue(install(rejected, expected_revision=self.sha, initial_approved=True))
+                    self.assertEqual(scope["canonical_json"].call_count, 6)
+                    self.assertEqual(scope["canonical_json"].call_args_list[-1].args[0], "git/ref/heads/main")
             finally:
                 os.umask(mask)
             self.assertTrue(self.launcher.is_file())
