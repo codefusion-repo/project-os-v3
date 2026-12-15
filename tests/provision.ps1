@@ -19,7 +19,13 @@ function Assert-Blocked([scriptblock]$Action, $Reason) {
     }
     throw "Se esperaba bloqueo: $Reason"
 }
-function Get-CimInstance { return $script:Machine }
+function Get-CimInstance($ClassName, $Filter, $ErrorAction) {
+    if ($ClassName -eq 'Win32_OptionalFeature') {
+        Assert-True ($Filter -eq "Name='VirtualMachinePlatform'") 'consulta VMP'
+        return @{InstallState=$script:VmpState}
+    }
+    return $script:Machine
+}
 function Get-Process($Name, $ErrorAction) {
     Assert-True ($Name -eq 'vmmemWSL') 'consulta solo VM WSL'
     if ($script:ResidualVm) { return @{ StartTime = $script:VmStart } }
@@ -41,6 +47,7 @@ function Invoke-WslFixture {
     $global:LASTEXITCODE = 0
     switch -Exact ("$args") {
         '--version' {
+            if ($script:VersionCode) { $global:LASTEXITCODE = $script:VersionCode; return }
             if (!$script:Enabled) { $global:LASTEXITCODE = 1; return }
             return 'WSL 2.6.1.0'
         }
@@ -84,6 +91,7 @@ $script:Support = @{ Named = $true; Windows11 = $true; Network = $true; Modern =
 $legacy = @{ Windows11 = $false; Network = $false; Modern = $false }
 $script:Calls = @()
 $script:Enabled = $false
+$script:VmpState = 1
 $script:Answer = 'n'
 Assert-Blocked { Initialize-Wsl } 'WSL pendiente'
 Assert-True (!$script:Enabled) 'no instalar sin consentimiento'
@@ -96,6 +104,23 @@ $script:EnableCode = 0
 $null = Initialize-Wsl
 $null = Initialize-Wsl
 Assert-True (@($script:Calls -match '^enable ').Count -eq 2) 'WSL operativo no se reinstala'
+$script:VmpState = 2
+$script:Answer = 'n'
+$before = $script:Calls.Count
+Assert-Blocked { Initialize-Wsl } 'WSL pendiente'
+Assert-True ($script:Calls.Count -eq $before) 'VMP deshabilitado: rechazo sin iniciar WSL'
+$script:Answer = 's'
+Assert-Blocked { Initialize-Wsl } 'Reinicia Windows'
+Assert-True ($script:Calls.Count -eq $before + 1 -and $script:Calls[-1] -match '^enable ') 'VMP: salida nativa 0 no permite continuar antes del reinicio'
+$script:VmpState = 1
+$feedback = Initialize-Wsl 6>&1 | Out-String
+Assert-True ($feedback -match 'Enter' -and $feedback -match 'UAC') 'feedback visible antes de la consulta de version'
+Assert-True ($script:Calls[-1] -eq '--version') 'continuidad con WSL habilitado'
+$script:VersionCode = 3010
+$before = $script:Calls.Count
+Assert-Blocked { Initialize-Wsl } 'Reinicia Windows'
+Assert-True ($script:Calls.Count -eq $before + 1 -and $script:Calls[-1] -eq '--version') 'no reinstalar ante reinicio pendiente de consulta nativa'
+$script:VersionCode = 0
 
 $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 $null = [IO.Directory]::CreateDirectory($dir)
@@ -526,6 +551,9 @@ print(hashlib.sha256(source + b"\n").hexdigest())
         $script:InstallCode = -1
         Assert-Blocked { New-Luchtar } 'No se confirmo el alta'
         Assert-True ($script:Calls[-1] -match '^--install' -and $script:Names -eq 'Otra Ubuntu') 'fallo real de alta'
+        $script:InstallCode = 3010
+        Assert-Blocked { New-Luchtar } 'Reinicia Windows'
+        Assert-True ($script:Calls[-1] -match '^--install') 'sin consultar destino tras reinicio pendiente'
         $script:InstallCode = 0
         $script:CIConclusion = 'failure'
         $before = @($script:Calls -match '^--install').Count
@@ -540,7 +568,7 @@ print(hashlib.sha256(source + b"\n").hexdigest())
         $before = $script:Prompts
         Start-Luchtar '' $selection
         Assert-True ($script:Prompts -eq $before) 'apertura directa sin volver a consentir'
-        Assert-True ('--help' -notin $script:Calls -and @($script:Calls -match '^--install').Count -eq 2) 'un fallo y una alta sin ayuda'
+        Assert-True ('--help' -notin $script:Calls -and @($script:Calls -match '^--install').Count -eq 3) 'un fallo, reinicio pendiente y una alta sin ayuda'
         Assert-True (@($script:Calls -match '^--terminate Luchtar$').Count -eq 1) 'reinicio local'
         $root = @($script:Calls -match '^--distribution Luchtar --user root')
         Assert-True ($root.Count -eq 2 -and $root[0].EndsWith(' new-approved') -and $root[1].EndsWith(' approved:1000')) 'OOBE y recuperacion root tras reinicio'

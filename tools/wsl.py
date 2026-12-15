@@ -214,12 +214,20 @@ def prepare_operator(name, create, fresh):
 
 
 def config(text):
-    parsed = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=("#", ";"))
+    # WSL accepts '=' and '#' comments, not ConfigParser's full INI grammar.
+    # Reject ambiguous physical lines before relying on the native interop policy.
+    require(not re.search(r"\\\r?\n|[\x00-\x08\x0b\x0c\x0e-\x1f]|\r(?!\n)|[^\S \t\r\n]", text)
+            and all(re.fullmatch(r"[ \t]*(?:[#;].*|\[[A-Za-z][A-Za-z0-9]*\][ \t]*(?:#.*)?|"
+                                 r"[A-Za-z][A-Za-z0-9]*[ \t]*=.*)?", line)
+                    for line in text.replace("\r\n", "\n").split("\n")),
+            "Sintaxis ambigua en /etc/wsl.conf. Se conserva.")
+    parsed = configparser.ConfigParser(interpolation=None, delimiters=("=",), inline_comment_prefixes=("#",))
     try:
         parsed.read_string(text)
     except configparser.Error:
         raise ValueError("Revisa la sintaxis de /etc/wsl.conf.") from None
-    require(not parsed.defaults() and len({s.lower() for s in parsed}) == len(parsed),
+    require(not parsed.defaults() and len({s.lower() for s in parsed}) == len(parsed)
+            and all("\n" not in value for section in parsed.sections() for value in parsed[section].values()),
             "Secciones ambiguas en /etc/wsl.conf. Se conserva.")
     return {s.lower(): parsed[s] for s in parsed.sections()}
 
@@ -369,9 +377,10 @@ def effective(since, expected, *, quiet=False):
     mounts = [line.split(" - ", 1) for line in Path("/proc/self/mountinfo").read_text().splitlines()]
     shared = any(right.split()[0] in {"9p", "drvfs", "virtiofs"} and left.split()[4] != "/usr/lib/wsl/drivers"
                  for left, right in mounts)
-    interop = any(p.read_text().startswith("enabled")
-                  for p in Path("/proc/sys/fs/binfmt_misc").glob("WSLInterop*"))
-    if (Path("/proc/1/comm").read_text().strip() != "systemd" or shared or interop
+    # WSL2's VM-wide binfmt handler is not the distro's interop permission.
+    # Validate the protected per-distro policy at provision/dispatch, and
+    # verify boot time and actual shared mounts here. Do not touch VM handlers.
+    if (Path("/proc/1/comm").read_text().strip() != "systemd" or shared
             or since > boot + start / os.sysconf("SC_CLK_TCK") + 1):
         print("Revisa montajes, interop y systemd. Guarda el trabajo antes de reiniciar la distribución desde Windows.",
               file=sys.stderr)
@@ -582,7 +591,9 @@ def provision(source, sha, atomic_file, expected, *, verify_previous=None, ci_ru
     code = (source / "wsl.py").read_bytes()
     entry = installed_source(code, name)
     prior = entry_bytes(name, renewing=code, verify_previous=verify_previous)
-    publish = entry != prior or policy_changed()
+    publish = (entry != prior or new != old or policy_changed()
+               or (info.st_ctime_ns >= CONSOLE.stat().st_ctime_ns
+                   and (not info.st_mode & stat.S_IROTH or "system.posix_acl_access" in os.listxattr(CONF))))
     print("Crear" if create else "Reutilizar", f"cuenta operativa sin sudo: {name} (home privado).")
     if new != old:
         print(f"/etc/wsl.conf: systemd activo, sin automount, interop ni PATH Windows. Usuario {name}.")
@@ -672,9 +683,19 @@ def dispatch(name, action, args):
 
 
 def main():
-    trusted(CONF)
-    name = (config(CONF.read_text())["user"]["default"] if os.getuid() == 0
-            else pwd.getpwuid(os.getuid()).pw_name)
+    info = trusted(CONF)
+    uid = os.getuid()
+    try:
+        text = CONF.read_bytes().decode()
+    except PermissionError:
+        # A private config need not be made readable. Its root-validated state
+        # must predate the protected entry; an ambiguous timestamp blocks.
+        require(uid != 0 and info.st_ctime_ns < CONSOLE.stat().st_ctime_ns,
+                "No se confirmó wsl.conf privado. Revalida con luchtar -Reparar.")
+        text = None
+    name = config(text)["user"]["default"] if uid == 0 else pwd.getpwuid(uid).pw_name
+    if text is not None:
+        require(configured(text, name) == text, "Revisa el aislamiento de wsl.conf con luchtar -Reparar.")
     require(len(sys.argv) >= 2 and Path(__file__) == CONSOLE and entry_bytes(name),
             "Usa la entrada instalada de Luchtar.")
     dispatch(name, sys.argv[1], sys.argv[2:])

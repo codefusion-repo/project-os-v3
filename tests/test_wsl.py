@@ -43,6 +43,19 @@ class Preparation(unittest.TestCase):
         with self.assertRaises(SystemExit):
             wsl.configured("[user]\ndefault=a\n[USER]\ndefault=b\n", "worker")
 
+    def test_native_config_cannot_be_ambiguous_about_interop(self):
+        valid = wsl.configured("", "worker")
+        for invalid in (
+            valid.replace("enabled=false", "enabled:false", 1),
+            valid.replace("enabled=false", "enabled=\u00a0false", 1),
+            valid.replace("[interop]", "[interop] trailing"),
+            valid.replace("[interop]", "command=other\\\n[interop]"),
+            valid.replace("[interop]\nenabled=false", "[interop]\nenabled=false ; comment"),
+            valid.replace("[interop]\nenabled=false", "[interop]\nenabled=false\n    enabled=true"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(SystemExit):
+                wsl.configured(invalid, "worker")
+
     def test_only_private_operator_created_and_oobe_rejects_unexpected_identity(self):
         user = SimpleNamespace(pw_name="projectos", pw_uid=1000, pw_gid=1000, pw_shell="/bin/bash", pw_dir=str(self.root))
         users = []
@@ -337,15 +350,24 @@ class Preparation(unittest.TestCase):
                 wsl.provision(self.root, SHA, atomic, [*limits, "0"])
             self.assertEqual(restart.exception.code, 75)
             install.assert_not_called()
-            # No replacement required. Both the ACL and a different group are compatible.
+            # Revalidate the protected entry after an external ACL change, but
+            # retain the compatible config itself, including its ACL and group.
             os.setxattr(conf, "system.posix_acl_access", READ_ACL)
-            with patch.object(os, "getegid", return_value=conf.stat().st_gid + 1):
+            stamp = conf.lstat().st_ctime_ns
+            real_stat = Path.stat
+            def entry_stamp(path, *args, **kwargs):
+                if path == entry and kwargs.get("follow_symlinks", True):
+                    return SimpleNamespace(st_ctime_ns=stamp - 1 if atomic.call_count == 2 else stamp + 1)
+                return real_stat(path, *args, **kwargs)
+            with (patch.object(os, "getegid", return_value=conf.stat().st_gid + 1),
+                  patch.object(Path, "stat", entry_stamp)):
                 for _ in range(2):
                     wsl.provision(self.root, SHA, atomic, [*limits, "1102"])
             self.assertEqual(os.getxattr(conf, "system.posix_acl_access"), READ_ACL)
             self.command.assert_not_called()
-            consent.assert_called_once()
-            self.assertEqual(atomic.call_count, 2)
+            self.assertEqual(consent.call_count, 2)
+            self.assertEqual(atomic.call_count, 3)
+            self.assertEqual(atomic.call_args.args[0], entry)
             self.assertEqual(effective.call_args.args[1], limits)
             self.assertEqual(session.call_args_list, [call("worker")] * 2)
             self.assertEqual(install.call_args_list, [call("worker", self.root, SHA, ci_run=None)] * 2)
@@ -395,7 +417,7 @@ class Preparation(unittest.TestCase):
         expected = ["mirrored", "8388608", "4", "4194304"]
         self.command.return_value.stdout = "mirrored"
         with (patch.object(Path, "read_text", lambda path: files[str(path)]),
-              patch.object(Path, "glob", return_value=[]),
+              patch.object(Path, "glob", side_effect=AssertionError("VM-wide binfmt is not a distro policy")),
               patch.object(Path, "iterdir", return_value=[Path("eth0")]),
               patch.object(wsl.time, "time", return_value=200),
               patch.object(wsl.os, "sched_getaffinity", return_value=set(range(4)))):
@@ -405,6 +427,11 @@ class Preparation(unittest.TestCase):
                     wsl.effective(50, values)
             with self.assertRaises(SystemExit):
                 wsl.effective(195, [])
+            files["/proc/1/comm"] = "init\n"
+            with self.assertRaises(SystemExit) as stop:
+                wsl.effective(50, [])
+            self.assertEqual(stop.exception.code, 75)
+            files["/proc/1/comm"] = "systemd\n"
             files["/proc/self/mountinfo"] += "\n4 5 6 7 /mnt/c - 9p drvfs"
             with self.assertRaises(SystemExit) as stop:
                 wsl.effective(50, [])
@@ -617,16 +644,44 @@ class Console(unittest.TestCase):
         self.enterContext(redirect_stdout(io.StringIO()))
 
     def test_open_does_not_require_access_to_private_wsl_conf(self):
-        with (patch.object(wsl, "trusted"), patch.object(wsl, "CONSOLE", Path(wsl.__file__)),
+        info = SimpleNamespace(st_ctime_ns=99)
+        with (patch.object(wsl, "trusted", return_value=info),
+              patch.object(wsl, "CONSOLE", Path(wsl.__file__)),
               patch.object(wsl.sys, "argv", ["luchtar", "open", "home"]),
               patch.object(os, "getuid", return_value=1111), patch.object(wsl.pwd, "getpwuid",
                   return_value=SimpleNamespace(pw_name="worker")),
-              patch.object(Path, "read_text", side_effect=PermissionError),
+              patch.object(Path, "read_bytes", side_effect=PermissionError),
+              patch.object(Path, "stat", return_value=SimpleNamespace(st_ctime_ns=100)),
               patch.object(wsl, "entry_bytes", return_value=b"entry") as verify,
               patch.object(wsl, "dispatch") as launch):
             wsl.main()
             verify.assert_called_once_with("worker")
             launch.assert_called_once_with("worker", "open", ["home"])
+            for changed in (100, 101):
+                info.st_ctime_ns = changed
+                with self.assertRaisesRegex(SystemExit, "wsl.conf privado"):
+                    wsl.main()
+            launch.assert_called_once()
+
+    def test_dispatch_requires_explicit_native_isolation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            conf = Path(directory) / "wsl.conf"
+            valid = wsl.configured("", "worker")
+            with (patch.object(wsl, "CONF", conf), patch.object(wsl, "trusted"),
+                  patch.object(wsl, "CONSOLE", Path(wsl.__file__)),
+                  patch.object(wsl.sys, "argv", ["luchtar", "apt", "git"]),
+                  patch.object(os, "getuid", return_value=0) as uid,
+                  patch.object(wsl.pwd, "getpwuid", return_value=SimpleNamespace(pw_name="worker")),
+                  patch.object(wsl, "entry_bytes", return_value=b"entry"),
+                  patch.object(wsl, "dispatch") as launch):
+                for user_id in (0, 1111):
+                    uid.return_value = user_id
+                    conf.write_text(valid.replace("[interop]\nenabled=false", "[interop]\nenabled=true"))
+                    with self.assertRaisesRegex(SystemExit, "aislamiento"):
+                        wsl.main()
+                    conf.write_text(valid)
+                    wsl.main()
+                self.assertEqual(launch.call_args_list, [call("worker", "apt", ["git"])] * 2)
 
     def test_jobs_cannot_authorize_apt_or_open_human_ui(self):
         with (patch.object(wsl, "account", return_value=SimpleNamespace(pw_uid=1001)),
