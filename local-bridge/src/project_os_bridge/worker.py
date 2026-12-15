@@ -318,7 +318,7 @@ def dispatch(jobs, job, enabled):
                 truncated=tuple(capture.values()), **recovered_result(result))
 
 
-def run_pending(jobs, *, enabled, notify=None):
+def run_pending(jobs, *, enabled):
     stopped = threading.Event()
 
     def active():
@@ -330,8 +330,7 @@ def run_pending(jobs, *, enabled, notify=None):
             pending = set()
             try:
                 while True:
-                    if notify is not None:
-                        notify()
+                    jobs.notify()
                     if len(pending) < SLOT_LIMIT:
                         for actor, ident in jobs.unconfirmed_jobs():
                             reconcile(jobs, actor, ident, automatic=True)

@@ -386,7 +386,7 @@ def exclusive_http_service(root):
         os.close(fd)
 
 
-def serve_with_worker(server, jobs, verifier, readiness, *, notify=None):
+def serve_with_worker(server, jobs, verifier, readiness):
     stop = threading.Event()
     failed = threading.Event()
 
@@ -411,7 +411,7 @@ def serve_with_worker(server, jobs, verifier, readiness, *, notify=None):
                     return (stamp is not None and not stop.is_set() and not server.should_exit
                             and verifier.access_stamp() == stamp)
 
-                run_pending(jobs, enabled=enabled, notify=notify)
+                run_pending(jobs, enabled=enabled)
                 stop.wait(0.25)
         except Exception:
             # Exceptions may include private paths or user command input.
@@ -473,13 +473,20 @@ def main():
             last_notification_poll = float("-inf")
             notice = None
             with ThreadPoolExecutor(max_workers=1) as notifications:
-                def notify():
+                lock = threading.Lock()
+                def notify(ident=None):
                     nonlocal last_notification_poll, notice
-                    if (notice is None or notice.done()) and time.monotonic() - last_notification_poll >= 2:
-                        last_notification_poll = time.monotonic()
-                        notice = notifications.submit(poll_notifications, jobs)
+                    with lock:
+                        if (notice is None or notice.done()) and (ident is not None or time.monotonic() - last_notification_poll >= 10):
+                            if ident is None:
+                                last_notification_poll = time.monotonic()
+                            try:
+                                notice = notifications.submit(poll_notifications, jobs, ident)
+                            except RuntimeError:
+                                pass  # Durable terminal state remains available after shutdown.
 
-                serve_with_worker(server, jobs, verifier, readiness, notify=notify)
+                jobs.notify = notify
+                serve_with_worker(server, jobs, verifier, readiness)
     except (OSError, RuntimeError, ValueError, sqlite3.Error):
         parser.exit(1 if stage == "worker" else 2, f"BRIDGE_STARTUP_FAILURE stage={stage}\n")
 

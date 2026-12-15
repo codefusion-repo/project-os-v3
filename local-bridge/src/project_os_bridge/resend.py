@@ -352,10 +352,8 @@ def notify_event(root, kind, ident, state, ended, *, path=None, metadata=None):
     """
     path = path or session_path()
     try:
-        if not eligible(preferences(path), kind, ended):
-            return False
         target = receipt_path(root, kind, ident, state)
-        if os.path.lexists(target):
+        if os.path.lexists(target) or not os.path.lexists(path.with_name("notifications.json")):
             return False
         with preference_lock(path):
             prefs = preferences(path)
@@ -408,14 +406,14 @@ def notify_maintenance(root, record, *, path=None):
     return False
 
 
-def poll_notifications(jobs, *, path=None):
-    """Reconcile durable terminal state, not a second queue or execution engine."""
+def poll_notifications(jobs, ident=None, *, path=None):
+    """Send one persisted Job by ID, or reconcile durable terminal state."""
     path = path or session_path()
     try:
         prefs = preferences(path)
         if prefs is None or not (prefs["jobs"] or prefs["maintenance"]):
             return
-        if prefs["maintenance"]:
+        if ident is None and prefs["maintenance"]:
             for record in maintenance_records(jobs.root.parent / "service/maintenance", strict=False):
                 if (record["state"] in MAINTENANCE_STATES and eligible(prefs, "maintenance", record["updated_at"])
                         and not os.path.lexists(receipt_path(jobs.root, "maintenance", record["request"]["id"], record["state"]))):
@@ -427,7 +425,8 @@ def poll_notifications(jobs, *, path=None):
             with jobs.transaction(write=False) as conn:
                 rows = conn.execute("SELECT id,state,ended_at FROM jobs WHERE ended_at>=? "
                                     "AND state IN ('SUCCEEDED','FAILED','CANCELLED','INTERRUPTED') "
-                                    "ORDER BY ended_at", (since,)).fetchall()
+                                    + ("ORDER BY ended_at" if ident is None else "AND id=?"),
+                                    (since,) if ident is None else (since, ident)).fetchall()
             for row in rows:
                 if os.path.lexists(receipt_path(jobs.root,"jobs",row["id"],row["state"])):
                     continue

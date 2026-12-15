@@ -108,8 +108,8 @@ class NotificationTests(unittest.TestCase):
             self.jobs.finish(ident, state, cleanup="confirmed", exit_code=0 if state=="SUCCEEDED" else 1)
         return ident
 
-    def poll(self):
-        resend.poll_notifications(self.jobs, path=self.path)
+    def poll(self, ident=None):
+        resend.poll_notifications(self.jobs, ident, path=self.path)
 
     def test_opt_in_no_history_and_session_preserved(self):
         ident = self.terminal("SUCCEEDED")
@@ -267,9 +267,36 @@ class NotificationTests(unittest.TestCase):
         self.enable()
         ident=self.jobs.submit("fixture",["/usr/bin/true"],str(self.root),"worker")["job_id"]
         self.request.side_effect=OSError("private")
-        run_pending(self.jobs,enabled=lambda:True,notify=self.poll)
+        self.jobs.notify = Mock(side_effect=self.poll)
+        run_pending(self.jobs,enabled=lambda:True)
+        self.jobs.notify.assert_any_call(ident)
         self.assertEqual(self.jobs.get("fixture",ident)["state"],"SUCCEEDED")
         self.request.assert_called_once()
+
+    def test_queued_cancellation_notifies_only_persisted_job(self):
+        self.enable()
+        pending = self.terminal("FAILED")
+        self.jobs.notify = Mock(side_effect=self.poll)
+        with patch.object(resend, "maintenance_records", side_effect=AssertionError("No history scan")):
+            ident = self.terminal("CANCELLED")
+            self.jobs.cancel("fixture", ident)
+        self.jobs.notify.assert_called_once_with(ident)
+        self.request.assert_called_once()
+        self.assertEqual(resend.notification_status(self.state, "jobs", ident, "CANCELLED")["outcome"], "ACCEPTED")
+        self.assertIsNone(resend.notification_status(self.state, "jobs", pending, "FAILED"))
+        self.poll()
+        self.assertEqual(self.request.call_count, 2)
+
+    def test_running_cancellation_notifies_after_finish_only(self):
+        self.enable()
+        ident = self.jobs.submit("fixture", ["true"], str(self.root), "running-cancel")["job_id"]
+        self.jobs.claim()
+        self.jobs.notify = Mock(side_effect=self.poll)
+        self.jobs.cancel("fixture", ident)
+        self.jobs.notify.assert_not_called()
+        self.jobs.finish(ident, "SUCCEEDED", cleanup="confirmed", exit_code=0)
+        self.jobs.notify.assert_called_once_with(ident)
+        self.assertEqual(resend.notification_status(self.state, "jobs", ident, "CANCELLED")["outcome"], "ACCEPTED")
 
     def test_invalid_preferences_do_not_break_status_or_session(self):
         m.save(self.path.with_name("notifications.json"),{"invalid":True})
