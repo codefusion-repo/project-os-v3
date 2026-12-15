@@ -14,17 +14,33 @@ function Get-WslText([string[]]$Arguments) {
         [Console]::OutputEncoding = $encoding
         $env:WSL_UTF8 = $utf8
     }
-    if ($LASTEXITCODE -ne 0) { throw "Fallo de wsl $Arguments. Comprueba WSL2 y reinicia Windows si esta pendiente." }
-    return (($output -join [Environment]::NewLine).Replace([string][char]0, '').Trim())
+    $code = $LASTEXITCODE
+    $message = ($output -join [Environment]::NewLine).Replace([string][char]0, '').Trim()
+    if ($code -ne 0) {
+        if ($message) { Write-Host $message }
+        if ($code -in 3010,1641) { throw 'Reinicia Windows y ejecuta de nuevo luchtar.' }
+        throw "Fallo de wsl $Arguments (codigo $code). Si Windows solicito reiniciar, reinicia y ejecuta de nuevo luchtar. Si no, revisa el diagnostico nativo."
+    }
+    return $message
 }
 
 function Initialize-Wsl {
-    try { $version = Get-WslText @('--version') } catch {
+    # Like WSL's native installer, detect a disabled VMP before requesting Ubuntu.
+    # A successful native prerequisite install can report reboot yet exit 0.
+    $vmp = Get-CimInstance -ClassName Win32_OptionalFeature -Filter "Name='VirtualMachinePlatform'" -ErrorAction SilentlyContinue
+    $reboot = $vmp.InstallState -in 2,3
+    $version = $null
+    if (!$reboot) {
+        Write-Host 'Comprobando WSL. Si falta WSL o necesita actualizarse y la consola queda esperando, pulsa Enter una vez para iniciar la instalacion nativa. Confirma UAC si aparece y espera; puede no mostrar progreso.'
+        try { $version = Get-WslText @('--version') } catch {}
+    }
+    if ($reboot -or !$version) {
         if ((Read-Host 'Habilitar WSL2 en Windows [s/N]') -ne 's') { throw 'WSL pendiente.' }
-        Write-Host 'Se instalara WSL sin distribuciones mediante Windows.'
+        Write-Host 'Windows instalara WSL sin distribuciones. Confirma UAC y espera a que termine.'
         $process = Start-Process -FilePath $script:Wsl -ArgumentList '--install','--no-distribution' -Verb RunAs -Wait -PassThru
-        if ($process.ExitCode -in 3010,1641) { throw 'Reinicia Windows y repite el mismo comando.' }
+        if ($process.ExitCode -in 3010,1641) { throw 'Reinicia Windows y ejecuta de nuevo luchtar.' }
         if ($process.ExitCode) { throw 'WSL no instalado. Revisa la virtualizacion y las caracteristicas de Windows.' }
+        if ($reboot) { throw 'VirtualMachinePlatform habilitado por Windows. Reinicia Windows y ejecuta de nuevo luchtar antes de crear Ubuntu.' }
         $version = Get-WslText @('--version')
     }
     if ($version -notmatch '(\d+\.\d+\.\d+(?:\.\d+)?)') { throw 'Version de WSL indeterminada. Comprueba wsl --version.' }
@@ -279,6 +295,7 @@ function New-Luchtar {
         }
     }
     & $script:Wsl --install Ubuntu-24.04 --name Luchtar --version 2 --no-launch
+    if ($LASTEXITCODE -in 3010,1641) { throw 'Reinicia Windows y ejecuta de nuevo luchtar.' }
     if ($LASTEXITCODE) { throw 'No se confirmo el alta. Revisa WSL2 y repite tras reiniciar Windows si se solicita.' }
     Assert-Wsl2 'Luchtar'
 }
