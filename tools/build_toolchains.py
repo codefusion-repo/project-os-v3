@@ -1,6 +1,5 @@
 """Native SDK administration: official archives, private staging, no project or auth writes."""
 from contextlib import nullcontext
-import fcntl
 import hashlib
 import json
 import os
@@ -287,11 +286,11 @@ def stderr_reason(output):
     return "stderr no reconocido (contenido omitido por privacidad)"
 
 
-def version_probe(provider, binary, flag, *, env=None, cwd=None, timeout=30):
+def version_probe(installer_environment, binary, flag, *, env=None, cwd=None, timeout=30):
     try:
         with (tempfile.TemporaryDirectory(dir="/tmp") if env is None else nullcontext(cwd)) as directory:
             result = subprocess.run([str(binary), flag],
-                                    env=provider.installer_environment(Path(directory)) if env is None else env,
+                                    env=installer_environment(Path(directory)) if env is None else env,
                                     cwd=directory, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                     errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -335,7 +334,7 @@ def observe(provider, tool):
             ok = False
             continue
         arg = "version" if name == "adb" else "-version" if name in ("java", "javac") else "--version"
-        rc, version, reason = version_probe(provider, path, arg)
+        rc, version, reason = version_probe(provider.installer_environment, path, arg)
         verified = rc == 0 and bool(version)
         if managed:
             binary = root / ("cmdline-tools/latest/bin/sdkmanager" if name == "sdkmanager"
@@ -408,7 +407,7 @@ def android_packages(provider, ui, root, *, executable=None, quiescent=lambda: T
     return ok
 
 
-def staged_source(provider, ui, tool, stage, version, url, digest, folder):
+def staged_source(installer_environment, ui, tool, stage, version, url, digest, folder):
     archive = stage / "archive"
     ui.progress("Descargando y verificando SHA-256 de " + TOOLS[tool][0] + "…")
     download(url, digest, archive)
@@ -431,7 +430,7 @@ def staged_source(provider, ui, tool, stage, version, url, digest, folder):
     if not all(p.is_file() and os.access(p, os.X_OK) and p.resolve().is_relative_to(source.resolve()) for p in binaries):
         raise ToolchainError("Ejecutables esperados ausentes o fuera del SDK")
     # Run all version probes against the staged SDK. npm/npx must resolve its Node.
-    env = provider.installer_environment(stage)
+    env = installer_environment(stage)
     env["PATH"] = str(source / "bin") + os.pathsep + env["PATH"]
     if tool == "flutter":
         env["CI"] = "true"
@@ -444,7 +443,7 @@ def staged_source(provider, ui, tool, stage, version, url, digest, folder):
     for binary in binaries:
         flag = "-version" if tool == "jdk" else "--version"
         ui.progress("Verificando " + binary.name + "…")
-        rc, observed_version, reason = version_probe(provider, binary, flag, env=env, cwd=stage, timeout=180)
+        rc, observed_version, reason = version_probe(installer_environment, binary, flag, env=env, cwd=stage, timeout=180)
         if rc:
             raise ToolchainError(binary.name + " falló (exit " + str(rc) + "): " + reason)
         if tool == "jdk" or binary == binaries[0]:
@@ -453,80 +452,6 @@ def staged_source(provider, ui, tool, stage, version, url, digest, folder):
         ui.progress(binary.name + " · versión " + (observed_version or "disponible"))
     write_receipt(source, tool, version, url, digest)
     return source
-
-
-def legacy_node(provider):
-    """Candidate only; a historical path is not proof of archive identity."""
-    root = provider.provider_directory() / "node"
-    return (provider.owned_directory(root) and not os.path.lexists(root / MARKER)
-            and all((root / "bin" / name).is_file() for name in TOOLS["node"][1]))
-
-
-def tree_identity(directory):
-    """Compare the complete release tree, including symbolic links, without following them."""
-    result = {}
-    for path in directory.rglob("*"):
-        relative = str(path.relative_to(directory))
-        if relative == MARKER:
-            continue
-        info = path.lstat()
-        if stat.S_ISLNK(info.st_mode):
-            result[relative] = ("link", os.readlink(path))
-        elif stat.S_ISDIR(info.st_mode):
-            result[relative] = ("directory",)
-        elif stat.S_ISREG(info.st_mode):
-            with path.open("rb") as stream:
-                result[relative] = ("file", hashlib.file_digest(stream, "sha256").hexdigest(),
-                                    bool(info.st_mode & 0o111))
-        else:
-            raise ToolchainError("Node histórico contiene un tipo de archivo inesperado")
-    return result
-
-
-def historical_node_release(provider, directory):
-    rc, output = provider.probe([str(directory / "bin/node"), "--version"])
-    version = output.strip()
-    if rc or not re.fullmatch(r"v\d+\.\d+\.\d+", version):
-        raise ToolchainError("No se pudo identificar la versión de Node histórico")
-    arch = {"x86_64": "x64", "aarch64": "arm64"}.get(platform.machine())
-    if not arch:
-        raise ToolchainError("Arquitectura Node no soportada")
-    folder = "node-" + version + "-linux-" + arch
-    filename = folder + ".tar.xz"
-    base = "https://nodejs.org/dist/" + version + "/"
-    digest = node_checksum(base, filename)
-    return version, base + filename, digest, folder
-
-
-def adopt_node(provider, ui, root):
-    directory = root / "node"
-    if not legacy_node(provider):
-        raise ToolchainError("No se encontró una instalación histórica verificable")
-    version, url, digest, folder = historical_node_release(provider, directory)
-    if not ui.confirm("Administrar Node histórico", [
-            "Versión: " + version, "Fuente: " + url, "SHA-256: " + digest,
-            "Se compara todo el SDK con la distribución oficial; no se reemplaza ningún archivo.",
-            "Solo se registra el receipt y protege el directorio si todos los archivos coinciden."]):
-        return False
-    with tempfile.TemporaryDirectory(dir=root, prefix=".node-verify-") as name:
-        stage = Path(name)
-        archive = stage / "archive"
-        ui.progress("Descargando referencia oficial de Node…")
-        download(url, digest, archive)
-        extract(archive, stage / "content", False)
-        reference = stage / "content" / folder
-        ui.progress("Comparando archivos, enlaces y permisos de ejecución…")
-        if not legacy_node(provider) or tree_identity(directory) != tree_identity(reference):
-            raise ToolchainError("Node histórico difiere de la release oficial; se conserva sin adoptar")
-        old_mode = stat.S_IMODE(directory.stat().st_mode)
-        directory.chmod(0o700)
-        try:
-            write_receipt(directory, "node", version, url, digest)
-        except BaseException:
-            directory.chmod(old_mode)
-            raise
-    ui.show("Node.js / npm / npx", ["Instalación histórica verificada y administrada sin reemplazar archivos."])
-    return True
 
 
 def error_detail(exc):
@@ -602,8 +527,7 @@ def _manage(provider, tool, action, ui, *, quiescent):
     if not provider.ubuntu() or os.getuid() == 0:
         ui.show(title, ["Se requiere Ubuntu/WSL y usuario sin privilegios."])
         return False
-    adoption = action == "adopt" and tool == "node" and legacy_node(provider)
-    if not adoption and (os.path.lexists(dst) or action in ("update", "remove", "adopt")) and not previous:
+    if (os.path.lexists(dst) or action in ("update", "remove")) and not previous:
         ui.show(title, ["SDK sin receipt administrado. Se conserva; no se reemplazan ni retiran instalaciones ajenas."])
         return False
     if tool == "node" and previous and action in ("configure", "update", "remove"):
@@ -627,111 +551,97 @@ def _manage(provider, tool, action, ui, *, quiescent):
         ui.show(title, ["Detén Local Bridge y cierra compilaciones locales antes de reemplazar o retirar SDKs."])
         return False
     stage_name = "Preparar prefijo privado"
-    lock = None
     try:
-        if not provider.owned_directory(root, create=True, private=True):
-            raise ToolchainError("Prefijo de SDKs inseguro")
-        lock = os.open(root / ".toolchains.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-        stage_name = "Adquirir exclusión de herramientas"
-        info = os.fstat(lock)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
-            raise PermissionError("Lock inseguro")
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if receipt(provider, tool) != previous or os.path.lexists(dst) != bool(previous or adoption):
-            raise ToolchainError("El estado del SDK cambió; vuelve a consultar")
-        if adoption:
-            stage_name = "Verificar Node histórico"
-            return adopt_node(provider, ui, root)
-        backup = root / (".previous-" + tool)
-        if os.path.lexists(backup):
-            ui.show(title, ["Existe una versión anterior retenida por una operación interrumpida.",
-                            "Conserva ambos directorios y revisa el estado antes de reintentar."])
-            return False
-        if action == "remove":
-            if not ui.confirm("Desinstalar " + title, [str(dst), "Solo se retira este SDK gestionado y sus componentes.",
-                                                      "No se borran proyectos, sesiones ni cachés externas."]):
+        with provider.provider_lock():
+            if receipt(provider, tool) != previous or os.path.lexists(dst) != bool(previous):
+                raise ToolchainError("El estado del SDK cambió; vuelve a consultar")
+            backup = root / (".previous-" + tool)
+            if os.path.lexists(backup):
+                ui.show(title, ["Existe una versión anterior retenida por una operación interrumpida.",
+                                "Conserva ambos directorios y revisa el estado antes de reintentar."])
                 return False
-            if not quiescent():
-                return False
-            dst.rename(backup)
-            shutil.rmtree(backup)
-        else:
-            if action not in ("configure", "update"):
-                raise ValueError("Acción desconocida")
-            if previous and tool == "android" and action == "configure":
-                return android_packages(provider, ui, dst, quiescent=quiescent)
-            stage_name = "Consultar release oficial"
-            ui.progress(stage_name + " de " + title + "…")
-            version, url, digest, folder = release(tool)
-            if previous and release_order(previous["version"]) >= release_order(version):
-                if previous["version"] != version:
-                    raise ToolchainError("Versión instalada superior o equivalente. Se conserva el SDK")
-                if previous["sha256"] != digest:
-                    raise ToolchainError("Cambió el digest de la misma release. Se conserva el SDK")
-                ok, lines = observe(provider, tool)
-                ui.show(title, [("Release administrada al día · " + version) if ok else
-                                "SDK administrado pendiente de verificación. Se conserva.", *lines])
-                return ok
-            details = [
-                "Versión: " + version, "Fuente: " + url, "SHA-256: " + digest, "Destino: " + str(dst),
-                "Se verifica la release antes de sustituir el SDK; el anterior se conserva si falla la preparación.",
-                "Cierra compilaciones locales antes de instalar. Una nueva instalación no requiere detener el Bridge."]
-            if tool == "android":
-                details.extend(["Lee el acuerdo Android SDK en https://developer.android.com/studio#terms-and-conditions.",
-                                "Continuar confirma que aceptas ese acuerdo para descargar las herramientas.",
-                                "sdkmanager solicitará por separado las licencias de componentes."])
-            if not ui.confirm(("Actualizar " if previous else "Instalar ") + title, details):
-                return False
-            with tempfile.TemporaryDirectory(dir=root, prefix=".toolchain-") as name:
-                stage = Path(name)
-                stage_name = "Descarga, integridad, extracción y prueba de versión"
-                source = staged_source(provider, ui, tool, stage, version, url, digest, folder)
-                stage_name = "Publicar SDK verificado"
-                if (disruptive and not quiescent()) or receipt(provider, tool) != previous or (
-                        os.path.lexists(dst) != bool(previous)):
-                    raise ToolchainError("Estado de servicio o SDK cambió antes de publicar")
-                # Update Android command-line tools only; keep all packages and licenses.
-                if previous and tool == "android":
-                    current = dst / "cmdline-tools/latest"
-                    # Keep both the former command-line tools and their receipt
-                    # together until the new effective SDK is confirmed.
-                    backup.mkdir(mode=0o700)
-                    shutil.copy2(dst / MARKER, backup / MARKER)
-                    current.rename(backup / "latest")
-                    (source / "cmdline-tools/latest").rename(current)
-                    os.replace(source / MARKER, dst / MARKER)
-                else:
-                    if previous:
-                        dst.rename(backup)
-                    try:
-                        source.rename(dst)
-                    except BaseException:
+            if action == "remove":
+                if not ui.confirm("Desinstalar " + title, [str(dst), "Solo se retira este SDK gestionado y sus componentes.",
+                                                          "No se borran proyectos, sesiones ni cachés externas."]):
+                    return False
+                if not quiescent():
+                    return False
+                dst.rename(backup)
+                shutil.rmtree(backup)
+            else:
+                if action not in ("configure", "update"):
+                    raise ValueError("Acción desconocida")
+                if previous and tool == "android" and action == "configure":
+                    return android_packages(provider, ui, dst, quiescent=quiescent)
+                stage_name = "Consultar release oficial"
+                ui.progress(stage_name + " de " + title + "…")
+                version, url, digest, folder = release(tool)
+                if previous and release_order(previous["version"]) >= release_order(version):
+                    if previous["version"] != version:
+                        raise ToolchainError("Versión instalada superior o equivalente. Se conserva el SDK")
+                    if previous["sha256"] != digest:
+                        raise ToolchainError("Cambió el digest de la misma release. Se conserva el SDK")
+                    ok, lines = observe(provider, tool)
+                    ui.show(title, [("Release administrada al día · " + version) if ok else
+                                    "SDK administrado pendiente de verificación. Se conserva.", *lines])
+                    return ok
+                details = [
+                    "Versión: " + version, "Fuente: " + url, "SHA-256: " + digest, "Destino: " + str(dst),
+                    "Se verifica la release antes de sustituir el SDK; el anterior se conserva si falla la preparación.",
+                    "Cierra compilaciones locales antes de instalar. Una nueva instalación no requiere detener el Bridge."]
+                if tool == "android":
+                    details.extend(["Lee el acuerdo Android SDK en https://developer.android.com/studio#terms-and-conditions.",
+                                    "Continuar confirma que aceptas ese acuerdo para descargar las herramientas.",
+                                    "sdkmanager solicitará por separado las licencias de componentes."])
+                if not ui.confirm(("Actualizar " if previous else "Instalar ") + title, details):
+                    return False
+                with tempfile.TemporaryDirectory(dir=root, prefix=".toolchain-") as name:
+                    stage = Path(name)
+                    stage_name = "Descarga, integridad, extracción y prueba de versión"
+                    source = staged_source(provider.installer_environment, ui, tool, stage, version, url, digest, folder)
+                    stage_name = "Publicar SDK verificado"
+                    if (disruptive and not quiescent()) or receipt(provider, tool) != previous or (
+                            os.path.lexists(dst) != bool(previous)):
+                        raise ToolchainError("Estado de servicio o SDK cambió antes de publicar")
+                    # Update Android command-line tools only; keep all packages and licenses.
+                    if previous and tool == "android":
+                        current = dst / "cmdline-tools/latest"
+                        # Keep both the former command-line tools and their receipt
+                        # together until the new effective SDK is confirmed.
+                        backup.mkdir(mode=0o700)
+                        shutil.copy2(dst / MARKER, backup / MARKER)
+                        current.rename(backup / "latest")
+                        (source / "cmdline-tools/latest").rename(current)
+                        os.replace(source / MARKER, dst / MARKER)
+                    else:
                         if previous:
-                            backup.rename(dst)
-                        raise
-        provider.activate_native_paths()
-        if action == "remove":
-            ui.show(title, ["SDK retirado. Abre otra shell y reconecta el Bridge."])
-            return True
-        if tool == "android":
-            stage_name = "Instalar componentes Android"
-            if not android_packages(provider, ui, dst, quiescent=quiescent if previous else lambda: True):
-                return False
-            # platform-tools can appear only after the native component install.
+                            dst.rename(backup)
+                        try:
+                            source.rename(dst)
+                        except BaseException:
+                            if previous:
+                                backup.rename(dst)
+                            raise
             provider.activate_native_paths()
-        stage_name = "Verificar SDK efectivo"
-        ok, lines = observe(provider, tool)
-        if ok and backup.exists():
-            shutil.rmtree(backup)
-        if not ok and backup.exists():
-            lines = [*lines, "Versión anterior retenida; conserva ambos directorios y revisa el estado."]
-        ui.show(title, [*lines, "Abre otra shell y reconecta el Bridge para aplicar el entorno."])
-        return ok
+            if action == "remove":
+                ui.show(title, ["SDK retirado. Abre otra shell y reconecta el Bridge."])
+                return True
+            if tool == "android":
+                stage_name = "Instalar componentes Android"
+                if not android_packages(provider, ui, dst, quiescent=quiescent if previous else lambda: True):
+                    return False
+                # platform-tools can appear only after the native component install.
+                provider.activate_native_paths()
+            stage_name = "Verificar SDK efectivo"
+            ok, lines = observe(provider, tool)
+            if ok and backup.exists():
+                shutil.rmtree(backup)
+            if not ok and backup.exists():
+                lines = [*lines, "Versión anterior retenida; conserva ambos directorios y revisa el estado."]
+            ui.show(title, [*lines, "Abre otra shell y reconecta el Bridge para aplicar el entorno."])
+            return ok
     except (OSError, ValueError, TypeError, KeyError, StopIteration, RuntimeError, ET.ParseError, subprocess.TimeoutExpired, tarfile.TarError, zipfile.BadZipFile) as exc:
         getattr(ui, "command_result", ui.show)(title, [
             stage_name + ": " + error_detail(exc),
             "Operación no confirmada. Comprueba el estado antes de reintentar."])
         return False
-    finally:
-        if lock is not None:
-            os.close(lock)
