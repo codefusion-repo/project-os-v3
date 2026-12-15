@@ -58,21 +58,11 @@ class PromptContent(unittest.TestCase):
             self.assertNotIn('# Skill: repo-context', text)
             self.assertNotIn('## Trazabilidad GitHub obligatoria', text)
             self.assertNotIn('# Comentario de ejecución', text)
-            self.assertIn('skills/repo-context/SKILL.md', text)
-            self.assertIn('workflows/review_for_close.md', text)
-            self.assertIn('lee su AGENTS.md', text)
-            self.assertIn('verifica la referencia', text)
-            self.assertIn('PROJECT_OS.md como metodología obligatoria', text)
-            self.assertIn('aplica rigurosamente el workflow, las skills y los templates pertinentes de esa versión', text)
-            self.assertIn('no lo recuperes por separado', text)
+            documents = next(line for line in text.splitlines() if line.startswith('**Documentos:**'))
+            self.assertEqual(documents.removeprefix('**Documentos:** ').split(', '), [
+                '`PROJECT_OS.md`', '`workflows/review_for_close.md`', '`skills/repo-context/SKILL.md`',
+                '`skills/github-traceability/SKILL.md`', '`skills/testing/SKILL.md`', '`skills/code-review/SKILL.md`'])
             self.assertNotIn('docs/PRODUCT.md', text)
-            self.assertIn('informa el límite sin inventar', text)
-            self.assertIn('aplica el contrato de operación solicitada de PROJECT_OS.md a la operación y su trazabilidad', text)
-            self.assertIn('sin pedir autorización redundante', text)
-            self.assertIn('respeta restricciones explícitas y gates', text)
-            self.assertIn('Recupera la solicitud, alcance y restricciones vigentes', text)
-            self.assertIn('review_for_close resuelve PASS con cierre y BLOCKED con findings', text)
-            self.assertIn('Preserva esos datos al reanudar, sin introducir nuevas barreras', text)
             self.assertNotIn('Documentos locales distintos de la referencia:** PROJECT_OS.md', text)
             self.assertNotIn('Cambio local para prueba.', text)
 
@@ -92,7 +82,6 @@ class PromptContent(unittest.TestCase):
             text = outputs(folder)[0].read_text()
             self.assertIn(request, text)
             self.assertIn(feedback, text)
-            self.assertIn('Preserva esos datos al reanudar, sin introducir nuevas barreras', text)
             self.assertNotIn('este mensaje no la concede', text)
             self.assertNotIn('solicita una nueva autorización', text)
 

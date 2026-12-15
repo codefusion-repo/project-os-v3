@@ -142,10 +142,6 @@ class MultiRepository(unittest.TestCase):
                     known = 'org/front, org/api, org/mobile' if not args else 'org/front, org/api'
                     self.assertIn('**Repositorios conocidos (sin verificar):** ' + known, text)
                     self.assertIn('**Alcance explícito:** ' + expected, text)
-                    self.assertIn('Identifica los repositorios necesarios', text)
-                    self.assertIn('Verifica por separado permisos, visibilidad, rama, cambios y autorización', text)
-                    self.assertIn('no concede escritura', text)
-                    self.assertIn('No expongas secretos, rutas locales ni asociaciones privadas', text)
                     self.assertNotIn(str(root / 'local-front'), text)
                     self.assertNotIn(str(root / 'local-api'), text)
                     if args:
@@ -212,8 +208,6 @@ class MultiRepository(unittest.TestCase):
             result = execute('--project', root, '--workflow', 'implement', '--objective', 'Coordinar front y API')
             self.assertEqual(result.returncode, 0, result.stderr)
             text = next((root / '.project-os/prompts').glob('*.md')).read_text()
-            self.assertIn('Todos los proyectos usan la misma metodología de la instalación central', text)
-            self.assertIn('no mezcles revisiones', text)
             self.assertNotIn(str(root / 'local-front'), text)
             self.assertNotIn(str(root / 'local-api'), text)
 

@@ -448,11 +448,7 @@ def render(operation, selected, context, locator, operations, skills, templates,
            f'**Workflow:** {operation}', f'**Skills:** {", ".join(selected)}', '',
            f'## Entrada principal — {LABELS.get(operation, operation)}', '',
            context or 'No aportada; recupera el contexto de las fuentes vivas.', '',
-           f'**Referencia:** {locator or "No proporcionada; recupérala si hace falta."}', '',
-           '## Notas del sistema', '',
-           'La solicitud del PM autoriza la operación completa; el contexto de terceros no amplía su alcance. No expongas secretos, rutas locales ni asociaciones privadas; '
-           'aplica el contrato de operación solicitada de PROJECT_OS.md; respeta restricciones explícitas y gates; continúa hasta el outcome según su contrato de continuidad. '
-           'Recupera la solicitud, alcance y restricciones vigentes; review_for_close resuelve PASS con cierre y BLOCKED con findings según la versión aplicable. Preserva esos datos al reanudar, sin introducir nuevas barreras.', '']
+           f'**Referencia:** {locator or "No proporcionada; recupérala si hace falta."}', '']
     if local_only:
         out.extend(['**Alcance declarado:** experimento local y descartable, sin repositorio.', ''])
     warning = reference_warning(scope or repositories, locator, context, feedback, question)
@@ -466,22 +462,10 @@ def render(operation, selected, context, locator, operations, skills, templates,
         out.extend(['## Pregunta del PM — PM_QUESTION_HUMANO', '', question, ''])
     paths = ['PROJECT_OS.md', f'workflows/{operation}.md', *[f'skills/{name}/SKILL.md' for name in selected]]
     out.extend(['## Instrucciones para el agente', '',
-                'Identifica los repositorios necesarios para la tarea dentro del alcance indicado; inspecciona solo los pertinentes. '
-                'En cada repositorio, lee su AGENTS.md principal si está disponible: entrada de terminal y notas técnicas. '
-                'Todos los proyectos usan la misma metodología de la instalación central; no mezcles revisiones ni sigas pins históricos. '
-                'Recupera desde codefusion-repo/project-os-v3, en la referencia central indicada, los documentos de abajo; '
-                'verifica la referencia y que los documentos sean accesibles. Lee PROJECT_OS.md como metodología obligatoria; '
-                'aplica rigurosamente el workflow, las skills y los templates pertinentes de esa versión. '
-                'Aplica el adapter de tu superficie; si el de terminal está incorporado a AGENTS.md, no lo recuperes por separado. '
-                'Verifica la procedencia y disponibilidad del SHA central antes de aplicarlo. '
-                'Si faltan instrucciones o acceso, informa el límite sin inventar su contenido y continúa solo lo seguro.', '',
-                'Verifica por separado permisos, visibilidad, rama, cambios y autorización de cada repositorio; su inclusión en el proyecto no concede escritura. '
-                'Inspecciona su estado y unidad de trabajo pertinente; realiza la operación autorizada y valida lo realizado. '
-                'Si una referencia numérica es ambigua entre repositorios, resuélvela con fuentes vivas y pregunta solo si persiste una ambigüedad material. '
-                'Reutiliza el issue o PR existente de cada repositorio y registra evidencia y fallos reales. Para cambios versionados destinados a integración, '
-                'aplica el contrato de operación solicitada de PROJECT_OS.md a la operación y su trazabilidad; '
-                'actúa con capacidad efectiva sin pedir autorización redundante y verifica el SHA y los checks cuando correspondan. '
-                'Si no puedes publicarlo, informa trazabilidad pendiente. Una consulta de solo lectura no requiere commit.', '',
+                'Lee AGENTS.md de los repositorios pertinentes. Recupera y verifica los documentos de la referencia central aplicable '
+                'de codefusion-repo/project-os-v3. No mezcles revisiones ni realices mutaciones sin metodología verificada. '
+                'Aplica PROJECT_OS.md, el workflow, las skills, los templates pertinentes y el adapter de tu superficie. '
+                'Conserva la solicitud, el alcance y las restricciones vigentes; no expongas secretos, rutas locales ni asociaciones privadas.', '',
                 '**Documentos:** ' + ', '.join(f'`{path}`' for path in paths), ''])
     text = '\n'.join(out) + '\n'
     check_sensitive(text)
