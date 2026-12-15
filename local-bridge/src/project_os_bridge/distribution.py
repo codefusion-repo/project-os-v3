@@ -105,9 +105,7 @@ def previous_administrative_source(previous, current, official, *, api=None):
                     or run["status"] != "completed" or run["conclusion"] != "success"):
                 continue
             code, policy = official("tools/wsl.py", revision), official(POLICY, revision)
-            first, rest = code.split(b"\n", 1)
-            legacy = first + b"\nPOLICY = " + repr(policy).encode() + b"\n" + rest
-            if previous in (administrative_source(code, policy), legacy):
+            if previous == administrative_source(code, policy):
                 return True
         if len(runs) < 100:
             return False

@@ -3337,13 +3337,6 @@ def distribution_support(root, *, run=probe):
     return run_path(str(helper))
 
 
-def installed_revision(root, *, run=probe):
-    try:
-        return distribution_support(root, run=run)["managed_revision"](root, clean=True)
-    except (OSError, ValueError):
-        return None
-
-
 def bridge_observer(root):
     """Find the private installed runtime without inspecting any Git worktree."""
     venv = root / "local-bridge/.venv"

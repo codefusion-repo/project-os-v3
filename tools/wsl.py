@@ -444,11 +444,7 @@ test -z "${WSL_INTEROP-}" || exit 1
 if command -v cmd.exe >/dev/null; then exit 1; fi
 /usr/bin/git --version
 test -s /etc/ssl/certs/ca-certificates.crt
-d=$(/usr/bin/mktemp -d)
-trap 'rm -rf -- "$d"' EXIT
-/usr/bin/python3.12 -I -m venv "$d/env"
-"$d/env/bin/python" -I -c 'import sys,pip; assert sys.prefix != sys.base_prefix and sys.version_info[:2] == (3,12)'
-""") == 0, "Revisa HOME, PATH Windows, interop, logind, D-Bus y systemd de usuario, Git y venv.")
+""") == 0, "Revisa HOME, PATH Windows, interop, logind, D-Bus, systemd de usuario, Git y certificados.")
 
 
 def installed_source(data, name):

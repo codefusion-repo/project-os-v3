@@ -921,9 +921,7 @@ class Administration:
             if os.path.lexists(bridge / ".venv") and not retry:
                 self.ui.show("Local Bridge", ["El entorno existente se conserva. Revisa el receipt y el runbook."])
                 return
-            sha = self.local.managed_revision(self.root)
-            if sha != self.providers.installed_revision(self.root):
-                sha = None
+            sha = self.local.managed_revision(self.root, clean=True)
             if not sha:
                 self.ui.show("Local Bridge", ["Se requiere el checkout limpio de main canónico."])
                 return
@@ -1342,8 +1340,8 @@ class Administration:
         if status.get("unavailable") or os.path.lexists(self.root / "local-bridge/.venv"):
             self.ui.show("Actualización", ["Consulta la recuperación de la instalación existente."])
             return False
-        current = self.local.managed_revision(self.root)
-        if not current or current != self.providers.installed_revision(self.root):
+        current = self.local.managed_revision(self.root, clean=True)
+        if not current:
             self.ui.show("Actualización", ["El recibo de la distribución y su checkout no coinciden."])
             return False
         try:
