@@ -595,6 +595,15 @@ def trusted_stage(source):
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
             or info.st_mode & 0o022 or Path(__file__) != verifier):
         raise ProjectError("Verificador administrativo ajeno o inseguro.")
+    snapshot = source / "ci-snapshot"
+    try:
+        info = snapshot.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                or info.st_mode & 0o022 or not 42 <= info.st_size <= 60):
+            raise ProjectError("Evidencia CI del staging ajena o insegura.")
+        return snapshot.read_bytes()
+    except OSError as exc:
+        raise ProjectError("Evidencia CI del staging no disponible.") from exc
 
 
 def ui_ci_run(target, source, ci_run):
@@ -602,7 +611,8 @@ def ui_ci_run(target, source, ci_run):
         return successful_run(target)["id"]
     if type(ci_run) is not int or ci_run <= 0:
         raise ProjectError("CI autorizado inválido.")
-    trusted_stage(source)
+    if trusted_stage(source) != f"{target}:{ci_run}".encode("ascii"):
+        raise ProjectError("SHA o CI distinto del snapshot acreditado por Windows.")
     return ci_run
 
 

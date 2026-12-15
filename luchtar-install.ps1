@@ -356,6 +356,12 @@ function Get-MainRevision {
     return $sha
 }
 
+function Assert-RegisteredMain {
+    if ((Get-MainRevision) -cne $script:RegisteredRevision) {
+        throw 'main cambio desde el registro. Repite el registro oficial antes de preparar Ubuntu. Se conserva el destino.'
+    }
+}
+
 # One CI snapshot for the selected revision, before administrative preparation.
 function Get-IntegratedRun($Sha) {
     if ($Sha -cnotmatch '^[0-9a-f]{40}$') { throw 'Revision oficial invalida.' }
@@ -571,6 +577,7 @@ function Start-Luchtar($Name, $Selection) {
         throw "No se encontro $Name. Revisa el nombre o elige otro destino existente con luchtar."
     }
     if (!$create) { Assert-Wsl2 $Name }
+    else { Assert-RegisteredMain }
     $path = Join-Path $env:USERPROFILE '.wslconfig'
     $emptyHost = $create -and !@($names | Where-Object { $_ }).Count
     $values = $null
@@ -602,6 +609,7 @@ function Start-Luchtar($Name, $Selection) {
     if (!$create -and (Read-Host "Inspeccionar $Name como root desde Windows (Python 3.12 y certificados via APT si faltan) [s/N]") -ne 's') {
         throw 'Preparacion cancelada. Repite luchtar para continuar.'
     }
+    if (!$create) { Assert-RegisteredMain }
     $sha = $script:RegisteredRevision
     $run = Get-IntegratedRun $sha
     $payload = Get-OfficialFile $sha 'provision.sh'

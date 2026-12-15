@@ -479,8 +479,15 @@ print(hashlib.sha256(source + b"\n").hexdigest())
             return 'Zml4dHVyZQ=='
         }
         $script:CIRequests = 0
+        $script:MainRequests = 0
+        $script:CurrentMain = $script:RegisteredRevision
         $script:CIConclusion = 'success'
         function Invoke-RestMethod($Uri, $MaximumRedirection) {
+            if ($Uri -ceq "$script:Repo/git/ref/heads/main") {
+                Assert-True ($MaximumRedirection -eq 0) 'main sin redireccion'
+                $script:MainRequests++
+                return @{object=@{sha=$script:CurrentMain}}
+            }
             Assert-True ($MaximumRedirection -eq 0 -and $Uri -ceq
                 "$script:Repo/actions/runs?head_sha=$($script:RegisteredRevision)&event=push&branch=main&per_page=100") 'CI exacto, sin otra consulta'
             $script:CIRequests++
@@ -526,6 +533,7 @@ print(hashlib.sha256(source + b"\n").hexdigest())
         Assert-True (@($script:Calls -match '^--install').Count -eq $before -and !$script:Downloads) 'CI fallido impide el alta'
         $script:CIConclusion = 'success'
         $script:CIRequests = 0
+        $script:MainRequests = 0
         $before = $script:Prompts
         Start-Luchtar '' $selection
         Assert-True ($script:Prompts -eq $before + 2) 'seleccion existente y un consentimiento de alta; reinicio automatico'
@@ -536,7 +544,7 @@ print(hashlib.sha256(source + b"\n").hexdigest())
         Assert-True (@($script:Calls -match '^--terminate Luchtar$').Count -eq 1) 'reinicio local'
         $root = @($script:Calls -match '^--distribution Luchtar --user root')
         Assert-True ($root.Count -eq 2 -and $root[0].EndsWith(' new-approved') -and $root[1].EndsWith(' approved:1000')) 'OOBE y recuperacion root tras reinicio'
-        Assert-True ($script:Downloads -eq 1 -and $script:CIRequests -eq 1 -and $script:Opened.Count -eq 2) 'un CI, un payload, apertura sana sin red'
+        Assert-True ($script:Downloads -eq 1 -and $script:CIRequests -eq 1 -and $script:MainRequests -eq 1 -and $script:Opened.Count -eq 2) 'un CI, un payload, apertura sana sin red'
         Assert-True (($script:Prepared -join ',') -ceq 'True,False') 'distinguir alta de inicio cotidiano'
         $script:Generation = 1
         Assert-Blocked { Start-Luchtar '' $selection } 'destino'
@@ -578,6 +586,14 @@ print(hashlib.sha256(source + b"\n").hexdigest())
         $script:Answer = 'n'
         $before = $script:Prompts
         $downloads = $script:Downloads
+        $ci = $script:CIRequests
+        $start = $script:Calls.Count
+        $script:CurrentMain = 'b' * 40
+        Assert-Blocked { Start-Luchtar '' $clean } 'main cambio desde el registro'
+        Assert-True (!(Test-Path $file) -and $script:ResidualVm -and $script:Names -eq '' -and
+            $script:Downloads -eq $downloads -and $script:CIRequests -eq $ci -and $script:Prompts -eq $before -and
+            !($script:Calls[$start..($script:Calls.Count - 1)] -match '^--(install|shutdown|distribution)')) 'registro desfasado sin preparar ni modificar'
+        $script:CurrentMain = $script:RegisteredRevision
         Assert-Blocked { Start-Luchtar '' $clean } 'Preparacion cancelada'
         Assert-True ($script:Prompts -eq $before + 1 -and !(Test-Path $file) -and $script:Downloads -eq $downloads -and $script:ResidualVm) 'rechazo del plan sin efectos'
         $script:Answer = 's'
@@ -600,13 +616,16 @@ print(hashlib.sha256(source + b"\n").hexdigest())
             [Array]::IndexOf($calls, '--shutdown') -lt [Array]::IndexOf($calls, '--install Ubuntu-24.04 --name Luchtar --version 2 --no-launch') -and
             @($calls -eq '--shutdown').Count -eq 1 -and !$script:ResidualVm) 'parada global nativa antes del alta'
         Assert-True ($script:Prompts -eq $before + 1 -and [IO.File]::ReadAllText($clean) -eq 'Luchtar') 'alta limpia con un consentimiento de preparacion'
-        # A live compatible installation does not need global maintenance.
+        # A live compatible installation does not need global maintenance or a fresh registration.
         $script:ResidualVm = $true
+        $script:CurrentMain = 'b' * 40
+        $mainRequests = $script:MainRequests
         $before = $script:Prompts
         $start = $script:Calls.Count
         Start-Luchtar '' $clean
-        Assert-True ($script:Prompts -eq $before -and
-            '--shutdown' -notin $script:Calls[$start..($script:Calls.Count - 1)]) 'sin parada ni consentimiento para apertura sana'
+        Assert-True ($script:Prompts -eq $before -and $script:MainRequests -eq $mainRequests -and
+            '--shutdown' -notin $script:Calls[$start..($script:Calls.Count - 1)]) 'sin parada, red ni consentimiento para apertura sana'
+        $script:CurrentMain = $script:RegisteredRevision
         $script:Probe = 1
         Assert-Blocked { Start-Luchtar '' $clean } 'No se confirmo el estado de la VM WSL'
         $script:ResidualVm = $false
@@ -707,6 +726,7 @@ exit "$code"
     Assert-True ([IO.File]::ReadAllLines("$dir/apt").Count -eq 7) 'sin elevacion ante perdida de sesion o propuesta ajena'
     # Positive probe, failed login before any menu, explicit repair, then no-op.
     & {
+        function Get-MainRevision { return $script:RegisteredRevision }
         function Get-IntegratedRun { return 42 }
         function Get-OfficialFile { return 'Zml4dHVyZQ==' }
         [IO.File]::WriteAllText("$dir/broken-session", 'fixture')

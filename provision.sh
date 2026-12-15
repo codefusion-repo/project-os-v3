@@ -109,6 +109,7 @@ def bootstrap():
         verifier = source / name
         verifier.parent.mkdir(parents=True)
         verifier.write_bytes(policy)
+        (source / "ci-snapshot").write_bytes(f"{sha}:{ci_run}".encode("ascii"))
         admin = source / "wsl.py"
         admin.write_bytes(administrative)
         if not resumed:

@@ -531,7 +531,10 @@ class Preparation(unittest.TestCase):
         gate.update({"evidence": Mock(side_effect=AssertionError("Bridge receipt is not needed")),
                      "successful_run": Mock(side_effect=AssertionError("CI already accredited in Windows")),
                      "atomic_file": Mock()})
-        provision = Mock()
+        def check_snapshot(source, sha, atomic, expected, *, verify_previous, ci_run):
+            self.assertEqual((source / "ci-snapshot").read_bytes(), f"{sha}:{ci_run}".encode("ascii"))
+            self.assertEqual(stat.S_IMODE((source / "ci-snapshot").stat().st_mode), 0o644)
+        provision = Mock(side_effect=check_snapshot)
         contents = {"distribution.py": (ROOT / "local-bridge/src/project_os_bridge/distribution.py").read_bytes(),
                     "wsl.py": (ROOT / "tools/wsl.py").read_bytes()}
         administrative = gate["administrative_source"](contents["wsl.py"], contents["distribution.py"])
@@ -578,6 +581,7 @@ class Preparation(unittest.TestCase):
                  b'def provision(source, sha, atomic, expected, *, ci_run):\n'
                  b'    assert atomic is None and expected[-1] == "approved:1000" and ci_run == 42\n'
                  b'    assert (source / "local-bridge/src/project_os_bridge/distribution.py").read_bytes() == POLICY\n'
+                 b'    assert (source / "ci-snapshot").read_bytes() == f"{sha}:{ci_run}".encode("ascii")\n'
                  b'    raise SystemExit("continued")\n')
         digest = hashlib.sha256(admin + b"\n").hexdigest()
         data = wsl.installed_source(admin, "projectos")

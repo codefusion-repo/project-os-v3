@@ -8,6 +8,7 @@ import pty
 from runpy import run_path
 from types import SimpleNamespace
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -949,7 +950,13 @@ service.prepare_ui(current, target)
                         install(rejected, source=self.staging, expected_revision=self.sha, initial_approved=True, ci_run=42)
                     # Simulate the already verified root-owned staging of WSL.
                     # No REST is allowed from the operator, and only one final main guard.
-                    with patch.dict(scope, {"trusted_stage": Mock()}):
+                    with patch.dict(scope, {"trusted_stage": Mock(return_value=f"{self.sha}:42".encode("ascii"))}):
+                        for sha, run in (("f" * 40, 42), (self.sha, 43)):
+                            with self.assertRaisesRegex(policy["ProjectError"], "SHA o CI distinto"):
+                                install(rejected, source=self.staging, expected_revision=sha,
+                                        initial_approved=True, ci_run=run)
+                            self.assertFalse(self.kit.exists())
+                        scope["trusted_stage"].reset_mock()
                         self.assertTrue(install(rejected, source=self.staging, expected_revision=self.sha,
                                                 initial_approved=True, ci_run=42))
                         scope["trusted_stage"].assert_called_once_with(self.staging)
@@ -963,6 +970,35 @@ service.prepare_ui(current, target)
                 install(rejected, expected_revision=self.sha, initial_approved=True)
             self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
             rejected.assert_not_called()
+
+    def test_protected_ci_snapshot_identity_and_permissions(self):
+        policy = run_path(str(ROOT / POLICY))
+        check = policy["ui_ci_run"]
+        scope = check.__globals__
+        stage = Path("/opt/fixture-stage")
+        verifier = stage / POLICY
+        snapshot = stage / "ci-snapshot"
+        identity = f"{self.sha}:42".encode("ascii")
+        directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+        file = SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=0, st_nlink=1, st_size=len(identity))
+        with (patch.dict(scope, {"__file__": str(verifier)}),
+              patch.object(Path, "lstat", lambda path: file if path in (verifier, snapshot) else directory),
+              patch.object(Path, "read_bytes", return_value=identity) as read):
+            self.assertEqual(check(self.sha, stage, 42), 42)
+            read.assert_called_once_with()
+            for sha, run in (("f" * 40, 42), (self.sha, 43)):
+                with self.assertRaisesRegex(policy["ProjectError"], "SHA o CI distinto"):
+                    check(sha, stage, run)
+            for field, value in (("st_uid", 1000), ("st_mode", stat.S_IFLNK | 0o777),
+                                 ("st_mode", stat.S_IFREG | 0o666), ("st_nlink", 2), ("st_size", 61)):
+                def inspect(path):
+                    if path == snapshot:
+                        return SimpleNamespace(**{**vars(file), field: value})
+                    return file if path == verifier else directory
+                read.reset_mock()
+                with patch.object(Path, "lstat", inspect), self.assertRaisesRegex(policy["ProjectError"], "staging ajena"):
+                    check(self.sha, stage, 42)
+                read.assert_not_called()
 
     def test_public_evidence_reports_quota_without_retrying(self):
         policy = run_path(str(ROOT / POLICY))
