@@ -1125,6 +1125,62 @@ printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
         self.assertFalse(setup.valid_git_email("invalid"))
 
 class ProductMenu(unittest.TestCase):
+    def test_selector_loads_one_revision_for_group_and_rechecks_refs(self):
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            sources = {
+                "tools/provider_setup.py": "loaded = True\n",
+                "tools/administration_tui.py": "loaded = True\n",
+                "local-bridge/src/project_os_bridge/distribution.py": "loaded = True\n",
+                "local-bridge/src/project_os_bridge/maintenance_guard.py": "loaded = True\n",
+            }
+            for relative, source in sources.items():
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(source)
+            with (patch.object(selector, "ROOT", root),
+                  patch.object(local, "distribution_expected", return_value=True),
+                  patch.object(local, "managed_revision", return_value=sha) as managed,
+                  patch.object(local, "git_document", side_effect=lambda _r, _sha, relative, **kw:
+                               sources[relative]) as document):
+                admin, provider, guard = selector.load_tools(
+                    "administration_tui", "provider_setup", "maintenance_guard", require_managed=True)
+                self.assertTrue(admin.loaded and provider.loaded and provider.policy.loaded and guard.loaded)
+                self.assertIs(provider._verified_local, local)
+                self.assertEqual(provider._verified_revision, sha)
+                self.assertEqual(managed.call_count, 2)
+                self.assertEqual(managed.call_args_list[0].args, (root,))
+                self.assertEqual(managed.call_args_list[0].kwargs, {"clean": True})
+                managed.assert_called_with(root)
+                self.assertEqual(document.call_count, 4)
+                for changed in ("b" * 40, None):
+                    managed.side_effect = [sha, changed]
+                    with self.assertRaisesRegex(ValueError, "revisión instalada cambió"):
+                        selector.load_tools("provider_setup", require_managed=True)
+                managed.side_effect = None
+                (root / "tools/provider_setup.py").write_text("raise AssertionError('unverified source')\n")
+                with self.assertRaisesRegex(ValueError, "fuente operativa"):
+                    selector.load_tools("provider_setup", require_managed=True)
+
+    def test_provider_reuses_verified_helper_but_rechecks_each_operation(self):
+        home = ROOT.parent
+        root = home / ".local/share/luchtar"
+        sha = "a" * 40
+        with (patch.object(Path, "home", return_value=home),
+              patch.object(setup, "__file__", str(root / "tools/provider_setup.py")),
+              patch.object(Path, "resolve", autospec=True, side_effect=lambda path, **kw: path),
+              patch.object(setup, "_verified_local", local, create=True),
+              patch.object(setup, "_verified_revision", sha, create=True),
+              patch.object(local, "managed_revision", side_effect=[sha, "b" * 40, None]) as managed,
+              patch("runpy.run_path", side_effect=AssertionError("Already verified helper"))):
+            run = Mock(side_effect=AssertionError("Duplicate checkout probe"))
+            self.assertEqual(setup.installed_revision(root, run=run), sha)
+            self.assertIsNone(setup.installed_revision(root, run=run))
+            self.assertIsNone(setup.installed_revision(root, run=run))
+            self.assertEqual(managed.call_count, 3)
+            run.assert_not_called()
+
     def test_distribution_support_checks_head_ref_and_integration_before_loading(self):
         home = ROOT.parent
         root = home / ".local/share/luchtar"
@@ -1755,7 +1811,7 @@ class ContextualBridgeMenu(unittest.TestCase):
             for remaining in ("a" * 40, None, "b" * 40):
                 admin, ui = self.admin(["exit"])
                 with (patch.object(tui.os.path, "lexists", return_value=False),
-                      patch.object(admin.local, "managed_revision", side_effect=["a" * 40, remaining]),
+                      patch.object(admin.local, "managed_revision", return_value=remaining),
                       patch.object(setup, "installed_revision", return_value="a" * 40),
                       patch.object(admin.local, "distribution_gate", side_effect=error) as install):
                     self.start(admin, {})
