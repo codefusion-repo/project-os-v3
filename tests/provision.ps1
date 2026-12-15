@@ -363,14 +363,15 @@ other=custom
       $official = $priorSource
       $script:RegistrationRequests = 0
       $script:RawRequests = 0
-      $run = @{event='push'; head_branch='main'; head_sha=('a' * 40); status='completed'; conclusion='success'
-               head_repository=@{full_name='codefusion-repo/project-os-v3'}}
+      $main = 'b' * 40
+      $run = @{event='push'; head_branch='main'; head_sha=('b' * 40); status='completed'; conclusion='success'
+               workflow_id=417662346; path='.github/workflows/selector-ci.yml'; id=42; run_attempt=1
+               repository=@{id=1456935737}; head_repository=@{id=1456935737}}
       function Invoke-RestMethod($Uri, $MaximumRedirection) {
           $script:RegistrationRequests++
-          if ($Uri -eq "$script:Repo/git/ref/heads/main") { return @{object=@{sha=('b' * 40)}} }
-          if ($Uri -like "$script:Repo/actions/workflows/*") {
-              Assert-True ($Uri.EndsWith("event=push&branch=main&status=success&per_page=100&page=1")) 'consulta de pushes integrados'
-              return @{workflow_runs=@($run)}
+          if ($Uri -eq "$script:Repo/git/ref/heads/main") { return @{object=@{sha=$main}} }
+          if ($Uri -ceq "$script:Repo/actions/runs?head_sha=$($run.head_sha)&event=push&branch=main&per_page=100") {
+              return @{total_count=1; workflow_runs=@($run)}
           }
           throw "REST inesperado: $Uri"
       }
@@ -409,20 +410,27 @@ other=custom
         $choiceFile = Join-Path (Split-Path $target) 'distribution.txt'
         [IO.File]::WriteAllText($choiceFile, 'Otra Ubuntu')
         $registeredPath = $env:PATH
+        $main = 'c' * 40
         [IO.File]::WriteAllText($source, "'updated'")
         Assert-Blocked { Register-Luchtar $source $target $key } 'main oficial'
         $official = [Convert]::ToBase64String([IO.File]::ReadAllBytes($source))
         $run.event = 'pull_request'
-        Assert-Blocked { Register-Luchtar $source $target $key } 'archivo existente'
+        Assert-Blocked { Register-Luchtar $source $target $key } 'CI integrado'
         $run.event = 'push'
-        $run.head_repository.full_name = 'foreign/repo'
-        Assert-Blocked { Register-Luchtar $source $target $key } 'archivo existente'
-        $run.head_repository.full_name = 'codefusion-repo/project-os-v3'
+        $run.head_repository.id = 1
+        Assert-Blocked { Register-Luchtar $source $target $key } 'CI integrado'
+        $run.head_repository.id = 1456935737
+        [IO.File]::Delete($receipt)
+        Assert-Blocked { Register-Luchtar $source $target $key } 'Falta la evidencia'
+        [IO.File]::WriteAllText($receipt, $record)
         $script:Answer = 'n'
         Assert-Blocked { Register-Luchtar $source $target $key } 'cancelado'
         Assert-True ([IO.File]::ReadAllText($target) -ceq "'fixture'") 'conservar anterior'
         $script:Answer = 's'
+        $script:RegistrationRequests = 0
+        $script:RawRequests = 0
         Register-Luchtar $source $target $key
+        Assert-True ($script:RegistrationRequests -eq 2 -and $script:RawRequests -eq 4) 'renovacion: revision registrada exacta, sin historial'
         Register-Luchtar $source $target $key
         $backup = [IO.Directory]::GetFiles($dir, 'private path.*.bak')
         Assert-True ($backup.Count -eq 1 -and [IO.File]::ReadAllText($backup[0]) -ceq "'fixture'" -and
@@ -434,7 +442,7 @@ other=custom
         Assert-Blocked { Register-Luchtar $source $target $key } 'enlazado|Conflicto'
         [IO.File]::Delete($target)
         [IO.File]::WriteAllText($target, 'foreign')
-        Assert-Blocked { Register-Luchtar $source $target $key } 'archivo existente'
+        Assert-Blocked { Register-Luchtar $source $target $key } 'otro launcher'
         Assert-True ([IO.File]::ReadAllText($target) -ceq 'foreign') 'archivo ajeno'
         Set-Alias luchtar Get-Date
         Assert-Blocked { Assert-Resolution $target } 'Conflicto'

@@ -447,25 +447,6 @@ function Read-AdministrativeRecord($Target) {
     return @{Digest=$digest; Revision=$revision}
 }
 
-# Only official integrated bytes can be replaced; no list of prior versions.
-function Assert-PreviousLauncher($Bytes, $Sha) {
-    $repoName = $script:Repo.Substring('https://api.github.com/repos/'.Length)
-    for ($page = 1; ; $page++) {
-        $url = "$script:Repo/actions/workflows/selector-ci.yml/runs?event=push&branch=main&status=success&per_page=100&page=$page"
-        $runs = @((Invoke-RestMethod $url -MaximumRedirection 0).workflow_runs)
-        foreach ($run in $runs) {
-            $revision = $run.head_sha
-            if ($revision -cnotmatch '^[0-9a-f]{40}$' -or $revision -ceq $Sha -or
-                $run.head_repository.full_name -cne $repoName -or $run.event -cne 'push' -or
-                $run.head_branch -cne 'main' -or $run.status -cne 'completed' -or
-                $run.conclusion -cne 'success') { continue }
-            if ($Bytes -ceq (Get-OfficialFile $revision 'luchtar-install.ps1')) { return }
-        }
-        if ($runs.Count -lt 100) { break }
-    }
-    throw 'No se acredito el archivo existente. Se conserva. Revisa su procedencia y el historial de main.'
-}
-
 function Assert-Resolution($Target, [switch]$Optional) {
     $commands = @(Get-Command luchtar -All -ErrorAction SilentlyContinue)
     if (!$commands.Count -and $Optional) { return }
@@ -509,7 +490,11 @@ function Register-Luchtar($Source, $Target, $Key) {
     $changes = @()
     if ($null -eq $old) { $changes += "crear $Target" }
     elseif ($old -cne $current) {
-        Assert-PreviousLauncher $old $sha
+        $prior = Read-AdministrativeRecord $Target
+        $null = Get-IntegratedRun $prior.Revision
+        if ($old -cne (Get-OfficialFile $prior.Revision 'luchtar-install.ps1')) {
+            throw 'No se acredito el archivo existente. Se conserva. Revisa su registro oficial.'
+        }
         $backup = "$dir.$([guid]::NewGuid()).bak"
         $changes += "renovar $Target (copia: $backup)"
     }

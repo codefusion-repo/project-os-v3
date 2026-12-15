@@ -70,8 +70,8 @@ def bootstrap():
     ci_run = int(run)
     resumed = sys.argv[7] == "approved:1000"
     name = "local-bridge/src/project_os_bridge/distribution.py"
-    def official(path, revision=sha):
-        return get("https://raw.githubusercontent.com/" + repo + "/" + revision + "/" + path)
+    def official(path):
+        return get("https://raw.githubusercontent.com/" + repo + "/" + sha + "/" + path)
 
     if resumed:
         # Same Windows invocation, after its authorized restart. The protected
@@ -123,8 +123,6 @@ def bootstrap():
             scope["provision"](source, sha, None, sys.argv[2:6] + sys.argv[7:], ci_run=ci_run)
             return
         runpy.run_path(str(admin))["provision"](source, sha, gate["atomic_file"], sys.argv[2:6] + sys.argv[7:],
-                                               verify_previous=lambda previous:
-                                                   gate["previous_administrative_source"](previous, sha, official),
                                                ci_run=ci_run)
 
 try:

@@ -91,27 +91,6 @@ def administrative_source(code, policy):
             + base64.b64encode(policy) + b"\")\n" + rest)
 
 
-def previous_administrative_source(previous, current, official, *, api=None):
-    """Recognize prior official bytes for replacement, never for execution."""
-    api = api or canonical_json
-    page = 1
-    while True:
-        runs = api(f"actions/workflows/{WORKFLOW_ID}/runs?event=push&branch=main"
-                   f"&status=success&per_page=100&page={page}")["workflow_runs"]
-        for run in runs:
-            revision = run["head_sha"]
-            if (revision == current or not SHA.fullmatch(revision)
-                    or not integrated_run(run, revision)
-                    or run["status"] != "completed" or run["conclusion"] != "success"):
-                continue
-            code, policy = official("tools/wsl.py", revision), official(POLICY, revision)
-            if previous == administrative_source(code, policy):
-                return True
-        if len(runs) < 100:
-            return False
-        page += 1
-
-
 @contextmanager
 def public_check(_step):
     try:
