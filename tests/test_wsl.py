@@ -183,7 +183,7 @@ class Preparation(unittest.TestCase):
             self.assertEqual(wsl.entry_bytes("worker"), wsl.installed_source(code, "worker"))
             with self.assertRaises(SystemExit):
                 wsl.entry_bytes("projectos")
-            install.assert_called_once_with("worker", self.root, SHA)
+            install.assert_called_once_with("worker", self.root, SHA, ci_run=None)
 
     def test_native_identity_rejects_changed_groups_and_sudo_policy_before_session(self):
         worker = SimpleNamespace(pw_uid=1100, pw_gid=1100, pw_name="worker", pw_dir=str(self.root))
@@ -348,7 +348,7 @@ class Preparation(unittest.TestCase):
             self.assertEqual(atomic.call_count, 2)
             self.assertEqual(effective.call_args.args[1], limits)
             self.assertEqual(session.call_args_list, [call("worker")] * 2)
-            self.assertEqual(install.call_args_list, [call("worker", self.root, SHA)] * 2)
+            self.assertEqual(install.call_args_list, [call("worker", self.root, SHA, ci_run=None)] * 2)
 
     def test_fresh_windows_consent_is_not_repeated_in_ubuntu(self):
         conf = self.root / "wsl.conf"
@@ -371,21 +371,21 @@ class Preparation(unittest.TestCase):
               patch.object(wsl, "install") as install, patch("builtins.input") as consent,
               patch.object(wsl.pwd, "getpwall", return_value=[user])):
             with self.assertRaises(SystemExit) as restart:
-                wsl.provision(self.root, SHA, write, [*limits, "new-approved"])
+                wsl.provision(self.root, SHA, write, [*limits, "new-approved"], ci_run=42)
             self.assertEqual(restart.exception.code, wsl.RESTART)
             consent.assert_not_called()
             install.assert_not_called()
-            wsl.provision(self.root, SHA, None, [*limits, "approved:1000"])
+            wsl.provision(self.root, SHA, None, [*limits, "approved:1000"], ci_run=42)
             consent.assert_not_called()
             operator.assert_called_once()
-            install.assert_called_once_with("projectos", self.root, SHA, approved=True)
+            install.assert_called_once_with("projectos", self.root, SHA, approved=True, ci_run=42)
             with patch.object(wsl, "policy_changed", return_value=True), self.assertRaisesRegex(SystemExit, "Cambió"):
-                wsl.provision(self.root, SHA, None, [*limits, "approved:1000"])
+                wsl.provision(self.root, SHA, None, [*limits, "approved:1000"], ci_run=42)
             with patch.object(user, "pw_uid", 1001), self.assertRaisesRegex(SystemExit, "Cambió"):
-                wsl.provision(self.root, SHA, None, [*limits, "approved:1000"])
+                wsl.provision(self.root, SHA, None, [*limits, "approved:1000"], ci_run=42)
             conf.write_text(conf.read_text().replace("enabled=false", "enabled=true", 1))
             with self.assertRaisesRegex(SystemExit, "Cambió"):
-                wsl.provision(self.root, SHA, None, [*limits, "approved:1000"])
+                wsl.provision(self.root, SHA, None, [*limits, "approved:1000"], ci_run=42)
             install.assert_called_once()
 
     def test_effects_override_configuration(self):
@@ -528,12 +528,11 @@ class Preparation(unittest.TestCase):
         namespace = {}
         exec(script.partition("\ntry:\n    bootstrap()")[0], namespace)
         gate = namespace["runpy"].run_path(str(ROOT / "local-bridge/src/project_os_bridge/distribution.py"))
-        gate.update({"evidence": Mock(return_value=(11, "f" * 64)), "canonical_main": Mock(return_value=SHA),
+        gate.update({"evidence": Mock(side_effect=AssertionError("Bridge receipt is not needed")),
+                     "successful_run": Mock(side_effect=AssertionError("CI already accredited in Windows")),
                      "atomic_file": Mock()})
         provision = Mock()
-        contents = {"main": json.dumps({"object": {"sha": SHA}}).encode(),
-                    "provision.sh": shell.encode(),
-                    "distribution.py": (ROOT / "local-bridge/src/project_os_bridge/distribution.py").read_bytes(),
+        contents = {"distribution.py": (ROOT / "local-bridge/src/project_os_bridge/distribution.py").read_bytes(),
                     "wsl.py": (ROOT / "tools/wsl.py").read_bytes()}
         administrative = gate["administrative_source"](contents["wsl.py"], contents["distribution.py"])
         digest = hashlib.sha256(administrative + b"\n").hexdigest()
@@ -549,30 +548,24 @@ class Preparation(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory
         actual = Path.lstat
         parent = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
-        with (patch.object(wsl.sys, "argv", ["", str(ROOT / "provision.sh"), "nat", "-", "2", "-", SHA + ":" + digest, "new"]),
+        with (patch.object(wsl.sys, "argv", ["", str(ROOT / "provision.sh"), "nat", "-", "2", "-", SHA + ":" + digest + ":42", "new"]),
               patch.object(Path, "lstat", lambda path: parent if path == Path("/opt") else actual(path)),
               patch.object(tempfile, "TemporaryDirectory", side_effect=lambda **_: temporary(dir=self.root)),
               patch.object(namespace["runpy"], "run_path", side_effect=staged)):
             namespace["bootstrap"]()
-            gate["evidence"].assert_called_once_with(SHA)
-            self.assertEqual(namespace["get"].call_count, 4)  # 1 REST + 3 Raw; evidence is mocked.
-            gate["canonical_main"].assert_not_called()
+            gate["evidence"].assert_not_called()
+            gate["successful_run"].assert_not_called()
+            self.assertEqual(namespace["get"].call_count, 2)
+            self.assertTrue(all(call.args[0].startswith("https://raw.githubusercontent.com/") and SHA in call.args[0]
+                                for call in namespace["get"].call_args_list))
+            self.assertEqual(provision.call_args.kwargs["ci_run"], 42)
             self.assertEqual(provision.call_args.args[1], SHA)
             self.assertEqual(provision.call_args.args[3], ["nat", "-", "2", "-", "new"])
             with patch.object(parent, "st_uid", 1001), self.assertRaisesRegex(SystemExit, "/opt"):
                 namespace["bootstrap"]()
             with patch.dict(contents, {"wsl.py": contents["wsl.py"] + b"# changed"}), self.assertRaisesRegex(SystemExit, "fuente administrativa"):
                 namespace["bootstrap"]()
-            with patch.dict(contents, {"main": json.dumps({"object": {"sha": "b" * 40}}).encode()}), self.assertRaisesRegex(SystemExit, "cambió"):
-                namespace["bootstrap"]()
-            gate["evidence"].side_effect = gate["ProjectError"]("main cambió")
-            with self.assertRaisesRegex(SystemExit, "cambió"):
-                namespace["bootstrap"]()
-            gate["evidence"].side_effect = None
             with patch.dict(contents, {"distribution.py": contents["distribution.py"] + b"# changed"}), self.assertRaisesRegex(SystemExit, "fuente administrativa"):
-                namespace["bootstrap"]()
-            contents["provision.sh"] += b"# changed"
-            with self.assertRaisesRegex(SystemExit, "entrada"):
                 namespace["bootstrap"]()
             provision.assert_called_once()
 
@@ -582,8 +575,8 @@ class Preparation(unittest.TestCase):
         namespace = {}
         exec(script.partition("\ntry:\n    bootstrap()")[0], namespace)
         admin = (b'POLICY = b"fixture policy"\n'
-                 b'def provision(source, sha, atomic, expected):\n'
-                 b'    assert atomic is None and expected[-1] == "approved:1000"\n'
+                 b'def provision(source, sha, atomic, expected, *, ci_run):\n'
+                 b'    assert atomic is None and expected[-1] == "approved:1000" and ci_run == 42\n'
                  b'    assert (source / "local-bridge/src/project_os_bridge/distribution.py").read_bytes() == POLICY\n'
                  b'    raise SystemExit("continued")\n')
         digest = hashlib.sha256(admin + b"\n").hexdigest()
@@ -595,7 +588,7 @@ class Preparation(unittest.TestCase):
         info = SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=0, st_nlink=1, st_size=len(data))
         namespace["get"] = Mock(side_effect=AssertionError("unexpected network"))
         temporary = tempfile.TemporaryDirectory
-        with (patch.object(wsl.sys, "argv", ["", str(ROOT / "provision.sh"), "nat", "-", "2", "-", SHA + ":" + digest, "approved:1000"]),
+        with (patch.object(wsl.sys, "argv", ["", str(ROOT / "provision.sh"), "nat", "-", "2", "-", SHA + ":" + digest + ":42", "approved:1000"]),
               patch.object(Path, "lstat", lambda path: info if path == entry else
                            parent if path in entry.parents or path == Path("/opt") else actual(path)),
               patch.object(Path, "read_bytes", lambda path: data if path == entry else read(path)),

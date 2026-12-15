@@ -123,11 +123,11 @@ def public_check(_step):
     except ProjectError:
         raise
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
-        raise ProjectError("No se confirmó el CI integrado y el receipt de wheel de main.") from exc
+        raise ProjectError("No se confirmó la evidencia pública de la revisión integrada.") from exc
 
 
-def evidence(sha, *, api=None, step=public_check, expected=None):
-    """Select the latest matching run for this SHA, or revalidate a consented run and digest."""
+def successful_run(sha, *, api=None, step=public_check, expected=None):
+    """Accredit the exact integrated workflow once; its mandatory jobs run in CI."""
     api = api or canonical_json
     with step("github_run"):
         if not SHA.fullmatch(sha):
@@ -139,8 +139,16 @@ def evidence(sha, *, api=None, step=public_check, expected=None):
         run_id, attempt = run["id"], run["run_attempt"]
         if (type(run_id) is not int or run_id <= 0 or type(attempt) is not int or attempt <= 0
                 or run["status"] != "completed" or run["conclusion"] != "success"
-                or expected is not None and run_id != expected[0]):
+                or expected is not None and run_id != expected):
             raise ProjectError("CI integrado pendiente, fallido o distinto del autorizado.")
+        return run
+
+
+def evidence(sha, *, api=None, step=public_check, expected=None):
+    """Full wheel and maintenance evidence, only for the Bridge lifecycle."""
+    api = api or canonical_json
+    run = successful_run(sha, api=api, step=step, expected=expected[0] if expected else None)
+    run_id, attempt = run["id"], run["run_attempt"]
     with step("github_rules"):
         rules = api("rules/branches/main")
         if not any(rule["type"] == "pull_request" for rule in rules):
@@ -428,12 +436,10 @@ def check_git_main(kit, target):
         raise ProjectError("main cambió durante la preparación. Se conserva la instalación.")
 
 
-def fetch_main(kit, target, *, lock_fd=None):
-    check_git_main(kit, target)
+def fetch_revision(kit, target, *, lock_fd=None):
     git(kit, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", ORIGIN, target, lock_fd=lock_fd)
     if git(kit, "rev-parse", "--verify", target + "^{commit}") != target:
         raise ProjectError("Git no entregó la revisión acreditada.")
-    check_git_main(kit, target)
 
 
 def pending_attempt(kit, launcher, head, bound, integrated):
@@ -444,10 +450,11 @@ def pending_attempt(kit, launcher, head, bound, integrated):
     try:
         identity, ci, end = journal.decode().split("\n")
         first, target, path = identity.split(" ", 2)
-        run, wheel = ci.split(" ")
-        if end or not re.fullmatch(r"[1-9][0-9]*", run) or not DIGEST.fullmatch(wheel):
+        # Accept old journals with a wheel digest; the UI does not use it.
+        match = re.fullmatch(r"([1-9][0-9]*)(?: [0-9a-f]{64})?", ci)
+        if end or match is None:
             raise ValueError()
-        approved = int(run), wheel
+        approved = int(match[1])
     except ValueError:
         raise ProjectError("Evidencia inválida o incompleta en el intento pendiente. Se conserva.") from None
     if (path != str(launcher) or not SHA.fullmatch(target)
@@ -461,8 +468,7 @@ def pending_attempt(kit, launcher, head, bound, integrated):
 
 
 def record_attempt(kit, first, target, launcher, approved):
-    run, wheel = approved
-    atomic_file(kit / PENDING, f"{first} {target} {launcher}\n{run} {wheel}\n".encode())
+    atomic_file(kit / PENDING, f"{first} {target} {launcher}\n{approved}\n".encode())
 
 
 def terminal_consent(title, lines):
@@ -576,8 +582,32 @@ def retire_attempt(kit, launcher, snapshot, confirm, lock_fd, reason):
     return True
 
 
+def trusted_stage(source):
+    """The Windows/root invocation owns the transient policy, not the operator."""
+    if source is None or not source.is_absolute() or source.parent != Path("/opt"):
+        raise ProjectError("Falta la fuente administrativa protegida.")
+    verifier = source / POLICY
+    for path in reversed(verifier.parents):
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ProjectError("Fuente administrativa ajena o insegura.")
+    info = verifier.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+            or info.st_mode & 0o022 or Path(__file__) != verifier):
+        raise ProjectError("Verificador administrativo ajeno o inseguro.")
+
+
+def ui_ci_run(target, source, ci_run):
+    if ci_run is None:
+        return successful_run(target)["id"]
+    if type(ci_run) is not int or ci_run <= 0:
+        raise ProjectError("CI autorizado inválido.")
+    trusted_stage(source)
+    return ci_run
+
+
 def standalone(kit, launcher, confirm, snapshot, lock_fd, *, recover=None, startup=False,
-               expected_revision=None, initial_approved=False):
+               expected_revision=None, initial_approved=False, source=None, ci_run=None):
     state, attempt, tree = snapshot
     head, bound, integrated = state
     if not attempt and (head != bound or integrated != bound):
@@ -594,16 +624,14 @@ def standalone(kit, launcher, confirm, snapshot, lock_fd, *, recover=None, start
     if tree != head and tree == bound:
         return retire_attempt(kit, launcher, snapshot, confirm, lock_fd, "El retiro anterior quedó interrumpido.")
     try:
-        target = canonical_main()
-        if expected_revision is not None and target != expected_revision:
-            raise ProjectError("main cambió respecto del alta autorizada. Se conserva.")
+        target = expected_revision if expected_revision is not None else canonical_main()
         if attempt and target != attempt[1]:
             if attempt[0] == "initial":
                 raise ProjectError("main difiere del alta pendiente " + attempt[1] + ". Consulta su retiro local.")
             raise ProjectError("main difiere de la actualización pendiente.")
-        approved = evidence(target, expected=attempt[2] if attempt else None) if attempt or target != bound else None
-        if attempt:
-            check_git_main(kit, target)
+        approved = ui_ci_run(target, source, ci_run) if attempt or target != bound else None
+        if attempt and approved != attempt[2]:
+            raise ProjectError("CI integrado distinto del intento autorizado. Se conserva.")
     except ProjectError as exc:
         if startup:
             return False  # No eligible revision could be established before consent.
@@ -617,12 +645,8 @@ def standalone(kit, launcher, confirm, snapshot, lock_fd, *, recover=None, start
     if not initial_approved and not confirm("Reanudar instalación" if attempt else "Actualizar Luchtar",
                    ["Revisión " + target, "Si hace falta, se reparará el entorno UI instalado."]):
         return False
-    evidence(target, expected=approved)
-    if attempt:
-        # The validated journal already binds a commit present in this checkout.
-        check_git_main(kit, target)
-    else:
-        fetch_main(kit, target, lock_fd=lock_fd)
+    if not attempt:
+        fetch_revision(kit, target, lock_fd=lock_fd)
     if not first_parent(kit, bound, target):
         raise ProjectError("main no avanza el historial integrado. Se conserva.")
     ui = load_blob(kit, target, UI)
@@ -647,7 +671,7 @@ def publish_installation(kit, launcher, ui, first, bound, target, approved, lock
     if initial:
         ui.configure_bash(kit, launcher.parent)
     if bound != target:
-        git(kit, "update-ref", "--create-reflog", "-m", f"CI {approved[0]} wheel {approved[1]}",
+        git(kit, "update-ref", "--create-reflog", "-m", f"CI {approved}",
             INSTALL_REF, target, bound, lock_fd=lock_fd)
     (kit / PENDING).unlink()
     sync_dir(kit / ".git")
@@ -663,8 +687,8 @@ def bridge_present(kit):
 
 
 def install(confirm=terminal_consent, *, source=None, recover=None, startup=False,
-            expected_revision=None, initial_approved=False):
-    if (initial_approved and expected_revision is None or
+            expected_revision=None, initial_approved=False, ci_run=None):
+    if ((initial_approved or ci_run is not None) and expected_revision is None or
             expected_revision is not None and (not SHA.fullmatch(expected_revision) or recover or startup)):
         raise ProjectError("Autorización de alta inválida.")
     home = Path.home()
@@ -690,29 +714,26 @@ def install(confirm=terminal_consent, *, source=None, recover=None, startup=Fals
                         not snapshot[1] or snapshot[1][:2] != ("initial", expected_revision)):
                     raise ProjectError("El alta no autoriza modificar una instalación existente.")
                 return standalone(kit, launcher, confirm, snapshot, lock_fd, recover=recover, startup=startup,
-                                  expected_revision=expected_revision, initial_approved=initial_approved)
+                                  expected_revision=expected_revision, initial_approved=initial_approved,
+                                  source=source, ci_run=ci_run)
             (_, bound, _), _, _ = checkout(kit)
         return bridge_update(kit, bound, confirm)
     if os.path.lexists(home / ".project-os-bridge"):
         raise ProjectError("Existe una instancia privada sin distribución vinculada. Se conserva.")
-    # The host already consented to this exact initial revision. evidence()
-    # verifies main itself; no second human wait or second CI read is needed.
-    target = expected_revision if initial_approved else canonical_main()
-    if expected_revision is not None and target != expected_revision:
-        raise ProjectError("main cambió respecto del alta autorizada. Se conserva.")
-    approved = evidence(target)
+    # A Windows preparation supplies one accredited CI snapshot for its pinned
+    # revision. Autonomous UI operations accredit their own selected revision.
+    target = expected_revision if expected_revision is not None else canonical_main()
+    approved = ui_ci_run(target, source, ci_run)
     if initial_approved:
         print("Instalar Luchtar", "Revisión " + target, "Destino " + str(kit), sep="\n")
-    else:
-        if not confirm("Instalar Luchtar", ["Revisión " + target, "Destino " + str(kit)]):
-            return False
-        evidence(target, expected=approved)
+    elif not confirm("Instalar Luchtar", ["Revisión " + target, "Destino " + str(kit)]):
+        return False
     installation_parent(kit, home, create=True)
     with tempfile.TemporaryDirectory(prefix=".project-os-bootstrap.", dir=kit.parent) as stage:
         stage = Path(stage)
         git(stage, "-c", "init.templateDir=", "init", "--quiet", "--initial-branch=main")
         git(stage, "remote", "add", "origin", ORIGIN)
-        fetch_main(stage, target)
+        fetch_revision(stage, target)
         ui = load_blob(stage, target, UI)
         launcher = launcher_path()
         ui.check_launcher(stage, launcher, target, missing=True)
@@ -720,11 +741,10 @@ def install(confirm=terminal_consent, *, source=None, recover=None, startup=Fals
         git(stage, "update-ref", INTEGRATED_REF, target)
         # The initial ref anchors the checked-out source. The journal keeps
         # the launcher and UI closed until their installation is complete.
-        git(stage, "update-ref", "--create-reflog", "-m", f"CI {approved[0]} wheel {approved[1]}",
+        git(stage, "update-ref", "--create-reflog", "-m", f"CI {approved}",
             INSTALL_REF, target)
         record_attempt(stage, "initial", target, launcher, approved)
         with installation_lock(stage) as lock_fd:
-            check_git_main(stage, target)
             if os.path.lexists(home / ".project-os-bridge"):
                 raise ProjectError("Apareció una instancia privada. Se conserva.")
             publish_new(stage, kit)
@@ -736,13 +756,13 @@ def install(confirm=terminal_consent, *, source=None, recover=None, startup=Fals
     return True
 
 
-def main(*, source=None, recover=None, expected_revision=None, initial_approved=False):
+def main(*, source=None, recover=None, expected_revision=None, initial_approved=False, ci_run=None):
     if len(sys.argv) != 1 or sys.platform != "linux" or os.getuid() == 0 or sys.version_info[:2] < (3, 9):
         raise SystemExit("Usa la entrada oficial sin argumentos en Linux/WSL con Python y un usuario sin privilegios.")
     os.umask(0o077)
     try:
         return install(source=source, recover=recover, expected_revision=expected_revision,
-                       initial_approved=initial_approved)
+                       initial_approved=initial_approved, ci_run=ci_run)
     except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
         message = str(exc) if isinstance(exc, ProjectError) else (
             "No se pudo completar la instalación. Conserva la evidencia y consulta la recuperación local.")

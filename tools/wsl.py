@@ -518,7 +518,7 @@ def checked_launcher(policy, *, repair=False):
         return path, ui.check_launcher(kit, path, bound)
 
 
-def install(name, source, sha, *, approved=False):
+def install(name, source, sha, *, approved=False, ci_run=None):
     require(re.fullmatch("[0-9a-f]{40}", sha), "SHA inválido.")
     # The protected stage contains the canonical policy verified by provision.sh.
     code = """
@@ -527,11 +527,16 @@ from pathlib import Path
 source = Path(sys.argv.pop(1))
 sha = sys.argv.pop(1)
 approved = sys.argv.pop(1) == "1"
+ci_run = int(sys.argv.pop(1)) or None
+check_only = sys.argv.pop(1) == "check"
 gate = runpy.run_path(str(source / "local-bridge/src/project_os_bridge/distribution.py"))
-raise SystemExit(0 if gate["main"](source=source, expected_revision=sha, initial_approved=approved) else 1)
+if check_only:
+    gate["check_git_main"](source, sha)
+else:
+    raise SystemExit(0 if gate["main"](source=source, expected_revision=sha, initial_approved=approved, ci_run=ci_run) else 1)
 """
     entry = (f"/usr/bin/python3 -I -B -c {shlex.quote(code)} {shlex.quote(str(source))} "
-             f"{sha} {int(approved)}")
+             f"{sha} {int(approved)} {ci_run or 0}")
     # Never drive product maintenance just to finish system preparation.
     require(as_operator(name, f"""
 kit="$HOME/.local/share/luchtar"
@@ -539,14 +544,16 @@ if ! test -e "$kit" || (test -f "$kit/.git/project-os-ui-pending" &&
     ! test -e "$HOME/.local/bin/luchtar" && ! test -L "$HOME/.local/bin/luchtar" &&
     ! test -e "$HOME/.local/bin/project-os" && ! test -L "$HOME/.local/bin/project-os"); then
     cd {shlex.quote(str(source))}
-    {entry}
+    {entry} install
     test "$(/usr/bin/git -C "$kit" rev-parse refs/project-os/installed-v1)" = {sha}
+else
+    {entry} check
 fi
 exec /usr/bin/python3.12 -ISB -c 'import runpy; runpy.run_path("/usr/local/sbin/luchtar")["launcher"]()'
 """) == 0, "Instalación pendiente. Consulta el diagnóstico del instalador y repite la entrada.")
 
 
-def provision(source, sha, atomic_file, expected, *, verify_previous=None):
+def provision(source, sha, atomic_file, expected, *, verify_previous=None, ci_run=None):
     console()
     info = trusted(CONF, missing=True)
     old = CONF.read_bytes().decode() if info else ""
@@ -564,7 +571,7 @@ def provision(source, sha, atomic_file, expected, *, verify_previous=None):
         operational(user)
         effective(info.st_mtime, limits)
         verify_session(name)
-        install(name, source, sha, approved=True)
+        install(name, source, sha, approved=True, ci_run=ci_run)
         return
     name, create = operator(config(old).get("user", {}).get("default"), fresh)
     new = configured(old, name)
@@ -610,7 +617,7 @@ def provision(source, sha, atomic_file, expected, *, verify_previous=None):
         raise SystemExit(RESTART)
     effective(CONF.stat().st_mtime, limits)
     verify_session(name)
-    install(name, source, sha)
+    install(name, source, sha, ci_run=ci_run)
 
 
 def dispatch(name, action, args):

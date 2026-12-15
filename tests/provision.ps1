@@ -79,6 +79,7 @@ function Invoke-WslFixture {
 
 $script:Wsl = 'Invoke-WslFixture'
 $script:AdministrativeDigest = 'a' * 64
+$script:RegisteredRevision = 'a' * 40
 $script:Support = @{ Named = $true; Windows11 = $true; Network = $true; Modern = $true }
 $legacy = @{ Windows11 = $false; Network = $false; Modern = $false }
 $script:Calls = @()
@@ -169,8 +170,8 @@ other=custom
     $existing = Set-WslPolicy $file $legacy
     Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -ceq $before) 'existente en bytes intacto'
     $script:LinuxCode = 0
-    Start-Ubuntu Luchtar 'Zml4dHVyZQ==' $existing $file existing ('a' * 40)
-    Assert-True ($script:Calls[-1] -match 'Zml4dHVyZQ== - 8388608 - 2097152 a{40}:a{64} 1000$') 'limites efectivos en KiB'
+    Start-Ubuntu Luchtar 'Zml4dHVyZQ==' $existing $file existing ('a' * 40) 42
+    Assert-True ($script:Calls[-1] -match 'Zml4dHVyZQ== - 8388608 - 2097152 a{40}:a{64}:42 1000$') 'limites efectivos en KiB'
     $unsupported = $compatible + "`r`nnetworkingMode=mirrored # keep"
     [IO.File]::WriteAllText($file, $unsupported, $encoding)
     $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file))
@@ -283,7 +284,7 @@ other=custom
     foreach ($script:Answer in 'n','s') {
         $script:LinuxCode = 76
         $reason = if ($script:Answer -eq 'n') { 'Archivo original intacto' } else { 'Comprueba la red NAT' }
-        Assert-Blocked { Start-Ubuntu Luchtar 'Zml4dHVyZQ==' $plan.Values $file existing ('a' * 40) } $reason
+        Assert-Blocked { Start-Ubuntu Luchtar 'Zml4dHVyZQ==' $plan.Values $file existing ('a' * 40) 42 } $reason
         if ($script:Answer -eq 'n') { Assert-True ([IO.File]::ReadAllText($file) -ceq $mixed) 'rechazo NAT' }
     }
     $values = Set-WslPolicy $file $Support
@@ -307,9 +308,13 @@ other=custom
         $bytes = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot '../luchtar-install.ps1'))
         function Invoke-RestMethod($Uri, $MaximumRedirection) {
             Assert-True ($MaximumRedirection -eq 0) 'sin redireccion'
-            if ($Uri.EndsWith('/git/ref/heads/main')) { return @{object=@{sha=('b' * 40)}} }
-            Assert-True ($Uri.EndsWith('luchtar-install.ps1?ref=' + ('b' * 40))) 'SHA exacto'
-            return @{type='file'; encoding='base64'; content=[Convert]::ToBase64String($bytes)}
+            Assert-True ($Uri.EndsWith('/git/ref/heads/main')) 'solo REST de main'
+            return @{object=@{sha=('b' * 40)}}
+        }
+        function Invoke-WebRequest($Uri, [switch]$UseBasicParsing, $MaximumRedirection, $TimeoutSec) {
+            Assert-True ($UseBasicParsing -and $MaximumRedirection -eq 0 -and
+                $Uri -ceq ("https://raw.githubusercontent.com/codefusion-repo/project-os-v3/" + ('b' * 40) + '/luchtar-install.ps1')) 'Raw binario del SHA exacto'
+            return @{StatusCode=200; RawContentStream=[IO.MemoryStream]::new([byte[]]$bytes)}
         }
         Assert-True ((Get-OfficialMain) -ceq ('b' * 40)) 'entrada oficial'
         $bytes[0] = 0
@@ -332,6 +337,7 @@ other=custom
       $priorSource = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("'fixture'"))
       $official = $priorSource
       $script:RegistrationRequests = 0
+      $script:RawRequests = 0
       $run = @{event='push'; head_branch='main'; head_sha=('a' * 40); status='completed'; conclusion='success'
                head_repository=@{full_name='codefusion-repo/project-os-v3'}}
       function Invoke-RestMethod($Uri, $MaximumRedirection) {
@@ -341,10 +347,15 @@ other=custom
               Assert-True ($Uri.EndsWith("event=push&branch=main&status=success&per_page=100&page=1")) 'consulta de pushes integrados'
               return @{workflow_runs=@($run)}
           }
-          $value = if ($Uri -like '*/contents/tools/wsl.py?ref=*' -or
-              $Uri -like '*/contents/local-bridge/src/project_os_bridge/distribution.py?ref=*') { $adminFixture }
-              elseif ($Uri.EndsWith("?ref=" + $run.head_sha)) { $priorSource } else { $official }
-          return @{type='file'; encoding='base64'; content=$value}
+          throw "REST inesperado: $Uri"
+      }
+      function Invoke-WebRequest($Uri, [switch]$UseBasicParsing, $MaximumRedirection, $TimeoutSec) {
+          $script:RawRequests++
+          Assert-True ($UseBasicParsing -and $MaximumRedirection -eq 0 -and
+              $Uri -match '^https://raw\.githubusercontent\.com/codefusion-repo/project-os-v3/[0-9a-f]{40}/') 'Raw oficial fijado'
+          $value = if ($Uri -like '*/tools/wsl.py' -or $Uri -like '*/local-bridge/src/project_os_bridge/distribution.py') { $adminFixture }
+              elseif ($Uri -like ("*/" + $run.head_sha + "/luchtar-install.ps1")) { $priorSource } else { $official }
+          return @{StatusCode=200; RawContentStream=[IO.MemoryStream]::new([Convert]::FromBase64String($value))}
       }
       $script:Answer = 's'
       $script:Prompts = 0
@@ -355,18 +366,20 @@ other=custom
         Assert-True (!(Test-Path $target) -and !$key.Writes) 'sin reemplazar comando'
         $expectedDigest = Get-AdministrativeDigest ('b' * 40)
         $script:RegistrationRequests = 0
+        $script:RawRequests = 0
         Register-Luchtar $source $target $key
-        Assert-True ($script:RegistrationRequests -eq 5) 'registro: dos main y tres archivos oficiales'
+        Assert-True ($script:RegistrationRequests -eq 1 -and $script:RawRequests -eq 3) 'registro: una revision REST y tres archivos Raw'
         Register-Luchtar $source $target $key
         Assert-True ($key.Writes -eq 1 -and $key.Raw -ceq ('%USERPROFILE%\Tools;' + (Split-Path $target))) 'PATH original y registro unico'
         $resolved = & "$PSHOME/pwsh" -NoProfile -Command '(Get-Command luchtar).Path; luchtar'
         Assert-True ($LASTEXITCODE -eq 0 -and $resolved[0] -ceq $target -and $resolved[1] -ceq 'fixture') 'resolucion en sesion nueva'
         Assert-True ($script:Prompts -eq 1) 'registro idempotente sin reconfirmar'
-        Assert-True ((Read-AdministrativeDigest $target) -ceq $expectedDigest) 'evidencia generada al registrar'
+        $registered = Read-AdministrativeRecord $target
+        Assert-True ($registered.Digest -ceq $expectedDigest -and $registered.Revision -ceq ('b' * 40)) 'evidencia y revision generadas al registrar'
         $receipt = Join-Path (Split-Path $target) 'administrative.sha256'
         $record = [IO.File]::ReadAllText($receipt)
-        [IO.File]::WriteAllText($receipt, ('0' * 64) + ':' + ('f' * 64))
-        Assert-Blocked { Read-AdministrativeDigest $target } 'otro launcher'
+        [IO.File]::WriteAllText($receipt, ('0' * 64) + ':' + ('f' * 64) + ':' + ('b' * 40))
+        Assert-Blocked { Read-AdministrativeRecord $target } 'otro launcher'
         [IO.File]::WriteAllText($receipt, $record)
         $choiceFile = Join-Path (Split-Path $target) 'distribution.txt'
         [IO.File]::WriteAllText($choiceFile, 'Otra Ubuntu')
@@ -460,8 +473,23 @@ print(hashlib.sha256(source + b"\n").hexdigest())
 
     # Exercise the actual coordinator without replacing the later session fixtures.
     & {
-        function Get-OfficialMain { $script:Downloads++; return ('a' * 40) }
-        function Invoke-RestMethod { return @{type='file'; encoding='base64'; content='Zml4dHVyZQ=='} }
+        function Get-OfficialFile($Sha, $File) {
+            Assert-True ($Sha -ceq $script:RegisteredRevision -and $File -eq 'provision.sh') 'payload de la revision registrada'
+            $script:Downloads++
+            return 'Zml4dHVyZQ=='
+        }
+        $script:CIRequests = 0
+        $script:CIConclusion = 'success'
+        function Invoke-RestMethod($Uri, $MaximumRedirection) {
+            Assert-True ($MaximumRedirection -eq 0 -and $Uri -ceq
+                "$script:Repo/actions/runs?head_sha=$($script:RegisteredRevision)&event=push&branch=main&per_page=100") 'CI exacto, sin otra consulta'
+            $script:CIRequests++
+            $repo = @{id=1456935737}
+            $run = @{id=42; run_attempt=1; workflow_id=417662346; path='.github/workflows/selector-ci.yml';
+                event='push'; head_branch='main'; head_sha=$script:RegisteredRevision; repository=$repo; head_repository=$repo;
+                status='completed'; conclusion=$script:CIConclusion}
+            return @{total_count=1; workflow_runs=@($run)}
+        }
         function Open-Luchtar($Name, $Selection, $Saved, $Prepared) {
             $script:Prepared += $Prepared
             $script:Opened += $Name
@@ -478,7 +506,7 @@ print(hashlib.sha256(source + b"\n").hexdigest())
         [IO.File]::WriteAllText($file, "[wsl2]`n")
         $script:Answer = 'n'
         Assert-Blocked { Start-Luchtar '' $selection } 'cancelada'
-        Assert-True (!$script:Downloads) 'sin descarga ni alta al cancelar'
+        Assert-True (!$script:Downloads -and !$script:CIRequests) 'sin descarga ni CI al cancelar'
         $script:Answer = 's'
         $null = [IO.Directory]::CreateDirectory("$dir/.cloud-init")
         [IO.File]::WriteAllText("$dir/.cloud-init/default.user-data", "fixture")
@@ -492,6 +520,12 @@ print(hashlib.sha256(source + b"\n").hexdigest())
         Assert-Blocked { New-Luchtar } 'No se confirmo el alta'
         Assert-True ($script:Calls[-1] -match '^--install' -and $script:Names -eq 'Otra Ubuntu') 'fallo real de alta'
         $script:InstallCode = 0
+        $script:CIConclusion = 'failure'
+        $before = @($script:Calls -match '^--install').Count
+        Assert-Blocked { Start-Luchtar '' $selection } 'CI integrado'
+        Assert-True (@($script:Calls -match '^--install').Count -eq $before -and !$script:Downloads) 'CI fallido impide el alta'
+        $script:CIConclusion = 'success'
+        $script:CIRequests = 0
         $before = $script:Prompts
         Start-Luchtar '' $selection
         Assert-True ($script:Prompts -eq $before + 2) 'seleccion existente y un consentimiento de alta; reinicio automatico'
@@ -502,7 +536,7 @@ print(hashlib.sha256(source + b"\n").hexdigest())
         Assert-True (@($script:Calls -match '^--terminate Luchtar$').Count -eq 1) 'reinicio local'
         $root = @($script:Calls -match '^--distribution Luchtar --user root')
         Assert-True ($root.Count -eq 2 -and $root[0].EndsWith(' new-approved') -and $root[1].EndsWith(' approved:1000')) 'OOBE y recuperacion root tras reinicio'
-        Assert-True ($script:Downloads -eq 1 -and $script:Opened.Count -eq 2) 'apertura sin repetir bootstrap'
+        Assert-True ($script:Downloads -eq 1 -and $script:CIRequests -eq 1 -and $script:Opened.Count -eq 2) 'un CI, un payload, apertura sana sin red'
         Assert-True (($script:Prepared -join ',') -ceq 'True,False') 'distinguir alta de inicio cotidiano'
         $script:Generation = 1
         Assert-Blocked { Start-Luchtar '' $selection } 'destino'
@@ -673,7 +707,7 @@ exit "$code"
     Assert-True ([IO.File]::ReadAllLines("$dir/apt").Count -eq 7) 'sin elevacion ante perdida de sesion o propuesta ajena'
     # Positive probe, failed login before any menu, explicit repair, then no-op.
     & {
-        function Get-OfficialMain { return ('b' * 40) }
+        function Get-IntegratedRun { return 42 }
         function Get-OfficialFile { return 'Zml4dHVyZQ==' }
         [IO.File]::WriteAllText("$dir/broken-session", 'fixture')
         [IO.File]::WriteAllText("$dir/codes", "0`n0`n")
