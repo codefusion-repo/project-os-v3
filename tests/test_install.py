@@ -120,16 +120,6 @@ def canonical_json(endpoint):
             "repository": repo, "head_repository": repo, "head_branch": "main", "head_sha": main,
             "event": data.get("event", "push"), "run_attempt": 1, "check_suite_id": 7,
             "status": data.get("status", "completed"), "conclusion": data.get("conclusion", "success")}}]}}
-    if endpoint == "rules/branches/main":
-        return [{{"type": "pull_request"}}, {{"type": "required_status_checks", "parameters": {{
-            "required_status_checks": [{{"context": name, "integration_id": APP_ID}} for name in CHECKS]}}}}]
-    if endpoint == "commits/" + main + "/check-runs?per_page=100":
-        return {{"total_count": 4, "check_runs": [{{"name": name, "head_sha": main, "status": "completed",
-                   "app": {{"id": APP_ID}}, "check_suite": {{"id": 7}}, "conclusion": "success"}} for name in CHECKS]}}
-    if endpoint == "actions/runs/42/attempts/1/jobs?per_page=100":
-        return {{"total_count": 4, "jobs": [{{"name": name, "head_sha": main, "status": "completed",
-                                             "conclusion": "success"}} for name in
-                  ("tests", "probe", "dependency-evidence", "build-backend-evidence")]}}
     if endpoint == "actions/runs/42/artifacts?per_page=100":
         if data.get("move_to"):
             subprocess.check_call(["/usr/bin/git", "--git-dir", {str(self.remote)!r},
@@ -362,9 +352,10 @@ def canonical_json(endpoint):
         active.write_text(json.dumps(tx) + "\n")
 
         def coordinator(action, wheel_digest=digest):
-            return subprocess.run(
-                ["/usr/bin/python3", "-I", "-B", self.kit / relative, action, self.sha,
-                 "--expected-wheel", wheel_digest], cwd=self.cwd, env=self.env, text=True, capture_output=True)
+            args = ["/usr/bin/python3", "-I", "-B", self.kit / relative, action, self.sha]
+            if action != "install":
+                args += ["--expected-wheel", wheel_digest]
+            return subprocess.run(args, cwd=self.cwd, env=self.env, text=True, capture_output=True)
 
         self.assertEqual(coordinator("retire-initial").returncode, 1)
         target = self.next_main()

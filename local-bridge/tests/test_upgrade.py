@@ -85,21 +85,25 @@ class UpgradeTests(unittest.TestCase):
               patch.object(upgrade, "run_path", return_value={"approved_bootstrap": reviewed,
                                                             "managed_revision": binding}),
               patch.object(upgrade, "git", side_effect=lambda _kit, op, *_args: ref if op == "ls-remote" else "")):
-            with self.assertRaisesRegex(ValueError, "Expected CI wheel"):
-                upgrade.approved_direct_install(kit, self.sha, None, initial=True)
+            with self.assertRaisesRegex(ValueError, "upgrade requires its exact digest"):
+                upgrade.approved_direct_install(kit, self.sha, None, initial=False)
+            with self.assertRaisesRegex(ValueError, "Initial install selects the CI wheel"):
+                upgrade.approved_direct_install(kit, self.sha, self.wheel, initial=True)
             with self.assertRaisesRegex(PermissionError, "Managed installation required"):
-                upgrade.approved_direct_install(self.home / "ordinary-clone", self.sha, self.wheel, initial=True)
+                upgrade.approved_direct_install(self.home / "ordinary-clone", self.sha, None, initial=True)
             reviewed.assert_not_called()
             with self.assertRaisesRegex(ValueError, "Unapproved CI wheel digest"):
-                upgrade.approved_direct_install(kit, self.sha, "f" * 64, initial=True)
+                upgrade.approved_direct_install(kit, self.sha, "f" * 64, initial=False)
             ref = f'{"f" * 40}\trefs/heads/main'
             with self.assertRaisesRegex(ValueError, "Main moved"):
-                upgrade.approved_direct_install(kit, self.sha, self.wheel, initial=True)
+                upgrade.approved_direct_install(kit, self.sha, None, initial=True)
             ref = f"{self.sha}\trefs/heads/main"
-            upgrade.approved_direct_install(kit, self.sha, self.wheel, initial=True)
+            reviewed.reset_mock()
+            self.assertEqual(upgrade.approved_direct_install(kit, self.sha, None, initial=True), self.wheel)
+            reviewed.assert_called_once_with(self.sha)
             binding.return_value = self.old_sha
             with self.assertRaisesRegex(PermissionError, "receipt mismatch"):
-                upgrade.approved_direct_install(kit, self.sha, self.wheel, initial=True)
+                upgrade.approved_direct_install(kit, self.sha, None, initial=True)
 
     def test_direct_install_retries_exact_initial_journal_with_or_without_partial_venv(self):
         (self.kit / ".git").mkdir(mode=0o700)
@@ -114,8 +118,8 @@ class UpgradeTests(unittest.TestCase):
             self.write_receipt(self.venv, sha, wheel)
 
         def install(digest):
-            with patch.object(upgrade.sys, "argv", ["upgrade.py", "install", self.sha,
-                                                   "--expected-wheel", digest]):
+            approved.return_value = digest
+            with patch.object(upgrade.sys, "argv", ["upgrade.py", "install", self.sha]):
                 upgrade.main()
 
         with (patch.object(upgrade, "__file__", str(self.bridge / "scripts/upgrade.py")),
@@ -143,7 +147,7 @@ class UpgradeTests(unittest.TestCase):
                     self.assertEqual(self.active.read_bytes(), before)
                     self.assertEqual(self.venv.exists(), partial)
                     install(self.wheel)
-                    approved.assert_called_with(self.kit, self.sha, self.wheel, initial=True)
+                    approved.assert_called_with(self.kit, self.sha, None, initial=True)
                     self.assertFalse(self.active.exists())
                     self.assertEqual(upgrade.identity(self.venv)["receipt"],
                                      {"sha": self.sha, "wheel_sha256": self.wheel})

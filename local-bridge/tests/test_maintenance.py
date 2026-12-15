@@ -237,7 +237,7 @@ class MaintenanceTests(unittest.TestCase):
                                     "target_sha": NEW, "wheel_sha256": WHEEL, "ci_run_id": 123,
                                     "after": "none", "request_id":
                                         m.request_id(m.tui_update_key(OLD, NEW, WHEEL, 123, "none"))})
-            self.assertEqual(transport.call_count, len(responses))
+            self.assertEqual(transport.call_count, 4)
         self.launch.assert_not_called()
         evidence[0]["workflow_runs"][0]["conclusion"] = "failure"
         with patch.object(m, "api", side_effect=responses[:2]), self.assertRaises(m.DiagnosticFailure) as error:
@@ -2195,19 +2195,11 @@ def approval_evidence():
            "event": "push", "head_branch": "main", "head_sha": NEW,
            "status": "completed", "conclusion": "success", "check_suite_id": 456,
            "run_attempt": 2}
-    required = [{"context": name, "integration_id": policy.APP_ID} for name in (*sorted(policy.CHECKS), "other")]
-    rules = [{"type": "pull_request"},
-             {"type": "required_status_checks", "parameters": {"required_status_checks": required}}]
-    jobs = [{"name": name, "head_sha": NEW, "status": "completed", "conclusion": "success"}
-            for name in sorted(policy.CHECKS)]
-    checks = [{**job, "app": {"id": policy.APP_ID}, "check_suite": {"id": 456}}
-              for job in [*jobs, {**jobs[0], "name": "other"}]]
     artifact = {"name": "maintenance-wheel-2-" + WHEEL, "expired": False,
                 "workflow_run": {"id": 123, "repository_id": policy.REPO_ID,
                                  "head_repository_id": policy.REPO_ID,
                                  "head_branch": "main", "head_sha": NEW}}
-    return [{"total_count": 1, "workflow_runs": [run]}, rules, {"total_count": len(jobs), "jobs": jobs},
-            {"total_count": len(checks), "check_runs": checks},
+    return [{"total_count": 1, "workflow_runs": [run]},
             {"total_count": 1, "artifacts": [artifact]}, {"object": {"sha": NEW}}]
 
 
@@ -2313,20 +2305,14 @@ class ApprovalTests(unittest.TestCase):
         with patch.object(m, "api", side_effect=evidence):
             m.approved_main(req, Path('/fixture/gh'))
 
-    def test_approved_and_wrong_run_check_suite_or_main(self):
+    def test_approved_and_wrong_run_or_main(self):
         self.check(self.evidence())
         for index, field, value in ((0, "event", "pull_request"), (0, "head_sha", OLD),
-                                    (0, "conclusion", "failure"), (2, "total_count", 5),
-                                    (5, "object", {"sha": OLD})):
+                                    (0, "conclusion", "failure"), (0, "workflow_id", 1),
+                                    (0, "path", ".github/workflows/other.yml"), (2, "object", {"sha": OLD})):
             evidence = self.evidence()
             row = evidence[0]["workflow_runs"][0] if index == 0 else evidence[index]
             row[field] = value
-            with self.assertRaises(m.DiagnosticFailure):
-                self.check(evidence)
-        for field, value in (("check_suite", {"id": 789}), ("conclusion", "failure"),
-                             ("app", {"id": 1})):
-            evidence = self.evidence()
-            evidence[3]["check_runs"][0][field] = value
             with self.assertRaises(m.DiagnosticFailure):
                 self.check(evidence)
 
@@ -2335,23 +2321,23 @@ class ApprovalTests(unittest.TestCase):
                              ("name", "maintenance-wheel-2-" + "5" * 64),
                              ("expired", True)):
             evidence = self.evidence()
-            evidence[4]["artifacts"][0][field] = value
+            evidence[1]["artifacts"][0][field] = value
             with self.subTest(field=field, value=value), self.assertRaises(m.DiagnosticFailure):
                 self.check(evidence)
         for field, value in (("id", 124), ("repository_id", 1),
                              ("head_repository_id", 1), ("head_branch", "other"),
                              ("head_sha", OLD)):
             evidence = self.evidence()
-            evidence[4]["artifacts"][0]["workflow_run"][field] = value
+            evidence[1]["artifacts"][0]["workflow_run"][field] = value
             with self.subTest(field=field), self.assertRaises(m.DiagnosticFailure):
                 self.check(evidence)
         for count in (0, 2):
             evidence = self.evidence()
-            evidence[4]["artifacts"] *= count
-            evidence[4]["total_count"] = count
+            evidence[1]["artifacts"] *= count
+            evidence[1]["total_count"] = count
             with self.subTest(count=count), self.assertRaises(m.DiagnosticFailure):
                 self.check(evidence)
         evidence = self.evidence()
-        evidence[4]["total_count"] = 2
+        evidence[1]["total_count"] = 2
         with self.assertRaises(m.DiagnosticFailure):
             self.check(evidence)
