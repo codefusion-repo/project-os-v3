@@ -108,14 +108,14 @@ class NotificationTests(unittest.TestCase):
             self.jobs.finish(ident, state, cleanup="confirmed", exit_code=0 if state=="SUCCEEDED" else 1)
         return ident
 
-    def poll(self, ident=None):
-        resend.poll_notifications(self.jobs, ident, path=self.path)
+    def reconcile(self):
+        resend.reconcile_notifications(self.jobs, path=self.path)
 
     def test_opt_in_no_history_and_session_preserved(self):
         ident = self.terminal("SUCCEEDED")
-        self.poll()
+        self.reconcile()
         self.enable()
-        self.poll()
+        self.reconcile()
         self.request.assert_not_called()
         self.assertEqual(resend.config(self.path), {"api_key": "re_fixture_only", "sender": "sender@example.test"})
         self.assertIsNone(resend.notification_status(self.state, "jobs", ident, "SUCCEEDED"))
@@ -129,8 +129,9 @@ class NotificationTests(unittest.TestCase):
     def test_all_terminal_job_states_and_evidence(self):
         self.enable(maintenance=False)
         ids = [(self.terminal(s),s) for s in ("SUCCEEDED","FAILED","CANCELLED","INTERRUPTED")]
-        for _ in range(8):
-            self.poll()
+        self.reconcile()
+        self.assertEqual(self.request.call_count, 4)
+        self.reconcile()
         self.assertEqual(self.request.call_count, 4)
         for ident,state in ids:
             evidence = self.jobs.evidence("fixture", ident, None, 0, 8192)
@@ -149,9 +150,9 @@ class NotificationTests(unittest.TestCase):
         self.enable()
         ident = self.terminal("SUCCEEDED")
         self.request.side_effect = TimeoutError("private")
-        self.poll()
+        self.reconcile()
         self.jobs = Jobs(self.state)
-        self.poll()
+        self.reconcile()
         self.request.assert_called_once()
         self.assertEqual(self.jobs.get("fixture", ident)["state"], "SUCCEEDED")
         self.assertEqual(resend.notification_status(self.state,"jobs",ident,"SUCCEEDED")["outcome"],"UNCONFIRMED")
@@ -160,23 +161,23 @@ class NotificationTests(unittest.TestCase):
         self.enable()
         ident = self.terminal("FAILED")
         self.request.return_value = {"status":403,"accepted":False,"error":"private"}
-        self.poll()
+        self.reconcile()
         self.assertEqual(resend.notification_status(self.state,"jobs",ident,"FAILED")["outcome"],"REJECTED")
         ident = self.terminal("CANCELLED")
         self.request.return_value = {"status":200,"accepted":True,"message_id":"invalid private value"}
-        self.poll()
+        self.reconcile()
         self.assertEqual(resend.notification_status(self.state,"jobs",ident,"CANCELLED")["outcome"],"UNCONFIRMED")
-        self.poll()
+        self.reconcile()
         self.assertEqual(self.request.call_count,2)
 
     def test_preference_change_does_not_redirect_old_events(self):
         self.enable()
         ident = self.terminal("SUCCEEDED")
         resend.set_preferences(self.path,"new@example.test",True,True)
-        self.poll()
+        self.reconcile()
         self.request.assert_not_called()
         ident2 = self.terminal("FAILED")
-        self.poll()
+        self.reconcile()
         self.request.assert_called_once()
         self.assertEqual(self.request.call_args.kwargs["payload"]["to"],["new@example.test"])
         self.assertNotEqual(ident,ident2)
@@ -187,7 +188,7 @@ class NotificationTests(unittest.TestCase):
         outside = self.root / "outside"
         outside.write_text("unchanged")
         (self.state/"notifications").symlink_to(self.root)
-        self.poll()
+        self.reconcile()
         self.request.assert_not_called()
         self.assertEqual(outside.read_text(),"unchanged")
         self.assertEqual(self.jobs.get("fixture",ident)["state"],"SUCCEEDED")
@@ -229,11 +230,11 @@ class NotificationTests(unittest.TestCase):
         sender.__globals__["request"]=self.request
         self.assertTrue(sender(self.state,record,path=self.path))
         with patch.object(resend, "notify_maintenance") as notify:
-            self.poll()
+            self.reconcile()
             with patch.object(service, "require_dispatch_slot") as slot:
                 self.assertTrue(service.reconcile_local(ident)["archived"])
             slot.assert_called_once()
-            self.poll()
+            self.reconcile()
             notify.assert_not_called()
         self.request.assert_called_once()
         self.assertEqual(service.public_status(record)["notification"]["outcome"],"ACCEPTED")
@@ -246,9 +247,9 @@ class NotificationTests(unittest.TestCase):
         ident = record["request"]["id"]
         with service.locked():
             m.save(service.history_path(ident), record)
-        self.poll()
+        self.reconcile()
         with patch.object(resend, "notify_maintenance") as notify:
-            self.poll()
+            self.reconcile()
             notify.assert_not_called()
         self.request.assert_called_once()
         self.assertEqual(resend.notification_status(self.state, "maintenance", ident, "SUCCEEDED")["outcome"], "ACCEPTED")
@@ -267,40 +268,39 @@ class NotificationTests(unittest.TestCase):
         self.enable()
         ident=self.jobs.submit("fixture",["/usr/bin/true"],str(self.root),"worker")["job_id"]
         self.request.side_effect=OSError("private")
-        self.jobs.notify = Mock(side_effect=self.poll)
+        self.jobs.notify = Mock(side_effect=self.reconcile)
         run_pending(self.jobs,enabled=lambda:True)
-        self.jobs.notify.assert_any_call(ident)
+        self.jobs.notify.assert_called_once_with()
         self.assertEqual(self.jobs.get("fixture",ident)["state"],"SUCCEEDED")
         self.request.assert_called_once()
 
-    def test_queued_cancellation_notifies_only_persisted_job(self):
+    def test_queued_cancellation_notifies_and_recovers_pending_job(self):
         self.enable()
         pending = self.terminal("FAILED")
-        self.jobs.notify = Mock(side_effect=self.poll)
-        with patch.object(resend, "maintenance_records", side_effect=AssertionError("No history scan")):
-            ident = self.terminal("CANCELLED")
-            self.jobs.cancel("fixture", ident)
-        self.jobs.notify.assert_called_once_with(ident)
-        self.request.assert_called_once()
+        self.jobs.notify = Mock(side_effect=self.reconcile)
+        ident = self.terminal("CANCELLED")
+        self.jobs.cancel("fixture", ident)
+        self.jobs.notify.assert_called_once_with()
+        self.assertEqual(self.request.call_count, 2)
         self.assertEqual(resend.notification_status(self.state, "jobs", ident, "CANCELLED")["outcome"], "ACCEPTED")
-        self.assertIsNone(resend.notification_status(self.state, "jobs", pending, "FAILED"))
-        self.poll()
+        self.assertEqual(resend.notification_status(self.state, "jobs", pending, "FAILED")["outcome"], "ACCEPTED")
+        self.reconcile()
         self.assertEqual(self.request.call_count, 2)
 
     def test_running_cancellation_notifies_after_finish_only(self):
         self.enable()
         ident = self.jobs.submit("fixture", ["true"], str(self.root), "running-cancel")["job_id"]
         self.jobs.claim()
-        self.jobs.notify = Mock(side_effect=self.poll)
+        self.jobs.notify = Mock(side_effect=self.reconcile)
         self.jobs.cancel("fixture", ident)
         self.jobs.notify.assert_not_called()
         self.jobs.finish(ident, "SUCCEEDED", cleanup="confirmed", exit_code=0)
-        self.jobs.notify.assert_called_once_with(ident)
+        self.jobs.notify.assert_called_once_with()
         self.assertEqual(resend.notification_status(self.state, "jobs", ident, "CANCELLED")["outcome"], "ACCEPTED")
 
     def test_invalid_preferences_do_not_break_status_or_session(self):
         m.save(self.path.with_name("notifications.json"),{"invalid":True})
-        self.poll()
+        self.reconcile()
         self.request.assert_not_called()
         self.enable()
         self.assertTrue(resend.preferences(self.path)["jobs"])
@@ -321,7 +321,7 @@ class NotificationTests(unittest.TestCase):
         self.enable()
         before = resend.preferences(self.path)
         ident = self.labeled_job("Flutter Android build", "legacy", apk=True)
-        self.poll()
+        self.reconcile()
         payload = self.request.call_args.kwargs["payload"]
         self.assertEqual(resend.preferences(self.path), before)
         self.assertEqual(set(before), {"recipient","jobs","maintenance","since"})
@@ -343,16 +343,16 @@ class NotificationTests(unittest.TestCase):
         resend.set_preferences(self.path,"recipient@example.test",True,True,include_label=True)
         self.assertEqual(resend.preferences(self.path),before)
         self.assertTrue(resend.label_consent(self.path,before))
-        self.poll()
+        self.reconcile()
         self.assertNotIn("Old deployment description",self.request.call_args.kwargs["payload"]["text"])
         new = self.labeled_job("Netlify preview deployment","new")
-        self.poll()
+        self.reconcile()
         self.assertIn("Netlify preview deployment",self.request.call_args.kwargs["payload"]["html"])
         self.assertIn("Netlify preview deployment",self.request.call_args.kwargs["payload"]["text"])
         resend.set_preferences(self.path,"other@example.test",True,True)
         self.assertFalse(resend.label_consent(self.path,resend.preferences(self.path)))
         newer=self.labeled_job("Private new deployment","newer")
-        self.poll()
+        self.reconcile()
         self.assertNotIn("Private new deployment",self.request.call_args.kwargs["payload"]["text"])
         self.assertEqual(self.request.call_args.kwargs["payload"]["to"],["other@example.test"])
         self.assertEqual(len({old,new,newer}),3)
@@ -364,7 +364,7 @@ class NotificationTests(unittest.TestCase):
                                   "token=private", "a"*32)):
             with self.subTest(label=label):
                 self.labeled_job(label,"privacy-"+str(i),error="raw private diagnostic",exit_code=1)
-                self.poll()
+                self.reconcile()
                 payload=self.request.call_args.kwargs["payload"]
                 for part in ("html","text","subject"):
                     self.assertNotIn(label,payload[part])
@@ -378,7 +378,7 @@ class NotificationTests(unittest.TestCase):
         ident=self.labeled_job("Build APK Flutter","apk-build",apk=True)
         with self.jobs.transaction(write=False) as conn:
             artifact=dict(conn.execute("SELECT id,size,sha256 FROM artifacts WHERE job_id=?",(ident,)).fetchone())
-        self.poll()
+        self.reconcile()
         p=self.request.call_args.kwargs["payload"]
         for part in ("html","text"):
             self.assertIn("Build APK Flutter",p[part])
@@ -388,14 +388,14 @@ class NotificationTests(unittest.TestCase):
             self.assertIn("Private delivery / recipient receipt not established",p[part])
             self.assertNotIn("Descargar APK",p[part])
         self.labeled_job("Vercel production deployment","deployment")
-        self.poll()
+        self.reconcile()
         p=self.request.call_args.kwargs["payload"]
         self.assertIn("Vercel production deployment",p["text"])
         self.assertIn("does not establish a verified deployment",p["text"])
         self.assertNotIn("Registered APK",p["text"])
         self.assertNotIn("href=",p["html"])
         self.labeled_job("Deliver APK to Drive","delivery")
-        self.poll()
+        self.reconcile()
         p=self.request.call_args.kwargs["payload"]
         self.assertIn("Deliver APK to Drive",p["text"])
         self.assertIn("recipient delivery",p["text"])
@@ -445,8 +445,8 @@ class NotificationTests(unittest.TestCase):
         record = {"file_id": "private-file", "name": "example.apk",
                   "size": 123, "sha256": "a" * 64, "owner": "owner", "folder": "folder"}
         with patch("project_os_bridge.drive_delivery.notification_deliveries", return_value=[record, {**record, "file_id": "second-file", "name": "second.apk"}]) as verify:
-            self.poll()
-            self.poll()
+            self.reconcile()
+            self.reconcile()
         verify.assert_called_once_with(self.state, ident, resend.preferences(self.path))
         self.request.assert_called_once()
         payload = self.request.call_args.kwargs["payload"]
@@ -486,8 +486,8 @@ class NotificationTests(unittest.TestCase):
         with patch.dict(os.environ, {"PROJECT_OS_JOB_EVIDENCE": str(path)}):
             self.assertTrue(record_folder("folder", resend.preferences(self.path)))
         with patch("project_os_bridge.drive_delivery.DrivePublisher", side_effect=AssertionError("No Drive client")):
-            self.poll()
-            self.poll()
+            self.reconcile()
+            self.reconcile()
         self.request.assert_called_once()
         payload = self.request.call_args.kwargs["payload"]
         for part in ("html", "text"):
@@ -510,11 +510,11 @@ class NotificationTests(unittest.TestCase):
     def test_legacy_receipt_never_replayed_after_format_change(self):
         self.enable()
         ident=self.terminal("SUCCEEDED")
-        self.poll()
+        self.reconcile()
         prior=self.jobs.evidence("fixture",ident,None,0,8192)["notification"]
         self.jobs=Jobs(self.state)
         resend.set_preferences(self.path,"recipient@example.test",True,True,include_label=True)
-        self.poll()
+        self.reconcile()
         self.request.assert_called_once()
         self.assertEqual(self.jobs.evidence("fixture",ident,None,0,8192)["notification"],prior)
 

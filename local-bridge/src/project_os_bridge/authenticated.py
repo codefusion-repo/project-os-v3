@@ -399,6 +399,7 @@ def serve_with_worker(server, jobs, verifier, readiness):
             while not stop.is_set() and not server.should_exit:
                 try:
                     readiness()
+                    jobs.notify()
                     break
                 except OSError:
                     if time.monotonic() >= deadline:
@@ -467,22 +468,18 @@ def main():
             app = build_http_app(verifier, jobs, diagnostics=diagnostics, maintenance=maintenance)
             import uvicorn
             server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=8765, access_log=False, **tls))
-            from .resend import poll_notifications
-            # Notification I/O must not delay claiming an eligible slot.
+            from .resend import reconcile_notifications
+            # One running reconciliation and at most one pending in the existing executor.
             from concurrent.futures import ThreadPoolExecutor
-            last_notification_poll = float("-inf")
             notice = None
             with ThreadPoolExecutor(max_workers=1) as notifications:
                 lock = threading.Lock()
-                def notify(ident=None):
-                    nonlocal last_notification_poll, notice
+                def notify():
+                    nonlocal notice
                     with lock:
-                        due = time.monotonic() - last_notification_poll >= 10
-                        if (notice is None or notice.done()) and (ident is not None or due):
-                            if due:
-                                last_notification_poll = time.monotonic()
+                        if notice is None or notice.running() or notice.done():
                             try:
-                                notice = notifications.submit(poll_notifications, jobs, None if due else ident)
+                                notice = notifications.submit(reconcile_notifications, jobs)
                             except RuntimeError:
                                 pass  # Durable terminal state remains available after shutdown.
 

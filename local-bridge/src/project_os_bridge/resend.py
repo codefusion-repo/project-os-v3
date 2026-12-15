@@ -406,25 +406,23 @@ def notify_maintenance(root, record, *, path=None):
     return False
 
 
-def poll_notifications(jobs, ident=None, *, path=None):
-    """Send one persisted Job by ID, or reconcile durable terminal state."""
+def reconcile_notifications(jobs, *, path=None):
+    """Attempt each eligible terminal event once per reconciliation."""
     path = path or session_path()
     try:
         prefs = preferences(path) or {}
-        if ident is None and prefs.get("maintenance"):
+        if prefs.get("maintenance"):
             for record in maintenance_records(jobs.root.parent / "service/maintenance", strict=False):
                 if (record["state"] in MAINTENANCE_STATES and eligible(prefs, "maintenance", record["updated_at"])
                         and not os.path.lexists(receipt_path(jobs.root, "maintenance", record["request"]["id"], record["state"]))):
-                    if notify_maintenance(jobs.root, record, path=path):
-                        return
+                    notify_maintenance(jobs.root, record, path=path)
         if prefs.get("jobs"):
             # Jobs timestamps have canonical UTC microsecond precision.
             since = timestamp(prefs["since"]).astimezone(timezone.utc).isoformat(timespec="microseconds")
             with jobs.transaction(write=False) as conn:
                 rows = conn.execute("SELECT id,state,ended_at FROM jobs WHERE ended_at>=? "
                                     "AND state IN ('SUCCEEDED','FAILED','CANCELLED','INTERRUPTED') "
-                                    + ("ORDER BY ended_at" if ident is None else "AND id=?"),
-                                    (since,) if ident is None else (since, ident)).fetchall()
+                                    "ORDER BY ended_at", (since,)).fetchall()
             for row in rows:
                 if os.path.lexists(receipt_path(jobs.root,"jobs",row["id"],row["state"])):
                     continue
@@ -436,11 +434,10 @@ def poll_notifications(jobs, ident=None, *, path=None):
                     metadata["apks"]=[dict(a) for a in conn.execute(
                         "SELECT id,size,sha256 FROM artifacts WHERE job_id=? AND lower(substr(name,-4))='.apk' "
                         "ORDER BY id LIMIT 5",(row["id"],))]
-                if notify_event(jobs.root, "jobs", row["id"], row["state"], row["ended_at"],
-                                path=path, metadata=metadata):
-                    return
+                notify_event(jobs.root, "jobs", row["id"], row["state"], row["ended_at"],
+                             path=path, metadata=metadata)
     except Exception:
-        LOG.debug("resend_poll outcome=UNCONFIRMED")
+        LOG.debug("resend_reconcile outcome=UNCONFIRMED")
 
 
 def ask_bool(label, default):

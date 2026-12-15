@@ -147,7 +147,7 @@ class Jobs:
         self.db = root / "jobs.sqlite3"
         self.logs = root / "logs"
         self.read_only = read_only
-        self.notify = lambda ident=None: None
+        self.notify = lambda: None
         if not read_only:
             if verify_on_create or (create and not os.path.lexists(self.db)):
                 mode = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
@@ -388,7 +388,7 @@ class Jobs:
                 self.event(conn, ident, "CANCEL_REQUESTED")
             result = self.status(self.owned(conn, actor, ident))
         if row["state"] == "QUEUED":
-            self.notify(ident)
+            self.notify()
         return result
 
     @staticmethod
@@ -463,7 +463,7 @@ class Jobs:
                             exit_code=?, signal=?, error=?, stdout_truncated=?,stderr_truncated=? WHERE id=?""",
                          (state, now(), cleanup, exit_code, signal, error, *truncated, ident))
             self.event(conn, ident, state)
-        self.notify(ident)
+        self.notify()
 
     def running(self):
         with self.transaction(write=False) as conn:

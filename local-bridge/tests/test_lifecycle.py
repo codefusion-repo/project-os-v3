@@ -193,7 +193,7 @@ class WorkerReadinessTests(unittest.TestCase):
             server.should_exit = True
             entered.set()
         jobs = Mock()
-        jobs.pending_effects.return_value = []
+        jobs.notify.side_effect = lambda: order.append("notify")
         verifier = Mock()
         verifier.enabled.return_value = True
         with patch("project_os_bridge.authenticated.run_pending", side_effect=dispatch):
@@ -205,7 +205,7 @@ class WorkerReadinessTests(unittest.TestCase):
         return order
 
     def test_tls_verified_before_dispatch(self):
-        self.assertEqual(self.exercise(), ["tls", "dispatch"])
+        self.assertEqual(self.exercise(), ["tls", "notify", "dispatch"])
 
     def test_invalid_tls_metadata_never_dispatches(self):
         self.assertEqual(self.exercise(failure=True), ["tls"])

@@ -334,24 +334,21 @@ class LocalRecoveryTests(unittest.TestCase):
 
             # Exercise the actual notification callback installed by HTTP startup.
             executor = pool.return_value.__enter__.return_value
-            recovery_notice, direct_notice, next_notice = Future(), Future(), Future()
-            executor.submit.side_effect = [recovery_notice, direct_notice, next_notice]
-            with patch.object(authenticated.time, "monotonic", return_value=0) as clock:
-                jobs.notify()
-                jobs.notify("a" * 32)
-                executor.submit.assert_called_once_with(resend.poll_notifications, jobs, None)
-                recovery_notice.set_result(None)
-                jobs.notify()
-                executor.submit.assert_called_once()
-                jobs.notify("b" * 32)
-                self.assertEqual(executor.submit.call_args.args, (resend.poll_notifications, jobs, "b" * 32))
-                clock.return_value = 10
-                jobs.notify("c" * 32)
-                self.assertEqual(executor.submit.call_count, 2)
-                direct_notice.set_result(None)
-                jobs.notify("d" * 32)
-                self.assertEqual(executor.submit.call_args.args, (resend.poll_notifications, jobs, None))
-                self.assertEqual(executor.submit.call_count, 3)
+            first, pending, following = Future(), Future(), Future()
+            executor.submit.side_effect = [first, pending, following]
+            jobs.notify()
+            jobs.notify()
+            executor.submit.assert_called_once_with(resend.reconcile_notifications, jobs)
+            first.set_running_or_notify_cancel()
+            jobs.notify()
+            jobs.notify()
+            self.assertEqual(executor.submit.call_count, 2)
+            first.set_result(None)
+            pending.set_running_or_notify_cancel()
+            jobs.notify()
+            self.assertEqual(executor.submit.call_count, 3)
+            jobs.notify()
+            self.assertEqual(executor.submit.call_count, 3)
 
         argv = ["project-os-bridge-http", "--config", str(self.root / "oauth.json"),
                 "--state-dir", str(self.state), "--tls-cert", str(cert),

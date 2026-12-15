@@ -330,7 +330,6 @@ def run_pending(jobs, *, enabled):
             pending = set()
             try:
                 while True:
-                    jobs.notify()
                     if len(pending) < SLOT_LIMIT:
                         for actor, ident in jobs.unconfirmed_jobs():
                             reconcile(jobs, actor, ident, automatic=True)
