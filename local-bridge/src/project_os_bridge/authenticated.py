@@ -477,11 +477,12 @@ def main():
                 def notify(ident=None):
                     nonlocal last_notification_poll, notice
                     with lock:
-                        if (notice is None or notice.done()) and (ident is not None or time.monotonic() - last_notification_poll >= 10):
-                            if ident is None:
+                        due = time.monotonic() - last_notification_poll >= 10
+                        if (notice is None or notice.done()) and (ident is not None or due):
+                            if due:
                                 last_notification_poll = time.monotonic()
                             try:
-                                notice = notifications.submit(poll_notifications, jobs, ident)
+                                notice = notifications.submit(poll_notifications, jobs, None if due else ident)
                             except RuntimeError:
                                 pass  # Durable terminal state remains available after shutdown.
 

@@ -410,16 +410,14 @@ def poll_notifications(jobs, ident=None, *, path=None):
     """Send one persisted Job by ID, or reconcile durable terminal state."""
     path = path or session_path()
     try:
-        prefs = preferences(path)
-        if prefs is None or not (prefs["jobs"] or prefs["maintenance"]):
-            return
-        if ident is None and prefs["maintenance"]:
+        prefs = preferences(path) or {}
+        if ident is None and prefs.get("maintenance"):
             for record in maintenance_records(jobs.root.parent / "service/maintenance", strict=False):
                 if (record["state"] in MAINTENANCE_STATES and eligible(prefs, "maintenance", record["updated_at"])
                         and not os.path.lexists(receipt_path(jobs.root, "maintenance", record["request"]["id"], record["state"]))):
                     if notify_maintenance(jobs.root, record, path=path):
                         return
-        if prefs["jobs"]:
+        if prefs.get("jobs"):
             # Jobs timestamps have canonical UTC microsecond precision.
             since = timestamp(prefs["since"]).astimezone(timezone.utc).isoformat(timespec="microseconds")
             with jobs.transaction(write=False) as conn:
