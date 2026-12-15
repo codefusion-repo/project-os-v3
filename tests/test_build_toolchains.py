@@ -275,7 +275,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotIn("secret", sdk.stderr_reason("token=secret"))
         result = Mock(returncode=0, stdout="", stderr='openjdk version "17.0.21.1"')
         with patch.object(sdk.subprocess, "run", return_value=result):
-            self.assertEqual(sdk.version_probe(setup, "/fixture/java", "-version")[:2], (0, "17.0.21.1"))
+            self.assertEqual(sdk.version_probe(setup.installer_environment, "/fixture/java", "-version")[:2], (0, "17.0.21.1"))
 
     def test_version_probe_isolates_environment_and_parses_full_node_version(self):
         def run(args, **kwargs):
@@ -287,46 +287,7 @@ class RecoveryTests(unittest.TestCase):
             return Mock(returncode=0, stdout="v24.22.3\n", stderr="")
         with (patch.dict(os.environ, {"FIXTURE_SECRET": "fixture", "NODE_OPTIONS": "fixture"}),
               patch.object(sdk.subprocess, "run", side_effect=run)):
-            self.assertEqual(sdk.version_probe(setup, "/fixture/node", "--version")[:2], (0, "24.22.3"))
-
-    def test_tree_identity_detects_modified_files_and_links(self):
-        with tempfile.TemporaryDirectory() as name:
-            root = Path(name)
-            first, second = root / "first", root / "second"
-            for directory in (first, second):
-                directory.mkdir()
-                (directory / "bin").mkdir()
-                (directory / "bin/node").write_bytes(b"node")
-                (directory / "bin/node").chmod(0o700)
-                (directory / "bin/npm").symlink_to("node")
-            self.assertEqual(sdk.tree_identity(first), sdk.tree_identity(second))
-            (second / "bin/node").write_bytes(b"modified")
-            self.assertNotEqual(sdk.tree_identity(first), sdk.tree_identity(second))
-
-
-@unittest.skipIf(os.getuid() == 0, "Requires unprivileged owner")
-class HistoricalNodeTests(unittest.TestCase):
-    def test_verified_legacy_node_adopts_without_overwriting(self):
-        with tempfile.TemporaryDirectory() as name, patch.object(Path, "home", return_value=Path(name)):
-            root = setup.provider_directory()
-            node = root / "node"
-            self.assertTrue(setup.owned_directory(root, create=True, private=True))
-            node.mkdir(mode=0o755)
-            (node / "bin").mkdir()
-            for binary in sdk.TOOLS["node"][1]:
-                path = node / "bin" / binary
-                path.write_bytes(binary.encode())
-                path.chmod(0o755)
-            ui = Mock()
-            ui.confirm.return_value = True
-            def extracted(archive, target, zipped):
-                sdk.shutil.copytree(node, target / "fixture")
-            with patch.object(sdk, "historical_node_release", return_value=("v24.22.3", "https://nodejs.org/a.tar.xz", "a" * 64, "fixture")), \
-                    patch.object(sdk, "download"), patch.object(sdk, "extract", side_effect=extracted):
-                self.assertTrue(sdk.adopt_node(setup, ui, root))
-            self.assertEqual(sdk.receipt(setup, "node")["version"], "v24.22.3")
-            self.assertEqual((node / "bin/node").read_bytes(), b"node")
-
+            self.assertEqual(sdk.version_probe(setup.installer_environment, "/fixture/node", "--version")[:2], (0, "24.22.3"))
 
 class ReleaseReceiptTests(unittest.TestCase):
     def test_staging_preserves_release_identity_not_executable_version(self):
@@ -348,7 +309,7 @@ class ReleaseReceiptTests(unittest.TestCase):
                         (target / folder / "release").write_text('JAVA_RUNTIME_VERSION="' + release_version + '"\n')
                 with patch.object(sdk, "download"), patch.object(sdk, "extract", side_effect=extracted), \
                         patch.object(sdk, "version_probe", return_value=(0, observed_version, "")):
-                    source = sdk.staged_source(setup, Mock(), tool, stage, release_version, url, "a" * 64, folder)
+                    source = sdk.staged_source(setup.installer_environment, Mock(), tool, stage, release_version, url, "a" * 64, folder)
                 self.assertEqual(json.loads((source / sdk.MARKER).read_text())["version"], release_version)
                 if tool == "jdk":
                     (source / "release").write_text('JAVA_RUNTIME_VERSION="17.0.21.1+9"\n')
@@ -369,7 +330,7 @@ class ReleaseReceiptTests(unittest.TestCase):
                     return Mock(returncode=0, stdout=output if Path(args[0]).name == "node" else "11.1.0", stderr="")
                 with (patch.object(sdk, "download"), patch.object(sdk, "extract", side_effect=extract),
                       patch.object(sdk.subprocess, "run", side_effect=run)):
-                    args = (setup, Mock(), "node", stage, "v24.22.3", "https://nodejs.org/fixture.tar.xz", "a"*64, "sdk")
+                    args = (setup.installer_environment, Mock(), "node", stage, "v24.22.3", "https://nodejs.org/fixture.tar.xz", "a"*64, "sdk")
                     if valid:
                         self.assertTrue((sdk.staged_source(*args) / sdk.MARKER).exists())
                     else:

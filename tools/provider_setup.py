@@ -2455,17 +2455,11 @@ def prepare_node(ui, engine, stage, which):
         current = binary_version("node", which("node"))
         if not current or sdk.release_order(current) >= sdk.release_order(version):
             raise VersionError("Node externo superior o no comparable. Se conserva")
-    if not ui.confirm("Instalar Node LTS", [version, url, str(root / "node"), "Requisito npm · " + engine]):
+    if not ui.confirm("Instalar Node LTS", [version, url, "SHA-256: " + digest, str(root / "node"), "Requisito npm · " + engine]):
         return False
-    archive = stage / "node.tar.xz"
-    sdk.download(url, digest, archive)
-    sdk.extract(archive, stage / "node", False)
-    source = stage / "node" / folder
-    source.chmod(0o700)
-    if (binary_version("node", source / "bin/node") != version.removeprefix("v")
-            or not node_compatible(source / "bin/node", source / "bin/npm", engine, stage)):
+    source = sdk.staged_source(installer_environment, ui, "node", stage, version, url, digest, folder)
+    if not node_compatible(source / "bin/node", source / "bin/npm", engine, stage):
         raise VersionError("Node oficial incompatible con la release npm")
-    sdk.write_receipt(source, "node", version, url, digest)
     if os.path.lexists(root / "node"):
         raise VersionError("Cambió el destino Node. Se conserva")
     source.rename(root / "node")

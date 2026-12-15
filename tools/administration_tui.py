@@ -529,8 +529,6 @@ class Administration:
             if receipt:
                 options.extend([("update", "Actualizar — Consultar release oficial y preparar reemplazo"),
                                 ("remove", "Desinstalar — Retirar únicamente el SDK administrado")])
-            elif key == "node" and module.legacy_node(self.providers):
-                options.append(("adopt", "Administrar instalación histórica — Comprobar release y registrar receipt"))
             action = self.ui.menu(name, options + [("back", "Volver")], descriptions=info)
             if action in (None, "back"):
                 return

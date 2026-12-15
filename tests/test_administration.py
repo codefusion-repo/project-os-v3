@@ -991,17 +991,18 @@ printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
                 name = "node-" + version + "-linux-x64"
                 url = f"https://nodejs.org/dist/{version}/{name}.tar.xz"
                 def extract(archive, target, zipped):
-                    binary = target / name / "bin/node"
-                    binary.parent.mkdir(parents=True)
-                    binary.write_text("#!/bin/sh\necho v" + observed)
-                    binary.chmod(0o700)
+                    for tool, value in (("node", "v" + observed), ("npm", "11.1.0"), ("npx", "11.1.0")):
+                        binary = target / name / "bin" / tool
+                        binary.parent.mkdir(parents=True, exist_ok=True)
+                        binary.write_text("#!/bin/sh\necho " + value)
+                        binary.chmod(0o700)
                 with (patch.object(sdk, "release", return_value=(version, url, "a" * 64, name)) as release,
                       patch.object(sdk, "download") as fetch, patch.object(sdk, "extract", side_effect=extract),
                       patch.object(setup, "node_compatible", side_effect=[False, True])):
                     if version == "v" + observed:
                         self.assertTrue(setup.prepare_node(RecordingUI(), ">=16", stage, lambda _: None))
                     else:
-                        with self.assertRaises(setup.VersionError):
+                        with self.assertRaises(sdk.ToolchainError):
                             setup.prepare_node(RecordingUI(), ">=16", stage, lambda _: None)
                 release.assert_called_once_with("node")
                 self.assertEqual(fetch.call_args.args[:2], (url, "a" * 64))
@@ -2309,7 +2310,7 @@ class ToolchainNavigation(unittest.TestCase):
         admin = tui.Administration(selector, setup, ui=ui)
         module = setup.build_toolchains()
         ui.menu.return_value = "back"
-        with patch.object(module, "receipt", return_value=None), patch.object(module, "legacy_node", return_value=False), patch.object(module, "manage") as manage:
+        with patch.object(module, "receipt", return_value=None), patch.object(module, "manage") as manage:
             admin.toolchain(module, "node")
         self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["configure", "verify", "versions", "back"])
         manage.assert_not_called()
