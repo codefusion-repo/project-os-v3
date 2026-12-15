@@ -568,7 +568,7 @@ print(hashlib.sha256(source + b"\n").hexdigest())
         $before = $script:Prompts
         Start-Luchtar '' $selection
         Assert-True ($script:Prompts -eq $before) 'apertura directa sin volver a consentir'
-        Assert-True ('--help' -notin $script:Calls -and @($script:Calls -match '^--install').Count -eq 2) 'un fallo y una alta sin ayuda'
+        Assert-True ('--help' -notin $script:Calls -and @($script:Calls -match '^--install').Count -eq 3) 'un fallo, reinicio pendiente y una alta sin ayuda'
         Assert-True (@($script:Calls -match '^--terminate Luchtar$').Count -eq 1) 'reinicio local'
         $root = @($script:Calls -match '^--distribution Luchtar --user root')
         Assert-True ($root.Count -eq 2 -and $root[0].EndsWith(' new-approved') -and $root[1].EndsWith(' approved:1000')) 'OOBE y recuperacion root tras reinicio'
