@@ -668,7 +668,7 @@ print(hashlib.sha256(source + b"\n").hexdigest())
         $script:CurrentMain = $script:RegisteredRevision
         $script:Probe = 1
         Assert-Blocked { Start-Luchtar '' $clean } 'No se confirmo el estado de la VM WSL'
-        $modified = (Get-Item -LiteralPath $file).LastWriteTimeUtc
+        $modified = (Get-Item -Force -LiteralPath $file).LastWriteTimeUtc
         $script:VmCreated = $modified.AddSeconds(-1)
         $before = $script:Prompts
         $downloads = $script:Downloads
