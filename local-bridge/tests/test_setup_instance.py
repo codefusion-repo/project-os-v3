@@ -42,19 +42,19 @@ class SetupTests(unittest.TestCase):
         self.assertNotIn("synthetic-not-a-subject", output.getvalue())
 
     @unittest.skipIf(os.getuid() == 0, "Requires unprivileged user")
-    def test_guided_initialization_preserves_existing_and_retries_failure(self):
+    def test_initialization_preserves_existing_and_retries_failure(self):
         import contextlib
-        from project_os_bridge.setup_instance import initialize_guided
         with outside_git_tempdir() as folder, patch("project_os_bridge.lifecycle.exclusive_lifecycle", side_effect=contextlib.nullcontext):
             root = Path(folder).resolve() / "instance"
             with patch("project_os_bridge.setup_instance.json.dump", side_effect=OSError("synthetic failure")):
                 with self.assertRaises(OSError):
-                    initialize_guided(root, ISSUER, RESOURCE, SUBJECT)
+                    initialize(root, ISSUER, RESOURCE, SUBJECT)
             self.assertFalse(root.exists())
-            initialize_guided(root, ISSUER, RESOURCE, SUBJECT)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+            initialize(root, ISSUER, RESOURCE, SUBJECT)
             original = (root / "oauth.json").read_bytes()
             with self.assertRaises(FileExistsError):
-                initialize_guided(root, ISSUER, RESOURCE, SUBJECT)
+                initialize(root, ISSUER, RESOURCE, SUBJECT)
             self.assertEqual((root / "oauth.json").read_bytes(), original)
 
     def test_guided_subject_cancellation(self):
@@ -65,7 +65,8 @@ class SetupTests(unittest.TestCase):
 
     @unittest.skipIf(os.getuid() == 0, "Positive setup requires an unprivileged user")
     def test_new_private_disabled_instance(self):
-        with outside_git_tempdir() as folder:
+        from contextlib import nullcontext
+        with outside_git_tempdir() as folder, patch("project_os_bridge.lifecycle.exclusive_lifecycle", side_effect=nullcontext):
             root = Path(folder).resolve() / "instance"
             state = initialize(root, ISSUER, RESOURCE, SUBJECT)
             self.assertEqual(root.stat().st_mode & 0o777, 0o700)
@@ -77,7 +78,8 @@ class SetupTests(unittest.TestCase):
 
     @unittest.skipIf(os.getuid() == 0, "Positive setup requires an unprivileged user")
     def test_temporary_base_with_git_ancestor_is_skipped(self):
-        with outside_git_tempdir() as folder:
+        from contextlib import nullcontext
+        with outside_git_tempdir() as folder, patch("project_os_bridge.lifecycle.exclusive_lifecycle", side_effect=nullcontext):
             parent = Path(folder)
             contaminated = parent / "contaminated"
             nested = contaminated / "tmp"
@@ -133,6 +135,15 @@ class SetupTests(unittest.TestCase):
                 ):
                     main()
                 config = (root / "oauth.json").read_bytes()
+                guided = root.with_name("guided")
+                with patch.object(sys, "argv", ["project-os-bridge-init", "--root", str(guided), "--guided"]), patch(
+                    "builtins.input", side_effect=[ISSUER, RESOURCE]
+                ), patch("getpass.getpass", return_value=SUBJECT), patch(
+                    "sys.stdin.isatty", return_value=True
+                ), patch("sys.stderr.isatty", return_value=True):
+                    main()
+                self.assertEqual((guided / "oauth.json").read_bytes(), config)
+                self.assertFalse((guided / "state" / "allow-browser").exists())
                 self.assertEqual(json.loads(config)["subject"], SUBJECT)
                 self.assertFalse((root / "state" / "allow-browser").exists())
                 tunnel = Path(folder).resolve() / "tunnel-client"

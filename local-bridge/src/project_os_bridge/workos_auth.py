@@ -78,6 +78,12 @@ def validate_resource(resource):
     return resource
 
 
+def validate_subject(subject):
+    if not isinstance(subject, str) or not re.fullmatch(r"user_[A-Za-z0-9]{1,128}", subject):
+        raise ValueError("Explicit WorkOS subject required")
+    return subject
+
+
 class JWKS:
     """Bounded HTTPS retrieval, no redirects/proxy or token-provided key URLs.
     Cache expires after five minutes; unknown kid refresh throttled globally.
@@ -148,9 +154,7 @@ class Verifier:
     def __init__(self, issuer, resource, subject, state_dir: Path, *, jwks=None):
         self.issuer = validate_issuer(issuer)
         self.resource = validate_resource(resource)
-        if not isinstance(subject,str) or not re.fullmatch(r"user_[A-Za-z0-9]{1,128}",subject):
-            raise ValueError("Explicit WorkOS user ID required")
-        self.subject = subject
+        self.subject = validate_subject(subject)
         self.client_id = CLIENT_ID
         private_directory(state_dir)
         self.state_dir = state_dir

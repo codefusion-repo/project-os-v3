@@ -22,7 +22,8 @@ class ServiceSetupTests(unittest.TestCase):
         from test_setup_instance import outside_git_tempdir
 
         root = Path(self.enterContext(outside_git_tempdir())).resolve() / "instance"
-        initialize(root, "https://fixture.authkit.app", "https://api.openai.com/v1/mcp/tunnel_fixture", "user_fixture")
+        with patch("project_os_bridge.lifecycle.exclusive_lifecycle", side_effect=nullcontext):
+            initialize(root, "https://fixture.authkit.app", "https://api.openai.com/v1/mcp/tunnel_fixture", "user_fixture")
         tunnel = root / "tunnel-client"
         write_new(tunnel, b"#!/bin/sh\nexit 0\n")
         tunnel.chmod(0o700)
