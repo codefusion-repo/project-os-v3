@@ -230,19 +230,42 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_update_preview_never_submits_or_accepts_wrong_ci(self):
         evidence = approval_evidence()
-        responses = [{"object": {"sha": NEW}}, *evidence]
-        with patch.object(m, "api", side_effect=responses) as transport:
+        responses = [evidence[5], evidence[0], evidence[4]]
+        with (patch.object(m.distribution, "canonical_json", side_effect=responses) as transport,
+              patch.object(m, "github_session", side_effect=AssertionError("Preview uses public metadata")),
+              patch.object(m.distribution, "evidence", side_effect=AssertionError("Runner only"))):
             info = self.service.update_info()
             self.assertEqual(info, {"state": "available", "expected_sha": OLD,
                                     "target_sha": NEW, "wheel_sha256": WHEEL, "ci_run_id": 123,
                                     "after": "none", "request_id":
                                         m.request_id(m.tui_update_key(OLD, NEW, WHEEL, 123, "none"))})
-            self.assertEqual(transport.call_count, len(responses))
+            self.assertEqual(transport.call_args_list, [
+                call("git/ref/heads/main"),
+                call("actions/runs?head_sha=" + NEW + "&event=push&branch=main&per_page=100"),
+                call("actions/runs/123/artifacts?per_page=100")])
         self.launch.assert_not_called()
         evidence[0]["workflow_runs"][0]["conclusion"] = "failure"
-        with patch.object(m, "api", side_effect=responses[:2]), self.assertRaises(m.DiagnosticFailure) as error:
+        with (patch.object(m.distribution, "canonical_json", side_effect=responses[:2]),
+              self.assertRaises(m.DiagnosticFailure) as error):
             self.service.update_info()
         self.assertEqual(error.exception.diagnostic["step"], "github_run")
+        evidence[0]["workflow_runs"][0]["conclusion"] = "success"
+        evidence[4]["artifacts"][0]["expired"] = True
+        with (patch.object(m.distribution, "canonical_json", side_effect=responses),
+              self.assertRaises(m.DiagnosticFailure) as error):
+            self.service.update_info()
+        self.assertEqual(error.exception.diagnostic["step"], "wheel_evidence")
+        self.launch.assert_not_called()
+        self.assertFalse(self.service.active.exists())
+
+    def test_update_preview_current_or_revoked_reads_only_main(self):
+        with patch.object(m.distribution, "canonical_json", return_value={"object": {"sha": OLD}}) as transport:
+            self.assertEqual(self.service.update_info(), {"state": "current"})
+            transport.assert_called_once_with("git/ref/heads/main")
+        (self.service.state / m.FLAG).unlink()
+        with patch.object(m.distribution, "canonical_json", return_value={"object": {"sha": NEW}}) as transport:
+            self.assertEqual(self.service.update_info(), {"state": "not_authorized"})
+            transport.assert_called_once_with("git/ref/heads/main")
         self.launch.assert_not_called()
 
     def test_tui_reconciles_consent_and_allows_explicit_retry_after_block_and_rollback(self):
@@ -2312,6 +2335,29 @@ class ApprovalTests(unittest.TestCase):
         req = m.request("update", OLD, NEW, WHEEL, 123, m.request_id("test"))
         with patch.object(m, "api", side_effect=evidence):
             m.approved_main(req, Path('/fixture/gh'))
+
+    def test_runner_reaccredits_exact_request_with_native_session_and_no_public_fallback(self):
+        req = m.request("update", OLD, NEW, WHEEL, 123, m.request_id("test"))
+        account = (123, "fixture")
+        with (patch.object(m, "api", side_effect=self.evidence()) as transport,
+              patch.object(m, "native_account", return_value=account) as identity,
+              patch.object(m, "native_session_stamp", return_value=("fixture",)) as stamp,
+              patch.object(m.distribution, "canonical_json", side_effect=AssertionError("No public fallback"))):
+            m.approved_main(req)
+            self.assertEqual(transport.call_args_list, [
+                call("/actions/runs?head_sha=" + NEW + "&event=push&branch=main&per_page=100", None),
+                call("/rules/branches/main", None),
+                call("/actions/runs/123/attempts/2/jobs?per_page=100", None),
+                call("/commits/" + NEW + "/check-runs?per_page=100", None),
+                call("/actions/runs/123/artifacts?per_page=100", None),
+                call("/git/ref/heads/main", None)])
+            self.assertEqual(identity.call_count, 2)
+            self.assertEqual(stamp.call_count, 2)
+        with (patch.object(m, "api", side_effect=self.evidence()),
+              patch.object(m, "native_account", side_effect=[account, (456, "changed")]),
+              patch.object(m, "native_session_stamp", return_value=("fixture",)),
+              self.assertRaisesRegex(PermissionError, "GH_SESSION_CHANGED")):
+            m.approved_main(req)
 
     def test_approved_and_wrong_run_check_suite_or_main(self):
         self.check(self.evidence())
