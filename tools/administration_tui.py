@@ -1042,13 +1042,12 @@ class Administration:
         snapshot = None
         registry = {}
         page_size = 10
-        source_page = False
         types = {"terminal": "Terminal", "maintenance": "Mantenimiento"}
 
         def query(*args):
             return self.providers.bridge_query(python, self.instance, *args)
 
-        def refresh(request, previous_registry, use_source):
+        def refresh(request, previous_registry):
             try:
                 projects = {Path(entry["path"]).resolve(): entry["name"]
                             for entry in self.project_entries(self.projects_path())}
@@ -1057,21 +1056,8 @@ class Administration:
             paths = previous_registry if projects is None else projects
             args = ("jobs", "--monitor-page")
             payload = json.dumps(dict(request, projects=[str(path) for path in paths]), ensure_ascii=False)
-            page = None if use_source else self.providers.bridge_query(
-                python, self.instance, *args, input_text=payload)
-            if page is None and not use_source:
-                # A retained rollback can pair a new UI with an older wheel.
-                # Reuse the verified source loader only for that known boundary;
-                # never fall back to an unbounded snapshot on a read failure.
-                observed = self.providers.bridge_observer(self.root)
-                if isinstance(observed, tuple):
-                    revision = self.providers.installed_revision(self.root)
-                    use_source = bool(revision and observed[1]["sha"] != revision)
-            if use_source:
-                rc, result = self.providers.bridge_local(
-                    self.root, self.instance, *args, python=python, input_text=payload)
-                page = result if rc == 0 else None
-            return page, projects, use_source
+            page = self.providers.bridge_query(python, self.instance, *args, input_text=payload)
+            return page, projects
 
         errors = []
 
@@ -1134,15 +1120,13 @@ class Administration:
             return errors + summary, nav[:-1] + rows + nav[-1:]
 
         async def refresh_async(focused_key):
-            nonlocal snapshot, registry, errors, page_index, source_page
+            nonlocal snapshot, registry, errors, page_index
             focused = focused_key()
             project = filters["project"]
             request = dict(page=page_index, state=filters["state"], kind=filters["type"],
                            project=str(project) if project is not None else None,
                            activity=activity, focus=focused if isinstance(focused, tuple) else None)
-            # Capture the request before dispatch; a cancelled menu cannot mutate
-            # the registry or source selection from its background thread.
-            page, projects, source_page = await asyncio.to_thread(refresh, request, registry, source_page)
+            page, projects = await asyncio.to_thread(refresh, request, registry)
             errors = []
             if page is None or not {"states", "counts", "total", "page", "jobs"} <= page.keys():
                 if snapshot is not None:

@@ -1588,7 +1588,8 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(m.read_json(diagnostic), original)
             self.assertFalse(fresh.outcome.exists())
             self.assertFalse(fresh.history_path(ident).exists())
-            rows = admin.monitor_snapshot(fresh.state, "fixture", fresh)["jobs"]
+            rows = admin.monitor_page(fresh.state, "fixture", fresh, dict(
+                page=0, state=None, kind=None, project=None, projects=[], activity=False, focus=None))["jobs"]
             self.assertEqual([(row["job_id"], row["state"]) for row in rows], [(ident, result["state"])])
             self.assertEqual(m.receipt(fresh.venv), PREVIOUS)
             self.assertEqual((fresh.state / m.FLAGS[0]).read_bytes(), ("maintenance:" + ident + "\n").encode())
@@ -1953,7 +1954,8 @@ class MaintenanceTests(unittest.TestCase):
             command("update-reconcile", ident, fails=True)
         self.assertEqual(fresh.current(), active)
         self.assertEqual(m.read_json(history), active)
-        rows = admin.monitor_snapshot(fresh.state, "fixture", fresh)["jobs"]
+        rows = admin.monitor_page(fresh.state, "fixture", fresh, dict(
+                page=0, state=None, kind=None, project=None, projects=[], activity=False, focus=None))["jobs"]
         self.assertEqual([(row["job_id"], row["state"]) for row in rows], [(ident, "BLOCKED")])
         sync_dir = m.sync_dir
 

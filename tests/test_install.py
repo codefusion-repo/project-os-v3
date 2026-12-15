@@ -805,10 +805,6 @@ service.prepare_ui(current, target)
         api = Mock(return_value={"workflow_runs": [run]})
         self.assertFalse(verify(source + b"foreign", current, official, api=api))
         self.assertTrue(verify(source, current, official, api=api))
-        code = sources["tools/wsl.py"]
-        first, rest = code.split(b"\n", 1)
-        legacy = first + b"\nPOLICY = " + repr(sources[policy["POLICY"]]).encode() + b"\n" + rest
-        self.assertTrue(verify(legacy, current, official, api=api))
         self.assertEqual([item.args for item in official.call_args_list[-2:]],
                          [("tools/wsl.py", previous), (policy["POLICY"], previous)])
 

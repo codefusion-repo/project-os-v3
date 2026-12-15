@@ -3410,7 +3410,7 @@ def bridge_runtime(root, *, run=probe):
 
 def bridge_query(python, instance, *args, run=probe, input_text=None):
     rc, output = run([str(python), "-I", "-B", "-m", "project_os_bridge.admin",
-                      "--root", str(instance), *args], timeout=5 if "--snapshot" in args or "--monitor-page" in args else 60,
+                      "--root", str(instance), *args], timeout=5 if "--monitor-page" in args else 60,
                      **({} if input_text is None else {"input_text": input_text}))
     if rc:
         return None
@@ -3499,7 +3499,7 @@ def local_source_command(root, revision, module, python):
     return [str(python), "-I", "-B", "-c", LOCAL_SOURCE, str(root), revision, module]
 
 
-def bridge_local(root, instance, *args, run=probe, python=None, input_text=None):
+def bridge_local(root, instance, *args, run=probe, python=None):
     status = args == ("status",)
     local_only = ("--local-only",) if status else ()
     native = bridge_observer(root) if python is None else None
@@ -3519,8 +3519,7 @@ def bridge_local(root, instance, *args, run=probe, python=None, input_text=None)
             return 1, {}
         command = local_source_command(root, revision, "project_os_bridge.admin", python or sys.executable)
     rc, output = run([*command, "--root", str(instance), *local_only, *args],
-                     timeout=60 if python and args[0] not in ("reconnect", "recover-reconnect") else 10 if status else None,
-                     **({} if input_text is None else {"input_text": input_text}))
+                     timeout=60 if python and args[0] not in ("reconnect", "recover-reconnect") else 10 if status else None)
     try:
         result = json.loads(output)
         return rc, result if isinstance(result, dict) else {}

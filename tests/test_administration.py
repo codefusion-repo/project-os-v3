@@ -1570,19 +1570,16 @@ class ProductionAdministration(unittest.TestCase):
         admin.job_detail.assert_called_once()
         self.assertEqual(admin.job_detail.call_args.args, ("2",))
 
-    def test_job_monitor_activity_and_retained_rollback_use_bounded_query(self):
+    def test_job_monitor_activity_uses_bounded_query(self):
         ui = RecordingUI()
         providers = Mock()
         admin = tui.Administration(selector, providers, ui=ui)
         admin.instance = ROOT
         admin.project_entries = Mock(return_value=[])
-        providers.bridge_query.return_value = None
-        providers.bridge_observer.return_value = (Path("/old/python"), {"sha": "a" * 40})
-        providers.installed_revision.return_value = "b" * 40
         page = dict(jobs=[], total=0, page=0, slots=7, running=0, unconfirmed=0,
                     counts=dict(terminal={}, maintenance={}),
                     states=dict(terminal=["QUEUED"], maintenance=["ACCEPTED"]))
-        providers.bridge_local.return_value = (0, page)
+        providers.bridge_query.return_value = page
         choices = iter(["activity", "back"])
         def choose(title, options, **kwargs):
             choice = next(choices)
@@ -1593,12 +1590,9 @@ class ProductionAdministration(unittest.TestCase):
             return choice
         ui.menu = Mock(side_effect=choose)
         admin.monitor()
-        providers.bridge_query.assert_called_once()
-        self.assertEqual(providers.bridge_local.call_count, 2)
-        requests = [json.loads(call.kwargs["input_text"]) for call in providers.bridge_local.call_args_list]
+        requests = [json.loads(call.kwargs["input_text"]) for call in providers.bridge_query.call_args_list]
         self.assertEqual([request["activity"] for request in requests], [False, True])
-        self.assertTrue(all(call.args[2:] == ("jobs", "--monitor-page")
-                            for call in providers.bridge_local.call_args_list))
+        providers.bridge_local.assert_not_called()
 
     def test_job_monitor_request_uses_private_stdin(self):
         payload = json.dumps({"projects": ["/synthetic/private-project"]})

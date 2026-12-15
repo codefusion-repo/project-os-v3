@@ -355,20 +355,6 @@ class Jobs:
                 "running": sum(row["state"] == "RUNNING" for row in reservations),
                 "unconfirmed": sum(row["cleanup"] == "unconfirmed" for row in reservations)}
 
-    def monitor(self, actor):
-        with self.transaction(write=False) as conn:
-            rows = conn.execute("""SELECT id AS job_id,cwd,label,state,created_at,started_at,ended_at
-                                  FROM jobs WHERE principal=?""", (actor,)).fetchall()
-            reservations = self.reservations(conn)
-            scopes = self.reservation_scopes(reservations)
-            running = sum(row["state"] == "RUNNING" for row in reservations)
-            unconfirmed = sum(row["cleanup"] == "unconfirmed" for row in reservations)
-            jobs = [dict(row, type="terminal") for row in rows]
-            for job in jobs:
-                if job["state"] == "QUEUED" and overlaps(checkout_scope(Path(job["cwd"])), scopes):
-                    job["cwd_overlap"] = True
-        return jobs, running, unconfirmed
-
     def evidence(self, actor, ident, stream, cursor, limit):
         if not 0 <= cursor <= LOG_LIMIT or not 1 <= limit <= 16384:
             raise ValueError("INVALID_LOG_PAGE")

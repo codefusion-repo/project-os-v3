@@ -208,19 +208,6 @@ def status(root, verifier, maintenance):
     return result
 
 
-def monitor_snapshot(state, actor, maintenance):
-    jobs, running, unconfirmed = (Jobs(state, read_only=True).monitor(actor)
-                                  if os.path.lexists(state / "jobs.sqlite3") else ([], 0, 0))
-    for record in maintenance_records(maintenance.store):
-        req = record["request"]
-        jobs.append({"job_id": req["id"], "type": "maintenance", "state": record["state"],
-                     "label": req["action"], "cwd": None, "created_at": date(record["updated_at"]),
-                     "started_at": None, "ended_at": None})
-    jobs.sort(key=lambda row: (row["created_at"], row["type"], row["job_id"]), reverse=True)
-    return {"jobs": jobs, "running": running, "unconfirmed": unconfirmed, "slots": SLOT_LIMIT,
-            "states": {"terminal": STATES, "maintenance": sorted(MAINTENANCE_STATES)}}
-
-
 def monitor_page(state, actor, maintenance, request):
     if (not isinstance(request, dict)
             or set(request) != {"page", "state", "kind", "project", "projects", "activity", "focus"}
@@ -299,7 +286,6 @@ def main():
     monitor.add_argument("--state", choices=STATES)
     monitor.add_argument("--job")
     monitor.add_argument("--maintenance")
-    monitor.add_argument("--snapshot", action="store_true")
     monitor.add_argument("--monitor-page", action="store_true", help="Read one filtered local monitor page from JSON on stdin")
     monitor.add_argument("--stream", choices=("stdout", "stderr"))
     monitor.add_argument("--offset", type=int, default=0)
@@ -420,7 +406,7 @@ def main():
         elif action == "jobs":
             state = root / "state"
             if args.monitor_page:
-                if (args.snapshot or args.job or args.maintenance or args.cursor is not None
+                if (args.job or args.maintenance or args.cursor is not None
                         or args.state or args.stream or args.offset):
                     raise ValueError("Conflicting monitor options")
                 # Project paths are private preferences, not process arguments.
@@ -428,9 +414,6 @@ def main():
                 if len(payload) > 1024 * 1024:
                     raise ValueError("INVALID_MONITOR_PAGE")
                 result = monitor_page(state, verifier.subject, maintenance, json.loads(payload))
-            elif args.snapshot:
-                # Older installed UIs retain their explicit snapshot contract.
-                result = monitor_snapshot(state, verifier.subject, maintenance)
             elif args.maintenance:
                 if len(args.maintenance) != 64 or any(ch not in "0123456789abcdef" for ch in args.maintenance):
                     raise ValueError("Invalid maintenance ID")

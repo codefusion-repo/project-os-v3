@@ -424,36 +424,15 @@ function Read-AdministrativeRecord($Target) {
     return @{Digest=$digest; Revision=$revision}
 }
 
-# A recorded SHA is only a hint. Require integrated CI and exact official bytes.
+# Renew only the exact recorded revision; never search development history.
 function Assert-PreviousLauncher($Bytes, $Sha, $PreviousRevision) {
-    $repoName = $script:Repo.Substring('https://api.github.com/repos/'.Length)
-    $hints = @('')
     if ($PreviousRevision -cmatch '^[0-9a-f]{40}$' -and $PreviousRevision -cne $Sha) {
-        $hints = @($PreviousRevision, '')
+        try {
+            $null = Get-IntegratedRun $PreviousRevision
+            if ($Bytes -ceq (Get-OfficialFile $PreviousRevision 'luchtar-install.ps1')) { return }
+        } catch { throw 'No se acredito el archivo existente. Se conserva.' }
     }
-    $seen = [Collections.Generic.HashSet[string]]::new()
-    foreach ($hint in $hints) {
-        for ($page = 1; ; $page++) {
-            $url = "$script:Repo/actions/workflows/selector-ci.yml/runs?event=push&branch=main&status=success&per_page=100&page=$page"
-            if ($hint) { $url += "&head_sha=$hint" }
-            $runs = @((Invoke-RestMethod $url -MaximumRedirection 0).workflow_runs)
-            foreach ($run in $runs) {
-                $revision = $run.head_sha
-                if ($revision -cnotmatch '^[0-9a-f]{40}$' -or $revision -ceq $Sha -or
-                    ($hint -and $revision -cne $hint) -or
-                    $run.head_repository.full_name -cne $repoName -or $run.event -cne 'push' -or
-                    $run.head_branch -cne 'main' -or $run.status -cne 'completed' -or
-                    $run.conclusion -cne 'success' -or !$seen.Add($revision)) { continue }
-                try {
-                    if ($Bytes -ceq (Get-OfficialFile $revision 'luchtar-install.ps1')) { return }
-                } catch {
-                    if (!$_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 404) { throw }
-                }
-            }
-            if ($hint -or $runs.Count -lt 100) { break }
-        }
-    }
-    throw 'No se acredito el archivo existente. Se conserva. Revisa su procedencia y el historial de main.'
+    throw 'No se acredito el archivo existente. Se conserva.'
 }
 
 function Assert-Resolution($Target, [switch]$Optional) {

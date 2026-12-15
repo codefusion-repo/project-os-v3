@@ -120,9 +120,7 @@ def previous_administrative_source(previous, current, official, *, api=None, hin
                     if exc.code != 404:
                         raise
                     continue
-                first, rest = code.split(b"\n", 1)
-                legacy = first + b"\nPOLICY = " + repr(policy).encode() + b"\n" + rest
-                if previous in (administrative_source(code, policy), legacy):
+                if previous == administrative_source(code, policy):
                     return True
             if candidate or len(runs) < 100:
                 break

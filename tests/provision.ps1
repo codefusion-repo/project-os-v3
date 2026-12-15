@@ -340,18 +340,17 @@ other=custom
       $script:RawRequests = 0
       $mainSha = 'b' * 40
       $script:HistoryQueries = @()
-      $run = @{event='push'; head_branch='main'; head_sha=('a' * 40); status='completed'; conclusion='success'
-               head_repository=@{full_name='codefusion-repo/project-os-v3'}}
+      $run = @{id=42; run_attempt=1; workflow_id=417662346; path='.github/workflows/selector-ci.yml'
+               event='push'; head_branch='main'; head_sha=('a' * 40); status='completed'; conclusion='success'
+               repository=@{id=1456935737}; head_repository=@{id=1456935737}}
       function Invoke-RestMethod($Uri, $MaximumRedirection) {
           $script:RegistrationRequests++
           if ($Uri -eq "$script:Repo/git/ref/heads/main") { return @{object=@{sha=$mainSha}} }
-          if ($Uri -like "$script:Repo/actions/workflows/*") {
+          if ($Uri -like "$script:Repo/actions/runs?head_sha=*") {
               $script:HistoryQueries += $Uri
-              Assert-True ($Uri -match 'event=push&branch=main&status=success&per_page=100&page=1(&head_sha=[0-9a-f]{40})?$') 'consulta de pushes integrados'
-              if ($Uri -match '&head_sha=([0-9a-f]{40})$' -and $Matches[1] -cne $run.head_sha) {
-                  return @{workflow_runs=@()}
-              }
-              return @{workflow_runs=@($run)}
+              Assert-True ($Uri -match 'head_sha=([0-9a-f]{40})&event=push&branch=main&per_page=100$') 'consulta exacta'
+              if ($Matches[1] -cne $run.head_sha) { return @{total_count=0; workflow_runs=@()} }
+              return @{total_count=1; workflow_runs=@($run)}
           }
           throw "REST inesperado: $Uri"
       }
@@ -398,22 +397,20 @@ other=custom
         $run.event = 'pull_request'
         Assert-Blocked { Register-Luchtar $source $target $key } 'archivo existente'
         $run.event = 'push'
-        $run.head_repository.full_name = 'foreign/repo'
+        $run.head_repository.id = 1
         Assert-Blocked { Register-Luchtar $source $target $key } 'archivo existente'
-        $run.head_repository.full_name = 'codefusion-repo/project-os-v3'
+        $run.head_repository.id = 1456935737
         $script:HistoryQueries = @()
         $script:RawRequests = 0
         Assert-PreviousLauncher $priorSource $mainSha $run.head_sha
         Assert-True ($script:HistoryQueries.Count -eq 1 -and
-            $script:HistoryQueries[0].EndsWith("&head_sha=$($run.head_sha)") -and $script:RawRequests -eq 1) 'SHA previo: un REST y un Raw'
+            $script:HistoryQueries[0].Contains("head_sha=$($run.head_sha)&") -and $script:RawRequests -eq 1) 'SHA previo: un REST y un Raw'
         $script:HistoryQueries = @()
-        Assert-PreviousLauncher $priorSource $mainSha ('a' * 40)
-        Assert-True ($script:HistoryQueries.Count -eq 2 -and
-            !$script:HistoryQueries[1].Contains('head_sha=')) 'SHA desfasado: historial compatible'
+        Assert-Blocked { Assert-PreviousLauncher $priorSource $mainSha ('a' * 40) } 'archivo existente'
+        Assert-True ($script:HistoryQueries.Count -eq 1) 'sin buscar historial si SHA desfasado'
         $script:HistoryQueries = @()
-        Assert-PreviousLauncher $priorSource $mainSha $null
-        Assert-True ($script:HistoryQueries.Count -eq 1 -and
-            !$script:HistoryQueries[0].Contains('head_sha=')) 'registro antiguo sin SHA'
+        Assert-Blocked { Assert-PreviousLauncher $priorSource $mainSha $null } 'archivo existente'
+        Assert-True (!$script:HistoryQueries.Count) 'sin buscar historial si falta SHA'
         $script:Answer = 'n'
         Assert-Blocked { Register-Luchtar $source $target $key } 'cancelado'
         Assert-True ([IO.File]::ReadAllText($target) -ceq "'fixture'") 'conservar anterior'
@@ -421,7 +418,7 @@ other=custom
         $script:HistoryQueries = @()
         Register-Luchtar $source $target $key
         Assert-True ($script:HistoryQueries.Count -eq 1 -and
-            $script:HistoryQueries[0].EndsWith("&head_sha=$($run.head_sha)")) 'renovacion utiliza SHA del receipt existente'
+            $script:HistoryQueries[0].Contains("head_sha=$($run.head_sha)&")) 'renovacion utiliza SHA del receipt existente'
         Register-Luchtar $source $target $key
         $backup = [IO.Directory]::GetFiles($dir, 'private path.*.bak')
         Assert-True ($backup.Count -eq 1 -and [IO.File]::ReadAllText($backup[0]) -ceq "'fixture'" -and

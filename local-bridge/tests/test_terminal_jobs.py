@@ -178,9 +178,11 @@ class TerminalJobs(unittest.TestCase):
                 self.assertEqual(self.status(clone_id)["state"], "SUCCEEDED")
                 self.assertEqual(self.status(first["job_id"])["state"], "RUNNING")
                 child = self.jobs.submit(self.actor, "true", str(target / "child"), "child")["job_id"]
-                rows, running, unconfirmed = self.jobs.monitor(self.actor)
-                self.assertEqual((running, unconfirmed), (1, 0))
-                waiting = {row["job_id"] for row in rows if row.get("cwd_overlap")}
+                with self.jobs.transaction(write=False) as conn:
+                    page = Jobs.monitor_page(conn, self.actor, [], page=0, state=None, kind=None,
+                                             project=None, projects=[], activity=True, focus=None)
+                self.assertEqual((page["running"], page["unconfirmed"]), (1, 0))
+                waiting = {row["job_id"] for row in page["jobs"] if row.get("cwd_overlap")}
                 self.assertEqual(waiting, {same, parent, child})
                 for ident in waiting:
                     self.assertEqual(self.status(ident)["state"], "QUEUED")
