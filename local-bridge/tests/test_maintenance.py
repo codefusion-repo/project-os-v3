@@ -1812,7 +1812,7 @@ class MaintenanceTests(unittest.TestCase):
             command("update-reconcile", ident, fails=True)
             checkout.return_value = (NEW, "main")
             for pending in (fresh.venv.parent / ".venv-install.guard/active.json",
-                            self.root / "service/.tls-renewal", fresh.store / ".audit-archive"):
+                            self.root / "service/.tls-renewal"):
                 with self.subTest(guard=pending.name):
                     pending.parent.mkdir(mode=0o700, exist_ok=True)
                     pending.touch(mode=0o600)

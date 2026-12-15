@@ -4,13 +4,11 @@ from pathlib import Path
 import stat
 
 TLS_RENEWAL = ".tls-renewal"
-AUDIT_ARCHIVE = ".audit-archive"
 
 
 def require_no_local_recovery(root: Path):
-    if any(os.path.lexists(root / path) for path in
-           (f"service/{TLS_RENEWAL}", f"service/maintenance/{AUDIT_ARCHIVE}")):
-        raise RuntimeError("Unfinished local TLS or audit recovery")
+    if os.path.lexists(root / "service" / TLS_RENEWAL):
+        raise RuntimeError("Unfinished local TLS recovery")
 
 
 def installation_pending(guard: Path):

@@ -235,8 +235,7 @@ def main():
     commands.add_parser("recover-reconnect").add_argument("revision")
     commands.add_parser("tls-status", help="Observe local CA and server certificate expiry")
     commands.add_parser("renew-tls", help="Renew or finish TLS locally after confirmed stop and quiescence")
-    commands.add_parser("audit-status", help="Observe the shared local audit budget")
-    commands.add_parser("archive-audit", help="Archive or finish archiving audit locally after quiescence")
+    commands.add_parser("audit-status", help="Observe the current local audit size")
     maintain = commands.add_parser("maintenance-access")
     maintain.add_argument("setting", choices=("enable", "disable"))
     commands.add_parser("update-info")
@@ -324,8 +323,8 @@ def main():
             result = maintenance.recover_local(args.id)
             print(json.dumps(result, ensure_ascii=True))
             return
-        if action in ("tls-status", "renew-tls", "audit-status", "archive-audit"):
-            from .local_recovery import archive_audit, audit_status, quiescent
+        if action in ("tls-status", "renew-tls", "audit-status"):
+            from .local_recovery import audit_status, quiescent
             from .service_setup import renew_tls, tls_status
 
             if action == "tls-status":
@@ -335,7 +334,7 @@ def main():
                 result = audit_status(maintenance)
             else:
                 with quiescent(maintenance):
-                    result = renew_tls(root / "service") if action == "renew-tls" else archive_audit(maintenance)
+                    result = renew_tls(root / "service")
             print(json.dumps(result, ensure_ascii=True))
             return
 

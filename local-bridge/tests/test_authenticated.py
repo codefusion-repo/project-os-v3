@@ -18,7 +18,7 @@ from starlette.testclient import TestClient
 from project_os_bridge.authenticated import build_http_app
 from project_os_bridge.workos_auth import Verifier, JWKS, SCOPE, CLIENT_ID, load_config
 from project_os_bridge.core import Jobs
-from project_os_bridge.security import Audit, MAX_AUDIT_BYTES, AUDIT_NAME
+from project_os_bridge.security import Audit, AUDIT_NAME
 from project_os_bridge.workos_auth import AuthOutcome, auth_outcome
 
 ISSUER="https://fixture.authkit.app"
@@ -433,14 +433,6 @@ class AuthTests(unittest.TestCase):
         event = json.loads(audit.path.read_text())
         self.assertEqual(event["auth_outcome"], "TOKEN_EXPIRED")
         self.assertEqual(set(event), {"at", "event", "status", "auth_outcome"})
-        with audit.path.open("ab") as stream:
-            stream.truncate(MAX_AUDIT_BYTES)
-        jobs = Jobs(self.root)
-        app = build_http_app(self.verifier, jobs)
-        with TestClient(app, base_url="http://127.0.0.1:8765") as client:
-            self.assertEqual(client.post("/mcp", headers={"Authorization": "Bearer " + self.token()}).status_code, 503)
-        self.assertEqual(audit.path.stat().st_size, MAX_AUDIT_BYTES)
-        self.assertEqual(self.fetch.call_count, 0)
 
     def test_audit_rejects_unsafe_path_and_partial_write(self):
         audit = Audit(self.root)
