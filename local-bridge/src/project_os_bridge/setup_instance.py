@@ -8,14 +8,8 @@ import os
 import sys
 from pathlib import Path
 
-from .workos_auth import validate_issuer, validate_resource, private_directory
-
-
-def validate_subject(subject):
-    import re
-    if not isinstance(subject, str) or not re.fullmatch(r"user_[A-Za-z0-9]{1,128}", subject):
-        raise ValueError("Explicit WorkOS subject required")
-    return subject
+from .private_paths import private_directory
+from .workos_auth import validate_issuer, validate_resource, validate_subject
 
 
 def guided_value(label, validator, hint, *, hidden=False):
@@ -42,33 +36,24 @@ def initialize(root, issuer, resource, subject):
     for parent in (root.parent,*root.parent.parents):
         if os.path.lexists(parent/".git"):
             raise PermissionError("Configuration must be outside Git")
-    root.mkdir(mode=0o700)
-    private_directory(root)
-    state=root/"state"
-    state.mkdir(mode=0o700)
-    fd=os.open(root/"oauth.json",os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
-    with os.fdopen(fd,"w",encoding="utf-8") as f:
-        json.dump({"issuer":issuer,"resource":resource,"subject":subject},f)
-        f.flush()
-        os.fsync(f.fileno())
-    return state
-
-
-def initialize_guided(root, issuer, resource, subject):
-    """Stage only newly created files; never replace an existing instance."""
     from .lifecycle import exclusive_lifecycle
-    if (not root.is_absolute() or root.parent.resolve(strict=True) != root.parent
-            or root.name in ("", ".", "..")):
-        raise ValueError("Canonical new directory required")
     with exclusive_lifecycle():
         if os.path.lexists(root):
             raise FileExistsError("Existing instance preserved")
         with tempfile.TemporaryDirectory(prefix=".project-os-init-", dir=root.parent) as folder:
             stage = Path(folder) / "instance"
-            initialize(stage, issuer, resource, subject)
+            stage.mkdir(mode=0o700)
+            private_directory(stage)
+            (stage / "state").mkdir(mode=0o700)
+            fd = os.open(stage / "oauth.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"issuer": issuer, "resource": resource, "subject": subject}, f)
+                f.flush()
+                os.fsync(f.fileno())
             if os.path.lexists(root):
                 raise FileExistsError("Existing instance preserved")
             stage.rename(root)
+    return root / "state"
 
 
 def main():
@@ -96,7 +81,7 @@ def main():
                                 validate_resource, "Copia la URL completa del túnel, sin barra final.")
         subject = guided_value("ID de usuario WorkOS (Users; user_..., entrada oculta)",
                                validate_subject, "Copia el ID del usuario, no el correo ni una API key.", hidden=True)
-        initialize_guided(args.root, issuer, resource, subject)
+        initialize(args.root, issuer, resource, subject)
     else:
         initialize(args.root,input("Exact AuthKit issuer: ").strip(),
                    input("Exact MCP resource: ").strip(),input("WorkOS subject: ").strip())
