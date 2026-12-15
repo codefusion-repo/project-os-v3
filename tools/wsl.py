@@ -461,11 +461,10 @@ test -s /etc/ssl/certs/ca-certificates.crt
 """) == 0, "Revisa HOME, PATH Windows, interop, logind, D-Bus y systemd de usuario, Git y venv.")
 
 
-def installed_source(data, name):
-    # Bind the protected entry to the prepared account. The operator need not
-    # read a private /etc/wsl.conf and cannot select a different role.
-    digest = hashlib.sha256(name.encode() + b"\0" + data).hexdigest().encode()
-    return data + b"\n# Luchtar SHA256 " + digest + b"\n"
+def installed_source(data, name, sha):
+    revision = sha.encode("ascii")
+    digest = hashlib.sha256(name.encode() + b"\0" + revision + b"\0" + data).hexdigest().encode()
+    return data + b"\n# Luchtar SHA256 " + revision + b":" + digest + b"\n"
 
 
 def entry_bytes(name, *, renewing=None, verify_previous=None):
@@ -473,17 +472,20 @@ def entry_bytes(name, *, renewing=None, verify_previous=None):
     if not info:
         return None
     data = CONSOLE.read_bytes()
-    code = data.rpartition(b"\n# Luchtar SHA256 ")[0]
+    code, _, binding = data.rpartition(b"\n# Luchtar SHA256 ")
+    require(re.fullmatch(rb"[0-9a-f]{40}:[0-9a-f]{64}\n", binding),
+            "Vínculo de entrada inválido. Se conserva. Revisa la cuenta desde Windows.")
+    revision = binding[:40].decode("ascii")
     # Only preparation may replace a binding to a prior account or orphaned home.
     # wsl.conf may already contain the new name after an interrupted write.
     if renewing is not None:
-        require(code == renewing or verify_previous is not None and verify_previous(code),
+        require(code == renewing or verify_previous is not None and verify_previous(code, revision),
                 "Entrada protegida desconocida. Verifica su procedencia o selecciona otra Ubuntu.")
         names = {p.pw_name for p in pwd.getpwall() if 1000 <= p.pw_uid < 65534}
         names.update(p.name for p in HOMES.iterdir() if re.fullmatch(r"[a-z_][a-z0-9_-]*", p.name))
     else:
         names = [name]
-    require(stat.S_IMODE(info.st_mode) == 0o755 and any(installed_source(code, n) == data for n in names),
+    require(stat.S_IMODE(info.st_mode) == 0o755 and any(installed_source(code, n, revision) == data for n in names),
             "Vínculo de entrada inválido. Se conserva. Revisa la cuenta desde Windows.")
     return data
 
@@ -563,24 +565,6 @@ exec /usr/bin/python3.12 -ISB -c 'import runpy; runpy.run_path("/usr/local/sbin/
 """) == 0, "Instalación pendiente. Consulta el diagnóstico del instalador y repite la entrada.")
 
 
-def installed_revision_hint(name):
-    # The operator-owned ref is not authority. Never run Git as root against
-    # this checkout; missing Git, refs or a stale ref must allow legacy lookup.
-    user = account(name)
-    try:
-        result = command("/usr/bin/setpriv", "--reuid", str(user.pw_uid), "--regid", str(user.pw_gid),
-                         "--init-groups", "--no-new-privs", "/usr/bin/git",
-                         "--git-dir=" + str(Path(user.pw_dir) / ".local/share/luchtar/.git"),
-                         "rev-parse", "--verify", "refs/project-os/installed-v1",
-                         capture=True, check=False, timeout=5)
-        revision = result.stdout.strip()
-        if result.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", revision):
-            return revision
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    return None
-
-
 def provision(source, sha, atomic_file, expected, *, verify_previous=None, ci_run=None):
     console()
     info = trusted(CONF, missing=True)
@@ -593,7 +577,7 @@ def provision(source, sha, atomic_file, expected, *, verify_previous=None, ci_ru
         user = account(name)
         require(info and user.pw_uid == 1000 and configured(old, name) == old,
                 "Cambió la cuenta o configuración del alta. Repite la preparación desde Windows.")
-        require(entry_bytes(name) == installed_source((source / "wsl.py").read_bytes(), name)
+        require(entry_bytes(name) == installed_source((source / "wsl.py").read_bytes(), name, sha)
                 and not policy_changed() and not base_missing(),
                 "Cambió la preparación del alta. Repite desde Windows.")
         operational(user)
@@ -612,10 +596,8 @@ def provision(source, sha, atomic_file, expected, *, verify_previous=None, ci_ru
                 "No se puede conservar el grupo o la ACL de /etc/wsl.conf. Se conserva el archivo.")
     packages = base_missing()
     code = (source / "wsl.py").read_bytes()
-    entry = installed_source(code, name)
-    prior = entry_bytes(name, renewing=code, verify_previous=(
-        None if verify_previous is None else
-        lambda previous: verify_previous(previous, None if create else installed_revision_hint(name))))
+    entry = installed_source(code, name, sha)
+    prior = entry_bytes(name, renewing=code, verify_previous=verify_previous)
     publish = entry != prior or policy_changed()
     print("Crear" if create else "Reutilizar", f"cuenta operativa sin sudo: {name} (home privado).")
     if new != old:
@@ -636,9 +618,8 @@ def provision(source, sha, atomic_file, expected, *, verify_previous=None, ci_ru
     # Publish the consented system changes together, before the distro restart.
     # Both session and APT check effective isolation before use.
     if publish:
-        # Recheck the already accredited bytes and binding, not the remote history again.
-        require(entry_bytes(name, renewing=code, verify_previous=lambda old: prior is not None and
-                            old == prior.rpartition(b"\n# Luchtar SHA256 ")[0]) == prior,
+        existing = trusted(CONSOLE, missing=True)
+        require((CONSOLE.read_bytes() if existing else None) == prior,
                 "Cambió la entrada protegida. Repite la preparación.")
         atomic_file(CONSOLE, entry, mode=0o755, replace=prior is not None)
     require(entry_bytes(name) == entry, "No se confirmó la entrada administrativa.")

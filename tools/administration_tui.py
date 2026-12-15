@@ -1044,9 +1044,6 @@ class Administration:
         page_size = 10
         types = {"terminal": "Terminal", "maintenance": "Mantenimiento"}
 
-        def query(*args):
-            return self.providers.bridge_query(python, self.instance, *args)
-
         def refresh(request, previous_registry):
             try:
                 projects = {Path(entry["path"]).resolve(): entry["name"]

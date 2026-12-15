@@ -789,44 +789,28 @@ service.prepare_ui(current, target)
         policy = run_path(str(ROOT / POLICY))
         previous, current = "a" * 40, "b" * 40
         repo = {"id": policy["REPO_ID"]}
-        run = {"head_sha": previous, "workflow_id": policy["WORKFLOW_ID"], "path": policy["WORKFLOW_PATH"],
+        run = {"id": 42, "run_attempt": 1, "head_sha": previous,
+               "workflow_id": policy["WORKFLOW_ID"], "path": policy["WORKFLOW_PATH"],
                "repository": repo, "head_repository": repo, "head_branch": "main", "event": "push",
                "status": "completed", "conclusion": "success"}
-        sources = {"tools/wsl.py": b"#!/usr/bin/python3\n# Supported source\n", policy["POLICY"]: b"verified policy"}
+        sources = {"tools/wsl.py": b"#!/usr/bin/python3\n# Source\n", policy["POLICY"]: b"policy"}
         source = policy["administrative_source"](sources["tools/wsl.py"], sources[policy["POLICY"]])
         official = Mock(side_effect=lambda path, revision: sources[path])
         verify = policy["previous_administrative_source"]
-        for altered in ({"event": "pull_request"}, {"head_repository": {"id": 1}},
-                        {"status": "in_progress"}, {"conclusion": "failure"}, {"head_sha": current}):
-            with self.subTest(altered=altered):
-                self.assertFalse(verify(source, current, official,
-                                        api=lambda _: {"workflow_runs": [dict(run, **altered)]}))
-                official.assert_not_called()
-        api = Mock(return_value={"workflow_runs": [run]})
-        self.assertFalse(verify(source + b"foreign", current, official, api=api))
-        self.assertTrue(verify(source, current, official, api=api))
-        self.assertEqual([item.args for item in official.call_args_list[-2:]],
-                         [("tools/wsl.py", previous), (policy["POLICY"], previous)])
-
+        api = Mock(return_value={"workflow_runs": [run], "total_count": 1})
+        self.assertTrue(verify(source, current, official, api=api, hint=previous))
+        api.assert_called_once_with("actions/runs?head_sha=" + previous + "&event=push&branch=main&per_page=100")
+        self.assertEqual(official.call_count, 2)
+        self.assertFalse(verify(source + b"foreign", current, official, api=api, hint=previous))
         api.reset_mock()
         official.reset_mock()
-        self.assertTrue(verify(source, current, official, api=api, hint=previous))
-        self.assertEqual(api.call_count, 1)
-        self.assertTrue(api.call_args.args[0].endswith("&head_sha=" + previous))
-        self.assertEqual(official.call_count, 2)
-        stale = "c" * 40
-        api = Mock(side_effect=lambda endpoint: {"workflow_runs": [dict(run, head_sha=stale)]
-                    if "&head_sha=" in endpoint else [run]})
-        official = Mock(side_effect=lambda path, revision: sources[path] if revision == previous
-                        else b"#!/usr/bin/python3\n# Different source\n")
-        self.assertTrue(verify(source, current, official, api=api, hint=stale))
-        self.assertEqual(api.call_count, 2)
-        self.assertEqual(official.call_count, 4)
-        api = Mock(return_value={"workflow_runs": [run]})
-        official.reset_mock()
-        self.assertFalse(verify(source + b"foreign", current, official, api=api, hint=previous))
-        self.assertEqual(api.call_count, 2)
-        self.assertEqual(official.call_count, 2)
+        self.assertFalse(verify(source, current, official, api=api))
+        api.assert_not_called()
+        for altered in ({"event": "pull_request"}, {"head_repository": {"id": 1}},
+                        {"conclusion": "failure"}, {"head_sha": current}):
+            api.return_value = {"workflow_runs": [dict(run, **altered)], "total_count": 1}
+            self.assertFalse(verify(source, current, official, api=api, hint=previous))
+        official.assert_not_called()
 
     def test_repair_ui_without_instance_does_not_update_partial_bridge(self):
         self.bootstrap_ui()

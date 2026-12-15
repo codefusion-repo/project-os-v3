@@ -94,38 +94,13 @@ def administrative_source(code, policy):
 
 
 def previous_administrative_source(previous, current, official, *, api=None, hint=None):
-    """Recognize prior official bytes for replacement, never for execution."""
-    api = api or canonical_json
-    hints = [hint, None] if hint and SHA.fullmatch(hint) and hint != current else [None]
-    seen = set()
-    for candidate in hints:
-        page = 1
-        while True:
-            endpoint = (f"actions/workflows/{WORKFLOW_ID}/runs?event=push&branch=main"
-                        f"&status=success&per_page=100&page={page}")
-            if candidate:
-                endpoint += "&head_sha=" + candidate
-            runs = api(endpoint)["workflow_runs"]
-            for run in runs:
-                revision = run["head_sha"]
-                if (revision == current or not SHA.fullmatch(revision)
-                        or candidate and revision != candidate or revision in seen
-                        or not integrated_run(run, revision)
-                        or run["status"] != "completed" or run["conclusion"] != "success"):
-                    continue
-                seen.add(revision)
-                try:
-                    code, policy = official("tools/wsl.py", revision), official(POLICY, revision)
-                except urllib.error.HTTPError as exc:
-                    if exc.code != 404:
-                        raise
-                    continue
-                if previous == administrative_source(code, policy):
-                    return True
-            if candidate or len(runs) < 100:
-                break
-            page += 1
-    return False
+    if not hint or not SHA.fullmatch(hint) or hint == current:
+        return False
+    try:
+        successful_run(hint, api=api)
+        return previous == administrative_source(official("tools/wsl.py", hint), official(POLICY, hint))
+    except (ProjectError, urllib.error.HTTPError):
+        return False
 
 @contextmanager
 def public_check(_step):

@@ -88,7 +88,8 @@ def bootstrap():
         data = entry.read_bytes()
         administrative, marker, binding = data.rpartition(b"\n# Luchtar SHA256 ")
         if (not marker or hashlib.sha256(administrative + b"\n").hexdigest() != expected_digest
-                or binding != hashlib.sha256(b"projectos\0" + administrative).hexdigest().encode() + b"\n"):
+                or binding != sha.encode("ascii") + b":" + hashlib.sha256(
+                    b"projectos\0" + sha.encode("ascii") + b"\0" + administrative).hexdigest().encode() + b"\n"):
             raise SystemExit("La entrada administrativa cambió. Repite desde Windows.")
         scope = {"__name__": "wsl_continuation", "__file__": str(entry)}
         exec(compile(administrative, str(entry), "exec"), scope)
