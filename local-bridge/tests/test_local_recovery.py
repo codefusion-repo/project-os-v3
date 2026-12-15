@@ -393,14 +393,16 @@ class LocalRecoveryTests(unittest.TestCase):
 
     def test_rotation_failure_and_process_death_keep_complete_recent_records(self):
         audit = Audit(self.state)
-        audit.record(401, outcome=AuthOutcome.TOKEN_MISSING)
+        audit.record(100)
         line = audit.path.read_bytes()
         audit.path.write_bytes(line * (MAX_AUDIT_BYTES // len(line)))
         before = audit.path.read_bytes()
         candidate = self.state / ".security-audit.next"
-        with patch.object(os, "replace", side_effect=OSError("fixture replace failure")):
-            with self.assertRaises(OSError):
-                audit.record(100)
+        verifier = Verifier("https://fixture.authkit.app", "https://api.openai.com/v1/mcp/tunnel_fixture",
+                            "user_fixture", self.state)
+        with TestClient(build_http_app(verifier, self.jobs), base_url="http://127.0.0.1:8765") as client:
+            with patch.object(os, "replace", side_effect=OSError("fixture replace failure")):
+                self.assertEqual(client.get("/.well-known/oauth-protected-resource/mcp").status_code, 503)
         self.assertEqual(audit.path.read_bytes(), before)
         self.assertTrue(candidate.exists())
         # An unsafe staging path cannot be overwritten or removed.
@@ -413,6 +415,10 @@ class LocalRecoveryTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"unchanged")
         self.assertEqual(audit.path.read_bytes(), before)
         candidate.unlink()
+        with patch.object(os, "replace", side_effect=OSError("fixture replace failure")):
+            with self.assertRaises(OSError):
+                audit.record(100)
+        self.assertTrue(candidate.exists())
         self.killed_during("replace", lambda _src, dst: dst == audit.path,
                            audit.record, 100, owner=os)
         after = audit.path.read_bytes()
