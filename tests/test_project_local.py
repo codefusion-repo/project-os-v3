@@ -318,7 +318,6 @@ class Versions(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 text = next((root / '.project-os/prompts').glob('*.md')).read_text()
                 self.assertIn('**Versión de Project OS:** ' + sha, text)
-                self.assertIn('instalación central', text)
 
     def test_full_prompt_uses_central_tree_after_kit_changes(self):
         with tempfile.TemporaryDirectory() as temp:

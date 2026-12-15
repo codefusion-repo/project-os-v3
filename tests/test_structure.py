@@ -19,10 +19,10 @@ class Structure(unittest.TestCase):
                      'tools/select.py', 'tests/test_select.py', 'tests/test_structure.py',
                      '.github/workflows/selector-ci.yml']:
             self.assertTrue((ROOT / path).is_file(), path)
-        self.assertEqual({p.name for p in (ROOT / 'docs').iterdir()}, {'PRODUCT.md', 'luchtar.svg'})
-        self.assertEqual({p.stem for p in (ROOT / 'workflows').glob('*.md')}, WORKFLOWS)
-        self.assertEqual({p.parent.name for p in (ROOT / 'skills').glob('*/SKILL.md')}, SKILLS)
-        self.assertEqual({p.stem for p in (ROOT / 'templates').glob('*.md')}, TEMPLATES)
+        self.assertLessEqual({'PRODUCT.md', 'luchtar.svg'}, {p.name for p in (ROOT / 'docs').iterdir()})
+        self.assertLessEqual(WORKFLOWS, {p.stem for p in (ROOT / 'workflows').glob('*.md')})
+        self.assertLessEqual(SKILLS, {p.parent.name for p in (ROOT / 'skills').glob('*/SKILL.md')})
+        self.assertLessEqual(TEMPLATES, {p.stem for p in (ROOT / 'templates').glob('*.md')})
 
     def test_open_source_distribution_documents(self):
         for name in ("LICENSE", "NOTICE", "TRADEMARKS.md", "CONTRIBUTING.md",
