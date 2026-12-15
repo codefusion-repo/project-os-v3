@@ -477,14 +477,33 @@ class TerminalJobs(unittest.TestCase):
         blobs = Artifacts(self.jobs)
         read_source = blobs.read_source
 
-        def change_source(data, before, authorize, copy=None):
-            if copy is not None:
+        def change_source(data, before, authorize, consume):
+            if consume.__name__ == "write":
                 source.write_bytes(b"edited")
-            return read_source(data, before, authorize, copy)
+            return read_source(data, before, authorize, consume)
 
         with patch.object(blobs, "read_source", change_source):
             with self.assertRaisesRegex(ValueError, "ARTIFACT_SOURCE_CHANGED"):
                 blobs.register(self.actor, ident, source.name, None)
+        self.assertEqual(self.jobs.evidence(self.actor, ident, None, 0, 1)["artifacts"], [])
+        self.assertEqual([p.name for p in blobs.root.iterdir()], [".lock"])
+
+    def test_artifact_checks_staged_bytes_before_publishing_reference(self):
+        ident = self.submit(["true"], "staged-corruption")
+        source = self.cwd / "source"
+        source.write_bytes(b"before")
+        blobs = Artifacts(self.jobs)
+        read_source = blobs.read_source
+
+        def corrupt_copy(data, before, authorize, consume):
+            if consume.__name__ == "write":
+                return read_source(data, before, authorize, lambda block: consume(b"x" * len(block)))
+            return read_source(data, before, authorize, consume)
+
+        with patch.object(blobs, "read_source", corrupt_copy):
+            with self.assertRaisesRegex(ValueError, "ARTIFACT_INTEGRITY_ERROR"):
+                blobs.register(self.actor, ident, source.name, None)
+        self.assertEqual(source.read_bytes(), b"before")
         self.assertEqual(self.jobs.evidence(self.actor, ident, None, 0, 1)["artifacts"], [])
         self.assertEqual([p.name for p in blobs.root.iterdir()], [".lock"])
 
