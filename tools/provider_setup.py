@@ -109,17 +109,18 @@ def firebase_admin_directory():
         yield cwd
 
 
-def probe(args, timeout=10, *, cwd=None, env=None, diagnostic=None, detach=False):
+def probe(args, timeout=10, *, cwd=None, env=None, diagnostic=None, detach=False, input_text=None):
     """Return exit status and bounded-use output; never print raw tool output."""
     try:
         # Standalone administrative probes (guide, detection, session state)
         # need the same isolation as a sequence in the integration menu.
         with (firebase_admin_directory() if cwd is None and Path(args[0]).name == "firebase"
               else nullcontext(cwd)) as directory:
-            result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
+            result = subprocess.run(args, capture_output=True,
                                     text=True, timeout=timeout, check=False, cwd=directory,
                                     env=native_environment(args) if env is None else env,
-                                    start_new_session=detach)
+                                    start_new_session=detach,
+                                    **({"stdin": subprocess.DEVNULL} if input_text is None else {"input": input_text}))
         if diagnostic and result.returncode:
             diagnostic(native_failure(result.returncode, result.stderr))
         return result.returncode, result.stdout
@@ -3407,9 +3408,10 @@ def bridge_runtime(root, *, run=probe):
         return None
 
 
-def bridge_query(python, instance, *args, run=probe):
+def bridge_query(python, instance, *args, run=probe, input_text=None):
     rc, output = run([str(python), "-I", "-B", "-m", "project_os_bridge.admin",
-                      "--root", str(instance), *args], timeout=5 if "--snapshot" in args else 60)
+                      "--root", str(instance), *args], timeout=5 if "--snapshot" in args or "--monitor-page" in args else 60,
+                     **({} if input_text is None else {"input_text": input_text}))
     if rc:
         return None
     try:
@@ -3497,7 +3499,7 @@ def local_source_command(root, revision, module, python):
     return [str(python), "-I", "-B", "-c", LOCAL_SOURCE, str(root), revision, module]
 
 
-def bridge_local(root, instance, *args, run=probe, python=None):
+def bridge_local(root, instance, *args, run=probe, python=None, input_text=None):
     status = args == ("status",)
     local_only = ("--local-only",) if status else ()
     native = bridge_observer(root) if python is None else None
@@ -3517,7 +3519,8 @@ def bridge_local(root, instance, *args, run=probe, python=None):
             return 1, {}
         command = local_source_command(root, revision, "project_os_bridge.admin", python or sys.executable)
     rc, output = run([*command, "--root", str(instance), *local_only, *args],
-                     timeout=60 if python and args[0] not in ("reconnect", "recover-reconnect") else 10 if status else None)
+                     timeout=60 if python and args[0] not in ("reconnect", "recover-reconnect") else 10 if status else None,
+                     **({} if input_text is None else {"input_text": input_text}))
     try:
         result = json.loads(output)
         return rc, result if isinstance(result, dict) else {}
