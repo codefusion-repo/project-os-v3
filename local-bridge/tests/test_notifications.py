@@ -146,6 +146,16 @@ class NotificationTests(unittest.TestCase):
             self.assertNotIn(str(self.root), c.kwargs["payload"]["text"])
             self.assertNotIn("re_fixture_only", json.dumps(c.kwargs["payload"]))
 
+    def test_shutdown_defers_remaining_events_until_reconciliation(self):
+        self.enable(maintenance=False)
+        ids = [(self.terminal(state), state) for state in ("SUCCEEDED", "FAILED")]
+        resend.reconcile_notifications(self.jobs, path=self.path, stopping=lambda: self.request.call_count > 0)
+        self.request.assert_called_once()
+        self.assertIsNone(resend.notification_status(self.state, "jobs", *ids[1]))
+        self.reconcile()
+        self.assertEqual(self.request.call_count, 2)
+        self.assertEqual(resend.notification_status(self.state, "jobs", *ids[1])["outcome"], "ACCEPTED")
+
     def test_lost_response_is_not_replayed_even_after_restart(self):
         self.enable()
         ident = self.terminal("SUCCEEDED")

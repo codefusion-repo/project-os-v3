@@ -479,7 +479,7 @@ def main():
                     with lock:
                         if notice is None or notice.running() or notice.done():
                             try:
-                                notice = notifications.submit(reconcile_notifications, jobs)
+                                notice = notifications.submit(reconcile_notifications, jobs, stopping=lambda: server.should_exit)
                             except RuntimeError:
                                 pass  # Durable terminal state remains available after shutdown.
 

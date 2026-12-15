@@ -338,7 +338,13 @@ class LocalRecoveryTests(unittest.TestCase):
             executor.submit.side_effect = [first, pending, following]
             jobs.notify()
             jobs.notify()
-            executor.submit.assert_called_once_with(resend.reconcile_notifications, jobs)
+            executor.submit.assert_called_once()
+            self.assertEqual(executor.submit.call_args.args, (resend.reconcile_notifications, jobs))
+            stopping = executor.submit.call_args.kwargs["stopping"]
+            self.assertFalse(stopping())
+            server.should_exit = True
+            self.assertTrue(stopping())
+            server.should_exit = False
             first.set_running_or_notify_cancel()
             jobs.notify()
             jobs.notify()

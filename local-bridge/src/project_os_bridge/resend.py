@@ -406,13 +406,15 @@ def notify_maintenance(root, record, *, path=None):
     return False
 
 
-def reconcile_notifications(jobs, *, path=None):
+def reconcile_notifications(jobs, *, path=None, stopping=lambda: False):
     """Attempt each eligible terminal event once per reconciliation."""
     path = path or session_path()
     try:
         prefs = preferences(path) or {}
         if prefs.get("maintenance"):
             for record in maintenance_records(jobs.root.parent / "service/maintenance", strict=False):
+                if stopping():
+                    return
                 if (record["state"] in MAINTENANCE_STATES and eligible(prefs, "maintenance", record["updated_at"])
                         and not os.path.lexists(receipt_path(jobs.root, "maintenance", record["request"]["id"], record["state"]))):
                     notify_maintenance(jobs.root, record, path=path)
@@ -424,6 +426,8 @@ def reconcile_notifications(jobs, *, path=None):
                                     "AND state IN ('SUCCEEDED','FAILED','CANCELLED','INTERRUPTED') "
                                     "ORDER BY ended_at", (since,)).fetchall()
             for row in rows:
+                if stopping():
+                    return
                 if os.path.lexists(receipt_path(jobs.root,"jobs",row["id"],row["state"])):
                     continue
                 with jobs.transaction(write=False) as conn:
