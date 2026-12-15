@@ -24,11 +24,15 @@ function Get-CimInstance($ClassName, $Filter, $ErrorAction) {
         Assert-True ($Filter -eq "Name='VirtualMachinePlatform'") 'consulta VMP'
         return @{InstallState=$script:VmpState}
     }
+    if ($ClassName -eq 'Win32_Process') {
+        Assert-True ($Filter -eq 'ProcessId=42' -and $ErrorAction -eq 'Stop') 'fecha CIM del proceso WSL observado'
+        return @{ Name = 'vmmemWSL'; CreationDate = $script:VmCreated }
+    }
     return $script:Machine
 }
 function Get-Process($Name, $ErrorAction) {
     Assert-True ($Name -eq 'vmmemWSL') 'consulta solo VM WSL'
-    if ($script:ResidualVm) { return @{ StartTime = $script:VmStart } }
+    if ($script:ResidualVm) { return @{ Id = 42 } }
 }
 function Read-Host($Prompt) {
     $script:Prompts++
@@ -612,7 +616,7 @@ print(hashlib.sha256(source + b"\n").hexdigest())
         # A clean inventory can coexist with a residual shared VM.
         $script:Names = ''
         $script:ResidualVm = $true
-        $script:VmStart = $null
+        $script:VmCreated = $null
         $script:Probe = 1
         $script:LinuxCode = 75
         $script:Active = ''
@@ -664,6 +668,22 @@ print(hashlib.sha256(source + b"\n").hexdigest())
         $script:CurrentMain = $script:RegisteredRevision
         $script:Probe = 1
         Assert-Blocked { Start-Luchtar '' $clean } 'No se confirmo el estado de la VM WSL'
+        $modified = (Get-Item -LiteralPath $file).LastWriteTimeUtc
+        $script:VmCreated = $modified.AddSeconds(-1)
+        $before = $script:Prompts
+        $downloads = $script:Downloads
+        $ci = $script:CIRequests
+        $mainRequests = $script:MainRequests
+        Assert-Blocked { Start-Luchtar '' $clean } 'Cambio global pendiente'
+        Assert-True ($script:Prompts -eq $before -and $script:Downloads -eq $downloads -and
+            $script:CIRequests -eq $ci -and $script:MainRequests -eq $mainRequests) 'cambio global posterior a la VM no autoriza preparacion'
+        $script:VmCreated = $modified.AddSeconds(1)
+        $start = $script:Calls.Count
+        Start-Luchtar '' $clean
+        Assert-True ($script:Prompts -eq $before + 1 -and $script:Downloads -eq $downloads + 1 -and
+            $script:CIRequests -eq $ci + 1 -and $script:MainRequests -eq $mainRequests + 1 -and
+            $script:Probe -eq 0 -and $script:Prepared[-1] -and
+            !($script:Calls[$start..($script:Calls.Count - 1)] -match '^--(shutdown|install|terminate)')) 'renovacion con VM residual y fecha CIM valida, sin reinicio ni red adicional'
         $script:ResidualVm = $false
     }
 
