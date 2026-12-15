@@ -1280,7 +1280,8 @@ class ProductionAdministration(unittest.TestCase):
             with (patch.object(selector, "ROOT", root),
                   patch.object(local, "distribution_expected", return_value=True),
                   patch.object(local, "managed_revision", return_value=sha) as revision,
-                  patch.object(local, "git_document", return_value=source) as document):
+                  patch.object(local, "git_document", return_value=source) as document,
+                  patch.object(local, "git", return_value=Mock(stdout=(sha + "\n" + sha + "\n").encode()))):
                 with self.assertRaisesRegex(ValueError, "fuente operativa"):
                     tui.Administration(selector, providers, ui=ui)
                 helper.write_text(source)
@@ -1811,7 +1812,7 @@ class ContextualBridgeMenu(unittest.TestCase):
             for remaining in ("a" * 40, None, "b" * 40):
                 admin, ui = self.admin(["exit"])
                 with (patch.object(tui.os.path, "lexists", return_value=False),
-                      patch.object(admin.local, "managed_revision", side_effect=["a" * 40, remaining]),
+                      patch.object(admin.local, "managed_revision", return_value=remaining),
                       patch.object(setup, "installed_revision", return_value="a" * 40),
                       patch.object(admin.local, "distribution_gate", side_effect=error) as install):
                     self.start(admin, {})
