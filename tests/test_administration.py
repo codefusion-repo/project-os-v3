@@ -1451,7 +1451,9 @@ class ProductionAdministration(unittest.TestCase):
         admin.project_entries = Mock(return_value=[])
         job = {"job_id": "a" * 32, "type": "terminal", "state": "QUEUED", "label": "Fixture", "cwd_overlap": True,
                "cwd": "/synthetic/folder", "created_at": "2026-12-08T00:00:00+00:00", "started_at": None}
-        page = {"jobs": [job], "slots": 7, "running": 0, "unconfirmed": 1, "states": {"terminal": ["QUEUED"], "maintenance": []}}
+        page = {"jobs": [job], "slots": 7, "running": 0, "unconfirmed": 1,
+                "states": {"terminal": ["QUEUED"], "maintenance": []},
+                "counts": {"terminal": {"QUEUED": 1}, "maintenance": {}}, "page": 0, "total": 1}
         providers.bridge_query.side_effect = [page, job]
         selections = iter([(job["type"], job["job_id"]), "details", "back", "back"])
 
@@ -1468,7 +1470,8 @@ class ProductionAdministration(unittest.TestCase):
         ui.menu = Mock(side_effect=choose)
         admin.monitor()
         calls = providers.bridge_query.call_args_list
-        self.assertEqual(calls[0].args[2:], ("jobs", "--snapshot"))
+        self.assertEqual(calls[0].args[2:4], ("jobs", "--monitor-page"))
+        self.assertEqual(json.loads(calls[0].args[4])["page"], 0)
         self.assertEqual(calls[1].args[2:], ("jobs", "--job", job["job_id"]))
 
 
@@ -1485,7 +1488,22 @@ class ProductionAdministration(unittest.TestCase):
                 for n in range(12, 0, -1)]
         snapshot = dict(jobs=jobs[1:], slots=7, running=0, unconfirmed=0,
                         states=dict(terminal=["SUCCEEDED", "FAILED"], maintenance=[]))
-        providers.bridge_query.return_value = snapshot
+        def query_page(_python, _instance, *args):
+            self.assertEqual(args[:2], ("jobs", "--monitor-page"))
+            request = json.loads(args[2])
+            matched = [job for job in snapshot["jobs"] if request["state"] is None or job["state"] == request["state"]]
+            page = request["page"]
+            if request["focus"]:
+                for position, job in enumerate(matched):
+                    if [job["type"], job["job_id"]] == request["focus"]:
+                        page = position // 10
+                        break
+            page = min(page, max(0, (len(matched) - 1) // 10))
+            return {**snapshot, "jobs": matched[page*10:page*10+10], "page": page, "total": len(matched),
+                    "counts": {"terminal": {"SUCCEEDED": sum(j["state"] == "SUCCEEDED" for j in snapshot["jobs"])},
+                               "maintenance": {}}}
+        providers.bridge_query.side_effect = query_page
+        providers.bridge_observer.return_value = None
         selected = ("terminal", "2")
 
         def ids(options):
@@ -1506,11 +1524,11 @@ class ProductionAdministration(unittest.TestCase):
             _, options = asyncio.run(live(lambda: selected))
             self.assertEqual(ids(options), ["1"])
             self.assertEqual(options[0][0], "refresh")
-            providers.bridge_query.return_value = None
+            providers.bridge_query.side_effect = lambda *_: None
             summary, options = asyncio.run(live(lambda: "refresh"))
             self.assertIn("Datos de Jobs desactualizados", summary[0])
             self.assertEqual(ids(options), ["1"])
-            providers.bridge_query.return_value = snapshot
+            providers.bridge_query.side_effect = query_page
             summary, _ = asyncio.run(live(lambda: "refresh"))
             self.assertNotIn("desactualizados", " ".join(summary))
             return "back"
@@ -1534,6 +1552,7 @@ class ProductionAdministration(unittest.TestCase):
                 return "prev"
 
             def following(options, kw):
+                _, options = asyncio.run(kw["live"](lambda: "prev"))
                 self.assertEqual(ids(options), [str(n) for n in range(12, 2, -1)])
                 return "next"
 

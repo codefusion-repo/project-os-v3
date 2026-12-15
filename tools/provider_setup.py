@@ -3409,7 +3409,7 @@ def bridge_runtime(root, *, run=probe):
 
 def bridge_query(python, instance, *args, run=probe):
     rc, output = run([str(python), "-I", "-B", "-m", "project_os_bridge.admin",
-                      "--root", str(instance), *args], timeout=5 if "--snapshot" in args else 60)
+                      "--root", str(instance), *args], timeout=5 if "--snapshot" in args or "--monitor-page" in args else 60)
     if rc:
         return None
     try:

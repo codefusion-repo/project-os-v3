@@ -41,7 +41,7 @@ def clean(value):
 
 
 class Terminal:
-    def menu(self, title, options, *, descriptions=(), multiple=False, selected=(), review_scope=False, dismiss=False, focus=None, actions=(), live=None):
+    def menu(self, title, options, *, descriptions=(), multiple=False, selected=(), review_scope=False, dismiss=False, focus=None, actions=(), live=None, live_interval=2):
         options = list(options)
         from textwrap import wrap
         def description_rows(lines):
@@ -119,10 +119,13 @@ class Terminal:
                     first_detail = -len(descriptions)
                     index = max(index, first_detail)
                     app.invalidate()
-                try:
-                    await asyncio.wait_for(refresh.wait(), timeout=2)
-                except asyncio.TimeoutError:
-                    pass
+                if live_interval is None:
+                    await refresh.wait()
+                else:
+                    try:
+                        await asyncio.wait_for(refresh.wait(), timeout=live_interval)
+                    except asyncio.TimeoutError:
+                        pass
 
         if live is not None:
             @keys.add("f5")
@@ -1039,24 +1042,44 @@ class Administration:
         snapshot = None
         registry = {}
         page_size = 10
+        source_page = False
         types = {"terminal": "Terminal", "maintenance": "Mantenimiento"}
 
         def query(*args):
             return self.providers.bridge_query(python, self.instance, *args)
 
-        def refresh():
-            page = query("jobs", "--snapshot")
+        def refresh(focused):
+            nonlocal source_page
             try:
                 projects = {Path(entry["path"]).resolve(): entry["name"]
                             for entry in self.project_entries(self.projects_path())}
             except (OSError, TypeError, ValueError, RuntimeError):
                 projects = None
+            paths = registry if projects is None else projects
+            project = filters["project"]
+            request = dict(page=page_index, state=filters["state"], kind=filters["type"],
+                           project=str(project) if project is not None else None,
+                           projects=[str(path) for path in paths], activity=activity,
+                           focus=focused if isinstance(focused, tuple) else None)
+            args = ("jobs", "--monitor-page", json.dumps(request, ensure_ascii=False))
+            page = None if source_page else query(*args)
+            if page is None and not source_page:
+                # A retained rollback can pair a new UI with an older wheel.
+                # Reuse the verified source loader only for that known boundary;
+                # never fall back to an unbounded snapshot on a read failure.
+                observed = self.providers.bridge_observer(self.root)
+                if observed:
+                    if isinstance(observed, tuple):
+                        revision = self.providers.installed_revision(self.root)
+                        source_page = bool(revision and observed[1]["sha"] != revision)
+            if source_page:
+                rc, result = self.providers.bridge_local(self.root, self.instance, *args, python=python)
+                page = result if rc == 0 else None
             return page, projects
 
         errors = []
 
         def render(focused=None):
-            nonlocal page_index
             nav = [("refresh", "Actualizar"), ("state", "Filtrar por estado"),
                    ("type", "Filtrar por tipo"), ("project", "Filtrar por proyecto"),
                    ("activity", "Ver historial" if activity else "Ver actividad"),
@@ -1065,8 +1088,8 @@ class Administration:
                 return errors or ["Consultando ejecuciones…"], nav
 
             jobs = snapshot["jobs"]
-            counts = Counter(row["state"] for row in jobs if row["type"] == "terminal")
-            maintenance_counts = Counter(row["state"] for row in jobs if row["type"] == "maintenance")
+            counts = Counter(snapshot["counts"]["terminal"])
+            maintenance_counts = Counter(snapshot["counts"]["maintenance"])
             slots = snapshot["slots"]
             running, unconfirmed = snapshot["running"], snapshot["unconfirmed"]
             reserved = running + unconfirmed
@@ -1081,42 +1104,23 @@ class Administration:
                 f'Ocupación {reserved}/{slots} · Cola {counts["QUEUED"]} · Slots libres {max(0, slots - reserved)}',
                 f"En ejecución {running} · Limpieza pendiente {unconfirmed}",
                 totals("terminal", "Terminal global", counts),
-                totals("maintenance", "Mantenimiento global", maintenance_counts),
+                totals("maintenance", "Mantenimiento activo" if activity else "Mantenimiento global", maintenance_counts),
                 f'{filters["state"] or "Todos"} · {types.get(filters["type"], "Todos")} · {project_name}',
             ]
-            matched = []
-            for job in jobs:
-                if filters["state"] and job["state"] != filters["state"]:
-                    continue
-                if filters["type"] and job["type"] != filters["type"]:
-                    continue
-                if activity and job["state"] not in {"QUEUED", "RUNNING", "ACCEPTED"}:
-                    continue
-                cwd = Path(job["cwd"]) if job["cwd"] else None
-                association = next((folder for folder in (cwd, *cwd.parents) if folder in registry),
-                                   "") if cwd is not None else ""
-                if project is None or project == association:
-                    matched.append((job, association))
-            # Every page is a slice of the same filtered, ordered snapshot.
-            # Follow the focused Job across page boundaries before drawing it.
-            if isinstance(focused, tuple):
-                for position, (job, _) in enumerate(matched):
-                    if (job["type"], job["job_id"]) == focused:
-                        page_index = position // page_size
-                        break
-            page_index = min(page_index, max(0, (len(matched) - 1) // page_size))
-            start = page_index * page_size
-            visible = matched[start:start + page_size]
-            summary.insert(1, f'{"Actividad" if activity else "Historial"} · {len(matched)} resultados filtrados'
-                           f' · Página {page_index + 1} · {len(visible)} visibles')
-            if not visible:
+            total = snapshot["total"]
+            summary.insert(1, f'{"Actividad" if activity else "Historial · F5 actualiza"} · {total} resultados filtrados'
+                           f' · Página {page_index + 1} · {len(jobs)} visibles')
+            if not jobs:
                 summary.append("Sin ejecuciones para esta vista.")
-            if start + page_size < len(matched):
+            if (page_index + 1) * page_size < total:
                 nav.insert(-1, ("next", "Página siguiente"))
             if page_index:
                 nav.insert(-1, ("prev", "Página anterior"))
             rows = []
-            for job, association in visible:
+            for job in jobs:
+                cwd = Path(job["cwd"]) if job["cwd"] else None
+                association = next((folder for folder in (cwd, *cwd.parents) if folder in registry),
+                                   "") if cwd is not None else ""
                 label = job["label"] or "Ejecución"
                 context = job["cwd"] or "Global"
                 if association:
@@ -1134,28 +1138,32 @@ class Administration:
             return errors + summary, nav[:-1] + rows + nav[-1:]
 
         async def refresh_async(focused_key):
-            nonlocal snapshot, registry, errors
-            page, projects = await asyncio.to_thread(refresh)
+            nonlocal snapshot, registry, errors, page_index
+            page, projects = await asyncio.to_thread(refresh, focused_key())
             errors = []
-            if page is None or "states" not in page:
+            if page is None or not {"states", "counts", "total", "page", "jobs"} <= page.keys():
                 if snapshot is not None:
                     errors.append("× Datos de Jobs desactualizados.")
                 errors.append("× No se pudo leer la base de Jobs o el historial de mantenimiento.")
             else:
                 snapshot = page
+                page_index = page["page"]
             if projects is None:
                 errors.append("× Registro de proyectos desactualizado. Error de lectura.")
             else:
                 registry = projects
-            return render(focused_key())
+            return render()
 
         while True:
             descriptions, options = render()
             choice = self.ui.menu("Job Monitor", options, descriptions=descriptions, focus=focus,
-                                  live=refresh_async)
+                                  live=refresh_async, live_interval=2 if activity else None)
             if choice in (None, "back"):
                 return
             focus = choice
+            if choice in ("next", "prev", "activity"):
+                snapshot = None
+                errors = []
             if choice == "next":
                 page_index += 1
             elif choice == "prev":
@@ -1179,6 +1187,8 @@ class Administration:
                 if selected is not None:
                     filters[choice] = None if selected == "all" else selected
                     page_index = 0
+                    snapshot = None
+                    errors = []
             elif isinstance(choice, tuple):
                 kind, ident = choice
                 if kind == "maintenance":
