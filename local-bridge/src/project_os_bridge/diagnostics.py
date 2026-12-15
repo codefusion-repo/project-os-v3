@@ -350,7 +350,8 @@ class Diagnostics:
             if (not isinstance(event, dict) or set(event) - {"auth_outcome"} != {"at", "event", "status"}
                     or event["event"] != "mcp_http" or type(event["status"]) is not int
                     or not 100 <= event["status"] <= 599
-                    or ("auth_outcome" in event and (event["status"] < 200 or not AuthOutcome(event["auth_outcome"])))):
+                    or ("auth_outcome" in event and (event["status"] < 200
+                                                     or event["auth_outcome"] not in tuple(AuthOutcome)))):
                 raise ValueError("Unexpected audit event")
             counts[str(event["status"])] += 1
         return {"audit": "observed", "http_status_counts": dict(counts)}

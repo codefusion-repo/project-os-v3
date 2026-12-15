@@ -152,8 +152,9 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(set(json.loads(path.read_text().splitlines()[-1])),
                          {"at", "event", "status", "auth_outcome"})
         self.assertNotIn("TOKEN_EXPIRED", json.dumps(self.diagnostics.audit()))
-        path.write_text(json.dumps({"at": "private-time", "event": "mcp_http", "status": 403, "secret": "private"}) + "\n")
-        self.assertEqual(self.diagnostics.collect("audit")["status"], "unavailable")
+        for extra in ({"secret": "private"}, {"auth_outcome": "private"}, {"auth_outcome": []}):
+            path.write_text(json.dumps({"at": "private-time", "event": "mcp_http", "status": 403, **extra}) + "\n")
+            self.assertEqual(self.diagnostics.collect("audit")["status"], "unavailable")
 
     def test_runtime_lists_optional_cloud_tools_without_requiring_them(self):
         with patch("project_os_bridge.diagnostics.shutil.which",

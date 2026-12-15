@@ -43,10 +43,12 @@ class Audit:
         data = (json.dumps(event) + "\n").encode()
         with self.lock:
             private_directory(self.root)
-            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC | os.O_CREAT, 0o600)
+            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+                         | os.O_CLOEXEC | os.O_CREAT, 0o600)
             try:
                 st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or st.st_mode & 0o077:
+                if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                        or st.st_nlink != 1 or st.st_mode & 0o077):
                     raise PermissionError("Unsafe audit file")
                 if st.st_size + len(data) > MAX_AUDIT_BYTES:
                     raise OSError("Audit capacity reached")
