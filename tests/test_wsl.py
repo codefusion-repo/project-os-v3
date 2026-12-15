@@ -154,7 +154,7 @@ class Preparation(unittest.TestCase):
         previous = code + b"\n# Previous verified source.\n"
         users = [SimpleNamespace(pw_name=name, pw_uid=uid, pw_gid=uid, pw_dir=str(self.root), pw_shell="/bin/bash")
                  for uid, name in enumerate(("projectos", "worker"), 1000)]
-        entry.write_bytes(wsl.installed_source(b"foreign", "projectos"))
+        entry.write_bytes(b"foreign")
         entry.chmod(0o755)
         def write(path, data, mode, **_):
             if path == entry and interrupt:
@@ -162,7 +162,7 @@ class Preparation(unittest.TestCase):
             path.write_bytes(data)
             path.chmod(mode)
         def prepare():
-            wsl.provision(self.root, SHA, write, ["1001"], verify_previous=lambda old: old == previous)
+            wsl.provision(self.root, SHA, write, ["1001"])
         self.command.return_value.returncode = 0
         with (patch.object(wsl, "CONF", conf), patch.object(wsl, "CONSOLE", entry),
               patch.object(wsl, "console"), patch.object(wsl, "trusted", side_effect=lambda p, **_: p.lstat()),
@@ -176,7 +176,7 @@ class Preparation(unittest.TestCase):
               patch.object(wsl, "base_missing", return_value=()),
               patch.object(wsl, "effective"), patch.object(wsl, "verify_session"),
               patch.object(wsl, "install") as install, patch("builtins.input", side_effect=["n", "s", "s"]) as consent):
-            with self.assertRaisesRegex(SystemExit, "desconocida"):
+            with self.assertRaisesRegex(SystemExit, "Vínculo de entrada inválido"):
                 prepare()
             consent.assert_not_called()
             self.assertTrue(entry.read_bytes().startswith(b"foreign"))
@@ -558,7 +558,7 @@ class Preparation(unittest.TestCase):
         gate.update({"evidence": Mock(side_effect=AssertionError("Bridge receipt is not needed")),
                      "successful_run": Mock(side_effect=AssertionError("CI already accredited in Windows")),
                      "atomic_file": Mock()})
-        def check_snapshot(source, sha, atomic, expected, *, verify_previous, ci_run):
+        def check_snapshot(source, sha, atomic, expected, *, ci_run):
             self.assertEqual((source / "ci-snapshot").read_bytes(), f"{sha}:{ci_run}".encode("ascii"))
             self.assertEqual(stat.S_IMODE((source / "ci-snapshot").stat().st_mode), 0o644)
         provision = Mock(side_effect=check_snapshot)

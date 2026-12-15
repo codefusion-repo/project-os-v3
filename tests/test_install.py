@@ -776,33 +776,6 @@ service.prepare_ui(current, target)
         self.assertTrue((base / ".project-os-v3").is_file())
         self.assertTrue((base / "bin/python").is_symlink())
 
-    def test_previous_administrative_source_requires_integrated_push_and_exact_bytes(self):
-        policy = run_path(str(ROOT / POLICY))
-        previous, current = "a" * 40, "b" * 40
-        repo = {"id": policy["REPO_ID"]}
-        run = {"head_sha": previous, "workflow_id": policy["WORKFLOW_ID"], "path": policy["WORKFLOW_PATH"],
-               "repository": repo, "head_repository": repo, "head_branch": "main", "event": "push",
-               "status": "completed", "conclusion": "success"}
-        sources = {"tools/wsl.py": b"#!/usr/bin/python3\n# Supported source\n", policy["POLICY"]: b"verified policy"}
-        source = policy["administrative_source"](sources["tools/wsl.py"], sources[policy["POLICY"]])
-        official = Mock(side_effect=lambda path, revision: sources[path])
-        verify = policy["previous_administrative_source"]
-        for altered in ({"event": "pull_request"}, {"head_repository": {"id": 1}},
-                        {"status": "in_progress"}, {"conclusion": "failure"}, {"head_sha": current}):
-            with self.subTest(altered=altered):
-                self.assertFalse(verify(source, current, official,
-                                        api=lambda _: {"workflow_runs": [dict(run, **altered)]}))
-                official.assert_not_called()
-        api = Mock(return_value={"workflow_runs": [run]})
-        self.assertFalse(verify(source + b"foreign", current, official, api=api))
-        self.assertTrue(verify(source, current, official, api=api))
-        code = sources["tools/wsl.py"]
-        first, rest = code.split(b"\n", 1)
-        legacy = first + b"\nPOLICY = " + repr(sources[policy["POLICY"]]).encode() + b"\n" + rest
-        self.assertFalse(verify(legacy, current, official, api=api))
-        self.assertEqual([item.args for item in official.call_args_list[-2:]],
-                         [("tools/wsl.py", previous), (policy["POLICY"], previous)])
-
     def test_repair_ui_without_instance_does_not_update_partial_bridge(self):
         self.bootstrap_ui()
         runtime = self.kit / "local-bridge/.venv"

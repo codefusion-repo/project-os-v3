@@ -463,7 +463,7 @@ def installed_source(data, name):
     return data + b"\n# Luchtar SHA256 " + digest + b"\n"
 
 
-def entry_bytes(name, *, renewing=None, verify_previous=None):
+def entry_bytes(name, *, renewing=False):
     info = trusted(CONSOLE, missing=True)
     if not info:
         return None
@@ -471,9 +471,7 @@ def entry_bytes(name, *, renewing=None, verify_previous=None):
     code = data.rpartition(b"\n# Luchtar SHA256 ")[0]
     # Only preparation may replace a binding to a prior account or orphaned home.
     # wsl.conf may already contain the new name after an interrupted write.
-    if renewing is not None:
-        require(code == renewing or verify_previous is not None and verify_previous(code),
-                "Entrada protegida desconocida. Verifica su procedencia o selecciona otra Ubuntu.")
+    if renewing:
         names = {p.pw_name for p in pwd.getpwall() if 1000 <= p.pw_uid < 65534}
         names.update(p.name for p in HOMES.iterdir() if re.fullmatch(r"[a-z_][a-z0-9_-]*", p.name))
     else:
@@ -558,7 +556,7 @@ exec /usr/bin/python3.12 -ISB -c 'import runpy; runpy.run_path("/usr/local/sbin/
 """) == 0, "Instalación pendiente. Consulta el diagnóstico del instalador y repite la entrada.")
 
 
-def provision(source, sha, atomic_file, expected, *, verify_previous=None, ci_run=None):
+def provision(source, sha, atomic_file, expected, *, ci_run=None):
     console()
     info = trusted(CONF, missing=True)
     old = CONF.read_bytes().decode() if info else ""
@@ -590,7 +588,7 @@ def provision(source, sha, atomic_file, expected, *, verify_previous=None, ci_ru
     packages = base_missing()
     code = (source / "wsl.py").read_bytes()
     entry = installed_source(code, name)
-    prior = entry_bytes(name, renewing=code, verify_previous=verify_previous)
+    prior = entry_bytes(name, renewing=True)
     publish = (entry != prior or new != old or policy_changed()
                or (info.st_ctime_ns >= CONSOLE.stat().st_ctime_ns
                    and (not info.st_mode & stat.S_IROTH or "system.posix_acl_access" in os.listxattr(CONF))))
@@ -613,9 +611,8 @@ def provision(source, sha, atomic_file, expected, *, verify_previous=None, ci_ru
     # Publish the consented system changes together, before the distro restart.
     # Both session and APT check effective isolation before use.
     if publish:
-        # Recheck the already accredited bytes and binding, not the remote history again.
-        require(entry_bytes(name, renewing=code, verify_previous=lambda old: prior is not None and
-                            old == prior.rpartition(b"\n# Luchtar SHA256 ")[0]) == prior,
+        # Only replace the protected binding observed before consent.
+        require(entry_bytes(name, renewing=True) == prior,
                 "Cambió la entrada protegida. Repite la preparación.")
         atomic_file(CONSOLE, entry, mode=0o755, replace=prior is not None)
     require(entry_bytes(name) == entry, "No se confirmó la entrada administrativa.")
