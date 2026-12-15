@@ -900,7 +900,7 @@ def ui_installation_lock(kit):
 
 
 def approved_direct_install(kit, sha, wheel, *, initial):
-    if (wheel is not None or not initial) and not DIGEST.fullmatch(wheel or ""):
+    if not DIGEST.fullmatch(wheel or ""):
         raise ValueError("Expected CI wheel SHA-256 required")
     if kit != Path.home() / ".local/share/luchtar":
         raise PermissionError("Managed installation required")
@@ -912,13 +912,11 @@ def approved_direct_install(kit, sha, wheel, *, initial):
     installed = helper["managed_revision"](kit)
     if not installed or initial and installed != sha:
         raise PermissionError("Managed installation receipt mismatch")
-    approved = helper["approved_bootstrap"](sha, initial=initial)
-    if wheel is not None and approved != wheel:
+    if helper["approved_bootstrap"](sha) != wheel:
         raise ValueError("Unapproved CI wheel digest")
     # The transport must independently resolve the same main as the CI API.
     if git(kit, "ls-remote", "--exit-code", ORIGIN, "refs/heads/main") != f"{sha}\trefs/heads/main":
         raise ValueError("Main moved")
-    return approved
 
 
 def check_release(kit, sha, guard, bound_python, root=None):
@@ -1126,7 +1124,7 @@ def main():
                 verify_checkout(kit, args.reviewed_sha)
             if args.action == "install":
                 stage = "coordinator_install_provenance"
-                args.expected_wheel = approved_direct_install(kit, args.reviewed_sha, args.expected_wheel, initial=True)
+                approved_direct_install(kit, args.reviewed_sha, args.expected_wheel, initial=True)
             elif args.action == "upgrade" and args.maintenance_request is None:
                 stage = "coordinator_install_provenance"
                 approved_direct_install(kit, args.reviewed_sha, args.expected_wheel, initial=False)

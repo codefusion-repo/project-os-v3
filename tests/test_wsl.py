@@ -31,46 +31,6 @@ class Preparation(unittest.TestCase):
         self.command = self.enterContext(patch.object(wsl, "command"))
         self.enterContext(patch.object(wsl.grp, "getgrall", return_value=[]))
 
-    def test_base_packages_use_one_native_query_and_handle_partial_results(self):
-        installed = "ca-certificates\tinstalled\npython3.12-venv\tinstalled\ngit\tinstalled\npython3.12\tinstalled\n"
-        for output, code, expected in (
-                (installed, 0, ()),
-                ("git\tinstalled\npython3.12\tconfig-files\n", 1,
-                 ("python3.12", "python3.12-venv", "ca-certificates")),
-                ("", 1, wsl.BASE),
-                (installed + "git\tinstalled\n", 0, ("git",))):
-            with self.subTest(output=output, code=code):
-                self.command.reset_mock()
-                self.command.return_value = SimpleNamespace(stdout=output, returncode=code)
-                self.assertEqual(wsl.base_missing(), expected)
-                self.command.assert_called_once_with("/usr/bin/dpkg-query", "-W",
-                    "-f=${Package}\t${db:Status-Status}\n", *wsl.BASE, capture=True, check=False)
-        for output, code in ((installed, 2), (installed, 1), ("unknown\tinstalled\n", 0),
-                             ("git installed\n", 0)):
-            with self.subTest(output=output, code=code):
-                self.command.return_value = SimpleNamespace(stdout=output, returncode=code)
-                with self.assertRaisesRegex(SystemExit, "dpkg"):
-                    wsl.base_missing()
-
-    def test_session_checks_host_prerequisites_without_creating_a_second_venv(self):
-        with patch.object(wsl, "as_operator", return_value=0) as run:
-            wsl.verify_session("worker")
-            run.assert_called_once()
-            name, script = run.call_args.args
-            self.assertEqual(name, "worker")
-            self.assertIn("/usr/bin/git --version", script)
-            self.assertIn("test -s /etc/ssl/certs/ca-certificates.crt", script)
-            self.assertIn("WSL_INTEROP", script)
-            self.assertIn("cmd.exe", script)
-            self.assertIn("/usr/bin/python3.12 -I -B -c", script)
-            self.assertIn("import sys,venv,ensurepip", script)
-            self.assertIn("sys.version_info[:2] == (3,12)", script)
-            self.assertNotIn("mktemp", script)
-            self.assertNotIn("-m venv", script)
-            run.return_value = 1
-            with self.assertRaisesRegex(SystemExit, "Git y venv"):
-                wsl.verify_session("worker")
-
     def test_existing_settings_comments_and_second_pass(self):
         original = ("# WSL\n[boot]\nsystemd = false # preserve\ncommand=other\n"
                     "[interop]\nenabled=true\n[network]\nhostname=other\n[user]\ndefault=human")
@@ -181,7 +141,7 @@ class Preparation(unittest.TestCase):
         previous = code + b"\n# Previous verified source.\n"
         users = [SimpleNamespace(pw_name=name, pw_uid=uid, pw_gid=uid, pw_dir=str(self.root), pw_shell="/bin/bash")
                  for uid, name in enumerate(("projectos", "worker"), 1000)]
-        entry.write_bytes(wsl.installed_source(b"foreign", "projectos", "a" * 40))
+        entry.write_bytes(wsl.installed_source(b"foreign", "projectos"))
         entry.chmod(0o755)
         def write(path, data, mode, **_):
             if path == entry and interrupt:
@@ -189,7 +149,7 @@ class Preparation(unittest.TestCase):
             path.write_bytes(data)
             path.chmod(mode)
         def prepare():
-            wsl.provision(self.root, SHA, write, ["1001"], verify_previous=lambda old, revision: old == previous and revision == "a" * 40)
+            wsl.provision(self.root, SHA, write, ["1001"], verify_previous=lambda old: old == previous)
         self.command.return_value.returncode = 0
         with (patch.object(wsl, "CONF", conf), patch.object(wsl, "CONSOLE", entry),
               patch.object(wsl, "console"), patch.object(wsl, "trusted", side_effect=lambda p, **_: p.lstat()),
@@ -207,7 +167,7 @@ class Preparation(unittest.TestCase):
                 prepare()
             consent.assert_not_called()
             self.assertTrue(entry.read_bytes().startswith(b"foreign"))
-            original = wsl.installed_source(previous, "projectos", "a" * 40)
+            original = wsl.installed_source(previous, "projectos")
             entry.write_bytes(original)
             with self.assertRaisesRegex(SystemExit, "cancelada"):
                 prepare()
@@ -220,7 +180,7 @@ class Preparation(unittest.TestCase):
             install.assert_not_called()
             interrupt = False
             prepare()
-            self.assertEqual(wsl.entry_bytes("worker"), wsl.installed_source(code, "worker", SHA))
+            self.assertEqual(wsl.entry_bytes("worker"), wsl.installed_source(code, "worker"))
             with self.assertRaises(SystemExit):
                 wsl.entry_bytes("projectos")
             install.assert_called_once_with("worker", self.root, SHA, ci_run=None)
@@ -624,7 +584,7 @@ class Preparation(unittest.TestCase):
                  b'    assert (source / "ci-snapshot").read_bytes() == f"{sha}:{ci_run}".encode("ascii")\n'
                  b'    raise SystemExit("continued")\n')
         digest = hashlib.sha256(admin + b"\n").hexdigest()
-        data = wsl.installed_source(admin, "projectos", SHA)
+        data = wsl.installed_source(admin, "projectos")
         entry = Path("/usr/local/sbin/luchtar")
         actual = Path.lstat
         read = Path.read_bytes
@@ -643,10 +603,10 @@ class Preparation(unittest.TestCase):
                 namespace["bootstrap"]()
             with patch.object(parent, "st_mode", stat.S_IFDIR | 0o777), self.assertRaisesRegex(SystemExit, "inseguro|/opt"):
                 namespace["bootstrap"]()
-            data = wsl.installed_source(admin, "other", SHA)
+            data = wsl.installed_source(admin, "other")
             with self.assertRaisesRegex(SystemExit, "cambió"):
                 namespace["bootstrap"]()
-            data = wsl.installed_source(admin + b"# changed", "projectos", SHA)
+            data = wsl.installed_source(admin + b"# changed", "projectos")
             with self.assertRaisesRegex(SystemExit, "cambió"):
                 namespace["bootstrap"]()
         namespace["get"].assert_not_called()
@@ -685,7 +645,7 @@ class Console(unittest.TestCase):
         directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
         with (patch.object(Path, "lstat", lambda p: file if p == wsl.CONSOLE else directory),
               patch.object(os.path, "lexists", return_value=True),
-              patch.object(Path, "read_bytes", return_value=wsl.installed_source(b"entry", "worker", SHA)) as data):
+              patch.object(Path, "read_bytes", return_value=wsl.installed_source(b"entry", "worker")) as data):
             self.assertEqual(wsl.entry_bytes("worker"), data.return_value)
             with self.assertRaises(SystemExit):
                 wsl.entry_bytes("admin")

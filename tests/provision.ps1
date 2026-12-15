@@ -338,19 +338,14 @@ other=custom
       $official = $priorSource
       $script:RegistrationRequests = 0
       $script:RawRequests = 0
-      $mainSha = 'b' * 40
-      $script:HistoryQueries = @()
-      $run = @{id=42; run_attempt=1; workflow_id=417662346; path='.github/workflows/selector-ci.yml'
-               event='push'; head_branch='main'; head_sha=('a' * 40); status='completed'; conclusion='success'
-               repository=@{id=1456935737}; head_repository=@{id=1456935737}}
+      $run = @{event='push'; head_branch='main'; head_sha=('a' * 40); status='completed'; conclusion='success'
+               head_repository=@{full_name='codefusion-repo/project-os-v3'}}
       function Invoke-RestMethod($Uri, $MaximumRedirection) {
           $script:RegistrationRequests++
-          if ($Uri -eq "$script:Repo/git/ref/heads/main") { return @{object=@{sha=$mainSha}} }
-          if ($Uri -like "$script:Repo/actions/runs?head_sha=*") {
-              $script:HistoryQueries += $Uri
-              Assert-True ($Uri -match 'head_sha=([0-9a-f]{40})&event=push&branch=main&per_page=100$') 'consulta exacta'
-              if ($Matches[1] -cne $run.head_sha) { return @{total_count=0; workflow_runs=@()} }
-              return @{total_count=1; workflow_runs=@($run)}
+          if ($Uri -eq "$script:Repo/git/ref/heads/main") { return @{object=@{sha=('b' * 40)}} }
+          if ($Uri -like "$script:Repo/actions/workflows/*") {
+              Assert-True ($Uri.EndsWith("event=push&branch=main&status=success&per_page=100&page=1")) 'consulta de pushes integrados'
+              return @{workflow_runs=@($run)}
           }
           throw "REST inesperado: $Uri"
       }
@@ -389,36 +384,20 @@ other=custom
         $choiceFile = Join-Path (Split-Path $target) 'distribution.txt'
         [IO.File]::WriteAllText($choiceFile, 'Otra Ubuntu')
         $registeredPath = $env:PATH
-        $mainSha = 'c' * 40
-        $run.head_sha = 'b' * 40
         [IO.File]::WriteAllText($source, "'updated'")
         Assert-Blocked { Register-Luchtar $source $target $key } 'main oficial'
         $official = [Convert]::ToBase64String([IO.File]::ReadAllBytes($source))
         $run.event = 'pull_request'
         Assert-Blocked { Register-Luchtar $source $target $key } 'archivo existente'
         $run.event = 'push'
-        $run.head_repository.id = 1
+        $run.head_repository.full_name = 'foreign/repo'
         Assert-Blocked { Register-Luchtar $source $target $key } 'archivo existente'
-        $run.head_repository.id = 1456935737
-        $script:HistoryQueries = @()
-        $script:RawRequests = 0
-        Assert-PreviousLauncher $priorSource $mainSha $run.head_sha
-        Assert-True ($script:HistoryQueries.Count -eq 1 -and
-            $script:HistoryQueries[0].Contains("head_sha=$($run.head_sha)&") -and $script:RawRequests -eq 1) 'SHA previo: un REST y un Raw'
-        $script:HistoryQueries = @()
-        Assert-Blocked { Assert-PreviousLauncher $priorSource $mainSha ('a' * 40) } 'archivo existente'
-        Assert-True ($script:HistoryQueries.Count -eq 1) 'sin buscar historial si SHA desfasado'
-        $script:HistoryQueries = @()
-        Assert-Blocked { Assert-PreviousLauncher $priorSource $mainSha $null } 'archivo existente'
-        Assert-True (!$script:HistoryQueries.Count) 'sin buscar historial si falta SHA'
+        $run.head_repository.full_name = 'codefusion-repo/project-os-v3'
         $script:Answer = 'n'
         Assert-Blocked { Register-Luchtar $source $target $key } 'cancelado'
         Assert-True ([IO.File]::ReadAllText($target) -ceq "'fixture'") 'conservar anterior'
         $script:Answer = 's'
-        $script:HistoryQueries = @()
         Register-Luchtar $source $target $key
-        Assert-True ($script:HistoryQueries.Count -eq 1 -and
-            $script:HistoryQueries[0].Contains("head_sha=$($run.head_sha)&")) 'renovacion utiliza SHA del receipt existente'
         Register-Luchtar $source $target $key
         $backup = [IO.Directory]::GetFiles($dir, 'private path.*.bak')
         Assert-True ($backup.Count -eq 1 -and [IO.File]::ReadAllText($backup[0]) -ceq "'fixture'" -and

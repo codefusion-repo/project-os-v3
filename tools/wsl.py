@@ -358,19 +358,8 @@ def change_provider(package, version, user, *, upgrade):
 
 
 def base_missing():
-    result = command("/usr/bin/dpkg-query", "-W", "-f=${Package}\t${db:Status-Status}\n",
-                     *BASE, capture=True, check=False)
-    # dpkg-query returns 1 for missing packages but still reports existing ones.
-    require(result.returncode in (0, 1), "No se pudieron consultar los paquetes base. Revisa dpkg.")
-    statuses = {package: [] for package in BASE}
-    for row in result.stdout.splitlines():
-        package, separator, status = row.partition("\t")
-        require(separator and package in statuses and status and "\t" not in status,
-                "Estado de paquetes base indeterminado. Revisa dpkg.")
-        statuses[package].append(status)
-    missing = tuple(package for package in BASE if statuses[package] != ["installed"])
-    require(result.returncode == 0 or missing, "Estado de paquetes base indeterminado. Revisa dpkg.")
-    return missing
+    return tuple(p for p in BASE if command("/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status}", p,
+                                           capture=True, check=False).stdout != "installed")
 
 
 def effective(since, expected, *, quiet=False):
@@ -449,22 +438,24 @@ def as_operator(name, script):
 
 
 def verify_session(name):
-    # The real UI build checks venv creation, pip and the locked import.
-    # Existing installations use their own verified environment and launcher.
     require(as_operator(name, """
 case ":$PATH:" in *:/mnt/[a-z]/*|*:/mnt/[a-z]:*) exit 1;; esac
 test -z "${WSL_INTEROP-}" || exit 1
 if command -v cmd.exe >/dev/null; then exit 1; fi
 /usr/bin/git --version
 test -s /etc/ssl/certs/ca-certificates.crt
-/usr/bin/python3.12 -I -B -c 'import sys,venv,ensurepip; assert sys.version_info[:2] == (3,12)'
+d=$(/usr/bin/mktemp -d)
+trap 'rm -rf -- "$d"' EXIT
+/usr/bin/python3.12 -I -m venv "$d/env"
+"$d/env/bin/python" -I -c 'import sys,pip; assert sys.prefix != sys.base_prefix and sys.version_info[:2] == (3,12)'
 """) == 0, "Revisa HOME, PATH Windows, interop, logind, D-Bus y systemd de usuario, Git y venv.")
 
 
-def installed_source(data, name, sha):
-    revision = sha.encode("ascii")
-    digest = hashlib.sha256(name.encode() + b"\0" + revision + b"\0" + data).hexdigest().encode()
-    return data + b"\n# Luchtar SHA256 " + revision + b":" + digest + b"\n"
+def installed_source(data, name):
+    # Bind the protected entry to the prepared account. The operator need not
+    # read a private /etc/wsl.conf and cannot select a different role.
+    digest = hashlib.sha256(name.encode() + b"\0" + data).hexdigest().encode()
+    return data + b"\n# Luchtar SHA256 " + digest + b"\n"
 
 
 def entry_bytes(name, *, renewing=None, verify_previous=None):
@@ -472,20 +463,17 @@ def entry_bytes(name, *, renewing=None, verify_previous=None):
     if not info:
         return None
     data = CONSOLE.read_bytes()
-    code, _, binding = data.rpartition(b"\n# Luchtar SHA256 ")
-    require(re.fullmatch(rb"[0-9a-f]{40}:[0-9a-f]{64}\n", binding),
-            "Vínculo de entrada inválido. Se conserva. Revisa la cuenta desde Windows.")
-    revision = binding[:40].decode("ascii")
+    code = data.rpartition(b"\n# Luchtar SHA256 ")[0]
     # Only preparation may replace a binding to a prior account or orphaned home.
     # wsl.conf may already contain the new name after an interrupted write.
     if renewing is not None:
-        require(code == renewing or verify_previous is not None and verify_previous(code, revision),
+        require(code == renewing or verify_previous is not None and verify_previous(code),
                 "Entrada protegida desconocida. Verifica su procedencia o selecciona otra Ubuntu.")
         names = {p.pw_name for p in pwd.getpwall() if 1000 <= p.pw_uid < 65534}
         names.update(p.name for p in HOMES.iterdir() if re.fullmatch(r"[a-z_][a-z0-9_-]*", p.name))
     else:
         names = [name]
-    require(stat.S_IMODE(info.st_mode) == 0o755 and any(installed_source(code, n, revision) == data for n in names),
+    require(stat.S_IMODE(info.st_mode) == 0o755 and any(installed_source(code, n) == data for n in names),
             "Vínculo de entrada inválido. Se conserva. Revisa la cuenta desde Windows.")
     return data
 
@@ -577,7 +565,7 @@ def provision(source, sha, atomic_file, expected, *, verify_previous=None, ci_ru
         user = account(name)
         require(info and user.pw_uid == 1000 and configured(old, name) == old,
                 "Cambió la cuenta o configuración del alta. Repite la preparación desde Windows.")
-        require(entry_bytes(name) == installed_source((source / "wsl.py").read_bytes(), name, sha)
+        require(entry_bytes(name) == installed_source((source / "wsl.py").read_bytes(), name)
                 and not policy_changed() and not base_missing(),
                 "Cambió la preparación del alta. Repite desde Windows.")
         operational(user)
@@ -596,7 +584,7 @@ def provision(source, sha, atomic_file, expected, *, verify_previous=None, ci_ru
                 "No se puede conservar el grupo o la ACL de /etc/wsl.conf. Se conserva el archivo.")
     packages = base_missing()
     code = (source / "wsl.py").read_bytes()
-    entry = installed_source(code, name, sha)
+    entry = installed_source(code, name)
     prior = entry_bytes(name, renewing=code, verify_previous=verify_previous)
     publish = entry != prior or policy_changed()
     print("Crear" if create else "Reutilizar", f"cuenta operativa sin sudo: {name} (home privado).")
@@ -618,8 +606,9 @@ def provision(source, sha, atomic_file, expected, *, verify_previous=None, ci_ru
     # Publish the consented system changes together, before the distro restart.
     # Both session and APT check effective isolation before use.
     if publish:
-        existing = trusted(CONSOLE, missing=True)
-        require((CONSOLE.read_bytes() if existing else None) == prior,
+        # Recheck the already accredited bytes and binding, not the remote history again.
+        require(entry_bytes(name, renewing=code, verify_previous=lambda old: prior is not None and
+                            old == prior.rpartition(b"\n# Luchtar SHA256 ")[0]) == prior,
                 "Cambió la entrada protegida. Repite la preparación.")
         atomic_file(CONSOLE, entry, mode=0o755, replace=prior is not None)
     require(entry_bytes(name) == entry, "No se confirmó la entrada administrativa.")

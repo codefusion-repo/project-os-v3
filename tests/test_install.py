@@ -789,28 +789,28 @@ service.prepare_ui(current, target)
         policy = run_path(str(ROOT / POLICY))
         previous, current = "a" * 40, "b" * 40
         repo = {"id": policy["REPO_ID"]}
-        run = {"id": 42, "run_attempt": 1, "head_sha": previous,
-               "workflow_id": policy["WORKFLOW_ID"], "path": policy["WORKFLOW_PATH"],
+        run = {"head_sha": previous, "workflow_id": policy["WORKFLOW_ID"], "path": policy["WORKFLOW_PATH"],
                "repository": repo, "head_repository": repo, "head_branch": "main", "event": "push",
                "status": "completed", "conclusion": "success"}
-        sources = {"tools/wsl.py": b"#!/usr/bin/python3\n# Source\n", policy["POLICY"]: b"policy"}
+        sources = {"tools/wsl.py": b"#!/usr/bin/python3\n# Supported source\n", policy["POLICY"]: b"verified policy"}
         source = policy["administrative_source"](sources["tools/wsl.py"], sources[policy["POLICY"]])
         official = Mock(side_effect=lambda path, revision: sources[path])
         verify = policy["previous_administrative_source"]
-        api = Mock(return_value={"workflow_runs": [run], "total_count": 1})
-        self.assertTrue(verify(source, current, official, api=api, hint=previous))
-        api.assert_called_once_with("actions/runs?head_sha=" + previous + "&event=push&branch=main&per_page=100")
-        self.assertEqual(official.call_count, 2)
-        self.assertFalse(verify(source + b"foreign", current, official, api=api, hint=previous))
-        api.reset_mock()
-        official.reset_mock()
-        self.assertFalse(verify(source, current, official, api=api))
-        api.assert_not_called()
         for altered in ({"event": "pull_request"}, {"head_repository": {"id": 1}},
-                        {"conclusion": "failure"}, {"head_sha": current}):
-            api.return_value = {"workflow_runs": [dict(run, **altered)], "total_count": 1}
-            self.assertFalse(verify(source, current, official, api=api, hint=previous))
-        official.assert_not_called()
+                        {"status": "in_progress"}, {"conclusion": "failure"}, {"head_sha": current}):
+            with self.subTest(altered=altered):
+                self.assertFalse(verify(source, current, official,
+                                        api=lambda _: {"workflow_runs": [dict(run, **altered)]}))
+                official.assert_not_called()
+        api = Mock(return_value={"workflow_runs": [run]})
+        self.assertFalse(verify(source + b"foreign", current, official, api=api))
+        self.assertTrue(verify(source, current, official, api=api))
+        code = sources["tools/wsl.py"]
+        first, rest = code.split(b"\n", 1)
+        legacy = first + b"\nPOLICY = " + repr(sources[policy["POLICY"]]).encode() + b"\n" + rest
+        self.assertTrue(verify(legacy, current, official, api=api))
+        self.assertEqual([item.args for item in official.call_args_list[-2:]],
+                         [("tools/wsl.py", previous), (policy["POLICY"], previous)])
 
     def test_repair_ui_without_instance_does_not_update_partial_bridge(self):
         self.bootstrap_ui()
@@ -918,29 +918,6 @@ service.prepare_ui(current, target)
         self.assertNotEqual(self.install().returncode, 0)
         self.assertTrue(self.kit.is_symlink())
         self.assertFalse(self.launcher.exists())
-
-    def test_initial_bridge_wheel_evidence_is_single_and_exact(self):
-        policy = run_path(str(self.staging / POLICY))
-        approve = policy["approved_bootstrap"]
-        api = Mock(side_effect=policy["canonical_json"])
-        self.assertEqual(approve(self.sha, api=api, initial=True), "a" * 64)
-        self.assertEqual([item.args[0] for item in api.call_args_list], [
-            "actions/runs?head_sha=" + self.sha + "&event=push&branch=main&per_page=100",
-            "actions/runs/42/artifacts?per_page=100", "git/ref/heads/main"])
-        for failure in ({"status": "in_progress"}, {"conclusion": "failure"},
-                        {"event": "pull_request"}, {"expired": True}, {"digest": "invalid"},
-                        {"api_main": "f" * 40}, {"offline": True}):
-            with self.subTest(failure=failure):
-                self.set_evidence(**failure)
-                with self.assertRaises(policy["ProjectError"]):
-                    approve(self.sha, api=api, initial=True)
-        self.set_evidence()
-        artifact_endpoint = "actions/runs/42/artifacts?per_page=100"
-        wrong = policy["canonical_json"](artifact_endpoint)
-        wrong["artifacts"][0]["workflow_run"]["head_sha"] = "f" * 40
-        with self.assertRaises(policy["ProjectError"]):
-            approve(self.sha, initial=True, api=lambda endpoint:
-                    wrong if endpoint == artifact_endpoint else policy["canonical_json"](endpoint))
 
     def test_approved_initial_is_exact_and_never_authorizes_an_update(self):
         policy = run_path(str(self.staging / POLICY))

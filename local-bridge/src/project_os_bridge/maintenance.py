@@ -981,7 +981,7 @@ class Maintenance:
             raise ValueError("MAINTENANCE_REQUEST_BLOCKED_OR_UNCONFIRMED") from None
 
     def update_info(self):
-        """Read a public candidate for consent; never authorize the runner."""
+        """Observe eligibility using the same policy applied by the runner."""
         with diagnostic_step("admission"):
             current = receipt(self.venv)["sha"]
             with self.locked(read_only=True):
@@ -989,20 +989,14 @@ class Maintenance:
                 if active and active["state"] not in TERMINAL:
                     return {"state": "busy", "maintenance_state": active["state"]}
                 predecessor = self.tui_predecessor(active)
-        # Public metadata is sufficient to identify a candidate, not to admit
-        # maintenance. The runner independently verifies the exact request with
-        # its native GitHub session, full CI policy and live Git guards.
-        with diagnostic_step("github_main"):
-            target = distribution.canonical_main()
-        if current == target:
-            return {"state": "current"}
-        if not self.enabled():
-            return {"state": "not_authorized"}
-        run = distribution.successful_run(target, step=diagnostic_step)
-        run_id = run["id"]
-        with diagnostic_step("wheel_evidence"):
-            wheel = distribution.wheel_receipt(target, run_id, run["run_attempt"],
-                                               api=distribution.canonical_json)
+        with github_session(None) as transport:
+            with diagnostic_step("github_main"):
+                target = distribution.canonical_main(api=transport)
+            if current == target:
+                return {"state": "current"}
+            if not self.enabled():
+                return {"state": "not_authorized"}
+            run_id, wheel = distribution.evidence(target, api=transport, step=diagnostic_step)
         after = predecessor["request"]["id"] if predecessor else "none"
         key = tui_update_key(current, target, wheel, run_id, after)
         return {"state": "available", "expected_sha": current, "target_sha": target,

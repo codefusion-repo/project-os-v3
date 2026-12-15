@@ -81,11 +81,8 @@ def managed_revision(root, *, clean=False):
             return None
         if os.path.lexists(root / '.git/project-os-ui-pending'):
             return None
-        sha = run('show-ref', '--verify', '--hash', INSTALL_REF).decode('ascii')
-        # Exact HEAD and membership in commit history already prove commit identity.
-        if (not re.fullmatch(r'[0-9a-f]{40}', sha)
-                or run('rev-parse', 'HEAD').decode('ascii') != sha
-                or not integrated_base(root, sha, INTEGRATED_REF)):
+        sha = commit(root, run('show-ref', '--verify', '--hash', INSTALL_REF).decode('ascii'), isolated=True)
+        if run('rev-parse', 'HEAD').decode('ascii') != sha or not integrated_base(root, sha, INTEGRATED_REF):
             return None
         if clean and (run('status', '--porcelain', '--untracked-files=all')
                       or any(row[:1] != b'H' for row in run('ls-files', '-v').splitlines())):
@@ -440,8 +437,8 @@ def canonical_main(*, api=None):
     return distribution_gate('canonical_main', api=api)
 
 
-def approved_bootstrap(revision, *, api=None, initial=False):
-    return distribution_gate('approved_bootstrap', revision, api=api, initial=initial)
+def approved_bootstrap(revision, *, api=None):
+    return distribution_gate('approved_bootstrap', revision, api=api)
 
 
 def git_document(root, revision, relative, *, isolated=False):

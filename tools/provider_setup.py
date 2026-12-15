@@ -109,18 +109,17 @@ def firebase_admin_directory():
         yield cwd
 
 
-def probe(args, timeout=10, *, cwd=None, env=None, diagnostic=None, detach=False, input_text=None):
+def probe(args, timeout=10, *, cwd=None, env=None, diagnostic=None, detach=False):
     """Return exit status and bounded-use output; never print raw tool output."""
     try:
         # Standalone administrative probes (guide, detection, session state)
         # need the same isolation as a sequence in the integration menu.
         with (firebase_admin_directory() if cwd is None and Path(args[0]).name == "firebase"
               else nullcontext(cwd)) as directory:
-            result = subprocess.run(args, capture_output=True,
+            result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
                                     text=True, timeout=timeout, check=False, cwd=directory,
                                     env=native_environment(args) if env is None else env,
-                                    start_new_session=detach,
-                                    **({"stdin": subprocess.DEVNULL} if input_text is None else {"input": input_text}))
+                                    start_new_session=detach)
         if diagnostic and result.returncode:
             diagnostic(native_failure(result.returncode, result.stderr))
         return result.returncode, result.stdout
@@ -3323,15 +3322,6 @@ def distribution_support(root, *, run=probe):
 
     if root != Path.home() / ".local/share/luchtar" or root != Path(__file__).resolve().parents[1]:
         raise ValueError("Distribution location changed")
-    local = globals().get("_verified_local")
-    if local is not None:
-        # The selector loaded this exact helper from its installed revision.
-        # Each operation still authenticates the live checkout; no snapshot is
-        # retained across user input or a later provider call.
-        head = local.managed_revision(root, clean=True)
-        if not head or head != _verified_revision:
-            raise ValueError("Unverified distribution checkout")
-        return vars(local), head
     prefix = ["git", "-C", str(root)]
     code, value = run(prefix + ["rev-parse", "HEAD"])
     head = value.strip()
@@ -3344,15 +3334,12 @@ def distribution_support(root, *, run=probe):
     code, _ = run(prefix + ["ls-files", "--error-unmatch", "--", "tools/project_local.py"])
     if code or helper.resolve(strict=True) != helper:
         raise ValueError("Unverified distribution helper")
-    local = run_path(str(helper))
-    if local["managed_revision"](root, clean=True) != head:
-        raise ValueError("Distribution checkout changed")
-    return local, head
+    return run_path(str(helper))
 
 
 def installed_revision(root, *, run=probe):
     try:
-        return distribution_support(root, run=run)[1]
+        return distribution_support(root, run=run)["managed_revision"](root, clean=True)
     except (OSError, ValueError):
         return None
 
@@ -3399,7 +3386,10 @@ def bridge_runtime(root, *, run=probe):
         return None
     python, receipt = runtime
     try:
-        local, head = distribution_support(root, run=run)
+        local = distribution_support(root, run=run)
+        head = local["managed_revision"](root, clean=True)
+        if not head:
+            return None
         if receipt["sha"] != head and not local["retained_rollback"](
                 root, receipt, head, Path.home() / ".project-os-bridge"):
             return None
@@ -3408,10 +3398,9 @@ def bridge_runtime(root, *, run=probe):
         return None
 
 
-def bridge_query(python, instance, *args, run=probe, input_text=None):
+def bridge_query(python, instance, *args, run=probe):
     rc, output = run([str(python), "-I", "-B", "-m", "project_os_bridge.admin",
-                      "--root", str(instance), *args], timeout=5 if "--monitor-page" in args else 60,
-                     **({} if input_text is None else {"input_text": input_text}))
+                      "--root", str(instance), *args], timeout=5 if "--snapshot" in args else 60)
     if rc:
         return None
     try:

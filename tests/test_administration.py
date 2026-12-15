@@ -1125,62 +1125,6 @@ printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
         self.assertFalse(setup.valid_git_email("invalid"))
 
 class ProductMenu(unittest.TestCase):
-    def test_selector_loads_one_revision_for_group_and_rechecks_refs(self):
-        sha = "a" * 40
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder).resolve()
-            sources = {
-                "tools/provider_setup.py": "loaded = True\n",
-                "tools/administration_tui.py": "loaded = True\n",
-                "local-bridge/src/project_os_bridge/distribution.py": "loaded = True\n",
-                "local-bridge/src/project_os_bridge/maintenance_guard.py": "loaded = True\n",
-            }
-            for relative, source in sources.items():
-                path = root / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(source)
-            with (patch.object(selector, "ROOT", root),
-                  patch.object(local, "distribution_expected", return_value=True),
-                  patch.object(local, "managed_revision", return_value=sha) as managed,
-                  patch.object(local, "git_document", side_effect=lambda _r, _sha, relative, **kw:
-                               sources[relative]) as document):
-                admin, provider, guard = selector.load_tools(
-                    "administration_tui", "provider_setup", "maintenance_guard", require_managed=True)
-                self.assertTrue(admin.loaded and provider.loaded and provider.policy.loaded and guard.loaded)
-                self.assertIs(provider._verified_local, local)
-                self.assertEqual(provider._verified_revision, sha)
-                self.assertEqual(managed.call_count, 2)
-                self.assertEqual(managed.call_args_list[0].args, (root,))
-                self.assertEqual(managed.call_args_list[0].kwargs, {"clean": True})
-                managed.assert_called_with(root)
-                self.assertEqual(document.call_count, 4)
-                for changed in ("b" * 40, None):
-                    managed.side_effect = [sha, changed]
-                    with self.assertRaisesRegex(ValueError, "revisión instalada cambió"):
-                        selector.load_tools("provider_setup", require_managed=True)
-                managed.side_effect = None
-                (root / "tools/provider_setup.py").write_text("raise AssertionError('unverified source')\n")
-                with self.assertRaisesRegex(ValueError, "fuente operativa"):
-                    selector.load_tools("provider_setup", require_managed=True)
-
-    def test_provider_reuses_verified_helper_but_rechecks_each_operation(self):
-        home = ROOT.parent
-        root = home / ".local/share/luchtar"
-        sha = "a" * 40
-        with (patch.object(Path, "home", return_value=home),
-              patch.object(setup, "__file__", str(root / "tools/provider_setup.py")),
-              patch.object(Path, "resolve", autospec=True, side_effect=lambda path, **kw: path),
-              patch.object(setup, "_verified_local", local, create=True),
-              patch.object(setup, "_verified_revision", sha, create=True),
-              patch.object(local, "managed_revision", side_effect=[sha, "b" * 40, None]) as managed,
-              patch("runpy.run_path", side_effect=AssertionError("Already verified helper"))):
-            run = Mock(side_effect=AssertionError("Duplicate checkout probe"))
-            self.assertEqual(setup.installed_revision(root, run=run), sha)
-            self.assertIsNone(setup.installed_revision(root, run=run))
-            self.assertIsNone(setup.installed_revision(root, run=run))
-            self.assertEqual(managed.call_count, 3)
-            run.assert_not_called()
-
     def test_distribution_support_checks_head_ref_and_integration_before_loading(self):
         home = ROOT.parent
         root = home / ".local/share/luchtar"
@@ -1451,9 +1395,7 @@ class ProductionAdministration(unittest.TestCase):
         admin.project_entries = Mock(return_value=[])
         job = {"job_id": "a" * 32, "type": "terminal", "state": "QUEUED", "label": "Fixture", "cwd_overlap": True,
                "cwd": "/synthetic/folder", "created_at": "2026-12-08T00:00:00+00:00", "started_at": None}
-        page = {"jobs": [job], "slots": 7, "running": 0, "unconfirmed": 1,
-                "states": {"terminal": ["QUEUED"], "maintenance": []},
-                "counts": {"terminal": {"QUEUED": 1}, "maintenance": {}}, "page": 0, "total": 1}
+        page = {"jobs": [job], "slots": 7, "running": 0, "unconfirmed": 1, "states": {"terminal": ["QUEUED"], "maintenance": []}}
         providers.bridge_query.side_effect = [page, job]
         selections = iter([(job["type"], job["job_id"]), "details", "back", "back"])
 
@@ -1470,8 +1412,7 @@ class ProductionAdministration(unittest.TestCase):
         ui.menu = Mock(side_effect=choose)
         admin.monitor()
         calls = providers.bridge_query.call_args_list
-        self.assertEqual(calls[0].args[2:], ("jobs", "--monitor-page"))
-        self.assertEqual(json.loads(calls[0].kwargs["input_text"])["page"], 0)
+        self.assertEqual(calls[0].args[2:], ("jobs", "--snapshot"))
         self.assertEqual(calls[1].args[2:], ("jobs", "--job", job["job_id"]))
 
 
@@ -1480,30 +1421,15 @@ class ProductionAdministration(unittest.TestCase):
         providers = Mock()
         admin = tui.Administration(selector, providers, ui=ui)
         admin.instance = ROOT
-        admin.project_entries = Mock(return_value=[{"path": "/synthetic", "name": "Anterior"}])
+        admin.project_entries = Mock(return_value=[])
         admin.job_detail = Mock()
 
         jobs = [dict(job_id=str(n), type="terminal", state="SUCCEEDED", label=f"Fixture {n}",
-                     cwd="/synthetic/folder", created_at=f"2026-12-08T00:00:{n:02}+00:00", started_at=None)
+                     cwd=None, created_at=f"2026-12-08T00:00:{n:02}+00:00", started_at=None)
                 for n in range(12, 0, -1)]
         snapshot = dict(jobs=jobs[1:], slots=7, running=0, unconfirmed=0,
                         states=dict(terminal=["SUCCEEDED", "FAILED"], maintenance=[]))
-        def query_page(_python, _instance, *args, input_text):
-            self.assertEqual(args, ("jobs", "--monitor-page"))
-            request = json.loads(input_text)
-            matched = [job for job in snapshot["jobs"] if request["state"] is None or job["state"] == request["state"]]
-            page = request["page"]
-            if request["focus"]:
-                for position, job in enumerate(matched):
-                    if [job["type"], job["job_id"]] == request["focus"]:
-                        page = position // 10
-                        break
-            page = min(page, max(0, (len(matched) - 1) // 10))
-            return {**snapshot, "jobs": matched[page*10:page*10+10], "page": page, "total": len(matched),
-                    "counts": {"terminal": {"SUCCEEDED": sum(j["state"] == "SUCCEEDED" for j in snapshot["jobs"])},
-                               "maintenance": {}}}
-        providers.bridge_query.side_effect = query_page
-        providers.bridge_observer.return_value = None
+        providers.bridge_query.return_value = snapshot
         selected = ("terminal", "2")
 
         def ids(options):
@@ -1524,21 +1450,17 @@ class ProductionAdministration(unittest.TestCase):
             _, options = asyncio.run(live(lambda: selected))
             self.assertEqual(ids(options), ["1"])
             self.assertEqual(options[0][0], "refresh")
-            admin.project_entries.return_value = [{"path": "/synthetic", "name": "Nuevo"}]
-            providers.bridge_query.side_effect = lambda *_, **__: None
+            providers.bridge_query.return_value = None
             summary, options = asyncio.run(live(lambda: "refresh"))
             self.assertIn("Datos de Jobs desactualizados", summary[0])
             self.assertEqual(ids(options), ["1"])
-            self.assertIn("Anterior", dict(options)[("terminal", "1")])
-            providers.bridge_query.side_effect = query_page
-            summary, options = asyncio.run(live(lambda: "refresh"))
+            providers.bridge_query.return_value = snapshot
+            summary, _ = asyncio.run(live(lambda: "refresh"))
             self.assertNotIn("desactualizados", " ".join(summary))
-            self.assertIn("Nuevo", dict(options)[("terminal", "1")])
             return "back"
 
         def scenario():
             def open_state(options, kw):
-                self.assertIsNone(kw["live_interval"])
                 asyncio.run(kw["live"](lambda: "state"))
                 return "state"
 
@@ -1556,7 +1478,6 @@ class ProductionAdministration(unittest.TestCase):
                 return "prev"
 
             def following(options, kw):
-                _, options = asyncio.run(kw["live"](lambda: "prev"))
                 self.assertEqual(ids(options), [str(n) for n in range(12, 2, -1)])
                 return "next"
 
@@ -1569,42 +1490,6 @@ class ProductionAdministration(unittest.TestCase):
         admin.monitor()
         admin.job_detail.assert_called_once()
         self.assertEqual(admin.job_detail.call_args.args, ("2",))
-
-    def test_job_monitor_activity_uses_bounded_query(self):
-        ui = RecordingUI()
-        providers = Mock()
-        admin = tui.Administration(selector, providers, ui=ui)
-        admin.instance = ROOT
-        admin.project_entries = Mock(return_value=[])
-        page = dict(jobs=[], total=0, page=0, slots=7, running=0, unconfirmed=0,
-                    counts=dict(terminal={}, maintenance={}),
-                    states=dict(terminal=["QUEUED"], maintenance=["ACCEPTED"]))
-        providers.bridge_query.return_value = page
-        choices = iter(["activity", "back"])
-        def choose(title, options, **kwargs):
-            choice = next(choices)
-            self.assertEqual(kwargs["live_interval"], None if choice == "activity" else 2)
-            descriptions, _ = asyncio.run(kwargs["live"](lambda: None))
-            self.assertIn("Mantenimiento " + ("global" if choice == "activity" else "activo"),
-                          " ".join(descriptions))
-            return choice
-        ui.menu = Mock(side_effect=choose)
-        admin.monitor()
-        requests = [json.loads(call.kwargs["input_text"]) for call in providers.bridge_query.call_args_list]
-        self.assertEqual([request["activity"] for request in requests], [False, True])
-        providers.bridge_local.assert_not_called()
-
-    def test_job_monitor_request_uses_private_stdin(self):
-        payload = json.dumps({"projects": ["/synthetic/private-project"]})
-        run = Mock(return_value=(0, "{}"))
-        self.assertEqual(setup.bridge_query(Path("/python"), Path("/instance"),
-                         "jobs", "--monitor-page", run=run, input_text=payload), {})
-        args, kwargs = run.call_args
-        self.assertEqual(args[0][-2:], ["jobs", "--monitor-page"])
-        self.assertNotIn(payload, args[0])
-        self.assertEqual(kwargs["input_text"], payload)
-        result = setup.probe(["/usr/bin/cat"], input_text=payload)
-        self.assertEqual(result, (0, payload))
 
 
 class CleanInstallRegressions(unittest.TestCase):
@@ -1828,23 +1713,17 @@ class ContextualBridgeMenu(unittest.TestCase):
             guard = bridge / ".venv-install.guard"
             guard.mkdir(mode=0o700)
             (guard / "active.json").touch(mode=0o600)
-            sha = "a" * 40
+            sha, wheel = "a" * 40, "b" * 64
             with (patch.object(admin, "status", return_value={}),
                   patch.object(admin, "python", return_value=None),
-                  patch.object(ui, "confirm", return_value=False) as consent,
+                  patch.object(ui, "confirm", return_value=True) as consent,
                   patch.object(admin.local, "managed_revision", return_value=sha),
-                  patch.object(admin.local, "approved_bootstrap") as evidence,
+                  patch.object(admin.local, "approved_bootstrap", return_value=wheel),
                   patch.object(setup, "installed_revision", return_value=sha),
                   patch.object(setup, "execute", return_value=1) as execute):
-                admin.prepare_bridge()
-                execute.assert_not_called()
-                evidence.assert_not_called()
-                consent.reset_mock()
-                consent.return_value = True
                 admin.bridge()
             consent.assert_called_once_with("Reintentar alta del runtime", ["Revisión " + sha])
-            evidence.assert_not_called()
-            execute.assert_called_once_with(["/bin/bash", str(bridge / "scripts/install.sh"), sha])
+            execute.assert_called_once_with(["/bin/bash", str(bridge / "scripts/install.sh"), sha, wheel])
 
     def start(self, admin, status, *, console="1", resume="home"):
         with (patch.dict(os.environ, {"LUCHTAR_CONSOLE": console, "LUCHTAR_RETURN": resume}),
@@ -1870,7 +1749,7 @@ class ContextualBridgeMenu(unittest.TestCase):
             for remaining in ("a" * 40, None, "b" * 40):
                 admin, ui = self.admin(["exit"])
                 with (patch.object(tui.os.path, "lexists", return_value=False),
-                      patch.object(admin.local, "managed_revision", return_value=remaining),
+                      patch.object(admin.local, "managed_revision", side_effect=["a" * 40, remaining]),
                       patch.object(setup, "installed_revision", return_value="a" * 40),
                       patch.object(admin.local, "distribution_gate", side_effect=error) as install):
                     self.start(admin, {})

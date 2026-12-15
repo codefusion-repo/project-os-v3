@@ -88,8 +88,7 @@ def bootstrap():
         data = entry.read_bytes()
         administrative, marker, binding = data.rpartition(b"\n# Luchtar SHA256 ")
         if (not marker or hashlib.sha256(administrative + b"\n").hexdigest() != expected_digest
-                or binding != sha.encode("ascii") + b":" + hashlib.sha256(
-                    b"projectos\0" + sha.encode("ascii") + b"\0" + administrative).hexdigest().encode() + b"\n"):
+                or binding != hashlib.sha256(b"projectos\0" + administrative).hexdigest().encode() + b"\n"):
             raise SystemExit("La entrada administrativa cambió. Repite desde Windows.")
         scope = {"__name__": "wsl_continuation", "__file__": str(entry)}
         exec(compile(administrative, str(entry), "exec"), scope)
@@ -124,8 +123,8 @@ def bootstrap():
             scope["provision"](source, sha, None, sys.argv[2:6] + sys.argv[7:], ci_run=ci_run)
             return
         runpy.run_path(str(admin))["provision"](source, sha, gate["atomic_file"], sys.argv[2:6] + sys.argv[7:],
-                                               verify_previous=lambda previous, hint:
-                                                   gate["previous_administrative_source"](previous, sha, official, hint=hint),
+                                               verify_previous=lambda previous:
+                                                   gate["previous_administrative_source"](previous, sha, official),
                                                ci_run=ci_run)
 
 try:

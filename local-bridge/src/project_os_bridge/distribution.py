@@ -93,14 +93,28 @@ def administrative_source(code, policy):
             + base64.b64encode(policy) + b"\")\n" + rest)
 
 
-def previous_administrative_source(previous, current, official, *, api=None, hint=None):
-    if not hint or not SHA.fullmatch(hint) or hint == current:
-        return False
-    try:
-        successful_run(hint, api=api)
-        return previous == administrative_source(official("tools/wsl.py", hint), official(POLICY, hint))
-    except (ProjectError, urllib.error.HTTPError):
-        return False
+def previous_administrative_source(previous, current, official, *, api=None):
+    """Recognize prior official bytes for replacement, never for execution."""
+    api = api or canonical_json
+    page = 1
+    while True:
+        runs = api(f"actions/workflows/{WORKFLOW_ID}/runs?event=push&branch=main"
+                   f"&status=success&per_page=100&page={page}")["workflow_runs"]
+        for run in runs:
+            revision = run["head_sha"]
+            if (revision == current or not SHA.fullmatch(revision)
+                    or not integrated_run(run, revision)
+                    or run["status"] != "completed" or run["conclusion"] != "success"):
+                continue
+            code, policy = official("tools/wsl.py", revision), official(POLICY, revision)
+            first, rest = code.split(b"\n", 1)
+            legacy = first + b"\nPOLICY = " + repr(policy).encode() + b"\n" + rest
+            if previous in (administrative_source(code, policy), legacy):
+                return True
+        if len(runs) < 100:
+            return False
+        page += 1
+
 
 @contextmanager
 def public_check(_step):
@@ -128,20 +142,6 @@ def successful_run(sha, *, api=None, step=public_check, expected=None):
                 or expected is not None and run_id != expected):
             raise ProjectError("CI integrado pendiente, fallido o distinto del autorizado.")
         return run
-
-
-def wheel_receipt(sha, run_id, attempt, *, api, expected=None):
-    artifacts = complete(api(f"actions/runs/{run_id}/artifacts?per_page=100"), "artifacts")
-    prefix = f"maintenance-wheel-{attempt}-"
-    artifact, = [item for item in artifacts if item["name"].startswith(prefix)]
-    identity = artifact["workflow_run"]
-    wheel = artifact["name"][len(prefix):]
-    if (artifact["expired"] is not False or not DIGEST.fullmatch(wheel)
-            or identity["id"] != run_id or identity["repository_id"] != REPO_ID
-            or identity["head_repository_id"] != REPO_ID or identity["head_branch"] != "main"
-            or identity["head_sha"] != sha or expected is not None and wheel != expected):
-        raise ProjectError("Receipt de wheel inválido, vencido o distinto del autorizado.")
-    return wheel
 
 
 def evidence(sha, *, api=None, step=public_check, expected=None):
@@ -172,24 +172,23 @@ def evidence(sha, *, api=None, step=public_check, expected=None):
         if not required <= passed:
             raise ProjectError("Fallaron los checks requeridos del SHA integrado.")
     with step("wheel_evidence"):
-        wheel = wheel_receipt(sha, run_id, attempt, api=api, expected=expected[1] if expected else None)
+        artifacts = complete(api(f"actions/runs/{run_id}/artifacts?per_page=100"), "artifacts")
+        prefix = f"maintenance-wheel-{attempt}-"
+        artifact, = [item for item in artifacts if item["name"].startswith(prefix)]
+        identity = artifact["workflow_run"]
+        wheel = artifact["name"][len(prefix):]
+        if (artifact["expired"] is not False or not DIGEST.fullmatch(wheel)
+                or identity["id"] != run_id or identity["repository_id"] != REPO_ID
+                or identity["head_repository_id"] != REPO_ID or identity["head_branch"] != "main"
+                or identity["head_sha"] != sha or expected is not None and wheel != expected[1]):
+            raise ProjectError("Receipt de wheel inválido, vencido o distinto del autorizado.")
     with step("github_main"):
         if canonical_main(api=api) != sha:
             raise ProjectError("main cambió durante la verificación.")
     return run_id, wheel
 
 
-def approved_bootstrap(revision, *, api=None, initial=False):
-    if initial:
-        # The exact successful workflow already ran the required jobs.
-        # First installation needs its wheel, not a second audit of CI policy.
-        api = api or canonical_json
-        run = successful_run(revision, api=api)
-        with public_check("wheel_evidence"):
-            wheel = wheel_receipt(revision, run["id"], run["run_attempt"], api=api)
-        if canonical_main(api=api) != revision:
-            raise ProjectError("main cambió durante la verificación.")
-        return wheel
+def approved_bootstrap(revision, *, api=None):
     if canonical_main(api=api) != revision:
         raise ProjectError("main cambió respecto de la revisión seleccionada.")
     return evidence(revision, api=api)[1]

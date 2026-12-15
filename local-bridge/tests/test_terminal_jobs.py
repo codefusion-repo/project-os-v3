@@ -47,64 +47,6 @@ class TerminalJobs(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, "Job did not reach the expected condition")
             time.sleep(0.02)
 
-    def test_monitor_page_filters_orders_and_follows_focus_without_full_rows(self):
-        from project_os_bridge.admin import monitor_page
-        nested = self.cwd / "nested"
-        nested.mkdir()
-        other = self.root / "workspace_other"
-        other.mkdir()
-        # Seed many terminal records without starting processes.
-        ids = []
-        for n in range(35):
-            cwd = nested if n == 33 else other if n == 34 else self.cwd
-            ident = self.jobs.submit(self.actor, "true", str(cwd), f"page-{n}")["job_id"]
-            self.jobs.cancel(self.actor, ident)
-            ids.append(ident)
-        foreign = self.jobs.submit("foreign", "true", str(self.cwd), "other")["job_id"]
-        active = self.submit("true", "active")
-        with self.jobs.transaction() as conn:
-            # Deterministic timestamps, including a tie with maintenance.
-            conn.execute("UPDATE jobs SET created_at='2026-01-01T00:00:00.000000+00:00'")
-        maintenance = Maintenance(self.root, self.cwd)
-        record = {"job_id": "a" * 64, "state": "BLOCKED", "label": "update",
-                  "created_at": "2026-01-01T00:00:00.000000+00:00"}
-        request = dict(page=0, state=None, kind=None, project=None, projects=[str(self.cwd), str(nested)],
-                       activity=False, focus=None)
-        with self.jobs.transaction(write=False) as conn:
-            page = Jobs.monitor_page(conn, self.actor, [record], **request)
-            self.assertEqual(page["total"], 37)
-            self.assertEqual(page["counts"]["terminal"], {"CANCELLED": 35, "QUEUED": 1})
-            self.assertEqual(page["counts"]["maintenance"], {"BLOCKED": 1})
-            ordered = sorted(ids + [active], reverse=True)
-            self.assertEqual([row["job_id"] for row in page["jobs"]], ordered[:10])
-            self.assertNotIn(foreign, ordered)
-            last = Jobs.monitor_page(conn, self.actor, [record], **{**request, "focus": ["maintenance", record["job_id"]]})
-            self.assertEqual(last["page"], 3)
-            self.assertEqual([row["job_id"] for row in last["jobs"]], ordered[30:] + [record["job_id"]])
-            parent = Jobs.monitor_page(conn, self.actor, [record], **{**request, "project": str(self.cwd)})
-            self.assertEqual(parent["total"], 34)
-            child = Jobs.monitor_page(conn, self.actor, [record], **{**request, "project": str(nested)})
-            self.assertEqual([row["job_id"] for row in child["jobs"]], [ids[33]])
-            global_page = Jobs.monitor_page(conn, self.actor, [record], **{**request, "project": ""})
-            self.assertEqual([row["job_id"] for row in global_page["jobs"]], [ids[34], record["job_id"]])
-            live = Jobs.monitor_page(conn, self.actor, [record], **{**request, "activity": True})
-            self.assertEqual([row["job_id"] for row in live["jobs"]], [active])
-            empty = Jobs.monitor_page(conn, self.actor, [record], **{**request, "state": "FAILED", "page": 7})
-            self.assertEqual((empty["total"], empty["page"], empty["jobs"]), (0, 0, []))
-        # Activity must not enumerate archives, even if the jobs DB is absent.
-        from contextlib import nullcontext
-        active_record = {"request": {"id": record["job_id"], "action": "update"},
-                         "state": "RUNNING", "updated_at": record["created_at"]}
-        with patch.object(maintenance, "locked", return_value=nullcontext()), \
-                patch.object(maintenance, "current", return_value=active_record), \
-                patch("project_os_bridge.admin.maintenance_records", side_effect=AssertionError("history read")):
-            missing = self.root / "absent"
-            page = monitor_page(missing, self.actor, maintenance, {**request, "activity": True})
-            self.assertEqual(page["total"], 1)
-            self.assertEqual(page["jobs"][0]["job_id"], record["job_id"])
-            self.assertEqual(page["counts"]["maintenance"], {"RUNNING": 1})
-            self.assertFalse(missing.exists())
-
     def test_parallel_capacity_idempotency_and_isolated_results(self):
         folders = [self.root / f"project-{i}" for i in range(8)]
         for folder in folders[2:]:
@@ -178,11 +120,9 @@ class TerminalJobs(unittest.TestCase):
                 self.assertEqual(self.status(clone_id)["state"], "SUCCEEDED")
                 self.assertEqual(self.status(first["job_id"])["state"], "RUNNING")
                 child = self.jobs.submit(self.actor, "true", str(target / "child"), "child")["job_id"]
-                with self.jobs.transaction(write=False) as conn:
-                    page = Jobs.monitor_page(conn, self.actor, [], page=0, state=None, kind=None,
-                                             project=None, projects=[], activity=True, focus=None)
-                self.assertEqual((page["running"], page["unconfirmed"]), (1, 0))
-                waiting = {row["job_id"] for row in page["jobs"] if row.get("cwd_overlap")}
+                rows, running, unconfirmed = self.jobs.monitor(self.actor)
+                self.assertEqual((running, unconfirmed), (1, 0))
+                waiting = {row["job_id"] for row in rows if row.get("cwd_overlap")}
                 self.assertEqual(waiting, {same, parent, child})
                 for ident in waiting:
                     self.assertEqual(self.status(ident)["state"], "QUEUED")

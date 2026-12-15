@@ -86,7 +86,7 @@ class UpgradeTests(unittest.TestCase):
                                                             "managed_revision": binding}),
               patch.object(upgrade, "git", side_effect=lambda _kit, op, *_args: ref if op == "ls-remote" else "")):
             with self.assertRaisesRegex(ValueError, "Expected CI wheel"):
-                upgrade.approved_direct_install(kit, self.sha, None, initial=False)
+                upgrade.approved_direct_install(kit, self.sha, None, initial=True)
             with self.assertRaisesRegex(PermissionError, "Managed installation required"):
                 upgrade.approved_direct_install(self.home / "ordinary-clone", self.sha, self.wheel, initial=True)
             reviewed.assert_not_called()
@@ -96,10 +96,7 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Main moved"):
                 upgrade.approved_direct_install(kit, self.sha, self.wheel, initial=True)
             ref = f"{self.sha}\trefs/heads/main"
-            reviewed.reset_mock()
-            self.assertEqual(upgrade.approved_direct_install(kit, self.sha, None, initial=True), self.wheel)
-            reviewed.assert_called_once_with(self.sha, initial=True)
-            self.assertEqual(upgrade.approved_direct_install(kit, self.sha, self.wheel, initial=True), self.wheel)
+            upgrade.approved_direct_install(kit, self.sha, self.wheel, initial=True)
             binding.return_value = self.old_sha
             with self.assertRaisesRegex(PermissionError, "receipt mismatch"):
                 upgrade.approved_direct_install(kit, self.sha, self.wheel, initial=True)
@@ -116,18 +113,15 @@ class UpgradeTests(unittest.TestCase):
             self.make_venv(self.venv, "completed")
             self.write_receipt(self.venv, sha, wheel)
 
-        def install(digest=None):
-            args = ["upgrade.py", "install", self.sha]
-            if digest is not None:
-                args += ["--expected-wheel", digest]
-            with patch.object(upgrade.sys, "argv", args):
+        def install(digest):
+            with patch.object(upgrade.sys, "argv", ["upgrade.py", "install", self.sha,
+                                                   "--expected-wheel", digest]):
                 upgrade.main()
 
         with (patch.object(upgrade, "__file__", str(self.bridge / "scripts/upgrade.py")),
               patch.object(upgrade.sys, "prefix", sys.base_prefix),
               patch.object(upgrade, "verify_checkout"),
-              patch.object(upgrade, "approved_direct_install", side_effect=lambda kit, sha, wheel, initial:
-                           self.wheel if wheel is None else wheel) as approved,
+              patch.object(upgrade, "approved_direct_install") as approved,
               patch.object(upgrade, "build_runner", return_value=build)):
             for partial in (False, True):
                 with self.subTest(partial=partial):
@@ -148,8 +142,8 @@ class UpgradeTests(unittest.TestCase):
                         install("a" * 64)
                     self.assertEqual(self.active.read_bytes(), before)
                     self.assertEqual(self.venv.exists(), partial)
-                    install()
-                    approved.assert_called_with(self.kit, self.sha, None, initial=True)
+                    install(self.wheel)
+                    approved.assert_called_with(self.kit, self.sha, self.wheel, initial=True)
                     self.assertFalse(self.active.exists())
                     self.assertEqual(upgrade.identity(self.venv)["receipt"],
                                      {"sha": self.sha, "wheel_sha256": self.wheel})
