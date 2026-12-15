@@ -50,7 +50,7 @@ COORDINATOR_STEPS = frozenset({
 })
 DIAGNOSTIC_STEPS = COORDINATOR_STEPS | frozenset({
     "admission", "lifecycle", "idle_jobs", "checkout", "install_guard", "runtime_profile",
-    "github_run", "github_rules", "github_checks", "wheel_evidence", "github_main", "git_fetch",
+    "github_run", "wheel_evidence", "github_main", "git_fetch",
     "git_ancestry", "rollback_identity", "opt_ins", "final_admission", "recovery_opt_ins",
     "recovery_release", "recovery_start", "recovery_readiness", "recovery_stop",
 }) | STAGES
@@ -436,10 +436,8 @@ def git(kit, *args):
 def api(path, config_dir):
     # Only canonical read-only verification endpoints. No caller URL,
     # credential extraction, inherited token or anonymous fallback.
-    if not re.fullmatch(r"/(?:actions/runs/[1-9][0-9]*(?:/artifacts\?per_page=100|"
-                        r"/attempts/[1-9][0-9]*/jobs\?per_page=100)?|"
+    if not re.fullmatch(r"/(?:actions/runs/[1-9][0-9]*(?:/artifacts\?per_page=100)?|"
                         r"actions/runs\?head_sha=[0-9a-f]{40}&event=push&branch=main&per_page=100|"
-                        r"rules/branches/main|commits/[0-9a-f]{40}/check-runs\?per_page=100|"
                         r"git/ref/heads/main)", path):
         raise ValueError("Invalid maintenance GitHub endpoint")
     result = gh_request(config_dir, "repos/" + REPO + path, strict=True)

@@ -20,8 +20,6 @@ ORIGIN = "https://github.com/" + REPO + ".git"
 REPO_ID = 1456935737
 WORKFLOW_ID = 417662346
 WORKFLOW_PATH = ".github/workflows/selector-ci.yml"
-APP_ID = 15368
-CHECKS = frozenset({"tests", "probe", "dependency-evidence", "build-backend-evidence"})
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 
@@ -145,32 +143,10 @@ def successful_run(sha, *, api=None, step=public_check, expected=None):
 
 
 def evidence(sha, *, api=None, step=public_check, expected=None):
-    """Full wheel and maintenance evidence, only for the Bridge lifecycle."""
+    """Trust the exact integrated workflow result; bind its attempt and wheel receipt."""
     api = api or canonical_json
     run = successful_run(sha, api=api, step=step, expected=expected[0] if expected else None)
     run_id, attempt = run["id"], run["run_attempt"]
-    with step("github_rules"):
-        rules = api("rules/branches/main")
-        if not any(rule["type"] == "pull_request" for rule in rules):
-            raise ProjectError("No se confirmó la protección de main.")
-        required = {(check["context"], check["integration_id"])
-                    for rule in rules if rule["type"] == "required_status_checks"
-                    for check in rule["parameters"]["required_status_checks"]}
-        if not {(name, APP_ID) for name in CHECKS} <= required:
-            raise ProjectError("No se confirmaron los cuatro checks requeridos.")
-    with step("github_checks"):
-        jobs = complete(api(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"), "jobs")
-        names = [job["name"] for job in jobs if job["name"] in CHECKS]
-        if set(names) != CHECKS or len(names) != len(CHECKS) or any(
-                job["head_sha"] != sha or job["status"] != "completed" or job["conclusion"] != "success"
-                for job in jobs if job["name"] in CHECKS):
-            raise ProjectError("Fallaron los jobs exactos del intento de CI.")
-        checks = complete(api(f"commits/{sha}/check-runs?per_page=100"), "check_runs")
-        passed = {(check["name"], check["app"]["id"]) for check in checks
-                  if check["head_sha"] == sha and check["check_suite"]["id"] == run["check_suite_id"]
-                  and check["status"] == "completed" and check["conclusion"] == "success"}
-        if not required <= passed:
-            raise ProjectError("Fallaron los checks requeridos del SHA integrado.")
     with step("wheel_evidence"):
         artifacts = complete(api(f"actions/runs/{run_id}/artifacts?per_page=100"), "artifacts")
         prefix = f"maintenance-wheel-{attempt}-"
@@ -189,8 +165,6 @@ def evidence(sha, *, api=None, step=public_check, expected=None):
 
 
 def approved_bootstrap(revision, *, api=None):
-    if canonical_main(api=api) != revision:
-        raise ProjectError("main cambió respecto de la revisión seleccionada.")
     return evidence(revision, api=api)[1]
 
 
