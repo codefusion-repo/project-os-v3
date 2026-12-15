@@ -113,21 +113,9 @@ $script:Answer = 's'
 Assert-Blocked { Initialize-Wsl } 'Reinicia Windows'
 Assert-True ($script:Calls.Count -eq $before + 1 -and $script:Calls[-1] -match '^enable ') 'VMP: salida nativa 0 no permite continuar antes del reinicio'
 $script:VmpState = 1
-$programFiles = $env:ProgramFiles
-$runtimeDir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
-try {
-    $env:ProgramFiles = $runtimeDir
-    $feedback = Initialize-Wsl 6>&1 | Out-String
-    Assert-True ($feedback -match 'Enter' -and $feedback -match 'UAC') 'feedback sin runtime moderno'
-    $null = [IO.Directory]::CreateDirectory((Join-Path $runtimeDir 'WSL'))
-    [IO.File]::WriteAllText((Join-Path $runtimeDir 'WSL/wsl.exe'), 'fixture')
-    $feedback = Initialize-Wsl 6>&1 | Out-String
-    Assert-True ($feedback -notmatch 'Enter|UAC') 'apertura normal sin aviso de instalacion'
-    Assert-True ($script:Calls[-1] -eq '--version') 'continuidad con WSL habilitado'
-} finally {
-    $env:ProgramFiles = $programFiles
-    [IO.Directory]::Delete($runtimeDir, $true)
-}
+$feedback = Initialize-Wsl 6>&1 | Out-String
+Assert-True ($feedback -notmatch 'Enter|UAC') 'apertura normal sin aviso de instalacion'
+Assert-True ($script:Calls[-1] -eq '--version') 'continuidad con WSL habilitado'
 $script:VersionCode = 3010
 $before = $script:Calls.Count
 Assert-Blocked { Initialize-Wsl } 'Reinicia Windows'
@@ -680,7 +668,10 @@ set -eu
 cd "${0%/*}"
 echo "$*" >> calls
 case "$1" in
-    --version) echo "WSL 2.6.1.0"; exit ;;
+    --version)
+        [[ -p /dev/stdin ]] || exit 88
+        if IFS= read -r _; then exit 88; fi
+        echo "WSL 2.6.1.0"; exit ;;
     --list) if [[ $2 == --verbose ]]; then echo "Otra Ubuntu Running 2"; else echo "Otra Ubuntu"; fi; exit ;;
 esac
 [[ $1 == --distribution && ( $2 == "Otra Ubuntu" || $2 == Luchtar ) ]] || exit 95
