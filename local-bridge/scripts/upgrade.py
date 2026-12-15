@@ -1207,8 +1207,6 @@ def main():
                 else:
                     if any((args.expected_wheel, args.previous_sha, args.previous_wheel)):
                         raise ValueError("Restore uses recorded transaction")
-                    if os.path.lexists(args.root / "state/oauth-audit.jsonl"):
-                        raise RuntimeError("Archive OAuth sidecar before restore")
                     venv = kit / "local-bridge/.venv"
                     restore(venv, venv.parent / BACKUP, guard / ACTIVE,
                             args.reviewed_sha, args.bound_python, args.root)

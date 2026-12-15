@@ -906,18 +906,14 @@ class Maintenance:
             diagnostic = transition_evidence(self.store, record, "diagnostic", strict=True)
             if diagnostic is None or not recovery_diagnostic_matches(record, diagnostic):
                 raise RuntimeError("Maintenance outcome unconfirmed")
-            audit_paths = [self.state / "security-audit.jsonl", self.state / "oauth-audit.jsonl"]
-            if rollback:
-                audit_paths.append(self.store / ("oauth-" + ident + ".jsonl"))
-            audit = {path: private_bytes(path, 4 * 1024 * 1024) if os.path.lexists(path) else None
-                     for path in audit_paths}
+            audit = self.state / "security-audit.jsonl"
+            before = private_bytes(audit, 4 * 1024 * 1024) if os.path.lexists(audit) else None
             self.coordinator(head, "recover", "--maintenance-request", ident)
             if not rollback:
                 self.reconcile_restored_distribution(record, head, branch, bound)
             self.verify_local_recovery(record, stopped=True)
-            for path, before in audit.items():
-                if (private_bytes(path, 4 * 1024 * 1024) if os.path.lexists(path) else None) != before:
-                    raise RuntimeError("Audit changed during recovery")
+            if (private_bytes(audit, 4 * 1024 * 1024) if os.path.lexists(audit) else None) != before:
+                raise RuntimeError("Audit changed during recovery")
             recovery = {"state": "LOCAL_READY", "diagnostic": None}
             if not self.write_evidence(record, "recovery", recovery):
                 raise RuntimeError("Recovery evidence unconfirmed")
@@ -1165,29 +1161,6 @@ class Maintenance:
             if FLAGS[0] not in flags or not self.enabled() or self.checkout() != (head, branch):
                 raise PermissionError("Maintenance admission changed")
         return head, branch, flags
-
-    def archive_oauth(self, ident):
-        path = self.state / "oauth-audit.jsonl"
-        if not os.path.lexists(path):
-            return
-        raw = private_bytes(path, 4 * 1024 * 1024)
-        for line in raw.splitlines():
-            entry = json.loads(line, object_pairs_hook=unique)
-            if (set(entry) != {"at", "event", "status", "auth_outcome"}
-                    or entry["event"] != "mcp_http" or type(entry["status"]) is not int
-                    or not 200 <= entry["status"] <= 599
-                    or not isinstance(entry["auth_outcome"], str)
-                    or not re.fullmatch(r"(?:TOKEN_[A-Z_]{1,64}|JWKS_UNAVAILABLE)", entry["auth_outcome"])
-                    or datetime.fromisoformat(entry["at"]).utcoffset() is None):
-                raise ValueError("Invalid OAuth audit")
-        archive = self.store / ("oauth-" + ident + ".jsonl")
-        if os.path.lexists(archive):
-            raise RuntimeError("OAuth archive exists")
-        path.rename(archive)
-        sync_dir(self.state)
-        sync_dir(self.store)
-        if hashlib.sha256(private_bytes(archive, 4 * 1024 * 1024)).digest() != hashlib.sha256(raw).digest():
-            raise RuntimeError("OAuth archive mismatch")
 
     def readiness(self):
         cfg = read_json(self.root / "oauth.json", 16384)
@@ -1453,11 +1426,10 @@ class Maintenance:
                     self.transition(record, "RUNNING", "restoring")
                 # Preserve active audit bytes before invoking the existing restore.
                 primary = self.state / "security-audit.jsonl"
-                before = private_bytes(primary, 4 * 1024 * 1024) if primary.exists() else None
-                self.archive_oauth(ident)
+                before = private_bytes(primary, 4 * 1024 * 1024) if os.path.lexists(primary) else None
                 self.coordinator(head, "restore", *request_arg)
-                if (private_bytes(primary, 4 * 1024 * 1024) if primary.exists() else None) != before:
-                    raise RuntimeError("Primary audit changed during restore")
+                if (private_bytes(primary, 4 * 1024 * 1024) if os.path.lexists(primary) else None) != before:
+                    raise RuntimeError("Audit changed during restore")
             if receipt(self.venv) != {"sha": req["target_sha"], "wheel_sha256": req["wheel_sha256"]}:
                 raise RuntimeError("Installation receipt mismatch")
             self.coordinator(head, "release", *request_arg)

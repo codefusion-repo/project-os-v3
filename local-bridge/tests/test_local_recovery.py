@@ -22,7 +22,7 @@ from project_os_bridge.authenticated import build_http_app
 from project_os_bridge.core import Jobs
 from project_os_bridge.maintenance import Maintenance
 from project_os_bridge.maintenance_guard import AUDIT_ARCHIVE, require_no_local_recovery
-from project_os_bridge.security import AUDIT_NAMES, Audit, MAX_AUDIT_BYTES
+from project_os_bridge.security import AUDIT_NAME, Audit, MAX_AUDIT_BYTES
 from project_os_bridge.workos_auth import AuthOutcome, Verifier
 from test_upgrade import upgrade
 
@@ -374,11 +374,11 @@ class LocalRecoveryTests(unittest.TestCase):
         audit = Audit(self.state)
         audit.record(401, outcome=AuthOutcome.TOKEN_MISSING)
         with audit.path.open("ab") as stream:
-            stream.truncate(MAX_AUDIT_BYTES - audit.auth_path.stat().st_size)
+            stream.truncate(MAX_AUDIT_BYTES)
         history = self.maintenance.store / ("audit-" + "a" * 32)
         history.mkdir(mode=0o700)
         tls.write_new(history / audit.path.name, b"earlier private fixture")
-        files = {p.name: p.read_bytes() for p in (audit.path, audit.auth_path)}
+        files = {AUDIT_NAME: audit.path.read_bytes()}
         verifier = Verifier("https://fixture.authkit.app", "https://api.openai.com/v1/mcp/tunnel_fixture",
                             "user_fixture", self.state)
         metadata = "/.well-known/oauth-protected-resource/mcp"
@@ -391,11 +391,10 @@ class LocalRecoveryTests(unittest.TestCase):
         with recovery.quiescent(self.maintenance), self.assertRaises(PermissionError):
             recovery.archive_audit(self.maintenance)
         audit.path.chmod(0o600)
-        self.assertEqual(audit.auth_path.read_bytes(), files[audit.auth_path.name])
-        self.killed_during("rename", lambda _src, dst: dst.name == audit.auth_path.name,
+        self.assertEqual(audit.path.read_bytes(), files[AUDIT_NAME])
+        self.killed_during("rename", lambda _src, dst: dst.name == AUDIT_NAME,
                            recovery.archive_audit, self.maintenance)
-        self.assertFalse(audit.auth_path.exists())
-        self.assertTrue(audit.path.exists())
+        self.assertFalse(audit.path.exists())
         self.assertTrue(recovery.audit_status(self.maintenance)["archive_pending"])
         with self.assertRaises(RuntimeError):
             require_no_local_recovery(self.root)
@@ -418,7 +417,7 @@ class LocalRecoveryTests(unittest.TestCase):
         store = self.maintenance.store
         store.rmdir()  # The lock will create it without syncing its parent.
         pending = store / AUDIT_ARCHIVE
-        logs = dict(zip(AUDIT_NAMES, (b"fixture primary\n", b"fixture OAuth\n")))
+        logs = {AUDIT_NAME: b"fixture audit\n"}
         for name, raw in logs.items():
             tls.write_new(self.state / name, raw)
         inodes = {name: (self.state / name).stat().st_ino for name in logs}
@@ -529,7 +528,7 @@ class LocalRecoveryTests(unittest.TestCase):
             self.assertEqual(manifest["sha256"][name], hashlib.sha256(raw).hexdigest())
 
     def test_audit_manifest_replace_failure_keeps_original_before_guard_publication(self):
-        live = self.state / AUDIT_NAMES[0]
+        live = self.state / AUDIT_NAME
         seed = b"fixture log\n"
         tls.write_new(live, seed)
         replace = os.replace
@@ -550,29 +549,28 @@ class LocalRecoveryTests(unittest.TestCase):
             result = recovery.archive_audit(self.maintenance)
         self.assertEqual((self.maintenance.store / result["archive"] / live.name).read_bytes(), seed)
 
-    def test_audit_recovers_legacy_guard_and_rejects_missing_or_conflicting_evidence(self):
+    def test_audit_rejects_missing_or_conflicting_evidence(self):
         store = self.maintenance.store
         pending = store / AUDIT_ARCHIVE
         pending.mkdir(mode=0o700)
         ident = "c" * 32
-        primary, supplemental = AUDIT_NAMES
-        logs = {primary: b"primary fixture\n", supplemental: b"supplemental fixture\n"}
+        log = b"fixture audit\n"
         raw_manifest = json.dumps({"id": ident, "sha256": {
-            name: hashlib.sha256(raw).hexdigest() for name, raw in logs.items()}}, indent=2).encode()
+            AUDIT_NAME: hashlib.sha256(log).hexdigest()}}, indent=2).encode()
         tls.write_new(pending / "manifest.json", raw_manifest)
-        tls.write_new(pending / supplemental, logs[supplemental])
         archive = store / ("audit-" + ident)
+        source = self.state / AUDIT_NAME
 
         def reject():
             with recovery.quiescent(self.maintenance), self.assertRaises(OSError):
                 recovery.archive_audit(self.maintenance)
-            self.assertEqual((pending / supplemental).read_bytes(), logs[supplemental])
+            self.assertEqual((pending / "manifest.json").read_bytes(), raw_manifest)
             self.assertTrue(recovery.audit_status(self.maintenance)["archive_pending"])
 
-        reject()  # Missing primary.
-        tls.write_new(self.state / primary, logs[primary])
+        reject()
+        tls.write_new(source, log)
         archive.mkdir(mode=0o700)
-        reject()  # Same ID without a destination manifest.
+        reject()
         target = archive / "manifest.json"
         tls.write_new(target, raw_manifest.replace(b"c" * 32, b"d" * 32))
         reject()
@@ -580,19 +578,18 @@ class LocalRecoveryTests(unittest.TestCase):
         target.chmod(0o644)
         reject()
         target.chmod(0o600)
-        tls.write_new(archive / supplemental, logs[supplemental])
+        tls.write_new(archive / AUDIT_NAME, log)
         reject()  # Duplicate bytes still conflict.
-        (archive / supplemental).unlink()
-        (self.state / primary).write_bytes(b"different fixture\n")
+        (archive / AUDIT_NAME).unlink()
+        source.write_bytes(b"different fixture\n")
         reject()
-        (self.state / primary).write_bytes(logs[primary])
-        self.assertEqual((self.state / primary).read_bytes(), logs[primary])
+        source.write_bytes(log)
         with recovery.quiescent(self.maintenance):
             result = recovery.archive_audit(self.maintenance)
         self.assertEqual(result["archive"], archive.name)
         self.assertEqual(result["remaining_bytes"], MAX_AUDIT_BYTES)
         self.assertEqual((archive / "manifest.json").read_bytes(), raw_manifest)
-        self.assertEqual({name: (archive / name).read_bytes() for name in logs}, logs)
+        self.assertEqual((archive / AUDIT_NAME).read_bytes(), log)
         require_no_local_recovery(self.root)
 
     def test_stop_alone_is_not_quiescence(self):

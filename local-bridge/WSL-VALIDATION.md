@@ -66,7 +66,7 @@ Utiliza el ID original de 64 caracteres hexadecimales. El launcher admite tambi�
 1. Consulta `luchtar bridge-local update-status ID`. Ante resultado incierto usa **Reconciliar solicitud local** o `luchtar bridge-local update-reconcile ID`. Confirma la proyección o completa el archivo de un resultado verificado. `outcome_confirmed: true` con `LOCAL_RECOVERY_REQUIRED` y `archived: false` acredita el diagnóstico y conserva la barrera.
 2. Con mantenimiento libre, ejecuta `luchtar bridge-local stop`. Comprueba con `luchtar bridge-local status` la unidad exacta detenida y el acceso retirado. Espera cola y limpiezas vacías.
 3. Ejecuta `luchtar bridge-local update-recover ID`. Verifica receipts, digests, journal, escritores y bloqueos. En una actualización confirma el predecesor intacto o restaura su respaldo si falló el runtime nuevo. En rollback confirma el destino ya restaurado o conserva el runtime intacto y su respaldo si no empezó la restauración física (transacción `installed` sin journal físico en `quiescing`, `stopped`, `fenced` o `restoring`).
-4. Espera `LOCAL_READY` y `archived: true`. Contrasta el receipt efectivo con el destino solicitado. Comprueba auditoría, registro OAuth y diagnóstico archivado por ID en `service/maintenance`. Si pierdes la respuesta repite con el mismo ID. Código 1 deja pendiente el conflicto. Reconecta explícitamente tras verificar la recuperación.
+4. Espera `LOCAL_READY` y `archived: true`. Contrasta el receipt efectivo con el destino solicitado. Comprueba que la auditoría HTTP/OAuth permanece en `state/security-audit.jsonl` y el diagnóstico está archivado por ID en `service/maintenance`. Si pierdes la respuesta repite con el mismo ID. Código 1 deja pendiente el conflicto. Reconecta explícitamente tras verificar la recuperación.
 
 Un corte entre la publicación del ref integrado y la del instalado puede dejar `integrated-main-v1` adelantado tras recuperar el predecesor. Si HEAD, `installed-v1` y el launcher vuelven a coincidir, comprueba la apertura normal y reintenta la actualización verificada de Bridge cuando proceda. En ese estado `-Reparar` conserva la divergencia y no reconstruye la UI. Si tampoco abre, usa `bridge-local` para consultar el estado y conserva el ID y los respaldos para diagnóstico. No fuerces los refs.
 
@@ -81,7 +81,7 @@ bridge_root="$HOME/.project-os-bridge"
 "$bridge_python" -I -m project_os_bridge.admin --root "$bridge_root" audit-status
 ```
 
-Revisa vigencia de CA y servidor y saldo conjunto de auditoría (4 MiB). Espera Jobs, limpieza y mantenimiento resueltos. Desconecta y verifica la parada de la unidad. Ejecuta solo la acción necesaria con las mismas variables.
+Revisa vigencia de CA y servidor y saldo de auditoría (4 MiB). Espera Jobs, limpieza y mantenimiento resueltos. Desconecta y verifica la parada de la unidad. Ejecuta solo la acción necesaria con las mismas variables.
 
 - `"$bridge_python" -I -m project_os_bridge.admin --root "$bridge_root" renew-tls` valida CA, clave, certificado y handshake antes de publicar. Conserva las identidades.
 - `"$bridge_python" -I -m project_os_bridge.admin --root "$bridge_root" archive-audit` conserva originales y manifiesto SHA-256 privado en `service/maintenance/audit-<id>`.
