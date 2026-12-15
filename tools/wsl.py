@@ -358,8 +358,19 @@ def change_provider(package, version, user, *, upgrade):
 
 
 def base_missing():
-    return tuple(p for p in BASE if command("/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status}", p,
-                                           capture=True, check=False).stdout != "installed")
+    result = command("/usr/bin/dpkg-query", "-W", "-f=${Package}\t${db:Status-Status}\n",
+                     *BASE, capture=True, check=False)
+    # dpkg-query returns 1 for missing packages but still reports existing ones.
+    require(result.returncode in (0, 1), "No se pudieron consultar los paquetes base. Revisa dpkg.")
+    statuses = {package: [] for package in BASE}
+    for row in result.stdout.splitlines():
+        package, separator, status = row.partition("\t")
+        require(separator and package in statuses and status and "\t" not in status,
+                "Estado de paquetes base indeterminado. Revisa dpkg.")
+        statuses[package].append(status)
+    missing = tuple(package for package in BASE if statuses[package] != ["installed"])
+    require(result.returncode == 0 or missing, "Estado de paquetes base indeterminado. Revisa dpkg.")
+    return missing
 
 
 def effective(since, expected, *, quiet=False):
@@ -438,16 +449,15 @@ def as_operator(name, script):
 
 
 def verify_session(name):
+    # The real UI build checks venv creation, pip and the locked import.
+    # Existing installations use their own verified environment and launcher.
     require(as_operator(name, """
 case ":$PATH:" in *:/mnt/[a-z]/*|*:/mnt/[a-z]:*) exit 1;; esac
 test -z "${WSL_INTEROP-}" || exit 1
 if command -v cmd.exe >/dev/null; then exit 1; fi
 /usr/bin/git --version
 test -s /etc/ssl/certs/ca-certificates.crt
-d=$(/usr/bin/mktemp -d)
-trap 'rm -rf -- "$d"' EXIT
-/usr/bin/python3.12 -I -m venv "$d/env"
-"$d/env/bin/python" -I -c 'import sys,pip; assert sys.prefix != sys.base_prefix and sys.version_info[:2] == (3,12)'
+/usr/bin/python3.12 -I -B -c 'import sys,venv,ensurepip; assert sys.version_info[:2] == (3,12)'
 """) == 0, "Revisa HOME, PATH Windows, interop, logind, D-Bus y systemd de usuario, Git y venv.")
 
 

@@ -31,6 +31,46 @@ class Preparation(unittest.TestCase):
         self.command = self.enterContext(patch.object(wsl, "command"))
         self.enterContext(patch.object(wsl.grp, "getgrall", return_value=[]))
 
+    def test_base_packages_use_one_native_query_and_handle_partial_results(self):
+        installed = "ca-certificates\tinstalled\npython3.12-venv\tinstalled\ngit\tinstalled\npython3.12\tinstalled\n"
+        for output, code, expected in (
+                (installed, 0, ()),
+                ("git\tinstalled\npython3.12\tconfig-files\n", 1,
+                 ("python3.12", "python3.12-venv", "ca-certificates")),
+                ("", 1, wsl.BASE),
+                (installed + "git\tinstalled\n", 0, ("git",))):
+            with self.subTest(output=output, code=code):
+                self.command.reset_mock()
+                self.command.return_value = SimpleNamespace(stdout=output, returncode=code)
+                self.assertEqual(wsl.base_missing(), expected)
+                self.command.assert_called_once_with("/usr/bin/dpkg-query", "-W",
+                    "-f=${Package}\t${db:Status-Status}\n", *wsl.BASE, capture=True, check=False)
+        for output, code in ((installed, 2), (installed, 1), ("unknown\tinstalled\n", 0),
+                             ("git installed\n", 0)):
+            with self.subTest(output=output, code=code):
+                self.command.return_value = SimpleNamespace(stdout=output, returncode=code)
+                with self.assertRaisesRegex(SystemExit, "dpkg"):
+                    wsl.base_missing()
+
+    def test_session_checks_host_prerequisites_without_creating_a_second_venv(self):
+        with patch.object(wsl, "as_operator", return_value=0) as run:
+            wsl.verify_session("worker")
+            run.assert_called_once()
+            name, script = run.call_args.args
+            self.assertEqual(name, "worker")
+            self.assertIn("/usr/bin/git --version", script)
+            self.assertIn("test -s /etc/ssl/certs/ca-certificates.crt", script)
+            self.assertIn("WSL_INTEROP", script)
+            self.assertIn("cmd.exe", script)
+            self.assertIn("/usr/bin/python3.12 -I -B -c", script)
+            self.assertIn("import sys,venv,ensurepip", script)
+            self.assertIn("sys.version_info[:2] == (3,12)", script)
+            self.assertNotIn("mktemp", script)
+            self.assertNotIn("-m venv", script)
+            run.return_value = 1
+            with self.assertRaisesRegex(SystemExit, "Git y venv"):
+                wsl.verify_session("worker")
+
     def test_existing_settings_comments_and_second_pass(self):
         original = ("# WSL\n[boot]\nsystemd = false # preserve\ncommand=other\n"
                     "[interop]\nenabled=true\n[network]\nhostname=other\n[user]\ndefault=human")
