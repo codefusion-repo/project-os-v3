@@ -44,7 +44,7 @@ def main():
             or git("rev-parse", "--show-toplevel").rstrip(b"\n") != os.fsencode(kit)
             or git("config", "--local", "--get-all", "remote.origin.url").rstrip(b"\n") != ORIGIN
             or not re.fullmatch(b"[0-9a-f]{40}", bound)
-            or bound not in git("rev-list", "--first-parent", integrated.decode("ascii")).splitlines()):
+            or bound not in git("rev-list", "--first-parent", INTEGRATED_REF).splitlines()):
         raise ValueError()
     revision = bound.decode("ascii")
 

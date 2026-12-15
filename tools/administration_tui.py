@@ -41,7 +41,7 @@ def clean(value):
 
 
 class Terminal:
-    def menu(self, title, options, *, descriptions=(), multiple=False, selected=(), review_scope=False, dismiss=False, focus=None, actions=(), live=None, live_interval=2):
+    def menu(self, title, options, *, descriptions=(), multiple=False, selected=(), review_scope=False, dismiss=False, focus=None, actions=(), live=None):
         options = list(options)
         from textwrap import wrap
         def description_rows(lines):
@@ -119,13 +119,10 @@ class Terminal:
                     first_detail = -len(descriptions)
                     index = max(index, first_detail)
                     app.invalidate()
-                if live_interval is None:
-                    await refresh.wait()
-                else:
-                    try:
-                        await asyncio.wait_for(refresh.wait(), timeout=live_interval)
-                    except asyncio.TimeoutError:
-                        pass
+                try:
+                    await asyncio.wait_for(refresh.wait(), timeout=2)
+                except asyncio.TimeoutError:
+                    pass
 
         if live is not None:
             @keys.add("f5")
@@ -294,12 +291,13 @@ RESEND_VERIFICATION = {
 
 
 class Administration:
-    def __init__(self, selector, providers, *, ui=None, guard=None):
+    def __init__(self, selector, providers, *, ui=None):
         self.local = selector.project_local
         self.root = selector.ROOT
         # Keep the verified predicate for this TUI session, not a mutable path.
-        self.installation_pending = (guard if guard is not None else
-                                     selector.load_tool("maintenance_guard")).installation_pending
+        self.installation_pending = selector.load_tool(
+            "maintenance_guard", relative="local-bridge/src/project_os_bridge/maintenance_guard.py"
+        ).installation_pending
         self.providers = providers
         self.ui = ui or Terminal()
         self.instance = Path.home() / ".project-os-bridge"
@@ -923,14 +921,21 @@ class Administration:
             if os.path.lexists(bridge / ".venv") and not retry:
                 self.ui.show("Local Bridge", ["El entorno existente se conserva. Revisa el receipt y el runbook."])
                 return
-            sha = self.providers.installed_revision(self.root)
+            sha = self.local.managed_revision(self.root)
+            if sha != self.providers.installed_revision(self.root):
+                sha = None
             if not sha:
                 self.ui.show("Local Bridge", ["Se requiere el checkout limpio de main canónico."])
+                return
+            try:
+                wheel = self.local.approved_bootstrap(sha)
+            except (OSError, ValueError, RuntimeError):
+                self.ui.show("Local Bridge", ["Wheel de CI sin confirmar. Comprueba el run integrado, su receipt y digest."])
                 return
             title = "Reintentar alta del runtime" if retry else "Instalar runtime verificado"
             if not self.ui.confirm(title, ["Revisión " + sha]):
                 return
-            if self.providers.execute(["/bin/bash", str(self.root / "local-bridge/scripts/install.sh"), sha]):
+            if self.providers.execute(["/bin/bash", str(self.root / "local-bridge/scripts/install.sh"), sha, wheel]):
                 getattr(self.ui, "command_result", self.ui.show)("Local Bridge", ["Instalación sin confirmar. Consulta la salida y conserva los datos."])
                 return
             python = self.python()
@@ -1042,40 +1047,24 @@ class Administration:
         snapshot = None
         registry = {}
         page_size = 10
-        source_page = False
         types = {"terminal": "Terminal", "maintenance": "Mantenimiento"}
 
         def query(*args):
             return self.providers.bridge_query(python, self.instance, *args)
 
-        def refresh(request, previous_registry, use_source):
+        def refresh():
+            page = query("jobs", "--snapshot")
             try:
                 projects = {Path(entry["path"]).resolve(): entry["name"]
                             for entry in self.project_entries(self.projects_path())}
             except (OSError, TypeError, ValueError, RuntimeError):
                 projects = None
-            paths = previous_registry if projects is None else projects
-            args = ("jobs", "--monitor-page")
-            payload = json.dumps(dict(request, projects=[str(path) for path in paths]), ensure_ascii=False)
-            page = None if use_source else self.providers.bridge_query(
-                python, self.instance, *args, input_text=payload)
-            if page is None and not use_source:
-                # A retained rollback can pair a new UI with an older wheel.
-                # Reuse the verified source loader only for that known boundary;
-                # never fall back to an unbounded snapshot on a read failure.
-                observed = self.providers.bridge_observer(self.root)
-                if isinstance(observed, tuple):
-                    revision = self.providers.installed_revision(self.root)
-                    use_source = bool(revision and observed[1]["sha"] != revision)
-            if use_source:
-                rc, result = self.providers.bridge_local(
-                    self.root, self.instance, *args, python=python, input_text=payload)
-                page = result if rc == 0 else None
-            return page, projects, use_source
+            return page, projects
 
         errors = []
 
-        def render():
+        def render(focused=None):
+            nonlocal page_index
             nav = [("refresh", "Actualizar"), ("state", "Filtrar por estado"),
                    ("type", "Filtrar por tipo"), ("project", "Filtrar por proyecto"),
                    ("activity", "Ver historial" if activity else "Ver actividad"),
@@ -1084,8 +1073,8 @@ class Administration:
                 return errors or ["Consultando ejecuciones…"], nav
 
             jobs = snapshot["jobs"]
-            counts = Counter(snapshot["counts"]["terminal"])
-            maintenance_counts = Counter(snapshot["counts"]["maintenance"])
+            counts = Counter(row["state"] for row in jobs if row["type"] == "terminal")
+            maintenance_counts = Counter(row["state"] for row in jobs if row["type"] == "maintenance")
             slots = snapshot["slots"]
             running, unconfirmed = snapshot["running"], snapshot["unconfirmed"]
             reserved = running + unconfirmed
@@ -1100,23 +1089,42 @@ class Administration:
                 f'Ocupación {reserved}/{slots} · Cola {counts["QUEUED"]} · Slots libres {max(0, slots - reserved)}',
                 f"En ejecución {running} · Limpieza pendiente {unconfirmed}",
                 totals("terminal", "Terminal global", counts),
-                totals("maintenance", "Mantenimiento activo" if activity else "Mantenimiento global", maintenance_counts),
+                totals("maintenance", "Mantenimiento global", maintenance_counts),
                 f'{filters["state"] or "Todos"} · {types.get(filters["type"], "Todos")} · {project_name}',
             ]
-            total = snapshot["total"]
-            summary.insert(1, f'{"Actividad" if activity else "Historial · F5 actualiza"} · {total} resultados filtrados'
-                           f' · Página {page_index + 1} · {len(jobs)} visibles')
-            if not jobs:
+            matched = []
+            for job in jobs:
+                if filters["state"] and job["state"] != filters["state"]:
+                    continue
+                if filters["type"] and job["type"] != filters["type"]:
+                    continue
+                if activity and job["state"] not in {"QUEUED", "RUNNING", "ACCEPTED"}:
+                    continue
+                cwd = Path(job["cwd"]) if job["cwd"] else None
+                association = next((folder for folder in (cwd, *cwd.parents) if folder in registry),
+                                   "") if cwd is not None else ""
+                if project is None or project == association:
+                    matched.append((job, association))
+            # Every page is a slice of the same filtered, ordered snapshot.
+            # Follow the focused Job across page boundaries before drawing it.
+            if isinstance(focused, tuple):
+                for position, (job, _) in enumerate(matched):
+                    if (job["type"], job["job_id"]) == focused:
+                        page_index = position // page_size
+                        break
+            page_index = min(page_index, max(0, (len(matched) - 1) // page_size))
+            start = page_index * page_size
+            visible = matched[start:start + page_size]
+            summary.insert(1, f'{"Actividad" if activity else "Historial"} · {len(matched)} resultados filtrados'
+                           f' · Página {page_index + 1} · {len(visible)} visibles')
+            if not visible:
                 summary.append("Sin ejecuciones para esta vista.")
-            if (page_index + 1) * page_size < total:
+            if start + page_size < len(matched):
                 nav.insert(-1, ("next", "Página siguiente"))
             if page_index:
                 nav.insert(-1, ("prev", "Página anterior"))
             rows = []
-            for job in jobs:
-                cwd = Path(job["cwd"]) if job["cwd"] else None
-                association = next((folder for folder in (cwd, *cwd.parents) if folder in registry),
-                                   "") if cwd is not None else ""
+            for job, association in visible:
                 label = job["label"] or "Ejecución"
                 context = job["cwd"] or "Global"
                 if association:
@@ -1134,39 +1142,28 @@ class Administration:
             return errors + summary, nav[:-1] + rows + nav[-1:]
 
         async def refresh_async(focused_key):
-            nonlocal snapshot, registry, errors, page_index, source_page
-            focused = focused_key()
-            project = filters["project"]
-            request = dict(page=page_index, state=filters["state"], kind=filters["type"],
-                           project=str(project) if project is not None else None,
-                           activity=activity, focus=focused if isinstance(focused, tuple) else None)
-            # Capture the request before dispatch; a cancelled menu cannot mutate
-            # the registry or source selection from its background thread.
-            page, projects, source_page = await asyncio.to_thread(refresh, request, registry, source_page)
+            nonlocal snapshot, registry, errors
+            page, projects = await asyncio.to_thread(refresh)
             errors = []
-            if page is None or not {"states", "counts", "total", "page", "jobs"} <= page.keys():
+            if page is None or "states" not in page:
                 if snapshot is not None:
                     errors.append("× Datos de Jobs desactualizados.")
                 errors.append("× No se pudo leer la base de Jobs o el historial de mantenimiento.")
             else:
                 snapshot = page
-                page_index = page["page"]
-                if projects is not None:
-                    registry = projects
             if projects is None:
                 errors.append("× Registro de proyectos desactualizado. Error de lectura.")
-            return render()
+            else:
+                registry = projects
+            return render(focused_key())
 
         while True:
             descriptions, options = render()
             choice = self.ui.menu("Job Monitor", options, descriptions=descriptions, focus=focus,
-                                  live=refresh_async, live_interval=2 if activity else None)
+                                  live=refresh_async)
             if choice in (None, "back"):
                 return
             focus = choice
-            if choice in ("next", "prev", "activity"):
-                snapshot = None
-                errors = []
             if choice == "next":
                 page_index += 1
             elif choice == "prev":
@@ -1190,8 +1187,6 @@ class Administration:
                 if selected is not None:
                     filters[choice] = None if selected == "all" else selected
                     page_index = 0
-                    snapshot = None
-                    errors = []
             elif isinstance(choice, tuple):
                 kind, ident = choice
                 if kind == "maintenance":
@@ -1298,7 +1293,7 @@ class Administration:
                     return False
                 actions = {
                     "admission": "Comprueba el receipt y el registro local de mantenimiento.",
-                    "github_main": "Comprueba acceso público a main canónico.",
+                    "github_main": "Comprueba acceso a main canónico con la sesión GitHub nativa.",
                     "github_run": "Comprueba el run de CI de la revisión integrada.",
                     "github_checks": "Comprueba los checks requeridos de la revisión integrada.",
                     "github_rules": "Comprueba las reglas y los checks requeridos de main.",
@@ -1320,13 +1315,13 @@ class Administration:
             if self.ui.confirm("Instalar revisión integrada" if observed == "none" else "Autorizar un nuevo intento", [
                     *([f'Solicitud anterior {observed}: {previous["state"]}.'] if observed != "none" else []),
                     *(["Recuperación local anterior confirmada."] if recovered else []),
-                    "Candidato de CI integrado consultado; aún no autorizado.",
+                    "✓ CI integrado verificado por el coordinador",
                     "Actual: " + result["expected_sha"],
                     "Destino: " + result["target_sha"],
                     "Wheel SHA-256: " + result["wheel_sha256"],
                     "CI: " + str(result["ci_run_id"]),
                     "Si hace falta, se reparará el entorno UI instalado.",
-                    "El coordinador requiere la sesión GitHub nativa y acredita CI, receipt y quiescencia antes de cambiar el runtime."]):
+                    "El coordinador verifica CI, receipt y quiescencia antes de cambiar el runtime."]):
                 ident = result["request_id"]
                 try:
                     reply = self.local.distribution_gate("apply_bridge_update", query, result)
@@ -1354,8 +1349,8 @@ class Administration:
         if status.get("unavailable") or os.path.lexists(self.root / "local-bridge/.venv"):
             self.ui.show("Actualización", ["Consulta la recuperación de la instalación existente."])
             return False
-        current = self.providers.installed_revision(self.root)
-        if not current:
+        current = self.local.managed_revision(self.root)
+        if not current or current != self.providers.installed_revision(self.root):
             self.ui.show("Actualización", ["El recibo de la distribución y su checkout no coinciden."])
             return False
         try:

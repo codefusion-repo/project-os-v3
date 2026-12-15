@@ -38,7 +38,7 @@ def check_launcher(kit, launcher, bound, alternate=None, *, missing=False):
             return None
         raise
     if actual != policy.blob(kit, bound, policy.LAUNCHER) and (
-            not alternate or alternate == bound or actual != policy.blob(kit, alternate, policy.LAUNCHER)):
+            not alternate or actual != policy.blob(kit, alternate, policy.LAUNCHER)):
         raise policy.ProjectError("Launcher ajeno o alterado. Se conserva.")
     return actual
 
@@ -46,8 +46,7 @@ def check_launcher(kit, launcher, bound, alternate=None, *, missing=False):
 def publish(kit, target, launcher, bound, *, missing=False):
     # A retry may see the complete candidate launcher before the installed ref.
     actual = check_launcher(kit, launcher, bound, target, missing=missing)
-    # Same revision and verified bytes need no second object lookup.
-    candidate = actual if target == bound and actual is not None else policy.blob(kit, target, policy.LAUNCHER)
+    candidate = policy.blob(kit, target, policy.LAUNCHER)
     if actual != candidate:
         for directory in (launcher.parent.parent, launcher.parent):
             launcher_directory(directory, create=True)

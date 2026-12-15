@@ -338,19 +338,13 @@ other=custom
       $official = $priorSource
       $script:RegistrationRequests = 0
       $script:RawRequests = 0
-      $mainSha = 'b' * 40
-      $script:HistoryQueries = @()
       $run = @{event='push'; head_branch='main'; head_sha=('a' * 40); status='completed'; conclusion='success'
                head_repository=@{full_name='codefusion-repo/project-os-v3'}}
       function Invoke-RestMethod($Uri, $MaximumRedirection) {
           $script:RegistrationRequests++
-          if ($Uri -eq "$script:Repo/git/ref/heads/main") { return @{object=@{sha=$mainSha}} }
+          if ($Uri -eq "$script:Repo/git/ref/heads/main") { return @{object=@{sha=('b' * 40)}} }
           if ($Uri -like "$script:Repo/actions/workflows/*") {
-              $script:HistoryQueries += $Uri
-              Assert-True ($Uri -match 'event=push&branch=main&status=success&per_page=100&page=1(&head_sha=[0-9a-f]{40})?$') 'consulta de pushes integrados'
-              if ($Uri -match '&head_sha=([0-9a-f]{40})$' -and $Matches[1] -cne $run.head_sha) {
-                  return @{workflow_runs=@()}
-              }
+              Assert-True ($Uri.EndsWith("event=push&branch=main&status=success&per_page=100&page=1")) 'consulta de pushes integrados'
               return @{workflow_runs=@($run)}
           }
           throw "REST inesperado: $Uri"
@@ -390,8 +384,6 @@ other=custom
         $choiceFile = Join-Path (Split-Path $target) 'distribution.txt'
         [IO.File]::WriteAllText($choiceFile, 'Otra Ubuntu')
         $registeredPath = $env:PATH
-        $mainSha = 'c' * 40
-        $run.head_sha = 'b' * 40
         [IO.File]::WriteAllText($source, "'updated'")
         Assert-Blocked { Register-Luchtar $source $target $key } 'main oficial'
         $official = [Convert]::ToBase64String([IO.File]::ReadAllBytes($source))
@@ -401,27 +393,11 @@ other=custom
         $run.head_repository.full_name = 'foreign/repo'
         Assert-Blocked { Register-Luchtar $source $target $key } 'archivo existente'
         $run.head_repository.full_name = 'codefusion-repo/project-os-v3'
-        $script:HistoryQueries = @()
-        $script:RawRequests = 0
-        Assert-PreviousLauncher $priorSource $mainSha $run.head_sha
-        Assert-True ($script:HistoryQueries.Count -eq 1 -and
-            $script:HistoryQueries[0].EndsWith("&head_sha=$($run.head_sha)") -and $script:RawRequests -eq 1) 'SHA previo: un REST y un Raw'
-        $script:HistoryQueries = @()
-        Assert-PreviousLauncher $priorSource $mainSha ('a' * 40)
-        Assert-True ($script:HistoryQueries.Count -eq 2 -and
-            !$script:HistoryQueries[1].Contains('head_sha=')) 'SHA desfasado: historial compatible'
-        $script:HistoryQueries = @()
-        Assert-PreviousLauncher $priorSource $mainSha $null
-        Assert-True ($script:HistoryQueries.Count -eq 1 -and
-            !$script:HistoryQueries[0].Contains('head_sha=')) 'registro antiguo sin SHA'
         $script:Answer = 'n'
         Assert-Blocked { Register-Luchtar $source $target $key } 'cancelado'
         Assert-True ([IO.File]::ReadAllText($target) -ceq "'fixture'") 'conservar anterior'
         $script:Answer = 's'
-        $script:HistoryQueries = @()
         Register-Luchtar $source $target $key
-        Assert-True ($script:HistoryQueries.Count -eq 1 -and
-            $script:HistoryQueries[0].EndsWith("&head_sha=$($run.head_sha)")) 'renovacion utiliza SHA del receipt existente'
         Register-Luchtar $source $target $key
         $backup = [IO.Directory]::GetFiles($dir, 'private path.*.bak')
         Assert-True ($backup.Count -eq 1 -and [IO.File]::ReadAllText($backup[0]) -ceq "'fixture'" -and

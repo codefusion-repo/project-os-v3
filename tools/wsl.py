@@ -358,19 +358,8 @@ def change_provider(package, version, user, *, upgrade):
 
 
 def base_missing():
-    result = command("/usr/bin/dpkg-query", "-W", "-f=${Package}\t${db:Status-Status}\n",
-                     *BASE, capture=True, check=False)
-    # dpkg-query returns 1 for missing packages but still reports existing ones.
-    require(result.returncode in (0, 1), "No se pudieron consultar los paquetes base. Revisa dpkg.")
-    statuses = {package: [] for package in BASE}
-    for row in result.stdout.splitlines():
-        package, separator, status = row.partition("\t")
-        require(separator and package in statuses and status and "\t" not in status,
-                "Estado de paquetes base indeterminado. Revisa dpkg.")
-        statuses[package].append(status)
-    missing = tuple(package for package in BASE if statuses[package] != ["installed"])
-    require(result.returncode == 0 or missing, "Estado de paquetes base indeterminado. Revisa dpkg.")
-    return missing
+    return tuple(p for p in BASE if command("/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status}", p,
+                                           capture=True, check=False).stdout != "installed")
 
 
 def effective(since, expected, *, quiet=False):
@@ -449,15 +438,16 @@ def as_operator(name, script):
 
 
 def verify_session(name):
-    # The real UI build checks venv creation, pip and the locked import.
-    # Existing installations use their own verified environment and launcher.
     require(as_operator(name, """
 case ":$PATH:" in *:/mnt/[a-z]/*|*:/mnt/[a-z]:*) exit 1;; esac
 test -z "${WSL_INTEROP-}" || exit 1
 if command -v cmd.exe >/dev/null; then exit 1; fi
 /usr/bin/git --version
 test -s /etc/ssl/certs/ca-certificates.crt
-/usr/bin/python3.12 -I -B -c 'import sys,venv,ensurepip; assert sys.version_info[:2] == (3,12)'
+d=$(/usr/bin/mktemp -d)
+trap 'rm -rf -- "$d"' EXIT
+/usr/bin/python3.12 -I -m venv "$d/env"
+"$d/env/bin/python" -I -c 'import sys,pip; assert sys.prefix != sys.base_prefix and sys.version_info[:2] == (3,12)'
 """) == 0, "Revisa HOME, PATH Windows, interop, logind, D-Bus y systemd de usuario, Git y venv.")
 
 
@@ -563,24 +553,6 @@ exec /usr/bin/python3.12 -ISB -c 'import runpy; runpy.run_path("/usr/local/sbin/
 """) == 0, "Instalación pendiente. Consulta el diagnóstico del instalador y repite la entrada.")
 
 
-def installed_revision_hint(name):
-    # The operator-owned ref is not authority. Never run Git as root against
-    # this checkout; missing Git, refs or a stale ref must allow legacy lookup.
-    user = account(name)
-    try:
-        result = command("/usr/bin/setpriv", "--reuid", str(user.pw_uid), "--regid", str(user.pw_gid),
-                         "--init-groups", "--no-new-privs", "/usr/bin/git",
-                         "--git-dir=" + str(Path(user.pw_dir) / ".local/share/luchtar/.git"),
-                         "rev-parse", "--verify", "refs/project-os/installed-v1",
-                         capture=True, check=False, timeout=5)
-        revision = result.stdout.strip()
-        if result.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", revision):
-            return revision
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    return None
-
-
 def provision(source, sha, atomic_file, expected, *, verify_previous=None, ci_run=None):
     console()
     info = trusted(CONF, missing=True)
@@ -613,9 +585,7 @@ def provision(source, sha, atomic_file, expected, *, verify_previous=None, ci_ru
     packages = base_missing()
     code = (source / "wsl.py").read_bytes()
     entry = installed_source(code, name)
-    prior = entry_bytes(name, renewing=code, verify_previous=(
-        None if verify_previous is None else
-        lambda previous: verify_previous(previous, None if create else installed_revision_hint(name))))
+    prior = entry_bytes(name, renewing=code, verify_previous=verify_previous)
     publish = entry != prior or policy_changed()
     print("Crear" if create else "Reutilizar", f"cuenta operativa sin sudo: {name} (home privado).")
     if new != old:

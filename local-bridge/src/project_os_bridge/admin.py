@@ -1,6 +1,6 @@
 """Administration of the reviewed local installation and its private evidence."""
 import argparse
-from contextlib import closing, ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext
 import json
 import os
 from pathlib import Path
@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 from .artifacts import Artifacts
-from .core import ID, Jobs, SLOT_LIMIT, STATES, date
+from .core import Jobs, SLOT_LIMIT, STATES, date
 from .lifecycle import exclusive_lifecycle, operate, prepared_unit, snapshot, unit_path
 from .maintenance import (DiagnosticFailure, DispatchSlotBusy, FLAG, FLAGS, Maintenance,
                           STATES as MAINTENANCE_STATES, DIGEST, TERMINAL, maintenance_records,
@@ -221,48 +221,6 @@ def monitor_snapshot(state, actor, maintenance):
             "states": {"terminal": STATES, "maintenance": sorted(MAINTENANCE_STATES)}}
 
 
-def monitor_page(state, actor, maintenance, request):
-    if (not isinstance(request, dict)
-            or set(request) != {"page", "state", "kind", "project", "projects", "activity", "focus"}
-            or type(request["page"]) is not int or not 0 <= request["page"] < 2**31
-            or request["state"] not in (None, *STATES, *MAINTENANCE_STATES)
-            or request["kind"] not in (None, "terminal", "maintenance")
-            or type(request["activity"]) is not bool
-            or not isinstance(request["projects"], list)
-            or not all(isinstance(path, str) and Path(path).is_absolute() and "\0" not in path
-                       for path in request["projects"])
-            or request["project"] is not None and not isinstance(request["project"], str)):
-        raise ValueError("INVALID_MONITOR_PAGE")
-    focus = request["focus"]
-    if focus is not None and (not isinstance(focus, list) or len(focus) != 2
-            or not isinstance(focus[1], str)
-            or not ((focus[0] == "terminal" and ID.fullmatch(focus[1]))
-                    or (focus[0] == "maintenance" and DIGEST.fullmatch(focus[1])))):
-        raise ValueError("INVALID_MONITOR_FOCUS")
-    # Activity never enumerates the archived maintenance files. History is
-    # explicitly refreshed by the local UI; its exact totals require that scan.
-    with maintenance.locked(read_only=True):
-        if request["activity"]:
-            active = maintenance.current()
-            records = [active] if active and active["state"] in {"ACCEPTED", "RUNNING"} else []
-        else:
-            records = maintenance_records(maintenance.store)
-        rows = [{"job_id": record["request"]["id"], "label": record["request"]["action"],
-                 "state": record["state"], "created_at": date(record["updated_at"])}
-                for record in records]
-    if os.path.lexists(state / "jobs.sqlite3"):
-        with Jobs(state, read_only=True).transaction(write=False) as conn:
-            result = Jobs.monitor_page(conn, actor, rows, **request)
-    else:
-        # The same query works for maintenance-only installations without
-        # creating a database or changing the on-disk contract.
-        with closing(sqlite3.connect(":memory:")) as conn:
-            conn.row_factory = sqlite3.Row
-            result = Jobs.monitor_page(conn, None, rows, **request)
-    return {**result, "slots": SLOT_LIMIT,
-            "states": {"terminal": STATES, "maintenance": sorted(MAINTENANCE_STATES)}}
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
@@ -300,7 +258,6 @@ def main():
     monitor.add_argument("--job")
     monitor.add_argument("--maintenance")
     monitor.add_argument("--snapshot", action="store_true")
-    monitor.add_argument("--monitor-page", action="store_true", help="Read one filtered local monitor page from JSON on stdin")
     monitor.add_argument("--stream", choices=("stdout", "stderr"))
     monitor.add_argument("--offset", type=int, default=0)
     logs = commands.add_parser("remove-logs")
@@ -419,17 +376,7 @@ def main():
                 result = {"state": "BUSY", "id": request_id(key)}
         elif action == "jobs":
             state = root / "state"
-            if args.monitor_page:
-                if (args.snapshot or args.job or args.maintenance or args.cursor is not None
-                        or args.state or args.stream or args.offset):
-                    raise ValueError("Conflicting monitor options")
-                # Project paths are private preferences, not process arguments.
-                payload = sys.stdin.read(1024 * 1024 + 1)
-                if len(payload) > 1024 * 1024:
-                    raise ValueError("INVALID_MONITOR_PAGE")
-                result = monitor_page(state, verifier.subject, maintenance, json.loads(payload))
-            elif args.snapshot:
-                # Older installed UIs retain their explicit snapshot contract.
+            if args.snapshot:
                 result = monitor_snapshot(state, verifier.subject, maintenance)
             elif args.maintenance:
                 if len(args.maintenance) != 64 or any(ch not in "0123456789abcdef" for ch in args.maintenance):
