@@ -553,6 +553,24 @@ exec /usr/bin/python3.12 -ISB -c 'import runpy; runpy.run_path("/usr/local/sbin/
 """) == 0, "Instalación pendiente. Consulta el diagnóstico del instalador y repite la entrada.")
 
 
+def installed_revision_hint(name):
+    # The operator-owned ref is not authority. Never run Git as root against
+    # this checkout; missing Git, refs or a stale ref must allow legacy lookup.
+    user = account(name)
+    try:
+        result = command("/usr/bin/setpriv", "--reuid", str(user.pw_uid), "--regid", str(user.pw_gid),
+                         "--init-groups", "--no-new-privs", "/usr/bin/git",
+                         "--git-dir=" + str(Path(user.pw_dir) / ".local/share/luchtar/.git"),
+                         "rev-parse", "--verify", "refs/project-os/installed-v1",
+                         capture=True, check=False, timeout=5)
+        revision = result.stdout.strip()
+        if result.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", revision):
+            return revision
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def provision(source, sha, atomic_file, expected, *, verify_previous=None, ci_run=None):
     console()
     info = trusted(CONF, missing=True)
@@ -585,7 +603,9 @@ def provision(source, sha, atomic_file, expected, *, verify_previous=None, ci_ru
     packages = base_missing()
     code = (source / "wsl.py").read_bytes()
     entry = installed_source(code, name)
-    prior = entry_bytes(name, renewing=code, verify_previous=verify_previous)
+    prior = entry_bytes(name, renewing=code, verify_previous=(
+        None if verify_previous is None else
+        lambda previous: verify_previous(previous, None if create else installed_revision_hint(name))))
     publish = entry != prior or policy_changed()
     print("Crear" if create else "Reutilizar", f"cuenta operativa sin sudo: {name} (home privado).")
     if new != old:

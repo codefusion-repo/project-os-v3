@@ -149,7 +149,7 @@ class Preparation(unittest.TestCase):
             path.write_bytes(data)
             path.chmod(mode)
         def prepare():
-            wsl.provision(self.root, SHA, write, ["1001"], verify_previous=lambda old: old == previous)
+            wsl.provision(self.root, SHA, write, ["1001"], verify_previous=lambda old, hint: old == previous)
         self.command.return_value.returncode = 0
         with (patch.object(wsl, "CONF", conf), patch.object(wsl, "CONSOLE", entry),
               patch.object(wsl, "console"), patch.object(wsl, "trusted", side_effect=lambda p, **_: p.lstat()),
@@ -161,6 +161,7 @@ class Preparation(unittest.TestCase):
                            SimpleNamespace(gr_name="sudo" if g == 1000 else "users")),
               patch.object(wsl, "sudo_access", return_value=False),
               patch.object(wsl, "base_missing", return_value=()),
+              patch.object(wsl, "installed_revision_hint", return_value=None),
               patch.object(wsl, "effective"), patch.object(wsl, "verify_session"),
               patch.object(wsl, "install") as install, patch("builtins.input", side_effect=["n", "s", "s"]) as consent):
             with self.assertRaisesRegex(SystemExit, "desconocida"):
@@ -184,6 +185,25 @@ class Preparation(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 wsl.entry_bytes("projectos")
             install.assert_called_once_with("worker", self.root, SHA, ci_run=None)
+
+    def test_installed_revision_hint_drops_privileges_and_tolerates_missing_ref(self):
+        user = SimpleNamespace(pw_uid=1100, pw_gid=1100, pw_dir=str(self.root))
+        with patch.object(wsl, "account", return_value=user):
+            self.command.return_value = SimpleNamespace(returncode=0, stdout=SHA + "\n")
+            self.assertEqual(wsl.installed_revision_hint("worker"), SHA)
+            self.command.assert_called_once_with(
+                "/usr/bin/setpriv", "--reuid", "1100", "--regid", "1100", "--init-groups",
+                "--no-new-privs", "/usr/bin/git",
+                "--git-dir=" + str(self.root / ".local/share/luchtar/.git"),
+                "rev-parse", "--verify", "refs/project-os/installed-v1",
+                capture=True, check=False, timeout=5)
+            self.command.return_value.stdout = "foreign\n"
+            self.assertIsNone(wsl.installed_revision_hint("worker"))
+            self.command.return_value.returncode = 128
+            self.command.return_value.stdout = SHA
+            self.assertIsNone(wsl.installed_revision_hint("worker"))
+            self.command.side_effect = FileNotFoundError()
+            self.assertIsNone(wsl.installed_revision_hint("worker"))
 
     def test_native_identity_rejects_changed_groups_and_sudo_policy_before_session(self):
         worker = SimpleNamespace(pw_uid=1100, pw_gid=1100, pw_name="worker", pw_dir=str(self.root))
