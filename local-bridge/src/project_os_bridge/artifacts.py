@@ -60,7 +60,9 @@ class Artifacts:
                 before = os.fstat(fd)
                 if not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid():
                     raise ValueError("ARTIFACT_REGULAR_OWNER_FILE_REQUIRED")
-                digest = self.read_source(data, before, authorize)
+                sha = hashlib.sha256()
+                self.read_source(data, before, authorize, sha.update)
+                digest = sha.hexdigest()
                 with self.jobs.transaction(write=False) as conn:
                     existing = conn.execute("""SELECT * FROM artifacts WHERE job_id=? AND
                                                name=? AND sha256=? AND label IS ?""",
@@ -78,8 +80,7 @@ class Artifacts:
                         staged = Path(temp_name)
                         with os.fdopen(fd, "wb") as copy:
                             data.seek(0)
-                            if self.read_source(data, before, authorize, copy) != digest:
-                                raise ValueError("ARTIFACT_SOURCE_CHANGED")
+                            self.read_source(data, before, authorize, copy.write)
                             copy.flush()
                             os.fsync(copy.fileno())
                     result = self.read_copy(record, authorize=authorize, path=staged)
@@ -103,19 +104,16 @@ class Artifacts:
                         staged.unlink(missing_ok=True)
 
     @staticmethod
-    def read_source(data, before, authorize, copy=None):
-        sha, size = hashlib.sha256(), 0
+    def read_source(data, before, authorize, consume):
+        size = 0
         while block := data.read(BLOCK):
             authorize()
             size += len(block)
             if size > before.st_size:
                 raise ValueError("ARTIFACT_SOURCE_CHANGED")
-            sha.update(block)
-            if copy is not None:
-                copy.write(block)
+            consume(block)
         if stamp(before) != stamp(os.fstat(data.fileno())) or size != before.st_size:
             raise ValueError("ARTIFACT_SOURCE_CHANGED")
-        return sha.hexdigest()
 
     def remove(self, actor, ident):
         if not ID.fullmatch(ident):
