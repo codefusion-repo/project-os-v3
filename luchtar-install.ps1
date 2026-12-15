@@ -597,8 +597,12 @@ function Start-Luchtar($Name, $Selection) {
             # even when the file is compatible. This is not the fresh-host gate.
             $modified = (Get-Item -Force -LiteralPath $path).LastWriteTimeUtc
             foreach ($vm in (Get-Process -Name vmmemWSL -ErrorAction SilentlyContinue)) {
-                try { $started = $vm.StartTime } catch { $started = $null }
-                if (!$started) { $unknownGlobal = $true }
+                # Read the Windows process creation date without requiring a process handle.
+                try {
+                    $process = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$($vm.Id)" -ErrorAction Stop
+                    $started = if ($process.Name -in 'vmmemWSL','vmmemWSL.exe') { $process.CreationDate }
+                } catch { $started = $null }
+                if ($started -isnot [datetime]) { $unknownGlobal = $true }
                 elseif ($modified -gt $started.ToUniversalTime()) {
                     throw 'Cambio global pendiente. Guarda el trabajo y reinicia la VM de WSL antes de repetir.'
                 }
