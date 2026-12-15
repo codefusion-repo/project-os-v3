@@ -31,7 +31,9 @@ function Initialize-Wsl {
     $reboot = $vmp.InstallState -in 2,3
     $version = $null
     if (!$reboot) {
-        Write-Host 'Comprobando WSL. Si falta WSL o necesita actualizarse y la consola queda esperando, pulsa Enter una vez para iniciar la instalacion nativa. Confirma UAC si aparece y espera; puede no mostrar progreso.'
+        if (!$env:ProgramFiles -or !(Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'WSL/wsl.exe') -PathType Leaf)) {
+            Write-Host 'Comprobando WSL. Si falta WSL o necesita actualizarse y la consola queda esperando, pulsa Enter una vez para iniciar la instalacion nativa. Confirma UAC si aparece y espera; puede no mostrar progreso.'
+        }
         try { $version = Get-WslText @('--version') } catch {
             if ($LASTEXITCODE -in 3010,1641) { throw }
         }
