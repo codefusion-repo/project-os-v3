@@ -356,7 +356,7 @@ class Preparation(unittest.TestCase):
             stamp = conf.lstat().st_ctime_ns
             real_stat = Path.stat
             def entry_stamp(path, *args, **kwargs):
-                if path == entry:
+                if path == entry and kwargs.get("follow_symlinks", True):
                     return SimpleNamespace(st_ctime_ns=stamp - 1 if atomic.call_count == 2 else stamp + 1)
                 return real_stat(path, *args, **kwargs)
             with (patch.object(os, "getegid", return_value=conf.stat().st_gid + 1),

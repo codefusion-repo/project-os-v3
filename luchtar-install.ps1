@@ -32,7 +32,9 @@ function Initialize-Wsl {
     $version = $null
     if (!$reboot) {
         Write-Host 'Comprobando WSL. Si falta WSL o necesita actualizarse y la consola queda esperando, pulsa Enter una vez para iniciar la instalacion nativa. Confirma UAC si aparece y espera; puede no mostrar progreso.'
-        try { $version = Get-WslText @('--version') } catch {}
+        try { $version = Get-WslText @('--version') } catch {
+            if ($LASTEXITCODE -in 3010,1641) { throw }
+        }
     }
     if ($reboot -or !$version) {
         if ((Read-Host 'Habilitar WSL2 en Windows [s/N]') -ne 's') { throw 'WSL pendiente.' }

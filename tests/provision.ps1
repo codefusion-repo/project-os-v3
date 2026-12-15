@@ -47,6 +47,7 @@ function Invoke-WslFixture {
     $global:LASTEXITCODE = 0
     switch -Exact ("$args") {
         '--version' {
+            if ($script:VersionCode) { $global:LASTEXITCODE = $script:VersionCode; return }
             if (!$script:Enabled) { $global:LASTEXITCODE = 1; return }
             return 'WSL 2.6.1.0'
         }
@@ -115,6 +116,11 @@ $script:VmpState = 1
 $feedback = Initialize-Wsl 6>&1 | Out-String
 Assert-True ($feedback -match 'Enter' -and $feedback -match 'UAC') 'feedback visible antes de la consulta de version'
 Assert-True ($script:Calls[-1] -eq '--version') 'continuidad con WSL habilitado'
+$script:VersionCode = 3010
+$before = $script:Calls.Count
+Assert-Blocked { Initialize-Wsl } 'Reinicia Windows'
+Assert-True ($script:Calls.Count -eq $before + 1 -and $script:Calls[-1] -eq '--version') 'no reinstalar ante reinicio pendiente de consulta nativa'
+$script:VersionCode = 0
 
 $dir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 $null = [IO.Directory]::CreateDirectory($dir)
