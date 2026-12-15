@@ -1055,9 +1055,10 @@ class Administration:
             except (OSError, TypeError, ValueError, RuntimeError):
                 projects = None
             paths = previous_registry if projects is None else projects
-            args = ("jobs", "--monitor-page", json.dumps(
-                dict(request, projects=[str(path) for path in paths]), ensure_ascii=False))
-            page = None if use_source else query(*args)
+            args = ("jobs", "--monitor-page")
+            payload = json.dumps(dict(request, projects=[str(path) for path in paths]), ensure_ascii=False)
+            page = None if use_source else self.providers.bridge_query(
+                python, self.instance, *args, input_text=payload)
             if page is None and not use_source:
                 # A retained rollback can pair a new UI with an older wheel.
                 # Reuse the verified source loader only for that known boundary;
@@ -1067,7 +1068,8 @@ class Administration:
                     revision = self.providers.installed_revision(self.root)
                     use_source = bool(revision and observed[1]["sha"] != revision)
             if use_source:
-                rc, result = self.providers.bridge_local(self.root, self.instance, *args, python=python)
+                rc, result = self.providers.bridge_local(
+                    self.root, self.instance, *args, python=python, input_text=payload)
                 page = result if rc == 0 else None
             return page, projects, use_source
 

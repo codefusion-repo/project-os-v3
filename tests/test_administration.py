@@ -1470,8 +1470,8 @@ class ProductionAdministration(unittest.TestCase):
         ui.menu = Mock(side_effect=choose)
         admin.monitor()
         calls = providers.bridge_query.call_args_list
-        self.assertEqual(calls[0].args[2:4], ("jobs", "--monitor-page"))
-        self.assertEqual(json.loads(calls[0].args[4])["page"], 0)
+        self.assertEqual(calls[0].args[2:], ("jobs", "--monitor-page"))
+        self.assertEqual(json.loads(calls[0].kwargs["input_text"])["page"], 0)
         self.assertEqual(calls[1].args[2:], ("jobs", "--job", job["job_id"]))
 
 
@@ -1488,9 +1488,9 @@ class ProductionAdministration(unittest.TestCase):
                 for n in range(12, 0, -1)]
         snapshot = dict(jobs=jobs[1:], slots=7, running=0, unconfirmed=0,
                         states=dict(terminal=["SUCCEEDED", "FAILED"], maintenance=[]))
-        def query_page(_python, _instance, *args):
-            self.assertEqual(args[:2], ("jobs", "--monitor-page"))
-            request = json.loads(args[2])
+        def query_page(_python, _instance, *args, input_text):
+            self.assertEqual(args, ("jobs", "--monitor-page"))
+            request = json.loads(input_text)
             matched = [job for job in snapshot["jobs"] if request["state"] is None or job["state"] == request["state"]]
             page = request["page"]
             if request["focus"]:
@@ -1525,7 +1525,7 @@ class ProductionAdministration(unittest.TestCase):
             self.assertEqual(ids(options), ["1"])
             self.assertEqual(options[0][0], "refresh")
             admin.project_entries.return_value = [{"path": "/synthetic", "name": "Nuevo"}]
-            providers.bridge_query.side_effect = lambda *_: None
+            providers.bridge_query.side_effect = lambda *_, **__: None
             summary, options = asyncio.run(live(lambda: "refresh"))
             self.assertIn("Datos de Jobs desactualizados", summary[0])
             self.assertEqual(ids(options), ["1"])
@@ -1595,10 +1595,22 @@ class ProductionAdministration(unittest.TestCase):
         admin.monitor()
         providers.bridge_query.assert_called_once()
         self.assertEqual(providers.bridge_local.call_count, 2)
-        requests = [json.loads(call.args[4]) for call in providers.bridge_local.call_args_list]
+        requests = [json.loads(call.kwargs["input_text"]) for call in providers.bridge_local.call_args_list]
         self.assertEqual([request["activity"] for request in requests], [False, True])
-        self.assertTrue(all(call.args[2:4] == ("jobs", "--monitor-page")
+        self.assertTrue(all(call.args[2:] == ("jobs", "--monitor-page")
                             for call in providers.bridge_local.call_args_list))
+
+    def test_job_monitor_request_uses_private_stdin(self):
+        payload = json.dumps({"projects": ["/synthetic/private-project"]})
+        run = Mock(return_value=(0, "{}"))
+        self.assertEqual(setup.bridge_query(Path("/python"), Path("/instance"),
+                         "jobs", "--monitor-page", run=run, input_text=payload), {})
+        args, kwargs = run.call_args
+        self.assertEqual(args[0][-2:], ["jobs", "--monitor-page"])
+        self.assertNotIn(payload, args[0])
+        self.assertEqual(kwargs["input_text"], payload)
+        result = setup.probe(["/usr/bin/cat"], input_text=payload)
+        self.assertEqual(result, (0, payload))
 
 
 class CleanInstallRegressions(unittest.TestCase):

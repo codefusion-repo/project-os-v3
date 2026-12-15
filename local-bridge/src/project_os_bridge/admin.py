@@ -300,7 +300,7 @@ def main():
     monitor.add_argument("--job")
     monitor.add_argument("--maintenance")
     monitor.add_argument("--snapshot", action="store_true")
-    monitor.add_argument("--monitor-page", help="Read one filtered local monitor page")
+    monitor.add_argument("--monitor-page", action="store_true", help="Read one filtered local monitor page from JSON on stdin")
     monitor.add_argument("--stream", choices=("stdout", "stderr"))
     monitor.add_argument("--offset", type=int, default=0)
     logs = commands.add_parser("remove-logs")
@@ -419,11 +419,15 @@ def main():
                 result = {"state": "BUSY", "id": request_id(key)}
         elif action == "jobs":
             state = root / "state"
-            if args.monitor_page is not None:
+            if args.monitor_page:
                 if (args.snapshot or args.job or args.maintenance or args.cursor is not None
                         or args.state or args.stream or args.offset):
                     raise ValueError("Conflicting monitor options")
-                result = monitor_page(state, verifier.subject, maintenance, json.loads(args.monitor_page))
+                # Project paths are private preferences, not process arguments.
+                payload = sys.stdin.read(1024 * 1024 + 1)
+                if len(payload) > 1024 * 1024:
+                    raise ValueError("INVALID_MONITOR_PAGE")
+                result = monitor_page(state, verifier.subject, maintenance, json.loads(payload))
             elif args.snapshot:
                 # Older installed UIs retain their explicit snapshot contract.
                 result = monitor_snapshot(state, verifier.subject, maintenance)
