@@ -812,6 +812,26 @@ service.prepare_ui(current, target)
         self.assertEqual([item.args for item in official.call_args_list[-2:]],
                          [("tools/wsl.py", previous), (policy["POLICY"], previous)])
 
+        api.reset_mock()
+        official.reset_mock()
+        self.assertTrue(verify(source, current, official, api=api, hint=previous))
+        self.assertEqual(api.call_count, 1)
+        self.assertTrue(api.call_args.args[0].endswith("&head_sha=" + previous))
+        self.assertEqual(official.call_count, 2)
+        stale = "c" * 40
+        api = Mock(side_effect=lambda endpoint: {"workflow_runs": [dict(run, head_sha=stale)]
+                    if "&head_sha=" in endpoint else [run]})
+        official = Mock(side_effect=lambda path, revision: sources[path] if revision == previous
+                        else b"#!/usr/bin/python3\n# Different source\n")
+        self.assertTrue(verify(source, current, official, api=api, hint=stale))
+        self.assertEqual(api.call_count, 2)
+        self.assertEqual(official.call_count, 4)
+        api = Mock(return_value={"workflow_runs": [run]})
+        official.reset_mock()
+        self.assertFalse(verify(source + b"foreign", current, official, api=api, hint=previous))
+        self.assertEqual(api.call_count, 2)
+        self.assertEqual(official.call_count, 2)
+
     def test_repair_ui_without_instance_does_not_update_partial_bridge(self):
         self.bootstrap_ui()
         runtime = self.kit / "local-bridge/.venv"

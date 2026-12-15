@@ -123,8 +123,8 @@ def bootstrap():
             scope["provision"](source, sha, None, sys.argv[2:6] + sys.argv[7:], ci_run=ci_run)
             return
         runpy.run_path(str(admin))["provision"](source, sha, gate["atomic_file"], sys.argv[2:6] + sys.argv[7:],
-                                               verify_previous=lambda previous:
-                                                   gate["previous_administrative_source"](previous, sha, official),
+                                               verify_previous=lambda previous, hint:
+                                                   gate["previous_administrative_source"](previous, sha, official, hint=hint),
                                                ci_run=ci_run)
 
 try:
