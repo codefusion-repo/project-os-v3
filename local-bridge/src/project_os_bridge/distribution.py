@@ -157,6 +157,20 @@ def successful_run(sha, *, api=None, step=public_check, expected=None):
         return run
 
 
+def wheel_receipt(sha, run_id, attempt, *, api, expected=None):
+    artifacts = complete(api(f"actions/runs/{run_id}/artifacts?per_page=100"), "artifacts")
+    prefix = f"maintenance-wheel-{attempt}-"
+    artifact, = [item for item in artifacts if item["name"].startswith(prefix)]
+    identity = artifact["workflow_run"]
+    wheel = artifact["name"][len(prefix):]
+    if (artifact["expired"] is not False or not DIGEST.fullmatch(wheel)
+            or identity["id"] != run_id or identity["repository_id"] != REPO_ID
+            or identity["head_repository_id"] != REPO_ID or identity["head_branch"] != "main"
+            or identity["head_sha"] != sha or expected is not None and wheel != expected):
+        raise ProjectError("Receipt de wheel inválido, vencido o distinto del autorizado.")
+    return wheel
+
+
 def evidence(sha, *, api=None, step=public_check, expected=None):
     """Full wheel and maintenance evidence, only for the Bridge lifecycle."""
     api = api or canonical_json
@@ -185,23 +199,24 @@ def evidence(sha, *, api=None, step=public_check, expected=None):
         if not required <= passed:
             raise ProjectError("Fallaron los checks requeridos del SHA integrado.")
     with step("wheel_evidence"):
-        artifacts = complete(api(f"actions/runs/{run_id}/artifacts?per_page=100"), "artifacts")
-        prefix = f"maintenance-wheel-{attempt}-"
-        artifact, = [item for item in artifacts if item["name"].startswith(prefix)]
-        identity = artifact["workflow_run"]
-        wheel = artifact["name"][len(prefix):]
-        if (artifact["expired"] is not False or not DIGEST.fullmatch(wheel)
-                or identity["id"] != run_id or identity["repository_id"] != REPO_ID
-                or identity["head_repository_id"] != REPO_ID or identity["head_branch"] != "main"
-                or identity["head_sha"] != sha or expected is not None and wheel != expected[1]):
-            raise ProjectError("Receipt de wheel inválido, vencido o distinto del autorizado.")
+        wheel = wheel_receipt(sha, run_id, attempt, api=api, expected=expected[1] if expected else None)
     with step("github_main"):
         if canonical_main(api=api) != sha:
             raise ProjectError("main cambió durante la verificación.")
     return run_id, wheel
 
 
-def approved_bootstrap(revision, *, api=None):
+def approved_bootstrap(revision, *, api=None, initial=False):
+    if initial:
+        # The exact successful workflow already ran the required jobs.
+        # First installation needs its wheel, not a second audit of CI policy.
+        api = api or canonical_json
+        run = successful_run(revision, api=api)
+        with public_check("wheel_evidence"):
+            wheel = wheel_receipt(revision, run["id"], run["run_attempt"], api=api)
+        if canonical_main(api=api) != revision:
+            raise ProjectError("main cambió durante la verificación.")
+        return wheel
     if canonical_main(api=api) != revision:
         raise ProjectError("main cambió respecto de la revisión seleccionada.")
     return evidence(revision, api=api)[1]

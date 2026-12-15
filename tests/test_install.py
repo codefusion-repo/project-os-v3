@@ -939,6 +939,29 @@ service.prepare_ui(current, target)
         self.assertTrue(self.kit.is_symlink())
         self.assertFalse(self.launcher.exists())
 
+    def test_initial_bridge_wheel_evidence_is_single_and_exact(self):
+        policy = run_path(str(self.staging / POLICY))
+        approve = policy["approved_bootstrap"]
+        api = Mock(side_effect=policy["canonical_json"])
+        self.assertEqual(approve(self.sha, api=api, initial=True), "a" * 64)
+        self.assertEqual([item.args[0] for item in api.call_args_list], [
+            "actions/runs?head_sha=" + self.sha + "&event=push&branch=main&per_page=100",
+            "actions/runs/42/artifacts?per_page=100", "git/ref/heads/main"])
+        for failure in ({"status": "in_progress"}, {"conclusion": "failure"},
+                        {"event": "pull_request"}, {"expired": True}, {"digest": "invalid"},
+                        {"api_main": "f" * 40}, {"offline": True}):
+            with self.subTest(failure=failure):
+                self.set_evidence(**failure)
+                with self.assertRaises(policy["ProjectError"]):
+                    approve(self.sha, api=api, initial=True)
+        self.set_evidence()
+        artifact_endpoint = "actions/runs/42/artifacts?per_page=100"
+        wrong = policy["canonical_json"](artifact_endpoint)
+        wrong["artifacts"][0]["workflow_run"]["head_sha"] = "f" * 40
+        with self.assertRaises(policy["ProjectError"]):
+            approve(self.sha, initial=True, api=lambda endpoint:
+                    wrong if endpoint == artifact_endpoint else policy["canonical_json"](endpoint))
+
     def test_approved_initial_is_exact_and_never_authorizes_an_update(self):
         policy = run_path(str(self.staging / POLICY))
         install = policy["install"]

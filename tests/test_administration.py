@@ -1713,17 +1713,23 @@ class ContextualBridgeMenu(unittest.TestCase):
             guard = bridge / ".venv-install.guard"
             guard.mkdir(mode=0o700)
             (guard / "active.json").touch(mode=0o600)
-            sha, wheel = "a" * 40, "b" * 64
+            sha = "a" * 40
             with (patch.object(admin, "status", return_value={}),
                   patch.object(admin, "python", return_value=None),
-                  patch.object(ui, "confirm", return_value=True) as consent,
+                  patch.object(ui, "confirm", return_value=False) as consent,
                   patch.object(admin.local, "managed_revision", return_value=sha),
-                  patch.object(admin.local, "approved_bootstrap", return_value=wheel),
+                  patch.object(admin.local, "approved_bootstrap") as evidence,
                   patch.object(setup, "installed_revision", return_value=sha),
                   patch.object(setup, "execute", return_value=1) as execute):
+                admin.prepare_bridge()
+                execute.assert_not_called()
+                evidence.assert_not_called()
+                consent.reset_mock()
+                consent.return_value = True
                 admin.bridge()
             consent.assert_called_once_with("Reintentar alta del runtime", ["Revisión " + sha])
-            execute.assert_called_once_with(["/bin/bash", str(bridge / "scripts/install.sh"), sha, wheel])
+            evidence.assert_not_called()
+            execute.assert_called_once_with(["/bin/bash", str(bridge / "scripts/install.sh"), sha])
 
     def start(self, admin, status, *, console="1", resume="home"):
         with (patch.dict(os.environ, {"LUCHTAR_CONSOLE": console, "LUCHTAR_RETURN": resume}),

@@ -927,15 +927,10 @@ class Administration:
             if not sha:
                 self.ui.show("Local Bridge", ["Se requiere el checkout limpio de main canónico."])
                 return
-            try:
-                wheel = self.local.approved_bootstrap(sha)
-            except (OSError, ValueError, RuntimeError):
-                self.ui.show("Local Bridge", ["Wheel de CI sin confirmar. Comprueba el run integrado, su receipt y digest."])
-                return
             title = "Reintentar alta del runtime" if retry else "Instalar runtime verificado"
             if not self.ui.confirm(title, ["Revisión " + sha]):
                 return
-            if self.providers.execute(["/bin/bash", str(self.root / "local-bridge/scripts/install.sh"), sha, wheel]):
+            if self.providers.execute(["/bin/bash", str(self.root / "local-bridge/scripts/install.sh"), sha]):
                 getattr(self.ui, "command_result", self.ui.show)("Local Bridge", ["Instalación sin confirmar. Consulta la salida y conserva los datos."])
                 return
             python = self.python()
