@@ -437,8 +437,8 @@ def canonical_main(*, api=None):
     return distribution_gate('canonical_main', api=api)
 
 
-def approved_bootstrap(revision, *, api=None):
-    return distribution_gate('approved_bootstrap', revision, api=api)
+def approved_bootstrap(revision, *, api=None, initial=False):
+    return distribution_gate('approved_bootstrap', revision, api=api, initial=initial)
 
 
 def git_document(root, revision, relative, *, isolated=False):
