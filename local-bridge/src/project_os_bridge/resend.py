@@ -352,10 +352,8 @@ def notify_event(root, kind, ident, state, ended, *, path=None, metadata=None):
     """
     path = path or session_path()
     try:
-        if not eligible(preferences(path), kind, ended):
-            return False
         target = receipt_path(root, kind, ident, state)
-        if os.path.lexists(target):
+        if os.path.lexists(target) or not os.path.lexists(path.with_name("notifications.json")):
             return False
         with preference_lock(path):
             prefs = preferences(path)
@@ -408,19 +406,19 @@ def notify_maintenance(root, record, *, path=None):
     return False
 
 
-def poll_notifications(jobs, *, path=None):
-    """Reconcile durable terminal state, not a second queue or execution engine."""
+def reconcile_notifications(jobs, *, path=None, stopping=lambda: False):
+    """Attempt each eligible terminal event once per reconciliation."""
     path = path or session_path()
     try:
-        prefs = preferences(path)
-        if prefs is None or not (prefs["jobs"] or prefs["maintenance"]):
-            return
-        if prefs["maintenance"]:
+        prefs = preferences(path) or {}
+        if prefs.get("maintenance"):
             for record in maintenance_records(jobs.root.parent / "service/maintenance", strict=False):
-                if record["state"] in MAINTENANCE_STATES and eligible(prefs, "maintenance", record["updated_at"]):
-                    if notify_maintenance(jobs.root, record, path=path):
-                        return
-        if prefs["jobs"]:
+                if stopping():
+                    return
+                if (record["state"] in MAINTENANCE_STATES and eligible(prefs, "maintenance", record["updated_at"])
+                        and not os.path.lexists(receipt_path(jobs.root, "maintenance", record["request"]["id"], record["state"]))):
+                    notify_maintenance(jobs.root, record, path=path)
+        if prefs.get("jobs"):
             # Jobs timestamps have canonical UTC microsecond precision.
             since = timestamp(prefs["since"]).astimezone(timezone.utc).isoformat(timespec="microseconds")
             with jobs.transaction(write=False) as conn:
@@ -428,6 +426,8 @@ def poll_notifications(jobs, *, path=None):
                                     "AND state IN ('SUCCEEDED','FAILED','CANCELLED','INTERRUPTED') "
                                     "ORDER BY ended_at", (since,)).fetchall()
             for row in rows:
+                if stopping():
+                    return
                 if os.path.lexists(receipt_path(jobs.root,"jobs",row["id"],row["state"])):
                     continue
                 with jobs.transaction(write=False) as conn:
@@ -438,11 +438,10 @@ def poll_notifications(jobs, *, path=None):
                     metadata["apks"]=[dict(a) for a in conn.execute(
                         "SELECT id,size,sha256 FROM artifacts WHERE job_id=? AND lower(substr(name,-4))='.apk' "
                         "ORDER BY id LIMIT 5",(row["id"],))]
-                if notify_event(jobs.root, "jobs", row["id"], row["state"], row["ended_at"],
-                                path=path, metadata=metadata):
-                    return
+                notify_event(jobs.root, "jobs", row["id"], row["state"], row["ended_at"],
+                             path=path, metadata=metadata)
     except Exception:
-        LOG.debug("resend_poll outcome=UNCONFIRMED")
+        LOG.debug("resend_reconcile outcome=UNCONFIRMED")
 
 
 def ask_bool(label, default):

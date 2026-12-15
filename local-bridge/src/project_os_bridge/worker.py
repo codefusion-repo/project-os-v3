@@ -318,7 +318,7 @@ def dispatch(jobs, job, enabled):
                 truncated=tuple(capture.values()), **recovered_result(result))
 
 
-def run_pending(jobs, *, enabled, notify=None):
+def run_pending(jobs, *, enabled):
     stopped = threading.Event()
 
     def active():
@@ -326,8 +326,6 @@ def run_pending(jobs, *, enabled, notify=None):
 
     with exclusive_worker(jobs):
         recover(jobs)
-        if notify is not None:
-            notify()
         with ThreadPoolExecutor(max_workers=SLOT_LIMIT) as owners:
             pending = set()
             try:
@@ -345,7 +343,5 @@ def run_pending(jobs, *, enabled, notify=None):
                     done, pending = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
                     for future in done:
                         future.result()
-                    if notify is not None:
-                        notify()
             finally:
                 stopped.set()

@@ -386,7 +386,7 @@ def exclusive_http_service(root):
         os.close(fd)
 
 
-def serve_with_worker(server, jobs, verifier, readiness, *, notify=None):
+def serve_with_worker(server, jobs, verifier, readiness):
     stop = threading.Event()
     failed = threading.Event()
 
@@ -399,6 +399,7 @@ def serve_with_worker(server, jobs, verifier, readiness, *, notify=None):
             while not stop.is_set() and not server.should_exit:
                 try:
                     readiness()
+                    jobs.notify()
                     break
                 except OSError:
                     if time.monotonic() >= deadline:
@@ -411,10 +412,7 @@ def serve_with_worker(server, jobs, verifier, readiness, *, notify=None):
                     return (stamp is not None and not stop.is_set() and not server.should_exit
                             and verifier.access_stamp() == stamp)
 
-                if notify is None:
-                    run_pending(jobs, enabled=enabled)
-                else:
-                    run_pending(jobs, enabled=enabled, notify=notify)
+                run_pending(jobs, enabled=enabled)
                 stop.wait(0.25)
         except Exception:
             # Exceptions may include private paths or user command input.
@@ -470,19 +468,23 @@ def main():
             app = build_http_app(verifier, jobs, diagnostics=diagnostics, maintenance=maintenance)
             import uvicorn
             server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=8765, access_log=False, **tls))
-            from .resend import poll_notifications
-            # Notification I/O must not delay claiming an eligible slot.
+            from .resend import reconcile_notifications
+            # One running reconciliation and at most one pending in the existing executor.
             from concurrent.futures import ThreadPoolExecutor
-            last_notification_poll = float("-inf")
             notice = None
             with ThreadPoolExecutor(max_workers=1) as notifications:
+                lock = threading.Lock()
                 def notify():
-                    nonlocal last_notification_poll, notice
-                    if (notice is None or notice.done()) and time.monotonic() - last_notification_poll >= 2:
-                        last_notification_poll = time.monotonic()
-                        notice = notifications.submit(poll_notifications, jobs)
+                    nonlocal notice
+                    with lock:
+                        if notice is None or notice.running() or notice.done():
+                            try:
+                                notice = notifications.submit(reconcile_notifications, jobs, stopping=lambda: server.should_exit)
+                            except RuntimeError:
+                                pass  # Durable terminal state remains available after shutdown.
 
-                serve_with_worker(server, jobs, verifier, readiness, notify=notify)
+                jobs.notify = notify
+                serve_with_worker(server, jobs, verifier, readiness)
     except (OSError, RuntimeError, ValueError, sqlite3.Error):
         parser.exit(1 if stage == "worker" else 2, f"BRIDGE_STARTUP_FAILURE stage={stage}\n")
 

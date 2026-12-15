@@ -1,3 +1,4 @@
+from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import errno
@@ -16,7 +17,7 @@ from unittest.mock import patch
 
 from starlette.testclient import TestClient
 
-from project_os_bridge import admin, authenticated, local_recovery as recovery, service_setup as tls
+from project_os_bridge import admin, authenticated, local_recovery as recovery, resend, service_setup as tls
 from project_os_bridge.authenticated import build_http_app
 from project_os_bridge.core import Jobs
 from project_os_bridge.maintenance import Maintenance
@@ -305,7 +306,7 @@ class LocalRecoveryTests(unittest.TestCase):
             with http_lock(state):
                 yield
 
-        def serve(server, jobs, configured_verifier, readiness, *, notify):
+        def serve(server, jobs, configured_verifier, readiness):
             server.config.load()
 
             def metadata(context):
@@ -331,6 +332,30 @@ class LocalRecoveryTests(unittest.TestCase):
             with patch.object(authenticated, "read_metadata", side_effect=metadata):
                 readiness()
 
+            # Exercise the actual notification callback installed by HTTP startup.
+            executor = pool.return_value.__enter__.return_value
+            first, pending, following = Future(), Future(), Future()
+            executor.submit.side_effect = [first, pending, following]
+            jobs.notify()
+            jobs.notify()
+            executor.submit.assert_called_once()
+            self.assertEqual(executor.submit.call_args.args, (resend.reconcile_notifications, jobs))
+            stopping = executor.submit.call_args.kwargs["stopping"]
+            self.assertFalse(stopping())
+            server.should_exit = True
+            self.assertTrue(stopping())
+            server.should_exit = False
+            first.set_running_or_notify_cancel()
+            jobs.notify()
+            jobs.notify()
+            self.assertEqual(executor.submit.call_count, 2)
+            first.set_result(None)
+            pending.set_running_or_notify_cancel()
+            jobs.notify()
+            self.assertEqual(executor.submit.call_count, 3)
+            jobs.notify()
+            self.assertEqual(executor.submit.call_count, 3)
+
         argv = ["project-os-bridge-http", "--config", str(self.root / "oauth.json"),
                 "--state-dir", str(self.state), "--tls-cert", str(cert),
                 "--tls-key", str(key), "--supervised-ca", str(ca)]
@@ -339,6 +364,7 @@ class LocalRecoveryTests(unittest.TestCase):
         with (patch.object(sys, "argv", argv), patch.object(authenticated, "installed_receipt"),
               patch.object(authenticated, "load_config", return_value=verifier),
               patch.object(authenticated, "exclusive_http_service", side_effect=renewal_before_http_lock),
+              patch("concurrent.futures.ThreadPoolExecutor") as pool,
               patch.object(authenticated, "serve_with_worker", side_effect=serve) as worker):
             authenticated.main()
             worker.assert_called_once()

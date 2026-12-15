@@ -147,6 +147,7 @@ class Jobs:
         self.db = root / "jobs.sqlite3"
         self.logs = root / "logs"
         self.read_only = read_only
+        self.notify = lambda: None
         if not read_only:
             if verify_on_create or (create and not os.path.lexists(self.db)):
                 mode = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
@@ -385,7 +386,10 @@ class Jobs:
             elif row["state"] == "RUNNING" and not row["cancel_requested"]:
                 conn.execute("UPDATE jobs SET cancel_requested=1 WHERE id=?", (ident,))
                 self.event(conn, ident, "CANCEL_REQUESTED")
-            return self.status(self.owned(conn, actor, ident))
+            result = self.status(self.owned(conn, actor, ident))
+        if row["state"] == "QUEUED":
+            self.notify()
+        return result
 
     @staticmethod
     def reservations(conn):
@@ -459,6 +463,7 @@ class Jobs:
                             exit_code=?, signal=?, error=?, stdout_truncated=?,stderr_truncated=? WHERE id=?""",
                          (state, now(), cleanup, exit_code, signal, error, *truncated, ident))
             self.event(conn, ident, state)
+        self.notify()
 
     def running(self):
         with self.transaction(write=False) as conn:
