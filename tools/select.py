@@ -37,6 +37,7 @@ def load_project_local():
     from types import ModuleType
 
     helper = ROOT / 'tools/project_local.py'
+    revision = None
     managed = Path.home() / '.local/share/luchtar'
     if ROOT == managed or any(os.path.lexists(ROOT / name) for name in
             ('.venv/.project-os-v3', '.git/refs/project-os/installed-v1', '.git/project-os-ui-pending')):
@@ -69,7 +70,8 @@ def load_project_local():
                                        'refs/project-os/integrated-main-v1').splitlines()
                     or os.path.lexists(ROOT / '.git/project-os-ui-pending')):
                 raise ValueError()
-            source = git('show', bound.decode('ascii') + ':tools/project_local.py')
+            revision = bound.decode('ascii')
+            source = git('show', revision + ':tools/project_local.py')
             if helper.resolve(strict=True) != helper or helper.read_bytes() != source:
                 raise ValueError()
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -79,32 +81,64 @@ def load_project_local():
     module = ModuleType('project_local')
     module.__file__ = str(helper)
     exec(compile(source, str(helper), 'exec'), module.__dict__)
+    module._verified_revision = revision
     return module
 
 
 project_local = load_project_local()
 
 
-def load_tool(name, *, relative=None):
+def load_tools(*names, require_managed=False):
+    """Load one group of exact sources using one fresh checkout accreditation."""
     from types import ModuleType
 
-    relative = relative or 'tools/' + name + '.py'
-    path = ROOT / relative
-    source = path.read_bytes()
-    if project_local.distribution_expected(ROOT):
-        sha = project_local.managed_revision(ROOT, clean=True)
-        if not sha or path.resolve(strict=True) != path:
-            raise ValueError('La fuente operativa no está verificada.')
-        expected = project_local.git_document(ROOT, sha, relative, isolated=True).encode()
-        if source != expected:
-            raise ValueError('La fuente operativa no coincide con la revisión instalada.')
-    module = ModuleType(name)
-    module.__file__ = str(path)
-    if name == "provider_setup":
-        # Keep the verified policy for the session, as distribution.load_blob does.
-        module.policy = load_tool("distribution", relative="local-bridge/src/project_os_bridge/distribution.py")
-    exec(compile(source, str(path), 'exec'), module.__dict__)
-    return module
+    installed = project_local.distribution_expected(ROOT)
+    sha = project_local.managed_revision(ROOT, clean=True) if installed else None
+    if ((installed or require_managed) and not sha
+            or project_local._verified_revision is not None and sha != project_local._verified_revision):
+        raise ValueError('La fuente operativa no está verificada.')
+    paths = {
+        'distribution': 'local-bridge/src/project_os_bridge/distribution.py',
+        'maintenance_guard': 'local-bridge/src/project_os_bridge/maintenance_guard.py',
+    }
+
+    def load(name):
+        relative = paths.get(name, 'tools/' + name + '.py')
+        path = ROOT / relative
+        source = path.read_bytes()
+        if sha:
+            if path.resolve(strict=True) != path:
+                raise ValueError('La fuente operativa no está verificada.')
+            expected = project_local.git_document(ROOT, sha, relative, isolated=True).encode()
+            if source != expected:
+                raise ValueError('La fuente operativa no coincide con la revisión instalada.')
+        module = ModuleType(name)
+        module.__file__ = str(path)
+        if name == 'provider_setup':
+            module.policy = load('distribution')
+            if sha:
+                # The helper was authenticated before it was executed. Reuse
+                # code, not its mutable checkout observation, on later calls.
+                module._verified_local = project_local
+                module._verified_revision = sha
+        exec(compile(source, str(path), 'exec'), module.__dict__)
+        return module
+
+    modules = tuple(load(name) for name in names)
+    if sha:
+        # A concurrent installation can move the refs during module loading.
+        # Do not return modules from a different installed revision.
+        refs = project_local.git(ROOT, 'rev-parse', 'HEAD', project_local.INSTALL_REF,
+                                 isolated=True, timeout=5).stdout.splitlines()
+        if refs != [sha.encode(), sha.encode()] or os.path.lexists(ROOT / '.git/project-os-ui-pending'):
+            raise ValueError('La revisión instalada cambió durante la carga.')
+    return modules
+
+
+def load_tool(name):
+    return load_tools(name)[0]
+
+
 SOURCE_VERSION = None
 SOURCE_LOCAL_AVAILABLE = False
 SOURCE_DESCRIPTION = 'contenido local no equivalente a un SHA canónico verificado'
@@ -1070,11 +1104,12 @@ def configure_project(project, config, args):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] in ("netlify", "cloudflare", "infisical", "integrations"):
-        if not project_local.managed_revision(ROOT, clean=True):
+        try:
+            provider, = load_tools("provider_setup", require_managed=True)
+        except (OSError, ValueError):
             print('Usa el launcher de la instalación gestionada.', file=sys.stderr)
             return 2
         # Explicit execution of a native provider CLI, independent of prompt generation.
-        provider = load_tool("provider_setup")
         provider.activate_native_paths(ROOT)
         if argv[0] == "integrations":
             if len(argv) == 3 and argv[1] == "--verify":
@@ -1125,8 +1160,6 @@ def main(argv=None):
         if args.providers:
             if any(value for key, value in vars(args).items() if key != 'providers'):
                 parser.error('--providers se ejecuta sin otras opciones')
-            if project_local.distribution_expected(ROOT) and not project_local.managed_revision(ROOT, clean=True):
-                parser.error('Usa el launcher de la instalación gestionada.')
             provider_setup = load_tool('provider_setup')
             return provider_setup.guide(args.providers)
         check_sensitive(args.project, args.repo, args.workflow, *args.skill, args.locator, args.objective, args.feedback, args.question, args.output_dir, args.name, args.checkout, args.target_version, args.kit_base)
@@ -1154,13 +1187,12 @@ def main(argv=None):
             parser.error('--configure no se combina con generación de prompts')
         cli = bool(args.repo or args.workflow or args.skill or args.locator or args.objective or args.feedback or args.question or args.prototype or args.adopt or args.configure)
         if not cli and sys.stdin.isatty() and sys.stdout.isatty():
-            if not project_local.managed_revision(ROOT, clean=True):
-                parser.error('Usa el launcher de la instalación gestionada.')
             if terminal_prompt is None:
                 print('Falta prompt_toolkit; repara la instalación antes de usar la interfaz interactiva.', file=sys.stderr)
                 return 1
-            return load_tool('administration_tui').Administration(
-                sys.modules[__name__], load_tool('provider_setup')).run()
+            administration, provider, guard = load_tools(
+                'administration_tui', 'provider_setup', 'maintenance_guard', require_managed=True)
+            return administration.Administration(sys.modules[__name__], provider, guard=guard).run()
         project, config, remote = select_project(args.project, not cli)
         if args.configure:
             configure_project(project, config, args)

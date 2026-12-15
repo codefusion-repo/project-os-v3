@@ -291,13 +291,12 @@ RESEND_VERIFICATION = {
 
 
 class Administration:
-    def __init__(self, selector, providers, *, ui=None):
+    def __init__(self, selector, providers, *, ui=None, guard=None):
         self.local = selector.project_local
         self.root = selector.ROOT
         # Keep the verified predicate for this TUI session, not a mutable path.
-        self.installation_pending = selector.load_tool(
-            "maintenance_guard", relative="local-bridge/src/project_os_bridge/maintenance_guard.py"
-        ).installation_pending
+        self.installation_pending = (guard if guard is not None else
+                                     selector.load_tool("maintenance_guard")).installation_pending
         self.providers = providers
         self.ui = ui or Terminal()
         self.instance = Path.home() / ".project-os-bridge"
@@ -921,9 +920,7 @@ class Administration:
             if os.path.lexists(bridge / ".venv") and not retry:
                 self.ui.show("Local Bridge", ["El entorno existente se conserva. Revisa el receipt y el runbook."])
                 return
-            sha = self.local.managed_revision(self.root)
-            if sha != self.providers.installed_revision(self.root):
-                sha = None
+            sha = self.providers.installed_revision(self.root)
             if not sha:
                 self.ui.show("Local Bridge", ["Se requiere el checkout limpio de main canónico."])
                 return
@@ -1344,8 +1341,8 @@ class Administration:
         if status.get("unavailable") or os.path.lexists(self.root / "local-bridge/.venv"):
             self.ui.show("Actualización", ["Consulta la recuperación de la instalación existente."])
             return False
-        current = self.local.managed_revision(self.root)
-        if not current or current != self.providers.installed_revision(self.root):
+        current = self.providers.installed_revision(self.root)
+        if not current:
             self.ui.show("Actualización", ["El recibo de la distribución y su checkout no coinciden."])
             return False
         try:
