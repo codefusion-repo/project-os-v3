@@ -1143,11 +1143,12 @@ class ProductMenu(unittest.TestCase):
               patch.object(setup, "__file__", str(root / "tools/provider_setup.py")),
               patch.object(Path, "resolve", autospec=True, side_effect=lambda path, **kw: path),
               patch("runpy.run_path", return_value={"managed_revision": Mock(return_value=sha)}) as load):
-            self.assertEqual(setup.installed_revision(root, run=run), sha)
+            self.assertEqual(setup.distribution_support(root, run=run)["managed_revision"](root, clean=True), sha)
             load.assert_called_once_with(str(root / "tools/project_local.py"))
             load.reset_mock()
             values[("rev-parse", "HEAD")] = "b" * 40
-            self.assertIsNone(setup.installed_revision(root, run=run))
+            with self.assertRaisesRegex(ValueError, "Unverified distribution checkout"):
+                setup.distribution_support(root, run=run)
             load.assert_not_called()
 
 
@@ -1219,7 +1220,6 @@ class ProductionAdministration(unittest.TestCase):
             helper.write_text(unverified)
             providers, ui = Mock(), RecordingUI()
             providers.bridge_runtime.return_value = None
-            providers.installed_revision.return_value = None
             sha = "a" * 40
             with (patch.object(selector, "ROOT", root),
                   patch.object(local, "distribution_expected", return_value=True),
@@ -1717,11 +1717,11 @@ class ContextualBridgeMenu(unittest.TestCase):
             with (patch.object(admin, "status", return_value={}),
                   patch.object(admin, "python", return_value=None),
                   patch.object(ui, "confirm", return_value=True) as consent,
-                  patch.object(admin.local, "managed_revision", return_value=sha),
+                  patch.object(admin.local, "managed_revision", return_value=sha) as revision,
                   patch.object(admin.local, "approved_bootstrap", side_effect=AssertionError("CI belongs to installer")),
-                  patch.object(setup, "installed_revision", return_value=sha),
                   patch.object(setup, "execute", return_value=1) as execute):
                 admin.bridge()
+            revision.assert_called_once_with(admin.root, clean=True)
             consent.assert_called_once_with("Reintentar alta del runtime", ["Revisión " + sha])
             execute.assert_called_once_with(["/bin/bash", str(bridge / "scripts/install.sh"), sha])
 
@@ -1750,7 +1750,6 @@ class ContextualBridgeMenu(unittest.TestCase):
                 admin, ui = self.admin(["exit"])
                 with (patch.object(tui.os.path, "lexists", return_value=False),
                       patch.object(admin.local, "managed_revision", side_effect=["a" * 40, remaining]),
-                      patch.object(setup, "installed_revision", return_value="a" * 40),
                       patch.object(admin.local, "distribution_gate", side_effect=error) as install):
                     self.start(admin, {})
                 install.assert_called_once_with("install", confirm=ui.confirm, startup=True)
@@ -2009,7 +2008,6 @@ class ContextualBridgeMenu(unittest.TestCase):
         with (patch.object(admin, "status", return_value={}),
               patch.object(tui.os.path, "lexists", return_value=False),
               patch.object(admin.local, "managed_revision", return_value=current),
-              patch.object(setup, "installed_revision", return_value=current),
               patch.object(admin.local, "distribution_gate", return_value=True) as install):
             self.assertTrue(admin.update())
             install.assert_called_once_with("install", confirm=ui.confirm, startup=False)

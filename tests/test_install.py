@@ -799,7 +799,7 @@ service.prepare_ui(current, target)
         code = sources["tools/wsl.py"]
         first, rest = code.split(b"\n", 1)
         legacy = first + b"\nPOLICY = " + repr(sources[policy["POLICY"]]).encode() + b"\n" + rest
-        self.assertTrue(verify(legacy, current, official, api=api))
+        self.assertFalse(verify(legacy, current, official, api=api))
         self.assertEqual([item.args for item in official.call_args_list[-2:]],
                          [("tools/wsl.py", previous), (policy["POLICY"], previous)])
 
