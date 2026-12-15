@@ -338,17 +338,19 @@ class Diagnostics:
                 "recovery_action": "reconcile_job_then_verify_effects" if unconfirmed else None}
 
     def audit(self):
-        from .security import MAX_AUDIT_BYTES
+        from .security import AUDIT_NAME, MAX_AUDIT_BYTES
+        from .workos_auth import AuthOutcome
         private_directory(self.state)
-        path = self.state / "security-audit.jsonl"
+        path = self.state / AUDIT_NAME
         if not os.path.lexists(path):
             return {"audit": "not_created"}
         counts = Counter()
         for line in bounded_text(path, MAX_AUDIT_BYTES, private=True).splitlines():
             event = json.loads(line)
-            if (not isinstance(event, dict) or set(event) != {"at", "event", "status"}
+            if (not isinstance(event, dict) or set(event) - {"auth_outcome"} != {"at", "event", "status"}
                     or event["event"] != "mcp_http" or type(event["status"]) is not int
-                    or not 100 <= event["status"] <= 599):
+                    or not 100 <= event["status"] <= 599
+                    or ("auth_outcome" in event and (event["status"] < 200 or not AuthOutcome(event["auth_outcome"])))):
                 raise ValueError("Unexpected audit event")
             counts[str(event["status"])] += 1
         return {"audit": "observed", "http_status_counts": dict(counts)}

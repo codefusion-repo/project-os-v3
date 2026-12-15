@@ -18,7 +18,7 @@ from starlette.testclient import TestClient
 from project_os_bridge.authenticated import build_http_app
 from project_os_bridge.workos_auth import Verifier, JWKS, SCOPE, CLIENT_ID, load_config
 from project_os_bridge.core import Jobs
-from project_os_bridge.security import Audit, AuditObservationError, MAX_AUDIT_BYTES, AUTH_AUDIT_NAME
+from project_os_bridge.security import Audit, MAX_AUDIT_BYTES, AUDIT_NAME
 from project_os_bridge.workos_auth import AuthOutcome, auth_outcome
 
 ISSUER="https://fixture.authkit.app"
@@ -141,8 +141,8 @@ class AuthTests(unittest.TestCase):
             response = call(accepted)
             self.assertEqual(response.status_code, 403)
             self.assertNotIn("www-authenticate", response.headers)
-        raw = (self.root / AUTH_AUDIT_NAME).read_text()
-        self.assertEqual([json.loads(line)["auth_outcome"] for line in raw.splitlines()],
+        raw = (self.root / AUDIT_NAME).read_text()
+        self.assertEqual([e["auth_outcome"] for e in map(json.loads, raw.splitlines()) if "auth_outcome" in e],
                          ["TOKEN_NOT_YET_VALID", "TOKEN_EXPIRED", "TOKEN_ACCEPTED", "TOKEN_ACCEPTED"])
         for token in (future, expired, accepted):
             self.assertNotIn(token, raw)
@@ -258,38 +258,32 @@ class AuthTests(unittest.TestCase):
             self.assertNotIn("www-authenticate", response.headers)
             response = client.get("/.well-known/oauth-protected-resource")
             self.assertEqual(response.status_code, 200)
-        raw = (self.root / "security-audit.jsonl").read_text()
-        auth_raw = (self.root / AUTH_AUDIT_NAME).read_text()
+        raw = (self.root / AUDIT_NAME).read_text()
         events = [json.loads(line) for line in raw.splitlines()]
-        observed = [json.loads(line) for line in auth_raw.splitlines()]
+        observed = [e for e in events if "auth_outcome" in e]
         completion = [event for event in events if event["status"] != 100]
-        # Independently assert the legacy stream and its exact format, then
-        # join the supplemental observations to the same completion timestamps.
         self.assertEqual([event["status"] for event in events],
                          [code for status in [401] * 9 + [200, 403, 200]
                           for code in (100, status)])
-        self.assertTrue(all(set(e) == {"at", "event", "status"} for e in events))
+        self.assertTrue(all(set(e) == {"at", "event", "status"} for e in events if "auth_outcome" not in e))
         self.assertEqual([event["auth_outcome"] for event in observed],
                          [outcome for _, outcome in cases] +
                          ["JWKS_UNAVAILABLE", "TOKEN_ACCEPTED", "TOKEN_ACCEPTED"])
         self.assertTrue(all(set(e) == {"at", "event", "status", "auth_outcome"}
                             for e in observed))
-        self.assertEqual([{k: v for k, v in e.items() if k != "auth_outcome"}
-                          for e in observed], completion[:-1])
+        self.assertEqual(observed, completion[:-1])
         for secret in tokens + ["private-fixture-audience", "user_privatefixture",
                                 "private-fixture-network", SUBJECT, RESOURCE, ISSUER]:
-            self.assertNotIn(secret, raw + auth_raw)
+            self.assertNotIn(secret, raw)
         self.assertIsNone(auth_outcome.get())
         with jobs.transaction() as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM jobs").fetchone()[0], 0)
 
-    def test_claim_rejection_categories_and_legacy_audit(self):
-        # All rejection details remain local, with the original four-field
-        # sidecar schema, unchanged primary stream and identical HTTP 401.
+    def test_claim_rejection_categories_and_audit(self):
+        # All rejection details remain local; HTTP 401 is unchanged.
         audit = Audit(self.root)
         audit.record(401, outcome=AuthOutcome.TOKEN_CLAIMS_INVALID)
         old_primary = audit.path.read_bytes()
-        old_sidecar = audit.auth_path.read_bytes()
         jobs = Jobs(self.root)
         app = build_http_app(self.verifier, jobs)
         now = int(time.time())
@@ -332,20 +326,17 @@ class AuthTests(unittest.TestCase):
                 self.assertEqual(check(client, valid), baseline)
             self.assertEqual(client.post("/mcp", headers={**base, "Authorization": "Bearer " + valid}, json=init).status_code, 200)
         primary = audit.path.read_bytes()
-        supplemental = audit.auth_path.read_bytes()
         self.assertTrue(primary.startswith(old_primary))
-        self.assertTrue(supplemental.startswith(old_sidecar))
         events = [json.loads(line) for line in primary.splitlines()]
-        observed = [json.loads(line) for line in supplemental.splitlines()]
+        observed = [e for e in events if "auth_outcome" in e]
         self.assertEqual([e["auth_outcome"] for e in observed],
                          ["TOKEN_CLAIMS_INVALID"] + [outcome for _, outcome in cases] +
                          ["TOKEN_CLAIMS_INVALID", "TOKEN_ACCEPTED"])
         self.assertTrue(all(set(e) == {"at", "event", "status", "auth_outcome"} for e in observed))
-        self.assertEqual([{k: v for k, v in e.items() if k != "auth_outcome"} for e in observed],
-                         [e for e in events if e["status"] != 100])
+        self.assertEqual(observed, [e for e in events if e["status"] != 100])
         self.assertTrue(all(AuthOutcome(e["auth_outcome"]) for e in observed))
         for value in [token for token, _ in cases] + [valid, "private-fixture", SUBJECT, RESOURCE, ISSUER]:
-            self.assertNotIn(value.encode(), primary + supplemental)
+            self.assertNotIn(value.encode(), primary)
         self.assertIsNone(auth_outcome.get())
         with jobs.transaction() as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM jobs").fetchone()[0], 0)
@@ -400,41 +391,9 @@ class AuthTests(unittest.TestCase):
         # The previous strict predicate rejected exactly this input.
         self.assertIsNot(type(HTTPStatus.OK), int)
         events = [json.loads(line) for line in audit.path.read_text().splitlines()]
-        observations = [json.loads(line) for line in audit.auth_path.read_text().splitlines()]
         self.assertEqual([e["status"] for e in events], [100, 200, 100, 200])
         self.assertTrue(all(type(e["status"]) is int for e in events))
-        self.assertEqual(observations, [{**e, "auth_outcome": "TOKEN_ACCEPTED"}
-                                        for e in events if e["status"] == 200])
-
-    def test_auth_observation_open_failure_preserves_http_completion(self):
-        for existing in (False, True):
-            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                audit = Audit(root)
-                if existing:
-                    audit.record(401, outcome=AuthOutcome.TOKEN_EXPIRED)
-                audit.record(100)
-                original_open = audit._open
-
-                def fail_sidecar(path, **kwargs):
-                    if path == audit.auth_path:
-                        raise OSError("fixture private path")
-                    return original_open(path, **kwargs)
-
-                with patch.object(audit, "_open", side_effect=fail_sidecar):
-                    with self.assertRaises(AuditObservationError):
-                        audit.record(HTTPStatus.OK, outcome=AuthOutcome.TOKEN_ACCEPTED)
-                    if existing:
-                        # A subsequent admission still fails closed.
-                        with self.assertRaises(OSError):
-                            audit.record(100)
-                events = [json.loads(line) for line in audit.path.read_text().splitlines()]
-                self.assertEqual([e["status"] for e in events],
-                                 ([401] if existing else []) + [100, 200])
-                if existing:
-                    self.assertEqual(len(audit.auth_path.read_text().splitlines()), 1)
-                else:
-                    self.assertFalse(audit.auth_path.exists())
+        self.assertEqual([e.get("auth_outcome") for e in events], [None, "TOKEN_ACCEPTED", None, "TOKEN_ACCEPTED"])
 
     def test_http_completion_warning_is_sanitized(self):
         jobs = Jobs(self.root)
@@ -445,21 +404,21 @@ class AuthTests(unittest.TestCase):
         init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
                 "params": {"protocolVersion": "2025-11-25", "capabilities": {},
                            "clientInfo": {"name": "test", "version": "1"}}}
-        original_open = audit._open
+        record = audit.record
 
-        def fail_sidecar(path, **kwargs):
-            if path == audit.auth_path:
+        def fail_completion(status, **kwargs):
+            if status >= 200:
                 raise OSError("private-fixture-error")
-            return original_open(path, **kwargs)
+            return record(status, **kwargs)
 
-        with patch.object(audit, "_open", side_effect=fail_sidecar):
+        with patch.object(audit, "record", side_effect=fail_completion):
             with self.assertLogs("project_os_bridge.security", level="WARNING") as logs:
                 with TestClient(app, base_url="http://127.0.0.1:8765") as client:
                     self.assertEqual(client.post("/mcp", headers=headers, json=init).status_code, 200)
         self.assertEqual(logs.output, [
-            "WARNING:project_os_bridge.security:OAuth audit observation unavailable"])
+            "WARNING:project_os_bridge.security:HTTP audit completion unavailable"])
         self.assertEqual([json.loads(line)["status"] for line in
-                          audit.path.read_text().splitlines()], [100, 200])
+                          audit.path.read_text().splitlines()], [100])
 
     def test_auth_outcome_audit_validation_and_capacity(self):
         audit = Audit(self.root)
@@ -471,55 +430,33 @@ class AuthTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit.record(100, outcome=AuthOutcome.TOKEN_ACCEPTED)
         audit.record(401, outcome=AuthOutcome.TOKEN_EXPIRED)
-        legacy = json.loads(audit.path.read_text())
-        observed = json.loads(audit.auth_path.read_text())
-        self.assertEqual(observed, {**legacy, "auth_outcome": "TOKEN_EXPIRED"})
-        self.assertEqual(set(legacy), {"at", "event", "status"})
-        with audit.path.open("wb") as stream:
-            stream.truncate(MAX_AUDIT_BYTES - audit.auth_path.stat().st_size)
+        event = json.loads(audit.path.read_text())
+        self.assertEqual(event["auth_outcome"], "TOKEN_EXPIRED")
+        self.assertEqual(set(event), {"at", "event", "status", "auth_outcome"})
+        with audit.path.open("ab") as stream:
+            stream.truncate(MAX_AUDIT_BYTES)
         jobs = Jobs(self.root)
         app = build_http_app(self.verifier, jobs)
         with TestClient(app, base_url="http://127.0.0.1:8765") as client:
             self.assertEqual(client.post("/mcp", headers={"Authorization": "Bearer " + self.token()}).status_code, 503)
-        self.assertEqual(audit.path.stat().st_size + audit.auth_path.stat().st_size,
-                         MAX_AUDIT_BYTES)
+        self.assertEqual(audit.path.stat().st_size, MAX_AUDIT_BYTES)
         self.assertEqual(self.fetch.call_count, 0)
 
-    def test_auth_observation_failure_preserves_http_completion(self):
+    def test_audit_rejects_unsafe_path_and_partial_write(self):
         audit = Audit(self.root)
         audit.record(100)
-        append = audit._append
-        def fail_sidecar(fd, data):
-            if b'"auth_outcome"' in data:
-                raise OSError("fixture write failure")
-            append(fd, data)
-        with patch.object(audit, "_append", side_effect=fail_sidecar):
-            with self.assertRaises(OSError):
-                audit.record(403, outcome=AuthOutcome.TOKEN_ACCEPTED)
-        self.assertEqual([json.loads(line)["status"] for line in
-                          audit.path.read_text().splitlines()], [100, 403])
-        self.assertEqual(audit.auth_path.read_bytes(), b"")
-
-    def test_auth_audit_shared_budget_and_unsafe_sidecar(self):
-        audit = Audit(self.root)
-        audit.auth_path.touch(mode=0o600)
-        with audit.auth_path.open("wb") as stream:
-            stream.truncate(MAX_AUDIT_BYTES - 110)
-        # Legacy completion fits, but the supplemental record cannot.
-        with self.assertRaises(OSError):
+        before = audit.path.read_bytes()
+        with patch("project_os_bridge.security.os.write", return_value=0), self.assertRaises(OSError):
             audit.record(403, outcome=AuthOutcome.TOKEN_ACCEPTED)
-        self.assertEqual(json.loads(audit.path.read_text())["status"], 403)
-        self.assertLessEqual(audit.path.stat().st_size + audit.auth_path.stat().st_size,
-                             MAX_AUDIT_BYTES)
-        with self.assertRaises(OSError):
-            audit.record(100)
-        audit.auth_path.unlink()
+        self.assertEqual(audit.path.read_bytes(), before)
+        audit.path.unlink()
         target = self.root / "private-target"
         target.write_bytes(b"unchanged")
-        audit.auth_path.symlink_to(target)
+        audit.path.symlink_to(target)
         with self.assertRaises(OSError):
             audit.record(100)
         self.assertEqual(target.read_bytes(), b"unchanged")
+
 
     def test_auth_outcomes_concurrent_requests_and_child_tasks(self):
         jobs = Jobs(self.root)
@@ -569,15 +506,12 @@ class AuthTests(unittest.TestCase):
         asyncio.run(scenario())
         events = [json.loads(line) for line in
                   (self.root / "security-audit.jsonl").read_text().splitlines()]
-        observed = [json.loads(line) for line in
-                    (self.root / AUTH_AUDIT_NAME).read_text().splitlines()]
+        observed = [e for e in events if "auth_outcome" in e]
         self.assertCountEqual([(e["status"], e["auth_outcome"]) for e in observed],
                               [(200, "TOKEN_ACCEPTED"), (401, "TOKEN_EXPIRED"),
                                (401, "TOKEN_MISSING")])
         self.assertCountEqual([e["status"] for e in events],
                               [100, 100, 200, 401, 100, 200, 100, 401])
-        for e in observed:
-            self.assertIn({k: v for k, v in e.items() if k != "auth_outcome"}, events)
         self.assertIsNone(auth_outcome.get())
 
     def test_resource_discovery_excludes_refresh_scope(self):
@@ -691,11 +625,8 @@ class AuthTests(unittest.TestCase):
         self.assertNotIn("synthetic-secret",raw)
         events=[json.loads(line) for line in raw.splitlines()]
         self.assertEqual([e["status"] for e in events],[100,401,100,401,429])
-        self.assertTrue(all(set(e)=={"at","event","status"} for e in events))
-        observations = [json.loads(line) for line in
-                        (self.root / AUTH_AUDIT_NAME).read_text().splitlines()]
-        self.assertEqual(observations, [{**e, "auth_outcome": "TOKEN_MALFORMED"}
-                                        for e in events if e["status"] == 401])
+        self.assertEqual([e.get("auth_outcome") for e in events],
+                         [None, "TOKEN_MALFORMED", None, "TOKEN_MALFORMED", None])
 
     def test_production_catalog_and_terminal_artifact_roundtrip(self):
         import hashlib

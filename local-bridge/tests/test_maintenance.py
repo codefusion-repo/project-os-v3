@@ -1235,11 +1235,8 @@ class MaintenanceTests(unittest.TestCase):
 
         primary = service.state / "security-audit.jsonl"
         primary.touch(mode=0o600)
-        primary.write_bytes(b'{"at":"fixture","event":"mcp_http","status":200}\n')
-        oauth = service.state / "oauth-audit.jsonl"
-        oauth.touch(mode=0o600)
         audit = b'{"at":"2026-01-01T00:00:00+00:00","event":"mcp_http","status":200,"auth_outcome":"TOKEN_ACCEPTED"}\n'
-        oauth.write_bytes(audit)
+        primary.write_bytes(audit)
         with patch.object(service, "preflight", side_effect=preflight), \
                 patch.object(service, "idle_jobs"), \
                 patch.object(service, "checkout", side_effect=lambda: (head_now[0], "main")), \
@@ -1317,12 +1314,7 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(m.receipt(service.venv), PREVIOUS if rollback else TARGET)
             for name in flags:
                 self.assertEqual(m.private_bytes(service.state / name, 0), b"")
-            if rollback:
-                self.assertFalse(oauth.exists())
-                self.assertEqual((service.store / ("oauth-" + result["id"] + ".jsonl")).read_bytes(), audit)
-            else:
-                self.assertEqual(oauth.read_bytes(), audit)
-            self.assertEqual(primary.read_bytes(), b'{"at":"fixture","event":"mcp_http","status":200}\n')
+            self.assertEqual(primary.read_bytes(), audit)
 
     def test_update_order_and_persistence(self):
         self.run_fixture()
@@ -1637,8 +1629,8 @@ class MaintenanceTests(unittest.TestCase):
             self.kit = self.kit.rename(managed)
             (self.kit / ".git").mkdir(mode=0o700)
             fresh = m.Maintenance(self.root, self.kit)
-            archive = fresh.store / ("oauth-" + ident + ".jsonl")
-            audit = archive.read_bytes()
+            primary = fresh.state / "security-audit.jsonl"
+            audit = primary.read_bytes()
             with (patch.object(Path, "home", return_value=self.home),
                   patch.object(m, "git", return_value=NEW),
                   patch.object(fresh, "checkout", return_value=(NEW, "main")),
@@ -1656,7 +1648,7 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(recovered["diagnostic"], result["diagnostic"])
             self.assertTrue(recovered["archived"])
             self.assertFalse(fresh.enabled())
-            self.assertEqual(archive.read_bytes(), audit)
+            self.assertEqual(primary.read_bytes(), audit)
 
         self.run_fixture(rollback=True, exercise=exercise)
 

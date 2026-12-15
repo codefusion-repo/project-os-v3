@@ -13,7 +13,7 @@ from .lifecycle import exclusive_lifecycle, exclusive_lock, prepared_unit, snaps
 from .maintenance import DIGEST, TERMINAL, private_bytes, save, sync_dir, unique
 from .maintenance_guard import AUDIT_ARCHIVE, require_no_installation
 from .private_paths import private_directory, private_file
-from .security import AUDIT_NAMES, MAX_AUDIT_BYTES
+from .security import AUDIT_NAME, MAX_AUDIT_BYTES
 from .service_setup import write_new
 
 
@@ -40,10 +40,10 @@ def quiescent(maintenance):
 
 def audit_capacity(state):
     private_directory(state)
-    sizes = {name: private_file(state / name).st_size if os.path.lexists(state / name) else 0
-             for name in AUDIT_NAMES}
-    return {"limit_bytes": MAX_AUDIT_BYTES, "used_bytes": sum(sizes.values()),
-            "remaining_bytes": max(0, MAX_AUDIT_BYTES - sum(sizes.values())), "files": sizes}
+    path = state / AUDIT_NAME
+    size = private_file(path).st_size if os.path.lexists(path) else 0
+    return {"limit_bytes": MAX_AUDIT_BYTES, "used_bytes": size,
+            "remaining_bytes": max(0, MAX_AUDIT_BYTES - size), "files": {AUDIT_NAME: size}}
 
 
 def audit_status(maintenance):
@@ -72,11 +72,9 @@ def archive_audit(maintenance):
     pending = store / AUDIT_ARCHIVE
     manifest_name = "manifest.json"
     if not os.path.lexists(pending):
-        files = {name: audit_digest(state / name) for name in AUDIT_NAMES
-                 if os.path.lexists(state / name)}
-        if not files:
+        if not os.path.lexists(state / AUDIT_NAME):
             return audit_status(maintenance)
-        manifest = {"id": uuid.uuid4().hex, "sha256": files}
+        manifest = {"id": uuid.uuid4().hex, "sha256": {AUDIT_NAME: audit_digest(state / AUDIT_NAME)}}
         with tempfile.TemporaryDirectory(prefix=".audit-stage-", dir=store) as folder:
             stage = Path(folder)
             save(stage / manifest_name, manifest)
@@ -88,35 +86,26 @@ def archive_audit(maintenance):
     files = manifest["sha256"]
     ident = manifest["id"]
     if (not isinstance(ident, str) or not re.fullmatch(r"[0-9a-f]{32}", ident)
-            or not isinstance(files, dict) or not files or set(files) - set(AUDIT_NAMES)
-            or any(not isinstance(value, str) or not DIGEST.fullmatch(value) for value in files.values())):
+            or not isinstance(files, dict) or set(files) != {AUDIT_NAME}
+            or not isinstance(files[AUDIT_NAME], str) or not DIGEST.fullmatch(files[AUDIT_NAME])):
         raise ValueError("Invalid audit archive manifest")
     archive = store / ("audit-" + ident)
     published = os.path.lexists(archive)
-    # The legacy guard can contain logs already moved by an earlier writer.
-    # A visible destination is usable only with the exact same manifest.
     if published and private_bytes(archive / manifest_name, 16384) != raw:
         raise OSError("Audit archive manifest conflict")
-    expected_entries = {manifest_name, *files}
-    for directory in ((pending, archive) if published else (pending,)):
-        if {p.name for p in directory.iterdir()} - expected_entries:
-            raise OSError("Unexpected audit archive entry")
-    sources = {}
-    for name in AUDIT_NAMES:
-        copies = [directory / name for directory in (state, pending, archive)
-                  if os.path.lexists(directory / name)]
-        if name in files:
-            if len(copies) != 1 or audit_digest(copies[0]) != files[name]:
-                raise OSError("Audit archive integrity unconfirmed")
-            sources[name] = copies[0]
-        elif copies:
-            raise OSError("Unexpected audit file")
+    if {p.name for p in pending.iterdir()} != {manifest_name} or (
+            published and {p.name for p in archive.iterdir()} - {manifest_name, AUDIT_NAME}):
+        raise OSError("Unexpected audit archive entry")
+    saved = archive / AUDIT_NAME
+    copies = [path for path in (state / AUDIT_NAME, saved) if os.path.lexists(path)]
+    if len(copies) != 1 or audit_digest(copies[0]) != files[AUDIT_NAME]:
+        raise OSError("Audit archive integrity unconfirmed")
+    source = copies[0]
 
     # The lock can create maintenance without persisting its link from service.
     # Confirm both the guard and the destination link before moving any log.
     sync_file(pending / manifest_name)
-    for path in sources.values():
-        sync_file(path)
+    sync_file(source)
     sync_dir(state)
     sync_dir(pending)
     sync_dir(store)
@@ -131,13 +120,10 @@ def archive_audit(maintenance):
     sync_dir(archive)
     sync_dir(store)
 
-    for name in files:
-        path = sources[name]
-        saved = archive / name
-        if path != saved:
-            path.rename(saved)
-        if audit_digest(saved) != files[name]:
-            raise OSError("Audit archive integrity unconfirmed")
+    if source != saved:
+        source.rename(saved)
+    if audit_digest(saved) != files[AUDIT_NAME]:
+        raise OSError("Audit archive integrity unconfirmed")
     sync_dir(archive)
     sync_dir(pending)
     sync_dir(state)

@@ -215,9 +215,6 @@ class UpgradeTests(unittest.TestCase):
     def test_public_cli_confirms_physical_rollback_before_journal_release(self):
         self.public_cli_recovery(rollback_cut="after_restore")
 
-    def test_public_cli_recovers_rollback_cut_before_archiving_oauth(self):
-        self.public_cli_recovery(rollback_cut="before_archive")
-
     def test_public_cli_recovers_fenced_rollback_after_failed_transition(self):
         self.public_cli_recovery(rollback_cut="before_restore")
 
@@ -437,14 +434,15 @@ class UpgradeTests(unittest.TestCase):
                 self.rollback_preflight(m.Maintenance(root, self.kit), launcher)
             cli("fence")
             before_restore = rollback_cut == "before_restore"
-            intact = before_restore or rollback_cut == "before_archive"
+            intact = before_restore
+            audit = root / "state/security-audit.jsonl"
+            audit.touch(mode=0o600)
+            audit.write_bytes(b"fixture audit\n")
+            audit_before = (audit.stat().st_ino, audit.read_bytes())
             if intact:
-                sidecar = root / "state/oauth-audit.jsonl"
-                sidecar.touch(mode=0o600)
-                sidecar.write_bytes(b"fixture OAuth audit\n")
                 transaction = self.backup / upgrade.TRANSACTION
                 before = {path: (path.stat().st_ino, path.read_bytes()) for path in
-                          (sidecar, transaction, self.venv / upgrade.RECEIPT,
+                          (audit, transaction, self.venv / upgrade.RECEIPT,
                            self.backup / "previous" / upgrade.RECEIPT)}
             elif rollback_cut:
                 with (patch.object(upgrade, "finish", side_effect=OSError("cut after physical restore")),
@@ -531,14 +529,13 @@ class UpgradeTests(unittest.TestCase):
                 self.assertEqual((result["id"], result["recovery"]["state"], result["archived"]),
                                  (ident, "LOCAL_READY", True))
             self.assertEqual(db.read_bytes(), queue)
+            self.assertEqual((audit.stat().st_ino, audit.read_bytes()), audit_before)
             self.assertFalse(service.enabled())
             self.assertFalse(self.active.exists())
             self.assertEqual(service.lookup(ident)["previous"], record["previous"])
             if intact:
-                self.assertEqual(result["diagnostic"]["step"],
-                                 "restoring" if before_restore else "coordinator_recover")
+                self.assertEqual(result["diagnostic"]["step"], "restoring")
                 self.assertFalse(service.active.exists())
-                self.assertFalse((service.store / ("oauth-" + ident + ".jsonl")).exists())
                 self.assertFalse((self.backup / "candidate").exists())
                 for path, original in before.items():
                     self.assertEqual((path.stat().st_ino, path.read_bytes()), original)
@@ -653,11 +650,10 @@ class UpgradeTests(unittest.TestCase):
             cli("release")
             candidate = upgrade.identity(self.venv)
             self.assertEqual(candidate["receipt"]["sha"], self.sha)
-        audit = (service.state / "security-audit.jsonl", service.state / "oauth-audit.jsonl")
-        for idx, path in enumerate(audit):
-            path.touch(mode=0o600)
-            path.write_bytes(f"fixture audit {idx}\n".encode())
-        paths = (*audit, service.state / "jobs.sqlite3", service.state / m.FLAG)
+        audit = service.state / "security-audit.jsonl"
+        audit.touch(mode=0o600)
+        audit.write_bytes(b"fixture audit\n")
+        paths = (audit, service.state / "jobs.sqlite3", service.state / m.FLAG)
         (service.state / m.FLAG).touch(mode=0o600)
         before = {path: (path.stat().st_ino, path.read_bytes()) for path in paths}
         with service.locked():
