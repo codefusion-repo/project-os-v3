@@ -1288,7 +1288,7 @@ class Administration:
                     return False
                 actions = {
                     "admission": "Comprueba el receipt y el registro local de mantenimiento.",
-                    "github_main": "Comprueba acceso a main canónico con la sesión GitHub nativa.",
+                    "github_main": "Comprueba acceso público a main canónico.",
                     "github_run": "Comprueba el run de CI de la revisión integrada.",
                     "github_checks": "Comprueba los checks requeridos de la revisión integrada.",
                     "github_rules": "Comprueba las reglas y los checks requeridos de main.",
@@ -1310,13 +1310,13 @@ class Administration:
             if self.ui.confirm("Instalar revisión integrada" if observed == "none" else "Autorizar un nuevo intento", [
                     *([f'Solicitud anterior {observed}: {previous["state"]}.'] if observed != "none" else []),
                     *(["Recuperación local anterior confirmada."] if recovered else []),
-                    "✓ CI integrado verificado por el coordinador",
+                    "Candidato de CI integrado consultado; aún no autorizado.",
                     "Actual: " + result["expected_sha"],
                     "Destino: " + result["target_sha"],
                     "Wheel SHA-256: " + result["wheel_sha256"],
                     "CI: " + str(result["ci_run_id"]),
                     "Si hace falta, se reparará el entorno UI instalado.",
-                    "El coordinador verifica CI, receipt y quiescencia antes de cambiar el runtime."]):
+                    "El coordinador requiere la sesión GitHub nativa y acredita CI, receipt y quiescencia antes de cambiar el runtime."]):
                 ident = result["request_id"]
                 try:
                     reply = self.local.distribution_gate("apply_bridge_update", query, result)
