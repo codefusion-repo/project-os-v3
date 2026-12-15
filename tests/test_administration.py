@@ -1139,26 +1139,26 @@ class ProductMenu(unittest.TestCase):
                 path = root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(source)
-            refs = Mock(stdout=(sha + "\n" + sha + "\n").encode())
             with (patch.object(selector, "ROOT", root),
                   patch.object(local, "distribution_expected", return_value=True),
                   patch.object(local, "managed_revision", return_value=sha) as managed,
                   patch.object(local, "git_document", side_effect=lambda _r, _sha, relative, **kw:
-                               sources[relative]) as document,
-                  patch.object(local, "git", return_value=refs) as git):
+                               sources[relative]) as document):
                 admin, provider, guard = selector.load_tools(
                     "administration_tui", "provider_setup", "maintenance_guard", require_managed=True)
                 self.assertTrue(admin.loaded and provider.loaded and provider.policy.loaded and guard.loaded)
                 self.assertIs(provider._verified_local, local)
                 self.assertEqual(provider._verified_revision, sha)
-                managed.assert_called_once_with(root, clean=True)
-                self.assertEqual(document.call_count, 4)
-                git.assert_called_once_with(root, "rev-parse", "HEAD", local.INSTALL_REF, isolated=True, timeout=5)
-                refs.stdout = ("b" * 40 + "\n" + sha + "\n").encode()
-                with self.assertRaisesRegex(ValueError, "revisión instalada cambió"):
-                    selector.load_tools("provider_setup", require_managed=True)
                 self.assertEqual(managed.call_count, 2)
-                refs.stdout = (sha + "\n" + sha + "\n").encode()
+                self.assertEqual(managed.call_args_list[0].args, (root,))
+                self.assertEqual(managed.call_args_list[0].kwargs, {"clean": True})
+                managed.assert_called_with(root)
+                self.assertEqual(document.call_count, 4)
+                for changed in ("b" * 40, None):
+                    managed.side_effect = [sha, changed]
+                    with self.assertRaisesRegex(ValueError, "revisión instalada cambió"):
+                        selector.load_tools("provider_setup", require_managed=True)
+                managed.side_effect = None
                 (root / "tools/provider_setup.py").write_text("raise AssertionError('unverified source')\n")
                 with self.assertRaisesRegex(ValueError, "fuente operativa"):
                     selector.load_tools("provider_setup", require_managed=True)
@@ -1280,8 +1280,7 @@ class ProductionAdministration(unittest.TestCase):
             with (patch.object(selector, "ROOT", root),
                   patch.object(local, "distribution_expected", return_value=True),
                   patch.object(local, "managed_revision", return_value=sha) as revision,
-                  patch.object(local, "git_document", return_value=source) as document,
-                  patch.object(local, "git", return_value=Mock(stdout=(sha + "\n" + sha + "\n").encode()))):
+                  patch.object(local, "git_document", return_value=source) as document):
                 with self.assertRaisesRegex(ValueError, "fuente operativa"):
                     tui.Administration(selector, providers, ui=ui)
                 helper.write_text(source)

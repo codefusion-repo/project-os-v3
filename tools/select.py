@@ -125,13 +125,10 @@ def load_tools(*names, require_managed=False):
         return module
 
     modules = tuple(load(name) for name in names)
-    if sha:
-        # A concurrent installation can move the refs during module loading.
-        # Do not return modules from a different installed revision.
-        refs = project_local.git(ROOT, 'rev-parse', 'HEAD', project_local.INSTALL_REF,
-                                 isolated=True, timeout=5).stdout.splitlines()
-        if refs != [sha.encode(), sha.encode()] or os.path.lexists(ROOT / '.git/project-os-ui-pending'):
-            raise ValueError('La revisión instalada cambió durante la carga.')
+    # At handoff, recheck mutable identity (origin, refs, history and journal).
+    # The exact loaded bytes already passed the full clean checkout check.
+    if sha and project_local.managed_revision(ROOT) != sha:
+        raise ValueError('La revisión instalada cambió durante la carga.')
     return modules
 
 
