@@ -70,7 +70,7 @@ Utiliza el ID original de 64 caracteres hexadecimales. El launcher admite tambi�
 
 Un corte entre la publicación del ref integrado y la del instalado puede dejar `integrated-main-v1` adelantado tras recuperar el predecesor. Si HEAD, `installed-v1` y el launcher vuelven a coincidir, comprueba la apertura normal y reintenta la actualización verificada de Bridge cuando proceda. En ese estado `-Reparar` conserva la divergencia y no reconstruye la UI. Si tampoco abre, usa `bridge-local` para consultar el estado y conserva el ID y los respaldos para diagnóstico. No fuerces los refs.
 
-### Renovar TLS o archivar auditoría
+### Renovar TLS y consultar auditoría
 
 Como propietario WSL consulta incluso si falla HTTPS:
 
@@ -81,12 +81,11 @@ bridge_root="$HOME/.project-os-bridge"
 "$bridge_python" -I -m project_os_bridge.admin --root "$bridge_root" audit-status
 ```
 
-Revisa vigencia de CA y servidor y saldo de auditoría (4 MiB). Espera Jobs, limpieza y mantenimiento resueltos. Desconecta y verifica la parada de la unidad. Ejecuta solo la acción necesaria con las mismas variables.
+Revisa la vigencia de CA y servidor. `audit-status` indica el tamaño activo y el margen hasta la siguiente rotación (4 MiB); no requiere detener el servicio. La auditoría elimina automáticamente entradas antiguas al alcanzar el límite durante la escritura. No necesita archivado manual. Para renovar TLS, espera Jobs, limpieza y mantenimiento resueltos, desconecta y verifica la parada de la unidad.
 
 - `"$bridge_python" -I -m project_os_bridge.admin --root "$bridge_root" renew-tls` valida CA, clave, certificado y handshake antes de publicar. Conserva las identidades.
-- `"$bridge_python" -I -m project_os_bridge.admin --root "$bridge_root" archive-audit` conserva originales y manifiesto SHA-256 privado en `service/maintenance/audit-<id>`.
 
-Con `renewal_pending` o `archive_pending` conserva la guarda, mantén el servicio detenido y repite la misma acción. El archivo pendiente deja saldo cero. La renovación sustituye candidatos vencidos y sin guarda inicia otra renovación. Comprueba el estado antes de reconectar, luego HTTPS local y `health` autenticado.
+Con `renewal_pending` conserva la guarda, mantén el servicio detenido y repite la renovación. La renovación sustituye candidatos vencidos y sin guarda inicia otra renovación. Comprueba el estado antes de reconectar, luego HTTPS local y `health` autenticado.
 
 ## Desinstalar Luchtar
 

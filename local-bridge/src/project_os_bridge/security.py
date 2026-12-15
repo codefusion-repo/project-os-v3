@@ -11,7 +11,10 @@ from http import HTTPStatus
 
 from starlette.responses import JSONResponse
 
-from .workos_auth import private_directory, AuthObservation, AuthOutcome, auth_outcome
+from .maintenance import sync_dir
+from .private_paths import private_directory, private_file
+from .service_setup import write_new
+from .workos_auth import AuthObservation, AuthOutcome, auth_outcome
 
 MAX_AUDIT_BYTES = 4 * 1024 * 1024
 
@@ -43,7 +46,7 @@ class Audit:
         data = (json.dumps(event) + "\n").encode()
         with self.lock:
             private_directory(self.root)
-            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
                          | os.O_CLOEXEC | os.O_CREAT, 0o600)
             try:
                 st = os.fstat(fd)
@@ -51,8 +54,23 @@ class Audit:
                         or st.st_nlink != 1 or st.st_mode & 0o077):
                     raise PermissionError("Unsafe audit file")
                 if st.st_size + len(data) > MAX_AUDIT_BYTES:
-                    raise OSError("Audit capacity reached")
-                if os.write(fd, data) != len(data):
+                    # Keep the recent half, dropping only whole old records.
+                    # A fixed private staging file is disposable until replace.
+                    keep = MAX_AUDIT_BYTES // 2
+                    tail = os.pread(fd, keep, st.st_size - keep)
+                    if len(tail) != keep:
+                        raise OSError("Incomplete audit read")
+                    tail = tail.partition(b"\n")[2]
+                    tail = tail[:tail.rfind(b"\n") + 1]
+                    candidate = self.root / ".security-audit.next"
+                    if os.path.lexists(candidate):
+                        private_file(candidate)
+                        candidate.unlink()
+                    write_new(candidate, tail + data)
+                    os.replace(candidate, self.path)
+                    sync_dir(self.root)
+                elif os.write(fd, data) != len(data):
+                    os.ftruncate(fd, st.st_size)
                     raise OSError("Incomplete audit")
             finally:
                 os.close(fd)
@@ -87,7 +105,7 @@ class RequestGate:
             if record_rejection:
                 self.last_rejection=now
         # Check audit availability before forwarding any admitted request.
-        # A 503 here is fail-closed; audit saturation requires local maintenance.
+        # A 503 here is fail-closed on an actual audit I/O or safety failure.
         if not allowed:
             if record_rejection:
                 try:

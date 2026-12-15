@@ -18,7 +18,7 @@ from starlette.testclient import TestClient
 from project_os_bridge.authenticated import build_http_app
 from project_os_bridge.workos_auth import Verifier, JWKS, SCOPE, CLIENT_ID, load_config
 from project_os_bridge.core import Jobs
-from project_os_bridge.security import Audit, MAX_AUDIT_BYTES, AUDIT_NAME
+from project_os_bridge.security import Audit, AUDIT_NAME, MAX_AUDIT_BYTES
 from project_os_bridge.workos_auth import AuthOutcome, auth_outcome
 
 ISSUER="https://fixture.authkit.app"
@@ -420,7 +420,7 @@ class AuthTests(unittest.TestCase):
         self.assertEqual([json.loads(line)["status"] for line in
                           audit.path.read_text().splitlines()], [100])
 
-    def test_auth_outcome_audit_validation_and_capacity(self):
+    def test_auth_outcome_audit_validation(self):
         audit = Audit(self.root)
         for invalid in (True, 200.0, "200", 99, 600):
             with self.assertRaises(ValueError):
@@ -433,14 +433,18 @@ class AuthTests(unittest.TestCase):
         event = json.loads(audit.path.read_text())
         self.assertEqual(event["auth_outcome"], "TOKEN_EXPIRED")
         self.assertEqual(set(event), {"at", "event", "status", "auth_outcome"})
-        with audit.path.open("ab") as stream:
-            stream.truncate(MAX_AUDIT_BYTES)
-        jobs = Jobs(self.root)
-        app = build_http_app(self.verifier, jobs)
-        with TestClient(app, base_url="http://127.0.0.1:8765") as client:
-            self.assertEqual(client.post("/mcp", headers={"Authorization": "Bearer " + self.token()}).status_code, 503)
-        self.assertEqual(audit.path.stat().st_size, MAX_AUDIT_BYTES)
-        self.assertEqual(self.fetch.call_count, 0)
+
+    def test_concurrent_audit_writes_rotate_once_and_keep_new_records(self):
+        audit = Audit(self.root)
+        audit.record(100)
+        line = audit.path.read_bytes()
+        audit.path.write_bytes(line * (MAX_AUDIT_BYTES // len(line)))
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(audit.record, range(201, 209)))
+        raw = audit.path.read_bytes()
+        self.assertLess(len(raw), MAX_AUDIT_BYTES // 2 + 4096)
+        self.assertCountEqual([json.loads(line)["status"] for line in raw.splitlines()[-8:]],
+                              range(201, 209))
 
     def test_audit_rejects_unsafe_path_and_partial_write(self):
         audit = Audit(self.root)
