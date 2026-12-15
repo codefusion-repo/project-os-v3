@@ -8,6 +8,7 @@ import pty
 from runpy import run_path
 from types import SimpleNamespace
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -108,9 +109,14 @@ def canonical_json(endpoint):
     if endpoint == "commits/" + main:
         return {{"sha": main}}
     if endpoint.startswith("actions/runs?"):
+        if data.get("offline"):
+            raise ProjectError("fixture transport unavailable")
+        if data.get("move_to"):
+            subprocess.check_call(["/usr/bin/git", "--git-dir", {str(self.remote)!r},
+                                   "update-ref", "refs/heads/main", data["move_to"]])
         repo = {{"id": 1456935737}}
         return {{"total_count": 1, "workflow_runs": [{{
-            "id": 42, "workflow_id": 417662346, "path": ".github/workflows/selector-ci.yml",
+            "id": data.get("run_id", 42), "workflow_id": 417662346, "path": ".github/workflows/selector-ci.yml",
             "repository": repo, "head_repository": repo, "head_branch": "main", "head_sha": main,
             "event": data.get("event", "push"), "run_attempt": 1, "check_suite_id": 7,
             "status": data.get("status", "completed"), "conclusion": data.get("conclusion", "success")}}]}}
@@ -243,7 +249,7 @@ def canonical_json(endpoint):
         pip, = (self.kit / ".venv").glob("*/bin/pip")
         self.assertTrue(pip.read_text().startswith(f"#!{pip.parent}/python"))
         log = self.git(self.kit, "reflog", "--format=%gs", "refs/project-os/installed-v1")
-        self.assertIn("CI 42 wheel " + "a" * 64, log)
+        self.assertEqual(log, "CI 42")
         self.assertFalse((self.home / ".project-os-bridge").exists())
         copies = [self.home / name for name in ("clone-a", "clone-b")]
         for clone in copies:
@@ -669,7 +675,7 @@ service.prepare_ui(current, target)
         with patch.dict(os.environ, self.env):
             self.assertFalse(install(confirm, startup=True))  # current
             target = self.next_main()
-            for failure in ({"expired": True}, {"offline": True}):
+            for failure in ({"conclusion": "failure"}, {"offline": True}):
                 self.set_evidence(**failure)
                 self.assertFalse(install(confirm, startup=True))
             confirm.assert_not_called()
@@ -739,7 +745,7 @@ service.prepare_ui(current, target)
                     self.kit / ".venv/.project-os-v3", self.kit / ".git/logs/refs/project-os/installed-v1"]
         before = {file: (file.stat().st_ino, file.stat().st_mtime_ns, file.read_bytes()) for file in observed}
         refs = self.git(self.kit, "show-ref")
-        self.set_evidence(expired=True)
+        self.set_evidence(conclusion="failure")
         result = self.install(reply="n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("al día", result.stdout)
@@ -922,22 +928,40 @@ service.prepare_ui(current, target)
                 install(rejected, expected_revision="f" * 40, initial_approved=True)
             self.assertFalse(self.kit.exists())
             rejected.assert_not_called()
-            # A new attempt or expired receipt after root preparation must
-            # still block this publication, even with preauthorized consent.
-            for failure in ({"status": "in_progress"}, {"expired": True}, {"api_main": "b" * 40}):
+            # Autonomous UI installation still rejects unaccredited CI.
+            for failure in ({"status": "in_progress"}, {"conclusion": "failure"}, {"event": "pull_request"}):
                 self.set_evidence(**failure)
                 with self.assertRaises(policy["ProjectError"]):
                     install(rejected, expected_revision=self.sha, initial_approved=True)
                 self.assertFalse(self.kit.exists())
-            self.set_evidence()
-            # A successful preauthorized initial publication asks no questions.
+            # The UI is independent of the Bridge wheel receipt.
+            self.set_evidence(expired=True, digest="invalid")
             mask = os.umask(0o077)
             try:
-                original = install.__globals__["canonical_json"]
-                with patch.dict(install.__globals__, {"canonical_json": Mock(side_effect=original)}) as scope:
-                    self.assertTrue(install(rejected, expected_revision=self.sha, initial_approved=True))
-                    self.assertEqual(scope["canonical_json"].call_count, 6)
-                    self.assertEqual(scope["canonical_json"].call_args_list[-1].args[0], "git/ref/heads/main")
+                scope = install.__globals__
+                original = scope["canonical_json"]
+                with patch.dict(scope, {"canonical_json": Mock(side_effect=original),
+                                        "check_git_main": Mock(wraps=scope["check_git_main"])}):
+                    self.assertEqual(scope["ui_ci_run"](self.sha, None, None), 42)
+                    scope["canonical_json"].assert_called_once()
+                    self.assertTrue(scope["canonical_json"].call_args.args[0].startswith("actions/runs?"))
+                    scope["canonical_json"].reset_mock()
+                    with self.assertRaisesRegex(policy["ProjectError"], "fuente administrativa protegida"):
+                        install(rejected, source=self.staging, expected_revision=self.sha, initial_approved=True, ci_run=42)
+                    # Simulate the already verified root-owned staging of WSL.
+                    # No REST is allowed from the operator, and only one final main guard.
+                    with patch.dict(scope, {"trusted_stage": Mock(return_value=f"{self.sha}:42".encode("ascii"))}):
+                        for sha, run in (("f" * 40, 42), (self.sha, 43)):
+                            with self.assertRaisesRegex(policy["ProjectError"], "SHA o CI distinto"):
+                                install(rejected, source=self.staging, expected_revision=sha,
+                                        initial_approved=True, ci_run=run)
+                            self.assertFalse(self.kit.exists())
+                        scope["trusted_stage"].reset_mock()
+                        self.assertTrue(install(rejected, source=self.staging, expected_revision=self.sha,
+                                                initial_approved=True, ci_run=42))
+                        scope["trusted_stage"].assert_called_once_with(self.staging)
+                    scope["canonical_json"].assert_not_called()
+                    scope["check_git_main"].assert_called_once_with(self.kit, self.sha)
             finally:
                 os.umask(mask)
             self.assertTrue(self.launcher.is_file())
@@ -946,6 +970,35 @@ service.prepare_ui(current, target)
                 install(rejected, expected_revision=self.sha, initial_approved=True)
             self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
             rejected.assert_not_called()
+
+    def test_protected_ci_snapshot_identity_and_permissions(self):
+        policy = run_path(str(ROOT / POLICY))
+        check = policy["ui_ci_run"]
+        scope = check.__globals__
+        stage = Path("/opt/fixture-stage")
+        verifier = stage / POLICY
+        snapshot = stage / "ci-snapshot"
+        identity = f"{self.sha}:42".encode("ascii")
+        directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+        file = SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=0, st_nlink=1, st_size=len(identity))
+        with (patch.dict(scope, {"__file__": str(verifier)}),
+              patch.object(Path, "lstat", lambda path: file if path in (verifier, snapshot) else directory),
+              patch.object(Path, "read_bytes", return_value=identity) as read):
+            self.assertEqual(check(self.sha, stage, 42), 42)
+            read.assert_called_once_with()
+            for sha, run in (("f" * 40, 42), (self.sha, 43)):
+                with self.assertRaisesRegex(policy["ProjectError"], "SHA o CI distinto"):
+                    check(sha, stage, run)
+            for field, value in (("st_uid", 1000), ("st_mode", stat.S_IFLNK | 0o777),
+                                 ("st_mode", stat.S_IFREG | 0o666), ("st_nlink", 2), ("st_size", 61)):
+                def inspect(path):
+                    if path == snapshot:
+                        return SimpleNamespace(**{**vars(file), field: value})
+                    return file if path == verifier else directory
+                read.reset_mock()
+                with patch.object(Path, "lstat", inspect), self.assertRaisesRegex(policy["ProjectError"], "staging ajena"):
+                    check(self.sha, stage, 42)
+                read.assert_not_called()
 
     def test_public_evidence_reports_quota_without_retrying(self):
         policy = run_path(str(ROOT / POLICY))
@@ -1013,18 +1066,27 @@ service.prepare_ui(current, target)
         self.assertFalse(self.kit.exists())
         self.assertFalse(self.launcher.exists())
 
-    def test_rejects_local_sha_wrong_ci_digest_moved_main_and_offline(self):
+    def test_rejects_unaccredited_ci_and_main_move_before_final_publication(self):
         candidate = self.next_main(publish=False)
-        for evidence in ({"status": "in_progress"}, {"conclusion": "failure"}, {"digest": "invalid"},
-                         {"expired": True}, {"offline": True}, {"api_main": candidate}, {"move_to": candidate}):
+        for evidence in ({"status": "in_progress"}, {"conclusion": "failure"},
+                         {"event": "pull_request"}, {"offline": True}, {"api_main": candidate}):
             with self.subTest(evidence=evidence):
                 self.set_evidence(**evidence)
                 self.assertNotEqual(self.install().returncode, 0)
                 self.assertFalse(self.kit.exists())
                 self.assertFalse(self.launcher.exists())
+        self.set_evidence(move_to=candidate)
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("main cambió", result.stderr)
+        self.assertFalse(self.launcher.exists())
+        pending = self.kit / ".git/project-os-ui-pending"
+        journal = pending.read_bytes()
+        self.assertEqual(self.git(self.kit, "rev-parse", "HEAD"), self.sha)
         self.remote.rename(self.home / "offline")
         self.assertNotEqual(self.install().returncode, 0)
-        self.assertFalse(self.kit.exists())
+        self.assertEqual(pending.read_bytes(), journal)
+        self.assertFalse(self.launcher.exists())
 
     def test_command_collision_and_technical_help(self):
         self.launcher.parent.mkdir(parents=True)
@@ -1065,7 +1127,10 @@ service.prepare_ui(current, target)
         self.assertIn("DO NOT MATCH THE HASHES", initial.stderr)
         self.assertIn("consulta la recuperación local", initial.stderr)
         self.assertFalse(self.launcher.exists())
-        self.assertTrue((self.kit / ".git/project-os-ui-pending").is_file())
+        pending = self.kit / ".git/project-os-ui-pending"
+        self.assertTrue(pending.is_file())
+        # The pre-release journal used to include an unrelated Bridge digest.
+        pending.write_bytes(pending.read_bytes().rstrip(b"\n") + b" " + b"a" * 64 + b"\n")
         self.ui_wheel.write_bytes(self.approved_wheel)
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1168,7 +1233,7 @@ service.prepare_ui(current, target)
         self.assertEqual(retired.read_bytes(), attempt)
         self.check_prompt(latest)
 
-    def test_retires_expired_precommit_attempt_after_main_ref_lock(self):
+    def test_retires_failed_ci_precommit_attempt_after_main_ref_lock(self):
         self.bootstrap_ui()
         old_launcher = self.launcher.read_bytes()
         with (self.staging / "tools/launcher.py").open("a") as source:
@@ -1187,10 +1252,10 @@ service.prepare_ui(current, target)
         journal = pending.read_bytes()
         refs = self.git(self.kit, "show-ref")
 
-        self.set_evidence(expired=True)
+        self.set_evidence(conclusion="failure")
         declined = self.install(reply="n", menu="home")
         self.assertEqual(declined.returncode, 0, declined.stderr)
-        self.assertIn("vencido", declined.stdout)
+        self.assertIn("CI integrado pendiente", declined.stdout)
         self.assertIn("Retirar actualización interrumpida", declined.stdout)
         self.assertEqual(self.git(self.kit, "show-ref"), refs)
         self.assertEqual(pending.read_bytes(), journal)
@@ -1200,7 +1265,7 @@ service.prepare_ui(current, target)
         self.assertIn("Retirar actualización interrumpida", offline.stdout)
         self.assertNotIn("fixture TUI", offline.stdout)
         self.assertEqual(pending.read_bytes(), journal)
-        self.set_evidence(expired=True)
+        self.set_evidence(conclusion="failure")
 
         main_lock = self.kit / ".git/refs/heads/main.lock"
         main_lock.touch()
@@ -1241,7 +1306,7 @@ service.prepare_ui(current, target)
 
         fresh = self.install()
         self.assertEqual(fresh.returncode, 1, fresh.stderr)
-        self.assertIn("vencido", fresh.stderr)
+        self.assertIn("CI integrado pendiente", fresh.stderr)
         self.assertFalse(sentinel.exists())
         self.assertFalse(pending.exists())
 
@@ -1253,8 +1318,8 @@ service.prepare_ui(current, target)
         occupied = archive.with_name(archive.name + "-1")
         installed_lock = self.kit / ".git/refs/project-os/installed-v1.lock"
         journals = []
-        for digest in ("a" * 64, "b" * 64):
-            self.set_evidence(digest=digest)
+        for run_id in (42, 43):
+            self.set_evidence(run_id=run_id)
             installed_lock.touch()
             try:
                 cut = self.install()
@@ -1262,7 +1327,7 @@ service.prepare_ui(current, target)
                 installed_lock.unlink()
             self.assertEqual(cut.returncode, 1, cut.stderr)
             journals.append(pending.read_bytes())
-            self.assertIn(digest.encode(), journals[-1])
+            self.assertEqual(journals[-1].splitlines()[1], str(run_id).encode())
             self.set_evidence(offline=True)
             retired = self.install()
             self.assertEqual(retired.returncode, 0, retired.stderr)
@@ -1290,10 +1355,10 @@ service.prepare_ui(current, target)
             source.write(f"Path({str(sentinel)!r}).touch()\n")
         previous = self.sha
         # Two directions share the same partial Git boundary. First retire
-        # with expired evidence, then resume a later apt revision.
-        for expired in (True, False):
+        # with failed CI, then resume a later eligible revision.
+        for failed in (True, False):
             with (self.staging / "tools/launcher.py").open("a") as source:
-                source.write(f"\n# Candidate {expired}.\n")
+                source.write(f"\n# Candidate {failed}.\n")
             target = self.next_main()
             self.set_evidence()
             main_lock.touch()
@@ -1322,7 +1387,7 @@ service.prepare_ui(current, target)
             self.assertEqual(self.git(self.kit, "show-ref"), refs)
             tracked.write_bytes(original)
 
-            self.set_evidence(expired=expired)
+            self.set_evidence(conclusion="failure" if failed else "success")
             declined = self.install(reply="n")
             self.assertEqual(declined.returncode, 0, declined.stderr)
             self.assertEqual(pending.read_bytes(), journal)
@@ -1332,11 +1397,11 @@ service.prepare_ui(current, target)
             recovered = self.install()
             self.assertEqual(recovered.returncode, 0, recovered.stderr)
             self.assertFalse(pending.exists())
-            expected = previous if expired else target
+            expected = previous if failed else target
             for ref in ("HEAD", "refs/project-os/installed-v1", "refs/project-os/integrated-main-v1"):
                 self.assertEqual(self.git(self.kit, "rev-parse", ref), expected)
             self.assertEqual(self.git(self.kit, "status", "--porcelain"), "")
-            if expired:
+            if failed:
                 self.assertEqual(pending.with_name("project-os-ui-retired-" + target).read_bytes(), journal)
                 self.assertEqual(self.launcher.read_bytes(), old_launcher)
                 self.assertFalse(sentinel.exists())

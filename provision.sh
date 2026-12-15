@@ -12,7 +12,7 @@ if [ "$(id -u)" != 0 ] || [ ! -t 0 ] || [ ! -t 1 ] || [ ! -t 2 ] ||
 fi
 
 [ "$#" = 6 ] || exit 1
-printf '%s\n' "$5" | grep -Eq '^[0-9a-f]{40}:[0-9a-f]{64}$' || exit 1
+printf '%s\n' "$5" | grep -Eq '^[0-9a-f]{40}:[0-9a-f]{64}:[1-9][0-9]{0,18}$' || exit 1
 case "$6" in new|new-approved|approved:1000) ;; ""|*[!0-9]*) exit 1 ;; esac
 if [ "$1" = mirrored ] && { [ "$(wslinfo --networking-mode)" != mirrored ] ||
     ! getent ahosts api.github.com >/dev/null; }; then
@@ -43,7 +43,7 @@ if [ ! -x /usr/bin/python3.12 ] || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; 
     apt-get install --no-install-recommends --no-remove --no-upgrade -y python3.12 ca-certificates
 fi
 exec /usr/bin/python3.12 -ISB -c '
-import base64, configparser, hashlib, json, re, runpy, stat, subprocess, sys, tempfile, urllib.request
+import base64, configparser, hashlib, re, runpy, stat, subprocess, sys, tempfile, urllib.request
 from pathlib import Path
 
 repo = "codefusion-repo/project-os-v3"
@@ -63,9 +63,11 @@ def bootstrap():
     parent = Path("/opt").lstat()
     if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022:
         raise SystemExit("Se requiere /opt de root sin escritura de grupo ni de terceros.")
-    sha, expected_digest = sys.argv[6].split(":")
-    if not re.fullmatch("[0-9a-f]{40}", sha) or not re.fullmatch("[0-9a-f]{64}", expected_digest):
+    sha, expected_digest, run = sys.argv[6].split(":")
+    if (not re.fullmatch("[0-9a-f]{40}", sha) or not re.fullmatch("[0-9a-f]{64}", expected_digest)
+            or not re.fullmatch("[1-9][0-9]{0,18}", run)):
         raise ValueError()
+    ci_run = int(run)
     resumed = sys.argv[7] == "approved:1000"
     name = "local-bridge/src/project_os_bridge/distribution.py"
     def official(path, revision=sha):
@@ -92,10 +94,8 @@ def bootstrap():
         exec(compile(administrative, str(entry), "exec"), scope)
         policy = scope["POLICY"]
     else:
-        if json.loads(get("https://api.github.com/repos/" + repo + "/git/ref/heads/main"))["object"]["sha"] != sha:
-            raise SystemExit("main cambió durante la preparación. Repite la entrada.")
-        if Path(sys.argv[1]).read_bytes() != official("provision.sh"):
-            raise SystemExit("La entrada no coincide con main. Vuelve a obtenerla del remoto oficial.")
+        # Windows fetched this payload by SHA and accredited its integrated CI.
+        # Only the administrative sources need to match the registered digest.
         policy = official(name)
         code = official("tools/wsl.py")
         first, rest = code.split(b"\n", 1)
@@ -109,25 +109,23 @@ def bootstrap():
         verifier = source / name
         verifier.parent.mkdir(parents=True)
         verifier.write_bytes(policy)
+        (source / "ci-snapshot").write_bytes(f"{sha}:{ci_run}".encode("ascii"))
         admin = source / "wsl.py"
         admin.write_bytes(administrative)
         if not resumed:
             gate = runpy.run_path(str(verifier))
-            try:
-                run, wheel = gate["evidence"](sha)
-            except gate["ProjectError"] as error:
-                raise SystemExit(str(error)) from None
-            print(f"main {sha} · CI {run} · wheel {wheel}", flush=True)
+            print(f"Revisión {sha} · CI {ci_run} acreditado desde Windows", flush=True)
         # The operator can read but cannot edit the verified stage.
         for path in source.rglob("*"):
             path.chmod(0o755 if path.is_dir() else 0o644)
         source.chmod(0o755)
         if resumed:
-            scope["provision"](source, sha, None, sys.argv[2:6] + sys.argv[7:])
+            scope["provision"](source, sha, None, sys.argv[2:6] + sys.argv[7:], ci_run=ci_run)
             return
         runpy.run_path(str(admin))["provision"](source, sha, gate["atomic_file"], sys.argv[2:6] + sys.argv[7:],
                                                verify_previous=lambda previous:
-                                                   gate["previous_administrative_source"](previous, sha, official))
+                                                   gate["previous_administrative_source"](previous, sha, official),
+                                               ci_run=ci_run)
 
 try:
     bootstrap()

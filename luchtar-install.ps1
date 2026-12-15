@@ -302,8 +302,9 @@ function Get-DefaultUid($Name) {
     return $uid
 }
 
-function Start-Ubuntu($Name, $Payload, $Values, $Path, $Initial, $Sha) {
-    if ($Sha -cnotmatch '^[0-9a-f]{40}$' -or $script:AdministrativeDigest -cnotmatch '^[0-9a-f]{64}$') {
+function Start-Ubuntu($Name, $Payload, $Values, $Path, $Initial, $Sha, $Run) {
+    if ($Sha -cnotmatch '^[0-9a-f]{40}$' -or $script:AdministrativeDigest -cnotmatch '^[0-9a-f]{64}$' -or
+        "$Run" -cnotmatch '^[1-9][0-9]{0,18}$') {
         throw 'Revision administrativa no acreditada. Repite el registro oficial.'
     }
     $mode = if ($Values.networkingMode -in 'nat','mirrored') { $Values.networkingMode.ToLowerInvariant() } else { '-' }
@@ -312,7 +313,7 @@ function Start-Ubuntu($Name, $Payload, $Values, $Path, $Initial, $Sha) {
     $params = @('--distribution',$Name,'--user','root','--cd','/','--exec',
                 '/usr/bin/env','-i','PATH=/usr/sbin:/usr/bin:/sbin:/bin','HOME=/root','/bin/sh','-c',
                 $prepare,'sh',$Payload,$mode,(Get-KiB $Values.memory -Memory),$cpu,(Get-KiB $Values.swap),
-                "$($Sha):$($script:AdministrativeDigest)")
+                "$($Sha):$($script:AdministrativeDigest):$Run")
     if ($Initial -eq 'existing') { $Initial = Get-DefaultUid $Name }
     & $script:Wsl @params $Initial
     if ($LASTEXITCODE -eq 75) {
@@ -337,17 +338,47 @@ function Start-Ubuntu($Name, $Payload, $Values, $Path, $Initial, $Sha) {
 }
 
 function Get-OfficialFile($Sha, $File) {
-    $entry = Invoke-RestMethod "$script:Repo/contents/${File}?ref=$Sha" -MaximumRedirection 0
-    if ($entry.type -ne 'file' -or $entry.encoding -ne 'base64' -or !$entry.content) {
+    if ($Sha -cnotmatch '^[0-9a-f]{40}$' -or $File -cnotin @(
+        'luchtar-install.ps1','provision.sh','tools/wsl.py','local-bridge/src/project_os_bridge/distribution.py')) {
+        throw 'Ruta o revision oficial invalida.'
+    }
+    $url = "https://raw.githubusercontent.com/codefusion-repo/project-os-v3/$Sha/$File"
+    $entry = Invoke-WebRequest -Uri $url -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 25
+    if ($entry.StatusCode -ne 200 -or $entry.RawContentStream.Length -lt 1 -or $entry.RawContentStream.Length -gt 262144) {
         throw "No se confirmo $File en el repositorio oficial."
     }
-    return $entry.content -replace '\s',''
+    return [Convert]::ToBase64String($entry.RawContentStream.ToArray())
 }
 
 function Get-MainRevision {
     $sha = (Invoke-RestMethod "$script:Repo/git/ref/heads/main" -MaximumRedirection 0).object.sha
     if ($sha -cnotmatch '^[0-9a-f]{40}$') { throw 'No se confirmo main.' }
     return $sha
+}
+
+function Assert-RegisteredMain {
+    if ((Get-MainRevision) -cne $script:RegisteredRevision) {
+        throw 'main cambio desde el registro. Repite el registro oficial antes de preparar Ubuntu. Se conserva el destino.'
+    }
+}
+
+# One CI snapshot for the selected revision, before administrative preparation.
+function Get-IntegratedRun($Sha) {
+    if ($Sha -cnotmatch '^[0-9a-f]{40}$') { throw 'Revision oficial invalida.' }
+    $data = Invoke-RestMethod "$script:Repo/actions/runs?head_sha=$Sha&event=push&branch=main&per_page=100" -MaximumRedirection 0
+    $runs = @($data.workflow_runs)
+    if ($null -eq $data.total_count -or $data.total_count -ne $runs.Count) { throw 'Respuesta de CI incompleta.' }
+    $matching = @($runs | Where-Object {
+        $_.workflow_id -eq 417662346 -and ($_.path -split '@',2)[0] -ceq '.github/workflows/selector-ci.yml' -and
+        $_.event -ceq 'push' -and $_.head_branch -ceq 'main' -and $_.head_sha -ceq $Sha -and
+        $_.repository.id -eq 1456935737 -and $_.head_repository.id -eq 1456935737
+    } | Sort-Object -Property id -Descending)
+    if (!$matching.Count -or "$($matching[0].id)" -cnotmatch '^[1-9][0-9]{0,18}$' -or
+        "$($matching[0].run_attempt)" -cnotmatch '^[1-9][0-9]*$' -or $matching[0].status -cne 'completed' -or
+        $matching[0].conclusion -cne 'success') {
+        throw 'CI integrado pendiente, fallido o no confirmado para la revision registrada.'
+    }
+    return [long]$matching[0].id
 }
 
 function Get-OfficialMain($LocalBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($PSCommandPath))) {
@@ -376,20 +407,21 @@ function Get-AdministrativeDigest($Sha) {
     return Get-Sha256 ($utf8.GetBytes($data))
 }
 
-function Read-AdministrativeDigest($Target) {
+function Read-AdministrativeRecord($Target) {
     $receipt = Join-Path (Split-Path -Parent $Target) 'administrative.sha256'
     if (!(Test-Path -LiteralPath $receipt)) { throw 'Falta la evidencia administrativa. Repite el registro oficial.' }
     $item = Get-Item -Force -LiteralPath $receipt
     if ($item.PSIsContainer -or $item.LinkType -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint -or
-        $item.Length -ne 129) { throw 'Evidencia administrativa ajena. Se conserva.' }
+        $item.Length -ne 170) { throw 'Evidencia administrativa ajena. Se conserva.' }
     $value = [IO.File]::ReadAllText($receipt)
-    if ($value -cnotmatch '^([0-9a-f]{64}):([0-9a-f]{64})$') { throw 'Evidencia administrativa invalida. Repite el registro oficial.' }
+    if ($value -cnotmatch '^([0-9a-f]{64}):([0-9a-f]{64}):([0-9a-f]{40})$') { throw 'Evidencia administrativa invalida. Repite el registro oficial.' }
     $launcherHash = $Matches[1]
     $digest = $Matches[2]
+    $revision = $Matches[3]
     if ($launcherHash -cne (Get-Sha256 ([IO.File]::ReadAllBytes($Target)))) {
         throw 'La evidencia corresponde a otro launcher. Repite el registro oficial.'
     }
-    return $digest
+    return @{Digest=$digest; Revision=$revision}
 }
 
 # Only official integrated bytes can be replaced; no list of prior versions.
@@ -449,7 +481,7 @@ function Register-Luchtar($Source, $Target, $Key) {
     $receipt = Join-Path $dir 'administrative.sha256'
     $oldReceipt = if (Test-Path -LiteralPath $receipt) { [IO.File]::ReadAllText($receipt) }
     $digest = Get-AdministrativeDigest $sha
-    $record = (Get-Sha256 ([Convert]::FromBase64String($current))) + ':' + $digest
+    $record = (Get-Sha256 ([Convert]::FromBase64String($current))) + ':' + $digest + ':' + $sha
     $old = if (Test-Path -LiteralPath $Target) { [Convert]::ToBase64String([IO.File]::ReadAllBytes($Target)) }
     $changes = @()
     if ($null -eq $old) { $changes += "crear $Target" }
@@ -471,7 +503,6 @@ function Register-Luchtar($Source, $Target, $Key) {
         try {
             $staged = [Convert]::ToBase64String([IO.File]::ReadAllBytes($tmp))
             if ($staged -cne $current) { throw 'Cambio el archivo descargado. Repite el registro.' }
-            if ((Get-MainRevision) -cne $sha) { throw 'Cambio main. Repite el registro.' }
             if ($null -eq $old) {
                 [IO.File]::Move($tmp, $Target)
             } else {
@@ -485,9 +516,10 @@ function Register-Luchtar($Source, $Target, $Key) {
     }
     if ($oldReceipt -cne $record) {
         # If the launcher was replaced, the staged bytes already passed this check.
-        if ($old -ceq $current -and ((Get-MainRevision) -cne $sha -or
+        if ($old -ceq $current -and
+            ((Get-Item -Force -LiteralPath $Target).LinkType -or
             [Convert]::ToBase64String([IO.File]::ReadAllBytes($Target)) -cne $current)) {
-            throw 'Cambio main o el archivo registrado. Repite el registro.'
+            throw 'Cambio el archivo registrado. Repite el registro.'
         }
         $tmp = "$dir.$([guid]::NewGuid()).tmp"
         try {
@@ -545,6 +577,7 @@ function Start-Luchtar($Name, $Selection) {
         throw "No se encontro $Name. Revisa el nombre o elige otro destino existente con luchtar."
     }
     if (!$create) { Assert-Wsl2 $Name }
+    else { Assert-RegisteredMain }
     $path = Join-Path $env:USERPROFILE '.wslconfig'
     $emptyHost = $create -and !@($names | Where-Object { $_ }).Count
     $values = $null
@@ -576,7 +609,9 @@ function Start-Luchtar($Name, $Selection) {
     if (!$create -and (Read-Host "Inspeccionar $Name como root desde Windows (Python 3.12 y certificados via APT si faltan) [s/N]") -ne 's') {
         throw 'Preparacion cancelada. Repite luchtar para continuar.'
     }
-    $sha = Get-OfficialMain
+    if (!$create) { Assert-RegisteredMain }
+    $sha = $script:RegisteredRevision
+    $run = Get-IntegratedRun $sha
     $payload = Get-OfficialFile $sha 'provision.sh'
     if ($payload -cnotmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Entrada Ubuntu no disponible.' }
     $initial = 'existing'
@@ -588,7 +623,7 @@ function Start-Luchtar($Name, $Selection) {
         New-Luchtar
         $initial = 'new-approved'
     }
-    Start-Ubuntu $Name $payload $values $path $initial $sha
+    Start-Ubuntu $Name $payload $values $path $initial $sha $run
     if (!(Test-Luchtar $Name)) { throw 'Revisa el usuario predeterminado y la instalacion.' }
     Open-Luchtar $Name $Selection $saved $true
 }
@@ -735,7 +770,9 @@ if ($MyInvocation.InvocationName -ne '.') {
             exit 0
         }
         Assert-Resolution $target
-        $script:AdministrativeDigest = Read-AdministrativeDigest $target
+        $record = Read-AdministrativeRecord $target
+        $script:AdministrativeDigest = $record.Digest
+        $script:RegisteredRevision = $record.Revision
         Start-Luchtar $Distribution (Join-Path $dir 'distribution.txt')
         exit 0
     } catch {
