@@ -9,7 +9,12 @@ function Get-WslText([string[]]$Arguments) {
     try {
         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
         $env:WSL_UTF8 = '1'
-        $output = & $script:Wsl @Arguments
+        # Do not let a version query wait for or consent to native installation.
+        if ($Arguments.Count -eq 1 -and $Arguments[0] -eq '--version') {
+            $output = @() | & $script:Wsl @Arguments
+        } else {
+            $output = & $script:Wsl @Arguments
+        }
     } finally {
         [Console]::OutputEncoding = $encoding
         $env:WSL_UTF8 = $utf8
@@ -31,7 +36,6 @@ function Initialize-Wsl {
     $reboot = $vmp.InstallState -in 2,3
     $version = $null
     if (!$reboot) {
-        Write-Host 'Comprobando WSL. Si falta WSL o necesita actualizarse y la consola queda esperando, pulsa Enter una vez para iniciar la instalacion nativa. Confirma UAC si aparece y espera; puede no mostrar progreso.'
         try { $version = Get-WslText @('--version') } catch {
             if ($LASTEXITCODE -in 3010,1641) { throw }
         }
