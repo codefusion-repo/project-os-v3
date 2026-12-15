@@ -271,7 +271,7 @@ def apt(packages):
     if not packages:
         return
     command("/usr/bin/apt-get", "update", detached=True)
-    command("/usr/bin/apt-get", "install", "--no-install-recommends", "--no-remove",
+    command("/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "/usr/bin/apt-get", "install", "--no-install-recommends", "--no-remove",
             "--no-upgrade", "-y", *packages, detached=True)
 
 
@@ -359,7 +359,7 @@ def change_provider(package, version, user, *, upgrade):
         # Inherit the lock in apt-get so an interrupted parent cannot allow a
         # cooperative lifecycle operation while the package transaction lives.
         options = {"pass_fds": (lock,)} if upgrade else {}
-        command("/usr/bin/apt-get", "install", "--no-install-recommends", "--no-remove",
+        command("/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "/usr/bin/apt-get", "install", "--no-install-recommends", "--no-remove",
                 "--only-upgrade" if upgrade else "--no-upgrade", "-y", package + "=" + version,
                 detached=True, **options)
         require(installed() == version, "No se confirmó la versión instalada.")

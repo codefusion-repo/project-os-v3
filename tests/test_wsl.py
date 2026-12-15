@@ -716,7 +716,8 @@ class Console(unittest.TestCase):
     def test_apt_only_fixed_missing_packages_without_terminal_or_environment(self):
         self.assertEqual(set(setup.APT_REQUESTS), wsl.PACKAGES)
         installed = {"/usr/bin/unzip"}
-        with (patch.dict(os.environ, {"APT_CONFIG": "injected", "PATH": "/tmp", "PYTHONPATH": "bad"}),
+        with (patch.dict(os.environ, {"APT_CONFIG": "injected", "PATH": "/tmp", "PYTHONPATH": "bad",
+                                     "DEBIAN_FRONTEND": "dialog"}),
               patch.object(wsl, "account"), patch.object(wsl, "operational") as check,
               patch.object(wsl, "effective"), patch.object(wsl, "CONF", Path(__file__)),
               patch.object(os, "getuid", return_value=0), patch.object(os, "geteuid", return_value=0),
@@ -738,13 +739,17 @@ class Console(unittest.TestCase):
             check.assert_called_once()
             self.assertEqual(run.call_count, 2)
             args, kwargs = run.call_args
-            self.assertEqual(args[0][:2], ("/usr/bin/apt-get", "install"))
+            self.assertEqual(run.call_args_list[0].args[0], ("/usr/bin/apt-get", "update"))
+            self.assertEqual(args[0][:4], ("/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "/usr/bin/apt-get", "install"))
             self.assertEqual(args[0][-1], "gpg")
             self.assertNotIn("unzip", args[0])
             for invocation in run.call_args_list:
                 self.assertEqual(invocation.kwargs["stdin"], subprocess.DEVNULL)
                 self.assertTrue(invocation.kwargs["start_new_session"])
                 self.assertEqual(invocation.kwargs["env"], wsl.SYSTEM)
+                self.assertNotIn("DEBIAN_FRONTEND", invocation.kwargs["env"])
+                self.assertTrue(invocation.kwargs["check"])
+                self.assertFalse(invocation.kwargs["capture_output"])
                 self.assertEqual(invocation.kwargs["cwd"], "/")
             installed.add("/usr/bin/gpg")
             wsl.dispatch("worker", "apt", ["unzip", "gpg"])
@@ -770,8 +775,10 @@ class Console(unittest.TestCase):
               patch.object(wsl, "command", return_value=SimpleNamespace(stdout=version)) as command):
             wsl.change_provider("gh", version, user, upgrade=False)
             self.assertEqual(command.call_args_list[0].args,
-                ("/usr/bin/apt-get", "install", "--no-install-recommends", "--no-remove",
+                ("/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "/usr/bin/apt-get", "install",
+                 "--no-install-recommends", "--no-remove",
                  "--no-upgrade", "-y", "gh=" + version))
+            self.assertTrue(command.call_args_list[0].kwargs["detached"])
             self.assertEqual(command.call_args_list[1].args,
                 ("/usr/bin/dpkg-query", "-W", "-f=${Version}", "gh"))
             command.reset_mock()
@@ -781,10 +788,12 @@ class Console(unittest.TestCase):
                 SimpleNamespace(stdout=version)]
             wsl.change_provider("gh", version, user, upgrade=True)
             self.assertEqual(command.call_args_list[3].args,
-                ("/usr/bin/apt-get", "install", "--no-install-recommends", "--no-remove",
+                ("/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "/usr/bin/apt-get", "install",
+                 "--no-install-recommends", "--no-remove",
                  "--only-upgrade", "-y", "gh=" + version))
             self.assertFalse(any("update" in call.args for call in command.call_args_list))
             lock.assert_called_once_with(user)
+            self.assertTrue(command.call_args_list[3].kwargs["detached"])
             self.assertEqual(command.call_args_list[3].kwargs["pass_fds"], (123,))
             for state in ("ActiveState=active\nJob=\n", "ActiveState=inactive\nJob=42\n",
                           "ActiveState=inactive\n"):
