@@ -326,12 +326,12 @@ def run_pending(jobs, *, enabled, notify=None):
 
     with exclusive_worker(jobs):
         recover(jobs)
-        if notify is not None:
-            notify()
         with ThreadPoolExecutor(max_workers=SLOT_LIMIT) as owners:
             pending = set()
             try:
                 while True:
+                    if notify is not None:
+                        notify()
                     if len(pending) < SLOT_LIMIT:
                         for actor, ident in jobs.unconfirmed_jobs():
                             reconcile(jobs, actor, ident, automatic=True)
@@ -345,7 +345,5 @@ def run_pending(jobs, *, enabled, notify=None):
                     done, pending = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
                     for future in done:
                         future.result()
-                    if notify is not None:
-                        notify()
             finally:
                 stopped.set()

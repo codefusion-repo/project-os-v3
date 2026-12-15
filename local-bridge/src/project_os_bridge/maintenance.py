@@ -1367,13 +1367,6 @@ class Maintenance:
             return {"state": "UNCONFIRMED", "diagnostic": exc.diagnostic}
         return {"state": "LOCAL_READY", "diagnostic": None}
 
-    def notify_result(self, record):
-        try:
-            if self.notification_sender is not None:
-                self.notification_sender(self.state, record)
-        except Exception:
-            LOG.debug("maintenance_notification outcome=UNCONFIRMED")
-
     def run(self, ident):
         try:
             return self.run_request(ident)
@@ -1385,7 +1378,7 @@ class Maintenance:
                     with self.locked():
                         record = self.lookup(ident)
                     if record is not None:
-                        self.notify_result(record)
+                        self.notification_sender(self.state, record)
                 except Exception:
                     LOG.debug("maintenance_notification outcome=UNCONFIRMED")
 

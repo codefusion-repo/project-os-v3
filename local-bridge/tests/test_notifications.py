@@ -228,13 +228,30 @@ class NotificationTests(unittest.TestCase):
             "transition_evidence":m.transition_evidence})["notify_maintenance"]
         sender.__globals__["request"]=self.request
         self.assertTrue(sender(self.state,record,path=self.path))
-        self.poll()
-        with patch.object(service, "require_dispatch_slot") as slot:
-            self.assertTrue(service.reconcile_local(ident)["archived"])
-        slot.assert_called_once()
-        self.poll()
+        with patch.object(resend, "notify_maintenance") as notify:
+            self.poll()
+            with patch.object(service, "require_dispatch_slot") as slot:
+                self.assertTrue(service.reconcile_local(ident)["archived"])
+            slot.assert_called_once()
+            self.poll()
+            notify.assert_not_called()
         self.request.assert_called_once()
         self.assertEqual(service.public_status(record)["notification"]["outcome"],"ACCEPTED")
+
+    def test_poll_recovers_maintenance_without_receipt(self):
+        self.enable(jobs=False)
+        service = m.Maintenance(self.root, self.root / "kit")
+        service.store.parent.mkdir(mode=0o700)
+        record = self.maintenance_record()
+        ident = record["request"]["id"]
+        with service.locked():
+            m.save(service.history_path(ident), record)
+        self.poll()
+        with patch.object(resend, "notify_maintenance") as notify:
+            self.poll()
+            notify.assert_not_called()
+        self.request.assert_called_once()
+        self.assertEqual(resend.notification_status(self.state, "maintenance", ident, "SUCCEEDED")["outcome"], "ACCEPTED")
 
     def test_maintenance_states_and_rollback_when_worker_unavailable(self):
         self.enable(jobs=False)

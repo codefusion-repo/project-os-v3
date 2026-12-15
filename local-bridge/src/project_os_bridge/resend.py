@@ -417,7 +417,8 @@ def poll_notifications(jobs, *, path=None):
             return
         if prefs["maintenance"]:
             for record in maintenance_records(jobs.root.parent / "service/maintenance", strict=False):
-                if record["state"] in MAINTENANCE_STATES and eligible(prefs, "maintenance", record["updated_at"]):
+                if (record["state"] in MAINTENANCE_STATES and eligible(prefs, "maintenance", record["updated_at"])
+                        and not os.path.lexists(receipt_path(jobs.root, "maintenance", record["request"]["id"], record["state"]))):
                     if notify_maintenance(jobs.root, record, path=path):
                         return
         if prefs["jobs"]:

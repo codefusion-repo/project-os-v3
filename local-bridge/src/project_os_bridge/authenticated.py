@@ -411,10 +411,7 @@ def serve_with_worker(server, jobs, verifier, readiness, *, notify=None):
                     return (stamp is not None and not stop.is_set() and not server.should_exit
                             and verifier.access_stamp() == stamp)
 
-                if notify is None:
-                    run_pending(jobs, enabled=enabled)
-                else:
-                    run_pending(jobs, enabled=enabled, notify=notify)
+                run_pending(jobs, enabled=enabled, notify=notify)
                 stop.wait(0.25)
         except Exception:
             # Exceptions may include private paths or user command input.
