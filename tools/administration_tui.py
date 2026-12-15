@@ -1048,38 +1048,32 @@ class Administration:
         def query(*args):
             return self.providers.bridge_query(python, self.instance, *args)
 
-        def refresh(focused):
-            nonlocal source_page
+        def refresh(request, previous_registry, use_source):
             try:
                 projects = {Path(entry["path"]).resolve(): entry["name"]
                             for entry in self.project_entries(self.projects_path())}
             except (OSError, TypeError, ValueError, RuntimeError):
                 projects = None
-            paths = registry if projects is None else projects
-            project = filters["project"]
-            request = dict(page=page_index, state=filters["state"], kind=filters["type"],
-                           project=str(project) if project is not None else None,
-                           projects=[str(path) for path in paths], activity=activity,
-                           focus=focused if isinstance(focused, tuple) else None)
-            args = ("jobs", "--monitor-page", json.dumps(request, ensure_ascii=False))
-            page = None if source_page else query(*args)
-            if page is None and not source_page:
+            paths = previous_registry if projects is None else projects
+            args = ("jobs", "--monitor-page", json.dumps(
+                dict(request, projects=[str(path) for path in paths]), ensure_ascii=False))
+            page = None if use_source else query(*args)
+            if page is None and not use_source:
                 # A retained rollback can pair a new UI with an older wheel.
                 # Reuse the verified source loader only for that known boundary;
                 # never fall back to an unbounded snapshot on a read failure.
                 observed = self.providers.bridge_observer(self.root)
-                if observed:
-                    if isinstance(observed, tuple):
-                        revision = self.providers.installed_revision(self.root)
-                        source_page = bool(revision and observed[1]["sha"] != revision)
-            if source_page:
+                if isinstance(observed, tuple):
+                    revision = self.providers.installed_revision(self.root)
+                    use_source = bool(revision and observed[1]["sha"] != revision)
+            if use_source:
                 rc, result = self.providers.bridge_local(self.root, self.instance, *args, python=python)
                 page = result if rc == 0 else None
-            return page, projects
+            return page, projects, use_source
 
         errors = []
 
-        def render(focused=None):
+        def render():
             nav = [("refresh", "Actualizar"), ("state", "Filtrar por estado"),
                    ("type", "Filtrar por tipo"), ("project", "Filtrar por proyecto"),
                    ("activity", "Ver historial" if activity else "Ver actividad"),
@@ -1138,8 +1132,15 @@ class Administration:
             return errors + summary, nav[:-1] + rows + nav[-1:]
 
         async def refresh_async(focused_key):
-            nonlocal snapshot, registry, errors, page_index
-            page, projects = await asyncio.to_thread(refresh, focused_key())
+            nonlocal snapshot, registry, errors, page_index, source_page
+            focused = focused_key()
+            project = filters["project"]
+            request = dict(page=page_index, state=filters["state"], kind=filters["type"],
+                           project=str(project) if project is not None else None,
+                           activity=activity, focus=focused if isinstance(focused, tuple) else None)
+            # Capture the request before dispatch; a cancelled menu cannot mutate
+            # the registry or source selection from its background thread.
+            page, projects, source_page = await asyncio.to_thread(refresh, request, registry, source_page)
             errors = []
             if page is None or not {"states", "counts", "total", "page", "jobs"} <= page.keys():
                 if snapshot is not None:
@@ -1148,10 +1149,10 @@ class Administration:
             else:
                 snapshot = page
                 page_index = page["page"]
+                if projects is not None:
+                    registry = projects
             if projects is None:
                 errors.append("× Registro de proyectos desactualizado. Error de lectura.")
-            else:
-                registry = projects
             return render()
 
         while True:

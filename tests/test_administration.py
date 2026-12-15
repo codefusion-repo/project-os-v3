@@ -1480,11 +1480,11 @@ class ProductionAdministration(unittest.TestCase):
         providers = Mock()
         admin = tui.Administration(selector, providers, ui=ui)
         admin.instance = ROOT
-        admin.project_entries = Mock(return_value=[])
+        admin.project_entries = Mock(return_value=[{"path": "/synthetic", "name": "Anterior"}])
         admin.job_detail = Mock()
 
         jobs = [dict(job_id=str(n), type="terminal", state="SUCCEEDED", label=f"Fixture {n}",
-                     cwd=None, created_at=f"2026-12-08T00:00:{n:02}+00:00", started_at=None)
+                     cwd="/synthetic/folder", created_at=f"2026-12-08T00:00:{n:02}+00:00", started_at=None)
                 for n in range(12, 0, -1)]
         snapshot = dict(jobs=jobs[1:], slots=7, running=0, unconfirmed=0,
                         states=dict(terminal=["SUCCEEDED", "FAILED"], maintenance=[]))
@@ -1524,17 +1524,21 @@ class ProductionAdministration(unittest.TestCase):
             _, options = asyncio.run(live(lambda: selected))
             self.assertEqual(ids(options), ["1"])
             self.assertEqual(options[0][0], "refresh")
+            admin.project_entries.return_value = [{"path": "/synthetic", "name": "Nuevo"}]
             providers.bridge_query.side_effect = lambda *_: None
             summary, options = asyncio.run(live(lambda: "refresh"))
             self.assertIn("Datos de Jobs desactualizados", summary[0])
             self.assertEqual(ids(options), ["1"])
+            self.assertIn("Anterior", dict(options)[("terminal", "1")])
             providers.bridge_query.side_effect = query_page
-            summary, _ = asyncio.run(live(lambda: "refresh"))
+            summary, options = asyncio.run(live(lambda: "refresh"))
             self.assertNotIn("desactualizados", " ".join(summary))
+            self.assertIn("Nuevo", dict(options)[("terminal", "1")])
             return "back"
 
         def scenario():
             def open_state(options, kw):
+                self.assertIsNone(kw["live_interval"])
                 asyncio.run(kw["live"](lambda: "state"))
                 return "state"
 
@@ -1565,6 +1569,36 @@ class ProductionAdministration(unittest.TestCase):
         admin.monitor()
         admin.job_detail.assert_called_once()
         self.assertEqual(admin.job_detail.call_args.args, ("2",))
+
+    def test_job_monitor_activity_and_retained_rollback_use_bounded_query(self):
+        ui = RecordingUI()
+        providers = Mock()
+        admin = tui.Administration(selector, providers, ui=ui)
+        admin.instance = ROOT
+        admin.project_entries = Mock(return_value=[])
+        providers.bridge_query.return_value = None
+        providers.bridge_observer.return_value = (Path("/old/python"), {"sha": "a" * 40})
+        providers.installed_revision.return_value = "b" * 40
+        page = dict(jobs=[], total=0, page=0, slots=7, running=0, unconfirmed=0,
+                    counts=dict(terminal={}, maintenance={}),
+                    states=dict(terminal=["QUEUED"], maintenance=["ACCEPTED"]))
+        providers.bridge_local.return_value = (0, page)
+        choices = iter(["activity", "back"])
+        def choose(title, options, **kwargs):
+            choice = next(choices)
+            self.assertEqual(kwargs["live_interval"], None if choice == "activity" else 2)
+            descriptions, _ = asyncio.run(kwargs["live"](lambda: None))
+            self.assertIn("Mantenimiento " + ("global" if choice == "activity" else "activo"),
+                          " ".join(descriptions))
+            return choice
+        ui.menu = Mock(side_effect=choose)
+        admin.monitor()
+        providers.bridge_query.assert_called_once()
+        self.assertEqual(providers.bridge_local.call_count, 2)
+        requests = [json.loads(call.args[4]) for call in providers.bridge_local.call_args_list]
+        self.assertEqual([request["activity"] for request in requests], [False, True])
+        self.assertTrue(all(call.args[2:4] == ("jobs", "--monitor-page")
+                            for call in providers.bridge_local.call_args_list))
 
 
 class CleanInstallRegressions(unittest.TestCase):

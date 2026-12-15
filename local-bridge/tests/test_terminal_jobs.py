@@ -93,11 +93,17 @@ class TerminalJobs(unittest.TestCase):
             self.assertEqual((empty["total"], empty["page"], empty["jobs"]), (0, 0, []))
         # Activity must not enumerate archives, even if the jobs DB is absent.
         from contextlib import nullcontext
+        active_record = {"request": {"id": record["job_id"], "action": "update"},
+                         "state": "RUNNING", "updated_at": record["created_at"]}
         with patch.object(maintenance, "locked", return_value=nullcontext()), \
-                patch.object(maintenance, "current", return_value=None), \
+                patch.object(maintenance, "current", return_value=active_record), \
                 patch("project_os_bridge.admin.maintenance_records", side_effect=AssertionError("history read")):
-            page = monitor_page(self.root / "absent", self.actor, maintenance, {**request, "activity": True})
-            self.assertEqual((page["total"], page["jobs"]), (0, []))
+            missing = self.root / "absent"
+            page = monitor_page(missing, self.actor, maintenance, {**request, "activity": True})
+            self.assertEqual(page["total"], 1)
+            self.assertEqual(page["jobs"][0]["job_id"], record["job_id"])
+            self.assertEqual(page["counts"]["maintenance"], {"RUNNING": 1})
+            self.assertFalse(missing.exists())
 
     def test_parallel_capacity_idempotency_and_isolated_results(self):
         folders = [self.root / f"project-{i}" for i in range(8)]
