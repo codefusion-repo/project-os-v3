@@ -1041,16 +1041,25 @@ def local_restore(kit, guard, bound_python, root, request_id):
                     or stage == "starting" and tx["phase"] == "installed"):
                 raise RuntimeError("Rollback runtime state is unconfirmed")
         else:
-            if before_restore:
-                raise RuntimeError("Unexpected restore journal before rollback")
+            if stage != "restoring":
+                raise RuntimeError("Unexpected restore journal outside rollback")
             interrupted = True
             directory(backup)
             tx = private_json(active, 16384)
             verify_transaction(tx, venv, head, root)
-            if tx["phase"] != "restoring" or os.path.lexists(backup / "previous"):
-                raise RuntimeError("Rollback has not physically restored its target")
+            if tx["phase"] != "restoring":
+                raise RuntimeError("Unexpected rollback phase")
             no_rollback_mounts(venv, backup)
-            validate_prior(tx["prior"], venv, venv, bound_python)
+            # restore() verifies the predecessor at either location. Bind the
+            # displaced runtime too, including the gap between the two renames.
+            candidate = backup / "candidate"
+            if os.path.lexists(backup / "previous"):
+                check_unit(root, bound_python, fenced=True)
+                if os.path.lexists(venv):
+                    candidate = venv
+            observed = identity(candidate)
+            if observed != tx["candidate_identity"] or observed["receipt"] != record["previous"]:
+                raise ValueError("Rollback candidate identity mismatch")
         target = {"sha": req["target_sha"], "wheel_sha256": req["wheel_sha256"]}
         if tx["wheel"] != record["previous"]["wheel_sha256"] or tx["prior"]["reviewed"] != target:
             raise ValueError("Exact rollback target is unconfirmed")

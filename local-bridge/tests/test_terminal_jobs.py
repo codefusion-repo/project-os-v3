@@ -41,6 +41,49 @@ class TerminalJobs(unittest.TestCase):
     def status(self, ident):
         return self.jobs.get(self.actor, ident)
 
+    def test_local_stop_recovers_hot_journal_without_replaying_jobs(self):
+        from project_os_bridge import admin
+
+        state = self.root / "state"
+        state.mkdir(mode=0o700)
+        jobs = Jobs(state)
+        request = (self.actor, "false", str(self.cwd), "durable")
+        ident = jobs.submit(*request)["job_id"]
+        jobs.cancel_queued()
+        before = jobs.evidence(self.actor, ident, None, 0, 1024)
+        # Spill uncommitted pages, then exit without closing the connection.
+        subprocess.run([sys.executable, "-I", "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA cache_size=2")
+db.execute("UPDATE jobs SET request_key='lost', input=zeroblob(262144)")
+os._exit(0)
+""", str(jobs.db)], check=True)
+        journal = state / "jobs.sqlite3-journal"
+        with self.assertRaises(sqlite3.OperationalError) as failure:
+            Jobs(state, read_only=True).verify_schema()
+        self.assertEqual(failure.exception.sqlite_errorcode, sqlite3.SQLITE_READONLY_ROLLBACK)
+        maintenance = Maintenance(self.root, self.cwd)
+        with (patch.object(admin, "exclusive_lifecycle"), patch.object(admin, "unit_path"),
+              patch.object(admin, "operate", return_value={"active": "inactive"}) as operate):
+            operate.side_effect = RuntimeError("stop unconfirmed")
+            self.assertFalse(admin.withdraw(self.root, maintenance, stopping=True)["jobs_observed"])
+            operate.side_effect = None
+            self.assertTrue(journal.exists())
+            with dispatcher.exclusive_worker(jobs):
+                self.assertFalse(admin.withdraw(self.root, maintenance, stopping=True)["jobs_observed"])
+                self.assertTrue(journal.exists())
+            journal.chmod(0o644)
+            self.assertFalse(admin.withdraw(self.root, maintenance, stopping=True)["jobs_observed"])
+            journal.chmod(0o600)
+            for _ in range(2):
+                self.assertTrue(admin.withdraw(self.root, maintenance, stopping=True)["jobs_observed"])
+                self.assertFalse(journal.exists())
+                reopened = Jobs(state, create=False)
+                self.assertEqual(reopened.evidence(self.actor, ident, None, 0, 1024), before)
+                self.assertEqual(reopened.submit(*request)["job_id"], ident)
+                maintenance.idle_jobs(check_schema=True)
+
     def await_condition(self, check):
         deadline = time.monotonic() + 8
         while not check():
