@@ -261,7 +261,7 @@ def release_unit(root, python, call=subprocess.run):
 
 def check_jobs(state):
     db = state / "jobs.sqlite3"
-    file_info(db, limit=128 * 1024 * 1024)
+    file_info(db)
     # A lingering journal may require recovery, which maintenance must not do.
     for suffix in ("-wal", "-shm", "-journal"):
         if os.path.lexists(str(db) + suffix):
@@ -272,8 +272,8 @@ def check_jobs(state):
         core = Path(__file__).resolve().parents[1] / "src/project_os_bridge/core.py"
         run_path(str(core))["verify_jobs_schema"](conn)
         marks = ",".join("?" for _ in STATES)
-        if conn.execute(f"SELECT count(*) FROM jobs WHERE state IS NULL OR state NOT IN ({marks})",
-                        STATES).fetchone()[0]:
+        if conn.execute(f"SELECT 1 FROM jobs WHERE state IS NULL OR state NOT IN ({marks}) LIMIT 1",
+                        STATES).fetchone():
             raise RuntimeError("Pending or unknown jobs")
         if conn.execute("SELECT 1 FROM jobs WHERE cleanup='unconfirmed' LIMIT 1").fetchone():
             raise RuntimeError("Unconfirmed process cleanup")
@@ -728,13 +728,12 @@ def restore(venv, backup, active, sha, bound_python, root=None):
     finish(active, tx, backup)
 
 
-def archive_backup(venv, backup, bound_python, root):
+def validate_backup(venv, backup, bound_python, root):
     # A superseded slot is immutable history. It never participates in a
     # chain of executable fallback versions or has to move a second time.
     directory(backup)
     tx = private_json(backup / TRANSACTION, 16384)
-    validate_completed(venv, backup, tx["sha"], bound_python, root)
-    move(backup, backup.with_name(ARCHIVE_PREFIX + tx["sha"] + "-" + uuid.uuid4().hex))
+    return validate_completed(venv, backup, tx["sha"], bound_python, root)
 
 
 def replace(kit, sha, wheel, guard, fds, bound_python,
@@ -750,7 +749,8 @@ def replace(kit, sha, wheel, guard, fds, bound_python,
     require_production_revision(kit, previous_sha)
     prior = prior_identity(venv, bound_python, previous_sha, previous_wheel)
     if os.path.lexists(backup):
-        archive_backup(venv, backup, bound_python, root)
+        completed = validate_backup(venv, backup, bound_python, root)
+        move(backup, backup.with_name(ARCHIVE_PREFIX + completed["sha"] + "-" + uuid.uuid4().hex))
     # A cut after archiving leaves the current runtime intact. After the
     # journal is durable, only this attempt can change its runtime path.
     sync_directory(venv.parent)

@@ -55,7 +55,7 @@ class MaintenanceTests(unittest.TestCase):
         m.save(self.service.venv / m.RECEIPT, PREVIOUS)
         for name in (m.FLAG, m.FLAGS[0]):
             (self.service.state / name).touch(mode=0o600)
-        self.enterContext(patch("runpy.run_path", return_value={"require_production_revision": Mock()}))
+        self.enterContext(patch("runpy.run_path", return_value={"require_production_revision": Mock(), "BACKUP": ".venv-install.rollback"}))
         self.enterContext(patch.object(m, "native_session_stamp", return_value=("fixture",)))
         self.enterContext(patch.object(m, "native_account", return_value=(123, "fixture")))
         self.authorize = Mock()
@@ -1074,6 +1074,24 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(self.service.status("request-1")["diagnostic"],
                          {"step": "github_run", "code": "GITHUB_RATE_LIMIT", "exit_code": 403})
         self.assertEqual(m.receipt(self.service.venv), PREVIOUS)
+
+    def test_update_validates_retained_slot_before_stopping(self):
+        result = self.submit()
+        m.save(self.root / "service/runtime.json", {"tunnel": "fixture", "tunnel_id": "fixture"})
+        backup = self.service.venv.parent / ".venv-install.rollback"
+        backup.mkdir(mode=0o700)
+        validate = Mock(side_effect=ValueError("changed interpreter"))
+        with (patch.object(self.service, "lifecycle") as lifecycle,
+              patch.object(self.service, "idle_jobs"),
+              patch.object(self.service, "checkout", return_value=(OLD, "main")),
+              patch.object(m, "approved_main"), patch.object(m, "git", return_value=NEW),
+              patch("runpy.run_path", return_value={"require_production_revision": Mock(),
+                    "BACKUP": backup.name, "validate_backup": validate})):
+            self.assertFalse(self.service.run(result["id"]))
+        validate.assert_called_once_with(self.service.venv, backup, self.service.python, self.root)
+        lifecycle.assert_called_once_with("status")
+        self.assertEqual(self.service.status("request-1")["diagnostic"]["step"], "rollback_identity")
+        self.assertTrue(self.service.enabled())
 
     def test_update_preflight_reuses_identical_ancestry_check(self):
         self.submit()
@@ -2307,6 +2325,33 @@ class ApprovalTests(unittest.TestCase):
             row[field] = value
             with self.assertRaises(m.DiagnosticFailure):
                 self.check(evidence)
+
+    def test_only_newer_full_ci_on_same_main_can_renew_missing_or_expired_receipt(self):
+        def responses():
+            push, old, main = self.evidence()
+            old["artifacts"][0]["expired"] = True
+            runs, fresh, _ = self.evidence()
+            runs["workflow_runs"][0].update(event="workflow_dispatch", id=124)
+            fresh["artifacts"][0]["workflow_run"]["id"] = 124
+            return [push, old, runs, fresh, main]
+
+        api = Mock(side_effect=responses())
+        self.assertEqual(m.distribution.evidence(NEW, api=api), (124, WHEEL))
+        self.assertIn("event=workflow_dispatch", api.call_args_list[2].args[0])
+        data = responses()
+        data[1] = {"total_count": 0, "artifacts": []}
+        with patch.object(m, "api", side_effect=data):
+            m.approved_main(m.request("update", OLD, NEW, WHEEL, 124, m.request_id("test")), Path("/fixture/gh"))
+        for index, changes in ((0, {"conclusion": "failure"}), (2, {"id": 122}),
+                               (2, {"event": "pull_request"}), (2, {"head_sha": OLD}),
+                               (2, {"conclusion": "failure"}), (2, {"head_branch": "other"})):
+            data = responses()
+            data[index]["workflow_runs"][0].update(changes)
+            with self.subTest(changes=changes), self.assertRaises(m.distribution.ProjectError):
+                m.distribution.evidence(NEW, api=Mock(side_effect=data))
+        for expected in ((123, WHEEL), (124, "5"*64), (125, WHEEL)):
+            with self.assertRaises(m.distribution.ProjectError):
+                m.distribution.evidence(NEW, api=Mock(side_effect=responses()), expected=expected)
 
     def test_wheel_evidence_must_be_unique_current_and_exact(self):
         for field, value in (("name", "maintenance-wheel-1-" + WHEEL),

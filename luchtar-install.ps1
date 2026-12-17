@@ -430,7 +430,7 @@ function Get-AdministrativeDigest($Sha) {
     return Get-Sha256 ($utf8.GetBytes($data))
 }
 
-function Read-AdministrativeRecord($Target) {
+function Read-AdministrativeRecord($Target, [switch]$Renew) {
     $receipt = Join-Path (Split-Path -Parent $Target) 'administrative.sha256'
     if (!(Test-Path -LiteralPath $receipt)) { throw 'Falta la evidencia administrativa. Repite el registro oficial.' }
     $item = Get-Item -Force -LiteralPath $receipt
@@ -442,7 +442,13 @@ function Read-AdministrativeRecord($Target) {
     $digest = $Matches[2]
     $revision = $Matches[3]
     if ($launcherHash -cne (Get-Sha256 ([IO.File]::ReadAllBytes($Target)))) {
-        throw 'La evidencia corresponde a otro launcher. Repite el registro oficial.'
+        if (!$Renew) { throw 'La evidencia corresponde a otro launcher. Repite el registro oficial.' }
+        # A replacement may have finished before publishing its record.
+        $interrupted = Read-Host 'Registro de otro launcher. SHA completo mostrado al renovar antes del corte (vacio cancela)'
+        if ($interrupted -cnotmatch '^[0-9a-f]{40}$') {
+            throw 'Registro de otro launcher. Conserva evidencia y copia. Revisa la recuperacion del registro.'
+        }
+        return @{Revision=$interrupted}
     }
     return @{Digest=$digest; Revision=$revision}
 }
@@ -490,7 +496,7 @@ function Register-Luchtar($Source, $Target, $Key) {
     $changes = @()
     if ($null -eq $old) { $changes += "crear $Target" }
     elseif ($old -cne $current) {
-        $prior = Read-AdministrativeRecord $Target
+        $prior = Read-AdministrativeRecord $Target -Renew
         $null = Get-IntegratedRun $prior.Revision
         if ($old -cne (Get-OfficialFile $prior.Revision 'luchtar-install.ps1')) {
             throw 'No se acredito el archivo existente. Se conserva. Revisa su registro oficial.'

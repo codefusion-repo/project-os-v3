@@ -79,9 +79,9 @@ def complete(result, key):
     return rows
 
 
-def integrated_run(run, sha):
+def integrated_run(run, sha, event):
     return (run["workflow_id"] == WORKFLOW_ID and run["path"].split("@", 1)[0] == WORKFLOW_PATH
-            and run["event"] == "push" and run["head_branch"] == "main" and run["head_sha"] == sha
+            and run["event"] == event and run["head_branch"] == "main" and run["head_sha"] == sha
             and run["repository"]["id"] == REPO_ID and run["head_repository"]["id"] == REPO_ID)
 
 
@@ -101,40 +101,55 @@ def public_check(_step):
         raise ProjectError("No se confirmó la evidencia pública de la revisión integrada.") from exc
 
 
-def successful_run(sha, *, api=None, step=public_check, expected=None):
+def successful_run(sha, *, api=None, step=public_check, event="push"):
     """Accredit the exact integrated workflow once; its mandatory jobs run in CI."""
     api = api or canonical_json
     with step("github_run"):
-        if not SHA.fullmatch(sha):
+        if not SHA.fullmatch(sha) or event not in ("push", "workflow_dispatch"):
             raise ProjectError("Revisión inválida.")
-        runs = complete(api("actions/runs?head_sha=" + sha + "&event=push&branch=main&per_page=100"),
+        runs = complete(api("actions/runs?head_sha=" + sha + f"&event={event}&branch=main&per_page=100"),
                         "workflow_runs")
-        matching = [run for run in runs if integrated_run(run, sha)]
+        matching = [run for run in runs if integrated_run(run, sha, event)]
         run = max(matching, key=lambda row: row["id"])
         run_id, attempt = run["id"], run["run_attempt"]
         if (type(run_id) is not int or run_id <= 0 or type(attempt) is not int or attempt <= 0
-                or run["status"] != "completed" or run["conclusion"] != "success"
-                or expected is not None and run_id != expected):
+                or run["status"] != "completed" or run["conclusion"] != "success"):
             raise ProjectError("CI integrado pendiente, fallido o distinto del autorizado.")
         return run
 
 
+def wheel_receipt(run, sha, api):
+    run_id = run["id"]
+    artifacts = complete(api(f"actions/runs/{run_id}/artifacts?per_page=100"), "artifacts")
+    prefix = f"maintenance-wheel-{run['run_attempt']}-"
+    if not artifacts:
+        return None
+    artifact, = [item for item in artifacts if item["name"].startswith(prefix)]
+    identity = artifact["workflow_run"]
+    wheel = artifact["name"][len(prefix):]
+    if (not DIGEST.fullmatch(wheel) or type(artifact["expired"]) is not bool
+            or identity["id"] != run_id or identity["repository_id"] != REPO_ID
+            or identity["head_repository_id"] != REPO_ID or identity["head_branch"] != "main"
+            or identity["head_sha"] != sha):
+        raise ProjectError("Receipt de wheel inválido.")
+    return None if artifact["expired"] else wheel
+
+
 def evidence(sha, *, api=None, step=public_check, expected=None):
-    """Trust the exact integrated workflow result; bind its attempt and wheel receipt."""
+    """Require integrated push even when a later full CI renews an expired artifact."""
     api = api or canonical_json
-    run = successful_run(sha, api=api, step=step, expected=expected[0] if expected else None)
-    run_id, attempt = run["id"], run["run_attempt"]
+    run = successful_run(sha, api=api, step=step)
     with step("wheel_evidence"):
-        artifacts = complete(api(f"actions/runs/{run_id}/artifacts?per_page=100"), "artifacts")
-        prefix = f"maintenance-wheel-{attempt}-"
-        artifact, = [item for item in artifacts if item["name"].startswith(prefix)]
-        identity = artifact["workflow_run"]
-        wheel = artifact["name"][len(prefix):]
-        if (artifact["expired"] is not False or not DIGEST.fullmatch(wheel)
-                or identity["id"] != run_id or identity["repository_id"] != REPO_ID
-                or identity["head_repository_id"] != REPO_ID or identity["head_branch"] != "main"
-                or identity["head_sha"] != sha or expected is not None and wheel != expected[1]):
-            raise ProjectError("Receipt de wheel inválido, vencido o distinto del autorizado.")
+        wheel = wheel_receipt(run, sha, api)
+        if wheel is None and (expected is None or expected[0] != run["id"]):
+            renewal = successful_run(sha, api=api, event="workflow_dispatch")
+            if renewal["id"] <= run["id"]:
+                raise ProjectError("Renovación de CI anterior al push integrado.")
+            run = renewal
+            wheel = wheel_receipt(run, sha, api)
+        run_id = run["id"]
+        if wheel is None or expected is not None and (run_id, wheel) != expected:
+            raise ProjectError("Receipt de wheel vencido o distinto del autorizado.")
     with step("github_main"):
         if canonical_main(api=api) != sha:
             raise ProjectError("main cambió durante la verificación.")
@@ -462,6 +477,8 @@ def bridge_update(kit, head, confirm):
         raise ProjectError("Hay una instancia o un alta Bridge pendiente. Consulta la recuperación local.")
     provider = load_blob(kit, head, "tools/provider_setup.py")
     instance = Path.home() / ".project-os-bridge"
+    if not present(instance) and provider.bridge_runtime(kit):
+        raise ProjectError("Runtime Bridge instalado sin instancia. Reanuda Integraciones → Local Bridge → Configurar.")
     code, previous = provider.bridge_local(kit, instance, "update-status")
     if code or not previous:
         raise ProjectError("No se pudo comprobar el registro de mantenimiento Bridge.")
