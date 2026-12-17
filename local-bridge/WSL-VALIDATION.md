@@ -121,7 +121,7 @@ En **Consultar versiones** distingue candidata, instalación externa o superior 
 | AWS CLI v2 | versión estable v2 del endpoint oficial, instalador oficial con versión exacta y verificación GPG. |
 | OCI CLI | PyPI, wheel universal no retirado compatible con Python y SHA-256 del archivo, venv aislado y pip nativo. |
 | Google Cloud CLI | canal rapid estable, archivo Linux con su propio SHA-256 publicado y VERSION interna antes de ejecutar. El hash del alias nunca se usa para otro nombre. |
-| Node/npm/npx, Flutter/Dart, Temurin JDK, Gradle, Android SDK | Node LTS 24, Flutter stable, Temurin 17 LTS, Gradle final y Android estable. Verifica SHA-256 de archivo exacto. Componentes de Android mediante sdkmanager y licencias nativas. |
+| Node/npm/npx, Flutter/Dart, Temurin JDK, Gradle, Android SDK | Node LTS 24, Flutter stable, Temurin 17 LTS, Gradle final y Android estable. Verifica SHA-256 de archivo exacto. Android usa el SHA-256 único del catálogo estable o, si falta, el del ZIP Linux exacto verificado en el kit. Para renovar esa referencia, contrasta los bytes del ZIP versionado de Google con un SHA-256 independiente y actualiza la prueba. Un alias, un SHA-1 o un digest contradictorio no autorizan la instalación. Componentes de Android mediante sdkmanager y licencias nativas. |
 
 Conserva directorios ajenos y respaldos `.previous-<tool>` o `.failed-<tool>-<id>` hasta diagnosticar la interrupción. Solo sustituye instalaciones administradas con propiedad acreditada. **Configurar** permite reintentar preparaciones incompletas identificadas por su marca privada. Las actualizaciones externas preservan los receipts de Luchtar.
 
