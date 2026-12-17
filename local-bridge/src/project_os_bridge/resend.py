@@ -165,6 +165,8 @@ def set_preferences(path, recipient, jobs, maintenance, *, include_label=False, 
         # Revoke before changing recipient/preferences. No stale opt-in on failure.
         if not same or not include_label:
             consent.unlink(missing_ok=True)
+            if same:
+                sync_dir(path.parent)  # No preferences save will sync this revocation.
         if not same:
             old = {**desired, "since": datetime.now(timezone.utc).isoformat()}
             save(path.with_name("notifications.json"), old)
@@ -529,8 +531,10 @@ def main():
                 initial = old is None and not os.path.lexists(path.with_name("notifications.json"))
                 jobs = ask_bool("Notificar estados terminales de Jobs", old["jobs"] if old else initial)
                 maintenance = ask_bool("Notificar resultados de mantenimiento", old["maintenance"] if old else initial)
-                print("Se enviarán estado, identificador, fechas, resultado técnico y metadata registrada "
-                      "de artefactos APK, sin comandos, rutas, logs, enlaces ni secretos.")
+                print("Se enviarán estado, identificador, fechas, resultado técnico y metadatos de APK, "
+                      "sin comandos, rutas locales, logs ni secretos.")
+                print("Una entrega de Drive autorizada con --notify o notify-folder puede incluir "
+                      "enlaces a carpetas y, para archivos verificados, nombre, tamaño y SHA-256.")
                 print("Compartir descripción es opcional. Usa labels sin datos personales ni secretos.")
                 labels = ask_bool("Incluir el label del Job en el correo",
                                   initial or bool(old and old["recipient"] == recipient and label_consent(path,old)))

@@ -934,14 +934,24 @@ def repair_netlify_reference(ui, *, root):
     return configure_infisical(ui, root, lambda args: execute(args, cwd=root), machine_only=True) == "machine"
 
 
+def remove_infisical_file(path):
+    # Both the machine inputs and the Netlify reference live in this directory.
+    directory = infisical_machine_path().parent
+    if path is not None:
+        path.unlink()
+    # Retry the sync even if an earlier unlink is already visible.
+    if os.path.lexists(directory):
+        if not owned_directory(directory):
+            raise PermissionError("Unsafe Infisical configuration directory")
+        sync_provider_directory(directory)
+
+
 def disconnect_netlify_reference(ui):
     if not ui.confirm("Retirar referencia Infisical de Netlify", [
             "Elimina solo la referencia local. No elimina el secreto, no revoca el token ni cierra sesiones nativas."]):
         return False
     try:
-        path = private_netlify_reference()
-        if path is not None:
-            path.unlink()
+        remove_infisical_file(private_netlify_reference())
     except (OSError, ValueError):
         ui.show("Netlify", ["No se confirmó la retirada de la referencia."])
         return False
@@ -952,13 +962,12 @@ def infisical_user_status(run):
     code, output = run(["infisical", "login", "status", "--json"])
     try:
         sessions = json.loads(output)["sessions"]
-        if not isinstance(sessions, list):
+        if code not in (0, 1) or not isinstance(sessions, list):
             return "unconfirmed"
-        if not all(isinstance(item, dict) and item.get("principalType") for item in sessions):
-            return "unconfirmed"
-        users = [item for item in sessions if item.get("principalType") == "user"]
-        if len(users) == 1:
-            user = users[0]
+        if not sessions:
+            return "not_authenticated"
+        if len(sessions) == 1 and sessions[0].get("principalType") == "user":
+            user = sessions[0]
             status = user.get("status")
             verification = user.get("verification", {}).get("state")
             if status == "authenticated" and verification == "verified" and code == 0:
@@ -967,8 +976,6 @@ def infisical_user_status(run):
                 return "denied"
             if status == "expired":
                 return "not_authenticated"
-        elif not users and code in (0, 1):
-            return "not_authenticated"
     except (ValueError, KeyError, TypeError, AttributeError):
         pass
     return "unconfirmed"
@@ -1357,13 +1364,17 @@ def private_provider_file(path, *, limit=65536):
     return True
 
 
-def publish_provider_file(candidate, path):
-    os.replace(candidate, path)
-    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+def sync_provider_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def publish_provider_file(candidate, path):
+    os.replace(candidate, path)
+    sync_provider_directory(path.parent)
 
 
 def write_private_provider_file(path, write, *, before_replace=None):
@@ -2787,13 +2798,20 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
     launch = launch or (lambda args: execute(args, cwd=root))
     if name == "Cloudflare":
         path = cloudflare_token_path()
-        if not private_provider_file(path, limit=4096):
-            ui.show(name, ["Sin API token local."])
+        try:
+            if not private_provider_file(path, limit=4096):
+                if owned_directory(path.parent):
+                    sync_provider_directory(path.parent)
+                ui.show(name, ["Sin API token local."])
+                return False
+            if not ui.confirm("Desconectar Cloudflare", [
+                    "Retira el API token local. La revocación remota se gestiona en Cloudflare."]):
+                return False
+            path.unlink(missing_ok=True)
+            sync_provider_directory(path.parent)
+        except OSError:
+            ui.show(name, ["No se confirmó la retirada del API token local."])
             return False
-        if not ui.confirm("Desconectar Cloudflare", [
-                "Retira el API token local. La revocación remota se gestiona en Cloudflare."]):
-            return False
-        path.unlink(missing_ok=True)
         ui.show(name, ["API token retirado."])
         return True
     if name == "Firebase":
@@ -2820,9 +2838,10 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
             return False
         ui.show(name, ["ADB confirmó la desconexión TCP."])
         return True
-    if name == "Infisical" and os.path.lexists(infisical_machine_path()):
+    if name == "Infisical" and os.path.lexists(infisical_machine_path().parent):
         method = ui.menu("Desconectar Infisical", [
-            ("machine", "Retirar Machine Identity local"), ("user", "Cerrar sesión de usuario"),
+            ("machine", "Retirar Machine Identity local o confirmar su retirada"),
+            ("user", "Cerrar sesión de usuario"),
             ("back", "Volver")])
         if method in (None, "back"):
             return False
@@ -2832,9 +2851,7 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
                     "No revoca las credenciales en el proveedor ni cierra la sesión de usuario."]):
                 return False
             try:
-                path = private_infisical_machine()
-                if path is not None:
-                    path.unlink()
+                remove_infisical_file(private_infisical_machine())
             except OSError:
                 ui.show(name, ["Configuración Machine Identity insegura o no retirada; no se confirmó la desconexión."])
                 return False

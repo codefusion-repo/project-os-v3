@@ -361,6 +361,37 @@ class Providers(unittest.TestCase):
                                                         root=ROOT, launch=lambda args: 0))
             self.assertTrue(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], RecordingUI(),
                 root=ROOT, run=lambda args: (0, '{"sessions":[]}'), launch=lambda args: 0))
+            for principal in (42, "unknown"):
+                reply = json.dumps({"sessions": [{"principalType": principal}]})
+                self.assertFalse(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], RecordingUI(),
+                    root=ROOT, run=lambda args: (0, reply), launch=lambda args: 0))
+
+    def test_provider_removals_do_not_confirm_failed_directory_sync(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
+            ui = RecordingUI()
+            ui.menu = Mock(return_value="machine")
+            for name, path in (("Cloudflare", setup.cloudflare_token_path()),
+                               ("Infisical", setup.infisical_machine_path()),
+                               ("Netlify", setup.netlify_reference_path())):
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                path.touch(mode=0o600)
+                with self.subTest(name=name), patch.object(os, "fsync", side_effect=OSError) as sync:
+                    if name == "Netlify":
+                        self.assertFalse(setup.disconnect_netlify_reference(ui))
+                    else:
+                        self.assertFalse(setup.native_disconnect(name, setup.NATIVE[name], ui, root=ROOT))
+                    sync.assert_called_once()
+                    self.assertFalse(path.exists())
+            with patch.object(os, "fsync", wraps=os.fsync) as sync:
+                self.assertTrue(setup.disconnect_netlify_reference(ui))
+                sync.assert_called_once()
+            with patch.object(os, "fsync", wraps=os.fsync) as sync:
+                self.assertFalse(setup.native_disconnect("Cloudflare", setup.NATIVE["Cloudflare"], ui, root=ROOT))
+                sync.assert_called_once()
+            with patch.object(os, "fsync", wraps=os.fsync) as sync:
+                self.assertTrue(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], ui,
+                    root=ROOT, run=Mock(side_effect=AssertionError("unexpected user logout"))))
+                sync.assert_called_once()
 
     def test_private_provider_publish_propagates_directory_sync_failure(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -2324,14 +2355,29 @@ class ProviderGuidanceAndCleanup(unittest.TestCase):
         ui.menu.side_effect = ["notifications", "back"]
         admin = tui.Administration(selector, setup, ui=ui)
         with patch.object(admin, "python", return_value=Path("/synthetic/python")), \
+                patch.object(setup, "reviewed_local_admin", return_value="a"*40), \
                 patch.object(setup, "probe", return_value=(0, '{"configured":true,"notifications":{"jobs":true,"maintenance":false}}')), \
                 patch.object(setup, "execute", return_value=0) as execute:
             admin.api_provider("Resend")
-        execute.assert_called_once_with(["/synthetic/python", "-I", "-m", "project_os_bridge.resend", "notifications"])
+        execute.assert_called_once_with([*setup.local_source_command(
+            admin.root, "a"*40, "project_os_bridge.resend", "/synthetic/python"), "notifications"])
         self.assertIn(("notifications", "Notificaciones — Destinatario y preferencias globales"), ui.menu.call_args.args[1])
         self.assertIn("Avisos de Jobs: Activos", ui.menu.call_args.kwargs["descriptions"])
         self.assertIn("Avisos de mantenimiento: No activos", ui.menu.call_args.kwargs["descriptions"])
         self.assertIn("Compartir descripción del Job: No", ui.menu.call_args.kwargs["descriptions"])
+
+    def test_resend_reconnect_uses_installed_source_after_rollback_or_stops(self):
+        ui = Mock()
+        ui.menu.side_effect = ["repair", "repair", "back"]
+        admin = tui.Administration(selector, setup, ui=ui)
+        python = Path("/fixture/previous/bin/python")
+        with (patch.object(admin, "python", return_value=python),
+              patch.object(setup, "reviewed_local_admin", side_effect=[None, "a"*40]),
+              patch.object(setup, "probe", return_value=(0, '{"configured":true}')),
+              patch.object(setup, "execute", return_value=0) as execute):
+            admin.api_provider("Resend")
+        execute.assert_called_once_with([*setup.local_source_command(
+            admin.root, "a"*40, "project_os_bridge.resend", python), "configure"])
 
 
 class ProjectCanonicalEdit(unittest.TestCase):
@@ -2584,6 +2630,8 @@ class IntegrationDiscovery(unittest.TestCase):
         for code, sessions, expected in (
                 (0, [], "not_authenticated"),
                 (1, [], "not_authenticated"),
+                (124, [], "unconfirmed"),
+                (124, [{"principalType": "user", "status": "expired"}], "unconfirmed"),
                 (1, [{"principalType": "user", "status": "rejected",
                       "verification": {"state": "rejected"}}], "denied"),
                 (1, [{"principalType": "user", "status": "authenticated",
