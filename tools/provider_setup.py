@@ -2243,15 +2243,25 @@ def npm_folder(prefix, provider):
     return prefix / "lib/node_modules" / provider["package"]
 
 
-def npm_dependencies(source, npm, home, lock):
+def npm_dependencies(source, npm, stage, lock):
     """Verify the selected package is self-contained before moving its tree."""
     for path in source.rglob("*"):
         if path.is_symlink() and (Path(os.readlink(path)).is_absolute()
                                   or not path.resolve(strict=True).is_relative_to(source)):
             raise VersionError("Dependencia npm fuera del paquete preparado")
-    subprocess.run([npm, "ls", "--all", "--omit=dev", "--offline", "--global=false",
-                    "--prefix", str(source)], cwd=home, env=installer_environment(home),
-                   check=True, stdin=subprocess.DEVNULL, capture_output=True, pass_fds=(lock,))
+    # Only this subtree is promoted. A sibling (including within @scope)
+    # could satisfy a dependency in staging and disappear after the move.
+    for directory in {stage / "lib/node_modules", source.parent}:
+        if any(p.is_dir() and p not in (source.parent, source) for p in directory.iterdir()):
+            raise VersionError("Dependencia npm fuera del paquete preparado")
+    # Match install --global. Using the CLI as a project root would apply
+    # overrides ignored at install time (e.g. firebase-tools).
+    try:
+        subprocess.run([npm, "ls", "--all", "--omit=dev", "--offline", "--global",
+                        "--prefix", str(stage)], cwd=stage, env=installer_environment(stage),
+                       check=True, stdin=subprocess.DEVNULL, capture_output=True, pass_fds=(lock,))
+    except subprocess.CalledProcessError as exc:
+        raise VersionError(f"npm ls no pudo validar las dependencias del paquete (código {exc.returncode})") from None
 
 
 def package_links(directory, provider, version):
