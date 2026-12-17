@@ -1,7 +1,7 @@
 """Operator-controlled setup helpers; never execute workflows or enable services."""
 import base64
 import configparser
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 import fcntl
 import http.client
@@ -372,8 +372,8 @@ PROVIDER_GUIDANCE = {
         "IAM Identity Center requiere habilitación, URL de inicio o issuer, región SSO y una cuenta y rol asignados.",
         "Puedes usar claves autorizadas existentes. Verificar consulta STS para default; elige región y recurso aparte."),
     "OCI CLI": (
-        "Prepara los OCID de usuario y tenancy, región y una clave pública de firma registrada en OCI.",
-        "Usa la clave privada existente en DEFAULT. Verificar consulta el namespace; OCI puede pedir la frase."),
+        "Genera y registra la clave con tu navegador o usa una clave ya registrada en OCI.",
+        "Verificar consulta el namespace. OCI puede pedir la frase de la clave en la terminal."),
     "Google Cloud CLI": (
         "Completa el login de la cuenta autorizada. Si WSL no abre el navegador, usa la URL que muestra gcloud.",
         "Verificar comprueba el token de gcloud. Para un proyecto elegido: gcloud projects describe ID --account CUENTA."),
@@ -1464,44 +1464,133 @@ def configure_oci(provider, ui, launch, *, edit, cwd=None, run=None):
         raise PermissionError("Unsafe OCI configuration directory")
     before = private_provider_bytes(path)
     original = parse_native_ini(before, default_section="DEFAULT")
+    pending = [directory / "pending" for directory in sorted(path.parent.glob("luchtar-oci-*"))
+               if owned_directory(directory, private=True) and os.path.lexists(directory / "pending")]
+    options = [(str(i), f"Retomar registro pendiente ({i + 1})") for i in range(len(pending))]
+    options.extend([("bootstrap", "Generar y registrar clave con el navegador"),
+                    ("existing", "Usar una clave ya registrada"), ("back", "Volver")])
+    method = ui.menu("Reconectar OCI CLI" if edit else "Configurar OCI CLI", options)
+    if method in (None, "back"):
+        return None
+
+    def reject(reason, action):
+        ui.show("OCI CLI", ["No se guardó DEFAULT.", reason, action])
+        return False
+
     with tempfile.TemporaryDirectory(prefix=".oci-setup-", dir=path.parent) as folder:
         candidate = Path(folder) / ".oci/config"
-        if not ui.confirm("Reconectar OCI CLI" if edit else "Configurar OCI CLI", [
+        resume = method not in ("bootstrap", "existing")
+        registration = pending[int(method)] if resume else None
+        if resume:
+            prompt = ["Se comprobará el par guardado sin crear ni registrar otra clave."]
+        elif method == "bootstrap":
+            prompt = [
+                "Inicia sesión en Oracle en el navegador. Si no se abre, usa el enlace de OCI.",
+                "OCI generará un par en WSL y registrará la pública en tu cuenta.",
+                "Usa una red de confianza. OCI escucha en el puerto 8181 durante el acceso.",
+                "Si alcanzas el límite de claves, cancela sin eliminar ninguna."]
+        else:
+            prompt = [
                 "Acepta la ruta temporal propuesta por OCI: " + str(candidate),
-                "Responde No a generar claves y usa la ruta absoluta de la clave privada autorizada.",
-                "Si pide la frase de la clave, introdúcela en OCI y responde No a guardarla.",
-                "Solo se publicará DEFAULT tras verificar el acceso al namespace."]):
+                "Responde No a generar claves (n). Para crear un par, vuelve y elige Generar y registrar.",
+                "Indica la ruta absoluta del PEM privado existente en WSL, fuera de la carpeta temporal.",
+                "Si pide la frase de la clave, introdúcela en OCI y responde No a guardarla."]
+        if not ui.confirm("OCI CLI", prompt + ["Solo se guardará DEFAULT tras verificar el namespace."]):
             return None
-        login = list(provider["login"])
-        env = native_environment(login)
-        env.update(HOME=folder, OCI_CLI_CONFIG_FILE=str(candidate))
         try:
-            # OCI writes interactive setup prompts to stderr before reading stdin.
-            if not cloud_launch(login, ui, "OCI CLI", "Asistente de configuración", "Revisa los datos de DEFAULT.",
-                                cwd=cwd, launch=launch, env=env, capture_stderr=False):
-                return False
-            staged = read_native_ini(candidate, default_section="DEFAULT")
+            if method != "existing":
+                candidate.parent.mkdir(mode=0o700)
+            if resume:
+                content = private_provider_bytes(registration)
+            else:
+                login = list(provider["login"])
+                home = Path(folder)
+                action = "Revisa los datos de DEFAULT."
+                if method == "bootstrap":
+                    # OCI overwrites the key under HOME on each bootstrap. Never reuse that directory.
+                    home = Path(tempfile.mkdtemp(prefix="luchtar-oci-", dir=path.parent))
+                    registration = home / "pending"
+                    login = ["oci", "setup", "bootstrap", "--profile-name", "DEFAULT",
+                             "--config-location", str(candidate)]
+                    action = "Si ya autorizaste el registro, comprueba las claves en Oracle antes de repetirlo."
+                env = native_environment(login)
+                env.update(HOME=str(home), OCI_CLI_CONFIG_FILE=str(candidate))
+                # OCI writes interactive setup prompts to stderr before reading stdin.
+                try:
+                    if not cloud_launch(login, ui, "OCI CLI", "Asistente de configuración", action,
+                                        cwd=cwd, launch=launch, env=env, capture_stderr=False):
+                        return False
+                finally:
+                    if method == "bootstrap":
+                        # A cancelled login can leave an empty HOME. Never remove a generated pair.
+                        with suppress(OSError):
+                            home.rmdir()
+                content = private_provider_bytes(candidate)
+            if content is None:
+                if registration:
+                    return reject("No se encontró el perfil del registro.",
+                                  "Comprueba en Oracle si hubo un alta antes de generar otra clave.")
+                return reject("OCI no escribió la configuración en la ruta temporal.",
+                              "Acepta con Enter la primera ruta propuesta por OCI.")
+            staged = parse_native_ini(content, default_section="DEFAULT")
+            if method == "bootstrap":
+                # The native writer can include the phrase in its temporary INI.
+                staged.remove_option("DEFAULT", "pass_phrase")
+            if "pass_phrase" in staged.defaults():
+                return reject("OCI incluyó la frase de la clave en la configuración.",
+                              "Escribe la frase solo cuando OCI la pida y responde No a guardarla.")
             fields = {"user", "fingerprint", "key_file", "tenancy", "region"}
             if staged.sections() or set(staged.defaults()) != fields:
-                return None
+                return reject("Hay perfiles o campos inesperados, o faltan datos de DEFAULT.",
+                              "Usa la ruta propuesta y completa el perfil de firma API.")
             key = Path(staged["DEFAULT"]["key_file"])
-            if not key.is_absolute() or Path(folder) in key.resolve(strict=True).parents:
-                return None
+            if not key.is_absolute():
+                return reject("La ruta del PEM privado es relativa.", "Indica una ruta absoluta de WSL.")
+            try:
+                resolved = key.resolve(strict=True)
+            except FileNotFoundError:
+                return reject("El archivo de clave privada no se encontró.",
+                              "Comprueba la ruta absoluta del PEM en WSL.")
+            if Path(folder) in key.parents or Path(folder) in resolved.parents:
+                return reject("OCI eligió una clave temporal que se elimina al salir del asistente.",
+                              "Para crear un par persistente elige Generar y registrar con el navegador.")
+            if registration:
+                expected = registration.parent / ".oci/sessions/DEFAULT/oci_api_key.pem"
+                if key != expected or not private_provider_file(key):
+                    return reject("La clave generada no está en el directorio protegido esperado.",
+                                  "Comprueba el registro en Oracle antes de crear otra clave.")
+                write_private_provider_file(candidate, staged.write)
+                if not resume:
+                    write_private_provider_file(registration, staged.write)
+                snapshot = content if resume else private_provider_bytes(registration)
             namespace, reason, _ = oci_namespace(candidate, ui, cwd=cwd, run=run, interactive=True)
             if not namespace:
                 ui.show("OCI CLI", [f"Consulta del namespace candidato: {reason}.",
-                                    "Comprueba la clave API registrada y la región."])
-                return False
-            if not native_ini_unchanged({path: before}):
-                ui.show("OCI CLI", ["La configuración cambió durante el asistente. Revisa DEFAULT antes de reintentar."])
+                                    "Elige Retomar registro pendiente para verificar el mismo par." if registration
+                                    else "Comprueba la clave API registrada y la región."])
                 return False
             current = parse_native_ini(before, default_section="DEFAULT")
             current["DEFAULT"] = staged["DEFAULT"]
             if not oci_profiles_unchanged(original, current):
                 ui.show("OCI CLI", ["Cambiar DEFAULT alteraría la configuración efectiva de otro perfil. Se conservó el archivo original."])
                 return False
-            write_private_provider_file(path, current.write)
+            snapshots = {path: before}
+            if registration:
+                snapshots[registration] = snapshot
+            if not write_private_provider_file(path, current.write,
+                                               before_replace=lambda: native_ini_unchanged(snapshots)):
+                ui.show("OCI CLI", ["La configuración cambió durante el asistente. Revisa DEFAULT antes de reintentar."])
+                return False
+            if registration:
+                try:
+                    if private_provider_bytes(registration) == snapshot:
+                        registration.unlink()
+                except OSError:
+                    ui.show("OCI CLI", ["Se guardó DEFAULT. No se pudo retirar el registro pendiente."])
+                    return True
         except KeyboardInterrupt:
+            if method == "bootstrap":
+                return reject("Registro interrumpido.", "Si ya autorizaste el alta, revisa los pendientes antes de repetir.")
             return None
     ui.show("OCI CLI", ["OCI confirmó acceso al namespace y se guardó DEFAULT."])
     return True
@@ -3240,7 +3329,7 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
                 return False
         ok = configure_oci(provider, ui, native_launch, edit=edit, cwd=root, run=native_run)
         if ok is None:
-            ui.show(name, ["Configuración candidata sin confirmar. Se conserva DEFAULT existente."])
+            ui.show(name, ["Configuración cancelada. No se modificó DEFAULT."])
         return bool(ok)
     if name in {"AWS CLI v2", "Google Cloud CLI", "Netlify"}:
         if not edit and native_verify(name, provider, ui, root=root, run=native_run):
