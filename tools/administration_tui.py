@@ -1,6 +1,5 @@
 """Administration menus for Luchtar."""
 import asyncio
-from collections import Counter
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import json
@@ -1037,25 +1036,30 @@ class Administration:
         focus = None
         snapshot = None
         registry = {}
-        page_size = 10
         types = {"terminal": "Terminal", "maintenance": "Mantenimiento"}
 
         def query(*args):
             return self.providers.bridge_query(python, self.instance, *args)
 
-        def refresh():
-            page = query("jobs", "--snapshot")
+        def refresh(focused):
             try:
                 projects = {Path(entry["path"]).resolve(): entry["name"]
                             for entry in self.project_entries(self.projects_path())}
             except (OSError, TypeError, ValueError, RuntimeError):
                 projects = None
-            return page, projects
+            request = dict(page=page_index, focus=focused[1] if isinstance(focused, tuple) else None,
+                           activity=activity, kind=filters["type"], status=filters["state"])
+            project = filters["project"]
+            if project is not None:
+                request.update(project=str(project), roots=list(map(str, registry if projects is None else projects)))
+            # As for maintenance, use the installed admin code even after a wheel rollback.
+            rc, result = self.providers.bridge_local(self.root, self.instance, "jobs", "--snapshot", "--page",
+                                                      python=python, page=request)
+            return None if rc else result, projects
 
         errors = []
 
-        def render(focused=None):
-            nonlocal page_index
+        def render():
             nav = [("refresh", "Actualizar"), ("state", "Filtrar por estado"),
                    ("type", "Filtrar por tipo"), ("project", "Filtrar por proyecto"),
                    ("activity", "Ver historial" if activity else "Ver actividad"),
@@ -1063,9 +1067,8 @@ class Administration:
             if snapshot is None:
                 return errors or ["Consultando ejecuciones…"], nav
 
-            jobs = snapshot["jobs"]
-            counts = Counter(row["state"] for row in jobs if row["type"] == "terminal")
-            maintenance_counts = Counter(row["state"] for row in jobs if row["type"] == "maintenance")
+            counts = snapshot["counts"]["terminal"]
+            maintenance_counts = snapshot["counts"]["maintenance"]
             slots = snapshot["slots"]
             running, unconfirmed = snapshot["running"], snapshot["unconfirmed"]
             reserved = running + unconfirmed
@@ -1074,48 +1077,29 @@ class Administration:
                             registry.get(project, str(project)) if project is not None else "Todos")
             def totals(kind, title, values):
                 return " · ".join([f"{title} {sum(values.values())}",
-                                   *(f"{state} {values[state]}" for state in snapshot["states"][kind] if values[state])])
+                                   *(f"{state} {values[state]}" for state in snapshot["states"][kind] if values.get(state))])
 
             summary = [
-                f'Ocupación {reserved}/{slots} · Cola {counts["QUEUED"]} · Slots libres {max(0, slots - reserved)}',
+                f'Ocupación {reserved}/{slots} · Cola {counts.get("QUEUED", 0)} · Slots libres {max(0, slots - reserved)}',
                 f"En ejecución {running} · Limpieza pendiente {unconfirmed}",
                 totals("terminal", "Terminal global", counts),
                 totals("maintenance", "Mantenimiento global", maintenance_counts),
                 f'{filters["state"] or "Todos"} · {types.get(filters["type"], "Todos")} · {project_name}',
             ]
-            matched = []
-            for job in jobs:
-                if filters["state"] and job["state"] != filters["state"]:
-                    continue
-                if filters["type"] and job["type"] != filters["type"]:
-                    continue
-                if activity and job["state"] not in {"QUEUED", "RUNNING", "ACCEPTED"}:
-                    continue
-                cwd = Path(job["cwd"]) if job["cwd"] else None
-                association = next((folder for folder in (cwd, *cwd.parents) if folder in registry),
-                                   "") if cwd is not None else ""
-                if project is None or project == association:
-                    matched.append((job, association))
-            # Every page is a slice of the same filtered, ordered snapshot.
-            # Follow the focused Job across page boundaries before drawing it.
-            if isinstance(focused, tuple):
-                for position, (job, _) in enumerate(matched):
-                    if (job["type"], job["job_id"]) == focused:
-                        page_index = position // page_size
-                        break
-            page_index = min(page_index, max(0, (len(matched) - 1) // page_size))
-            start = page_index * page_size
-            visible = matched[start:start + page_size]
-            summary.insert(1, f'{"Actividad" if activity else "Historial"} · {len(matched)} resultados filtrados'
+            visible = snapshot["jobs"]
+            summary.insert(1, f'{"Actividad" if activity else "Historial"} · {snapshot["total"]} resultados filtrados'
                            f' · Página {page_index + 1} · {len(visible)} visibles')
             if not visible:
                 summary.append("Sin ejecuciones para esta vista.")
-            if start + page_size < len(matched):
+            if snapshot["more"]:
                 nav.insert(-1, ("next", "Página siguiente"))
             if page_index:
                 nav.insert(-1, ("prev", "Página anterior"))
             rows = []
-            for job, association in visible:
+            for job in visible:
+                cwd = Path(job["cwd"]) if job["cwd"] else None
+                association = next((folder for folder in (cwd, *cwd.parents) if folder in registry),
+                                   "") if cwd is not None else ""
                 label = job["label"] or "Ejecución"
                 context = job["cwd"] or "Global"
                 if association:
@@ -1133,20 +1117,21 @@ class Administration:
             return errors + summary, nav[:-1] + rows + nav[-1:]
 
         async def refresh_async(focused_key):
-            nonlocal snapshot, registry, errors
-            page, projects = await asyncio.to_thread(refresh)
+            nonlocal snapshot, registry, errors, page_index
+            page, projects = await asyncio.to_thread(refresh, focused_key())
             errors = []
-            if page is None or "states" not in page:
+            if not page or "counts" not in page:
                 if snapshot is not None:
                     errors.append("× Datos de Jobs desactualizados.")
                 errors.append("× No se pudo leer la base de Jobs o el historial de mantenimiento.")
             else:
                 snapshot = page
+                page_index = page["page"]
             if projects is None:
                 errors.append("× Registro de proyectos desactualizado. Error de lectura.")
             else:
                 registry = projects
-            return render(focused_key())
+            return render()
 
         while True:
             descriptions, options = render()
@@ -1156,10 +1141,13 @@ class Administration:
                 return
             focus = choice
             if choice == "next":
+                snapshot = None
                 page_index += 1
             elif choice == "prev":
+                snapshot = None
                 page_index -= 1
             elif choice == "activity":
+                snapshot = None
                 activity = not activity
                 page_index = 0
             elif choice in filters:
@@ -1176,6 +1164,7 @@ class Administration:
                 selected = self.ui.menu("Filtrar por " + {"state": "estado", "type": "tipo", "project": "proyecto"}[choice],
                                         [("all", "Todos"), *options], focus=filters[choice] if filters[choice] is not None else "all")
                 if selected is not None:
+                    snapshot = None
                     filters[choice] = None if selected == "all" else selected
                     page_index = 0
             elif isinstance(choice, tuple):

@@ -41,6 +41,37 @@ class TerminalJobs(unittest.TestCase):
     def status(self, ident):
         return self.jobs.get(self.actor, ident)
 
+    def test_monitor_pages_preserve_focus_filters_counts_and_owner(self):
+        from project_os_bridge.admin import monitor_snapshot
+        service = Maintenance(self.root, self.cwd)
+        nested = self.cwd / "child"
+        nested.mkdir()
+        ids = [self.jobs.submit(self.actor, "true", str(self.cwd if n == 0 else nested),
+                               str(n))["job_id"] for n in range(11)]
+        self.jobs.submit("other", "true", str(self.cwd), "other")
+        with self.jobs.transaction() as conn:
+            conn.execute("UPDATE jobs SET created_at='2026-01-01T00:00:00.000000+00:00'")
+        ordered = sorted(ids, reverse=True)
+        event = {"request": {"action": "update", "id": "f"*64}, "state": "ACCEPTED",
+                 "updated_at": "2026-01-01T00:00:00+00:00"}
+        def read(**filters):
+            with patch("project_os_bridge.admin.maintenance_records", return_value=[event]):
+                return monitor_snapshot(self.root, self.actor, service, **filters)
+        first = read()
+        self.assertEqual([row["job_id"] for row in first["jobs"]], ordered[:10])
+        self.assertEqual((first["total"], first["more"]), (12, True))
+        second = read(focus=ordered[-1])
+        self.assertEqual((second["page"], second["more"]), (1, False))
+        self.assertEqual([row["job_id"] for row in second["jobs"]], [ordered[-1], "f"*64])
+        roots = [str(self.cwd), str(nested)]
+        page = read(project=str(self.cwd), roots=roots, page=3, status="QUEUED")
+        self.assertEqual((page["page"], page["total"], page["jobs"][0]["job_id"]), (0, 1, ids[0]))
+        self.assertEqual(page["counts"], {"terminal": {"QUEUED": 11}, "maintenance": {"ACCEPTED": 1}})
+        self.assertEqual(read(project="", roots=roots)["total"], 1)
+        self.jobs.cancel_queued()
+        self.assertEqual(read(activity=True, kind="terminal")["total"], 0)
+        self.assertEqual(read(activity=True)["jobs"][0]["job_id"], "f"*64)
+
     def test_log_removal_commits_after_both_unlinks_and_is_retryable(self):
         ident = self.submit("false", "remove")
         self.jobs.cancel_queued()
@@ -185,9 +216,10 @@ os._exit(0)
                 self.assertEqual(self.status(clone_id)["state"], "SUCCEEDED")
                 self.assertEqual(self.status(first["job_id"])["state"], "RUNNING")
                 child = self.jobs.submit(self.actor, "true", str(target / "child"), "child")["job_id"]
-                rows, running, unconfirmed = self.jobs.monitor(self.actor)
-                self.assertEqual((running, unconfirmed), (1, 0))
-                waiting = {row["job_id"] for row in rows if row.get("cwd_overlap")}
+                from project_os_bridge.admin import monitor_snapshot
+                snapshot = monitor_snapshot(self.root, self.actor, Maintenance(self.root, self.cwd))
+                self.assertEqual((snapshot["running"], snapshot["unconfirmed"]), (1, 0))
+                waiting = {row["job_id"] for row in snapshot["jobs"] if row.get("cwd_overlap")}
                 self.assertEqual(waiting, {same, parent, child})
                 for ident in waiting:
                     self.assertEqual(self.status(ident)["state"], "QUEUED")

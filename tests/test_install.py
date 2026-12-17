@@ -776,6 +776,20 @@ service.prepare_ui(current, target)
         self.assertTrue((base / ".project-os-v3").is_file())
         self.assertTrue((base / "bin/python").is_symlink())
 
+    def test_repair_preserves_environment_missing_python_configuration(self):
+        self.bootstrap_ui()
+        env, = (path for path in (self.kit / ".venv").iterdir() if path.is_dir())
+        (env / "pyvenv.cfg").unlink()
+        refs = self.git(self.kit, "show-ref")
+        entry = run_path(str(ROOT / "tools/wsl.py"), init_globals={"POLICY": (ROOT / POLICY).read_bytes()})
+        with (patch.dict(os.environ, self.env), patch("builtins.input") as prompt,
+              self.assertRaisesRegex(SystemExit, "pyvenv.cfg")):
+            entry["launcher"](repair=True)
+        prompt.assert_not_called()
+        self.assertFalse((env / "pyvenv.cfg").exists())
+        self.assertTrue((env / ".project-os-v3").is_file())
+        self.assertEqual(self.git(self.kit, "show-ref"), refs)
+
     def test_repair_ui_without_instance_does_not_update_partial_bridge(self):
         self.bootstrap_ui()
         runtime = self.kit / "local-bridge/.venv"
