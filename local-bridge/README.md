@@ -52,7 +52,7 @@ La limpieza explícita mediante `project-os-bridge-admin --root INSTANCE` admite
 
 ### Resend
 
-`project-os-resend send --to ADDRESS --subject SUBJECT --request-key KEY` usa stdin y el remitente configurado. **Integraciones → Resend → Notificaciones** controla por separado los avisos de Jobs, mantenimiento y descripciones. Inicialmente están apagados. Las preselecciones del primer formulario requieren destinatario y guardado explícitos. Se respetan las bajas. Cambiar de destinatario requiere nuevo consentimiento para compartir etiquetas. Desconectar desactiva los avisos.
+`project-os-resend send --to ADDRESS --subject SUBJECT --request-key KEY` usa stdin y el remitente configurado. **Integraciones → Resend → Notificaciones** controla por separado los avisos de Jobs, mantenimiento y descripciones. Inicialmente están apagados. Las preselecciones del primer formulario requieren destinatario y guardado explícitos. Se respetan las bajas. Cambiar de destinatario requiere nuevo consentimiento para compartir etiquetas. Desconectar o cambiar de clave o remitente desactiva los avisos. Vuelve a elegir destinatario y permisos en Notificaciones. Los eventos anteriores al nuevo consentimiento quedan fuera.
 
 Los avisos HTML y texto usan evidencia durable del evento, con estado, ID, fechas, duración, resultado, limpieza, diagnóstico, revisiones y hasta cinco APK registrados con tamaño y digest. Omite comandos, rutas, logs, secretos y etiquetas de riesgo. Usa etiquetas sin datos sensibles. Para incluir entregas autorizadas usa `--notify` en Drive o `notify-folder --folder ID` para registrar solo el enlace. Se incluye una acción por carpeta sin consultar Drive, releer archivos ni cambiar permisos.
 

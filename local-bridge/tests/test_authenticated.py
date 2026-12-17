@@ -449,6 +449,8 @@ class AuthTests(unittest.TestCase):
     def test_audit_rejects_unsafe_path_and_partial_write(self):
         audit = Audit(self.root)
         audit.record(100)
+        with patch("project_os_bridge.security.os.fsync", side_effect=OSError), self.assertRaises(OSError):
+            audit.record(100)
         before = audit.path.read_bytes()
         with patch("project_os_bridge.security.os.write", return_value=0), self.assertRaises(OSError):
             audit.record(403, outcome=AuthOutcome.TOKEN_ACCEPTED)

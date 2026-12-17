@@ -353,8 +353,24 @@ class Providers(unittest.TestCase):
             lambda args: (0, "https" if args[0] == "gh" else "\n!/usr/bin/gh auth git-credential\n"),
             lambda _: "/usr/bin/gh"))
 
+    def test_logout_needs_independent_session_evidence(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
+            with patch.object(subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess([], 0, "", ""), subprocess.TimeoutExpired([], 10)]):
+                self.assertFalse(setup.native_disconnect("Codex", setup.NATIVE["Codex"], RecordingUI(),
+                                                        root=ROOT, launch=lambda args: 0))
+            self.assertTrue(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], RecordingUI(),
+                root=ROOT, run=lambda args: (0, '{"sessions":[]}'), launch=lambda args: 0))
+
+    def test_private_provider_publish_propagates_directory_sync_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "fixture"
+            with patch.object(os, "fsync", side_effect=[None, OSError("sync")]), self.assertRaises(OSError):
+                setup.write_private_provider_file(path, lambda stream: stream.write("fixture"))
+            self.assertEqual(path.read_text(), "fixture")
+
     def test_native_disconnect_requires_consent_and_supported_command(self):
-        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Infisical"):
+        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Netlify", "Infisical"):
             provider = setup.NATIVE[name]
             launch = Mock(return_value=0)
             with (self.subTest(name=name), tempfile.TemporaryDirectory() as directory,
@@ -364,8 +380,10 @@ class Providers(unittest.TestCase):
                 self.assertFalse(setup.native_disconnect(name, provider, RecordingUI(), root=ROOT,
                     run=lambda _: (1, ""), launch=launch))
                 launch.assert_not_called()
-                self.assertTrue(setup.native_disconnect(name, provider, RecordingUI(), root=ROOT,
+                ui = RecordingUI()
+                self.assertFalse(setup.native_disconnect(name, provider, ui, root=ROOT,
                     run=lambda args: (0 if args[-1] == "--help" else 1, ""), launch=launch))
+                self.assertIn("inconclusa", str(ui.shown))
                 launch.assert_called_once_with(list(provider["logout"]))
         self.assertNotIn("logout", setup.NATIVE["ADB"])
 

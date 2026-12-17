@@ -19,7 +19,7 @@ import warnings
 # The maintenance runner loads this reviewed stdlib client before replacing its
 # venv. In that path the existing private-file helpers are injected by run_path.
 if __package__:
-    from .maintenance import read_json, save, private_dir, maintenance_records, transition_evidence
+    from .maintenance import read_json, save, private_dir, sync_dir, maintenance_records, transition_evidence
 
 LOG = logging.getLogger("project_os.resend")
 JOB_STATES = frozenset({"SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"})
@@ -140,13 +140,21 @@ def label_consent(path, prefs, ended=None):
         return False
 
 
-def set_preferences(path, recipient, jobs, maintenance, *, include_label=False):
+def clear_preferences(path):
+    path.with_name("notifications.json").unlink(missing_ok=True)
+    path.with_name("notification-labels.json").unlink(missing_ok=True)
+    sync_dir(path.parent)
+
+
+def set_preferences(path, recipient, jobs, maintenance, *, include_label=False, expected_session=None):
     if not valid_recipient(recipient):
         raise ValueError("RESEND_INVALID_RECIPIENT")
     if type(jobs) is not bool or type(maintenance) is not bool or type(include_label) is not bool:
         raise ValueError("RESEND_INVALID_PREFERENCES")
     with preference_lock(path):
-        config(path)
+        current = config(path)
+        if expected_session is not None and expected_session != current:
+            raise ValueError("RESEND_SESSION_CHANGED")
         try:
             old = preferences(path)
         except (ValueError, TypeError):
@@ -365,6 +373,7 @@ def notify_event(root, kind, ident, state, ended, *, path=None, metadata=None):
             private_dir(root)
             target.parent.mkdir(mode=0o700, exist_ok=True)
             private_dir(target.parent)
+            sync_dir(root)
             if kind == "jobs" and state == "SUCCEEDED":
                 # Lazy import: the stdlib maintenance sender never needs Drive.
                 from .drive_delivery import notification_deliveries
@@ -493,7 +502,7 @@ def main():
                     os.path.lexists(parent / ".git") for parent in path.parents):
                 raise PermissionError("RESEND_LOCAL_INTERACTIVE_OWNER_REQUIRED")
             if args.action == "notifications":
-                config(path)
+                session = config(path)
                 try:
                     old = preferences(path)
                 except (ValueError, TypeError):
@@ -512,7 +521,7 @@ def main():
                                   initial or bool(old and old["recipient"] == recipient and label_consent(path,old)))
                 if input("Guardar preferencias (s/N): ").strip().lower() != "s":
                     raise ValueError("RESEND_NOT_CONFIRMED")
-                set_preferences(path, recipient, jobs, maintenance, include_label=labels)
+                set_preferences(path, recipient, jobs, maintenance, include_label=labels, expected_session=session)
                 result = {"configured": True, "notifications": {"jobs": jobs, "maintenance": maintenance,
                                                                "include_label": labels}}
             elif args.action == "disconnect":
@@ -520,14 +529,13 @@ def main():
                     with preference_lock(path):
                         # Revocation must not depend on parsing a preference or key.
                         path.unlink(missing_ok=True)
-                        path.with_name("notifications.json").unlink(missing_ok=True)
-                        path.with_name("notification-labels.json").unlink(missing_ok=True)
+                        clear_preferences(path)
                 result = {"configured": False}
             else:
                 path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 private_dir(path.parent)
-                if os.path.lexists(path):
-                    config(path)
+                print("Cambiar de clave o remitente desactiva los avisos. Vuelve a autorizarlos en Notificaciones.",
+                      file=sys.stderr)
                 sender = input("Remitente verificado en Resend: ").strip()
                 with warnings.catch_warnings():
                     warnings.simplefilter("error", getpass.GetPassWarning)
@@ -535,11 +543,10 @@ def main():
                 if not EMAIL.fullmatch(sender) or not API_KEY.fullmatch(key):
                     raise ValueError("RESEND_CONFIG_INVALID")
                 with preference_lock(path):
-                    if not os.path.lexists(path):
-                        # Do not resurrect a stale opt-in after disconnect.
-                        path.with_name("notifications.json").unlink(missing_ok=True)
-                        path.with_name("notification-labels.json").unlink(missing_ok=True)
-                    save(path, {"api_key": key, "sender": sender})
+                    session = {"api_key": key, "sender": sender}
+                    if not os.path.lexists(path) or config(path) != session:
+                        clear_preferences(path)
+                    save(path, session)
                 result = {"configured": True}
         print(json.dumps(result))
         if result.get("accepted") is False and result.get("verification") != "query_restricted":

@@ -371,9 +371,18 @@ class Jobs:
             row = self.owned(conn, actor, ident)
             if row["state"] not in TERMINAL or row["cleanup"] == "unconfirmed":
                 raise ValueError("JOB_LOGS_REQUIRED_FOR_RECOVERY")
+            directory = self.logs / ident
+            try:
+                directory.lstat()
+            except FileNotFoundError:
+                pass  # Cancelled before dispatch.
+            else:
+                from .maintenance import sync_dir
+                private_directory(directory)
+                for stream in ("stdout", "stderr"):
+                    (directory / stream).unlink(missing_ok=True)
+                sync_dir(directory)
             conn.execute("UPDATE jobs SET logs_removed=1 WHERE id=?", (ident,))
-        for stream in ("stdout", "stderr"):
-            (self.logs / ident / stream).unlink(missing_ok=True)
 
     def cancel(self, actor, ident, *, authorize=lambda: None):
         with self.transaction() as conn:
