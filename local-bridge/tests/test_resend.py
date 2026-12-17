@@ -36,6 +36,23 @@ class ResendVerificationTests(unittest.TestCase):
         self.assertEqual(result, {"status": 401, "accepted": False, "error": "restricted_api_key"})
         connection.close.assert_called_once()
 
+    def test_only_recognized_sender_domain_rejection_gets_a_safe_code(self):
+        for payload, classified in (
+            ({"name": "validation_error", "message": "The private.example domain is not verified."}, True),
+            ({"name": "validation_error", "message": "You can only send testing emails to private@example.org"}, False),
+            ({"name": "validation_error", "message": ["domain is not verified"]}, False),
+            ({"name": "restricted_api_key", "message": "private"}, False),
+        ):
+            with self.subTest(payload=payload), patch.object(resend.http.client, "HTTPSConnection") as client:
+                response = client.return_value.getresponse.return_value
+                response.status = 403
+                response.read.return_value = json.dumps(payload).encode()
+                result = resend.request("re_fixture_only", "POST", "/emails")
+                expected = {"status": 403, "accepted": False}
+                if classified:
+                    expected["error"] = "sender_domain_not_verified"
+                self.assertEqual(result, expected)
+
     def test_send_response_contract_preserved(self):
         connection = Mock()
         response = connection.getresponse.return_value

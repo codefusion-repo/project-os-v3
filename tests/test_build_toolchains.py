@@ -41,17 +41,28 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(sdk, "metadata", return_value=json.dumps(
                 {"version": "9.9.3", "final": True, "checksum": "e" * 64}).encode()):
             self.assertEqual(sdk.release("gradle", "x86_64")[2], "e" * 64)
-        filename = "commandlinetools-linux-777_latest.zip"
-        xml = f"""<repository><remotePackage path="cmdline-tools;latest"><channelRef ref="channel-0"/>
-            <archives><archive><host-os>linux</host-os><complete><url>{filename}</url>
-            <checksum type="sha1">{"1"*40}</checksum></complete></archive></archives></remotePackage></repository>"""
-        page = f"<tr><td>{filename}</td><td>{'a'*64}</td></tr>"
-        with patch.object(sdk, "metadata", side_effect=[xml.encode(), page.encode()]):
-            self.assertEqual(sdk.release("android", "x86_64")[:3],
-                             ("777", "https://dl.google.com/android/repository/" + filename, "a" * 64))
-        with patch.object(sdk, "metadata", side_effect=[xml.encode(), page.replace("777", "778").encode()]):
-            with self.assertRaisesRegex(ValueError, "SHA-256"):
-                sdk.release("android", "x86_64")
+
+    def test_android_exact_archive_or_unique_catalog_sha256(self):
+        def resolve(filename, extra=""):
+            xml = f"""<repository><remotePackage path="cmdline-tools;latest"><channelRef ref="channel-0"/>
+                <archives><archive><host-os>linux</host-os><complete><url>{filename}</url>
+                <checksum type="sha1">{"1"*40}</checksum>{extra}</complete></archive></archives></remotePackage></repository>"""
+            with patch.object(sdk, "metadata", side_effect=[xml.encode()]):
+                return sdk.release("android", "x86_64")[:3]
+
+        linux = "commandlinetools-linux-17093898_latest.zip"
+        base = "https://dl.google.com/android/repository/"
+        self.assertEqual(resolve(linux), ("17093898", base + linux,
+                         "c71a5ad028f8cd0ed744b0876beb0007f93d082a7ba3e215685bb2b6420da9d3"))
+        other = "commandlinetools-linux-777_latest.zip"
+        checksum = f'<checksum type="sha256">{"a"*64}</checksum>'
+        self.assertEqual(resolve(other, checksum), ("777", base + other, "a" * 64))
+        for filename, extra in ((other, ""), (other, checksum * 2), (linux, checksum),
+                                (linux, '<checksum type="sha256"/>')):
+            with self.subTest(filename=filename, extra=extra), self.assertRaisesRegex(ValueError, "SHA-256"):
+                resolve(filename, extra)
+        with self.assertRaisesRegex(ValueError, "Archivo Android"):
+            resolve("commandlinetools-linux_latest.zip", checksum)
         with self.assertRaises(ValueError):
             sdk.release("android", "aarch64")
 

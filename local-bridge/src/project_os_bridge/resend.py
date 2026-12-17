@@ -24,6 +24,7 @@ if __package__:
 LOG = logging.getLogger("project_os.resend")
 JOB_STATES = frozenset({"SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"})
 MAINTENANCE_STATES = frozenset({"SUCCEEDED", "BLOCKED", "LOCAL_RECOVERY_REQUIRED"})
+DOMAIN_UNVERIFIED = "sender_domain_not_verified"
 OUTCOMES = frozenset({"UNCONFIRMED", "ACCEPTED", "REJECTED"})
 
 EMAIL = re.compile(r"[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+")
@@ -53,15 +54,21 @@ def request(key, method, endpoint, *, payload=None, idempotency=None):
         if method == "POST" and result["accepted"] and len(raw) <= 16_384:
             received = json.loads(raw)
             result["message_id"] = received.get("id") if isinstance(received, dict) else None
-        elif method == "GET" and endpoint == "/domains" and not result["accepted"] and len(raw) <= 16_384:
+        elif not result["accepted"] and len(raw) <= 16_384:
             try:
                 received = json.loads(raw)
             except (ValueError, UnicodeError):
                 received = None
             if isinstance(received, dict):
                 name = received.get("name")
-                if name in ("restricted_api_key", "invalid_api_key", "missing_api_key"):
-                    result["error"] = name
+                if method == "GET" and endpoint == "/domains":
+                    if name in ("restricted_api_key", "invalid_api_key", "missing_api_key"):
+                        result["error"] = name
+                elif (method == "POST" and endpoint == "/emails" and response.status == 403
+                      and name == "validation_error" and isinstance(received.get("message"), str)
+                      and "domain is not verified" in received["message"].lower()):
+                    # Never persist the provider text: it can include addresses or domains.
+                    result["error"] = DOMAIN_UNVERIFIED
         return result
     finally:
         conn.close()
@@ -196,7 +203,9 @@ def notification_status(root, kind, ident, state):
     try:
         record = read_json(receipt_path(root, kind, ident, state), 4096)
         if (not isinstance(record, dict) or not {"outcome", "http_status"} <= set(record)
-                or set(record) - {"outcome", "http_status", "message_id"}
+                or set(record) - {"outcome", "http_status", "message_id", "error"}
+                or ("error" in record and (record["error"] != DOMAIN_UNVERIFIED
+                    or record["outcome"] != "REJECTED" or record["http_status"] != 403))
                 or ("message_id" in record and not valid_message_id(record["message_id"]))
                 or record["outcome"] not in OUTCOMES
                 or (record["http_status"] is not None
@@ -397,6 +406,8 @@ def notify_event(root, kind, ident, state, ended, *, path=None, metadata=None):
             receipt = {"outcome": outcome, "http_status": status}
             if outcome == "ACCEPTED":
                 receipt["message_id"] = message_id
+            elif status == 403 and result.get("error") == DOMAIN_UNVERIFIED:
+                receipt["error"] = DOMAIN_UNVERIFIED
             save(target, receipt)
             return True
     except Exception:

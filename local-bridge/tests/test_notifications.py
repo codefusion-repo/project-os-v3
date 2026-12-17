@@ -224,6 +224,22 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(self.jobs.get("fixture", ident)["state"], "SUCCEEDED")
         self.assertEqual(resend.notification_status(self.state,"jobs",ident,"SUCCEEDED")["outcome"],"UNCONFIRMED")
 
+    def test_sender_rejection_preserves_job_and_does_not_replay(self):
+        self.enable()
+        ident = self.terminal("SUCCEEDED")
+        self.request.return_value = {"status": 403, "accepted": False, "error": "sender_domain_not_verified"}
+        self.reconcile()
+        self.reconcile()
+        self.request.assert_called_once()
+        job = self.jobs.evidence("fixture", ident, None, 0, 1024)
+        self.assertEqual(job["state"], "SUCCEEDED")
+        self.assertEqual(job["notification"], {"http_status": 403, "outcome": "REJECTED",
+                         "delivery": "unverified", "error": "sender_domain_not_verified"})
+        target = resend.receipt_path(self.state, "jobs", ident, "SUCCEEDED")
+        m.save(target, {"http_status": 403, "outcome": "REJECTED", "error": "private@example.org"})
+        self.assertEqual(resend.notification_status(self.state, "jobs", ident, "SUCCEEDED"),
+                         {"outcome": "UNCONFIRMED", "http_status": None, "delivery": "unverified"})
+
     def test_rejection_and_malformed_provider_id(self):
         self.enable()
         ident = self.terminal("FAILED")

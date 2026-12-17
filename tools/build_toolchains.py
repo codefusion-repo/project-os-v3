@@ -105,6 +105,11 @@ def table_checksum(page, filename):
     raise ToolchainError("Google no acredita un SHA-256 único para " + filename)
 
 
+# Linux 24.0. Verified against the exact Google ZIP, never the unversioned alias.
+ANDROID_ARCHIVE = "commandlinetools-linux-17093898_latest.zip"
+ANDROID_SHA256 = "c71a5ad028f8cd0ed744b0876beb0007f93d082a7ba3e215685bb2b6420da9d3"
+
+
 def android_release():
     base = "https://dl.google.com/android/repository/"
     repo = ET.fromstring(metadata(base + "repository2-4.xml"))
@@ -118,10 +123,16 @@ def android_release():
     match = re.fullmatch(r"commandlinetools-linux-([0-9]+)_latest\.zip", filename)
     if not match:
         raise ToolchainError("Archivo Android inesperado")
-    digest = archives[0].findtext("checksum[@type='sha256']")
-    if not digest:
-        page = metadata("https://developer.android.com/studio").decode()
-        digest = table_checksum(page, filename)
+    checksums = archives[0].findall("checksum[@type='sha256']")
+    pinned = ANDROID_SHA256 if filename == ANDROID_ARCHIVE else None
+    if checksums:
+        digest = checksums[0].text or ""
+        if len(checksums) != 1 or not DIGEST.fullmatch(digest) or (pinned and digest != pinned):
+            raise ToolchainError("SHA-256 Android ambiguo, inválido o distinto del verificado")
+    elif pinned:
+        digest = pinned
+    else:
+        raise ToolchainError("Falta SHA-256 verificado para " + filename + ". Actualiza Luchtar antes de instalar.")
     return match[1], base + filename, digest, "cmdline-tools"
 
 
