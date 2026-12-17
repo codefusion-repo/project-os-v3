@@ -5,7 +5,7 @@ The runner reuses the reviewed lifecycle and upgrade coordinator. A local
 operator remains responsible for recovery if the only MCP transport goes down.
 """
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import errno
 import fcntl
@@ -17,7 +17,6 @@ import os
 from pathlib import Path
 import re
 import ssl
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -1095,25 +1094,11 @@ class Maintenance:
                 "--bound-python", str(self.python), *args, timeout=1800, coordinator=True)
 
     def idle_jobs(self, *, check_schema=False):
-        # Early read-only check to avoid a predictable service outage. The
-        # existing coordinator repeats the authoritative check after stop.
-        db = self.state / "jobs.sqlite3"
-        info = db.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_nlink != 1 or info.st_mode & 0o077):
-            raise PermissionError("Unsafe jobs database")
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
-            conn.execute("PRAGMA query_only=ON")
-            conn.execute("BEGIN")
-            if check_schema:
-                if __package__:
-                    from .core import verify_jobs_schema
-                else:
-                    verify_jobs_schema = run_path(str(Path(__file__).with_name("core.py")))["verify_jobs_schema"]
-                verify_jobs_schema(conn)
-            if conn.execute("SELECT 1 FROM jobs WHERE state IN ('QUEUED','RUNNING') "
-                            "OR cleanup='unconfirmed' LIMIT 1").fetchone():
-                raise RuntimeError("Pending local process or unconfirmed cleanup")
+        if __package__:
+            from .core import check_idle_jobs
+        else:
+            check_idle_jobs = run_path(str(Path(__file__).with_name("core.py")))["check_idle_jobs"]
+        check_idle_jobs(self.state, check_schema=check_schema)
 
     def preflight(self, record):
         req = record["request"]

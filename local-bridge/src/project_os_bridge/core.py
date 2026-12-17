@@ -140,6 +140,39 @@ def verify_jobs_schema(actual, *, initializing=False):
                 raise ValueError("Incompatible jobs indexes")
 
 
+def check_jobs_files(db, *, recovering=False):
+    private_file(db)
+    for suffix in ("-wal", "-shm", "-journal"):
+        path = db.with_name(db.name + suffix)
+        if os.path.lexists(path):
+            if recovering and suffix == "-journal":
+                private_file(path)
+                return path
+            raise RuntimeError("SQLite recovery or active connection possible")
+
+
+def verify_jobs_integrity(conn):
+    verify_jobs_schema(conn)
+    if (conn.execute("PRAGMA integrity_check(1)").fetchone()[0] != "ok"
+            or conn.execute("PRAGMA foreign_key_check").fetchone() is not None):
+        raise RuntimeError("Jobs integrity unconfirmed")
+
+
+def check_idle_jobs(state, *, check_schema=True):
+    """The early admission check and stopped coordinator share the same fence."""
+    db = state / "jobs.sqlite3"
+    check_jobs_files(db)
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        if check_schema:
+            verify_jobs_integrity(conn)
+        marks = ",".join("?" for _ in TERMINAL)
+        if conn.execute(f"SELECT 1 FROM jobs WHERE state IS NULL OR state NOT IN ({marks}) "
+                        "OR cleanup='unconfirmed' LIMIT 1", tuple(TERMINAL)).fetchone():
+            raise RuntimeError("Pending or unknown job or unconfirmed cleanup")
+
+
 class Jobs:
     def __init__(self, root: Path, *, read_only=False, create=True, verify_on_create=False):
         private_directory(root)

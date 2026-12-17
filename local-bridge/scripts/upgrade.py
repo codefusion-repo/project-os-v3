@@ -6,7 +6,7 @@ Explicit fence/release operations change only the exact stopped unit definition
 and reload the user manager, never start it. Run with host Python.
 """
 import argparse
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import json
@@ -31,7 +31,6 @@ GUARD = ".venv-install.guard"
 ACTIVE = "active.json"
 TRANSACTION = "transaction.json"
 RECEIPT = ".project-os-bridge-install.json"
-STATES = ("SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED")
 PROPERTIES = ("Id", "LoadState", "FragmentPath", "DropInPaths",
               "NeedDaemonReload", "ActiveState", "UnitFileState", "Job",
               "MainPID", "ControlPID", "RefuseManualStart")
@@ -260,23 +259,8 @@ def release_unit(root, python, call=subprocess.run):
 
 
 def check_jobs(state):
-    db = state / "jobs.sqlite3"
-    file_info(db)
-    # A lingering journal may require recovery, which maintenance must not do.
-    for suffix in ("-wal", "-shm", "-journal"):
-        if os.path.lexists(str(db) + suffix):
-            raise RuntimeError("SQLite recovery or active connection possible")
-    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
-        conn.execute("PRAGMA query_only=ON")
-        conn.execute("BEGIN")
-        core = Path(__file__).resolve().parents[1] / "src/project_os_bridge/core.py"
-        run_path(str(core))["verify_jobs_schema"](conn)
-        marks = ",".join("?" for _ in STATES)
-        if conn.execute(f"SELECT 1 FROM jobs WHERE state IS NULL OR state NOT IN ({marks}) LIMIT 1",
-                        STATES).fetchone():
-            raise RuntimeError("Pending or unknown jobs")
-        if conn.execute("SELECT 1 FROM jobs WHERE cleanup='unconfirmed' LIMIT 1").fetchone():
-            raise RuntimeError("Unconfirmed process cleanup")
+    core = Path(__file__).resolve().parents[1] / "src/project_os_bridge/core.py"
+    run_path(str(core))["check_idle_jobs"](state)
 
 
 def suspended_request(root, request_id, *, recovering=False):
