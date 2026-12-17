@@ -1722,6 +1722,24 @@ class ContextualBridgeMenu(unittest.TestCase):
         self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
                          ["Configurar", "Verificar", "Reconectar", "Desconectar", "Opciones avanzadas", "Consultar versiones", "Actualizar estado", "Volver"])
 
+    def test_valid_runtime_without_service_guides_resume_without_reinstall(self):
+        admin, ui = self.admin([])
+        with tempfile.TemporaryDirectory() as folder:
+            admin.root = Path(folder)
+            admin.instance = admin.root / "instance"
+            (admin.root / "local-bridge/.venv").mkdir(parents=True)
+            python = "/fixture/python"
+            with (patch.object(admin, "python", return_value=python),
+                  patch.object(setup, "execute", return_value=1) as execute,
+                  patch.object(admin.local, "distribution_gate") as standalone):
+                self.assertFalse(admin.update())
+                self.assertIn("Local Bridge → Configurar", str(ui.shown))
+                standalone.assert_not_called()
+                execute.assert_not_called()
+                admin.prepare_bridge()
+                execute.assert_called_once_with([python, "-I", "-m", "project_os_bridge.setup_instance",
+                                                 "--root", str(admin.instance), "--guided"])
+
     def test_bridge_configure_retries_initial_journal_with_partial_runtime(self):
         admin, ui = self.admin(["configure", "back"])
         with tempfile.TemporaryDirectory() as folder:

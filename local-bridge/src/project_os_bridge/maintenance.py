@@ -437,7 +437,7 @@ def api(path, config_dir):
     # Only canonical read-only verification endpoints. No caller URL,
     # credential extraction, inherited token or anonymous fallback.
     if not re.fullmatch(r"/(?:actions/runs/[1-9][0-9]*(?:/artifacts\?per_page=100)?|"
-                        r"actions/runs\?head_sha=[0-9a-f]{40}&event=push&branch=main&per_page=100|"
+                        r"actions/runs\?head_sha=[0-9a-f]{40}&event=(?:push|workflow_dispatch)&branch=main&per_page=100|"
                         r"git/ref/heads/main)", path):
         raise ValueError("Invalid maintenance GitHub endpoint")
     result = gh_request(config_dir, "repos/" + REPO + path, strict=True)
@@ -1100,7 +1100,7 @@ class Maintenance:
         db = self.state / "jobs.sqlite3"
         info = db.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 128 * 1024 * 1024):
+                or info.st_nlink != 1 or info.st_mode & 0o077):
             raise PermissionError("Unsafe jobs database")
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
             conn.execute("PRAGMA query_only=ON")
@@ -1166,6 +1166,10 @@ class Maintenance:
             coordinator["require_production_revision"](self.kit, target)
             self.verify_launcher(head)
         if update:
+            with diagnostic_step("rollback_identity"):
+                backup = self.venv.parent / coordinator["BACKUP"]
+                if os.path.lexists(backup):
+                    coordinator["validate_backup"](self.venv, backup, self.python, self.root)
             with diagnostic_step("checkout"):
                 self.prepare_ui(head, target)
         with diagnostic_step("opt_ins"):

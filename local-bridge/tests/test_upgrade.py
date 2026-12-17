@@ -200,6 +200,14 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual((archived / "partial").read_bytes(), b"incomplete before reboot")
         upgrade.validate_receipt(self.venv, self.sha, self.wheel)
 
+    def test_archive_validation_detects_changed_prior_interpreter(self):
+        self.replace(self.candidate)
+        upgrade.validate_backup(self.venv, self.backup, self.bound, None)
+        (self.backup / "previous/bin/python").write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            upgrade.validate_backup(self.venv, self.backup, self.bound, None)
+        self.assertTrue(self.backup.is_dir())
+
     def test_success_and_explicit_restore_at_original_path(self):
         self.replace(self.candidate)
         self.assertEqual((self.venv / "identity").read_text(), "new")
@@ -1216,6 +1224,23 @@ class UpgradeTests(unittest.TestCase):
         unit.write_text("foreign")
         with self.assertRaises(PermissionError):
             upgrade.check_unit(root, python, Mock())
+
+    def test_large_queue_keeps_idle_and_cleanup_guards(self):
+        service = m.Maintenance(self.kit, self.kit)
+        service.state.mkdir(mode=0o700)
+        jobs = Jobs(service.state)
+        jobs.submit("operator", ["false"], str(self.kit), "fixture")
+        # Sparse padding outside SQLite's logical pages exercises physical size.
+        with jobs.db.open("r+b") as stream:
+            stream.truncate(129 * 1024 * 1024)
+        with self.assertRaises(RuntimeError):
+            service.idle_jobs(check_schema=True)
+        with self.assertRaises(RuntimeError):
+            upgrade.check_jobs(service.state)
+        jobs.cancel_queued()
+        self.assertGreater(jobs.db.stat().st_size, 128 * 1024 * 1024)
+        service.idle_jobs(check_schema=True)
+        upgrade.check_jobs(service.state)
 
     def test_pending_jobs_and_cleanup_are_checked_read_only(self):
         jobs = Jobs(self.kit)

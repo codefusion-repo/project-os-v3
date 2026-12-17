@@ -1336,7 +1336,11 @@ class Administration:
                 return reply["state"] == "SUCCEEDED"
             return False
         if status.get("unavailable") or os.path.lexists(self.root / "local-bridge/.venv"):
-            self.ui.show("Actualización", ["Consulta la recuperación de la instalación existente."])
+            if not status.get("unavailable") and self.python():
+                self.ui.show("Actualización", ["Runtime Bridge verificado sin servicio preparado.",
+                    "Reanuda Integraciones → Local Bridge → Configurar. Después revisa Actualización."])
+            else:
+                self.ui.show("Actualización", ["Consulta la recuperación de la instalación existente."])
             return False
         current = self.local.managed_revision(self.root, clean=True)
         if not current:

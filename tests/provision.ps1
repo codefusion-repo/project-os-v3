@@ -441,6 +441,28 @@ other=custom
             [IO.File]::ReadAllText($target) -ceq "'updated'" -and $key.Writes -eq 1 -and
             $env:PATH -ceq $registeredPath -and [IO.File]::ReadAllText($choiceFile) -ceq 'Otra Ubuntu' -and
             $script:Prompts -eq 3) 'renovar una vez conservando PATH, copia y seleccion'
+        # B was replaced but still has A's record. C must authenticate B.
+        [IO.File]::WriteAllText($receipt, $record)
+        $priorSource = $official
+        $run.head_sha = $main
+        $main = 'd' * 40
+        [IO.File]::WriteAllText($source, "'next'")
+        $official = [Convert]::ToBase64String([IO.File]::ReadAllBytes($source))
+        Assert-Blocked { Read-AdministrativeRecord $target } 'otro launcher'
+        function Read-Host($Prompt) {
+            if ($Prompt -like 'Registro de otro launcher*') { return $run.head_sha }
+            return 's'
+        }
+        [IO.File]::WriteAllText($target, 'unknown')
+        Assert-Blocked { Register-Luchtar $source $target $key } 'No se acredito'
+        Assert-True ([IO.File]::ReadAllText($target) -ceq 'unknown') 'no aceptar archivo no acreditado'
+        [IO.File]::WriteAllText($target, "'updated'")
+        Register-Luchtar $source $target $key
+        Assert-True ((Read-AdministrativeRecord $target).Revision -ceq $main -and
+            [IO.File]::ReadAllText($target) -ceq "'next'" -and $key.Writes -eq 1 -and
+            $env:PATH -ceq $registeredPath -and [IO.File]::ReadAllText($choiceFile) -ceq 'Otra Ubuntu' -and
+            [IO.Directory]::GetFiles($dir, 'private path.*.bak').Count -eq 2) 'recuperacion A B C'
+        Remove-Item Function:Read-Host
         [IO.File]::Delete($target)
         $null = New-Item -ItemType SymbolicLink -Path $target -Target $source
         Assert-Blocked { Register-Luchtar $source $target $key } 'enlazado|Conflicto'
