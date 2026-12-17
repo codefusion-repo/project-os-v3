@@ -1,7 +1,7 @@
 #!/usr/bin/python3.12 -ISB
 """Ubuntu WSL2 preparation and protected dispatch for the Windows entry."""
 import configparser
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 import fcntl
 import grp
 import hashlib
@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import select
 import shlex
 import stat
 import subprocess
@@ -380,10 +381,15 @@ def effective(since, expected, *, quiet=False):
     # WSL2's VM-wide binfmt handler is not the distro's interop permission.
     # Validate the protected per-distro policy at provision/dispatch, and
     # verify boot time and actual shared mounts here. Do not touch VM handlers.
-    if (Path("/proc/1/comm").read_text().strip() != "systemd" or shared
-            or since > boot + start / os.sysconf("SC_CLK_TCK") + 1):
-        print("Revisa montajes, interop y systemd. Guarda el trabajo antes de reiniciar la distribución desde Windows.",
-              file=sys.stderr)
+    reasons = []
+    if Path("/proc/1/comm").read_text().strip() != "systemd":
+        reasons.append("PID 1 todavía no es systemd")
+    if shared:
+        reasons.append("hay montajes compartidos con Windows")
+    if since > boot + start / os.sysconf("SC_CLK_TCK") + 1:
+        reasons.append("/etc/wsl.conf es posterior al inicio de PID 1")
+    if reasons:
+        print("Arranque sin validar. " + ". ".join(reasons) + ".", file=sys.stderr)
         raise SystemExit(RESTART)
     memory = int(re.search(r"^MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)[1])
     swap = int(re.search(r"^SwapTotal:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)[1])
@@ -437,7 +443,7 @@ test -d "$XDG_RUNTIME_DIR" && test -O "$XDG_RUNTIME_DIR" || exit 1
 test "${{DBUS_SESSION_BUS_ADDRESS-}}" = "unix:path=$XDG_RUNTIME_DIR/bus"
 test -S "$XDG_RUNTIME_DIR/bus" && test -O "$XDG_RUNTIME_DIR/bus" || exit 1
 /usr/bin/busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.DBus.Peer Ping || exit 1
-/usr/bin/systemctl --user is-system-running --wait >/dev/null || exit 1
+/usr/bin/timeout 15 /usr/bin/systemctl --user is-system-running --wait >/dev/null || exit 1
 """
 
 
@@ -624,6 +630,55 @@ def provision(source, sha, atomic_file, expected, *, ci_run=None):
     install(name, source, sha, ci_run=ci_run)
 
 
+def bridge_pid():
+    # Maintenance can stop and replace the supervisor. Query without starting either unit.
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "--user", "show", "--property=MainPID", "--value",
+         "project-os-bridge.service", "project-os-bridge-maintenance.service"],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=5)
+    bridge, maintenance = map(int, result.stdout.split())
+    return bridge or maintenance
+
+
+def hold_bridge():
+    pid = bridge_pid()
+    if not pid:
+        return
+    # Only one closed UI needs to retain its wsl.exe. Never take the lifecycle lock.
+    lock = Path(f"/run/user/{os.getuid()}/luchtar-session.lock")
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        announced = False
+        while pid:
+            try:
+                process = os.pidfd_open(pid)
+            except ProcessLookupError:
+                previous, pid = pid, bridge_pid()
+                if pid == previous:
+                    raise
+                continue
+            try:
+                # Recheck the unit after opening to exclude a recycled PID.
+                current = bridge_pid()
+                if current != pid:
+                    pid = current
+                    continue
+                if not announced:
+                    with suppress(BrokenPipeError):  # Windows may have closed already.
+                        os.write(1, b"+")
+                    announced = True
+                select.select([process], [], [])
+            finally:
+                os.close(process)
+            pid = bridge_pid()
+    finally:
+        os.close(fd)
+
+
 def dispatch(name, action, args):
     user = account(name)
     if action == "apt":
@@ -664,10 +719,14 @@ def dispatch(name, action, args):
         # An open wsl.exe keeps the distro alive while the GUI awaits consent.
         effective(CONF.stat().st_mtime, [], quiet=True)
         checks += "printf .; read -r _ || :"
-        os.execl("/bin/bash", "bash", "--noprofile", "--norc", "-p", "-c", checks)
+    result = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-p", "-c", checks])
+    if action == "session":
+        if result.returncode:
+            print("Sesión de usuario sin validar. Revisa login, D-Bus y systemd de usuario.", file=sys.stderr)
+            raise SystemExit(76)
+        hold_bridge()
         return
-    require(subprocess.run(["/bin/bash", "--noprofile", "--norc", "-p", "-c", checks]).returncode == 0,
-            "Revisa la sesión de usuario.")
+    require(result.returncode == 0, "Revisa la sesión de usuario.")
     if not os.access("/usr/bin/git", os.X_OK):
         raise SystemExit(41)
     repair = args[0] == "repair"

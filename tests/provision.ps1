@@ -733,12 +733,22 @@ if [[ ${!#} == session ]]; then
         printf 'No distro.\r\nWsl/Service/WSL_E_DISTRO_NOT_FOUND\r\n' | /usr/bin/iconv -f UTF-8 -t UTF-16LE
         exit 255
     fi
+    if [[ -f cold ]]; then
+        echo attempt >> attempts
+        if [[ -f transient ]]; then rm cold; exit 76; fi
+        exit 75
+    fi
     [[ ! -f broken-session ]] || exit 1
     [[ $# == 7 && $5 == --exec ]] || exit 94
     echo "$$" > active
     printf .
     read -r _ || :
     mv active closed
+    if [[ -p bridge ]]; then
+        printf +
+        timeout 8 cat bridge >/dev/null || exit 88
+        touch released
+    fi
     exit
 fi
 [[ -s active ]] && kill -0 "$(cat active)" || exit 93
@@ -829,12 +839,37 @@ exit "$code"
             ([IO.File]::ReadAllLines("$dir/menus")[-2..-1] -join ',') -ceq 'repair,home') 'recuperacion y apertura sana'
     }
 
+    # A failed boot can retry only the isolated session, never a menu or root action.
+    [IO.File]::WriteAllText("$dir/cold", 'fixture')
+    [IO.File]::WriteAllText("$dir/transient", 'fixture')
+    [IO.File]::WriteAllText("$dir/codes", "0`n")
+    $before = [IO.File]::ReadAllLines("$dir/menus").Count
+    & /usr/bin/mkfifo "$dir/bridge"
+    Open-Luchtar 'Otra Ubuntu'
+    Assert-True ([IO.File]::ReadAllLines("$dir/menus").Count -eq ($before + 1)) 'reintento antes del menu'
+    $held = [int][IO.File]::ReadAllText("$dir/closed")
+    & /bin/kill -0 $held
+    Assert-True (!$LASTEXITCODE) 'el proceso WSL sigue tras cerrar la interfaz'
+    & /usr/bin/timeout 3 /bin/sh -c 'echo stop > "$1"' sh "$dir/bridge"
+    Assert-True (!$LASTEXITCODE) 'liberar el proceso al detener Bridge'
+    Remove-Item -LiteralPath "$dir/bridge","$dir/transient"
+    [IO.File]::WriteAllText("$dir/cold", 'fixture')
+    $retry = $false
+    $Reparar = $true
+    Assert-Blocked { Open-Luchtar 'Otra Ubuntu' $savedFile $null $false ([ref]$retry) } 'Arranque'
+    $Reparar = $false
+    Assert-True (!$retry -and [IO.File]::ReadAllLines("$dir/attempts").Count -eq 3) 'fallo persistente sin preparar'
+    Assert-True ([IO.File]::Exists("$dir/released")) 'fin de la espera'
+    Assert-True ([IO.File]::ReadAllLines("$dir/menus").Count -eq ($before + 1)) 'sin repetir el menu'
+    Remove-Item -LiteralPath "$dir/cold"
+
     # Check the actual raw command line, not just argv after the Unix parser.
     # WSL on Windows rejected quotes around the simple name during E01.
     foreach ($name in 'Luchtar','Otra Ubuntu') {
         $expected = if ($name -eq 'Luchtar') { 'Luchtar' } else { '"Otra Ubuntu"' }
         $session = Start-IsolatedWsl $name
         try {
+            Assert-True ($session.StartInfo.CreateNoWindow) 'sesion sin consola propia ni compartida'
             Assert-True ($session.StartInfo.Arguments -ceq "--distribution $expected --cd / --exec /usr/local/sbin/luchtar session") 'argumento session sin comillas innecesarias'
             Assert-True ($session.StandardOutput.BaseStream.ReadByte() -eq 46) 'sesion con nombre exacto'
             $apt = Start-IsolatedWsl $name 'git'
