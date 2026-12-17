@@ -15,6 +15,25 @@ sdk = setup.build_toolchains()
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_android_defaults_use_numeric_stable_versions_independently(self):
+        repo = sdk.ET.fromstring("""<repository>
+            <remotePackage path="platforms;android-40.1"><channelRef ref="channel-0"/></remotePackage>
+            <remotePackage path="platforms;android-40"><channelRef ref="channel-0"/></remotePackage>
+            <remotePackage path="platforms;android-9"><channelRef ref="channel-0"/></remotePackage>
+            <remotePackage path="platforms;android-41"><channelRef ref="channel-1"/></remotePackage>
+            <remotePackage path="platforms;android-42"><channelRef ref="channel-0"/>
+                <type-details><codename>Preview</codename></type-details></remotePackage>
+            <remotePackage path="platforms;android-43-ext2"><channelRef ref="channel-0"/></remotePackage>
+            <remotePackage path="build-tools;39.10.2"><channelRef ref="channel-0"/></remotePackage>
+            <remotePackage path="build-tools;39.9.9"><channelRef ref="channel-0"/></remotePackage>
+            <remotePackage path="build-tools;40.0.0-rc1"><channelRef ref="channel-0"/></remotePackage>
+            <remotePackage path="build-tools;41.0.0" obsolete="true"><channelRef ref="channel-0"/></remotePackage>
+            <remotePackage path="build-tools;42.0.0"><channelRef ref="channel-0"/>
+                <revision><preview>1</preview></revision></remotePackage>
+            <remotePackage path="build-tools;43.0.0"/>
+        </repository>""")
+        self.assertEqual(sdk.android_defaults(repo), ("40.1", "39.10.2"))
+
     def test_all_official_release_catalogs_and_digests(self):
         node = [{"version": "v24.22.3", "lts": "Krypton"}]
         with patch.object(sdk, "metadata", side_effect=[json.dumps(node).encode(),
@@ -101,6 +120,10 @@ class LifecycleTests(unittest.TestCase):
         self.enterContext(patch.object(Path, "home", return_value=self.home))
         self.enterContext(patch.object(setup, "ubuntu", return_value=True))
         self.enterContext(patch.object(setup, "activate_native_paths"))
+        self.catalog = self.enterContext(patch.object(sdk, "metadata", return_value=b"""<repository>
+            <remotePackage path="platforms;android-38"><channelRef ref="channel-0"/></remotePackage>
+            <remotePackage path="build-tools;37.1.2"><channelRef ref="channel-0"/></remotePackage>
+        </repository>"""))
         self.ui = Mock()
         self.ui.confirm.return_value = True
         self.root = setup.provider_directory()
@@ -245,6 +268,45 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual((root / "licenses/fixture").read_text(), "accepted")
         self.assertTrue((root / "platforms/android-36/android.jar").is_file())
 
+    def test_android_install_reuses_catalog_and_accepts_defaults(self):
+        self.catalog.return_value = self.catalog.return_value.replace(b"</repository>", b"""
+            <remotePackage path="cmdline-tools;latest"><channelRef ref="channel-0"/>
+                <archives><archive><host-os>linux</host-os><complete>
+                    <url>commandlinetools-linux-123_latest.zip</url>
+                    <checksum type="sha256">""" + b"a"*64 + b"""</checksum>
+                </complete></archive></archives>
+            </remotePackage></repository>""")
+        self.ui.entry.side_effect = lambda label, default: default
+        def stage(*args):
+            source = self.stage(*args)
+            for path in ("cmdline-tools/latest/bin/sdkmanager", "platform-tools/adb",
+                         "platforms/android-38/android.jar", "build-tools/37.1.2/aapt2"):
+                (source / path).parent.mkdir(parents=True, exist_ok=True)
+                (source / path).touch()
+            return source
+
+        with (patch.object(sdk.platform, "machine", return_value="x86_64"),
+              patch.object(sdk.shutil, "which", side_effect=lambda n: "/usr/bin/javac" if n == "javac" else None),
+              patch.object(sdk, "observe", side_effect=[(True, []), (False, []), (True, [])]),
+              patch.object(sdk, "staged_source", side_effect=stage),
+              patch.object(setup, "execute", return_value=0) as execute):
+            self.assertTrue(sdk.manage(setup, "android", "configure", self.ui, quiescent=lambda: True))
+        self.catalog.assert_called_once()
+        self.assertEqual(execute.call_args.args[0][-4:], [
+            "--install", "platform-tools", "platforms;android-38", "build-tools;37.1.2"])
+
+    def test_android_catalog_failure_allows_cancel_without_licenses(self):
+        binary = self.home / "sdkmanager"
+        binary.touch()
+        self.ui.entry.return_value = ""
+        with (patch.object(sdk.shutil, "which", return_value="/usr/bin/javac"),
+              patch.object(setup, "execute") as execute):
+            for failure in (OSError(), sdk.ET.ParseError()):
+                self.catalog.side_effect = failure
+                self.assertFalse(sdk.android_packages(setup, self.ui, self.home, executable=binary))
+                self.assertEqual(self.ui.entry.call_args.kwargs["default"], "")
+            execute.assert_not_called()
+
     def test_external_android_reused_with_explicit_native_licenses(self):
         root = self.home / "external"
         binary = root / "cmdline-tools/19/bin/sdkmanager"
@@ -261,6 +323,8 @@ class LifecycleTests(unittest.TestCase):
             execute.assert_not_called()
             self.ui.confirm.return_value = True
             self.assertTrue(sdk.manage(setup, "android", "configure", self.ui, quiescent=lambda: True))
+            self.assertEqual([c.kwargs["default"] for c in self.ui.entry.call_args_list],
+                             ["38", "37.1.2", "38", "37.1.2"])
             args = [str(binary), "--sdk_root=" + str(root)]
             self.assertEqual([call.args[0] for call in execute.call_args_list], [
                 args + ["--licenses"], args + ["--install", "platform-tools", "platforms;android-36", "build-tools;36.0.0"]])
