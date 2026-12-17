@@ -95,6 +95,16 @@ def node_checksum(base, filename):
     return hashes[0]
 
 
+def table_checksum(page, filename):
+    rows = re.findall(r"<tr\b[^>]*>(.*?)</tr>", page, re.S | re.I)
+    matches = [row for row in rows if ">" + filename + "<" in row]
+    if len(matches) == 1:
+        hashes = re.findall(r">\s*([a-f0-9]{64})\s*<", matches[0])
+        if len(hashes) == 1:
+            return hashes[0]
+    raise ToolchainError("Google no acredita un SHA-256 único para " + filename)
+
+
 # Linux 24.0. Verified against the exact Google ZIP, never the unversioned alias.
 ANDROID_ARCHIVE = "commandlinetools-linux-17093898_latest.zip"
 ANDROID_SHA256 = "c71a5ad028f8cd0ed744b0876beb0007f93d082a7ba3e215685bb2b6420da9d3"
