@@ -1,5 +1,5 @@
 """No system changes. Only fixture files, simulated identities and terminal transitions."""
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
@@ -205,7 +205,7 @@ class Preparation(unittest.TestCase):
               patch.object(os, "getgrouplist", return_value=[1100]),
               patch.object(wsl.grp, "getgrgid", return_value=SimpleNamespace(gr_name="sudo")) as group,
               patch.dict(os.environ, {"WSL_INTEROP": "", "PATH": "/usr/bin"}),
-              patch.object(wsl, "policy_changed", return_value=True), patch.object(os, "execl") as session):
+              patch.object(wsl, "policy_changed", return_value=True), patch.object(wsl, "hold_bridge") as session):
             for reason in ("sudo", "política"):
                 with self.assertRaisesRegex(SystemExit, reason):
                     wsl.dispatch("worker", "session", [])
@@ -425,17 +425,66 @@ class Preparation(unittest.TestCase):
             for values in (["nat", *expected[1:]], [*expected[:2], "8", expected[3]], [expected[0], "4000000", *expected[2:]], [*expected[:3], "0"]):
                 with self.assertRaises(SystemExit):
                     wsl.effective(50, values)
-            with self.assertRaises(SystemExit):
-                wsl.effective(195, [])
-            files["/proc/1/comm"] = "init\n"
-            with self.assertRaises(SystemExit) as stop:
-                wsl.effective(50, [])
-            self.assertEqual(stop.exception.code, 75)
-            files["/proc/1/comm"] = "systemd\n"
-            files["/proc/self/mountinfo"] += "\n4 5 6 7 /mnt/c - 9p drvfs"
-            with self.assertRaises(SystemExit) as stop:
-                wsl.effective(50, [])
-            self.assertEqual(stop.exception.code, 75)
+            files["/proc/self/mountinfo"] += "\n4 5 6 7 /usr/lib/wsl/drivers - 9p drvfs"
+            wsl.effective(50, [])
+            for since, init, mount, reason in (
+                    (195, "systemd", "", "wsl.conf"),
+                    (50, "init", "", "PID 1 todavía"),
+                    (50, "systemd", "\n4 5 6 7 /mnt/c - 9p drvfs", "montajes compartidos")):
+                files["/proc/1/comm"] = init
+                files["/proc/self/mountinfo"] += mount
+                with redirect_stderr(io.StringIO()) as diagnostic, self.assertRaises(SystemExit) as stop:
+                    wsl.effective(since, [])
+                self.assertEqual(stop.exception.code, 75)
+                self.assertIn(reason, diagnostic.getvalue())
+
+    def test_session_follows_bridge_maintenance_and_replacement_only_on_exit(self):
+        # Real pidfds and flock, with short-lived children in place of the user units.
+        lock = self.root / "session.lock"
+        with (subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE) as bridge,
+              subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE) as maintenance,
+              subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE) as replacement,
+              patch.object(wsl, "Path", return_value=lock),
+              patch.object(os, "write") as marker,
+              patch.object(subprocess, "run") as show):
+            children = [bridge, maintenance, replacement]
+
+            def state(args, **kwargs):
+                self.assertEqual(args[1:3], ["--user", "show"])
+                self.assertEqual(args[-2:], ["project-os-bridge.service", "project-os-bridge-maintenance.service"])
+                if not children:
+                    return SimpleNamespace(stdout="0\n\n0\n")
+                current = children[0]
+                return SimpleNamespace(stdout=f"0\n\n{current.pid}\n" if current is maintenance
+                                       else f"{current.pid}\n\n0\n")
+
+            show.side_effect = state
+            wait = wsl.select.select
+
+            def finish(readers, writers, errors):
+                wsl.hold_bridge()  # A second menu must not leave another waiter.
+                child = children.pop(0)
+                self.assertFalse(wait(readers, writers, errors, 0)[0])
+                child.stdin.close()
+                self.assertEqual(wait(readers, writers, errors, 3)[0], readers)
+                child.wait(timeout=3)
+
+            with patch.object(wsl.select, "select", side_effect=finish) as ready:
+                wsl.hold_bridge()
+                wsl.hold_bridge()  # Both units now idle.
+            self.assertEqual(ready.call_count, 3)
+            marker.assert_called_once_with(1, b"+")
+
+    def test_stale_pid_or_unavailable_manager_never_acknowledges_continuity(self):
+        with (patch.object(wsl, "Path", return_value=self.root / "session.lock"),
+              patch.object(os, "write") as marker, patch.object(wsl.select, "select") as wait):
+            with patch.object(wsl, "bridge_pid", side_effect=[os.getpid(), 0]):
+                wsl.hold_bridge()
+            with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("systemctl", 5)):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    wsl.hold_bridge()
+            marker.assert_not_called()
+            wait.assert_not_called()
 
     def test_admin_install_and_native_open_check_their_own_session(self):
         # Run both shell paths with real bash and a temporary bus socket.
@@ -498,14 +547,21 @@ class Preparation(unittest.TestCase):
             return subprocess.run(["/bin/bash", "-c", script(child[-2], False)], env=environment(), capture_output=True)
 
         def native(action, args):
-            with patch.object(os, "execl") as execute:
+            with (patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0)) as execute,
+                  patch.object(wsl, "hold_bridge") as hold):
                 wsl.dispatch("worker", action, args)
-            command = execute.call_args.args
-            self.assertEqual(command[:6], ("/bin/bash", "bash", "--noprofile", "--norc", "-p", "-c"))
+                hold.assert_called_once()
+            command = execute.call_args.args[0]
+            self.assertEqual(command[:-1], ["/bin/bash", "--noprofile", "--norc", "-p", "-c"])
             env = environment()
-            return subprocess.Popen([command[0], *command[2:-1], script(command[-1], True)], env=env,
+            return subprocess.Popen([*command[:-1], script(command[-1], True)], env=env,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
+        with (patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=1)),
+              patch.object(wsl, "hold_bridge") as hold, self.assertRaises(SystemExit) as failed):
+            wsl.dispatch("worker", "session", [])
+        self.assertEqual(failed.exception.code, 76)
+        hold.assert_not_called()
         self.command.side_effect = login
         for failure in (None, "trailing_slash", "double_slash", "wrong_runtime", "double_bus_slash",
                         "registration", "foreign", "busy", "address", "busctl", "systemctl", "socket"):
