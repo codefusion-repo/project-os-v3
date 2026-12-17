@@ -741,7 +741,16 @@ class Administration:
                     verification = None
                 self.ui.command_result(name, [RESEND_VERIFICATION.get(verification, RESEND_VERIFICATION["unconfirmed"])])
                 continue
-            rc = self.providers.execute([*cmd, choice, *extra])
+            action = cmd
+            if module == "resend":
+                # A retained wheel may predate sender-bound notification consent.
+                revision = self.providers.reviewed_local_admin(self.root)
+                if not revision:
+                    self.ui.show(name, ["No se pudo verificar la revisión instalada. Se conserva la sesión."])
+                    continue
+                action = self.providers.local_source_command(
+                    self.root, revision, "project_os_bridge.resend", python)
+            rc = self.providers.execute([*action, choice, *extra])
             if module == "drive_setup" and rc == 4:
                 self.ui.command_result(name, ["Operación Drive en curso. No se confirmó el cambio de sesión."])
                 continue

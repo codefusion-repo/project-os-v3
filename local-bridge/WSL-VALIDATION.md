@@ -68,6 +68,8 @@ En cada hito revisa el espacio disponible, el tamaño de la cola y el tiempo de 
 
 Comprueba que el coordinador publica en la misma ruta. Antes de actualizar o hacer rollback, un respaldo inválido (incluso por cambios del intérprete del sistema) o un launcher ausente o inválido debe dejar la solicitud en `BLOCKED` durante `preflight`, con acceso y servicio intactos. Tras un rollback sano verifica que el runtime restaurado acepta el launcher del ref instalado.
 
+Tras restaurar un wheel antiguo, administra la sesión y los avisos desde **Integraciones → Resend**. La TUI usa el código de la revisión instalada de Luchtar para los cambios y se detiene si no puede verificarla. Evita reconfigurar con el ejecutable del wheel anterior, que puede conservar permisos al cambiar de identidad. Comprueba que cambiar de clave o remitente desactiva los avisos y vuelve a autorizar el destinatario y las etiquetas antes de reanudarlos.
+
 Utiliza el ID original de 64 caracteres hexadecimales. El launcher admite también `luchtar bridge-local disconnect` para retirar acceso.
 
 1. Consulta `luchtar bridge-local update-status ID`. Ante resultado incierto usa **Reconciliar solicitud local** o `luchtar bridge-local update-reconcile ID`. Confirma la proyección o completa el archivo de un resultado verificado. Si el ejecutor desapareció en `RUNNING/preflight`, antes de suspender el acceso, comprueba la publicación anterior y espera `BLOCKED` por el mismo ID. En ese caso termina aquí, sin relanzar la solicitud. `outcome_confirmed: true` con `LOCAL_RECOVERY_REQUIRED` y `archived: false` acredita el diagnóstico y conserva la barrera.

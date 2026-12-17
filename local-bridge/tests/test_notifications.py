@@ -97,6 +97,18 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(resend.preferences(self.path), before)
         self.assertFalse(resend.label_consent(self.path, before))
 
+    def test_label_only_revocation_retries_directory_sync(self):
+        args = self.path, "recipient@example.test", True, True
+        resend.set_preferences(*args, include_label=True)
+        before = resend.preferences(self.path)
+        with patch.object(resend, "sync_dir", side_effect=OSError), self.assertRaises(OSError):
+            resend.set_preferences(*args, include_label=False)
+        self.assertFalse(resend.label_consent(self.path, before))
+        with patch.object(resend, "sync_dir", wraps=m.sync_dir) as sync:
+            resend.set_preferences(*args, include_label=False)
+            sync.assert_called_once_with(self.path.parent)
+        self.assertEqual(resend.preferences(self.path), before)
+
     def test_edit_preserves_consent_but_not_for_different_recipient(self):
         self.configure_notifications(["recipient@example.test", "", "", "", "s"])
         before = resend.preferences(self.path)
