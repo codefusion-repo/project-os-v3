@@ -689,6 +689,8 @@ function Start-IsolatedWsl($Name, $Packages) {
     if ($Packages) {
         $info.Arguments += '--user root --exec /usr/bin/env -i /usr/local/sbin/luchtar apt ' + $Packages
     } else {
+        # This process can outlive the terminal. The interactive menu runs separately.
+        $info.CreateNoWindow = $true
         $info.RedirectStandardOutput = $true
         $info.Arguments += '--exec /usr/local/sbin/luchtar session'
     }
@@ -700,9 +702,24 @@ function Open-Luchtar([string]$Name, $Selection, $Saved, $Prepared, $Retry) {
     $requests = @{41='git'; 42='gh'; 43='adb'; 44='unzip'; 45='gpg'; 46='unzip gpg';
                   50='refresh'; 51='upgrade git'; 52='upgrade gh'; 53='upgrade adb'; 54='refresh';
                   61='install git'; 62='install gh'; 63='install adb'}
-    $session = Start-IsolatedWsl $Name
+    $session = $null
+    $first = -1
     try {
-        $first = $session.StandardOutput.BaseStream.ReadByte()
+        # Retry only before the menu, with a fresh WSL login and all checks intact.
+        foreach ($attempt in 1,2) {
+            $session = Start-IsolatedWsl $Name
+            $first = $session.StandardOutput.BaseStream.ReadByte()
+            if ($first -ge 0) { break }
+            $session.WaitForExit()
+            if ($session.ExitCode -notin 75,76) { break }
+            if ($attempt -eq 2) {
+                throw "Arranque de $Name sin confirmar. Revisa el diagnostico. Guarda el trabajo antes de reiniciar solo esa distribucion."
+            }
+            $session.Dispose()
+            $session = $null
+            Write-Warning 'Reintentando la apertura de Ubuntu una vez.'
+            Start-Sleep -Seconds 1
+        }
         if ($first -ne 46) {
             $session.StandardInput.Close()
             # WSL errors can arrive on stdout in UTF-16LE. Retain the native
@@ -769,9 +786,21 @@ function Open-Luchtar([string]$Name, $Selection, $Saved, $Prepared, $Retry) {
         }
         throw 'Se perdio la sesion de Ubuntu.'
     } finally {
-        $session.StandardInput.Close()
-        $session.WaitForExit()
-        $session.Dispose()
+        if ($session) {
+            try {
+                $session.StandardInput.Close()
+                # '+' signals a live Bridge or maintenance process. Dispose only
+                # the Windows handles. The Linux waiter exits with the last unit.
+                if ($first -eq 46 -and $session.StandardOutput.BaseStream.ReadByte() -eq 43) {
+                    Write-Host 'Local Bridge o su mantenimiento sigue en WSL. Usa Desconectar para retirar el acceso.'
+                } else {
+                    $session.WaitForExit()
+                    if ($first -eq 46 -and $session.ExitCode) {
+                        Write-Warning 'No se pudo confirmar la continuidad de Local Bridge. Revisa su estado.'
+                    }
+                }
+            } finally { $session.Dispose() }
+        }
     }
 }
 
