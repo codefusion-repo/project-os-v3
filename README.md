@@ -58,6 +58,8 @@ En **Integraciones**, elige solo lo que necesites. Las acciones varían según l
 
 En **Herramientas de compilación**, prepara las versiones de Node, Flutter, Java, Android y Gradle que requiera tu proyecto.
 
+En **Android SDK → Configurar**, Luchtar consulta el catálogo de Google y propone por separado la última API estable y la última versión estable de Build-tools. Pulsa Intro en cada campo para aceptar la propuesta o edita la versión. Si falta una propuesta, completa el campo manualmente o pulsa Esc para cancelar. Revisa los paquetes antes de confirmar y acepta las licencias en `sdkmanager`. Puedes volver a **Configurar** para añadir otras versiones.
+
 Usa una cuenta dedicada y comprueba el destino y el permiso sobre cada recurso. Introduce credenciales solo en el flujo del proveedor o en el campo oculto indicado.
 
 - En **Git y GitHub**, autoriza GitHub CLI en el navegador. El autor de los commits se configura por separado.

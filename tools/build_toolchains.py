@@ -105,14 +105,21 @@ def table_checksum(page, filename):
     raise ToolchainError("Google no acredita un SHA-256 único para " + filename)
 
 
+ANDROID_BASE = "https://dl.google.com/android/repository/"
 # Linux 24.0. Verified against the exact Google ZIP, never the unversioned alias.
 ANDROID_ARCHIVE = "commandlinetools-linux-17093898_latest.zip"
 ANDROID_SHA256 = "c71a5ad028f8cd0ed744b0876beb0007f93d082a7ba3e215685bb2b6420da9d3"
+ANDROID_API = re.compile(r"[0-9]{1,3}(?:\.[0-9]+)?")
+ANDROID_BUILD = re.compile(r"[0-9]{1,3}\.[0-9]+\.[0-9]+")
 
 
-def android_release():
-    base = "https://dl.google.com/android/repository/"
-    repo = ET.fromstring(metadata(base + "repository2-4.xml"))
+def android_repository():
+    return ET.fromstring(metadata(ANDROID_BASE + "repository2-4.xml"))
+
+
+def android_release(repo=None):
+    if repo is None:
+        repo = android_repository()
     packages = repo.findall("./remotePackage[@path='cmdline-tools;latest']")
     if len(packages) != 1 or packages[0].find("channelRef[@ref='channel-0']") is None:
         raise ToolchainError("Canal estable Android no confirmado")
@@ -133,10 +140,10 @@ def android_release():
         digest = pinned
     else:
         raise ToolchainError("Falta SHA-256 verificado para " + filename + ". Actualiza Luchtar antes de instalar.")
-    return match[1], base + filename, digest, "cmdline-tools"
+    return match[1], ANDROID_BASE + filename, digest, "cmdline-tools"
 
 
-def release(tool, machine=None):
+def release(tool, machine=None, *, android_repo=None):
     arch = {"x86_64": "x64", "aarch64": "arm64"}.get(machine or platform.machine())
     if not arch:
         raise ValueError("Arquitectura no soportada")
@@ -193,7 +200,7 @@ def release(tool, machine=None):
     elif tool == "android":
         if arch != "x64":
             raise ValueError("Android SDK Linux administrado requiere x86_64")
-        version, url, digest, folder = android_release()
+        version, url, digest, folder = android_release(android_repo)
     else:
         raise ValueError("SDK desconocido")
     if not VERSION.fullmatch(version) or not DIGEST.fullmatch(digest):
@@ -395,16 +402,44 @@ def android_root(provider):
     return None, None
 
 
-def android_packages(provider, ui, root, *, executable=None, quiescent=lambda: True):
+def android_defaults(repo):
+    apis, builds = [], []
+    for package in repo.findall("./remotePackage"):
+        if (package.find("channelRef[@ref='channel-0']") is None
+                or package.get("obsolete", "false") != "false"
+                or package.find("revision/preview") is not None
+                or package.findtext("type-details/codename") not in (None, "", "REL")):
+            continue
+        kind, _, version = package.get("path", "").partition(";")
+        if kind == "platforms" and version.startswith("android-"):
+            api = version.removeprefix("android-")
+            if ANDROID_API.fullmatch(api):
+                apis.append(api)
+        elif kind == "build-tools" and ANDROID_BUILD.fullmatch(version):
+            builds.append(version)
+    return max(apis, key=release_order, default=""), max(builds, key=release_order, default="")
+
+
+def android_packages(provider, ui, root, *, executable=None, quiescent=lambda: True, repo=None):
     executable = executable or root / "cmdline-tools/latest/bin/sdkmanager"
     if not executable.is_file() or not shutil.which("javac"):
         ui.show("Android SDK", ["No se confirmó sdkmanager o Java JDK."])
         return False
-    api = ui.entry("Android API del proyecto", default="")
-    ver = ui.entry("Versión build-tools del proyecto", default="") if api else None
+    ui.progress("Buscando las últimas versiones estables de Android API y Build-tools…")
+    try:
+        api, ver = android_defaults(repo if repo is not None else android_repository())
+    except (OSError, ValueError, ET.ParseError) as exc:
+        ui.progress("Catálogo Android no disponible. " + error_detail(exc))
+        api = ver = ""
+    if not api or not ver:
+        ui.progress("Faltan versiones estables confirmadas. Completa los campos vacíos o pulsa Esc para cancelar.")
+    else:
+        ui.progress("Pulsa Intro para aceptar cada versión o edítala si tu proyecto requiere otra.")
+    api = ui.entry("Android API", default=api)
+    ver = ui.entry("Versión de Build-tools", default=ver) if api else None
     if not api or not ver:
         return False
-    if not re.fullmatch(r"\d{1,3}", api) or not re.fullmatch(r"\d{1,3}\.\d+\.\d+", ver):
+    if not ANDROID_API.fullmatch(api) or not ANDROID_BUILD.fullmatch(ver):
         raise ValueError("Versiones Android inválidas")
     packages = ["platform-tools", "platforms;android-" + api, "build-tools;" + ver]
     if not ui.confirm("Componentes Android", ["SDK: " + str(root), *packages,
@@ -594,7 +629,8 @@ def _manage(provider, tool, action, ui, *, quiescent):
                     return android_packages(provider, ui, dst, quiescent=quiescent)
                 stage_name = "Consultar release oficial"
                 ui.progress(stage_name + " de " + title + "…")
-                version, url, digest, folder = release(tool)
+                repo = android_repository() if tool == "android" else None
+                version, url, digest, folder = release(tool, android_repo=repo)
                 if previous and release_order(previous["version"]) >= release_order(version):
                     if previous["version"] != version:
                         raise ToolchainError("Versión instalada superior o equivalente. Se conserva el SDK")
@@ -657,7 +693,7 @@ def _manage(provider, tool, action, ui, *, quiescent):
                     shutil.rmtree(backup)
                     ui.progress("sdkmanager actualizado. Puedes retomar componentes desde Configurar.")
                 stage_name = "Instalar componentes Android"
-                if not android_packages(provider, ui, dst, quiescent=quiescent if previous else lambda: True):
+                if not android_packages(provider, ui, dst, repo=repo, quiescent=quiescent if previous else lambda: True):
                     return False
                 # platform-tools can appear only after the native component install.
                 provider.activate_native_paths()
