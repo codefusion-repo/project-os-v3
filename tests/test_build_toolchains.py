@@ -340,6 +340,35 @@ class ReleaseReceiptTests(unittest.TestCase):
                     with self.assertRaisesRegex(sdk.ToolchainError, "build JDK"):
                         sdk.expected_version(tool, source, release_version)
 
+    def test_android_cli_version_is_specific_to_the_verified_build(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            def extract(archive, target, zipped):
+                package = target / "cmdline-tools"
+                (package / "bin").mkdir(parents=True)
+                binary = package / "bin/sdkmanager"
+                binary.write_text("#!/bin/sh\necho '1.1.17205650 (Android CLI)'\n")
+                binary.chmod(0o700)
+                (package / "source.properties").write_text("Pkg.Revision=24.0\n")
+
+            with patch.object(sdk, "download"), patch.object(sdk, "extract", side_effect=extract):
+                source = sdk.staged_source(setup.installer_environment, Mock(), "android", root,
+                    "17093898", "https://dl.google.com/android/repository/" + sdk.ANDROID_ARCHIVE,
+                    sdk.ANDROID_SHA256, "cmdline-tools")
+            self.assertEqual(json.loads((source / sdk.MARKER).read_text())["version"], "17093898")
+            self.assertEqual(sdk.expected_version("android", source, "99999999"), "24.0")
+            source.rename(root / "android")
+            package = root / "android/cmdline-tools/latest"
+            with (patch.object(setup, "provider_directory", return_value=root),
+                  patch.dict(os.environ, {"HOME": str(root), "PATH": str(package / "bin")})):
+                self.assertTrue(sdk.observe(setup, "android", manager_only=True)[0])
+                (package / "bin/sdkmanager").write_text("#!/bin/sh\necho '1.1.17205651 (Android CLI)'\n")
+                self.assertFalse(sdk.observe(setup, "android", manager_only=True)[0])
+            for revision in ("23.0", "24.0\nPkg.Revision=24.0"):
+                (package / "source.properties").write_text("Pkg.Revision=" + revision)
+                with self.assertRaises(sdk.ToolchainError):
+                    sdk.expected_version("android", root / "android", "17093898")
+
     def test_staged_node_uses_complete_native_version(self):
         for output, valid in (("v24.22.3", True), ("v24.22.4", False)):
             with self.subTest(output=output), tempfile.TemporaryDirectory() as name:

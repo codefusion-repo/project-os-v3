@@ -320,10 +320,16 @@ def expected_version(tool, root, version):
             raise ToolchainError("El build JDK no corresponde a la release")
     if tool == "android":
         properties = (root / "cmdline-tools/latest/source.properties").read_text()
-        match = re.search(r"(?m)^Pkg\.Revision\s*=\s*([0-9.]+)\s*$", properties)
-        if not match:
+        revisions = re.findall(r"(?m)^Pkg\.Revision[ \t]*=(.*)$", properties)
+        if len(revisions) != 1 or not re.fullmatch(r"\d+(?:\.\d+)*", revisions[0].strip()):
             raise ToolchainError("Revision de sdkmanager no confirmada")
-        return match[1]
+        revision = revisions[0].strip()
+        # This verified Linux build delegates --version to its bundled Android CLI.
+        if version == "17093898":
+            if revision != "24.0":
+                raise ToolchainError("La revisión del paquete Android no corresponde a la release")
+            return "1.1.17205650"
+        return revision
     return version.removeprefix("v").split("+")[0]
 
 
