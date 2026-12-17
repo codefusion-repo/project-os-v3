@@ -430,15 +430,30 @@ def reconcile_notifications(jobs, *, path=None, stopping=lambda: False):
         if prefs.get("jobs"):
             # Jobs timestamps have canonical UTC microsecond precision.
             since = timestamp(prefs["since"]).astimezone(timezone.utc).isoformat(timespec="microseconds")
+            # Scan the existing sequence in short reads. Keep only pending
+            # events and release SQLite before touching receipts or the network.
             with jobs.transaction(write=False) as conn:
-                rows = conn.execute("SELECT id,state,ended_at FROM jobs WHERE ended_at>=? "
-                                    "AND state IN ('SUCCEEDED','FAILED','CANCELLED','INTERRUPTED') "
-                                    "ORDER BY ended_at", (since,)).fetchall()
-            for row in rows:
+                last = conn.execute("SELECT max(sequence) FROM jobs").fetchone()[0] or 0
+            cursor = 0
+            pending = []
+            while cursor < last:
+                with jobs.transaction(write=False) as conn:
+                    rows = conn.execute("SELECT sequence,id,state,ended_at FROM jobs "
+                                        "WHERE sequence>? AND sequence<=? AND ended_at>=? "
+                                        "AND state IN ('SUCCEEDED','FAILED','CANCELLED','INTERRUPTED') "
+                                        "ORDER BY sequence LIMIT 256", (cursor, last, since)).fetchall()
+                if not rows:
+                    break
+                cursor = rows[-1]["sequence"]
+                for row in rows:
+                    if stopping():
+                        return
+                    if not os.path.lexists(receipt_path(jobs.root, "jobs", row["id"], row["state"])):
+                        pending.append(row)
+            pending.sort(key=lambda row: row["ended_at"])
+            for row in pending:
                 if stopping():
                     return
-                if os.path.lexists(receipt_path(jobs.root,"jobs",row["id"],row["state"])):
-                    continue
                 with jobs.transaction(write=False) as conn:
                     metadata=dict(conn.execute("SELECT label,mode,started_at,exit_code,signal,error,cleanup "
                                                "FROM jobs WHERE id=?",(row["id"],)).fetchone())

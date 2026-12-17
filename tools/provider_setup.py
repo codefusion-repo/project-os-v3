@@ -109,14 +109,15 @@ def firebase_admin_directory():
         yield cwd
 
 
-def probe(args, timeout=10, *, cwd=None, env=None, diagnostic=None, detach=False):
+def probe(args, timeout=10, *, cwd=None, env=None, diagnostic=None, detach=False, input_text=None):
     """Return exit status and bounded-use output; never print raw tool output."""
     try:
         # Standalone administrative probes (guide, detection, session state)
         # need the same isolation as a sequence in the integration menu.
         with (firebase_admin_directory() if cwd is None and Path(args[0]).name == "firebase"
               else nullcontext(cwd)) as directory:
-            result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
+            result = subprocess.run(args, stdin=subprocess.DEVNULL if input_text is None else None,
+                                    input=input_text, capture_output=True,
                                     text=True, timeout=timeout, check=False, cwd=directory,
                                     env=native_environment(args) if env is None else env,
                                     start_new_session=detach)
@@ -3489,18 +3490,21 @@ def local_source_command(root, revision, module, python):
     return [str(python), "-I", "-B", "-c", LOCAL_SOURCE, str(root), revision, module]
 
 
-def bridge_local(root, instance, *args, run=probe, python=None):
+def bridge_local(root, instance, *args, run=probe, python=None, page=None):
+    if page is not None and (not python or args != ("jobs", "--snapshot", "--page")):
+        raise ValueError("Invalid monitor request")
     status = args == ("status",)
     local_only = ("--local-only",) if status else ()
-    native = bridge_observer(root) if python is None else None
+    native = bridge_observer(root) if python is None or page is not None else None
     local_observation = status or args[:1] == ("update-status",)
     withdrawal = args in (("disconnect",), ("service", "stop"))
     # A readable receipt does not prove that the installed wheel can import.
     # Prefer the verified host-side withdrawal from the outset, rather than
     # risk repeating a possibly successful stop after an ambiguous reply.
     revision = reviewed_local_admin(root, run=run)
-    if python is None and native and os.access(native[0], os.X_OK) and not (
-            (local_observation or withdrawal) and revision):
+    current_monitor = (page is not None and native and native[0] == python and native[1]["sha"] == revision)
+    if current_monitor or (python is None and native and os.access(native[0], os.X_OK)
+                           and not ((local_observation or withdrawal) and revision)):
         command = [str(native[0]), "-I", "-B", "-m", "project_os_bridge.admin"]
     else:
         if python is not None and bridge_runtime(root) != python:
@@ -3508,8 +3512,13 @@ def bridge_local(root, instance, *args, run=probe, python=None):
         if not revision:
             return 1, {}
         command = local_source_command(root, revision, "project_os_bridge.admin", python or sys.executable)
-    rc, output = run([*command, "--root", str(instance), *local_only, *args],
-                     timeout=60 if python and args[0] not in ("reconnect", "recover-reconnect") else 10 if status else None)
+    options = {}
+    timeout = 60 if python and args[0] not in ("reconnect", "recover-reconnect") else 10 if status else None
+    if page is not None:
+        # Project paths are private. Do not put the registry on the command line.
+        options["input_text"] = json.dumps(page)
+        timeout = 5
+    rc, output = run([*command, "--root", str(instance), *local_only, *args], timeout=timeout, **options)
     try:
         result = json.loads(output)
         return rc, result if isinstance(result, dict) else {}

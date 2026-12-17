@@ -1406,6 +1406,23 @@ class ProductionAdministration(unittest.TestCase):
             self.assertEqual(admin.project_entries(store), [])
             self.assertEqual(list(project.iterdir()), [])
 
+    def test_monitor_uses_native_page_or_installed_source_after_rollback(self):
+        root = Path("/fixture")
+        python = root / "python"
+        page = {"project": "/fixture/private-project", "page": 1}
+        for revision in ("a"*40, "b"*40):
+            run = Mock(return_value=(0, '{"jobs": []}'))
+            with (patch.object(setup, "bridge_observer", return_value=(python, {"sha": revision})),
+                  patch.object(setup, "reviewed_local_admin", return_value="a"*40),
+                  patch.object(setup, "bridge_runtime", return_value=python)):
+                self.assertEqual(setup.bridge_local(root, root, "jobs", "--snapshot", "--page",
+                                 python=python, page=page, run=run), (0, {"jobs": []}))
+            args = run.call_args.args[0]
+            self.assertNotIn(page["project"], str(args))
+            self.assertEqual(json.loads(run.call_args.kwargs["input_text"]), page)
+            self.assertEqual(run.call_args.kwargs["timeout"], 5)
+            self.assertIn("-m" if revision == "a"*40 else "-c", args)
+
     def test_job_monitor_reads_without_connected_browser_or_project_registry(self):
         ui = RecordingUI()
         providers = Mock()
@@ -1415,7 +1432,9 @@ class ProductionAdministration(unittest.TestCase):
         job = {"job_id": "a" * 32, "type": "terminal", "state": "QUEUED", "label": "Fixture", "cwd_overlap": True,
                "cwd": "/synthetic/folder", "created_at": "2026-12-08T00:00:00+00:00", "started_at": None}
         page = {"jobs": [job], "slots": 7, "running": 0, "unconfirmed": 1, "states": {"terminal": ["QUEUED"], "maintenance": []}}
-        providers.bridge_query.side_effect = [page, job]
+        page.update(counts={"terminal": {"QUEUED": 1}, "maintenance": {}}, total=1, page=0, more=False)
+        providers.bridge_local.return_value = (0, page)
+        providers.bridge_query.return_value = job
         selections = iter([(job["type"], job["job_id"]), "details", "back", "back"])
 
         def choose(title, options, **kwargs):
@@ -1430,9 +1449,8 @@ class ProductionAdministration(unittest.TestCase):
 
         ui.menu = Mock(side_effect=choose)
         admin.monitor()
-        calls = providers.bridge_query.call_args_list
-        self.assertEqual(calls[0].args[2:], ("jobs", "--snapshot"))
-        self.assertEqual(calls[1].args[2:], ("jobs", "--job", job["job_id"]))
+        self.assertEqual(providers.bridge_local.call_args.args[2:], ("jobs", "--snapshot", "--page"))
+        self.assertEqual(providers.bridge_query.call_args.args[2:], ("jobs", "--job", job["job_id"]))
 
 
     def test_job_monitor_follows_focused_id_through_admission_and_read_failure(self):
@@ -1448,7 +1466,11 @@ class ProductionAdministration(unittest.TestCase):
                 for n in range(12, 0, -1)]
         snapshot = dict(jobs=jobs[1:], slots=7, running=0, unconfirmed=0,
                         states=dict(terminal=["SUCCEEDED", "FAILED"], maintenance=[]))
-        providers.bridge_query.return_value = snapshot
+        def respond(visible, index, total):
+            providers.bridge_local.return_value = (0, dict(snapshot, jobs=visible, page=index, total=total,
+                more=index == 0 and total > 10, counts={"terminal": {"SUCCEEDED": total}, "maintenance": {}}))
+
+        respond(jobs[1:11], 0, 11)
         selected = ("terminal", "2")
 
         def ids(options):
@@ -1457,23 +1479,24 @@ class ProductionAdministration(unittest.TestCase):
         def watch_admission(live):
             _, options = asyncio.run(live(lambda: None))
             self.assertEqual(ids(options), [str(n) for n in range(11, 1, -1)])
-            snapshot["jobs"] = jobs
+            respond(jobs[10:], 1, 12)
             summary, options = asyncio.run(live(lambda: selected))
+            request = providers.bridge_local.call_args.kwargs["page"]
+            self.assertEqual((request["status"], request["focus"]), ("SUCCEEDED", "2"))
             self.assertEqual(ids(options), ["2", "1"])
             self.assertIn("Página 2 · 2 visibles", " ".join(summary))
             return selected
 
         def watch_exclusion(live):
-            snapshot["jobs"] = [dict(job, state="FAILED") if job["job_id"] == "2" else job
-                                for job in jobs]
+            respond(jobs[-1:], 1, 11)
             _, options = asyncio.run(live(lambda: selected))
             self.assertEqual(ids(options), ["1"])
             self.assertEqual(options[0][0], "refresh")
-            providers.bridge_query.return_value = None
+            providers.bridge_local.return_value = (1, {})
             summary, options = asyncio.run(live(lambda: "refresh"))
             self.assertIn("Datos de Jobs desactualizados", summary[0])
             self.assertEqual(ids(options), ["1"])
-            providers.bridge_query.return_value = snapshot
+            respond(jobs[-1:], 1, 11)
             summary, _ = asyncio.run(live(lambda: "refresh"))
             self.assertNotIn("desactualizados", " ".join(summary))
             return "back"
@@ -1497,6 +1520,9 @@ class ProductionAdministration(unittest.TestCase):
                 return "prev"
 
             def following(options, kw):
+                respond(jobs[:10], 0, 12)
+                _, options = asyncio.run(kw["live"](lambda: "prev"))
+                self.assertEqual(providers.bridge_local.call_args.kwargs["page"]["page"], 0)
                 self.assertEqual(ids(options), [str(n) for n in range(12, 2, -1)])
                 return "next"
 

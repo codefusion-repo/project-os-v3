@@ -63,7 +63,11 @@ def ready(venv):
 
 def python_at(venv):
     python = venv / "bin/python"
-    policy.private_file(venv / "pyvenv.cfg", 8192)
+    try:
+        policy.private_file(venv / "pyvenv.cfg", 8192)
+    except FileNotFoundError:
+        raise policy.ProjectError("Falta pyvenv.cfg. No se puede acreditar el entorno UI. "
+                                  "Conserva el directorio y revisa la recuperación local.") from None
     policy.private_dir(venv / "bin")
     if not os.access(python, os.X_OK) or python.resolve(strict=True) != Path(policy.HOST).resolve(strict=True):
         raise policy.ProjectError("Intérprete UI incompatible.")
@@ -96,7 +100,7 @@ def prepare(kit, target, *, previous=None, lock_fd, confirm_repair=None):
     previous_key = lock_key(policy.blob(kit, previous, LOCK)) if previous else None
     if not os.path.lexists(base):
         if previous:
-            raise policy.ProjectError("Falta el entorno UI anterior.")
+            raise policy.ProjectError("Falta el entorno UI anterior. Revisa la recuperación local antes de reconstruir.")
         base.mkdir(mode=0o700)
         policy.sync_dir(kit)
     policy.private_dir(base)

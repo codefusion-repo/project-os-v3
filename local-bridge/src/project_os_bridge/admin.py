@@ -1,5 +1,8 @@
 """Administration of the reviewed local installation and its private evidence."""
 import argparse
+from collections import Counter
+from functools import lru_cache
+from heapq import merge
 from contextlib import ExitStack, closing, nullcontext
 import json
 import os
@@ -10,7 +13,7 @@ import sys
 import tempfile
 
 from .artifacts import Artifacts
-from .core import Jobs, SLOT_LIMIT, STATES, date, verify_jobs_schema
+from .core import Jobs, SLOT_LIMIT, STATES, checkout_scope, date, overlaps, verify_jobs_schema
 from .lifecycle import exclusive_lifecycle, operate, prepared_unit, snapshot, unit_path
 from .maintenance import (DiagnosticFailure, DispatchSlotBusy, FLAG, FLAGS, Maintenance,
                           STATES as MAINTENANCE_STATES, DIGEST, TERMINAL, maintenance_records,
@@ -234,16 +237,63 @@ def status(root, verifier, maintenance):
     return result
 
 
-def monitor_snapshot(state, actor, maintenance):
-    jobs, running, unconfirmed = (Jobs(state, read_only=True).monitor(actor)
-                                  if os.path.lexists(state / "jobs.sqlite3") else ([], 0, 0))
+def monitor_snapshot(state, actor, maintenance, *, page=0, focus=None, kind=None, status=None,
+                     activity=False, project=None, roots=()):
+    size = 10
+    roots = set(roots)
+    history = []
     for record in maintenance_records(maintenance.store):
         req = record["request"]
-        jobs.append({"job_id": req["id"], "type": "maintenance", "state": record["state"],
-                     "label": req["action"], "cwd": None, "created_at": date(record["updated_at"]),
-                     "started_at": None, "ended_at": None})
-    jobs.sort(key=lambda row: (row["created_at"], row["type"], row["job_id"]), reverse=True)
-    return {"jobs": jobs, "running": running, "unconfirmed": unconfirmed, "slots": SLOT_LIMIT,
+        history.append({"job_id": req["id"], "type": "maintenance", "state": record["state"],
+                        "label": req["action"], "cwd": None, "created_at": date(record["updated_at"]),
+                        "started_at": None, "ended_at": None})
+
+    def order(row):
+        return row["created_at"], row["type"], row["job_id"]
+
+    @lru_cache(maxsize=128)
+    def association(path):
+        if not path:
+            return ""
+        cwd = Path(path)
+        return next((str(folder) for folder in (cwd, *cwd.parents) if str(folder) in roots), "")
+
+    def matches(row):
+        if kind and kind != row["type"] or status and status != row["state"]:
+            return False
+        if activity and row["state"] not in {"QUEUED", "RUNNING", "ACCEPTED"}:
+            return False
+        return project is None or project == association(row["cwd"])
+
+    history.sort(key=order, reverse=True)
+    counts = {"terminal": Counter(), "maintenance": Counter()}
+    source = (Jobs(state, read_only=True).monitor(actor) if os.path.lexists(state / "jobs.sqlite3")
+              else nullcontext(((), 0, 0, set())))
+    # Keep the requested page and current page only. A newly admitted Job
+    # may move the focused ID to a different page during a refresh.
+    total, current, selected = 0, [], []
+    with source as (rows, running, unconfirmed, scopes):
+        for row in merge(rows, history, key=order, reverse=True):
+            counts[row["type"]][row["state"]] += 1
+            if not matches(row):
+                continue
+            index, offset = divmod(total, size)
+            if not offset:
+                current = []
+            current.append(row)
+            if row["job_id"] == focus:
+                page = index
+            if index == page:
+                selected = current
+            total += 1
+    if not selected:
+        selected, page = current, max(0, (total - 1) // size)
+    jobs = [dict(row) for row in selected]
+    for job in jobs:
+        if job["state"] == "QUEUED" and overlaps(checkout_scope(Path(job["cwd"])), scopes):
+            job["cwd_overlap"] = True
+    return {"jobs": jobs, "page": page, "total": total, "counts": counts, "more": (page + 1) * size < total,
+            "running": running, "unconfirmed": unconfirmed, "slots": SLOT_LIMIT,
             "states": {"terminal": STATES, "maintenance": sorted(MAINTENANCE_STATES)}}
 
 
@@ -283,6 +333,7 @@ def main():
     monitor.add_argument("--job")
     monitor.add_argument("--maintenance")
     monitor.add_argument("--snapshot", action="store_true")
+    monitor.add_argument("--page", action="store_true", help="Read monitor filters from stdin")
     monitor.add_argument("--stream", choices=("stdout", "stderr"))
     monitor.add_argument("--offset", type=int, default=0)
     logs = commands.add_parser("remove-logs")
@@ -402,7 +453,8 @@ def main():
         elif action == "jobs":
             state = root / "state"
             if args.snapshot:
-                result = monitor_snapshot(state, verifier.subject, maintenance)
+                filters = json.loads(sys.stdin.read(1048576)) if args.page else {}
+                result = monitor_snapshot(state, verifier.subject, maintenance, **filters)
             elif args.maintenance:
                 if len(args.maintenance) != 64 or any(ch not in "0123456789abcdef" for ch in args.maintenance):
                     raise ValueError("Invalid maintenance ID")

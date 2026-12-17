@@ -174,6 +174,23 @@ class NotificationTests(unittest.TestCase):
             self.assertNotIn(str(self.root), c.kwargs["payload"]["text"])
             self.assertNotIn("re_fixture_only", json.dumps(c.kwargs["payload"]))
 
+    def test_pending_event_after_full_batch_of_receipts_is_not_skipped(self):
+        self.enable(maintenance=False)
+        with self.jobs.transaction() as conn:
+            conn.executemany("""INSERT INTO jobs
+                (id,principal,request_key,input_digest,cwd,mode,stdin_bytes,state,created_at,ended_at)
+                VALUES (?, 'fixture', ?, 'digest', '/', 'shell', 0, 'FAILED', ?, ?)""",
+                [(f"{n:032x}", str(n), self.now(), self.now()) for n in range(257)])
+        folder = self.state / "notifications"
+        folder.mkdir(mode=0o700)
+        for n in range(256):
+            resend.receipt_path(self.state, "jobs", f"{n:032x}", "FAILED").touch(mode=0o600)
+        self.reconcile()
+        self.reconcile()
+        self.request.assert_called_once()
+        self.assertEqual(self.request.call_args.kwargs["idempotency"],
+                         resend.event_key("jobs", f"{256:032x}", "FAILED"))
+
     def test_shutdown_defers_remaining_events_until_reconciliation(self):
         self.enable(maintenance=False)
         ids = [(self.terminal(state), state) for state in ("SUCCEEDED", "FAILED")]
