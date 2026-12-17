@@ -72,6 +72,11 @@ class Audit:
                 elif os.write(fd, data) != len(data):
                     os.ftruncate(fd, st.st_size)
                     raise OSError("Incomplete audit")
+                else:
+                    os.fsync(fd)
+                    if status == 100:
+                        # Retry directory persistence even after a failed first admission.
+                        sync_dir(self.root)
             finally:
                 os.close(fd)
 

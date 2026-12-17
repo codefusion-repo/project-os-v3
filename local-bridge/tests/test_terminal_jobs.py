@@ -41,6 +41,28 @@ class TerminalJobs(unittest.TestCase):
     def status(self, ident):
         return self.jobs.get(self.actor, ident)
 
+    def test_log_removal_commits_after_both_unlinks_and_is_retryable(self):
+        ident = self.submit("false", "remove")
+        self.jobs.cancel_queued()
+        folder = self.jobs.logs / ident
+        folder.mkdir(mode=0o700)
+        for stream in ("stdout", "stderr"):
+            (folder / stream).touch(mode=0o600)
+        (folder / "stderr").write_text("fixture")
+        unlink = Path.unlink
+        def fail_second(path, **kwargs):
+            if path.name == "stderr":
+                raise OSError("fixture")
+            unlink(path, **kwargs)
+        with patch.object(Path, "unlink", fail_second), self.assertRaises(OSError):
+            self.jobs.remove_logs(self.actor, ident)
+        log = self.jobs.evidence(self.actor, ident, "stderr", 0, 100)["log"]
+        self.assertFalse(log["removed"])
+        self.assertEqual(log["text"], "fixture")
+        self.jobs.remove_logs(self.actor, ident)
+        self.assertFalse(list(folder.iterdir()))
+        self.assertTrue(self.jobs.evidence(self.actor, ident, "stderr", 0, 100)["log"]["removed"])
+
     def test_local_stop_recovers_hot_journal_without_replaying_jobs(self):
         from project_os_bridge import admin
 

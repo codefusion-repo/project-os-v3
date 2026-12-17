@@ -1516,7 +1516,7 @@ def main():
         try:
             from runpy import run_path
             service.notification_sender = run_path(str(Path(__file__).with_name("resend.py")),
-                init_globals={"read_json": read_json, "save": save, "private_dir": private_dir,
+                init_globals={"read_json": read_json, "save": save, "private_dir": private_dir, "sync_dir": sync_dir,
                               "maintenance_records": maintenance_records,
                               "transition_evidence": transition_evidence})["notify_maintenance"]
         except Exception:

@@ -316,7 +316,7 @@ def expected_version(tool, root, version):
     return version.removeprefix("v").split("+")[0]
 
 
-def observe(provider, tool):
+def observe(provider, tool, *, manager_only=False):
     lines, ok = [], True
     managed = receipt(provider, tool)
     root = provider.provider_directory() / tool
@@ -328,6 +328,8 @@ def observe(provider, tool):
             ok = False
             lines.append("Identidad del SDK administrado sin confirmar.")
     for index, name in enumerate(TOOLS[tool][1]):
+        if manager_only and index:
+            break
         path = shutil.which(name)
         if not path:
             lines.append(name + " · fuera de PATH")
@@ -349,7 +351,7 @@ def observe(provider, tool):
         lines.append(name + (" · verificado " + version if verified else
                              " · sin verificar (exit " + str(rc) + "; " + reason + ")"))
         ok = ok and verified
-    if tool == "android":
+    if tool == "android" and not manager_only:
         root, _ = android_root(provider)
         root = root or Path("/nonexistent")
         platforms = [p.name for p in (root / "platforms").glob("android-*") if (p / "android.jar").is_file()]
@@ -627,6 +629,16 @@ def _manage(provider, tool, action, ui, *, quiescent):
                 ui.show(title, ["SDK retirado. Abre otra shell y reconecta el Bridge."])
                 return True
             if tool == "android":
+                if previous:
+                    # The backup covers only sdkmanager and its receipt. Finish
+                    # this update before the independent, cancelable package step.
+                    stage_name = "Verificar sdkmanager instalado"
+                    ok, lines = observe(provider, tool, manager_only=True)
+                    if not ok:
+                        ui.show(title, [*lines, "Versión anterior retenida. Revisa ambos directorios."])
+                        return False
+                    shutil.rmtree(backup)
+                    ui.progress("sdkmanager actualizado. Puedes retomar componentes desde Configurar.")
                 stage_name = "Instalar componentes Android"
                 if not android_packages(provider, ui, dst, quiescent=quiescent if previous else lambda: True):
                     return False

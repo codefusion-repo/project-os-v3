@@ -47,6 +47,34 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(prompt.call_count, len(answers))
         return [call.args[0] for call in prompt.call_args_list]
 
+    def test_session_change_cancels_pending_notifications_and_stale_edit(self):
+        for sender, key in (("other@example.test", "re_fixture_only"), ("other@example.test", "re_new_fixture")):
+            old = resend.config(self.path)
+            self.configure_notifications(["recipient@example.test", "", "", "", "s"])
+            self.terminal("FAILED" if sender != old["sender"] else "CANCELLED")
+            with (patch("sys.argv", ["project-os-resend", "configure"]),
+                  patch("sys.stdin.isatty", return_value=True),
+                  patch.object(resend, "session_path", return_value=self.path),
+                  patch("builtins.input", return_value=sender),
+                  patch("getpass.getpass", return_value=key), patch("builtins.print")):
+                resend.main()
+            self.assertIsNone(resend.preferences(self.path))
+            self.assertFalse(self.path.with_name("notification-labels.json").exists())
+            with self.assertRaisesRegex(ValueError, "SESSION_CHANGED"):
+                resend.set_preferences(self.path, "old@example.test", True, True, expected_session=old)
+            self.enable()
+            self.reconcile()
+            self.request.assert_not_called()
+
+    def test_notification_requires_durable_directory_before_post(self):
+        self.enable()
+        ident = self.terminal("FAILED")
+        with patch.object(resend, "sync_dir", side_effect=OSError) as sync:
+            self.reconcile()
+            sync.assert_called_once_with(self.state)
+        self.request.assert_not_called()
+        self.assertIsNone(resend.notification_status(self.state, "jobs", ident, "FAILED"))
+
     def test_initial_defaults_require_explicit_save(self):
         prompts = self.configure_notifications(
             ["recipient@example.test", "", "", "", ""], confirmed=False)
@@ -234,7 +262,7 @@ class NotificationTests(unittest.TestCase):
             m.save(service.history_path(ident),record)
         # Host runner loads the old reviewed stdlib sender before replacing venv.
         sender=runpy.run_path(str(Path(resend.__file__)),init_globals={
-            "read_json":m.read_json,"save":m.save,"private_dir":m.private_dir,
+            "read_json":m.read_json,"save":m.save,"private_dir":m.private_dir,"sync_dir":m.sync_dir,
             "maintenance_records":m.maintenance_records,
             "transition_evidence":m.transition_evidence})["notify_maintenance"]
         sender.__globals__["request"]=self.request

@@ -205,6 +205,19 @@ class LifecycleTests(unittest.TestCase):
             release.assert_not_called()
         self.assertTrue((node / "lib/node_modules/codex").is_dir())
 
+    def test_android_package_cancellation_allows_configure_after_update(self):
+        root = self.managed("android")
+        (root / "cmdline-tools/latest").mkdir(parents=True)
+        with (patch.object(sdk, "observe", return_value=(True, [])),
+              patch.object(sdk, "release", return_value=("2", "https://dl.google.com/a.zip", "b"*64, None)),
+              patch.object(sdk, "staged_source", side_effect=self.stage),
+              patch.object(sdk, "android_packages", side_effect=[False, True]) as packages):
+            self.assertFalse(sdk.manage(setup, "android", "update", self.ui, quiescent=lambda: True))
+            self.assertFalse((self.root / ".previous-android").exists())
+            self.assertEqual(sdk.receipt(setup, "android")["version"], "2")
+            self.assertTrue(sdk.manage(setup, "android", "configure", self.ui, quiescent=lambda: True))
+            self.assertEqual(packages.call_count, 2)
+
     def test_android_update_preserves_packages_and_licenses(self):
         root = self.managed("android")
         for name in ("cmdline-tools/latest", "platforms/android-36", "licenses"):

@@ -582,17 +582,10 @@ def save_infisical_machine(values):
     if not owned_directory(path.parent, create=True):
         raise PermissionError("Unsafe Infisical configuration directory")
     private_infisical_machine()  # Refuse unsafe metadata; explicit repair may replace malformed contents.
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                     prefix=".infisical-", delete=False) as stream:
-        candidate = Path(stream.name)
-        try:
-            for key in INFISICAL_MACHINE_KEYS:
-                stream.write(key + "=" + shlex.quote(values[key]) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-            os.replace(candidate, path)
-        finally:
-            candidate.unlink(missing_ok=True)
+    def write(stream):
+        for key in INFISICAL_MACHINE_KEYS:
+            stream.write(key + "=" + shlex.quote(values[key]) + "\n")
+    write_private_provider_file(path, write)
 
 
 # Installation-wide Netlify secret locator, not a project binding or
@@ -959,6 +952,8 @@ def infisical_user_status(run):
     try:
         sessions = json.loads(output)["sessions"]
         if not isinstance(sessions, list):
+            return "unconfirmed"
+        if not all(isinstance(item, dict) and item.get("principalType") for item in sessions):
             return "unconfirmed"
         users = [item for item in sessions if item.get("principalType") == "user"]
         if len(users) == 1:
@@ -1361,6 +1356,15 @@ def private_provider_file(path, *, limit=65536):
     return True
 
 
+def publish_provider_file(candidate, path):
+    os.replace(candidate, path)
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def write_private_provider_file(path, write, *, before_replace=None):
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                      prefix=".provider-", delete=False) as stream:
@@ -1371,7 +1375,7 @@ def write_private_provider_file(path, write, *, before_replace=None):
             os.fsync(stream.fileno())
             if before_replace and not before_replace():
                 return False
-            os.replace(candidate, path)
+            publish_provider_file(candidate, path)
             return True
         finally:
             candidate.unlink(missing_ok=True)
@@ -1622,7 +1626,7 @@ def configure_aws(ui, launch, *, cwd=None):
         identity = verify_aws_candidate(ui, config_candidate, candidate)
         if not identity or not aws_unchanged(snapshots, ui):
             return False
-        os.replace(candidate, path)
+        publish_provider_file(candidate, path)
     ui.show("AWS CLI v2", ["Claves guardadas en ~/.aws/credentials (default).", "Identidad STS: " + identity,
                            "El acceso al recurso se verifica con la región y el destino elegidos."])
     return True
@@ -1673,7 +1677,10 @@ def configure_aws_sso(ui, launch, cwd, source, snapshots, path, original):
         identity = verify_aws_candidate(ui, candidate, credentials)
         if not identity or not aws_unchanged(snapshots, ui):
             return False
-        os.replace(candidate, path)
+        # The native SSO wizard wrote this candidate.
+        with candidate.open("rb") as stream:
+            os.fsync(stream.fileno())
+        publish_provider_file(candidate, path)
     ui.show(name, ["IAM Identity Center configurado en default.", "Identidad STS: " + identity,
                    "El acceso al recurso se verifica con la región y el destino elegidos."])
     return True
@@ -2846,12 +2853,19 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
     if launch(list(command)):
         ui.show(name, ["Desconexión no confirmada. Comprueba el estado antes de reintentar."])
         return False
-    if run(list(provider["verify"]))[0] == 0:
-        ui.show(name, ["No se confirmó la desconexión. Revisa el estado en la CLI oficial."])
-        return False
-    ui.show(name, ["Logout ejecutado; ya no se verifica una sesión nativa.",
-                   "La revocación en el proveedor se administra por separado."])
-    return True
+    if name == "Infisical":
+        status = infisical_user_status(run)
+        if status == "not_authenticated":
+            ui.show(name, ["Infisical no informa sesión de usuario autenticada."])
+            return True
+        active = status == "verified"
+    else:
+        # An unsuccessful identity or resource query cannot prove absence.
+        active = run(list(provider["verify"]))[0] == 0
+    ui.show(name, ["No se confirmó la desconexión.",
+                   "Sigue disponible una sesión nativa." if active else
+                   "Logout ejecutado. Verificación inconclusa. Comprueba la cuenta en la CLI oficial."])
+    return False
 
 
 def github_https_ready(run, which):
