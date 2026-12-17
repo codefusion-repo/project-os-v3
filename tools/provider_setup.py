@@ -373,7 +373,7 @@ PROVIDER_GUIDANCE = {
         "Puedes usar claves autorizadas existentes. Verificar consulta STS para default; elige región y recurso aparte."),
     "OCI CLI": (
         "Prepara los OCID de usuario y tenancy, región y una clave pública de firma registrada en OCI.",
-        "Usa la clave privada existente en DEFAULT. Verificar consulta el namespace; OCI puede pedir la frase."),
+        "Necesitas el PEM privado correspondiente en WSL. Verificar consulta el namespace y puede pedir la frase."),
     "Google Cloud CLI": (
         "Completa el login de la cuenta autorizada. Si WSL no abre el navegador, usa la URL que muestra gcloud.",
         "Verificar comprueba el token de gcloud. Para un proyecto elegido: gcloud projects describe ID --account CUENTA."),
@@ -1464,11 +1464,17 @@ def configure_oci(provider, ui, launch, *, edit, cwd=None, run=None):
         raise PermissionError("Unsafe OCI configuration directory")
     before = private_provider_bytes(path)
     original = parse_native_ini(before, default_section="DEFAULT")
+
+    def reject(reason, action):
+        ui.show("OCI CLI", ["No se guardó DEFAULT.", reason, action])
+        return False
+
     with tempfile.TemporaryDirectory(prefix=".oci-setup-", dir=path.parent) as folder:
         candidate = Path(folder) / ".oci/config"
         if not ui.confirm("Reconectar OCI CLI" if edit else "Configurar OCI CLI", [
                 "Acepta la ruta temporal propuesta por OCI: " + str(candidate),
-                "Responde No a generar claves y usa la ruta absoluta de la clave privada autorizada.",
+                "Responde No a generar claves (escribe n). La carpeta de claves propuesta se elimina al salir.",
+                "Indica la ruta absoluta del PEM privado existente en WSL, fuera de la carpeta temporal.",
                 "Si pide la frase de la clave, introdúcela en OCI y responde No a guardarla.",
                 "Solo se publicará DEFAULT tras verificar el acceso al namespace."]):
             return None
@@ -1480,13 +1486,29 @@ def configure_oci(provider, ui, launch, *, edit, cwd=None, run=None):
             if not cloud_launch(login, ui, "OCI CLI", "Asistente de configuración", "Revisa los datos de DEFAULT.",
                                 cwd=cwd, launch=launch, env=env, capture_stderr=False):
                 return False
-            staged = read_native_ini(candidate, default_section="DEFAULT")
+            content = private_provider_bytes(candidate)
+            if content is None:
+                return reject("OCI no escribió la configuración en la ruta temporal.",
+                              "Acepta con Enter la primera ruta propuesta por OCI.")
+            staged = parse_native_ini(content, default_section="DEFAULT")
+            if "pass_phrase" in staged.defaults():
+                return reject("OCI incluyó la frase de la clave en la configuración.",
+                              "Escribe la frase solo cuando OCI la pida y responde No a guardarla.")
             fields = {"user", "fingerprint", "key_file", "tenancy", "region"}
             if staged.sections() or set(staged.defaults()) != fields:
-                return None
+                return reject("Hay perfiles o campos inesperados, o faltan datos de DEFAULT.",
+                              "Usa la ruta propuesta y completa el perfil de firma API.")
             key = Path(staged["DEFAULT"]["key_file"])
-            if not key.is_absolute() or Path(folder) in key.resolve(strict=True).parents:
-                return None
+            if not key.is_absolute():
+                return reject("La ruta del PEM privado es relativa.", "Indica una ruta absoluta de WSL.")
+            try:
+                resolved = key.resolve(strict=True)
+            except FileNotFoundError:
+                return reject("El archivo de clave privada no se encontró.",
+                              "Comprueba la ruta absoluta del PEM en WSL.")
+            if Path(folder) in key.parents or Path(folder) in resolved.parents:
+                return reject("OCI eligió una clave temporal que se elimina al salir del asistente.",
+                              "Usa un PEM privado persistente en WSL con su clave pública registrada en OCI. Responde n al generar claves.")
             namespace, reason, _ = oci_namespace(candidate, ui, cwd=cwd, run=run, interactive=True)
             if not namespace:
                 ui.show("OCI CLI", [f"Consulta del namespace candidato: {reason}.",
@@ -3240,7 +3262,7 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
                 return False
         ok = configure_oci(provider, ui, native_launch, edit=edit, cwd=root, run=native_run)
         if ok is None:
-            ui.show(name, ["Configuración candidata sin confirmar. Se conserva DEFAULT existente."])
+            ui.show(name, ["Configuración cancelada. No se modificó DEFAULT."])
         return bool(ok)
     if name in {"AWS CLI v2", "Google Cloud CLI", "Netlify"}:
         if not edit and native_verify(name, provider, ui, root=root, run=native_run):

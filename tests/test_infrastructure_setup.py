@@ -450,6 +450,48 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         self.assertEqual(config.read_text(), original)
         self.assertIn("exit 1", str(self.ui.show.call_args))
 
+    def test_oci_explains_rejected_candidates_without_disclosing_values(self):
+        directory = self.home / ".oci"
+        directory.mkdir(mode=0o700)
+        config = directory / "config"
+        config.touch(mode=0o600)
+        original = b"[DEFAULT]\nregion = before\n"
+        config.write_bytes(original)
+        provider = setup.NATIVE["OCI CLI"]
+        run = Mock()
+
+        for case, message in (("missing", "ruta temporal"), ("temporary", "clave temporal"),
+                              ("relative", "ruta absoluta"), ("phrase", "frase"),
+                              ("extra", "campos"), ("broken", "no se encontró")):
+            with self.subTest(case=case):
+                def wizard(args, *, env):
+                    candidate = Path(env["OCI_CLI_CONFIG_FILE"])
+                    if case == "missing":
+                        return 0
+                    candidate.parent.mkdir(mode=0o700)
+                    key = directory / "fixture-only"
+                    if case == "temporary":
+                        key = candidate.parent / "fixture-only"
+                        key.touch(mode=0o600)
+                    if case == "relative":
+                        key = Path("fixture-only")
+                    extra = {"phrase": "pass_phrase=fixture-only\n", "extra": "other=fixture-only\n"}
+                    candidate.touch(mode=0o600)
+                    candidate.write_text("[DEFAULT]\nuser=fixture-only\nfingerprint=fixture-only\n"
+                                         f"key_file={key}\ntenancy=fixture-only\nregion=fixture-only\n"
+                                         + extra.get(case, ""))
+                    return 0
+
+                self.ui.show.reset_mock()
+                self.assertFalse(setup.configure_oci(provider, self.ui, wizard, edit=True, run=run))
+                self.ui.show.assert_called_once()
+                notice = " ".join(self.ui.show.call_args.args[1])
+                self.assertIn(message, notice)
+                self.assertNotIn("fixture-only", notice)
+                self.assertEqual(config.read_bytes(), original)
+                self.assertFalse(list(directory.glob(".oci-setup-*")))
+                run.assert_not_called()
+
     def test_oci_uses_native_wizard_and_disconnect_keeps_key_and_other_sections(self):
         directory = self.home / ".oci"
         directory.mkdir(mode=0o700)
