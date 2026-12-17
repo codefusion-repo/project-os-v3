@@ -435,6 +435,21 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         self.assertEqual(config.read_bytes(), originals[config] + session.encode())
         self.assertEqual(credentials.read_bytes(), originals[credentials])
 
+    def test_oci_wizard_leaves_prompts_on_stderr_and_preserves_config_on_failure(self):
+        directory = self.home / ".oci"
+        directory.mkdir(mode=0o700)
+        config = directory / "config"
+        config.touch(mode=0o600)
+        original = "[DEFAULT]\nregion = fixture-region\n"
+        config.write_text(original)
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run:
+            self.assertFalse(setup.configure_oci(setup.NATIVE["OCI CLI"], self.ui, None, edit=True))
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], ["oci", "setup", "config"])
+        self.assertIsNone(run.call_args.kwargs.get("stderr"))
+        self.assertEqual(config.read_text(), original)
+        self.assertIn("exit 1", str(self.ui.show.call_args))
+
     def test_oci_uses_native_wizard_and_disconnect_keeps_key_and_other_sections(self):
         directory = self.home / ".oci"
         directory.mkdir(mode=0o700)

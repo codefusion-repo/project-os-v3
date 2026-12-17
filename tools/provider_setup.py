@@ -206,11 +206,11 @@ def execute(args, *, cwd=None, env=None, diagnostic=None):
     return result.returncode
 
 
-def cloud_launch(args, ui, name, stage, next_step, *, cwd=None, launch=None, **options):
+def cloud_launch(args, ui, name, stage, next_step, *, cwd=None, launch=None, capture_stderr=True, **options):
     diagnostics = []
     try:
         code = (launch(args, **options) if launch else
-                execute(args, cwd=cwd, diagnostic=diagnostics.append, **options))
+                execute(args, cwd=cwd, diagnostic=diagnostics.append if capture_stderr else None, **options))
         if not code:
             return True
         reason = diagnostics[0] if diagnostics else native_failure(code)
@@ -1476,8 +1476,9 @@ def configure_oci(provider, ui, launch, *, edit, cwd=None, run=None):
         env = native_environment(login)
         env.update(HOME=folder, OCI_CLI_CONFIG_FILE=str(candidate))
         try:
+            # OCI writes interactive setup prompts to stderr before reading stdin.
             if not cloud_launch(login, ui, "OCI CLI", "Asistente de configuración", "Revisa los datos de DEFAULT.",
-                                cwd=cwd, launch=launch, env=env):
+                                cwd=cwd, launch=launch, env=env, capture_stderr=False):
                 return False
             staged = read_native_ini(candidate, default_section="DEFAULT")
             fields = {"user", "fingerprint", "key_file", "tenancy", "region"}
