@@ -435,91 +435,149 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         self.assertEqual(config.read_bytes(), originals[config] + session.encode())
         self.assertEqual(credentials.read_bytes(), originals[credentials])
 
-    def test_oci_bootstrap_needs_consent(self):
-        launch = Mock()
-        self.ui.confirm.return_value = False
-        for option in ("back", "bootstrap"):
-            self.ui.menu.return_value = option
-            self.assertIsNone(setup.configure_oci(setup.NATIVE["OCI CLI"], self.ui, launch, edit=False))
-        self.ui.confirm.assert_called_once()
-        launch.assert_not_called()
-        self.assertFalse(list((self.home / ".oci").iterdir()))
-
-    def test_oci_bootstrap_cancel_does_not_leave_an_empty_home_or_replace_keys(self):
-        self.ui.menu.return_value = "bootstrap"
-        run = Mock()
-        directory = self.home / ".oci"
-        previous = directory / "luchtar-oci-previous"
-        previous.mkdir(mode=0o700, parents=True)
-        key = previous / "fixture"
-        key.write_text("unchanged")
-        for result in (0, 1):
-            launch = Mock(return_value=result)
-            self.assertFalse(setup.configure_oci(setup.NATIVE["OCI CLI"], self.ui, launch, edit=True, run=run))
-            self.assertEqual(list(directory.iterdir()), [previous])
-            self.assertEqual(key.read_text(), "unchanged")
-        run.assert_not_called()
-
-    def test_oci_bootstrap_retries_namespace_without_another_registration(self):
+    def test_oci_menu_checks_once_without_details_or_interaction(self):
         directory = self.home / ".oci"
         directory.mkdir(mode=0o700)
         config = directory / "config"
         config.touch(mode=0o600)
-        original = "[DEFAULT]\nregion=before\n"
-        config.write_text(original)
-        self.ui.menu.side_effect = ["bootstrap", "0"]
-        provider = setup.NATIVE["OCI CLI"]
+        config.write_text("[DEFAULT]\nuser=ocid1.user.oc1..fixture\nregion=us-test-1\n")
+        self.ui.menu.side_effect = ["configure", "back"]
+        with (patch.object(setup, "native_detect", return_value="Instalado"),
+              patch.object(setup, "native_setup", return_value=True),
+              patch.object(setup, "probe", return_value=(0, '{"data":"fixture-namespace"}')) as probe):
+            tui.Administration(selector, setup, ui=self.ui).native("OCI CLI")
+        probe.assert_called_once()
+        self.assertTrue(probe.call_args.kwargs["detach"])
+        self.assertEqual(self.ui.menu.call_count, 2)
+        for call in self.ui.menu.call_args_list:
+            self.assertIn("✓ Última verificación · Namespace confirmado", call.kwargs["descriptions"])
+        self.ui.show.assert_not_called()
+        self.assertNotIn("fixture", str(self.ui.mock_calls))
 
-        def bootstrap(args, *, env):
-            candidate = Path(env["OCI_CLI_CONFIG_FILE"])
-            self.assertEqual(args, ["oci", "setup", "bootstrap", "--profile-name", "DEFAULT",
-                                    "--config-location", str(candidate)])
-            home = Path(env["HOME"])
-            self.assertEqual(home.parent, directory)
-            self.assertEqual(home.stat().st_mode & 0o777, 0o700)
-            self.assertFalse(list(home.iterdir()))
-            key = home / ".oci/sessions/DEFAULT/oci_api_key.pem"
-            key.parent.mkdir(parents=True)
-            key.touch(mode=0o600)
-            key.write_text("fixture-private")
-            key.with_name("oci_api_key_public.pem").touch(mode=0o600)
-            candidate.touch(mode=0o600)
-            candidate.write_text("[DEFAULT]\nuser=fixture-user\nfingerprint=fixture-fingerprint\n"
-                                 f"key_file={key}\ntenancy=fixture-tenancy\nregion=after\npass_phrase=fixture-phrase\n")
+    def test_oci_menu_pending_does_not_activate_or_login(self):
+        directory = self.home / ".oci/luchtar-oci-fixture"
+        directory.mkdir(mode=0o700, parents=True)
+        (directory / "pending").touch(mode=0o600)
+        self.ui.menu.return_value = "back"
+        with (patch.object(setup, "native_detect", return_value="Instalado"),
+              patch.object(setup, "probe") as probe, patch.object(setup, "native_setup") as wizard):
+            tui.Administration(selector, setup, ui=self.ui).native("OCI CLI")
+        self.assertIn("Firma pendiente", str(self.ui.menu.call_args))
+        probe.assert_not_called()
+        wizard.assert_not_called()
+        self.assertFalse((directory.parent / "config").exists())
+
+    def test_oci_menu_does_not_confirm_timeout_or_require_interaction(self):
+        directory = self.home / ".oci"
+        directory.mkdir(mode=0o700)
+        config = directory / "config"
+        config.touch(mode=0o600)
+        config.write_text("[DEFAULT]\nregion=after\n")
+        self.ui.menu.return_value = "back"
+        with (patch.object(setup, "native_detect", return_value="Instalado"),
+              patch.object(setup, "probe", side_effect=subprocess.TimeoutExpired("oci", 20)) as probe):
+            tui.Administration(selector, setup, ui=self.ui).native("OCI CLI")
+        probe.assert_called_once()
+        self.assertIn("Acceso sin confirmar", str(self.ui.menu.call_args))
+        self.ui.show.assert_not_called()
+        self.ui.confirm.assert_not_called()
+
+    def test_oci_public_display_rejects_private_or_linked_file(self):
+        key = self.home / "key.pem"
+        key.touch(mode=0o600)
+        public = self.home / "key_public.pem"
+        public.touch(mode=0o600)
+        public.write_text("-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----\n")
+        with self.assertRaises(ValueError):
+            setup.oci_public_lines(key)
+        public.unlink()
+        public.symlink_to(key)
+        with self.assertRaises(PermissionError):
+            setup.oci_public_lines(key)
+
+    def test_oci_single_wizard_needs_consent(self):
+        launch = Mock()
+        self.ui.confirm.return_value = False
+        self.assertIsNone(setup.configure_oci(setup.NATIVE["OCI CLI"], self.ui, launch, edit=False))
+        self.ui.menu.assert_not_called()
+        self.ui.confirm.assert_called_once()
+        launch.assert_not_called()
+        self.assertFalse(list((self.home / ".oci").iterdir()))
+
+    def test_oci_single_wizard_keeps_generated_pair_and_resumes_without_login(self):
+        directory = self.home / ".oci"
+        provider = setup.NATIVE["OCI CLI"]
+        public = "-----BEGIN PUBLIC KEY-----\nRklYVFVSRQ==\n-----END PUBLIC KEY-----\n"
+
+        def wizard(args, *, env):
+            self.assertEqual(args, ["oci", "setup", "config"])
+            candidate = Path(env["HOME"]) / ".oci/config"
+            self.assertEqual(env["OCI_CLI_CONFIG_FILE"], str(candidate))
+            candidate.parent.mkdir(mode=0o700)
+            key = candidate.parent / "oci_api_key.pem"
+            for file, value in ((key, "fixture-private"), (key.with_name("oci_api_key_public.pem"), public),
+                                (candidate, "[DEFAULT]\nuser=fixture-user\nfingerprint=fixture-fingerprint\n"
+                                 f"key_file={key}\ntenancy=fixture-tenancy\nregion=after\n")):
+                file.touch(mode=0o600)
+                file.write_text(value)
             return 0
 
-        def query(args):
-            candidate = Path(args[args.index("--config-file") + 1])
-            self.assertNotIn("pass_phrase", candidate.read_text())
-            self.assertEqual(config.read_text(), original)
-            return (1, "") if run.call_count == 1 else (0, '{"data":"test-namespace"}')
-
-        launch = Mock(side_effect=bootstrap)
-        run = Mock(side_effect=query)
-        self.assertFalse(setup.configure_oci(provider, self.ui, launch, edit=True, run=run))
-        self.assertEqual(config.read_text(), original)
-        pending, = directory.glob("luchtar-oci-*/pending")
-        self.assertEqual(pending.stat().st_mode & 0o777, 0o600)
-        self.assertNotIn("pass_phrase", pending.read_text())
-        key = pending.parent / ".oci/sessions/DEFAULT/oci_api_key.pem"
-        self.assertTrue(key.is_file())
-        self.assertTrue(setup.configure_oci(provider, self.ui, launch, edit=True, run=run))
-        self.assertIn("Retomar registro pendiente", str(self.ui.menu.call_args))
-        launch.assert_called_once()
-        self.assertEqual(run.call_count, 2)
-        self.assertFalse(pending.exists())
-        self.assertEqual(setup.read_native_ini(config)["DEFAULT"]["key_file"], str(key))
-        self.assertEqual(key.read_text(), "fixture-private")
-        self.assertTrue(key.with_name("oci_api_key_public.pem").exists())
-        self.assertNotIn("pass_phrase", config.read_text())
+        launch = Mock(side_effect=wizard)
+        run = Mock(side_effect=[(1, ""), (0, '{"data":"test-namespace"}')])
+        with patch.object(setup, "prepare_native_tool", return_value=True):
+            self.assertFalse(setup.native_setup("OCI CLI", provider, self.ui, root=ROOT, launch=launch, run=run))
+            pending, = directory.glob("luchtar-oci-*/pending")
+            self.assertFalse((directory / "config").exists())
+            self.assertEqual(pending.stat().st_mode & 0o777, 0o600)
+            key = Path(setup.read_native_ini(pending)["DEFAULT"]["key_file"])
+            self.assertEqual(key.read_text(), "fixture-private")
+            self.assertEqual(key.with_name("oci_api_key_public.pem").read_text(), public)
+            self.assertTrue(setup.native_setup("OCI CLI", provider, self.ui, root=ROOT, launch=launch, run=run))
+        self.ui.menu.assert_not_called()
+        self.assertIn("RklYVFVSRQ==", str(self.ui.command_result.call_args))
         self.assertNotIn("fixture-", str(self.ui.mock_calls))
+        self.assertEqual(run.call_count, 2)
+        launch.assert_called_once()
+        self.assertFalse(pending.exists())
         self.assertFalse(list(directory.glob(".oci-setup-*")))
+        self.assertEqual(setup.read_native_ini(directory / "config")["DEFAULT"]["key_file"], str(key))
+        self.assertTrue(key.exists())
+
+    def test_oci_resumes_previous_browser_registration_without_browser_or_overwrite(self):
+        home = self.home / ".oci/luchtar-oci-previous"
+        home.mkdir(mode=0o700, parents=True)
+        key = home / ".oci/sessions/DEFAULT/oci_api_key.pem"
+        key.parent.mkdir(parents=True)
+        key.touch(mode=0o600)
+        pending = home / "pending"
+        pending.touch(mode=0o600)
+        pending.write_text("[DEFAULT]\nuser=fixture\nfingerprint=fixture\n"
+                           f"key_file={key}\ntenancy=fixture\nregion=after\n")
+        config = home.parent / "config"
+        launch = Mock()
+
+        def change_during_query(args):
+            config.touch(mode=0o600)
+            config.write_text("[DEFAULT]\nregion=external\n")
+            return 0, '{"data":"namespace"}'
+
+        provider = setup.NATIVE["OCI CLI"]
+        self.assertFalse(setup.configure_oci(provider, self.ui, launch, edit=False, run=change_during_query))
+        self.assertEqual(config.read_text(), "[DEFAULT]\nregion=external\n")
+        self.assertTrue(pending.exists())
+        config.unlink()
+        self.assertTrue(setup.configure_oci(provider, self.ui, launch, edit=False,
+                                            run=Mock(return_value=(0, '{"data":"namespace"}'))))
+        self.assertTrue(key.exists())
+        self.assertFalse(pending.exists())
+        self.ui.menu.assert_not_called()
+        self.ui.command_result.assert_not_called()
+        launch.assert_not_called()
 
     def test_oci_resume_rejects_link_without_starting_login(self):
         directory = self.home / ".oci/luchtar-oci-fixture"
         directory.mkdir(mode=0o700, parents=True)
         (directory / "pending").symlink_to(self.home / "unrelated")
-        self.ui.menu.return_value = "0"
         launch, run = Mock(), Mock()
         with self.assertRaises(PermissionError):
             setup.configure_oci(setup.NATIVE["OCI CLI"], self.ui, launch, edit=False, run=run)
@@ -527,7 +585,6 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         run.assert_not_called()
 
     def test_oci_wizard_leaves_prompts_on_stderr_and_preserves_config_on_failure(self):
-        self.ui.menu.return_value = "existing"
         directory = self.home / ".oci"
         directory.mkdir(mode=0o700)
         config = directory / "config"
@@ -543,7 +600,6 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         self.assertIn("exit 1", str(self.ui.show.call_args))
 
     def test_oci_explains_rejected_candidates_without_disclosing_values(self):
-        self.ui.menu.return_value = "existing"
         directory = self.home / ".oci"
         directory.mkdir(mode=0o700)
         config = directory / "config"
@@ -586,7 +642,6 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
                 run.assert_not_called()
 
     def test_oci_uses_native_wizard_and_disconnect_keeps_key_and_other_sections(self):
-        self.ui.menu.return_value = "existing"
         directory = self.home / ".oci"
         directory.mkdir(mode=0o700)
         key = directory / "fixture-key"
@@ -611,7 +666,7 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         def wizard(args, *, env=None):
             nonlocal candidate
             self.assertEqual(args, ["oci", "setup", "config"])
-            self.assertIn("Responde No a generar claves", str(self.ui.confirm.call_args))
+            self.assertIn("OCID", str(self.ui.confirm.call_args))
             candidate = Path(env["HOME"]) / ".oci/config"
             self.assertEqual(env["OCI_CLI_CONFIG_FILE"], str(candidate))
             self.assertFalse(candidate.exists())
@@ -754,6 +809,8 @@ probe = setup.probe
 timeouts = iter([120, 2, 120])
 
 def limit_prompt(args, **kwargs):
+    if kwargs['detach']:
+        return probe(args, **kwargs)
     assert kwargs['timeout'] == 120 and not kwargs['detach']
     kwargs['timeout'] = next(timeouts)
     return probe(args, **kwargs)
