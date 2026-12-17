@@ -215,6 +215,12 @@ class UpgradeTests(unittest.TestCase):
     def test_public_cli_confirms_physical_rollback_before_journal_release(self):
         self.public_cli_recovery(rollback_cut="after_restore")
 
+    def test_public_cli_recovers_rollback_between_renames_by_id(self):
+        self.public_cli_recovery(rollback_cut="between_renames")
+
+    def test_public_cli_recovers_durable_rollback_before_first_rename(self):
+        self.public_cli_recovery(rollback_cut="before_rename")
+
     def test_public_cli_recovers_fenced_rollback_after_failed_transition(self):
         self.public_cli_recovery(rollback_cut="before_restore")
 
@@ -434,6 +440,8 @@ class UpgradeTests(unittest.TestCase):
                 self.rollback_preflight(m.Maintenance(root, self.kit), launcher)
             cli("fence")
             before_restore = rollback_cut == "before_restore"
+            between = rollback_cut == "between_renames"
+            pending_move = between or rollback_cut == "before_rename"
             intact = before_restore
             audit = root / "state/security-audit.jsonl"
             audit.touch(mode=0o600)
@@ -444,6 +452,15 @@ class UpgradeTests(unittest.TestCase):
                 before = {path: (path.stat().st_ino, path.read_bytes()) for path in
                           (audit, transaction, self.venv / upgrade.RECEIPT,
                            self.backup / "previous" / upgrade.RECEIPT)}
+            elif pending_move:
+                def interrupt(source, destination):
+                    if between:
+                        source.rename(destination)
+                    raise OSError("cut at first rename")
+                with patch.object(upgrade, "move", side_effect=interrupt), self.assertRaises(SystemExit):
+                    cli("restore")
+                self.assertEqual(self.venv.exists(), not between)
+                self.assertTrue(self.active.exists())
             elif rollback_cut:
                 with (patch.object(upgrade, "finish", side_effect=OSError("cut after physical restore")),
                       self.assertRaises(SystemExit)):
@@ -454,9 +471,10 @@ class UpgradeTests(unittest.TestCase):
                 cli("release")
             installed_sha, installed_wheel = ((self.sha, self.wheel) if intact else
                                                (self.old_sha, self.old_wheel))
-            self.assertEqual(upgrade.identity(self.venv)["receipt"]["sha"], installed_sha)
+            prior_path = self.backup / "previous" if pending_move else self.venv
+            self.assertEqual(upgrade.identity(prior_path)["receipt"]["sha"], installed_sha)
             self.assertEqual(git("rev-parse", "HEAD"), self.sha)
-            if not intact:
+            if not intact and not pending_move:
                 self.assertTrue(installed.verify_launcher(self.sha))
                 if rollback_cut:
                     with self.assertRaisesRegex(PermissionError, "Unverified installed revision"):
@@ -480,7 +498,7 @@ class UpgradeTests(unittest.TestCase):
                                        failed_transition.exception.diagnostic)
                     diagnostic = service.store / (ident + ".diagnostic.json")
                     before[diagnostic] = (diagnostic.stat().st_ino, diagnostic.read_bytes())
-                elif not intact:
+                elif not intact and not pending_move:
                     service.transition(record, "LOCAL_RECOVERY_REQUIRED", record["stage"],
                                        m.failure(record["stage"], RuntimeError("fixture interruption")))
             db = service.state / "jobs.sqlite3"
@@ -495,10 +513,17 @@ class UpgradeTests(unittest.TestCase):
                     service.recover_local(ident)
                 journal.unlink()
                 foreign_wheel = self.old_wheel if intact else self.wheel
-                self.write_receipt(self.venv, installed_sha, foreign_wheel)
+                self.write_receipt(prior_path, installed_sha, foreign_wheel)
                 with self.assertRaises(SystemExit):
                     service.recover_local(ident)
-                self.write_receipt(self.venv, installed_sha, installed_wheel)
+                self.write_receipt(prior_path, installed_sha, installed_wheel)
+                if pending_move:
+                    candidate = self.backup / "candidate" if between else self.venv
+                    self.write_receipt(candidate, self.sha, self.old_wheel)
+                    with self.assertRaises(SystemExit):
+                        service.recover_local(ident)
+                    self.assertEqual(self.venv.exists(), not between)
+                    self.write_receipt(candidate, self.sha, self.wheel)
                 self.assertFalse(service.history_path(ident).exists())
                 if before_restore:
                     self.active.touch(mode=0o600)
@@ -526,6 +551,7 @@ class UpgradeTests(unittest.TestCase):
                                      status_checks)
                 else:
                     result = service.recover_local(ident)
+                    self.assertEqual(service.recover_local(ident), result)
                 self.assertEqual((result["id"], result["recovery"]["state"], result["archived"]),
                                  (ident, "LOCAL_READY", True))
             self.assertEqual(db.read_bytes(), queue)
@@ -585,7 +611,26 @@ class UpgradeTests(unittest.TestCase):
         receipt.write_bytes(original)
         saved = launcher.rename(launcher.with_name("fixture-saved"))
         blocked("missing-launcher")
-        saved.rename(launcher)
+        # A dead runner cannot publish the normal preflight failure.
+        with (patch.object(service, "launch") as launch, patch.object(service, "require_dispatch_slot"),
+              patch.object(service, "preflight", side_effect=SystemExit)):
+            ident = service.submit("rollback", self.sha, self.old_sha, self.old_wheel, None,
+                                   "preflight-cut", authorize=lambda: None)["id"]
+            with self.assertRaises(SystemExit):
+                service.run(ident)
+            with self.assertRaises((OSError, RuntimeError)):
+                service.reconcile_local(ident)
+            self.assertEqual(service.current()["state"], "RUNNING")
+            saved.rename(launcher)
+            self.active.touch(mode=0o600)
+            with self.assertRaisesRegex(RuntimeError, "Unresolved runtime installation"):
+                service.reconcile_local(ident)
+            self.active.unlink()
+            result = service.reconcile_local(ident)
+            self.assertEqual((result["state"], result["diagnostic"]["step"]), ("BLOCKED", "preflight"))
+            self.assertEqual(service.reconcile_local(ident), result)
+            self.assertTrue(service.enabled())
+            launch.assert_called_once()
         with patch.object(service, "lifecycle"):
             self.assertEqual(service.preflight(service.current()), (self.sha, "main", list(m.FLAGS)))
         for name in (m.FLAG, *m.FLAGS):

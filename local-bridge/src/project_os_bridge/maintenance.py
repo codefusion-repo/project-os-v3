@@ -841,6 +841,21 @@ class Maintenance:
                 diagnostic = {"step": "accepted", "code": "COMMAND_FAILED", "exit_code": None}
                 self.transition(record, "BLOCKED", "accepted", diagnostic)
                 evidence = {"diagnostic": diagnostic}
+            elif record["state"] == "RUNNING" and record["stage"] == "preflight" and not record["flags"]:
+                # The runner must commit quiescing before changing access or stopping.
+                # The dispatch slot is free. Recheck the publication, never rerun preflight.
+                require_no_installation(self.python)
+                if receipt(self.venv) != record["previous"]:
+                    raise RuntimeError("Preflight receipt changed")
+                head, _ = self.bound_checkout(record["previous"])
+                self.verify_launcher(head)
+                for name in FLAGS:
+                    path = self.state / name
+                    if os.path.lexists(path):
+                        marker_stamp(path, b"")
+                diagnostic = {"step": "preflight", "code": "CHECK_FAILED", "exit_code": None}
+                self.transition(record, "BLOCKED", "preflight", diagnostic)
+                evidence = {"diagnostic": diagnostic}
             elif ready:
                 self.verify_local_recovery(record)
                 if record["request"]["action"] == "rollback" and record["stage"] in PRE_RESTORE_STAGES:
