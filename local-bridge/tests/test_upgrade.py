@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from project_os_bridge.core import Jobs
-from project_os_bridge import maintenance as m
+from project_os_bridge import admin, maintenance as m
 
 spec = importlib.util.spec_from_file_location(
     "upgrade", Path(__file__).resolve().parents[1] / "scripts/upgrade.py")
@@ -511,15 +511,32 @@ class UpgradeTests(unittest.TestCase):
                                        m.failure(record["stage"], RuntimeError("fixture interruption")))
             db = service.state / "jobs.sqlite3"
             journal = db.with_name("jobs.sqlite3-journal")
+            jobs = Jobs(service.state, create=False)
+            jobs.submit("operator", "false", str(self.kit), "preserved")
+            jobs.cancel_queued()
             queue = db.read_bytes()
             with (patch.object(service, "require_dispatch_slot"),
                   patch.object(service, "coordinator", side_effect=lambda _head, *args: cli(*args)),
                   patch.object(service, "lifecycle", side_effect=lambda *_args, **_kw:
                                upgrade.check_unit(root, self.bound)) as lifecycle):
-                journal.touch(mode=0o600)
+                # Lose a small write before SQLite spills any dirty pages.
+                subprocess.run([sys.executable, "-I", "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA cache_spill=OFF")
+db.execute("UPDATE jobs SET logs_removed=1")
+os._exit(0)
+""", str(db)], check=True)
+                self.assertTrue(journal.exists())
+                jobs.verify_schema()  # Readable without rollback, but still fenced.
                 with self.assertRaises(SystemExit):
                     service.recover_local(ident)
-                journal.unlink()
+                with (patch.object(admin, "exclusive_lifecycle"), patch.object(admin, "unit_path"),
+                      patch.object(admin, "operate", return_value={"active": "inactive"})):
+                    for _ in range(2):
+                        self.assertTrue(admin.withdraw(root, service, stopping=True)["jobs_observed"])
+                        self.assertFalse(journal.exists())
+                        service.idle_jobs(check_schema=True)
                 foreign_wheel = self.old_wheel if intact else self.wheel
                 self.write_receipt(prior_path, installed_sha, foreign_wheel)
                 with self.assertRaises(SystemExit):
@@ -599,7 +616,7 @@ class UpgradeTests(unittest.TestCase):
         for name in (m.FLAG, *m.FLAGS):
             (service.state / name).touch(mode=0o600)
 
-        def blocked(key):
+        def blocked(key, step="rollback_identity"):
             with (patch.object(service, "launch"), patch.object(service, "require_dispatch_slot"),
                   patch.object(service, "lifecycle") as lifecycle, patch.object(service, "coordinator") as coordinator):
                 request = service.submit("rollback", self.sha, self.old_sha, self.old_wheel, None, key,
@@ -609,8 +626,15 @@ class UpgradeTests(unittest.TestCase):
             coordinator.assert_not_called()
             status = service.status(key)
             self.assertEqual((status["state"], status["stage"], status["diagnostic"]["step"]),
-                             ("BLOCKED", "preflight", "rollback_identity"))
+                             ("BLOCKED", "preflight", step))
             self.assertTrue(service.enabled())
+
+        for suffix in ("-journal", "-wal", "-shm"):
+            sidecar = service.state / ("jobs.sqlite3" + suffix)
+            sidecar.touch(mode=0o600)
+            blocked("pending" + suffix, "idle_jobs")
+            self.assertTrue(sidecar.exists())
+            sidecar.unlink()
 
         receipt = self.backup / "previous" / upgrade.RECEIPT
         original = receipt.read_bytes()

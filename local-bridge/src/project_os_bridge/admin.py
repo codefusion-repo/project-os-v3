@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 from .artifacts import Artifacts
-from .core import Jobs, SLOT_LIMIT, STATES, checkout_scope, date, overlaps, verify_jobs_schema
+from .core import Jobs, SLOT_LIMIT, STATES, check_jobs_files, checkout_scope, date, overlaps, verify_jobs_integrity
 from .lifecycle import exclusive_lifecycle, operate, prepared_unit, snapshot, unit_path
 from .maintenance import (DiagnosticFailure, DispatchSlotBusy, FLAG, FLAGS, Maintenance,
                           STATES as MAINTENANCE_STATES, DIGEST, TERMINAL, maintenance_records,
@@ -47,28 +47,23 @@ def cancel_queued(state, actor=None):
         Jobs(state, create=False).cancel_queued(actor)
 
 
-def recover_jobs_journal(state):
-    """Only after confirmed local stop. SQLite owns rollback and journal removal."""
-    journal = state / "jobs.sqlite3-journal"
-    if not os.path.lexists(journal):
-        return
+def verify_stopped_jobs(state):
+    """Only after confirmed stop. Recheck integrity even if SQLite already rolled back."""
     jobs = Jobs(state, read_only=True)
     with exclusive_worker(jobs):
-        private_file(journal)
-        if any(os.path.lexists(str(jobs.db) + suffix) for suffix in ("-wal", "-shm")):
-            raise RuntimeError("Ambiguous SQLite recovery")
-        try:
-            jobs.verify_schema()
-            return
-        except sqlite3.OperationalError as exc:
-            if exc.sqlite_errorcode != sqlite3.SQLITE_READONLY_ROLLBACK:
-                raise
-        with closing(sqlite3.connect(jobs.db.as_uri() + "?mode=rw", uri=True, timeout=3)) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            verify_jobs_schema(conn)
-            if (conn.execute("PRAGMA integrity_check(1)").fetchone() != ("ok",)
-                    or conn.execute("PRAGMA foreign_key_check").fetchone() is not None):
-                raise RuntimeError("Jobs integrity unconfirmed")
+        journal = check_jobs_files(jobs.db, recovering=True)
+        mode = "rw" if journal else "ro"
+        with closing(sqlite3.connect(jobs.db.as_uri() + "?mode=" + mode, uri=True, timeout=3)) as conn:
+            conn.execute("BEGIN EXCLUSIVE" if journal else "BEGIN")
+            verify_jobs_integrity(conn)
+            if journal and os.path.lexists(journal):
+                # A small interrupted write can leave a cold journal. Switching
+                # back to DELETE lets SQLite retire it without writing job data.
+                if conn.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+                    raise RuntimeError("Unexpected SQLite journal mode")
+                conn.execute("PRAGMA journal_mode=TRUNCATE")
+                conn.execute("PRAGMA journal_mode=DELETE")
+            check_jobs_files(jobs.db)
 
 
 def observe_stopped(state):
@@ -120,7 +115,7 @@ def withdraw(root, maintenance, *, stopping):
                     result["service"] = operate(unit_path(root), "stop", stop_pending=True)
                 finally:
                     if result["service"] is not None:
-                        recover_jobs_journal(state)
+                        verify_stopped_jobs(state)
                     cancel_queued(state)
                 observe_stopped(state)
                 if os.path.lexists(state / "jobs.sqlite3"):

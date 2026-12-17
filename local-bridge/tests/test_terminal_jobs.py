@@ -95,6 +95,12 @@ class TerminalJobs(unittest.TestCase):
         self.assertTrue(self.jobs.evidence(self.actor, ident, "stderr", 0, 100)["log"]["removed"])
 
     def test_local_stop_recovers_hot_journal_without_replaying_jobs(self):
+        self.check_hot_journal(orphan=False)
+
+    def test_failed_integrity_check_survives_removal_of_hot_journal(self):
+        self.check_hot_journal(orphan=True)
+
+    def check_hot_journal(self, *, orphan):
         from project_os_bridge import admin
 
         state = self.root / "state"
@@ -104,6 +110,11 @@ class TerminalJobs(unittest.TestCase):
         ident = jobs.submit(*request)["job_id"]
         jobs.cancel_queued()
         before = jobs.evidence(self.actor, ident, None, 0, 1024)
+        if orphan:
+            with sqlite3.connect(jobs.db) as conn:
+                conn.execute("PRAGMA foreign_keys=OFF")
+                conn.execute("INSERT INTO job_events VALUES ('missing', 'fixture', 'CANCELLED')")
+            conn.close()
         # Spill uncommitted pages, then exit without closing the connection.
         subprocess.run([sys.executable, "-I", "-c", """
 import os, sqlite3, sys
@@ -129,13 +140,23 @@ os._exit(0)
             journal.chmod(0o644)
             self.assertFalse(admin.withdraw(self.root, maintenance, stopping=True)["jobs_observed"])
             journal.chmod(0o600)
+            for suffix in ("-wal", "-shm"):
+                sidecar = state / ("jobs.sqlite3" + suffix)
+                sidecar.touch(mode=0o600)
+                self.assertFalse(admin.withdraw(self.root, maintenance, stopping=True)["jobs_observed"])
+                self.assertTrue(journal.exists())
+                sidecar.unlink()
             for _ in range(2):
-                self.assertTrue(admin.withdraw(self.root, maintenance, stopping=True)["jobs_observed"])
+                self.assertEqual(admin.withdraw(self.root, maintenance, stopping=True)["jobs_observed"], not orphan)
                 self.assertFalse(journal.exists())
                 reopened = Jobs(state, create=False)
                 self.assertEqual(reopened.evidence(self.actor, ident, None, 0, 1024), before)
                 self.assertEqual(reopened.submit(*request)["job_id"], ident)
-                maintenance.idle_jobs(check_schema=True)
+                if orphan:
+                    with self.assertRaisesRegex(RuntimeError, "integrity"):
+                        maintenance.idle_jobs(check_schema=True)
+                else:
+                    maintenance.idle_jobs(check_schema=True)
 
     def await_condition(self, check):
         deadline = time.monotonic() + 8
