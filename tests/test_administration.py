@@ -994,6 +994,31 @@ printf '#!/usr/bin/env node\\n' > "$4/bin/codex"
                 self.assertEqual(auth.stat().st_mode & 0o777, 0o600)
                 self.assertFalse((setup.provider_directory() / ".previous-codex").exists())
 
+    @unittest.skipUnless(shutil.which("npm"), "Requires native npm")
+    def test_firebase_global_tree_ignores_project_overrides_but_requires_runtime_dependencies(self):
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryFile() as lock:
+            stage = Path(folder)
+            source = setup.npm_folder(stage, setup.NATIVE["Firebase"])
+            parent = source / "node_modules/parent"
+            child = parent / "node_modules/child"
+            child.mkdir(parents=True)
+            (source / "package.json").write_text(json.dumps({
+                "name": "firebase-tools", "version": "1.0.0", "dependencies": {"parent": "1.0.0"},
+                "overrides": {"child": "2.0.0"}}))
+            (parent / "package.json").write_text(json.dumps({
+                "name": "parent", "version": "1.0.0", "dependencies": {"child": "1.0.0"}}))
+            manifest = child / "package.json"
+            manifest.write_text(json.dumps({"name": "child", "version": "1.0.0"}))
+            setup.npm_dependencies(source, shutil.which("npm"), stage, lock.fileno())
+            shutil.rmtree(child)
+            with self.assertRaisesRegex(setup.VersionError, "npm ls"):
+                setup.npm_dependencies(source, shutil.which("npm"), stage, lock.fileno())
+            sibling = source.parent / "child"
+            sibling.mkdir()
+            (sibling / "package.json").write_text(json.dumps({"name": "child", "version": "1.0.0"}))
+            with self.assertRaisesRegex(setup.VersionError, "fuera del paquete"):
+                setup.npm_dependencies(source, shutil.which("npm"), stage, lock.fileno())
+
     def test_npm_dependency_links_cannot_escape_package(self):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "source"
