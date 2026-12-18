@@ -1,7 +1,9 @@
 """Run only in the OCI CLI virtual environment, never in the TUI process."""
+import configparser
 from contextlib import redirect_stderr, redirect_stdout, suppress
 import errno
 import os
+from pathlib import Path
 import signal
 import socket
 import sys
@@ -32,7 +34,7 @@ def failure_kind(exc, service_error):
     return b"unknown"
 
 
-def enroll(cli, client, fingerprint, service_error, control):
+def enroll(cli, client, fingerprint, service_error, control, validate_files):
     """Keep the short-lived browser signer here until local activation finishes."""
     regions = client.list_region_subscriptions
     upload = client.upload_api_key
@@ -90,6 +92,10 @@ def enroll(cli, client, fingerprint, service_error, control):
                 raise
         if not created:
             raise SystemExit(1)
+        stage = b"local"
+        if not validate_files(created[1], created[2]):
+            cause = b"key"
+            raise SystemExit(81)
     except (Exception, SystemExit, KeyboardInterrupt) as exc:
         if not created and isinstance(exc, SystemExit) and exc.code == 79:
             raise
@@ -100,7 +106,7 @@ def enroll(cli, client, fingerprint, service_error, control):
             cause = b"claims"
         diagnostic = stage + b":" + (cause or failure_kind(exc, service_error))
     else:
-        # The parent owns cancellation during verification. Never infer a
+        # The parent owns cancellation during publication. Never infer a
         # failed publication from a broken channel after a possible commit.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
@@ -137,7 +143,7 @@ def main(control, terminal):
     sys.argv = sys.argv[2:]
     try:
         import click
-        from cryptography.hazmat.primitives.serialization import load_pem_public_key
+        from cryptography.hazmat.primitives.serialization import load_pem_private_key, load_pem_public_key
         from oci.exceptions import ServiceError
         from oci_cli.cli import cli
         from oci_cli import cli_setup, cli_setup_bootstrap as bootstrap
@@ -178,6 +184,25 @@ def main(control, terminal):
     def fingerprint(pem):
         return cli_setup.public_key_to_fingerprint(load_pem_public_key(pem.encode("ascii")))
 
+    def validate_files(user, expected):
+        # Only the new key under the disposable HOME is eligible. Never follow a path from the INI.
+        profile = os.environ["OCI_CLI_PROFILE"]
+        config = configparser.ConfigParser(interpolation=None, default_section="")
+        config.read(os.environ["OCI_CLI_CONFIG_FILE"])
+        if (config.get(profile, "user", fallback=None) != user
+                or config.get(profile, "fingerprint", fallback=None) != expected):
+            return False
+        key = Path.home() / ".oci/sessions" / profile / "oci_api_key.pem"
+        with os.fdopen(os.open(key, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+            pem = stream.read(65537)
+        if len(pem) > 65536:
+            return False
+        try:
+            private = load_pem_private_key(pem, password=phrase.encode("ascii") if phrase else None)
+        except (TypeError, ValueError):
+            return False
+        return cli_setup.public_key_to_fingerprint(private.public_key()) == expected
+
     # Keep native output private, including callback errors and success messages
     # with paths and fingerprints. Only the prompts and the manual link need a TTY.
     prompt_region = cli_setup.prompt_for_region
@@ -195,7 +220,7 @@ def main(control, terminal):
     cli_setup.prompt_for_region = interactive_region
     bootstrap.webbrowser.open_new = manual_login
     bootstrap.prompt_for_passphrase = lambda: phrase
-    enroll(lambda: cli(standalone_mode=False), client, fingerprint, ServiceError, control)
+    enroll(lambda: cli(standalone_mode=False), client, fingerprint, ServiceError, control, validate_files)
 
 
 if __name__ == "__main__":

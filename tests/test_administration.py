@@ -2682,7 +2682,7 @@ class IntegrationDiscovery(unittest.TestCase):
             ("AWS CLI v2", {"AWS_ACCESS_KEY_ID": "sentinel"}, {"AWS_PROFILE": "default"},
              (0, '{"Account":"123456789012","Arn":"arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_Test_abc/private-account"}')),
             ("OCI CLI", {"OCI_CLI_AUTH": "sentinel"}, {"OCI_CLI_AUTH": "api_key", "OCI_CLI_PROFILE": "DEFAULT"},
-             (0, '{"data":"private-account"}')),
+             (0, '{"data":[{"name":"private-account"}]}')),
         )
         for name, overrides, required, response in cases:
             with self.subTest(name=name), contextlib.redirect_stdout(io.StringIO()) as out:
@@ -2697,12 +2697,14 @@ class IntegrationDiscovery(unittest.TestCase):
                     return response
                 with (patch.dict(os.environ, overrides), patch.object(setup, "probe", side_effect=fake_probe),
                       patch.object(setup, "read_native_ini", return_value=
-                                   setup.parse_native_ini(b"[DEFAULT]\nregion = fixture\n"))):
+                                   setup.parse_native_ini(b"[DEFAULT]\nregion=fixture\nuser=one\ntenancy=t\n"
+                                                          b"fingerprint=f\nkey_file=/fixture.pem\n"))):
                     self.assertEqual(setup.integration_verify(ROOT, name), 0)
                 if name == "OCI CLI":
                     args, options, _ = calls[0]
-                    self.assertEqual(args[:6], ["oci", "os", "ns", "get", "--config-file",
-                                                str(Path.home() / ".oci/config")])
+                    self.assertEqual(args[:5], ["oci", "iam", "region", "list", "--config-file"])
+                    self.assertTrue(args[5].startswith("/proc/"))
+                    self.assertEqual(json.loads(out.getvalue())["scope"], "iam_region_list")
                     self.assertTrue(options["detach"])
                 elif name == "AWS CLI v2":
                     self.assertEqual(calls[0][0], ["aws", "sts", "get-caller-identity", "--profile", "default",
