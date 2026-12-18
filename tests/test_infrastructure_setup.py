@@ -395,8 +395,11 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         self.ui.menu.side_effect = ["back"]
         with patch.object(setup, "native_detect", return_value="Instalado"):
             tui.Administration(selector, setup, ui=self.ui).native(name)
-        self.assertEqual([i for i, _ in self.ui.menu.call_args.args[1]], ["configure", "versions", "back"])
-        self.assertIn("SSO", self.ui.menu.call_args.args[1][0][1])
+        # The unrelated named section still exists. Only SSO setup is available after logout.
+        options = dict(self.ui.menu.call_args.args[1])
+        self.assertEqual(list(options), ["configure", "add", "versions", "back"])
+        self.assertIn("SSO", options["configure"])
+        self.assertIn("SSO", options["add"])
 
     def test_aws_shared_login_failed_logout_and_concurrent_changes_are_safe(self):
         cfg = self.home / ".aws/config"
@@ -619,6 +622,37 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         self.assertIn("qa · 111111111111 · Build · eu-west-1", str(self.ui.menu.call_args_list[3]))
         self.assertIn("local", str(self.ui.confirm.call_args))
         self.assertEqual(cfg.read_bytes(), original + b"[profile qa]\nregion = eu-west-1\n")
+
+    def test_aws_relink_last_named_profile_requires_consent_and_no_other_access(self):
+        cfg, default, named = self.aws_pair()
+        portal = default[default.index("[sso-session org]"):]
+        cfg.write_text(portal + named)
+        self.assertTrue(setup.disconnect_aws(self.ui, None, ROOT, profile="qa"))
+        retained = cfg.read_bytes()
+        self.ui.menu.side_effect = ["back"]
+        with patch.object(setup, "native_detect", return_value="Instalado"):
+            tui.Administration(selector, setup, ui=self.ui).native("AWS CLI v2")
+        self.assertIn("add", dict(self.ui.menu.call_args.args[1]))
+
+        launch = Mock()
+        self.ui.confirm.return_value = False
+        self.assertIsNone(setup.configure_aws(self.ui, launch, profile="qa"))
+        launch.assert_not_called()
+        self.assertEqual(cfg.read_bytes(), retained)
+        self.ui.confirm.return_value = True
+        cfg.write_bytes(retained + b"credential_process = unused\n")
+        self.assertFalse(setup.configure_aws(self.ui, launch, profile="qa"))
+        launch.assert_not_called()
+        cfg.write_bytes(retained)
+
+        def wizard(args, *, env):
+            Path(env["AWS_CONFIG_FILE"]).write_text(portal + named)
+            return 0
+
+        identity = {"Account": "111111111111",
+                    "Arn": "arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_Build_abcd/fixture"}
+        self.assertTrue(setup.configure_aws(self.ui, wizard, profile="qa", run=lambda _: (0, json.dumps(identity))))
+        self.assertEqual(cfg.read_text(), portal + named)
 
     def test_aws_named_collisions_cancellation_dependencies_and_races(self):
         cfg, default, named = self.aws_pair()

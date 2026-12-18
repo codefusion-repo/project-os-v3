@@ -607,7 +607,8 @@ class Administration:
         else:
             yield self.root
 
-    def aws_options(self, source, profiles, info):
+    def aws_options(self, snapshots, info):
+        source, profiles = self.providers.aws_profiles(snapshots)
         options = []
         for profile, settings in profiles.items():
             label = " · ".join((profile, settings["sso_account_id"], settings["sso_role_name"],
@@ -623,9 +624,9 @@ class Administration:
             options.append(("legacy", "Desconectar acceso anterior de default"))
         elif source != "sso":
             info.append("Acceso de default no gestionado. Revisa los archivos nativos.")
-        if profiles or source != "none":
+        if any(snapshots.values()):
             options.append(("add", "Agregar perfil SSO con nombre"))
-        return options
+        return options, profiles
 
     @staticmethod
     def aws_actions(profile):
@@ -699,8 +700,7 @@ class Administration:
                 elif name == "AWS CLI v2":
                     try:
                         snapshots = self.providers.aws_files(Path.home() / ".aws")
-                        source, profiles = self.providers.aws_profiles(snapshots)
-                        options = self.aws_options(source, profiles, info)
+                        options, profiles = self.aws_options(snapshots, info)
                     except (OSError, ValueError):
                         options = []
                         info.append("Configuración AWS ilegible o insegura. Revisa los archivos nativos.")

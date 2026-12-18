@@ -1778,7 +1778,9 @@ def configure_aws(ui, launch, *, cwd=None, profile="default", reconnect=False, r
     header = aws_header(profile)
     original, stored = (parse_aws_ini(data) for data in snapshots.values())
     source = aws_method(original, stored, profile)
-    if profile != "default" and not reconnect and (original.has_section(header) or stored.has_section(profile)):
+    adding = profile != "default" and not reconnect
+    reuse = adding and original.has_section(header)
+    if adding and (stored.has_section(profile) or (reuse and set(original[header]) - {"region", "output"})):
         ui.show(name, ["Nombre de perfil ocupado. Elige otro para conservar el acceso existente."])
         return False
     if source not in ("none", "sso"):
@@ -1795,6 +1797,8 @@ def configure_aws(ui, launch, *, cwd=None, profile="default", reconnect=False, r
                     "Usa un nombre de sesión nuevo para otra identidad, la URL del portal y su región SSO.",
                     "Acepta sso:account:access con Intro. Elige cuenta, rol y región de trabajo.",
                     f"Solo se guardará {profile} si STS confirma la cuenta y el rol."])
+    if reuse:
+        guidance.insert(0, f"Se reutilizará {profile} sin credenciales. Puedes actualizar su región y formato de salida.")
     if not ui.confirm("IAM Identity Center", guidance + [
             "Abre el enlace en una ventana privada y autoriza el código con tu usuario del portal.",
             "AWS puede actualizar su caché compartida aunque no se guarde el perfil."]):
