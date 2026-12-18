@@ -756,12 +756,51 @@ class Administration:
         return self.providers.configure_oci(provider, self.ui, None, edit=False, cwd=cwd,
                                             profile=target, snapshots=snapshots)
 
+    @staticmethod
+    def gcloud_actions():
+        return [("project", "Verificar proyecto"), ("repair", "Reconectar cuenta"),
+                ("disconnect", "Revocar acceso de esta cuenta")]
+
+    def gcloud_options(self, accounts, info):
+        if accounts is None:
+            info.append("No se pudieron identificar las cuentas. Revisa gcloud auth list.")
+            return []
+        options = []
+        for account, active in accounts.items():
+            label = account + (" · activa" if active else "")
+            if len(accounts) == 1:
+                info.append(state_row("Cuenta", label))
+                options.extend(self.gcloud_actions())
+            else:
+                options.append(("account:" + account, label))
+        return options + [("add", "Agregar cuenta" if accounts else "Conectar cuenta")]
+
+    def gcloud_action(self, choice, accounts, cwd):
+        if choice == "add":
+            self.providers.connect_gcloud(self.ui, cwd=cwd)
+            return
+        if choice.startswith("account:"):
+            account = choice.split(":", 1)[1]
+            choice = self.ui.menu("Google Cloud · " + account, self.gcloud_actions() + [("back", "Volver")])
+        else:
+            account, = accounts
+        if choice == "project":
+            project = self.ui.entry("ID del proyecto de Google Cloud")
+            if project:
+                error = self.providers.gcloud_project(account, project, cwd=cwd)
+                self.ui.show("Google Cloud CLI", [account, error or f"Acceso de lectura confirmado para {project}."])
+        elif choice == "repair":
+            self.providers.connect_gcloud(self.ui, account=account, cwd=cwd)
+        elif choice == "disconnect":
+            self.providers.disconnect_gcloud(self.ui, account, cwd=cwd)
+
     def native(self, name):
         github = name == "Git y GitHub"
         provider = self.providers.NATIVE["GitHub CLI" if github else name]
         native_name = "GitHub CLI" if github else name
         cloud = native_name in self.providers.CLOUD_VERIFY_SCOPE
         oci = name == "OCI CLI"
+        gcloud = name == "Google Cloud CLI"
         oci_saved = False
         last_verification = None
         while True:
@@ -770,7 +809,7 @@ class Administration:
                        ("repair", "Reconectar — Volver a autenticar la cuenta")]
             if name == "AWS CLI v2":
                 options = [("configure", "Conectar con SSO")]
-            elif oci:
+            elif oci or gcloud:
                 options = [("configure", "Conectar cuenta")]
             if (github and installed == "Instalado" and os.environ.get("LUCHTAR_CONSOLE") == "1"
                     and not shutil.which("gh", path="/usr/bin:/bin")):
@@ -795,11 +834,14 @@ class Administration:
                     except (OSError, ValueError):
                         options = []
                         info.append("Configuración AWS ilegible o insegura. Revisa los archivos nativos.")
+                elif gcloud:
+                    accounts = self.providers.gcloud_accounts(cwd=self.root)
+                    options = self.gcloud_options(accounts, info)
                 elif last_verification:
                     info.append(state_row("Última verificación", last_verification))
                 else:
                     info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
-                if not oci and name != "AWS CLI v2":
+                if not oci and not gcloud and name != "AWS CLI v2":
                     options += [("verify", "Verificar — Consultar estado y sesión"),
                                 ("disconnect", "Desconectar — Retirar sesión local")]
             options.append(("versions", "Consultar versiones — " + provider["tool"] + " · Instalar o actualizar"))
@@ -822,6 +864,8 @@ class Administration:
                         self.aws_action(choice, profiles, snapshots)
                     elif oci and installed == "Instalado":
                         oci_saved = self.oci_action(choice, profile, profiles, snapshots, provider, cwd)
+                    elif gcloud and installed == "Instalado":
+                        self.gcloud_action(choice, accounts, cwd)
                     elif choice in ("configure", "repair"):
                         configured = self.providers.native_setup(native_name, provider, self.ui, root=cwd,
                                                                  edit=choice == "repair")

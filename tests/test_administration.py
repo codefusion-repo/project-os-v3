@@ -2501,6 +2501,8 @@ class IntegrationDiscovery(unittest.TestCase):
         self.assertFalse(empty["integrations"]["ADB"]["tools"]["adb"])
         aws = empty["integrations"]["AWS CLI v2"]["authentication"][0]
         self.assertEqual(aws["verify_profile"], "luchtar aws --profile NOMBRE --verify")
+        gcloud = empty["integrations"]["Google Cloud CLI"]["authentication"][0]
+        self.assertEqual(gcloud["verify_project"], "luchtar gcloud --account CORREO --project ID --verify")
         self.assertEqual(empty["toolchains"]["node"]["authentication"], "not_applicable")
         absent = empty["integrations"]["Infisical"]["authentication"]
         self.assertEqual([method["state"] for method in absent], ["not_configured", "not_configured"])
@@ -2720,7 +2722,8 @@ class IntegrationDiscovery(unittest.TestCase):
             self.assertEqual(probe.call_args.args[0][-3:], ["-m", "project_os_bridge.drive_setup", "verify"])
             self.assertNotIn("private-account", out.getvalue())
         for token, state in (("", "unconfirmed"), ("private-token", "token_available")):
-            with (patch.object(setup, "probe", side_effect=[(0, "private@example.invalid"), (0, '{"auth":{}}'), (0, token)]),
+            one = json.dumps([{"account": "private@example.invalid"}])
+            with (patch.object(setup, "probe", side_effect=[(0, one), (0, '{"auth":{}}'), (0, token)]),
                   contextlib.redirect_stdout(io.StringIO()) as out):
                 self.assertEqual(setup.integration_verify(ROOT, "Google Cloud CLI"), int(not token))
                 self.assertEqual(json.loads(out.getvalue())["state"], state)

@@ -1673,35 +1673,164 @@ else:
     def test_gcloud_targets_active_account_and_discards_token_output(self):
         account = "fixture@example.invalid"
         provider = setup.NATIVE["Google Cloud CLI"]
-        run = Mock(side_effect=[(0, account), (0, "{}"), (0, "synthetic-token")])
+        accounts = json.dumps([{"account": account, "status": "ACTIVE"}, {"account": "other@example.invalid"}])
+        run = Mock(side_effect=[(0, accounts), (0, "{}"), (0, "synthetic-token")])
         self.assertTrue(setup.native_verify("Google Cloud CLI", provider, self.ui, root=ROOT, run=run))
         self.assertEqual(run.call_args.args[0], ["gcloud", "auth", "print-access-token", "--account", account])
         self.assertNotIn("synthetic-token", str(self.ui.show.call_args))
         self.assertIn("sin evaluar", str(self.ui.show.call_args))
-        run = Mock(side_effect=[(0, account), (0, "{}"), (0, " \n")])
+        run = Mock(side_effect=[(0, accounts), (0, "{}"), (0, " \n")])
         self.assertFalse(setup.native_verify("Google Cloud CLI", provider, self.ui, root=ROOT, run=run))
         self.assertIn("respuesta sin token", str(self.ui.show.call_args))
-        run = Mock(side_effect=[(0, account), (0, '{"auth":{"credential_file_override":"fixture"}}')])
+        run = Mock(side_effect=[(0, accounts), (0, '{"auth":{"credential_file_override":"fixture"}}')])
         self.assertFalse(setup.native_verify("Google Cloud CLI", provider, self.ui, root=ROOT, run=run))
         self.assertEqual(run.call_count, 2)
 
-    def test_gcloud_revoke_confirms_absence_from_the_full_native_list(self):
-        name, account = "Google Cloud CLI", "fixture@example.invalid"
+    def test_gcloud_login_and_cancel_preserve_existing_selection_and_adc(self):
+        account, other = "first@example.invalid", "second@example.invalid"
+        original = (0, json.dumps([{"account": account, "status": "ACTIVE"}]))
+        both = (0, json.dumps([{"account": account, "status": "ACTIVE"}, {"account": other}]))
+        adc = self.home / ".config/gcloud/application_default_credentials.json"
+        adc.parent.mkdir(parents=True)
+        adc.write_text("synthetic ADC")
+        self.ui.entry.return_value = other
+        launch = Mock(return_value=0)
+        run = Mock(side_effect=[original, (0, "{}"), both])
+        self.assertTrue(setup.connect_gcloud(self.ui, run=run, launch=launch))
+        args = ["gcloud", "auth", "login", other, "--no-activate", "--no-launch-browser"]
+        launch.assert_called_once_with(args)
+        self.ui.confirm.return_value = False
+        self.assertIsNone(setup.connect_gcloud(self.ui, account=other, launch=launch,
+                                              run=Mock(side_effect=[both, (0, "{}")])))
+        launch.assert_called_once()
+        self.ui.confirm.return_value = True
+        launch.return_value = 1
+        self.assertFalse(setup.connect_gcloud(self.ui, account=other, launch=launch,
+                                              run=Mock(side_effect=[both, (0, "{}")])))
+        self.assertEqual(launch.call_args.args[0], args + ["--force"])
+        launch.return_value = 0
+        self.assertFalse(setup.connect_gcloud(self.ui, run=Mock(side_effect=[original, (0, "{}"), original]),
+                                               launch=launch))
+        self.assertEqual(adc.read_text(), "synthetic ADC")
+
+    def test_gcloud_tui_selects_only_when_needed_and_probes_chosen_project(self):
+        first, other = "first@example.invalid", "other@example.invalid"
+        admin = tui.Administration(selector, setup, ui=self.ui)
+        self.assertEqual(admin.gcloud_options({}, []), [("add", "Conectar cuenta")])
+        single = admin.gcloud_options({first: False}, [])
+        self.assertEqual(single[0][0], "project")
+        accounts = {first: True, other: False}
+        self.ui.menu.side_effect = ["account:" + other, "project", "back"]
+        self.ui.entry.return_value = "sample-test"
+        with (patch.object(setup, "native_detect", return_value="Instalado"),
+              patch.object(setup, "gcloud_accounts", return_value=accounts),
+              patch.object(setup, "gcloud_project", return_value=None) as check):
+            admin.native("Google Cloud CLI")
+        options = self.ui.menu.call_args_list[0].args[1]
+        self.assertEqual([key for key, _ in options[:2]], ["account:" + first, "account:" + other])
+        check.assert_called_once_with(other, "sample-test", cwd=admin.root)
+        self.assertIn("sample-test", str(self.ui.show.call_args))
+
+    def test_gcloud_selector_requires_managed_launcher_and_passes_the_exact_target(self):
+        args = ["--account", "one@example.invalid", "--project", "first-123", "--verify"]
+        with (patch.object(selector.project_local, "managed_revision", side_effect=[False, True]),
+              patch.object(selector, "load_tool", return_value=setup),
+              patch.object(setup, "activate_native_paths"), contextlib.redirect_stderr(io.StringIO()),
+              patch.object(setup, "gcloud_command", return_value=0) as command):
+            self.assertEqual(selector.main(["gcloud", *args]), 2)
+            command.assert_not_called()
+            self.assertEqual(selector.main(["gcloud", *args]), 0)
+            command.assert_called_once_with(args)
+
+    def test_gcloud_parallel_projects_use_explicit_accounts_and_no_overrides(self):
+        a, b = "one@example.invalid", "two@example.invalid"
+        identities = json.dumps([{"account": a, "status": "ACTIVE"}, {"account": b}])
+        barrier = threading.Barrier(2, timeout=5)
+        seen = []
+
+        def native(args, *, env, **kwargs):
+            self.assertNotIn("GOOGLE_APPLICATION_CREDENTIALS", env)
+            self.assertNotIn("CLOUDSDK_CORE_ACCOUNT", env)
+            self.assertNotIn("CLOUDSDK_CORE_PROJECT", env)
+            self.assertNotIn("CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT", env)
+            self.assertEqual(env["CLOUDSDK_CONFIG"], str(self.home / ".config/gcloud"))
+            if args[:3] == ["gcloud", "auth", "list"]:
+                return result(identities)
+            if args[:3] == ["gcloud", "config", "list"]:
+                return result('{"core":{"project":"unrelated"}}')
+            self.assertEqual(args[:3], ["gcloud", "projects", "describe"])
+            self.assertEqual(args[4:], ["--account", args[5], "--project", args[3],
+                                        "--format=value(projectId)", "--quiet"])
+            seen.append((args[5], args[3]))
+            barrier.wait()
+            return result(args[3] + "\n")
+
+        def check(pair):
+            return setup.gcloud_command(["--account", pair[0], "--project", pair[1], "--verify"])
+
+        ambient = dict.fromkeys(("GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CORE_ACCOUNT",
+                                 "CLOUDSDK_CORE_PROJECT", "CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT"), "override")
+        with (patch.dict(os.environ, ambient), patch.object(subprocess, "run", side_effect=native),
+              contextlib.redirect_stdout(io.StringIO()) as out, ThreadPoolExecutor(max_workers=2) as pool):
+            for second in (a, b):
+                targets = [(a, "first-123"), (second, "other-123")]
+                seen.clear()
+                self.assertEqual(list(pool.map(check, targets)), [0, 0])
+                self.assertCountEqual(seen, targets)
+        self.assertEqual(out.getvalue().splitlines(), ["GCLOUD_PROJECT_VERIFIED"] * 4)
+
+    def test_gcloud_job_rejects_missing_account_override_wrong_target_and_sanitizes_errors(self):
+        account = "fixture@example.invalid"
+        args = ["--account", account, "--project", "test-project", "--verify"]
+        present = result(json.dumps([{"account": account}]))
+        with (patch.object(subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()) as out,
+              contextlib.redirect_stderr(io.StringIO()) as err):
+            for invalid in ([], args[:-1], args + ["--quiet"], ["--account", "--all", *args[2:]],
+                            [*args[:3], "Wrong project", "--verify"]):
+                self.assertNotEqual(setup.gcloud_command(invalid), 0)
+            run.assert_not_called()
+            self.assertIn("ID de proyecto inválido", err.getvalue())
+            run.return_value = result('[{"account":"another@example.invalid","status":"ACTIVE"}]')
+            self.assertEqual(setup.gcloud_command(args), 1)
+            run.assert_called_once()
+            self.assertIn("Cuenta ausente", err.getvalue())
+            for config in ('{"auth":{"impersonate_service_account":"sensitive"}}',
+                           '{"auth":{"access_token_file":"sensitive"}}', "null"):
+                run.side_effect = [present, result(config)]
+                self.assertEqual(setup.gcloud_command(args), 1)
+            for response, expected in ((result("sensitive"), "no confirmó"),
+                                       (subprocess.CompletedProcess([], 1, "", "Reauthentication is needed sensitive"),
+                                        "sesión de Google Cloud vencida"),
+                                       (subprocess.CompletedProcess([], 1, "", "PERMISSION_DENIED: sensitive"),
+                                        "acceso denegado")):
+                run.side_effect = [present, result("{}"), response]
+                self.assertEqual(setup.gcloud_command(args), 1)
+                self.assertIn(expected, err.getvalue())
+            self.assertNotIn("sensitive", err.getvalue())
+            self.assertNotIn(account, err.getvalue())
+            self.assertEqual(out.getvalue(), "")
+
+    def test_gcloud_revoke_requires_explicit_current_selection_and_confirmation(self):
+        account = "fixture@example.invalid"
         other = {"account": "other@example.invalid", "status": "ACTIVE"}
-        for code, output, removed, detail in (
-                (0, "[]", True, "ya no figura"),
-                (0, json.dumps([other]), True, "Otra cuenta figura como activa"),
-                (0, json.dumps([other, {"account": account}]), False, "sigue almacenada"),
-                (1, "", False, "Consulta de cuentas almacenadas"),
-                (0, "", False, "respuesta no reconocida")):
-            with self.subTest(code=code, detail=detail):
-                run = Mock(side_effect=[(0, account), (code, output)])
-                launch = Mock(return_value=0)
-                self.assertEqual(setup.native_disconnect(name, setup.NATIVE[name], self.ui,
-                                                        root=ROOT, run=run, launch=launch), removed)
+        both = (0, json.dumps([other, {"account": account}]))
+        launch = Mock(return_value=0)
+        self.assertFalse(setup.native_disconnect("Google Cloud CLI", {}, self.ui, root=ROOT, launch=launch))
+        self.ui.confirm.return_value = False
+        self.assertFalse(setup.disconnect_gcloud(self.ui, account, run=Mock(side_effect=[both, (0, "{}")]),
+                                                launch=launch))
+        self.assertIn("Jobs", str(self.ui.confirm.call_args))
+        self.ui.confirm.return_value = True
+        self.assertFalse(setup.disconnect_gcloud(self.ui, account, run=Mock(side_effect=[both, (0, "{}"), (0, "[]")]),
+                                                 launch=launch))
+        launch.assert_not_called()
+        for after, removed in (((0, json.dumps([other])), True), (both, False), ((1, ""), False), ((0, ""), False)):
+            with self.subTest(removed=removed):
+                launch.reset_mock()
+                run = Mock(side_effect=[both, (0, "{}"), both, after])
+                self.assertEqual(setup.disconnect_gcloud(self.ui, account, run=run, launch=launch), removed)
                 launch.assert_called_once_with(["gcloud", "auth", "revoke", account])
-                self.assertEqual(run.call_args.args[0], ["gcloud", "auth", "list", "--format=json(account,status)"])
-                self.assertIn(detail, str(self.ui.show.call_args))
+                self.assertEqual(run.call_args.args[0], list(setup.GCLOUD_ACCOUNTS))
 
     def test_oci_tui_reuses_native_getpass_and_restores_terminal_while_cli_stays_detached(self):
         directory = self.home / ".oci"

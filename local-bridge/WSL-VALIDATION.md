@@ -150,7 +150,14 @@ Instala en espacio de usuario. Para AWS v2, **Conectar con SSO** ofrece preparar
 
 - **AWS CLI v2**. Comprueba el [recorrido con perfiles SSO y dos Jobs](#aws-cli-v2-y-jobs).
 - **OCI CLI**. Comprueba el [alta y los Jobs por perfil](#oci-cli-y-jobs).
-- **[Google Cloud](https://docs.cloud.google.com/sdk/gcloud/reference/auth/login)**. Usa el navegador o `gcloud auth login --force --no-launch-browser`. La verificación solo acredita token disponible para la cuenta activa, incluso de caché. Comprueba `gcloud projects describe ID --account CUENTA` con `resourcemanager.projects.get`. Desconectar revoca la cuenta elegida y verifica su ausencia en la lista local. Si falla la consulta, la retirada queda sin confirmar. Gestiona ADC por separado.
+- **Google Cloud CLI**. Comprueba [cuentas, selección de proyecto y Jobs](#google-cloud-cli-y-jobs).
+
+### Google Cloud CLI y Jobs
+
+1. Con cuentas de prueba autorizadas, comprueba el [flujo por cuenta y proyecto](../docs/PRODUCT.md#google-cloud-cli-por-cuenta-y-proyecto). Con una cuenta deben aparecer sus acciones. Agrega otra y cancela una reconexión. Verifica que la cuenta y el proyecto activos siguen iguales y que ADC permanece intacto. Evita registrar correos, IDs, enlaces, códigos y tokens.
+2. En la TUI elige la segunda cuenta y usa **Verificar proyecto**. Distingue éxito, formato de ID inválido, sesión vencida y acceso denegado con respuestas simuladas. Una cuenta ausente, una credencial sobrescrita o un ID devuelto diferente deben bloquear la verificación.
+3. Ejecuta dos Jobs en directorios independientes con `luchtar gcloud --account "$CUENTA" --project "$PROYECTO" --verify`. Usa primero dos cuentas y dos proyectos. Repite con una cuenta y dos proyectos. Comprueba el solapamiento durante las consultas, salida 0 y `GCLOUD_PROJECT_VERIFIED` para cada destino permitido. Una cuenta ausente debe fallar sin alterar la otra operación.
+4. Con un doble de gcloud, cancela la revocación y luego simula una retirada confirmada. Revisa que solo se indique el correo elegido, que aparezca el aviso sobre otros Jobs y que un error de listado deje la retirada sin confirmar.
 
 ### OCI CLI y Jobs
 
