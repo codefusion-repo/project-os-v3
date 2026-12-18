@@ -660,17 +660,39 @@ class Administration:
             self.providers.configure_aws(self.ui, None, cwd=self.root, profile=profile,
                                          reconnect=choice == "repair", snapshots=snapshots)
 
-    def oci_options(self, profile, info):
+    def oci_options(self, info):
         path = Path.home() / ".oci/config"
         snapshots = {path: self.providers.private_provider_bytes(path)}
         config = self.providers.parse_native_ini(snapshots[path])
-        profiles = {p for p in config.sections() if self.providers.oci_profile_name(p)}
         pending = self.providers.oci_registrations(path.parent)
-        profiles.update(pending)
-        if profile not in profiles:
-            profile = "DEFAULT" if not profiles or "DEFAULT" in profiles else min(profiles)
-        region = config[profile].get("region", "") if profile in config else ""
-        label = profile + (" · " + region if re.fullmatch("[a-z0-9-]{1,50}", region) else "")
+        profiles = {}
+        options = []
+        for name in sorted({p for p in config.sections() if self.providers.oci_profile_name(p)} | pending.keys()):
+            region = config[name].get("region", "") if name in config else ""
+            label = name + (" · " + region if re.fullmatch(r"[a-z0-9-]{1,50}", region) else "")
+            if name in pending:
+                label += " · Registro pendiente"
+            actions = ([("verify", "Verificar conexión"), ("repair", "Cambiar cuenta o clave"),
+                        ("disconnect", "Desconectar localmente")] if name in config else
+                       [("configure", "Conectar cuenta")])
+            if name in pending:
+                actions.append(("discard", "Descartar registro pendiente"))
+            profiles[name] = label, actions
+        profile = None
+        if len(profiles) > 1:
+            options.extend(("profile:" + p, label) for p, (label, _) in profiles.items())
+        else:
+            profile = next(iter(profiles), "DEFAULT")
+            label, actions = profiles.get(profile, (profile, [("configure", "Conectar cuenta")]))
+            self.oci_status(profile, label, info)
+            options.extend(actions)
+        if profiles:
+            options.append(("add", "Agregar perfil con nombre"))
+            if "DEFAULT" not in profiles:
+                options.append(("default", "Conectar DEFAULT"))
+        return options, profile, profiles, snapshots
+
+    def oci_status(self, profile, label, info):
         info.append(state_row("Perfil OCI", label))
         self.ui.progress(f"Comprobando {profile} sin solicitar la frase…")
         evidence = []
@@ -681,19 +703,33 @@ class Administration:
             pass
         state = evidence[-1] if evidence else "unconfirmed"
         info.append(state_row("Conexión", cloud_verification_label("OCI CLI", state)))
-        if profile in config:
-            repair = "Cambiar cuenta o clave" + (" · Retomar registro" if profile in pending else "")
-            options = [("verify", "Verificar conexión"), ("repair", repair),
-                       ("disconnect", "Desconectar localmente")]
+
+    def oci_action(self, choice, profile, profiles, snapshots, provider, cwd):
+        if choice.startswith("profile:"):
+            profile = choice.split(":", 1)[1]
+            label, actions = profiles[profile]
+            info = []
+            self.oci_status(profile, label, info)
+            choice = self.ui.menu("OCI · " + profile, actions + [("back", "Volver")], descriptions=info)
+            if choice in (None, "back"):
+                return
+        if choice == "verify":
+            self.providers.native_verify("OCI CLI", provider, self.ui, root=cwd, interactive=True, profile=profile)
+        elif choice == "disconnect":
+            self.providers.disconnect_oci(self.ui, profile, snapshots)
+        elif choice == "discard":
+            self.providers.discard_oci(self.ui, profile, snapshots)
+        elif choice == "add":
+            target = self.ui.entry("Perfil OCI nuevo (letras, números, punto, guion o guion bajo)")
+            if not target:
+                return
+            if not self.providers.oci_profile_name(target) or target == "DEFAULT" or target in profiles:
+                self.ui.show("OCI CLI", ["Usa un nombre libre de hasta 64 caracteres que empiece por letra o número."])
+                return
+            self.add_oci(provider, target, snapshots, cwd)
         else:
-            options = [("configure", "Conectar cuenta")]
-        if len(profiles) > 1:
-            options.append(("select", "Elegir perfil"))
-        if profiles:
-            options.append(("add", "Agregar perfil con nombre"))
-        if "DEFAULT" not in profiles and profiles:
-            options.append(("default", "Conectar DEFAULT"))
-        return options, profile, profiles, snapshots
+            self.providers.configure_oci(provider, self.ui, None, edit=choice == "repair", cwd=cwd,
+                                         profile="DEFAULT" if choice == "default" else profile, snapshots=snapshots)
 
     def add_oci(self, provider, target, snapshots, cwd):
         config = self.providers.parse_native_ini(snapshots[Path.home() / ".oci/config"])
@@ -722,7 +758,6 @@ class Administration:
         native_name = "GitHub CLI" if github else name
         cloud = native_name in self.providers.CLOUD_VERIFY_SCOPE
         oci = name == "OCI CLI"
-        profile = "DEFAULT"
         last_verification = None
         while True:
             installed = self.providers.native_detect(provider)
@@ -743,12 +778,10 @@ class Administration:
             if installed == "Instalado" or name == "Cloudflare":
                 if oci:
                     try:
-                        options, profile, profiles, snapshots = self.oci_options(profile, info)
+                        options, profile, profiles, snapshots = self.oci_options(info)
                     except (OSError, ValueError):
                         options = []
                         info.append("Configuración OCI ilegible o insegura. Revisa los archivos nativos.")
-                    if last_verification:
-                        info.append(last_verification)
                 elif name == "AWS CLI v2":
                     try:
                         snapshots = self.providers.aws_files(Path.home() / ".aws")
@@ -782,35 +815,7 @@ class Administration:
                     if name == "AWS CLI v2" and installed == "Instalado" and choice != "configure":
                         self.aws_action(choice, profiles, snapshots)
                     elif oci and installed == "Instalado":
-                        if choice == "select":
-                            choices = [("profile:" + p, p) for p in sorted(profiles)]
-                            selected = self.ui.menu("OCI · Elegir perfil", choices + [("back", "Volver")])
-                            if selected and selected.startswith("profile:"):
-                                profile = selected.split(":", 1)[1]
-                        elif choice == "verify":
-                            self.providers.native_verify(name, provider, self.ui, root=cwd, interactive=True,
-                                                         profile=profile)
-                        elif choice == "disconnect":
-                            self.providers.disconnect_oci(self.ui, profile, snapshots)
-                        else:
-                            target = "DEFAULT" if choice == "default" else profile
-                            if choice == "add":
-                                target = self.ui.entry("Perfil OCI nuevo (letras, números, punto, guion o guion bajo)")
-                                if not target:
-                                    continue
-                                if (not self.providers.oci_profile_name(target) or target == "DEFAULT"
-                                        or target in profiles):
-                                    self.ui.show(name, ["Usa un nombre libre de hasta 64 caracteres que empiece por letra o número.",
-                                                        "Para retomar un registro, usa su perfil."])
-                                    continue
-                                ok = self.add_oci(provider, target, snapshots, cwd)
-                            else:
-                                ok = self.providers.configure_oci(provider, self.ui, None, edit=choice == "repair",
-                                                                  cwd=cwd, profile=target, snapshots=snapshots)
-                            if ok is not None:
-                                profile = target
-                                if not ok:
-                                    last_verification = f"Alta de {target} sin confirmar. Se conserva el acceso anterior."
+                        self.oci_action(choice, profile, profiles, snapshots, provider, cwd)
                     elif choice in ("configure", "repair"):
                         configured = self.providers.native_setup(native_name, provider, self.ui, root=cwd,
                                                                  edit=choice == "repair")
