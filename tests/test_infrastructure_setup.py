@@ -448,6 +448,66 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
                 self.assertEqual(config.read_bytes(), original)
                 self.assertEqual(list(config.parent.iterdir()), [config])
 
+    def test_aws_root_reconnect_consent_precedes_shared_cache_refresh(self):
+        self.ui.menu.return_value = "login"
+        path = self.home / ".aws/config"
+        path.parent.mkdir(mode=0o700)
+        path.touch(mode=0o600)
+        root = "arn:aws:iam::000000000000:root"
+        session = f"[default]\nlogin_session = {root}\nregion = sample\n"
+        other = "[profile other]\nregion = original\n"
+        path.write_text(session + other)
+        cached = {root}
+
+        def native(args, *, env=None):
+            if args == ["aws", "logout", "--profile", "default"]:
+                cached.remove(root)
+            else:
+                self.assertEqual(args, ["aws", "login", "--profile", "default"])
+                self.assertNotEqual(Path(env["AWS_CONFIG_FILE"]), path)
+                cached.add(root)
+            return 0
+
+        launch = Mock(side_effect=native)
+        self.assertTrue(setup.disconnect_aws(self.ui, launch, ROOT))
+        self.assertFalse(cached)
+        launch.reset_mock()
+        with (patch.object(setup, "binary_version", return_value="2.44.3"),
+              patch.object(setup, "verify_aws_candidate", return_value=root) as sts):
+            self.ui.confirm.side_effect = [True, False]
+            self.assertFalse(setup.configure_aws(self.ui, launch))
+            self.assertIn("root", self.ui.confirm.call_args.args[0])
+            self.assertFalse(cached)
+            self.assertEqual(launch.call_count, 0)
+            sts.assert_not_called()
+            self.assertEqual(path.read_text(), session + other)
+
+            self.ui.confirm.side_effect = [True, True]
+            self.assertTrue(setup.configure_aws(self.ui, launch))
+            launch.assert_called_once()
+            sts.assert_called_once()
+            self.assertEqual(cached, {root})
+            self.assertEqual(path.read_text(), session + other)
+
+    def test_aws_root_in_another_profile_or_concurrent_edit_prevents_unapproved_login(self):
+        self.ui.menu.return_value = "login"
+        path = self.home / ".aws/config"
+        path.parent.mkdir(mode=0o700)
+        path.touch(mode=0o600)
+        named = "[profile other]\nlogin_session = arn:aws:iam::000000000000:root\n"
+        path.write_text(named)
+        launch = Mock()
+        with patch.object(setup, "binary_version", return_value="2.44.3"):
+            self.ui.confirm.side_effect = [True, False]
+            self.assertFalse(setup.configure_aws(self.ui, launch))
+            self.assertEqual(launch.call_count, 0)
+            self.assertEqual(path.read_text(), named)
+            path.write_text("")
+            self.ui.confirm.side_effect = lambda *_: bool(path.write_text(named))
+            self.assertFalse(setup.configure_aws(self.ui, launch))
+            self.assertEqual(launch.call_count, 0)
+            self.assertEqual(path.read_text(), named)
+
     def test_aws_console_version_mixed_sources_and_scoped_logout(self):
         self.ui.menu.return_value = "login"
         launch = Mock(return_value=0)

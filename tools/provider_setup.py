@@ -1773,9 +1773,21 @@ def configure_aws_browser(ui, launch, cwd, method, source, snapshots, path, orig
     if not ui.confirm("Conectar · " + stage, guidance + [
             "AWS guarda la sesión en su caché local. Se comprobará la identidad de default con STS."]):
         return None
+    # aws login refreshes a shared cache before writing the candidate. Logout
+    # leaves login_session in place, so an existing root binding needs consent now.
+    approved_root = None
+    if not sso and any(original[section].get("login_session", "").endswith(":root")
+                       for section in original.sections()):
+        if not ui.confirm("¿Permitir reactivar root?", [
+                "Hay perfiles vinculados a root. Si eliges esa identidad, AWS puede reactivarlos al iniciar sesión.",
+                "Esto incluye default si ya usa ese vínculo. Los procesos locales podrían obtener acceso completo.",
+                "Cancelar ahora evita iniciar sesión. Prefiere una identidad con permisos limitados."]):
+            return False
+        approved_root = original.get("default", "login_session", fallback=None)
+    if not aws_unchanged(snapshots, ui):
+        return False
     if sso and source == "sso":
-        return (aws_unchanged(snapshots, ui) and
-                cloud_launch(["aws", "sso", "login", "--profile", "default"], ui, name, "Inicio de sesión SSO",
+        return (cloud_launch(["aws", "sso", "login", "--profile", "default"], ui, name, "Inicio de sesión SSO",
                              action, cwd=cwd, launch=launch) and aws_unchanged(snapshots, ui) and
                 native_verify(name, NATIVE[name], ui, root=cwd))
     command.extend(["--profile", "default"])
@@ -1807,7 +1819,7 @@ def configure_aws_browser(ui, launch, cwd, method, source, snapshots, path, orig
         identity = verify_aws_candidate(ui, candidate, credentials)
         if not identity:
             return False
-        if identity.endswith(":root") and not ui.confirm("¿Usar root como default?", [
+        if identity.endswith(":root") and identity != approved_root and not ui.confirm("¿Usar root como default?", [
                 "Este perfil daría a los procesos locales acceso completo a la cuenta.",
                 "Usa una identidad con permisos limitados. Cancelar conserva el archivo original.",
                 "La CLI ya pudo guardar una sesión temporal en su caché."]):
