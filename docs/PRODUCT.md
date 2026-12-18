@@ -10,7 +10,7 @@
 | Ubuntu | El usuario operativo conserva herramientas, sesiones y proyectos en Linux. La TUI administra una distribución por ruta gestionada. La lista de proyectos es una preferencia privada. |
 | ChatGPT | GitHub Connector opera sobre GitHub con permisos propios. [Local Bridge](../local-bridge/README.md) ejecuta Jobs en Ubuntu. Codex es una CLI opcional que comparte el mismo terminal y usuario. |
 
-En el WSL dedicado usa una cuenta operativa por proveedor y selecciona el destino por su identificador nativo. Las credenciales de servicio permanecen separadas de las sesiones del operador.
+En el WSL dedicado usa una cuenta operativa por proveedor y selecciona el destino por su identificador nativo. AWS admite varios perfiles de IAM Identity Center. Las credenciales de servicio permanecen separadas de las sesiones del operador.
 
 El instalador interno `install.sh` acredita la procedencia del verificador del clon antes de ejecutarlo. Windows resuelve main una vez durante el registro, obtiene las fuentes oficiales por SHA y vincula esa revisión al digest administrativo y al launcher en el registro existente. El alta WSL comprueba que main aún coincide con el registro antes de preparar Ubuntu, consulta una vez el resultado del workflow de push exacto y vincula SHA e ID de CI en el staging temporal protegido durante la misma invocación, incluido su reinicio. La instalación UI usa esa acreditación (o consulta CI para su revisión seleccionada en una operación autónoma), valida bytes, permisos y dependencias con hashes locales, construye y verifica el venv real cuando es necesario (sin crear uno descartable en la preparación), y comprueba main por Git antes de publicar. El pipeline y las protecciones del repositorio garantizan los checks obligatorios; el instalador UI no audita las reglas ni exige el receipt de Bridge. El alta limpia de Windows consume tres consultas REST identificadas (main al registrar, main antes de preparar y CI), más descargas Raw y transporte Git. Las renovaciones y recuperaciones pueden requerir otras consultas. El alta de Bridge recibe solo el SHA consentido; el instalador acredita una vez el workflow de push exacto y su receipt de wheel, coteja el digest construido y conserva la guarda Git. El mantenimiento conserva SHA, CI y digest autorizados y los revalida al ejecutar con la sesión GitHub nativa. Las protecciones de main y los jobs obligatorios se administran en GitHub, no se auditan de nuevo en el consumidor.
 
@@ -35,6 +35,23 @@ luchtar infisical --machine run --projectId ID --env ENTORNO --path RUTA -- PROG
 `machine` comprueba Universal Auth con un token efímero, `user` consulta la sesión humana. El alta y la verificación usan HTTPS directo con la CA del sistema y sin redirecciones. `--machine run` resuelve la CLI y su intérprete en rutas nativas verificadas. Solo la CLI de exportación recibe el token. El JSON pasa por una tubería privada acotada. Claves ocultas, duplicadas o reservadas, credenciales inválidas y errores de exportación impiden ejecutar el programa.
 
 Autoriza el programa y sus descendientes para los secretos seleccionados. Reciben un HOME temporal y el PATH del programa, sin variables reservadas de arranque. Protege también sus salidas. Para `luchtar cloudflare` y `luchtar netlify` consulta [despliegue web](../local-bridge/WEB-DEPLOYMENT.md).
+
+### AWS CLI v2 por perfil
+
+En **Integraciones → AWS CLI v2**, conserva `default` sin migración. **Agregar perfil SSO con nombre** abre el mismo [asistente de IAM Identity Center](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sso.html) por código de dispositivo. Elige un nombre libre de hasta 64 caracteres ASCII, con letra o número inicial y luego letras, números, puntos, guiones o guiones bajos. Se gestionan las secciones nativas `[default]` y `[profile NOMBRE]`. La sesión identifica el portal y su región. Varios perfiles de la misma identidad pueden compartirla y elegir cuentas, roles o regiones de trabajo distintos. Para otra identidad usa otra sesión y una ventana privada.
+
+Con un perfil ves directamente sus acciones. Con varios, elige por nombre, cuenta, rol y región. **Renovar sesión SSO** mantiene la asignación. **Cambiar cuenta SSO de default** sustituye esa asignación tras verificarla. **Desvincular perfil SSO localmente** retira solo los campos SSO y conserva el nombre, los demás ajustes y la caché. Para volver a vincularlo, usa **Agregar perfil SSO con nombre** y confirma el mismo nombre. Solo se admite reutilizar una sección vacía o con región y formato de salida, sin credenciales ni dependencias. Evita el [cierre global](https://docs.aws.amazon.com/cli/latest/reference/sso/logout.html). La CLI puede actualizar una sesión compartida incluso al cancelar.
+
+`luchtar integrations --verify 'AWS CLI v2'` conserva la comprobación de `default`. Para un Job usa el perfil explícito en **cada operación**. Estas dos lecturas corresponden a Jobs autorizados con regiones de trabajo configuradas por perfil.
+
+```sh
+luchtar aws --profile default ec2 describe-instances --cli-input-json '{"MaxResults":5}'
+luchtar aws --profile qa ec2 describe-instances --cli-input-json '{"MaxResults":5}'
+```
+
+`luchtar aws --profile NOMBRE --verify` comprueba solo la identidad. La forma `luchtar aws --profile NOMBRE SERVICIO OPERACIÓN` admite como única opción adicional `--cli-input-json` con un objeto literal. Usa operaciones de API nativas, argumentos sin secretos y protege la salida del recurso. El proceso recibe una copia temporal de la asignación SSO y su región, sin credenciales alternativas ni variables AWS heredadas. STS debe confirmar la cuenta y el rol de ese perfil en la misma invocación. Si falta, cambia durante la comprobación o falla la identidad, la operación se bloquea. El comando devuelve el código de la operación cuando llega a ejecutarla. La protección se limita a esta vía explícita. La terminal y los demás Jobs conservan su entorno.
+
+Si la sesión venció, renuévala. Si falta una cuenta o un rol, comprueba la asignación en el portal. Si STS confirma la identidad pero el servicio deniega el acceso, revisa permisos, recurso y región. Consulta la [prueba aislada de TUI y Jobs](../local-bridge/WSL-VALIDATION.md#aws-cli-v2-y-jobs).
 
 ## Selector opcional de Project OS
 

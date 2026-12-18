@@ -1,5 +1,8 @@
 """Fixture-only coverage of optional infrastructure installation and native setup."""
+from concurrent.futures import ThreadPoolExecutor
 import configparser
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -358,7 +361,7 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
             self.assertTrue(disconnect())
             launch.assert_not_called()
             self.assertEqual(config.read_text(), base + (session if reference in sso else ""))
-            self.assertEqual(setup.aws_default()[0], "none")
+            self.assertEqual(setup.aws_profiles(setup.aws_files(self.home / ".aws"))[0], "none")
 
     def test_aws_previous_login_cannot_verify_reconnect_or_restore_root(self):
         name = "AWS CLI v2"
@@ -373,7 +376,7 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         self.ui.menu.side_effect = ["back"]
         with patch.object(setup, "native_detect", return_value="Instalado"):
             tui.Administration(selector, setup, ui=self.ui).native(name)
-        self.assertEqual([i for i, _ in self.ui.menu.call_args.args[1]], ["disconnect", "versions", "back"])
+        self.assertEqual([i for i, _ in self.ui.menu.call_args.args[1]], ["legacy", "add", "versions", "back"])
         for edit in (False, True):
             with patch.object(setup, "prepare_native_tool", return_value=True):
                 self.assertFalse(setup.native_setup(name, setup.NATIVE[name], self.ui, root=ROOT, run=run,
@@ -388,12 +391,15 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         self.assertTrue(setup.disconnect_aws(self.ui, launch, ROOT))
         launch.assert_called_once_with(["aws", "logout", "--profile", "default"])
         self.assertEqual(cfg.read_bytes(), original + other)
-        self.assertEqual(setup.aws_default()[0], "none")
+        self.assertEqual(setup.aws_profiles(setup.aws_files(self.home / ".aws"))[0], "none")
         self.ui.menu.side_effect = ["back"]
         with patch.object(setup, "native_detect", return_value="Instalado"):
             tui.Administration(selector, setup, ui=self.ui).native(name)
-        self.assertEqual([i for i, _ in self.ui.menu.call_args.args[1]], ["configure", "versions", "back"])
-        self.assertIn("SSO", self.ui.menu.call_args.args[1][0][1])
+        # The unrelated named section still exists. Only SSO setup is available after logout.
+        options = dict(self.ui.menu.call_args.args[1])
+        self.assertEqual(list(options), ["configure", "add", "versions", "back"])
+        self.assertIn("SSO", options["configure"])
+        self.assertIn("SSO", options["add"])
 
     def test_aws_shared_login_failed_logout_and_concurrent_changes_are_safe(self):
         cfg = self.home / ".aws/config"
@@ -431,13 +437,13 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         with patch.object(setup, "native_detect", return_value="Instalado"):
             tui.Administration(selector, setup, ui=self.ui).native("AWS CLI v2")
         self.assertEqual([i for i, _ in self.ui.menu.call_args.args[1]],
-                         ["verify", "repair", "configure", "disconnect", "versions", "back"])
+                         ["verify", "repair", "switch", "disconnect", "add", "versions", "back"])
         launch = Mock(return_value=0)
         arn = "arn:aws:sts::000000000000:assumed-role/AWSReservedSSO_Example_abcdef/user"
         opts = ["--profile", "default", "--use-device-code", "--no-browser"]
-        run = Mock(return_value=(0, json.dumps({"Arn": arn})))
+        run = Mock(return_value=(0, json.dumps({"Arn": arn, "Account": "000000000000"})))
         self.assertTrue(setup.configure_aws(self.ui, launch, reconnect=True, run=run, cwd=ROOT))
-        launch.assert_called_once_with(["aws", "sso", "login", *opts])
+        launch.assert_called_once_with(["aws", "sso", "login", *opts], env=setup.aws_environment("default"))
         self.assertEqual(cfg.read_text(), original)
 
         def wizard(args, *, env):
@@ -449,11 +455,11 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
 
         expected = arn.replace("000000000000", "111111111111")
         for identity in ("arn:aws:iam::111111111111:root", arn, expected.replace("Example", "Other"), None):
-            with patch.object(setup, "verify_aws_candidate", return_value=identity):
-                self.assertFalse(setup.configure_aws(self.ui, wizard))
-                self.assertEqual(cfg.read_text(), original)
-        with patch.object(setup, "verify_aws_candidate", return_value=expected):
-            self.assertTrue(setup.configure_aws(self.ui, wizard))
+            run.return_value = (0, json.dumps({"Account": "111111111111", "Arn": identity}))
+            self.assertFalse(setup.configure_aws(self.ui, wizard, run=run))
+            self.assertEqual(cfg.read_text(), original)
+        run.return_value = (0, json.dumps({"Account": "111111111111", "Arn": expected}))
+        self.assertTrue(setup.configure_aws(self.ui, wizard, run=run))
         self.assertIn("111111111111", cfg.read_text())
         self.ui.entry.assert_not_called()
 
@@ -485,7 +491,7 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
                           valid.replace("standard", "adaptive"), valid + "[profile new]\nregion = sample\n",
                           valid.replace("[profile other]\nregion = sample", "[profile other]\nregion = changed"),
                           valid.replace(role, role + "login_session = arn:aws:iam::000000000000:root\n")):
-            with patch.object(setup, "verify_aws_candidate") as verify:
+            with patch.object(setup, "aws_sts") as verify:
                 self.assertFalse(setup.configure_aws(self.ui, wizard))
                 verify.assert_not_called()
                 self.assertEqual(cfg.read_text(), original)
@@ -523,7 +529,7 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
                 "sso_start_url = https://fixture.invalid/start\nsso_region = sample-region\n")
             return 0
 
-        with patch.object(setup, "verify_aws_candidate") as verify:
+        with patch.object(setup, "aws_sts") as verify:
             self.assertFalse(setup.configure_aws(self.ui, wizard))
         verify.assert_not_called()
         self.assertIn("cuenta y rol", str(self.ui.show.call_args))
@@ -555,12 +561,12 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
             return 0
 
         def sts(args, *, env, **_):
-            self.assertEqual(args, list(setup.NATIVE["AWS CLI v2"]["verify"]))
+            self.assertEqual(args, ["aws", "sts", "get-caller-identity", "--profile", "default", "--output", "json"])
             self.assertEqual(Path(env["AWS_CONFIG_FILE"]).read_bytes(), originals[config] + session.encode())
             self.assertFalse(Path(env["AWS_SHARED_CREDENTIALS_FILE"]).exists())
             if interleaved:
                 interleaved.write_bytes(originals[interleaved] + b"# external edit\n")
-            return 0, '{"Arn":"arn:aws:sts::000000000000:assumed-role/AWSReservedSSO_Example_abc/user"}', None
+            return 0, '{"Account":"000000000000","Arn":"arn:aws:sts::000000000000:assumed-role/AWSReservedSSO_Example_abc/user"}', None
 
         for interleaved in (config, credentials, None):
             with patch.object(setup, "cloud_probe", side_effect=sts) as probe:
@@ -572,6 +578,207 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
                 interleaved.write_bytes(originals[interleaved])
         self.assertEqual(config.read_bytes(), originals[config] + session.encode())
         self.assertEqual(credentials.read_bytes(), originals[credentials])
+
+    def aws_pair(self):
+        cfg = self.home / ".aws/config"
+        cfg.parent.mkdir(mode=0o700)
+        cfg.touch(mode=0o600)
+        default = ("# keep\n[default]\nsso_session = org\nsso_account_id = 000000000000\n"
+                   "sso_role_name = Read\nregion = us-east-1\n"
+                   "[sso-session org]\nsso_start_url = https://example.invalid/start\nsso_region = us-west-2\n")
+        named = ("[profile qa]\nsso_session = org\nsso_account_id = 111111111111\n"
+                 "sso_role_name = Build\nregion = eu-west-1\n")
+        cfg.write_text(default + named)
+        return cfg, default, named
+
+    def test_aws_tui_add_select_verify_renew_and_unlink_shared_session(self):
+        cfg, default, named = self.aws_pair()
+        original = default.replace("\n", "\r\n").encode()
+        cfg.write_bytes(original)
+        self.ui.entry.side_effect = ["", "default", "qa"]
+        actions = ["add", "add", "add", "profile:qa", "back", "profile:qa", "verify", "profile:qa", "repair",
+                   "profile:qa", "disconnect", "back"]
+        self.ui.menu.side_effect = actions
+        commands = []
+
+        def native(args, *, env, **_):
+            self.assertEqual(env["AWS_PROFILE"], "qa")
+            self.assertEqual(args[args.index("--profile") + 1], "qa")
+            commands.append(args[1:3])
+            if args[1] == "sts":
+                return result('{"Account":"111111111111",'
+                              '"Arn":"arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_Build_abc/user"}')
+            self.assertEqual(args[-2:], ["--use-device-code", "--no-browser"])
+            if args[1] == "configure":
+                self.assertNotEqual(Path(env["AWS_CONFIG_FILE"]), cfg)
+                Path(env["AWS_CONFIG_FILE"]).write_text(default + named)
+            return result()
+
+        with (patch.object(setup, "native_detect", return_value="Instalado"),
+              patch.object(setup.subprocess, "run", side_effect=native)):
+            tui.Administration(selector, setup, ui=self.ui).native("AWS CLI v2")
+        self.assertEqual(commands, [["configure", "sso"], ["sts", "get-caller-identity"],
+                                    ["sts", "get-caller-identity"], ["sso", "login"], ["sts", "get-caller-identity"]])
+        self.assertIn("qa · 111111111111 · Build · eu-west-1", str(self.ui.menu.call_args_list[3]))
+        self.assertIn("local", str(self.ui.confirm.call_args))
+        self.assertEqual(cfg.read_bytes(), original + b"[profile qa]\nregion = eu-west-1\n")
+
+    def test_aws_relink_last_named_profile_requires_consent_and_no_other_access(self):
+        cfg, default, named = self.aws_pair()
+        portal = default[default.index("[sso-session org]"):]
+        cfg.write_text(portal + named)
+        self.assertTrue(setup.disconnect_aws(self.ui, None, ROOT, profile="qa"))
+        retained = cfg.read_bytes()
+        self.ui.menu.side_effect = ["back"]
+        with patch.object(setup, "native_detect", return_value="Instalado"):
+            tui.Administration(selector, setup, ui=self.ui).native("AWS CLI v2")
+        self.assertIn("add", dict(self.ui.menu.call_args.args[1]))
+
+        launch = Mock()
+        self.ui.confirm.return_value = False
+        self.assertIsNone(setup.configure_aws(self.ui, launch, profile="qa"))
+        launch.assert_not_called()
+        self.assertEqual(cfg.read_bytes(), retained)
+        self.ui.confirm.return_value = True
+        cfg.write_bytes(retained + b"credential_process = unused\n")
+        self.assertFalse(setup.configure_aws(self.ui, launch, profile="qa"))
+        launch.assert_not_called()
+        cfg.write_bytes(retained)
+
+        def wizard(args, *, env):
+            Path(env["AWS_CONFIG_FILE"]).write_text(portal + named)
+            return 0
+
+        identity = {"Account": "111111111111",
+                    "Arn": "arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_Build_abcd/fixture"}
+        self.assertTrue(setup.configure_aws(self.ui, wizard, profile="qa", run=lambda _: (0, json.dumps(identity))))
+        self.assertEqual(cfg.read_text(), portal + named)
+
+    def test_aws_named_collisions_cancellation_dependencies_and_races(self):
+        cfg, default, named = self.aws_pair()
+        stored = cfg.with_name("credentials")
+        stored.touch(mode=0o600)
+        keys = b"[foreign]\naws_access_key_id=fixture\naws_secret_access_key=fixture\n"
+        stored.write_bytes(keys)
+        launch = Mock()
+        cfg.write_text(default + named + "[profile 'quoted']\nregion=example\n[profile child]\nsource_profile=qa\n")
+        original = cfg.read_bytes()
+        for profile in ("qa", "quoted", "foreign", "--profile", "../other", "DEFAULT", "qa\n[default]"):
+            self.assertFalse(setup.configure_aws(self.ui, launch, profile=profile))
+        self.assertFalse(setup.disconnect_aws(self.ui, launch, ROOT, profile="qa"))
+        self.assertEqual(cfg.read_bytes(), original)
+        cfg.write_text(default)
+        self.ui.confirm.return_value = False
+        self.assertIsNone(setup.configure_aws(self.ui, launch, profile="qa"))
+        launch.assert_not_called()
+        self.ui.confirm.return_value = True
+        for data, code in ((default + named, 130), (default + named.split("region")[0], 0),
+                           (default.replace("us-west-2", "eu-west-1") + named, 0)):
+            def wizard(args, *, env):
+                Path(env["AWS_CONFIG_FILE"]).write_text(data)
+                return code
+            with patch.object(setup, "aws_sts") as sts:
+                self.assertFalse(setup.configure_aws(self.ui, wizard, profile="qa"))
+                sts.assert_not_called()
+            self.assertEqual(cfg.read_text(), default)
+        cfg.write_text(default + named)
+        self.ui.confirm.side_effect = lambda *_: cfg.write_text(default + named + "# concurrent\n")
+        self.assertFalse(setup.disconnect_aws(self.ui, launch, ROOT, profile="qa"))
+        self.assertEqual(cfg.read_text(), default + named + "# concurrent\n")
+        self.assertEqual(stored.read_bytes(), keys)
+
+    def test_aws_two_concurrent_job_processes_pin_their_verified_profile(self):
+        cfg, default, named = self.aws_pair()
+        cli = self.home / "aws"
+        cli.write_text("""#!/usr/bin/python3
+import configparser, json, os, sys, time
+from pathlib import Path
+home = Path.home()
+p = os.environ["AWS_PROFILE"]
+assert p == sys.argv[sys.argv.index("--profile") + 1]
+assert not {"AWS_DEFAULT_PROFILE", "AWS_ENDPOINT_URL", "AWS_ACCESS_KEY_ID", "AWS_REGION"} & os.environ.keys()
+config = configparser.ConfigParser()
+path = os.environ["AWS_CONFIG_FILE"]
+config.read(path)
+header = "default" if p == "default" else "profile qa"
+assert set(config.sections()) == {header, "sso-session org"}
+assert not Path(os.environ["AWS_SHARED_CREDENTIALS_FILE"]).exists()
+marker = home / (p + ".sts")
+if sys.argv[1] == "sts":
+    marker.write_text(path)
+    for _ in range(200):
+        if len(list(home.glob("*.sts"))) == 2:
+            break
+        time.sleep(.01)
+    else:
+        sys.exit(3)
+    account = config[header]["sso_account_id"]
+    role = config[header]["sso_role_name"]
+    print(json.dumps(dict(Account=account, Arn=f"arn:aws:sts::{account}:assumed-role/AWSReservedSSO_{role}_abc/user")))
+else:
+    assert sys.argv[3:] == ["ec2", "describe-instances", "--cli-input-json", "{}"]
+    assert marker.read_text() == path
+    (home / p).write_text(config[header]["region"])
+""")
+        cli.chmod(0o700)
+        with (patch.dict(os.environ, PATH=str(self.home), AWS_DEFAULT_PROFILE="other", AWS_PROFILE="other",
+                         AWS_ACCESS_KEY_ID="fixture", AWS_ENDPOINT_URL="https://example.invalid", AWS_REGION="wrong"),
+              ThreadPoolExecutor(max_workers=2) as pool):
+            def job(profile):
+                return setup.aws_command(["--profile", profile, "ec2", "describe-instances", "--cli-input-json", "{}"])
+            self.assertEqual(list(pool.map(job, ["default", "qa"])), [0, 0])
+            self.assertEqual(os.environ["AWS_PROFILE"], "other")
+        self.assertEqual((self.home / "default").read_text(), "us-east-1")
+        self.assertEqual((self.home / "qa").read_text(), "eu-west-1")
+        self.assertEqual(cfg.read_text(), default + named)
+        self.assertFalse(list(cfg.parent.glob(".aws-job-*")))
+
+    def test_aws_job_diagnostics_distinguish_session_assignment_and_resource(self):
+        self.aws_pair()
+        identity = result('{"Account":"111111111111",'
+                          '"Arn":"arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_Build_abc/user"}')
+        args = ["--profile", "qa"]
+        for error, message, after_sts in (
+                ("SSO session has expired", "vencida", False),
+                ("ForbiddenException when calling the GetRoleCredentials operation", "asignación", False),
+                ("AccessDenied", "Operación AWS: acceso denegado", True)):
+            denied = subprocess.CompletedProcess([], 254, "", error + " private-marker")
+            with (patch.object(subprocess, "run", side_effect=[identity, denied] if after_sts else [denied]) as run,
+                  contextlib.redirect_stderr(io.StringIO()) as err):
+                self.assertEqual(setup.aws_command(args + ["ec2", "describe-instances"]), 254 if after_sts else 1)
+                self.assertEqual(run.call_count, 2 if after_sts else 1)
+                self.assertIn(message, err.getvalue())
+                self.assertNotIn("private-marker", err.getvalue())
+        with patch.object(subprocess, "run", return_value=identity) as run, contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(setup.aws_command(args + ["--verify"]), 0)
+            run.assert_called_once()
+            self.assertEqual(out.getvalue().strip(), "AWS_STS_IDENTITY_VERIFIED")
+
+    def test_aws_launcher_blocks_redirects_missing_mismatch_and_stale_config(self):
+        cfg, default, named = self.aws_pair()
+        arn = "arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_Build_abc/user"
+        args = ["aws", "--profile", "qa", "ec2", "describe-instances"]
+        with (patch.object(selector.project_local, "managed_revision", return_value=True),
+              patch.object(selector, "load_tool", return_value=setup), patch.object(setup, "activate_native_paths"),
+              patch.object(setup, "execute") as payload, patch.object(setup, "probe") as sts,
+              contextlib.redirect_stderr(io.StringIO()) as err):
+            for extra in (["--prof", "default"], ["--region=other"], ["--endpoint-url", "url"],
+                          ["--no-sign-request"], ["--cli-input-json", "--debug"]):
+                self.assertEqual(selector.main(args + extra), 2)
+            self.assertEqual(selector.main(args[:3] + ["sso", "logout"]), 2)
+            self.assertEqual(selector.main(["aws", "--profile", "missing", *args[3:]]), 1)
+            sts.assert_not_called()
+            for identity in ({"Account": "000000000000", "Arn": arn},
+                             {"Account": "111111111111", "Arn": arn.replace("Build", "Read")}, {}):
+                sts.return_value = (0, json.dumps(identity))
+                self.assertEqual(selector.main(args), 1)
+            def concurrent(*_, **kwargs):
+                cfg.write_text(default)
+                return 0, json.dumps({"Account": "111111111111", "Arn": arn})
+            sts.side_effect = concurrent
+            self.assertEqual(selector.main(args), 1)
+            payload.assert_not_called()
+            self.assertNotIn("111111111111", err.getvalue())
 
     def test_oci_menu_checks_once_without_details_or_interaction(self):
         directory = self.home / ".oci"

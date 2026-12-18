@@ -1053,13 +1053,15 @@ def configure_project(project, config, args):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] in ("netlify", "cloudflare", "infisical", "integrations"):
+    if argv and argv[0] in ("aws", "netlify", "cloudflare", "infisical", "integrations"):
         if not project_local.managed_revision(ROOT, clean=True):
             print('Usa el launcher de la instalación gestionada.', file=sys.stderr)
             return 2
         # Explicit execution of a native provider CLI, independent of prompt generation.
         provider = load_tool("provider_setup")
         provider.activate_native_paths(ROOT)
+        if argv[0] == "aws":
+            return provider.aws_command(argv[1:])
         if argv[0] == "integrations":
             if len(argv) == 3 and argv[1] == "--verify":
                 return provider.integration_verify(ROOT, argv[2])
@@ -1101,6 +1103,7 @@ def main(argv=None):
     parser.add_argument('--prototype', action='store_true', help='implement + rapid-prototype')
     parser.add_argument('--providers', choices=('terminal', 'chatgpt', 'both'), help='guía de configuración y comprobación de proveedores con consentimiento')
     parser.epilog = (f'Inventario: {prog} integrations. '
+                     f'AWS: {prog} aws --profile NOMBRE --verify. '
                      f'Infisical: {prog} infisical --verify machine|user. '
                      f'Cloudflare: {prog} cloudflare --verify. Recuperación: {prog} bridge-local status. '
                      f'Netlify mediante Infisical: {prog} netlify --verify | <comando nativo>.')

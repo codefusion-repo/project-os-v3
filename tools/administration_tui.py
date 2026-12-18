@@ -607,6 +607,59 @@ class Administration:
         else:
             yield self.root
 
+    def aws_options(self, snapshots, info):
+        source, profiles = self.providers.aws_profiles(snapshots)
+        options = []
+        for profile, settings in profiles.items():
+            label = " · ".join((profile, settings["sso_account_id"], settings["sso_role_name"],
+                                settings.get("region") or "sin región de trabajo"))
+            if len(profiles) > 1:
+                options.append(("profile:" + profile, label))
+            else:
+                info.append(state_row("Perfil SSO", label))
+                options.extend(self.aws_actions(profile))
+        if source == "none":
+            options.append(("configure", "Conectar con SSO en default"))
+        elif source in ("login", "config", "credentials"):
+            options.append(("legacy", "Desconectar acceso anterior de default"))
+        elif source != "sso":
+            info.append("Acceso de default no gestionado. Revisa los archivos nativos.")
+        if any(snapshots.values()):
+            options.append(("add", "Agregar perfil SSO con nombre"))
+        return options, profiles
+
+    @staticmethod
+    def aws_actions(profile):
+        actions = [("verify", "Verificar conexión"), ("repair", "Renovar sesión SSO")]
+        if profile == "default":
+            actions.append(("switch", "Cambiar cuenta SSO de default"))
+        return actions + [("disconnect", "Desvincular perfil SSO localmente")]
+
+    def aws_action(self, choice, profiles, snapshots):
+        if choice.startswith("profile:"):
+            profile = choice.split(":", 1)[1]
+            choice = self.ui.menu("AWS · " + profile, self.aws_actions(profile) + [("back", "Volver")])
+            if choice in (None, "back"):
+                return
+        elif choice == "add":
+            profile = self.ui.entry("Perfil nuevo (letras, números, punto, guion o guion bajo)")
+            if not profile:
+                return
+            if profile.lower() == "default" or not self.providers.aws_profile_name(profile):
+                self.ui.show("AWS CLI v2", ["Usa otro nombre de hasta 64 caracteres. Empieza por letra o número."])
+                return
+        elif choice == "legacy":
+            profile = "default"
+        else:
+            profile, = profiles
+        if choice == "verify":
+            self.providers.verify_aws(self.ui, profile, snapshots)
+        elif choice in ("disconnect", "legacy"):
+            self.providers.disconnect_aws(self.ui, None, self.root, profile=profile, snapshots=snapshots)
+        else:
+            self.providers.configure_aws(self.ui, None, cwd=self.root, profile=profile,
+                                         reconnect=choice == "repair", snapshots=snapshots)
+
     def native(self, name):
         github = name == "Git y GitHub"
         provider = self.providers.NATIVE["GitHub CLI" if github else name]
@@ -646,21 +699,11 @@ class Administration:
                                    ("disconnect", "Desconectar localmente")]
                 elif name == "AWS CLI v2":
                     try:
-                        source, settings = self.providers.aws_default()
+                        snapshots = self.providers.aws_files(Path.home() / ".aws")
+                        options, profiles = self.aws_options(snapshots, info)
                     except (OSError, ValueError):
-                        source = "unmanaged"
-                    if source == "sso":
-                        options = [("verify", "Verificar conexión"), ("repair", "Renovar sesión SSO"),
-                                   ("configure", "Cambiar cuenta SSO"), ("disconnect", "Desvincular cuenta SSO")]
-                        info.append(state_row("Cuenta SSO", settings["sso_account_id"] + " · " + settings["sso_role_name"]))
-                        if last_verification:
-                            info.append(state_row("Última verificación", last_verification))
-                    elif source in ("login", "config", "credentials"):
-                        options = [("disconnect", "Desconectar acceso anterior")]
-                        info.append("default conserva un vínculo anterior. Desconéctalo para usar SSO.")
-                    elif source != "none":
                         options = []
-                        info.append("Revisa los archivos de AWS. No se puede aislar la autenticación de default.")
+                        info.append("Configuración AWS ilegible o insegura. Revisa los archivos nativos.")
                 elif last_verification:
                     info.append(state_row("Última verificación", last_verification))
                 else:
@@ -684,7 +727,9 @@ class Administration:
                 continue
             try:
                 with self.native_cwd(name) as cwd:
-                    if choice in ("configure", "repair"):
+                    if name == "AWS CLI v2" and installed == "Instalado" and choice != "configure":
+                        self.aws_action(choice, profiles, snapshots)
+                    elif choice in ("configure", "repair"):
                         configured = self.providers.native_setup(native_name, provider, self.ui, root=cwd,
                                                                  edit=choice == "repair")
                         if configured and github:
@@ -717,7 +762,7 @@ class Administration:
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 if cloud:
                     stage = {"configure": "Preparación", "repair": "Reconexión",
-                             "verify": "Verificación", "disconnect": "Retirada"}[choice]
+                             "verify": "Verificación", "disconnect": "Retirada"}.get(choice, "Operación AWS")
                     self.ui.command_result(name, [f"{stage}: {self.providers.subprocess_failure(exc)}.",
                                                   "Revisa el acceso a la configuración nativa y vuelve a intentarlo."])
                 else:
