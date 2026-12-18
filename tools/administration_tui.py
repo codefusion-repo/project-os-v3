@@ -660,7 +660,7 @@ class Administration:
             self.providers.configure_aws(self.ui, None, cwd=self.root, profile=profile,
                                          reconnect=choice == "repair", snapshots=snapshots)
 
-    def oci_options(self, info):
+    def oci_options(self, info, *, just_saved=False):
         path = Path.home() / ".oci/config"
         snapshots = {path: self.providers.private_provider_bytes(path)}
         config = self.providers.parse_native_ini(snapshots[path])
@@ -684,7 +684,11 @@ class Administration:
         else:
             profile = next(iter(profiles), "DEFAULT")
             label, actions = profiles.get(profile, (profile, [("configure", "Conectar cuenta")]))
-            self.oci_status(profile, label, info)
+            if just_saved:
+                info.append(state_row("Perfil OCI", label))
+                info.append(state_row("Conexión", "Sin verificar · usa Verificar conexión"))
+            else:
+                self.oci_status(profile, label, info)
             options.extend(actions)
         if profiles:
             options.append(("add", "Agregar perfil con nombre"))
@@ -726,10 +730,10 @@ class Administration:
             if not self.providers.oci_profile_name(target) or target == "DEFAULT" or target in profiles:
                 self.ui.show("OCI CLI", ["Usa un nombre libre de hasta 64 caracteres que empiece por letra o número."])
                 return
-            self.add_oci(provider, target, snapshots, cwd)
+            return self.add_oci(provider, target, snapshots, cwd)
         else:
-            self.providers.configure_oci(provider, self.ui, None, edit=choice == "repair", cwd=cwd,
-                                         profile="DEFAULT" if choice == "default" else profile, snapshots=snapshots)
+            return self.providers.configure_oci(provider, self.ui, None, edit=choice == "repair", cwd=cwd,
+                                                profile="DEFAULT" if choice == "default" else profile, snapshots=snapshots)
 
     def add_oci(self, provider, target, snapshots, cwd):
         config = self.providers.parse_native_ini(snapshots[Path.home() / ".oci/config"])
@@ -748,7 +752,7 @@ class Administration:
                 region = self.ui.entry("Región de trabajo", default=config[source]["region"])
                 if not region:
                     return None
-                return self.providers.reuse_oci(self.ui, target, source, region, snapshots, cwd=cwd)
+                return self.providers.reuse_oci(self.ui, target, source, region, snapshots)
         return self.providers.configure_oci(provider, self.ui, None, edit=False, cwd=cwd,
                                             profile=target, snapshots=snapshots)
 
@@ -758,6 +762,7 @@ class Administration:
         native_name = "GitHub CLI" if github else name
         cloud = native_name in self.providers.CLOUD_VERIFY_SCOPE
         oci = name == "OCI CLI"
+        oci_saved = False
         last_verification = None
         while True:
             installed = self.providers.native_detect(provider)
@@ -778,7 +783,8 @@ class Administration:
             if installed == "Instalado" or name == "Cloudflare":
                 if oci:
                     try:
-                        options, profile, profiles, snapshots = self.oci_options(info)
+                        options, profile, profiles, snapshots = self.oci_options(info, just_saved=oci_saved)
+                        oci_saved = False
                     except (OSError, ValueError):
                         options = []
                         info.append("Configuración OCI ilegible o insegura. Revisa los archivos nativos.")
@@ -815,7 +821,7 @@ class Administration:
                     if name == "AWS CLI v2" and installed == "Instalado" and choice != "configure":
                         self.aws_action(choice, profiles, snapshots)
                     elif oci and installed == "Instalado":
-                        self.oci_action(choice, profile, profiles, snapshots, provider, cwd)
+                        oci_saved = self.oci_action(choice, profile, profiles, snapshots, provider, cwd)
                     elif choice in ("configure", "repair"):
                         configured = self.providers.native_setup(native_name, provider, self.ui, root=cwd,
                                                                  edit=choice == "repair")

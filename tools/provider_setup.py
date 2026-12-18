@@ -381,7 +381,7 @@ PROVIDER_GUIDANCE = {
         "Cada perfil de IAM Identity Center elige una cuenta, un rol y una región.",
         "La región SSO corresponde al portal. Verifica los permisos de cada recurso en su región."),
     "OCI CLI": (
-        "Verificar consulta solo el namespace del perfil elegido.",
+        "Verificar conexión consulta las regiones de OCI con el perfil elegido.",
         "Una clave con frase requiere desbloqueo para cada uso.",),
     "Google Cloud CLI": (
         "Completa el login de la cuenta autorizada. Si WSL no abre el navegador, usa la URL que muestra gcloud.",
@@ -1476,33 +1476,34 @@ def oci_options(path, profile):
             "--cli-rc-file", os.devnull, "--output", "json"]
 
 
-def oci_namespace(path, ui, *, cwd, run, interactive, profile="DEFAULT"):
-    # OCI CLI accepts /dev/null as an explicit empty RC. Without a
-    # compartment override GetNamespace uses the tenancy of the signing user.
-    args = ["oci", "os", "ns", "get", *oci_options(path, profile), "--query", "{data: data}"]
+def oci_regions(path, ui, *, cwd, run, interactive, profile="DEFAULT"):
+    # A nonempty ListRegions response confirms this read, not a subscription or resource access.
+    args = ["oci", "iam", "region", "list", *oci_options(path, profile)]
     try:
         with preserve_oci_terminal() if interactive and run is None else nullcontext():
             if interactive:
-                ui.progress("Se consultará el namespace. Si la clave está cifrada, OCI pedirá su frase en la terminal.")
+                ui.progress("Se consultarán las regiones de OCI. Si la clave está cifrada, OCI pedirá su frase en la terminal.")
             # getpass uses /dev/tty. A detached process with closed stdin cannot accept a phrase.
             code, output, reason = cloud_probe(args, run=run, cwd=cwd, timeout=120 if interactive else 20,
                                                detach=not interactive)
     except (OSError, termios.error):
-        return None, "terminal interactiva no disponible o sin estado confirmado", "interaction_required"
+        return False, "terminal interactiva no disponible o sin estado confirmado", "interaction_required"
     if code:
         state = "unconfirmed"
         if not interactive and reason.startswith("se requiere el prompt nativo"):
             state = "interaction_required"
         elif reason.startswith(("sesión o credencial rechazada", "acceso denegado")):
             state = "rejected"
-        return None, reason, state
+        return False, reason, state
     try:
-        namespace = json.loads(output)["data"]
+        regions = json.loads(output)["data"]
     except (ValueError, TypeError, KeyError):
-        namespace = None
-    if isinstance(namespace, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", namespace):
-        return namespace, None, "verified"
-    return None, "respuesta sin namespace confirmado", "unconfirmed"
+        regions = None
+    if (isinstance(regions, list) and regions
+            and all(isinstance(row, dict) and isinstance(row.get("name"), str)
+                    and re.fullmatch(r"[a-z0-9-]{1,50}", row["name"]) for row in regions)):
+        return True, None, "verified"
+    return False, "respuesta sin una lista válida de regiones", "unconfirmed"
 
 
 def oci_complete(settings):
@@ -1526,7 +1527,7 @@ def oci_config(profile, settings):
 
 
 def oci_command(args):
-    """Verify the namespace and optionally the requested compartment, without exposing identifiers."""
+    """Verify ListRegions and optionally the requested compartment, without exposing identifiers."""
     profile = args[1] if args[:1] == ["--profile"] and len(args) >= 3 else ""
     scoped = (len(args) == 5 and args[3] == "--compartment-id"
               and re.fullmatch(r"ocid1\.(?:compartment|tenancy)\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{1,255}",
@@ -1545,9 +1546,9 @@ def oci_command(args):
             print("OCI: la raíz solicitada no corresponde al perfil.", file=sys.stderr)
             return 1
         with oci_config(profile, config[profile]) as target:
-            namespace, reason, state = oci_namespace(target, None, cwd=None, run=None, interactive=False, profile=profile)
-            if not namespace:
-                print(f"OCI namespace ({state}): {reason}", file=sys.stderr)
+            ok, reason, state = oci_regions(target, None, cwd=None, run=None, interactive=False, profile=profile)
+            if not ok:
+                print(f"OCI ListRegions ({state}): {reason}", file=sys.stderr)
                 return 1
             if not native_ini_unchanged({path: before}):
                 print("OCI: configuración modificada durante la verificación.", file=sys.stderr)
@@ -1559,7 +1560,7 @@ def oci_command(args):
                 if code or output.strip() != args[4]:
                     print("OCI GetCompartment: " + (reason or "destino sin confirmar"), file=sys.stderr)
                     return 1
-            print("OCI_COMPARTMENT_VERIFIED" if scoped else "OCI_NAMESPACE_VERIFIED")
+            print("OCI_COMPARTMENT_VERIFIED" if scoped else "OCI_REGIONS_VERIFIED")
             return 0
     except (OSError, ValueError, subprocess.SubprocessError):
         print("OCI: revisa la CLI, la firma API y la región del perfil.", file=sys.stderr)
@@ -1622,10 +1623,10 @@ def oci_registration(ui, directory, profile="DEFAULT"):
                                  "La privada queda en WSL. Sin frase, quien pueda leerla podrá usarla.",
                                  "Cada usuario admite tres claves. Para el mismo usuario puedes reutilizar un acceso.",
                                  "Si falla el alta, se intentará revocar solo la clave recién creada.",
-                                 f"Solo se cambiará {profile} si OCI confirma el acceso."])
+                                 f"Se guardará {profile} tras confirmar la clave. Verifica la conexión por separado."])
 
 
-def activate_oci(ui, path, profile, snapshots, home, content, cwd, run, *, mode=None, candidate=None):
+def activate_oci(ui, path, profile, snapshots, home, content, *, mode=None, candidate=None, cwd=None, run=None):
     staged = parse_native_ini(content)
     key = home / ".oci/sessions" / profile / "oci_api_key.pem"
     if (staged.sections() != [profile]
@@ -1638,17 +1639,13 @@ def activate_oci(ui, path, profile, snapshots, home, content, cwd, run, *, mode=
         with key.open("rb") as pem:
             if pem.readline(64).strip() != b"-----BEGIN " + expected + b"-----":
                 return False, "Validación local · el cifrado de la nueva clave no coincide."
-    ui.progress(f"Comprobando el registro de OCI para {profile}…")
-    namespace, reason, state = oci_namespace(candidate, ui, profile=profile, cwd=cwd, run=run, interactive=False)
-    if mode and state == "unconfirmed":
-        ui.progress("OCI aún no confirmó el acceso. Reintentando con la misma clave…")
-        time.sleep(2)
-        namespace, reason, _ = oci_namespace(candidate, ui, profile=profile, cwd=cwd, run=run, interactive=False)
-    if not mode and state == "interaction_required":
-        namespace, reason, _ = oci_namespace(candidate, ui, profile=profile, cwd=cwd, run=run, interactive=True)
-    if not namespace:
-        attempts = " tras dos intentos" if mode and state == "unconfirmed" else ""
-        return False, f"GetNamespace{attempts} · {reason}."
+    else:
+        # Only legacy pending records lack a live UploadApiKey confirmation.
+        ok, reason, state = oci_regions(candidate, ui, profile=profile, cwd=cwd, run=run, interactive=False)
+        if state == "interaction_required":
+            ok, reason, _ = oci_regions(candidate, ui, profile=profile, cwd=cwd, run=run, interactive=True)
+        if not ok:
+            return False, f"ListRegions · {reason}."
     try:
         with oci_config(profile, staged[profile]) as safe:
             error = publish_oci(path, profile, snapshots, safe.read_bytes())
@@ -1656,7 +1653,8 @@ def activate_oci(ui, path, profile, snapshots, home, content, cwd, run, *, mode=
         return False, f"Guardado local · {subprocess_failure(exc)}."
     if error:
         return False, "Guardado local · " + error
-    return True, f"OCI confirmó el namespace de {profile}. Perfil guardado en {staged[profile]['region']}."
+    return True, (f"Perfil {profile} guardado en {staged[profile]['region']}. "
+                  + ("Usa Verificar conexión para comprobar el acceso." if mode else "Acceso a ListRegions confirmado."))
 
 
 def oci_key_in_use(path, before, home, profile, candidate):
@@ -1683,7 +1681,7 @@ OCI_STAGES = {
     b"browser": "Sesión del navegador", b"regions": "Consulta de regiones (ListRegionSubscriptions)",
     b"home": "Preparación de la región principal", b"prepare": "Preparación de la clave pública",
     b"upload": "Registro de la clave (UploadApiKey)", b"confirm": "Confirmación de UploadApiKey",
-    b"persist": "Escritura local de la clave y el perfil temporal",
+    b"persist": "Escritura local de la clave y el perfil temporal", b"local": "Validación local de la clave",
 }
 
 OCI_CAUSES = {
@@ -1703,6 +1701,7 @@ OCI_CAUSES = {
     b"network": "fallo de conexión o TLS", b"local_permission": "permiso local denegado",
     b"space": "espacio local insuficiente", b"incomplete": "respuesta sin usuario o huella verificables",
     b"mismatch": "el usuario o la huella no coinciden con la carga",
+    b"key": "la firma local no corresponde a la clave registrada",
 }
 
 
@@ -1726,7 +1725,7 @@ def oci_failure(reason, code, packet):
     return reason, cleanup
 
 
-def oci_bootstrap(provider, ui, launch, path, snapshots, cwd, mode, profile, run):
+def oci_bootstrap(provider, ui, launch, path, snapshots, cwd, mode, profile):
     executable = shutil.which(provider["tool"])
     binary = Path(executable).resolve() if executable else None
     if not binary or not (binary.parent.parent / "pyvenv.cfg").is_file():
@@ -1758,10 +1757,9 @@ def oci_bootstrap(provider, ui, launch, path, snapshots, cwd, mode, profile, run
                         packet = parent.recv(96)
                         if packet == b"?":
                             content = stream.read()
-                            saved, reason = activate_oci(ui, path, profile, snapshots, home, content, cwd, run,
-                                                         mode=mode, candidate=candidate)
+                            saved, reason = activate_oci(ui, path, profile, snapshots, home, content, mode=mode)
                     except KeyboardInterrupt:
-                        reason = "Alta cancelada durante la verificación." if packet else "Alta cancelada."
+                        reason = "Alta cancelada durante el guardado." if packet else "Alta cancelada."
                     except (OSError, ValueError, subprocess.SubprocessError) as exc:
                         reason = f"Validación local · {subprocess_failure(exc)}."
                     finally:
@@ -1798,7 +1796,7 @@ def oci_bootstrap(provider, ui, launch, path, snapshots, cwd, mode, profile, run
     return saved
 
 
-def reuse_oci(ui, profile, source, region, snapshots, *, cwd=None, run=None):
+def reuse_oci(ui, profile, source, region, snapshots):
     path = Path.home() / ".oci/config"
     config = parse_native_ini(snapshots[path])
     if (not oci_profile_name(profile) or profile == "DEFAULT" or profile in config
@@ -1810,18 +1808,18 @@ def reuse_oci(ui, profile, source, region, snapshots, *, cwd=None, run=None):
     if not oci_complete(settings):
         ui.show("OCI CLI", ["Revisa la región y los campos de firma del perfil de origen."])
         return False
-    # Publish exactly the five verified fields, including the existing key path.
+    key = Path(settings["key_file"]).expanduser()
+    if not private_provider_file(key) or not key.stat().st_size:
+        ui.show("OCI CLI", ["Revisa la clave local del perfil de origen."])
+        return False
     with oci_config(profile, settings) as candidate:
         staged = candidate.read_bytes()
-        namespace, reason, _ = oci_namespace(candidate, ui, profile=profile, cwd=cwd, run=run, interactive=True)
-    if not namespace:
-        ui.show("OCI CLI", [f"No se guardó {profile}. {reason}. Se conserva {source}."])
-        return False
     error = publish_oci(path, profile, snapshots, staged)
     if error:
         ui.show("OCI CLI", [error])
         return False
-    ui.show("OCI CLI", [f"OCI confirmó el namespace de {profile} en {region}. Comparte la clave de {source}."])
+    ui.show("OCI CLI", [f"Perfil {profile} guardado en {region}. Comparte la clave de {source}.",
+                        "Usa Verificar conexión para comprobar el acceso."])
     return True
 
 
@@ -1842,7 +1840,7 @@ def configure_oci(provider, ui, launch, *, edit, cwd=None, run=None, profile="DE
         return None
     snapshots = {path: before}
     if choice in ("n", "s"):
-        return oci_bootstrap(provider, ui, launch, path, snapshots, cwd, choice, profile, run)
+        return oci_bootstrap(provider, ui, launch, path, snapshots, cwd, choice, profile)
     if choice not in oci_pending(path.parent, profile):
         return None
     content = private_provider_bytes(choice)
@@ -1853,7 +1851,8 @@ def configure_oci(provider, ui, launch, *, edit, cwd=None, run=None, profile="DE
     if not native_ini_unchanged(snapshots):
         ui.show("OCI CLI", ["Cambió el registro o la configuración. Revisa el perfil."])
         return False
-    saved, reason = activate_oci(ui, path, profile, snapshots, choice.parent, content, cwd, run, candidate=choice)
+    saved, reason = activate_oci(ui, path, profile, snapshots, choice.parent, content,
+                                 candidate=choice, cwd=cwd, run=run)
     if saved:
         try:
             if private_provider_bytes(choice) == content:
@@ -3178,7 +3177,7 @@ def firebase_verify(provider, ui, run, accounts, *, observe=None):
     return ok
 
 
-CLOUD_VERIFY_SCOPE = {"AWS CLI v2": "sts_caller_identity", "OCI CLI": "default_object_storage_namespace",
+CLOUD_VERIFY_SCOPE = {"AWS CLI v2": "sts_caller_identity", "OCI CLI": "iam_region_list",
                       "Google Cloud CLI": "cli_account_token_only"}
 
 
@@ -3217,23 +3216,18 @@ def verify_cloud_cli(name, provider, ui, *, root, run, interactive, observe, dia
             return fail("Configuración local de OCI", "Perfil sin configurar", "Usa Conectar cuenta.", state="not_configured")
         settings = config[profile]
         context = [f"Perfil consultado: {profile} (firma API)."]
-        for field, label, pattern in (("user", "Usuario configurado", r"ocid1\.user\.[A-Za-z0-9_.-]{1,250}"),
-                                      ("region", "Región configurada", r"[a-z0-9-]{1,50}")):
-            value = settings.get(field, "")
-            if re.fullmatch(pattern, value):
-                context.append(f"{label}: {value}")
         try:
-            with oci_config(profile, settings) if profile != "DEFAULT" else nullcontext(path) as target:
-                namespace, reason, state = oci_namespace(target, ui, cwd=root, run=run,
-                                                         interactive=interactive, profile=profile)
+            with oci_config(profile, settings) as target:
+                ok, reason, state = oci_regions(target, ui, cwd=root, run=run, interactive=interactive, profile=profile)
         except ValueError:
             return fail("Configuración local de OCI", "perfil incompleto", "Revisa los campos de firma y región.")
-        if not namespace:
+        if not ok:
             action = ("Usa Verificar desde una terminal para responder a OCI." if state == "interaction_required"
-                      else "Revisa la clave API registrada y la región. Usa Cambiar cuenta o clave para reemplazar el perfil.")
-            return fail("Consulta OCI del namespace", reason, action, state=state, context=context)
-        return report("verified", [*context, "Namespace confirmado por OCI: " + namespace,
+                      else "Revisa la firma, la región y el acceso a ListRegions. El perfil se conserva.")
+            return fail("OCI ListRegions", reason, action, state=state, context=context)
+        return report("verified", [*context, "OCI confirmó el acceso a ListRegions.",
                                    "El acceso a otros recursos se verifica con su compartimento, región e identificador."])
+
 
     context = ["Acceso a proyecto o recurso sin evaluar. Elige un destino para una lectura nativa."]
     _, output, reason = cloud_probe(list(GCLOUD_ACCOUNT), run=run, cwd=root)
