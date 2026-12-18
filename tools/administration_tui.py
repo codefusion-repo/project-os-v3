@@ -695,6 +695,27 @@ class Administration:
             options.append(("default", "Conectar DEFAULT"))
         return options, profile, profiles, snapshots
 
+    def add_oci(self, provider, target, snapshots, cwd):
+        config = self.providers.parse_native_ini(snapshots[Path.home() / ".oci/config"])
+        origins = [p for p in config.sections()
+                   if self.providers.oci_profile_name(p) and self.providers.oci_complete(config[p])]
+        if origins:
+            choices = [("reuse:" + p, f"Reutilizar acceso de {p} · {config[p]['region']}") for p in origins]
+            access = self.ui.menu(f"OCI · Agregar {target}", choices + [
+                ("browser", "Conectar otra cuenta por navegador"), ("back", "Volver")],
+                descriptions=["Reutilizar mantiene el usuario, la cuenta y los permisos. Puedes elegir otra región.",
+                              "El navegador registra una clave nueva."])
+            if access != "browser":
+                if not access or not access.startswith("reuse:"):
+                    return None
+                source = access.split(":", 1)[1]
+                region = self.ui.entry("Región de trabajo", default=config[source]["region"])
+                if not region:
+                    return None
+                return self.providers.reuse_oci(self.ui, target, source, region, snapshots, cwd=cwd)
+        return self.providers.configure_oci(provider, self.ui, None, edit=False, cwd=cwd,
+                                            profile=target, snapshots=snapshots)
+
     def native(self, name):
         github = name == "Git y GitHub"
         provider = self.providers.NATIVE["GitHub CLI" if github else name]
@@ -782,8 +803,10 @@ class Administration:
                                     self.ui.show(name, ["Usa un nombre libre de hasta 64 caracteres que empiece por letra o número.",
                                                         "Para retomar un registro, usa su perfil."])
                                     continue
-                            ok = self.providers.configure_oci(provider, self.ui, None, edit=choice == "repair",
-                                                              cwd=cwd, profile=target, snapshots=snapshots)
+                                ok = self.add_oci(provider, target, snapshots, cwd)
+                            else:
+                                ok = self.providers.configure_oci(provider, self.ui, None, edit=choice == "repair",
+                                                                  cwd=cwd, profile=target, snapshots=snapshots)
                             if ok is not None:
                                 profile = target
                                 if not ok:

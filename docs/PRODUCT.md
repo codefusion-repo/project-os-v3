@@ -55,18 +55,22 @@ Si la sesión venció, renuévala. Si falta una cuenta o un rol, comprueba la as
 
 ### OCI CLI por perfil
 
-En **Integraciones → OCI CLI** ves el perfil, la región de trabajo y el estado de acceso sin intervención. **Conectar cuenta** prepara `DEFAULT`. **Agregar perfil con nombre** abre el mismo asistente para otro [perfil nativo](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/sdkconfig.htm). Usa hasta 64 caracteres ASCII, primero letra o número y luego letras, números, puntos, guiones o guiones bajos. **Elegir perfil** aparece si hay varias opciones. La selección dura hasta salir del menú.
+En **Integraciones → OCI CLI**, **Conectar cuenta** prepara `DEFAULT`. Para agregar otro [perfil nativo](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/sdkconfig.htm) elige **Agregar perfil con nombre**. Usa hasta 64 caracteres ASCII, primero letra o número y luego letras, números, puntos, guiones o guiones bajos. Se reserva `DEFAULT` en cualquier combinación de mayúsculas y minúsculas.
 
-Elige **N** para automatización o **S** para proteger la clave con una frase que solo se pide en la terminal. El alta registra una clave pública en Oracle. **Verificar conexión** comprueba el namespace sin registrar claves. Si el alta quedó pendiente, elige ese perfil y retoma la clave en **Conectar cuenta** o **Cambiar cuenta o clave**. **Desconectar localmente** retira la sección elegida y conserva las claves, incluso las compartidas. Si otros perfiles dependen de valores de `DEFAULT`, el asistente bloquea cambios que los afectarían.
+- **Reutilizar acceso de DEFAULT** (u otro perfil completo) permite elegir una región de trabajo. Se comprueba el namespace antes de guardar el perfil nuevo. Comparte usuario, tenancy, huella y ruta de la clave. Conserva el original sin copiar el archivo de clave ni la frase, abrir el navegador o registrar otra clave. Cambiar de región no concede permisos.
+- **Conectar otra cuenta por navegador** registra una clave nueva. Elige **N** para automatización o **S** para protegerla con una frase que solo se pide en la terminal. Abre el único enlace de la CLI una vez y mantén abierta la terminal. No compartas el enlace. Si Oracle indica el límite de tres claves API del usuario, el alta se detiene sin ofrecer borrar claves. Para la misma identidad usa la opción de reutilizar acceso.
 
-`luchtar integrations --verify 'OCI CLI'` conserva la verificación de `DEFAULT`. Para Jobs usa un perfil explícito con usuario, tenancy, huella, ruta absoluta de clave y región propios. Cada invocación aísla esos campos en memoria y descarta variables OCI, preferencias y frases guardadas. Si aparece `interaction_required`, la operación se detiene antes de consultar el compartimento.
+**Elegir perfil** aparece si hay varias opciones y la selección dura hasta salir del menú. **Verificar conexión** comprueba el namespace sin registrar claves. Si el alta quedó pendiente, elige ese perfil y retoma la clave en **Conectar cuenta** o **Cambiar cuenta o clave**. **Desconectar localmente** retira la sección elegida y conserva las claves, incluso las compartidas. Si otros perfiles dependen de valores de `DEFAULT`, el asistente bloquea cambios que los afectarían.
+
+`luchtar integrations --verify 'OCI CLI'` conserva la verificación de `DEFAULT`. Para Jobs elige un perfil con usuario, tenancy, huella, ruta de clave y región explícitos. Cada invocación aísla esos campos en memoria y descarta variables OCI, preferencias y frases guardadas. Si aparece `interaction_required`, la operación se detiene antes de consultar el compartimento.
 
 ```sh
 luchtar oci --profile DEFAULT --verify
+luchtar oci --profile qa --verify --compartment-id "$TENANCY_OCID"
 luchtar oci --profile qa --verify --compartment-id "$COMPARTMENT_OCID"
 ```
 
-La primera lectura comprueba [GetNamespace](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/os/ns/get.html). La segunda exige además [GetCompartment](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/iam/compartment/get.html) en la región del perfil. Comprueba que el OCID devuelto coincide con el solicitado y muestra solo la confirmación. Ver el compartimento no acredita acceso a las instancias ni a otros recursos que contiene. Consulta la [validación de TUI y Jobs](../local-bridge/WSL-VALIDATION.md#oci-cli-y-jobs).
+Las tres lecturas comprueban [GetNamespace](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/os/ns/get.html). Para la raíz usa el OCID de la tenancy del perfil. Una raíz ajena se rechaza antes de consultar OCI. Para un compartimento hijo usa su propio OCID. En ambos casos [GetCompartment](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/iam/compartment/get.html) debe devolver exactamente el OCID solicitado. Ver el compartimento no acredita acceso a sus recursos. Consulta la [validación de TUI y Jobs](../local-bridge/WSL-VALIDATION.md#oci-cli-y-jobs).
 
 ## Selector opcional de Project OS
 

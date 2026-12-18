@@ -848,11 +848,19 @@ else:
         from types import SimpleNamespace
 
         script = ROOT / "tools/oci_browser.py"
+        class ServiceError(Exception):
+            status = 409
+            code = "ApiKeyLimitExceeded"
+
         for mode in ("n", "s", "incompatible"):
-            native = Mock()
-            bootstrap = SimpleNamespace(prompt_for_passphrase=native)
+            native, upload, opener = Mock(), Mock(), Mock()
+            client = SimpleNamespace(upload_api_key=upload)
+            bootstrap = SimpleNamespace(prompt_for_passphrase=native,
+                                        identity=SimpleNamespace(IdentityClient=client),
+                                        webbrowser=SimpleNamespace(open_new=opener))
             setup_api = SimpleNamespace(prompt_for_passphrase=native if mode != "incompatible" else Mock())
             modules = {"click": Mock(), "oci_cli.cli": Mock(),
+                       "oci.exceptions": SimpleNamespace(ServiceError=ServiceError),
                        "oci_cli": SimpleNamespace(cli_setup=setup_api, cli_setup_bootstrap=bootstrap)}
             prompt = modules["click"].prompt
             prompt.return_value = "test-only"
@@ -866,6 +874,17 @@ else:
                     continue
                 runpy.run_path(str(script), run_name="__main__")
                 modules["oci_cli.cli"].cli.assert_called_once()
+                self.assertFalse(bootstrap.webbrowser.open_new("https://fixture.invalid"))
+                opener.assert_not_called()
+                self.assertIs(client.upload_api_key("user", "key"), upload.return_value)
+                upload.assert_called_once_with("user", "key")
+                upload.side_effect = ServiceError()
+                with self.assertRaises(SystemExit) as limited:
+                    client.upload_api_key("user", "key")
+                self.assertEqual(limited.exception.code, 79)
+                upload.side_effect.code = "AnotherConflict"
+                with self.assertRaises(ServiceError):
+                    client.upload_api_key("user", "key")
                 self.assertEqual(bootstrap.prompt_for_passphrase(), "test-only" if mode == "s" else None)
                 native.assert_not_called()
                 if mode == "s":
@@ -960,7 +979,7 @@ else:
             return self.oci_browser(args, env=env) == 0
 
         self.ui.entry.return_value = "qa"
-        self.ui.menu.side_effect = ["add", "n", "select", "profile:DEFAULT", "back"]
+        self.ui.menu.side_effect = ["add", "browser", "n", "select", "profile:DEFAULT", "back"]
         with (patch.object(setup, "native_detect", return_value="Instalado"),
               patch.object(setup, "cloud_launch", side_effect=browser) as launch,
               patch.object(setup, "probe", side_effect=query)):
@@ -970,10 +989,106 @@ else:
         launch.assert_called_once()
         menus = self.ui.menu.call_args_list
         self.assertNotIn("Elegir perfil", str(menus[0]))
-        self.assertIn("qa · after", str(menus[2]))
-        self.assertIn("Conectado", str(menus[2]))
+        self.assertIn("qa · after", str(menus[3]))
+        self.assertIn("Conectado", str(menus[3]))
         self.assertIn("DEFAULT · near-1", str(menus[-1]))
         self.assertIn("namespace de qa", str(self.ui.show.call_args))
+
+    def test_oci_reuse_verifies_named_profile_with_shared_key_without_browser(self):
+        config, shared = self.oci_profiles()
+        with config.open("a") as stream:
+            stream.write("pass_phrase=fixture-only\nextra=exclude\n")
+        before = config.read_bytes()
+        self.ui.entry.side_effect = ["team.qa", "far-1"]
+        self.ui.menu.side_effect = ["add", "reuse:DEFAULT", "back"]
+        seen = []
+
+        def query(args, **options):
+            label = args[args.index("--profile") + 1]
+            seen.append(label)
+            if label == "team.qa":
+                path = Path(args[args.index("--config-file") + 1])
+                selected = setup.parse_native_ini(path.read_bytes())
+                self.assertEqual(selected.sections(), ["team.qa"])
+                self.assertEqual(set(selected[label]), set(setup.OCI_FIELDS))
+                self.assertEqual(selected[label]["key_file"], str(shared))
+                self.assertEqual(selected[label]["region"], "far-1")
+                if not options["detach"]:
+                    self.assertEqual(config.read_bytes(), before)
+            return 0, '{"data":"namespace"}'
+
+        with (patch.object(setup, "native_detect", return_value="Instalado"),
+              patch.object(setup, "preserve_oci_terminal", return_value=setup.nullcontext()),
+              patch.object(setup, "cloud_launch") as launch, patch.object(setup, "probe", side_effect=query)):
+            tui.Administration(selector, setup, ui=self.ui).native("OCI CLI")
+        launch.assert_not_called()
+        self.assertEqual(seen, ["DEFAULT", "team.qa", "team.qa"])
+        self.assertEqual(self.ui.entry.call_args.kwargs["default"], "near-1")
+        self.assertIn("team.qa · far-1", str(self.ui.menu.call_args))
+        self.assertTrue(config.read_bytes().startswith(before))
+        self.assertNotIn("fixture-only", str(self.ui.mock_calls))
+        self.assertEqual(set(setup.read_native_ini(config)["team.qa"]), set(setup.OCI_FIELDS))
+        self.assertFalse(setup.oci_pending(config.parent, "team.qa"))
+        self.assertTrue(setup.disconnect_oci(self.ui, "team.qa"))
+        self.assertEqual(config.read_bytes(), before)
+        self.assertTrue(shared.is_file())
+
+    def test_oci_reuse_respects_cancel_collision_rejection_and_concurrent_change(self):
+        config, _ = self.oci_profiles()
+        before = config.read_bytes()
+        snapshots = {config: before}
+        run = Mock(return_value=(1, ""))
+        for name, region in (("DEFAULT", "near-1"), ("default", "near-1"), ("qa", "bad\nregion")):
+            self.assertFalse(setup.reuse_oci(self.ui, name, "DEFAULT", region, snapshots, run=run))
+        run.assert_not_called()
+        self.ui.menu.side_effect = ["add", "back", "add", "reuse:DEFAULT", "back"]
+        self.ui.entry.side_effect = ["qa", "qa", ""]
+        with (patch.object(setup, "native_detect", return_value="Instalado"),
+              patch.object(setup, "probe", return_value=(0, '{"data":"namespace"}')),
+              patch.object(setup, "cloud_launch") as launch):
+            tui.Administration(selector, setup, ui=self.ui).native("OCI CLI")
+        launch.assert_not_called()
+        self.assertFalse(setup.reuse_oci(self.ui, "qa", "DEFAULT", "near-1", snapshots, run=run))
+        run.assert_called_once()
+        self.assertEqual(config.read_bytes(), before)
+
+        def race(args):
+            config.write_bytes(before + b"[qa]\nregion=external\n")
+            return 0, '{"data":"confirmed"}'
+
+        self.assertFalse(setup.reuse_oci(self.ui, "qa", "DEFAULT", "near-1", snapshots, run=race))
+        self.assertEqual(config.read_bytes(), before + b"[qa]\nregion=external\n")
+
+    def test_oci_quota_is_distinct_from_other_bootstrap_failures(self):
+        config, _ = self.oci_profiles()
+        before = config.read_bytes()
+        launch, run = Mock(return_value=79), Mock()
+        self.assertFalse(setup.configure_oci(setup.NATIVE["OCI CLI"], self.ui, launch,
+                                             edit=False, profile="qa", run=run))
+        launch.assert_called_once()
+        run.assert_not_called()
+        self.assertIn("límite de tres claves", str(self.ui.show.call_args))
+        self.assertIn("reutilizar", str(self.ui.show.call_args))
+        self.assertFalse(setup.oci_pending(config.parent, "qa"))
+        self.assertEqual(config.read_bytes(), before)
+
+    def test_oci_job_verifies_only_its_own_root_and_exact_response(self):
+        config, _ = self.oci_profiles()
+        root = "ocid1.tenancy.oc1..fixture"
+        config.write_text(config.read_text().replace("tenancy=t1", "tenancy=" + root))
+        args = ["--profile", "DEFAULT", "--verify", "--compartment-id"]
+        ok = result('{"data":"namespace"}')
+        with (patch.object(subprocess, "run") as run, contextlib.redirect_stderr(io.StringIO()) as err,
+              contextlib.redirect_stdout(io.StringIO()) as out):
+            self.assertEqual(setup.oci_command([*args, root + "other"]), 1)
+            self.assertEqual(setup.oci_command([*args, "ocid1.user.oc1..fixture"]), 2)
+            run.assert_not_called()
+            run.side_effect = [ok, result(root + "other"), ok, result(root + "\n")]
+            self.assertEqual(setup.oci_command([*args, root]), 1)
+            self.assertEqual(setup.oci_command([*args, root]), 0)
+            self.assertEqual(run.call_args.args[0][1:6], ["iam", "compartment", "get", "--compartment-id", root])
+            self.assertEqual(out.getvalue().strip(), "OCI_COMPARTMENT_VERIFIED")
+            self.assertNotIn(root, err.getvalue())
 
     def test_oci_named_failure_cancel_resume_and_disconnect_shared_key(self):
         config, shared = self.oci_profiles()
