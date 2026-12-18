@@ -40,7 +40,7 @@ def clean(value):
 
 
 class Terminal:
-    def menu(self, title, options, *, descriptions=(), multiple=False, selected=(), review_scope=False, dismiss=False, focus=None, actions=(), live=None):
+    def menu(self, title, options, *, descriptions=(), multiple=False, selected=(), review_scope=False, dismiss=False, focus=None, actions=(), live=None, shortcuts=()):
         options = list(options)
         from textwrap import wrap
         def description_rows(lines):
@@ -64,6 +64,12 @@ class Terminal:
         checked = set(selected)
         actions = set(actions)
         keys = KeyBindings()
+
+        for shortcut in shortcuts:
+            @keys.add(shortcut)
+            @keys.add(shortcut.upper())
+            def select_shortcut(event, choice=shortcut):
+                event.app.exit(result=choice)
 
         @keys.add("down")
         @keys.add("c-n")
@@ -277,17 +283,18 @@ def state_row(name, state):
              "activating": "Iniciando", "deactivating": "Deteniendo"}.get(state, state)
     icon = ("×" if state in {"Incompatible", "Error", "No verificado", "Sesión no verificada"}
             else "✓" if state in {"Verificado", "Disponible", "Activo", "Configurado", "Instalado",
-                                  "Sesión verificada", "Identidad verificada", "Namespace confirmado"} else "●")
+                                  "Sesión verificada", "Identidad verificada", "Conectado"} else "●")
     return f"{icon} {name} · {state}"
 
 
 def cloud_verification_label(name, state):
     return {
-        "verified": "Identidad STS confirmada" if name == "AWS CLI v2" else "Namespace confirmado",
+        "verified": "Identidad STS confirmada" if name == "AWS CLI v2" else "Conectado",
         "token_available": "Token de gcloud disponible · acceso a proyecto sin evaluar",
-        "interaction_required": "Usa Verificar para responder en la terminal",
+        "interaction_required": "Requiere frase · uso interactivo",
+        "rejected": "Acceso rechazado",
         "not_configured": "DEFAULT sin configurar",
-        "pending_key": "Firma pendiente · usa Configurar para retomarla",
+        "pending_key": "Firma pendiente · usa Conectar cuenta",
     }.get(state, "Acceso sin confirmar")
 
 
@@ -605,11 +612,14 @@ class Administration:
         provider = self.providers.NATIVE["GitHub CLI" if github else name]
         native_name = "GitHub CLI" if github else name
         cloud = native_name in self.providers.CLOUD_VERIFY_SCOPE
+        oci = name == "OCI CLI"
         last_verification = None
         while True:
             installed = self.providers.native_detect(provider)
             options = [("configure", "Configurar — Preparar herramienta y reutilizar sesión"),
                        ("repair", "Reconectar — Volver a autenticar la cuenta")]
+            if oci:
+                options = [("configure", "Conectar cuenta")]
             if (github and installed == "Instalado" and os.environ.get("LUCHTAR_CONSOLE") == "1"
                     and not shutil.which("gh", path="/usr/bin:/bin")):
                 options.append(("system-gh", "Instalar gh de sistema — Habilitar mantenimiento de Bridge"))
@@ -619,7 +629,7 @@ class Administration:
                 options.append(("pat", "PAT en Infisical — Administrar referencia existente"))
             info = [state_row("Herramienta", installed)]
             if installed == "Instalado" or name == "Cloudflare":
-                if name == "OCI CLI" and not last_verification:
+                if oci:
                     self.ui.progress("Comprobando acceso de OCI sin solicitar la frase…")
                     evidence = []
                     try:
@@ -627,13 +637,18 @@ class Administration:
                                                      interactive=False, observe=evidence.append)
                     except (KeyboardInterrupt, OSError, ValueError, subprocess.SubprocessError):
                         pass
-                    last_verification = cloud_verification_label(name, evidence[-1] if evidence else "unconfirmed")
-                if last_verification:
+                    state = evidence[-1] if evidence else "unconfirmed"
+                    info.append(state_row("Conexión", cloud_verification_label(name, state)))
+                    if state not in ("pending_key", "not_configured"):
+                        options = [("verify", "Verificar conexión"), ("repair", "Cambiar cuenta o clave"),
+                                   ("disconnect", "Desconectar localmente")]
+                elif last_verification:
                     info.append(state_row("Última verificación", last_verification))
                 else:
                     info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
-                options += [("verify", "Verificar — Consultar estado y sesión"),
-                            ("disconnect", "Desconectar — Retirar sesión local")]
+                if not oci:
+                    options += [("verify", "Verificar — Consultar estado y sesión"),
+                                ("disconnect", "Desconectar — Retirar sesión local")]
             options.append(("versions", "Consultar versiones — " + provider["tool"] + " · Instalar o actualizar"))
             if github:
                 options.append(("git-versions", "Consultar versiones — git · Instalar o actualizar"))
@@ -653,8 +668,6 @@ class Administration:
                     if choice in ("configure", "repair"):
                         configured = self.providers.native_setup(native_name, provider, self.ui, root=cwd,
                                                                  edit=choice == "repair")
-                        if configured and name == "OCI CLI":
-                            last_verification = cloud_verification_label(name, "verified")
                         if configured and github:
                             self.providers.native_setup("Git", self.providers.NATIVE["Git"], self.ui,
                                                         root=cwd)
@@ -669,7 +682,7 @@ class Administration:
                             evidence = []
                             self.providers.native_verify(native_name, provider, self.ui, root=cwd,
                                                          interactive=True, observe=evidence.append)
-                            if evidence:
+                            if evidence and not oci:
                                 last_verification = cloud_verification_label(name, evidence[-1])
                         else:
                             self.providers.native_verify(native_name, provider, self.ui, root=cwd)
