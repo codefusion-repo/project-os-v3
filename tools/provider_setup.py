@@ -124,7 +124,7 @@ def probe(args, timeout=10, *, cwd=None, env=None, diagnostic=None, detach=False
                                     env=native_environment(args) if env is None else env,
                                     start_new_session=detach)
         if diagnostic and result.returncode:
-            diagnostic(native_failure(result.returncode, result.stderr))
+            diagnostic(native_failure(result.returncode, result.stderr, tool=Path(args[0]).name))
         return result.returncode, result.stdout
     except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
         if diagnostic:
@@ -132,7 +132,7 @@ def probe(args, timeout=10, *, cwd=None, env=None, diagnostic=None, detach=False
         return 1, ""
 
 
-def native_failure(code, stderr=""):
+def native_failure(code, stderr="", *, tool=None):
     # Only fixed categories leave this boundary. Native errors can contain credentials.
     categories = (
         (r"sso session.*(expired|invalid)|unauthorizedssotoken|token for .* does not exist|token has expired and refresh failed",
@@ -154,6 +154,12 @@ def native_failure(code, stderr=""):
         (r"unable to locate credentials|partialcredentials|invalidconfig|invalid configuration|invalidprivatekey|invalid key file|profilenotfound",
          "la CLI indicó un problema de configuración o clave"),
     )
+    if tool == "gcloud":
+        categories = (
+            (r"reauthentication (is needed|failed)|invalid_rapt|invalid_grant|token has been expired or revoked",
+             "sesión de Google Cloud vencida o inválida. Usa Reconectar"),
+            (r"does not have permission to access", "acceso denegado o recurso no visible"),
+        ) + categories
     message = stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr or ""
     category = next((label for pattern, label in categories if re.search(pattern, message, re.I)),
                     "fallo nativo sin categoría confirmada")
@@ -321,7 +327,7 @@ NATIVE = {
                  "package": "firebase-tools"},
     "AWS CLI v2": {"tool": "aws"},
     "OCI CLI": {"tool": "oci", "login": ("oci", "setup", "bootstrap")},
-    "Google Cloud CLI": {"tool": "gcloud", "login": ("gcloud", "auth", "login", "--force")},
+    "Google Cloud CLI": {"tool": "gcloud", "login": ("gcloud", "auth", "login")},
     "Infisical": {"tool": "infisical", "verify": ("infisical", "login", "status"),
                   "login": ("infisical", "login"), "logout": ("infisical", "logout"),
                   "package": "@infisical/cli"},
@@ -384,8 +390,8 @@ PROVIDER_GUIDANCE = {
         "Verificar conexión consulta las regiones de OCI con el perfil elegido.",
         "Una clave con frase requiere desbloqueo para cada uso.",),
     "Google Cloud CLI": (
-        "Completa el login de la cuenta autorizada. Si WSL no abre el navegador, usa la URL que muestra gcloud.",
-        "Verificar comprueba el token de gcloud. Para un proyecto elegido: gcloud projects describe ID --account CUENTA."),
+        "Elige una cuenta y verifica el ID del proyecto sin cambiar la configuración activa.",
+        "Las credenciales de aplicaciones (ADC) se administran aparte."),
     "ADB": (
         "Inicia únicamente el emulador o dispositivo autorizado y prepara el transporte nativo.",
         "Configurar admite host:puerto para TCP; vacío comprueba el transporte actual.",
@@ -2234,48 +2240,148 @@ def aws_command(args):
         return 1
 
 
-GCLOUD_ACCOUNT = ("gcloud", "auth", "list", "--filter=status:ACTIVE", "--format=value(account)")
 GCLOUD_ACCOUNTS = ("gcloud", "auth", "list", "--format=json(account,status)")
-GCLOUD_EMAIL = re.compile(r"[A-Za-z0-9_.+%-]+@[A-Za-z0-9.-]+")
+GCLOUD_EMAIL = re.compile(r"[A-Za-z0-9_+%][A-Za-z0-9_.+%-]*@[A-Za-z0-9.-]+")
+GCLOUD_PROJECT = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
 
 
-def gcloud_account(output):
-    account = output.strip()
-    return account if GCLOUD_EMAIL.fullmatch(account) else None
-
-
-def disconnect_gcloud(ui, run, launch, cwd):
-    name = "Google Cloud CLI"
-    _, output, reason = cloud_probe(list(GCLOUD_ACCOUNT), run=run, cwd=cwd)
-    account = gcloud_account(output) if not reason else None
-    if not account:
-        ui.show(name, [f"Cuenta activa: {reason or 'sin identidad confirmada'}. Revisa gcloud auth list."])
-        return False
-    if not ui.confirm("Desconectar Google Cloud CLI", [
-            "Revoca la cuenta activa de gcloud: " + account, "Las credenciales ADC se administran aparte."]):
-        return False
-    cloud_launch(["gcloud", "auth", "revoke", account], ui, name, "Revocación nativa",
-                 "Se comprobará si la cuenta sigue almacenada en gcloud.", cwd=cwd, launch=launch)
-    code, output, reason = cloud_probe(list(GCLOUD_ACCOUNTS), run=run, cwd=cwd)
+def gcloud_accounts(*, run=None, cwd=None):
+    """Return the native account choices, including inactive accounts, or None on ambiguity."""
+    code, output, _ = cloud_probe(list(GCLOUD_ACCOUNTS), run=run, cwd=cwd)
     try:
-        accounts = json.loads(output) if code == 0 else None
+        rows = json.loads(output) if not code else None
     except ValueError:
-        accounts = None
-    if not isinstance(accounts, list) or any(
-            not isinstance(row, dict) or not isinstance(row.get("account"), str) or not row["account"].strip()
-            for row in accounts):
-        ui.show(name, [f"Retirada de {account} sin confirmar. Consulta de cuentas almacenadas: "
-                       f"{reason or 'respuesta no reconocida'}. Comprueba gcloud auth list."])
+        return None
+    if not isinstance(rows, list):
+        return None
+    accounts = {}
+    for row in rows:
+        account = row.get("account") if isinstance(row, dict) else None
+        if not isinstance(account, str) or not GCLOUD_EMAIL.fullmatch(account) or account in accounts:
+            return None
+        accounts[account] = row.get("status") == "ACTIVE"
+    return accounts if sum(accounts.values()) <= 1 else None
+
+
+def gcloud_config_error(*, run=None, cwd=None):
+    # Flags pin the account, but native credential overrides can still change the signer.
+    _, output, reason = cloud_probe(["gcloud", "config", "list", "--format=json"], run=run, cwd=cwd)
+    try:
+        config = json.loads(output) if not reason else None
+    except ValueError:
+        config = None
+    auth = config.get("auth", {}) if isinstance(config, dict) else None
+    overrides = {"access_token_file", "credential_file_override", "impersonate_service_account",
+                 "disable_credentials", "login_config_file"}
+    if not isinstance(auth, dict) or overrides.intersection(auth) or config.get("api_endpoint_overrides"):
+        return reason or "configuración inválida o credencial sobrescrita"
+    return None
+
+
+def gcloud_project(account, project, *, run=None, cwd=None):
+    """A cached token cannot attest access. Require the chosen project's exact ID."""
+    if not GCLOUD_EMAIL.fullmatch(account):
+        return "Cuenta inválida. Usa el correo de una cuenta de gcloud."
+    if not GCLOUD_PROJECT.fullmatch(project):
+        return "ID de proyecto inválido. Usa de 6 a 30 letras minúsculas, números o guiones."
+    accounts = gcloud_accounts(run=run, cwd=cwd)
+    if accounts is None:
+        return "No se pudo leer la lista de cuentas de gcloud."
+    if account not in accounts:
+        return "Cuenta ausente en gcloud. Conecta la cuenta indicada."
+    error = gcloud_config_error(run=run, cwd=cwd)
+    if error:
+        return error
+    args = ["gcloud", "projects", "describe", project, "--account", account, "--project", project,
+            "--format=value(projectId)", "--quiet"]
+    _, output, reason = cloud_probe(args, cwd=cwd, run=run, timeout=30)
+    if reason:
+        return reason
+    if output.strip() != project:
+        return "Google Cloud no confirmó el ID de proyecto solicitado."
+    return None
+
+
+def gcloud_command(args):
+    if len(args) != 5 or args[::2] != ["--account", "--project", "--verify"]:
+        print("Uso: luchtar gcloud --account CORREO --project ID --verify", file=sys.stderr)
+        return 2
+    error = gcloud_project(args[1], args[3])
+    if error:
+        print("Google Cloud: " + error, file=sys.stderr)
+        return 1
+    print("GCLOUD_PROJECT_VERIFIED")
+    return 0
+
+
+def connect_gcloud(ui, *, account=None, cwd=None, run=None, launch=None):
+    name = "Google Cloud CLI"
+    reconnect = account is not None
+    if not reconnect:
+        account = ui.entry("Correo de la cuenta de Google Cloud")
+    if not account:
+        return None
+    if not reconnect:
+        account = account.strip().lower()
+    if not GCLOUD_EMAIL.fullmatch(account):
+        ui.show(name, ["Correo de cuenta inválido."])
         return False
-    if any(row["account"].strip().casefold() == account.casefold() for row in accounts):
-        ui.show(name, [f"La cuenta {account} sigue almacenada en gcloud. Revisa la revocación nativa."])
+    accounts = gcloud_accounts(run=run, cwd=cwd)
+    if accounts is None or (account.casefold() in {a.casefold() for a in accounts}) != reconnect:
+        ui.show(name, ["Revisa las cuentas de gcloud. Usa Reconectar para una cuenta existente."])
         return False
-    details = [f"La cuenta {account} ya no figura en las cuentas almacenadas de gcloud."]
-    active = [gcloud_account(row["account"]) for row in accounts if row.get("status") == "ACTIVE"]
-    if len(active) == 1 and active[0]:
-        details.append("Otra cuenta figura como activa: " + active[0])
-    ui.show(name, details)
+    error = gcloud_config_error(run=run, cwd=cwd)
+    if error:
+        ui.show(name, [error])
+        return False
+    if not ui.confirm("Reconectar Google Cloud" if reconnect else "Agregar cuenta de Google Cloud", [
+            account, "Abre el enlace de Google en tu navegador y vuelve a esta terminal.",
+            "Se conservan la cuenta activa, el proyecto y las credenciales de aplicaciones (ADC)."]):
+        return None
+    args = [*NATIVE[name]["login"], account, "--no-activate", "--no-launch-browser"]
+    if reconnect:
+        args.append("--force")
+    # gcloud writes the interactive URL and code prompt to stderr.
+    if not cloud_launch(args, ui, name, "Login de gcloud", "Revisa la autorización en el navegador.",
+                        cwd=cwd, launch=launch, capture_stderr=False):
+        return False
+    updated = gcloud_accounts(run=run, cwd=cwd)
+    if updated is None or updated != {**accounts, account: accounts.get(account, False)}:
+        ui.show(name, ["No se confirmó la lista de cuentas esperada. Revisa gcloud auth list."])
+        return False
+    ui.show(name, ["Cuenta disponible en gcloud. Usa Verificar proyecto para comprobar el acceso."])
     return True
+
+
+def disconnect_gcloud(ui, account, *, run=None, launch=None, cwd=None):
+    name = "Google Cloud CLI"
+    accounts = gcloud_accounts(run=run, cwd=cwd)
+    if not accounts or account not in accounts:
+        ui.show(name, ["Elige una cuenta almacenada en gcloud."])
+        return False
+    error = gcloud_config_error(run=run, cwd=cwd)
+    if error:
+        ui.show(name, [error])
+        return False
+    if not ui.confirm("Revocar acceso de Google Cloud CLI", [
+            account + (" · cuenta activa" if accounts[account] else ""),
+            "La revocación puede interrumpir otras operaciones y Jobs que usan esta cuenta.",
+            "Se conservan las demás cuentas y las credenciales de aplicaciones (ADC)."]):
+        return False
+    if gcloud_accounts(run=run, cwd=cwd) != accounts:
+        ui.show(name, ["La lista de cuentas cambió. Vuelve a elegir la cuenta."])
+        return False
+    ok = cloud_launch(["gcloud", "auth", "revoke", account], ui, name, "Revocación nativa",
+                      "Se comprobará la lista local.", cwd=cwd, launch=launch)
+    updated = gcloud_accounts(run=run, cwd=cwd)
+    if updated is None:
+        ui.show(name, ["Retirada sin confirmar. Comprueba gcloud auth list."])
+        return False
+    if any(name_in_list.casefold() == account.casefold() for name_in_list in updated):
+        ui.show(name, ["La cuenta sigue almacenada en gcloud. Revisa la revocación nativa."])
+        return False
+    ui.show(name, ["La cuenta elegida ya no figura en gcloud."])
+    return ok
 
 
 def disconnect_aws(ui, launch, cwd, *, profile="default", snapshots=None):
@@ -2329,7 +2435,8 @@ def disconnect_aws(ui, launch, cwd, *, profile="default", snapshots=None):
 
 def disconnect_cloud_cli(name, ui, run, launch, cwd):
     if name == "Google Cloud CLI":
-        return disconnect_gcloud(ui, run, launch, cwd)
+        ui.show(name, ["Elige la cuenta que quieres revocar en Integraciones."])
+        return False
     if name == "AWS CLI v2":
         return disconnect_aws(ui, launch, cwd)
     return disconnect_oci(ui)
@@ -2529,7 +2636,8 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
             methods = [dict(native_method("default_api_key", name, "oci"),
                             verify_profile=f"{launcher} oci --profile NOMBRE --verify")]
         elif name == "Google Cloud CLI":
-            methods = [native_method("native_oauth", name, provider["tool"])]
+            methods = [dict(native_method("native_oauth", name, provider["tool"]),
+                            verify_project=f"{launcher} gcloud --account CORREO --project ID --verify")]
         else:
             methods = [native_method("native_session", name, provider["tool"])]
         rows[name] = {"tools": available(tools), "authentication": methods}
@@ -3229,21 +3337,16 @@ def verify_cloud_cli(name, provider, ui, *, root, run, interactive, observe, dia
                                    "El acceso a otros recursos se verifica con su compartimento, región e identificador."])
 
 
-    context = ["Acceso a proyecto o recurso sin evaluar. Elige un destino para una lectura nativa."]
-    _, output, reason = cloud_probe(list(GCLOUD_ACCOUNT), run=run, cwd=root)
-    account = gcloud_account(output) if not reason else None
+    context = ["Acceso a proyecto o recurso sin evaluar. Usa Verificar proyecto para comprobarlo."]
+    accounts = gcloud_accounts(run=run, cwd=root)
+    active = next((a for a, selected in (accounts or {}).items() if selected), None)
+    account = active or (next(iter(accounts)) if accounts and len(accounts) == 1 else None)
     if not account:
-        return fail("Cuenta activa de gcloud", reason or "sin identidad confirmada", "Revisa gcloud auth list.", context=context)
-    context.insert(0, "Cuenta activa de gcloud: " + account)
-    _, output, reason = cloud_probe(["gcloud", "config", "list", "--format=json"], run=run, cwd=root)
-    try:
-        auth = json.loads(output).get("auth", {}) if not reason else None
-    except (ValueError, AttributeError):
-        auth = None
-    unverified = {"access_token_file", "credential_file_override", "impersonate_service_account"}
-    if not isinstance(auth, dict) or unverified.intersection(auth):
-        return fail("Configuración de gcloud", reason or "respuesta no reconocida o credencial sobrescrita",
-                    "Revisa la configuración nativa de la cuenta elegida.", context=context)
+        return fail("Cuenta de gcloud", "sin identidad única", "Elige una cuenta de Google Cloud.", context=context)
+    context.insert(0, ("Cuenta activa de gcloud: " if active else "Única cuenta de gcloud: ") + account)
+    error = gcloud_config_error(run=run, cwd=root)
+    if error:
+        return fail("Configuración de gcloud", error, "Revisa la configuración de la cuenta.", context=context)
     _, token, reason = cloud_probe(["gcloud", "auth", "print-access-token", "--account", account], run=run, cwd=root)
     if reason or not token.strip():
         return fail("Token de gcloud", reason or "respuesta sin token", "Usa Reconectar si la cuenta necesita login.", context=context)
@@ -3764,25 +3867,18 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
             ui.show(name, ["default ya tiene SSO. Elige la acción sobre el perfil."])
             return False
         return configure_aws(ui, native_launch, cwd=root, reconnect=edit, run=native_run, snapshots=snapshots)
-    if name in {"Google Cloud CLI", "Netlify"}:
+    if name == "Google Cloud CLI":
+        return connect_gcloud(ui, cwd=root, run=native_run, launch=native_launch)
+    if name == "Netlify":
         if not edit and native_verify(name, provider, ui, root=root, run=native_run):
             return True
-        if name == "Google Cloud CLI":
-            if not ui.confirm("Reconectar " + name if edit else "Configurar " + name, [
-                    "Autentica la cuenta dedicada. Si WSL no abre el navegador, abre la URL en un navegador de confianza."]):
-                return None
-            if not cloud_launch(list(provider["login"]), ui, name, "Login de gcloud", "Revisa la autorización en el navegador.",
-                                cwd=root, launch=native_launch):
-                return False
-            return native_verify(name, provider, ui, root=root, run=native_run)
-        else:
-            if not ui.confirm("Reconectar " + name if edit else "Configurar " + name,
-                              ["Completa la autenticación nativa con la cuenta dedicada."]):
-                return None
-            login = [*provider["login"], "--new"] if edit else list(provider["login"])
-            if launch(login):
-                ui.show(name, ["La configuración nativa quedó sin confirmar."])
-                return False
+        if not ui.confirm("Reconectar " + name if edit else "Configurar " + name,
+                          ["Completa la autenticación nativa con la cuenta dedicada."]):
+            return None
+        login = [*provider["login"], "--new"] if edit else list(provider["login"])
+        if launch(login):
+            ui.show(name, ["La configuración nativa quedó sin confirmar."])
+            return False
         return native_verify(name, provider, ui, root=root, run=run)
     if name == "Git":
         current_name, current_email = git_identity(run)

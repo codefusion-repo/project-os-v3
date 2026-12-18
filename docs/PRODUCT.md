@@ -10,7 +10,7 @@
 | Ubuntu | El usuario operativo conserva herramientas, sesiones y proyectos en Linux. La TUI administra una distribución por ruta gestionada. La lista de proyectos es una preferencia privada. |
 | ChatGPT | GitHub Connector opera sobre GitHub con permisos propios. [Local Bridge](../local-bridge/README.md) ejecuta Jobs en Ubuntu. Codex es una CLI opcional que comparte el mismo terminal y usuario. |
 
-En el WSL dedicado usa una cuenta operativa por proveedor y selecciona el destino por su identificador nativo. AWS admite varios perfiles de IAM Identity Center y OCI varios perfiles de firma API. Las credenciales de servicio permanecen separadas de las sesiones del operador.
+En el WSL dedicado usa una cuenta operativa por proveedor y selecciona el destino por su identificador nativo. AWS admite varios perfiles de IAM Identity Center, OCI varios perfiles de firma API y Google Cloud varias cuentas con selección de proyecto por operación. Las credenciales de servicio permanecen separadas de las sesiones del operador.
 
 El instalador interno `install.sh` acredita la procedencia del verificador del clon antes de ejecutarlo. Windows resuelve main una vez durante el registro, obtiene las fuentes oficiales por SHA y vincula esa revisión al digest administrativo y al launcher en el registro existente. El alta WSL comprueba que main aún coincide con el registro antes de preparar Ubuntu, consulta una vez el resultado del workflow de push exacto y vincula SHA e ID de CI en el staging temporal protegido durante la misma invocación, incluido su reinicio. La instalación UI usa esa acreditación (o consulta CI para su revisión seleccionada en una operación autónoma), valida bytes, permisos y dependencias con hashes locales, construye y verifica el venv real cuando es necesario (sin crear uno descartable en la preparación), y comprueba main por Git antes de publicar. El pipeline y las protecciones del repositorio garantizan los checks obligatorios; el instalador UI no audita las reglas ni exige el receipt de Bridge. El alta limpia de Windows consume tres consultas REST identificadas (main al registrar, main antes de preparar y CI), más descargas Raw y transporte Git. Las renovaciones y recuperaciones pueden requerir otras consultas. El alta de Bridge recibe solo el SHA consentido; el instalador acredita una vez el workflow de push exacto y su receipt de wheel, coteja el digest construido y conserva la guarda Git. El mantenimiento conserva SHA, CI y digest autorizados y los revalida al ejecutar con la sesión GitHub nativa. Las protecciones de main y los jobs obligatorios se administran en GitHub, no se auditan de nuevo en el consumidor.
 
@@ -79,6 +79,20 @@ luchtar oci --profile qa --verify --compartment-id "$COMPARTMENT_OCID"
 ```
 
 Las tres lecturas comprueban `ListRegions`. Sin compartimento, el éxito se comunica con `OCI_REGIONS_VERIFIED`. La lista devuelta no se imprime ni acredita suscripciones regionales. Para la raíz usa el OCID de la tenancy del perfil. Una raíz ajena se rechaza antes de consultar OCI. Para un compartimento hijo usa su propio OCID. En ambos casos [GetCompartment](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/iam/compartment/get.html) debe devolver exactamente el OCID solicitado para obtener `OCI_COMPARTMENT_VERIFIED`. Ver el compartimento no acredita acceso a sus recursos. Consulta la [validación de TUI y Jobs](../local-bridge/WSL-VALIDATION.md#oci-cli-y-jobs).
+
+### Google Cloud CLI por cuenta y proyecto
+
+En **Integraciones → Google Cloud CLI** verás las acciones directamente si hay una sola cuenta. Con varias, elige un correo de la [lista nativa](https://docs.cloud.google.com/sdk/gcloud/reference/auth/list). **Agregar cuenta** pide el correo y abre el flujo de [gcloud auth login](https://docs.cloud.google.com/sdk/gcloud/reference/auth/login) con `--no-activate --no-launch-browser`. Abre el enlace en un navegador de confianza y completa la autorización en tu terminal. **Reconectar cuenta** solicita una autorización nueva para ese correo. Conserva la cuenta y el proyecto activos. Las credenciales predeterminadas de aplicaciones (ADC), Firebase y Drive se administran por separado.
+
+**Verificar proyecto** pide el ID del proyecto. Para un Job especifica ambos identificadores en cada operación.
+
+```sh
+luchtar gcloud --account "$CUENTA" --project "$PROYECTO" --verify
+```
+
+La cuenta debe estar en gcloud. Si falta, la operación se detiene. La lectura usa [projects describe](https://docs.cloud.google.com/sdk/gcloud/reference/projects/describe) con `--account` y `--project` explícitos y requiere `resourcemanager.projects.get`. Solo devuelve `GCLOUD_PROJECT_VERIFIED` si coincide el ID. Esto acredita la lectura del proyecto. Los permisos de cada recurso se verifican por separado. `luchtar integrations --verify 'Google Cloud CLI'` solo comprueba si hay un token disponible para la cuenta activa o la única almacenada, incluso de caché.
+
+**Revocar acceso de esta cuenta** solicita confirmación. [La revocación de un usuario](https://docs.cloud.google.com/sdk/gcloud/reference/auth/revoke) invalida su token y puede interrumpir otras operaciones que lo utilicen. Para cambiar de cuenta basta elegir otra. Consulta la [prueba en TUI y Jobs](../local-bridge/WSL-VALIDATION.md#google-cloud-cli-y-jobs).
 
 ## Selector opcional de Project OS
 
