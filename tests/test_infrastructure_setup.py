@@ -889,16 +889,33 @@ else:
             prompt.return_value = "test-only"
             argv = [str(script), "n" if mode == "incompatible" else mode, "oci", "setup", "bootstrap"]
             client.upload_api_key.side_effect = ServiceError()
-            modules["oci_cli.cli"].cli.side_effect = lambda: client.upload_api_key(client, "user", Mock())
+            setup_api.prompt_for_region.side_effect = lambda: print("elegir región")
+
+            def cli(*, standalone_mode):
+                setup_api.prompt_for_region()
+                if not bootstrap.webbrowser.open_new("https://fixture.invalid"):
+                    print("https://fixture.invalid")
+                print("fixture-callback")
+                print("fixture-fingerprint")
+                print("fixture-headers", file=sys.stderr)
+                client.upload_api_key(client, "user", Mock())
+
+            modules["oci_cli.cli"].cli.side_effect = cli
+            output = io.StringIO()
             with (self.subTest(mode=mode), patch.dict(sys.modules, modules), patch.object(sys, "argv", argv),
-                  patch.object(sys, "stdin", Mock(isatty=lambda: True)), patch.object(socket, "socket"),
+                  patch.object(sys, "stdin", Mock(isatty=lambda: True)), patch.object(socket, "socket") as channel,
+                  contextlib.redirect_stdout(output), contextlib.redirect_stderr(output),
                   patch.dict(os.environ, LUCHTAR_OCI_FD="4"), self.assertRaises(SystemExit) as exit_):
                 runpy.run_path(str(script), run_name="__main__")
             if mode == "incompatible":
                 modules["oci_cli.cli"].cli.assert_not_called()
+                channel.return_value.__enter__.return_value.sendall.assert_called_once_with(b"start:version")
+                self.assertEqual(output.getvalue(), "")
                 continue
             self.assertEqual(exit_.exception.code, 79)
-            self.assertFalse(bootstrap.webbrowser.open_new("https://fixture.invalid"))
+            self.assertIn("elegir región", output.getvalue())
+            self.assertEqual(output.getvalue().count("https://fixture.invalid"), 1)
+            self.assertNotIn("fixture-", output.getvalue())
             opener.assert_not_called()
             client.delete_api_key.assert_not_called()
             self.assertEqual(bootstrap.prompt_for_passphrase(), "test-only" if mode == "s" else None)
@@ -909,6 +926,97 @@ else:
                 self.assertTrue(prompt.call_args.kwargs["confirmation_prompt"])
             else:
                 prompt.assert_not_called()
+
+    def test_oci_bootstrap_reports_stage_without_forwarding_sdk_data(self):
+        browser = load("oci_browser")
+
+        class ServiceError(Exception):
+            code = "fixture-untrusted-code"
+
+        denied = ServiceError("fixture-headers")
+        denied.status = 403
+        auth = ServiceError("fixture-response")
+        auth.status = 401
+        for case, expected, labels in (
+                ("browser", b"browser:unknown", ("Sesión", "sin confirmar")),
+                ("claims", b"browser:claims", ("Sesión", "carece de usuario")),
+                ("regions", b"regions:403", ("ListRegionSubscriptions", "403")),
+                ("home", b"home:no_home", ("región principal", "no indicó")),
+                ("upload", b"upload:401", ("UploadApiKey", "401")),
+                ("timeout", b"upload:timeout", ("UploadApiKey", "tiempo")),
+                ("network", b"upload:network", ("UploadApiKey", "TLS")),
+                ("missing", b"confirm:incomplete", ("Confirmación", "sin usuario")),
+                ("mismatch", b"confirm:mismatch", ("Confirmación", "no coinciden")),
+                ("write", b"persist:local_permission", ("Escritura local", "permiso", "revirtió"))):
+            with self.subTest(case=case):
+                client, control = Mock(), Mock()
+                client.list_region_subscriptions.return_value.data = [] if case == "home" else [Mock()]
+                if case == "regions":
+                    client.list_region_subscriptions.side_effect = denied
+                upload = client.upload_api_key
+                upload.side_effect = {"upload": auth, "timeout": TimeoutError("fixture-token"),
+                                      "network": ConnectionError("fixture-url")}.get(case)
+                upload.return_value.data.user_id = None if case == "missing" else "fixture-user"
+                upload.return_value.data.fingerprint = "fixture-other" if case == "mismatch" else "fixture-key"
+
+                def cli():
+                    if case == "browser":
+                        raise ValueError("fixture-callback")
+                    if case == "claims":
+                        try:
+                            raise KeyError("tenant")
+                        except KeyError:
+                            raise SystemExit("fixture-native-text")
+                    client.list_region_subscriptions(client, "fixture-tenancy")
+                    client.upload_api_key(client, "fixture-user", Mock(key="fixture-public"))
+                    raise PermissionError("fixture-path")
+
+                with self.assertRaises(SystemExit) as exit_:
+                    browser.enroll(cli, client, lambda key: "fixture-key", ServiceError, control)
+                self.assertEqual(exit_.exception.code, 80 if case == "write" else 81)
+                control.sendall.assert_called_once_with(expected)
+                lines = " ".join(setup.oci_failure("", exit_.exception.code, expected))
+                for label in labels:
+                    self.assertIn(label, lines)
+                self.assertNotIn("fixture-", lines)
+                if case in ("browser", "claims", "regions", "home"):
+                    upload.assert_not_called()
+                self.assertEqual(client.delete_api_key.call_count, int(case == "write"))
+
+    def test_oci_diagnostics_keep_original_failure_and_filter_untrusted_reply(self):
+        config, _ = self.oci_profiles()
+        before = config.read_bytes()
+        for packet in (b"regions:403", b"fixture-stage:fixture-secret/fixture-token", b"?"):
+            @contextlib.contextmanager
+            def launch(args, *, env, pass_fds, cwd):
+                if packet == b"?":
+                    self.stage_oci(args, env=env)
+                with socket.socket(fileno=os.dup(pass_fds[0])) as peer:
+                    peer.settimeout(2)
+                    peer.sendall(packet)
+                    yield Mock(returncode=81)
+                    if packet == b"?":
+                        self.assertEqual(peer.recv(1), b"-")
+                        peer.sendall(b"/403")
+
+            run = Mock(return_value=(1, "fixture-secret"))
+            with self.subTest(packet=packet), patch.object(setup.time, "sleep"):
+                self.assertFalse(setup.configure_oci(setup.NATIVE["OCI CLI"], self.ui, launch, edit=True, run=run))
+                message = str(self.ui.show.call_args)
+                self.assertNotIn("fixture-", message)
+                if packet == b"?":
+                    self.assertIn("GetNamespace tras dos intentos", message)
+                    self.assertIn("DeleteApiKey", message)
+                    self.assertIn("403", message)
+                    self.assertEqual(run.call_count, 2)
+                else:
+                    run.assert_not_called()
+                    if packet == b"regions:403":
+                        self.assertIn("ListRegionSubscriptions", message)
+                        self.assertIn("403", message)
+                        self.assertIn("no llegó a cargar", message)
+                self.assertEqual(config.read_bytes(), before)
+                self.assertFalse(setup.oci_pending(config.parent))
 
     def test_oci_browser_rollback_bound_to_confirmed_upload(self):
         browser = load("oci_browser")

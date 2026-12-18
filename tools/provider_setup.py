@@ -1632,12 +1632,12 @@ def activate_oci(ui, path, profile, snapshots, home, content, cwd, run, *, mode=
             or staged.remove_option(profile, "pass_phrase") != (mode == "s")
             or set(staged[profile]) != set(OCI_FIELDS) or not oci_complete(staged[profile])
             or staged[profile]["key_file"] != str(key) or not private_provider_file(key)):
-        return False, "Perfil o clave del registro sin confirmar."
+        return False, "Validación local · perfil o clave del registro sin confirmar."
     if mode:
         expected = b"ENCRYPTED PRIVATE KEY" if mode == "s" else b"PRIVATE KEY"
         with key.open("rb") as pem:
             if pem.readline(64).strip() != b"-----BEGIN " + expected + b"-----":
-                return False, "El cifrado de la nueva clave no coincide."
+                return False, "Validación local · el cifrado de la nueva clave no coincide."
     ui.progress(f"Comprobando el registro de OCI para {profile}…")
     namespace, reason, state = oci_namespace(candidate, ui, profile=profile, cwd=cwd, run=run, interactive=False)
     if mode and state == "unconfirmed":
@@ -1647,11 +1647,15 @@ def activate_oci(ui, path, profile, snapshots, home, content, cwd, run, *, mode=
     if not mode and state == "interaction_required":
         namespace, reason, _ = oci_namespace(candidate, ui, profile=profile, cwd=cwd, run=run, interactive=True)
     if not namespace:
-        return False, reason
-    with oci_config(profile, staged[profile]) as safe:
-        error = publish_oci(path, profile, snapshots, safe.read_bytes())
-        if error:
-            return False, error
+        attempts = " tras dos intentos" if mode and state == "unconfirmed" else ""
+        return False, f"GetNamespace{attempts} · {reason}."
+    try:
+        with oci_config(profile, staged[profile]) as safe:
+            error = publish_oci(path, profile, snapshots, safe.read_bytes())
+    except (OSError, ValueError) as exc:
+        return False, f"Guardado local · {subprocess_failure(exc)}."
+    if error:
+        return False, "Guardado local · " + error
     return True, f"OCI confirmó el namespace de {profile}. Perfil guardado en {staged[profile]['region']}."
 
 
@@ -1674,6 +1678,54 @@ def oci_key_in_use(path, before, home, profile, candidate):
     return False
 
 
+OCI_STAGES = {
+    b"start": "Inicio del asistente",
+    b"browser": "Sesión del navegador", b"regions": "Consulta de regiones (ListRegionSubscriptions)",
+    b"home": "Preparación de la región principal", b"prepare": "Preparación de la clave pública",
+    b"upload": "Registro de la clave (UploadApiKey)", b"confirm": "Confirmación de UploadApiKey",
+    b"persist": "Escritura local de la clave y el perfil temporal",
+}
+
+OCI_CAUSES = {
+    b"import": "no se pudo cargar OCI CLI. Revisa Consultar versiones",
+    b"version": "versión incompatible de OCI CLI. Revisa Consultar versiones",
+    b"tty": "se requiere una terminal para proteger la clave",
+    b"claims": "la sesión recibida carece de usuario o tenancy",
+    b"no_home": "Oracle no indicó una región principal",
+    b"400": "solicitud rechazada (HTTP 400)", b"401": "autenticación rechazada (HTTP 401)",
+    b"403": "acceso denegado (HTTP 403)", b"404": "recurso no encontrado o no visible (HTTP 404)",
+    b"409": "conflicto (HTTP 409)", b"429": "demasiadas solicitudes (HTTP 429)",
+    b"500": "error de Oracle (HTTP 500)", b"502": "respuesta del servidor no válida (HTTP 502)",
+    b"503": "servicio no disponible (HTTP 503)", b"504": "tiempo de espera del servidor agotado (HTTP 504)",
+    b"hidden": "sin autorización o recurso inexistente (NotAuthorizedOrNotFound)",
+    b"service": "Oracle rechazó la solicitud", b"port": "puerto 8181 ocupado",
+    b"cancel": "operación cancelada", b"timeout": "tiempo de espera agotado",
+    b"network": "fallo de conexión o TLS", b"local_permission": "permiso local denegado",
+    b"space": "espacio local insuficiente", b"incomplete": "respuesta sin usuario o huella verificables",
+    b"mismatch": "el usuario o la huella no coinciden con la carga",
+}
+
+
+def oci_failure(reason, code, packet):
+    # Decode only known categories. Even a malformed child reply must never be echoed.
+    failure, _, rollback = packet.partition(b"/")
+    stage, _, cause = failure.partition(b":")
+    unknown = "causa sin confirmar"
+    if stage in OCI_STAGES:
+        reason = f"{OCI_STAGES[stage]} · {OCI_CAUSES.get(cause, unknown)}."
+    elif code not in (None, 0, 80, 81):
+        reason = "Asistente de OCI · " + native_failure(code)
+    if code == 80:
+        cleanup = "Se revirtió la nueva clave en Oracle."
+    elif rollback:
+        cleanup = f"Reversión (DeleteApiKey) · {OCI_CAUSES.get(rollback, unknown)}. Revisa las claves API en Oracle."
+    elif stage in (b"start", b"browser", b"regions", b"home", b"prepare"):
+        cleanup = "El asistente no llegó a cargar la clave."
+    else:
+        cleanup = "Si autorizaste el alta, revisa las claves API en Oracle antes de repetirla."
+    return reason, cleanup
+
+
 def oci_bootstrap(provider, ui, launch, path, snapshots, cwd, mode, profile, run):
     executable = shutil.which(provider["tool"])
     binary = Path(executable).resolve() if executable else None
@@ -1691,50 +1743,58 @@ def oci_bootstrap(provider, ui, launch, path, snapshots, cwd, mode, profile, run
         home = Path(tempfile.mkdtemp(prefix="luchtar-oci-", dir=path.parent))
         saved = keep = False
         content = None
-        reason = "Registro con Oracle sin confirmar."
+        reason = "Asistente de OCI · sin respuesta confirmada."
+        packet = b""
         code = None
+        cleanup_warning = ""
         try:
-            parent, child = socket.socketpair()
+            # Preserve the boundary between a ready signal and a short diagnostic.
+            parent, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
             with parent, child:
                 env.update(HOME=str(home), OCI_CLI_CONFIG_FILE=str(candidate), LUCHTAR_OCI_FD=str(child.fileno()))
                 with (launch or subprocess.Popen)(command, cwd=cwd, env=env, pass_fds=(child.fileno(),)) as process:
                     child.close()
                     try:
-                        if parent.recv(1) == b"?":
+                        packet = parent.recv(96)
+                        if packet == b"?":
                             content = stream.read()
                             saved, reason = activate_oci(ui, path, profile, snapshots, home, content, cwd, run,
                                                          mode=mode, candidate=candidate)
-                    except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt):
-                        reason = "Operación interrumpida o estado local sin confirmar."
+                    except KeyboardInterrupt:
+                        reason = "Alta cancelada durante la verificación." if packet else "Alta cancelada."
+                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                        reason = f"Validación local · {subprocess_failure(exc)}."
                     finally:
                         keep = saved or oci_key_in_use(path, snapshots[path], home, profile, content)
-                        with suppress(OSError):
-                            parent.sendall(b"+" if keep else b"-")
-                        parent.close()
+                        if packet in (b"", b"?"):
+                            with suppress(OSError):
+                                parent.sendall(b"+" if keep else b"-")
                 code = process.returncode
-        except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt):
-            reason = "Operación interrumpida o estado local sin confirmar."
+                if packet == b"?" and code == 81:
+                    # The failed rollback follows the local decision. Keep both causes.
+                    packet = parent.recv(96)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            reason = f"Inicio o comunicación con el asistente · {subprocess_failure(exc)}."
+        except KeyboardInterrupt:
+            reason = "Alta interrumpida. Comprueba el estado antes de reintentar."
         finally:
             if not keep:
                 try:
                     shutil.rmtree(home)
                 except OSError:
-                    reason += " Revisa los archivos temporales de OCI en WSL."
+                    cleanup_warning = " Revisa los archivos temporales de OCI en WSL."
 
     if saved:
         ui.show("OCI CLI", [reason])
     elif keep:
-        ui.show("OCI CLI", ["Revisa la configuración local antes de reintentar. Se conservó la clave."])
+        ui.show("OCI CLI", [reason, "Revisa la configuración local antes de reintentar. Se conservó la clave."])
     elif code == 79:
         ui.show("OCI CLI", ["Oracle rechazó el alta por el límite de tres claves API de este usuario.",
                            "En Agregar perfil con nombre puedes reutilizar un acceso existente.",
-                           "Se conservan los perfiles y las claves."])
+                           "Se conservan los perfiles y las claves." + cleanup_warning])
     else:
-        if code not in (None, 0, 80, 81):
-            reason = native_failure(code)
-        cleanup = ("Se revirtió la nueva clave en Oracle." if code == 80 else
-                   "Si autorizaste el alta, revisa las claves API en Oracle antes de repetirla.")
-        ui.show("OCI CLI", [f"No se guardó {profile}. {reason}", cleanup])
+        reason, cleanup = oci_failure(reason, code, packet)
+        ui.show("OCI CLI", [f"No se guardó {profile}. {reason}", cleanup + cleanup_warning])
     return saved
 
 
