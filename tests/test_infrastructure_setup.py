@@ -276,40 +276,6 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
                 version.assert_not_called()
         self.assertFalse(target.exists())
 
-    def test_aws_existing_keys_verify_before_replacing_only_default_keys(self):
-        directory = self.home / ".aws"
-        directory.mkdir(mode=0o700)
-        path = directory / "credentials"
-        original = "[default]\naws_access_key_id = PREVIOUSFIXTURE\n[other]\nregion = eu-west-1\n"
-        path.touch(mode=0o600)
-        path.write_text(original)
-        self.ui.menu.return_value = "keys"
-        launch = Mock(side_effect=AssertionError("Native args must not contain credentials"))
-
-        def sts(_args, **options):
-            candidate = Path(options["env"]["AWS_SHARED_CREDENTIALS_FILE"])
-            self.assertEqual(candidate.stat().st_mode & 0o777, 0o600)
-            self.assertIn("fixtureSessionToken", candidate.read_text())
-            self.assertIn("[other]", candidate.read_text())
-            self.assertEqual(path.read_text(), original)
-            if interleaved:
-                config = directory / "config"
-                config.touch(mode=0o600)
-                config.write_text("# edited during STS\n")
-            return (*verdict, None)
-
-        identity = (0, '{"Arn":"arn:aws:iam::000000000000:user/fixture"}')
-        for verdict, interleaved in (((1, ""), False), (identity, True), (identity, False)):
-            self.ui.entry.side_effect = ["ASIA" + "0" * 16, "fixtureSecretNotARealCredential", "fixtureSessionToken"]
-            with patch.object(setup, "cloud_probe", side_effect=sts):
-                self.assertEqual(setup.configure_aws(self.ui, launch), verdict[0] == 0 and not interleaved)
-            if interleaved:
-                self.assertEqual(path.read_text(), original)
-                self.assertEqual((directory / "config").read_text(), "# edited during STS\n")
-        self.assertTrue(all(call.kwargs["secret"] for call in self.ui.entry.call_args_list))
-        self.assertIn("fixtureSessionToken", path.read_text())
-        launch.assert_not_called()
-
     def test_aws_inherited_auth_is_unmanaged_and_leaves_both_files_intact(self):
         name = "AWS CLI v2"
         directory = self.home / ".aws"
@@ -387,149 +353,142 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
             self.assertFalse(disconnect())
             launch.assert_not_called()
             consent = str(self.ui.confirm.call_args)
-            self.assertIn("todas sus sesiones", consent)
-            self.assertIn("intenta invalidar tokens de IAM Identity Center en remoto", consent)
+            self.assertIn("Se conservarán las sesiones", consent)
             self.ui.confirm.return_value = True
             self.assertTrue(disconnect())
-            launch.assert_called_once_with(["aws", "sso", "logout"])
-            launch.reset_mock()
-            self.assertIn("logout SSO local", str(self.ui.show.call_args))
-            self.assertIn("Invalidación remota de tokens sin confirmar", str(self.ui.show.call_args))
-            self.assertEqual(config.read_text(), base + sso)
+            launch.assert_not_called()
+            self.assertEqual(config.read_text(), base + (session if reference in sso else ""))
+            self.assertEqual(setup.aws_default()[0], "none")
 
-    def test_aws_first_setup_reaches_selector_without_a_failed_sts_dialog(self):
-        self.ui.menu.return_value = "back"
-        with (patch.object(setup, "prepare_native_tool", return_value=True),
-              patch.object(setup, "native_verify") as verify):
-            self.assertIsNone(setup.native_setup("AWS CLI v2", setup.NATIVE["AWS CLI v2"], self.ui, root=ROOT))
-        verify.assert_not_called()
-        self.ui.show.assert_not_called()
-        self.assertEqual([key for key, _ in self.ui.menu.call_args.args[1]], ["login", "sso", "keys", "back"])
-
-    def test_aws_console_verifies_staged_profile_and_requires_explicit_root_consent(self):
-        self.ui.menu.return_value = "login"
-        config = self.home / ".aws/config"
-        config.parent.mkdir(mode=0o700)
-        config.touch(mode=0o600)
-        original = b"[profile other]\nregion = original\n"
-        config.write_bytes(original)
-
-        def wizard(args, *, env):
-            self.assertEqual(args, ["aws", "login", "--profile", "default"])
-            self.assertNotIn("AWS_ACCESS_KEY_ID", env)
-            candidate = Path(env["AWS_CONFIG_FILE"])
-            self.assertNotEqual(candidate, config)
-            self.assertEqual(candidate.read_bytes(), original)
-            candidate.write_bytes(original + f"[default]\nlogin_session = {arn}\nregion = sample\n".encode())
-            return 0
-
-        def sts(ui, candidate, credentials):
-            self.assertEqual(config.read_bytes(), original)
-            self.assertIn(arn, candidate.read_text())
-            self.assertFalse(credentials.exists())
-            return identity
-
-        with (patch.object(setup, "binary_version", return_value="2.44.3"),
-              patch.dict(os.environ, {"AWS_ACCESS_KEY_ID": "ambient"}),
-              patch.object(setup, "verify_aws_candidate", side_effect=sts)):
-            for principal, ok, consent in (("user/test", False, False), ("root", True, False),
-                                           ("root", True, True), ("user/test", True, False)):
-                arn = "arn:aws:iam::000000000000:" + principal
-                identity = arn if ok else None
-                self.ui.confirm.reset_mock()
-                self.ui.confirm.side_effect = [True, consent]
-                expected = ok and (principal != "root" or consent)
-                self.assertEqual(setup.configure_aws(self.ui, wizard), expected)
-                self.assertEqual(self.ui.confirm.call_count, 2 if principal == "root" else 1)
-                if expected:
-                    self.assertIn(arn, config.read_text())
-                    self.assertEqual(config.stat().st_mode & 0o777, 0o600)
-                    config.write_bytes(original)
-                self.assertEqual(config.read_bytes(), original)
-                self.assertEqual(list(config.parent.iterdir()), [config])
-
-    def test_aws_root_reconnect_consent_precedes_shared_cache_refresh(self):
-        self.ui.menu.return_value = "login"
-        path = self.home / ".aws/config"
-        path.parent.mkdir(mode=0o700)
-        path.touch(mode=0o600)
-        root = "arn:aws:iam::000000000000:root"
-        session = f"[default]\nlogin_session = {root}\nregion = sample\n"
-        other = "[profile other]\nregion = original\n"
-        path.write_text(session + other)
-        cached = {root}
-
-        def native(args, *, env=None):
-            if args == ["aws", "logout", "--profile", "default"]:
-                cached.remove(root)
-            else:
-                self.assertEqual(args, ["aws", "login", "--profile", "default"])
-                self.assertNotEqual(Path(env["AWS_CONFIG_FILE"]), path)
-                cached.add(root)
-            return 0
-
-        launch = Mock(side_effect=native)
-        self.assertTrue(setup.disconnect_aws(self.ui, launch, ROOT))
-        self.assertFalse(cached)
-        launch.reset_mock()
-        with (patch.object(setup, "binary_version", return_value="2.44.3"),
-              patch.object(setup, "verify_aws_candidate", return_value=root) as sts):
-            self.ui.confirm.side_effect = [True, False]
-            self.assertFalse(setup.configure_aws(self.ui, launch))
-            self.assertIn("root", self.ui.confirm.call_args.args[0])
-            self.assertFalse(cached)
-            self.assertEqual(launch.call_count, 0)
-            sts.assert_not_called()
-            self.assertEqual(path.read_text(), session + other)
-
-            self.ui.confirm.side_effect = [True, True]
-            self.assertTrue(setup.configure_aws(self.ui, launch))
-            launch.assert_called_once()
-            sts.assert_called_once()
-            self.assertEqual(cached, {root})
-            self.assertEqual(path.read_text(), session + other)
-
-    def test_aws_root_in_another_profile_or_concurrent_edit_prevents_unapproved_login(self):
-        self.ui.menu.return_value = "login"
-        path = self.home / ".aws/config"
-        path.parent.mkdir(mode=0o700)
-        path.touch(mode=0o600)
-        named = "[profile other]\nlogin_session = arn:aws:iam::000000000000:root\n"
-        path.write_text(named)
-        launch = Mock()
-        with patch.object(setup, "binary_version", return_value="2.44.3"):
-            self.ui.confirm.side_effect = [True, False]
-            self.assertFalse(setup.configure_aws(self.ui, launch))
-            self.assertEqual(launch.call_count, 0)
-            self.assertEqual(path.read_text(), named)
-            path.write_text("")
-            self.ui.confirm.side_effect = lambda *_: bool(path.write_text(named))
-            self.assertFalse(setup.configure_aws(self.ui, launch))
-            self.assertEqual(launch.call_count, 0)
-            self.assertEqual(path.read_text(), named)
-
-    def test_aws_console_version_mixed_sources_and_scoped_logout(self):
-        self.ui.menu.return_value = "login"
-        launch = Mock(return_value=0)
-        with patch.object(setup, "binary_version", return_value="2.31.9"):
-            self.assertFalse(setup.configure_aws(self.ui, launch))
-        config = self.home / ".aws/config"
-        config.touch(mode=0o600)
-        session = "[default]\nlogin_session = arn:aws:iam::000000000000:user/example\n"
-        for override in ("sso_session = example", "credential_process = fixture", "aws_access_key_id = fixture"):
-            config.write_text(session + override)
-            self.assertFalse(setup.configure_aws(self.ui, launch))
-            self.assertFalse(setup.disconnect_aws(self.ui, launch, ROOT))
-        config.write_text(session)
-        self.ui.menu.return_value = "sso"
-        self.assertFalse(setup.configure_aws(self.ui, launch))
+    def test_aws_previous_login_cannot_verify_reconnect_or_restore_root(self):
+        name = "AWS CLI v2"
+        cfg = self.home / ".aws/config"
+        cfg.parent.mkdir(mode=0o700)
+        cfg.touch(mode=0o600)
+        original = b"# note\r\n[default]\r\nregion = example\r\n"
+        login = b"login_session = arn:aws:iam::000000000000:root\r\n"
+        other = b"[profile other]\r\nregion = sample\r\n"
+        cfg.write_bytes(original + login + other)
+        launch, run = Mock(return_value=0), Mock()
+        self.ui.menu.side_effect = ["back"]
+        with patch.object(setup, "native_detect", return_value="Instalado"):
+            tui.Administration(selector, setup, ui=self.ui).native(name)
+        self.assertEqual([i for i, _ in self.ui.menu.call_args.args[1]], ["disconnect", "versions", "back"])
+        for edit in (False, True):
+            with patch.object(setup, "prepare_native_tool", return_value=True):
+                self.assertFalse(setup.native_setup(name, setup.NATIVE[name], self.ui, root=ROOT, run=run,
+                                                    launch=launch, edit=edit))
+        self.assertFalse(setup.native_verify(name, setup.NATIVE[name], self.ui, root=ROOT, run=run))
         self.ui.confirm.return_value = False
         self.assertFalse(setup.disconnect_aws(self.ui, launch, ROOT))
+        self.assertEqual(cfg.read_bytes(), original + login + other)
         launch.assert_not_called()
+        run.assert_not_called()
         self.ui.confirm.return_value = True
         self.assertTrue(setup.disconnect_aws(self.ui, launch, ROOT))
         launch.assert_called_once_with(["aws", "logout", "--profile", "default"])
-        self.assertEqual(config.read_text(), session)
+        self.assertEqual(cfg.read_bytes(), original + other)
+        self.assertEqual(setup.aws_default()[0], "none")
+        self.ui.menu.side_effect = ["back"]
+        with patch.object(setup, "native_detect", return_value="Instalado"):
+            tui.Administration(selector, setup, ui=self.ui).native(name)
+        self.assertEqual([i for i, _ in self.ui.menu.call_args.args[1]], ["configure", "versions", "back"])
+        self.assertIn("SSO", self.ui.menu.call_args.args[1][0][1])
+
+    def test_aws_shared_login_failed_logout_and_concurrent_changes_are_safe(self):
+        cfg = self.home / ".aws/config"
+        cfg.parent.mkdir(mode=0o700)
+        cfg.touch(mode=0o600)
+        login = b"login_session = arn:aws:iam::000000000000:root\n"
+        original = b"[default]\n" + login + b"[profile other]\n"
+        launch = Mock(return_value=1)
+        for extra in (login, b"source_profile = default\n"):
+            cfg.write_bytes(original + extra)
+            self.assertFalse(setup.disconnect_aws(self.ui, launch, ROOT))
+            self.assertEqual(cfg.read_bytes(), original + extra)
+        launch.assert_not_called()
+        cfg.write_bytes(original)
+        self.assertFalse(setup.disconnect_aws(self.ui, launch, ROOT))
+        self.assertEqual(cfg.read_bytes(), original)
+
+        def edit(_):
+            cfg.write_bytes(original + b"# edited\n")
+            return 0
+
+        self.assertFalse(setup.disconnect_aws(self.ui, edit, ROOT))
+        self.assertEqual(cfg.read_bytes(), original + b"# edited\n")
+
+    def test_aws_sso_renew_and_switch_are_distinct_and_reject_unexpected_identity(self):
+        cfg = self.home / ".aws/config"
+        cfg.parent.mkdir(mode=0o700)
+        cfg.touch(mode=0o600)
+        base = "[default]\nregion = example\n"
+        account = "sso_account_id = 000000000000\nsso_role_name = Example\n"
+        portal = "sso_start_url = https://fixture.invalid/start\nsso_region = sample\n"
+        original = base + account + portal
+        cfg.write_text(original)
+        self.ui.menu.side_effect = ["back"]
+        with patch.object(setup, "native_detect", return_value="Instalado"):
+            tui.Administration(selector, setup, ui=self.ui).native("AWS CLI v2")
+        self.assertEqual([i for i, _ in self.ui.menu.call_args.args[1]],
+                         ["verify", "repair", "configure", "disconnect", "versions", "back"])
+        launch = Mock(return_value=0)
+        arn = "arn:aws:sts::000000000000:assumed-role/AWSReservedSSO_Example_abcdef/user"
+        opts = ["--profile", "default", "--use-device-code", "--no-browser"]
+        run = Mock(return_value=(0, json.dumps({"Arn": arn})))
+        self.assertTrue(setup.configure_aws(self.ui, launch, reconnect=True, run=run, cwd=ROOT))
+        launch.assert_called_once_with(["aws", "sso", "login", *opts])
+        self.assertEqual(cfg.read_text(), original)
+
+        def wizard(args, *, env):
+            self.assertEqual(args, ["aws", "configure", "sso", *opts])
+            candidate = Path(env["AWS_CONFIG_FILE"])
+            self.assertEqual(candidate.read_text(), base)
+            candidate.write_text(original.replace("000000000000", "111111111111"))
+            return 0
+
+        expected = arn.replace("000000000000", "111111111111")
+        for identity in ("arn:aws:iam::111111111111:root", arn, expected.replace("Example", "Other"), None):
+            with patch.object(setup, "verify_aws_candidate", return_value=identity):
+                self.assertFalse(setup.configure_aws(self.ui, wizard))
+                self.assertEqual(cfg.read_text(), original)
+        with patch.object(setup, "verify_aws_candidate", return_value=expected):
+            self.assertTrue(setup.configure_aws(self.ui, wizard))
+        self.assertIn("111111111111", cfg.read_text())
+        self.ui.entry.assert_not_called()
+
+    def test_aws_no_switch_for_dependents_or_ambiguous_wizard_output(self):
+        cfg = self.home / ".aws/config"
+        cfg.parent.mkdir(mode=0o700)
+        cfg.touch(mode=0o600)
+        original = "[profile other]\nsource_profile = default\n"
+        cfg.write_text(original)
+        launch = Mock()
+        self.assertFalse(setup.configure_aws(self.ui, launch))
+        launch.assert_not_called()
+        self.assertEqual(cfg.read_text(), original)
+        original = "[default]\nregion = example\nretry_mode = standard\n[profile other]\nregion = sample\n"
+        cfg.write_text(original)
+        role = "sso_account_id = 000000000000\nsso_role_name = Example\n"
+        portal = "sso_start_url = https://fixture.invalid/start\nsso_region = sample\n"
+        valid = original.replace("retry_mode", role + portal + "retry_mode")
+
+        def wizard(_, *, env):
+            Path(env["AWS_CONFIG_FILE"]).write_text(candidate)
+            return 0
+
+        self.ui.confirm.return_value = False
+        self.assertIsNone(setup.configure_aws(self.ui, launch))
+        launch.assert_not_called()
+        self.ui.confirm.return_value = True
+        for candidate in (valid.replace("Example", "Example\n  extra"), valid.replace("000000000000", "invalid"),
+                          valid.replace("standard", "adaptive"), valid + "[profile new]\nregion = sample\n",
+                          valid.replace("[profile other]\nregion = sample", "[profile other]\nregion = changed"),
+                          valid.replace(role, role + "login_session = arn:aws:iam::000000000000:root\n")):
+            with patch.object(setup, "verify_aws_candidate") as verify:
+                self.assertFalse(setup.configure_aws(self.ui, wizard))
+                verify.assert_not_called()
+                self.assertEqual(cfg.read_text(), original)
 
     def test_aws_sso_reports_native_stage_without_exposing_output_or_changing_default(self):
         directory = self.home / ".aws"
@@ -538,7 +497,6 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         config.touch(mode=0o600)
         original = b"[profile other]\nregion = original\n"
         config.write_bytes(original)
-        self.ui.menu.return_value = "sso"
         for diagnostic, label in (
                 ("No AWS accounts are available to you.", "sin cuentas disponibles"),
                 ("No roles are available for the account 000000000000", "sin roles disponibles"),
@@ -558,7 +516,6 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
                 self.assertEqual(list(directory.iterdir()), [config])
 
     def test_aws_sso_browser_without_account_and_role_is_not_a_profile(self):
-        self.ui.menu.return_value = "sso"
 
         def wizard(args, *, env):
             Path(env["AWS_CONFIG_FILE"]).write_text(
@@ -584,12 +541,11 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         for path, original in originals.items():
             path.touch(mode=0o600)
             path.write_bytes(original)
-        self.ui.menu.return_value = "sso"
         session = ("[default]\nsso_session = Mi sesión\nsso_account_id = 000000000000\nsso_role_name = Example\n"
                    "[sso-session 'Mi sesión']\nsso_start_url = https://fixture.invalid/start\nsso_region = sample-region\n")
 
         def wizard(args, *, env):
-            self.assertEqual(args, ["aws", "configure", "sso", "--profile", "default"])
+            self.assertEqual(args, ["aws", "configure", "sso", "--profile", "default", "--use-device-code", "--no-browser"])
             candidate = Path(env["AWS_CONFIG_FILE"])
             self.assertNotEqual(candidate, config)
             self.assertEqual(candidate.stat().st_mode & 0o777, 0o600)
@@ -604,7 +560,7 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
             self.assertFalse(Path(env["AWS_SHARED_CREDENTIALS_FILE"]).exists())
             if interleaved:
                 interleaved.write_bytes(originals[interleaved] + b"# external edit\n")
-            return 0, '{"Arn":"arn:aws:iam::000000000000:role/fixture"}', None
+            return 0, '{"Arn":"arn:aws:sts::000000000000:assumed-role/AWSReservedSSO_Example_abc/user"}', None
 
         for interleaved in (config, credentials, None):
             with patch.object(setup, "cloud_probe", side_effect=sts) as probe:
@@ -1146,6 +1102,11 @@ assert setup.integration_verify(Path.cwd(), 'OCI CLI') == 1
 
     def test_aws_verify_reports_sanitized_native_category_and_timeout(self):
         name = "AWS CLI v2"
+        config = self.home / ".aws/config"
+        config.parent.mkdir(mode=0o700)
+        config.touch(mode=0o600)
+        config.write_text("[default]\nsso_account_id = 000000000000\nsso_role_name = Example\n"
+                          "sso_region = sample\nsso_start_url = https://fixture.invalid/start\n")
         for native, expected in ((subprocess.CompletedProcess([], 253, "fixture-stdout",
                                                                "AccessDenied fixture-stderr"), "exit 253"),
                                  (subprocess.TimeoutExpired(["fixture-argv"], 20), "tiempo de espera agotado")):

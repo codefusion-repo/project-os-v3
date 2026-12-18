@@ -618,7 +618,9 @@ class Administration:
             installed = self.providers.native_detect(provider)
             options = [("configure", "Configurar — Preparar herramienta y reutilizar sesión"),
                        ("repair", "Reconectar — Volver a autenticar la cuenta")]
-            if oci:
+            if name == "AWS CLI v2":
+                options = [("configure", "Conectar con SSO")]
+            elif oci:
                 options = [("configure", "Conectar cuenta")]
             if (github and installed == "Instalado" and os.environ.get("LUCHTAR_CONSOLE") == "1"
                     and not shutil.which("gh", path="/usr/bin:/bin")):
@@ -642,11 +644,28 @@ class Administration:
                     if state not in ("pending_key", "not_configured"):
                         options = [("verify", "Verificar conexión"), ("repair", "Cambiar cuenta o clave"),
                                    ("disconnect", "Desconectar localmente")]
+                elif name == "AWS CLI v2":
+                    try:
+                        source, settings = self.providers.aws_default()
+                    except (OSError, ValueError):
+                        source = "unmanaged"
+                    if source == "sso":
+                        options = [("verify", "Verificar conexión"), ("repair", "Renovar sesión SSO"),
+                                   ("configure", "Cambiar cuenta SSO"), ("disconnect", "Desvincular cuenta SSO")]
+                        info.append(state_row("Cuenta SSO", settings["sso_account_id"] + " · " + settings["sso_role_name"]))
+                        if last_verification:
+                            info.append(state_row("Última verificación", last_verification))
+                    elif source in ("login", "config", "credentials"):
+                        options = [("disconnect", "Desconectar acceso anterior")]
+                        info.append("default conserva un vínculo anterior. Desconéctalo para usar SSO.")
+                    elif source != "none":
+                        options = []
+                        info.append("Revisa los archivos de AWS. No se puede aislar la autenticación de default.")
                 elif last_verification:
                     info.append(state_row("Última verificación", last_verification))
                 else:
                     info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
-                if not oci:
+                if not oci and name != "AWS CLI v2":
                     options += [("verify", "Verificar — Consultar estado y sesión"),
                                 ("disconnect", "Desconectar — Retirar sesión local")]
             options.append(("versions", "Consultar versiones — " + provider["tool"] + " · Instalar o actualizar"))
