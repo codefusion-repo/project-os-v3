@@ -2673,7 +2673,7 @@ class IntegrationDiscovery(unittest.TestCase):
             ("Netlify", {"NETLIFY_AUTH_TOKEN": "sentinel"}, {"NETLIFY_USE_LEGACY_AUTH_STORAGE": "1"},
              (0, '{"id":"private-account"}')),
             ("AWS CLI v2", {"AWS_ACCESS_KEY_ID": "sentinel"}, {"AWS_PROFILE": "default"},
-             (0, '{"Arn":"arn:aws:iam::123456789012:user/private-account"}')),
+             (0, '{"Arn":"arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_Test_abc/private-account"}')),
             ("OCI CLI", {"OCI_CLI_AUTH": "sentinel"}, {"OCI_CLI_AUTH": "api_key", "OCI_CLI_PROFILE": "DEFAULT"},
              (0, '{"data":"private-account"}')),
         )
@@ -2689,6 +2689,8 @@ class IntegrationDiscovery(unittest.TestCase):
                         self.assertNotIn(key, env)
                     return response
                 with (patch.dict(os.environ, overrides), patch.object(setup, "probe", side_effect=fake_probe),
+                      patch.object(setup, "aws_default", return_value=(
+                          "sso", {"sso_account_id": "123456789012", "sso_role_name": "Test"})),
                       patch.object(setup, "read_native_ini", return_value=
                                    setup.parse_native_ini(b"[DEFAULT]\nregion = fixture\n"))):
                     self.assertEqual(setup.integration_verify(ROOT, name), 0)
