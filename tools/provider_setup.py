@@ -55,17 +55,14 @@ def native_environment(args):
         # Method, domain and diagnostics must come from the selected route.
         return {key: value for key, value in os.environ.items()
                 if not key.startswith("INFISICAL_") and key not in {"LOG_LEVEL", "LOG_FORMAT", "LOG_DESTINATION"}}
-    if tool in {"aws", "oci", "gcloud"}:
+    if tool == "aws":
+        return aws_environment("default")
+    if tool in {"oci", "gcloud"}:
         home = Path.home()
-        prefix = {"aws": "AWS_", "oci": "OCI_", "gcloud": "CLOUDSDK_"}[tool]
+        prefix = "OCI_" if tool == "oci" else "CLOUDSDK_"
         env = {name: value for name, value in os.environ.items()
                if not name.startswith(prefix) and name != "GOOGLE_APPLICATION_CREDENTIALS"}
-        if tool == "aws":
-            env.update(AWS_PROFILE="default", AWS_CONFIG_FILE=str(home / ".aws/config"),
-                       AWS_SHARED_CREDENTIALS_FILE=str(home / ".aws/credentials"), AWS_PAGER="",
-                       AWS_EC2_METADATA_DISABLED="true", AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true",
-                       BOTO_CONFIG=os.devnull)
-        elif tool == "oci":
+        if tool == "oci":
             env.update(OCI_CLI_CONFIG_FILE=str(home / ".oci/config"), OCI_CLI_PROFILE="DEFAULT",
                        OCI_CLI_AUTH="api_key")
         else:
@@ -133,6 +130,9 @@ def probe(args, timeout=10, *, cwd=None, env=None, diagnostic=None, detach=False
 def native_failure(code, stderr=""):
     # Only fixed categories leave this boundary. Native errors can contain credentials.
     categories = (
+        (r"sso session.*(expired|invalid)|unauthorizedssotoken|token for .* does not exist|token has expired and refresh failed",
+         "sesión SSO ausente o vencida. Renueva la sesión"),
+        (r"when calling the GetRoleCredentials operation", "revisa la asignación de cuenta y rol en Identity Center"),
         (r"No AWS accounts are available to you", "IAM Identity Center sin cuentas disponibles"),
         (r"No roles are available for the account", "IAM Identity Center sin roles disponibles para la cuenta"),
         (r"when calling the ListAccounts operation", "AWS no pudo listar cuentas"),
@@ -143,7 +143,7 @@ def native_failure(code, stderr=""):
         (r"readtimeout|connect timeout|connection timed out|read timed out", "la CLI informó un tiempo de espera agotado"),
         (r"throttlingexception|toomanyrequests|resource_exhausted|quota.exceeded", "límite o cuota informados por la CLI"),
         (r"accessdenied|permission.denied|notauthorizedornotfound|forbidden", "acceso denegado o recurso no visible"),
-        (r"expiredtoken|invalidclienttokenid|unrecognizedclient|notauthenticated|invalid_grant|unauthenticated|sso session.*expired|unauthorizedssotoken",
+        (r"expiredtoken|invalidclienttokenid|unrecognizedclient|notauthenticated|invalid_grant|unauthenticated",
          "sesión o credencial rechazada por la CLI"),
         (r"unable to locate credentials|partialcredentials|invalidconfig|invalid configuration|invalidprivatekey|invalid key file|profilenotfound",
          "la CLI indicó un problema de configuración o clave"),
@@ -313,8 +313,7 @@ NATIVE = {
     "Firebase": {"tool": "firebase", "verify": ("firebase", "projects:list", "--non-interactive"),
                  "login": ("firebase", "login", "--no-localhost"), "logout": ("firebase", "logout"),
                  "package": "firebase-tools"},
-    "AWS CLI v2": {"tool": "aws",
-                   "verify": ("aws", "sts", "get-caller-identity", "--profile", "default", "--output", "json")},
+    "AWS CLI v2": {"tool": "aws"},
     "OCI CLI": {"tool": "oci", "login": ("oci", "setup", "bootstrap")},
     "Google Cloud CLI": {"tool": "gcloud", "login": ("gcloud", "auth", "login", "--force")},
     "Infisical": {"tool": "infisical", "verify": ("infisical", "login", "status"),
@@ -373,7 +372,7 @@ PROVIDER_GUIDANCE = {
         "Completa el login Google de Firebase CLI con la cuenta dedicada.",
         "Verificar consulta proyectos accesibles; no crea proyectos ni activa facturación."),
     "AWS CLI v2": (
-        "Conecta una sola cuenta en default mediante IAM Identity Center.",
+        "Cada perfil de IAM Identity Center elige una cuenta, un rol y una región.",
         "La región SSO corresponde al portal. Verifica los permisos de cada recurso en su región."),
     "OCI CLI": (
         "Verificar consulta el namespace de DEFAULT sin registrar claves.",
@@ -1627,6 +1626,11 @@ def aws_section_name(header, prefix):
     return None
 
 
+def aws_session(config, reference):
+    matches = [config[h] for h in config.sections() if aws_section_name(h, "sso-session") == reference]
+    return matches[0] if len(matches) == 1 else None
+
+
 def aws_sso_complete(config, settings):
     if (not re.fullmatch(r"[0-9]{12}", settings.get("sso_account_id", ""))
             or not re.fullmatch(r"[A-Za-z0-9_+=,.@-]{1,32}", settings.get("sso_role_name", ""))):
@@ -1636,23 +1640,32 @@ def aws_sso_complete(config, settings):
     reference = settings["sso_session"]
     if not reference:
         return False
-    sessions = [config[header] for header in config.sections()
-                if aws_section_name(header, "sso-session") == reference]
-    if len(sessions) != 1:
+    session = aws_session(config, reference)
+    if not session or (AWS_AUTH_FIELDS - AWS_SSO_PORTAL_FIELDS).intersection(session):
         return False
-    session = sessions[0]
     return (all(session.get(key) for key in AWS_SSO_PORTAL_FIELDS) and
             all(settings.get(key, value) == value for key, value in session.items()))
 
 
-def aws_default_method(config, credentials):
-    settings = config["default"] if config.has_section("default") else {}
-    stored = credentials["default"] if credentials.has_section("default") else {}
+def aws_header(profile):
+    return "default" if profile == "default" else "profile " + profile
+
+
+def aws_profile_name(profile):
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", profile)
+                and (profile == "default" or profile.lower() != "default"))
+
+
+def aws_method(config, credentials, profile):
+    header = aws_header(profile)
+    settings = config[header] if config.has_section(header) else {}
+    stored = credentials[profile] if credentials.has_section(profile) else {}
     keys_in_config = bool(set(AWS_KEY_FIELDS).intersection(settings))
     keys_in_credentials = bool(set(AWS_KEY_FIELDS).intersection(stored))
-    # Removing an override or adding a default section can expose inherited auth.
+    # Removing an override or adding a section can expose inherited auth.
     if (AWS_AUTH_FIELDS.intersection(config.defaults().keys() | credentials.defaults().keys())
-            or any(aws_section_name(header, "profile") == "default" for header in config.sections())
+            or not aws_profile_name(profile)
+            or any(h != header and aws_section_name(h, "profile") == profile for h in config.sections())
             or AWS_OTHER_AUTH.intersection(settings.keys() | stored.keys())
             or "login_session" in stored or AWS_SSO_FIELDS.intersection(stored)
             or (keys_in_config and keys_in_credentials)):
@@ -1663,6 +1676,8 @@ def aws_default_method(config, credentials):
         return "login" if settings["login_session"].startswith("arn:") else "unmanaged"
     if AWS_SSO_FIELDS.intersection(settings):
         if keys_in_config or keys_in_credentials:
+            return "unmanaged"
+        if "region" in stored and "region" in settings and stored["region"] != settings["region"]:
             return "unmanaged"
         return "sso" if aws_sso_complete(config, {**settings, **stored}) else "unmanaged"
     if keys_in_config or keys_in_credentials:
@@ -1680,40 +1695,70 @@ def aws_files(directory):
 def aws_unchanged(snapshots, ui):
     if native_ini_unchanged(snapshots):
         return True
-    ui.show("AWS CLI v2", ["AWS config o credentials cambió durante la operación. Revisa default antes de reintentar."])
+    if ui:
+        ui.show("AWS CLI v2", ["AWS config o credentials cambió durante la operación. Revisa el perfil antes de reintentar."])
     return False
 
 
-def aws_default_referenced(config, credentials):
-    return any(doc[section].get("source_profile") == "default"
+def aws_referenced(config, credentials, profile):
+    return any(doc[section].get("source_profile") == profile
                for doc in (config, credentials) for section in doc.sections())
 
 
-def aws_default():
-    snapshots = aws_files(Path.home() / ".aws")
+def aws_profiles(snapshots):
     config, credentials = (parse_aws_ini(data) for data in snapshots.values())
-    source = aws_default_method(config, credentials)
-    return source, config["default"] if source == "sso" else None
+    profiles = {}
+    for header in config.sections():
+        profile = "default" if header == "default" else aws_section_name(header, "profile")
+        if profile and header == aws_header(profile) and aws_method(config, credentials, profile) == "sso":
+            profiles[profile] = config[header]
+    return aws_method(config, credentials, "default"), profiles
 
 
-def aws_without_fields(content, fields):
-    """Drop explicit default fields only. Keep comments, newlines and other profiles byte-for-byte."""
-    expected = parse_aws_ini(content)
-    for field in fields:
-        expected.remove_option("default", field)
-    lines = []
+def aws_publish(path, contents, snapshots, ui):
+    # Serialize the final compare + replace between local administrators.
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return write_private_provider_file(path, lambda stream: stream.write(contents),
+                                           before_replace=lambda: aws_unchanged(snapshots, ui))
+    finally:
+        os.close(fd)
+
+
+def aws_blocks(content):
+    """Retain comments and native line endings even when the wizard rewrites the whole file."""
+    blocks = {None: []}
     section = None
     for line in content.decode().splitlines(keepends=True):
-        header = expected.SECTCRE.match(line.strip())
+        header = configparser.ConfigParser.SECTCRE.match(line.strip())
         if header:
             section = header["header"]
-        option = re.match(r"\s*([a-zA-Z_]+)\s*[:=]", line)
-        if section != "default" or not option or option[1].lower() not in fields:
-            lines.append(line)
-    result = "".join(lines)
+            blocks[section] = []
+        blocks[section].append(line)
+    return blocks
+
+
+def aws_render(blocks, expected):
+    result = ""
+    for lines in blocks.values():
+        if result and not result.endswith(("\n", "\r")):
+            result += "\n"
+        result += "".join(lines)
     if parse_aws_ini(result.encode()) != expected:
         raise ValueError("Ambiguous AWS configuration")
     return result
+
+
+def aws_without_fields(content, fields, target="default"):
+    expected = parse_aws_ini(content)
+    for field in fields:
+        expected.remove_option(target, field)
+    blocks = aws_blocks(content)
+    option = re.compile(r"\s*([a-zA-Z_]+)\s*[:=]")
+    blocks[target] = [line for line in blocks[target]
+                      if not (match := option.match(line)) or match[1].lower() not in fields]
+    return aws_render(blocks, expected)
 
 
 def aws_matches_sso(arn, settings):
@@ -1723,41 +1768,45 @@ def aws_matches_sso(arn, settings):
         rf"arn:[\w-]+:sts::{account}:assumed-role/AWSReservedSSO_{role}_[0-9a-fA-F]+/[^/]+", arn))
 
 
-def configure_aws(ui, launch, *, cwd=None, reconnect=False, run=None):
+def configure_aws(ui, launch, *, cwd=None, profile="default", reconnect=False, run=None, snapshots=None):
     name = "AWS CLI v2"
     directory = Path.home() / ".aws"
     if not owned_directory(directory, create=True) or any(os.path.lexists(p / ".git") for p in directory.parents):
         raise PermissionError("Unsafe AWS configuration directory")
     path = directory / "config"
-    snapshots = aws_files(directory)
+    snapshots = snapshots or aws_files(directory)
+    header = aws_header(profile)
     original, stored = (parse_aws_ini(data) for data in snapshots.values())
-    source = aws_default_method(original, stored)
-    if source not in ("none", "sso"):
-        ui.show(name, ["default usa un acceso anterior, heredado o mixto. Revisa Desconectar antes de usar SSO."])
+    source = aws_method(original, stored, profile)
+    if profile != "default" and not reconnect and (original.has_section(header) or stored.has_section(profile)):
+        ui.show(name, ["Nombre de perfil ocupado. Elige otro para conservar el acceso existente."])
         return False
-    if not reconnect and aws_default_referenced(original, stored):
-        ui.show(name, ["Otro perfil depende de default. Se conservó su acceso."])
+    if source not in ("none", "sso"):
+        ui.show(name, ["Nombre inválido o autenticación anterior, heredada o mixta. Revisa la configuración."])
+        return False
+    if not reconnect and aws_referenced(original, stored, profile):
+        ui.show(name, ["Otro perfil depende de esta configuración. Se conservó su acceso."])
         return False
     if reconnect and source != "sso":
-        ui.show(name, ["No hay una cuenta SSO en default. Elige Conectar con SSO."])
+        ui.show(name, ["No se encontró el perfil SSO elegido."])
         return False
-    guidance = (["Renueva únicamente la cuenta y el rol actuales. Para otra cuenta usa Cambiar cuenta SSO."]
+    guidance = ([f"Renueva {profile} con la misma identidad. La sesión puede ser compartida."]
                 if reconnect else [
                     "Usa un nombre de sesión nuevo para otra identidad, la URL del portal y su región SSO.",
                     "Acepta sso:account:access con Intro. Elige cuenta, rol y región de trabajo.",
-                    "Solo se guardará default si STS confirma la cuenta y el rol."])
+                    f"Solo se guardará {profile} si STS confirma la cuenta y el rol."])
     if not ui.confirm("IAM Identity Center", guidance + [
             "Abre el enlace en una ventana privada y autoriza el código con tu usuario del portal.",
             "AWS puede actualizar su caché compartida aunque no se guarde el perfil."]):
         return None
     if not aws_unchanged(snapshots, ui):
         return False
-    options = ["--profile", "default", "--use-device-code", "--no-browser"]
+    options = ["--profile", profile, "--use-device-code", "--no-browser"]
     action = "Comprueba la cuenta y el rol en el portal de AWS y la región SSO."
     if reconnect:
         return (cloud_launch(["aws", "sso", "login", *options], ui, name, "Renovación SSO", action,
-                             cwd=cwd, launch=launch) and aws_unchanged(snapshots, ui) and
-                native_verify(name, NATIVE[name], ui, root=cwd, run=run, interactive=True))
+                             cwd=cwd, launch=launch, env=aws_environment(profile)) and
+                verify_aws(ui, profile, snapshots, run=run))
     with tempfile.TemporaryDirectory(dir=directory, prefix=".aws-verify-") as folder:
         candidate = Path(folder) / "config"
         credentials = Path(folder) / "credentials"
@@ -1767,67 +1816,147 @@ def configure_aws(ui, launch, *, cwd=None, reconnect=False, run=None):
             data = aws_without_fields(data, AWS_SSO_FIELDS).encode()
         candidate.write_bytes(data)
         command = ["aws", "configure", "sso", *options]
-        env = {**native_environment(command), "AWS_CONFIG_FILE": str(candidate),
-               "AWS_SHARED_CREDENTIALS_FILE": str(credentials)}
+        env = aws_environment(profile, candidate)
         if not cloud_launch(command, ui, name, "IAM Identity Center", action, cwd=cwd, launch=launch, env=env):
             return False
         contents = private_provider_bytes(candidate)
         staged = parse_aws_ini(contents)
-        added = set(staged.sections()) - set(original.sections()) - {"default"}
-        reference = staged.get("default", "sso_session", fallback=None)
-        if not all(staged.get("default", field, fallback=None) for field in AWS_SSO_ROLE_FIELDS):
+        added = set(staged.sections()) - set(original.sections()) - {header}
+        reference = staged.get(header, "sso_session", fallback=None)
+        if not all(staged.get(header, field, fallback=None) for field in AWS_SSO_ROLE_FIELDS):
             ui.show(name, ["Faltan cuenta y rol confirmados. Revisa la asignación en el portal y sso:account:access."])
             return False
         editable = AWS_SSO_FIELDS | {"region", "output"}
-        before = original["default"] if original.has_section("default") else original.defaults()
-        if (aws_default_method(staged, stored) != "sso" or os.path.lexists(credentials)
-                or staged.defaults() != original.defaults()
-                or any(staged["default"].get(k) != before.get(k)
-                       for k in (set(before) | set(staged["default"])) - editable)
-                or any(section != "default" and (not staged.has_section(section) or staged[section] != original[section])
-                       for section in original.sections())
-                or any(not reference or aws_section_name(header, "sso-session") != reference for header in added)):
-            ui.show(name, ["default sin confirmar o cambios fuera de su configuración. Se conservó el original."])
+        before = original[header] if original.has_section(header) else original.defaults()
+        if (aws_method(staged, stored, profile) != "sso" or os.path.lexists(credentials)
+                or (profile != "default" and (not reference or not aws_region(staged[header])))
+                or any(staged[header].get(k) != before.get(k)
+                       for k in (set(before) | set(staged[header])) - editable)
+                or any(not reference or aws_section_name(h, "sso-session") != reference for h in added)
+                or (added and any(original[h].get("sso_session") == reference for h in original.sections()
+                                  if h != header))):
+            ui.show(name, ["Perfil sin confirmar, región ausente o cambios ajenos. Se conservó el original."])
             return False
-        identity = verify_aws_candidate(ui, candidate, credentials)
-        if not identity:
+        blocks = aws_blocks(snapshots[path] or b"")
+        blocks.update((h, lines) for h, lines in aws_blocks(contents).items() if h == header or h in added)
+        try:
+            # Rendering with the original unrelated sections must reproduce the wizard's settings exactly.
+            contents = aws_render(blocks, staged).encode()
+        except ValueError:
+            ui.show(name, ["El asistente cambió otras secciones. Se conservó el original."])
             return False
-        if not aws_matches_sso(identity, staged["default"]):
-            ui.show(name, ["STS no confirmó la cuenta y el rol SSO elegidos. Se conservó el original."])
+        candidate.write_bytes(contents)
+        reason = aws_sts(profile, staged[header], env, run=run)
+        if reason:
+            ui.show(name, [f"STS del candidato: {reason}. Se conservó el original."])
             return False
         if private_provider_bytes(candidate) != contents or os.path.lexists(credentials):
             ui.show(name, ["La configuración candidata cambió durante la verificación. Se conservó el original."])
             return False
-        if not write_private_provider_file(path, lambda stream: stream.write(contents.decode()),
-                                           before_replace=lambda: aws_unchanged(snapshots, ui)):
+        if not aws_publish(path, contents.decode(), snapshots, ui):
             return False
-    ui.show(name, ["SSO verificado en default.", "Identidad STS: " + identity,
+    ui.show(name, [f"SSO verificado en {profile}.",
                    "Verifica el acceso por separado con la región y el recurso elegidos."])
     return True
 
 
-def verify_aws_candidate(ui, config, credentials):
-    args = list(NATIVE["AWS CLI v2"]["verify"])
-    env = {**native_environment(args), "AWS_CONFIG_FILE": str(config),
-           "AWS_SHARED_CREDENTIALS_FILE": str(credentials)}
-    code, output, reason = cloud_probe(args, timeout=20, env=env)
-    arn = aws_identity((code, output))
-    if not arn:
-        ui.show("AWS CLI v2", [f"STS del candidato: {reason or 'respuesta sin ARN confirmado'}.",
-                               "Comprueba la credencial, la región y la conectividad antes de reintentar."])
-    return arn
+def aws_region(settings):
+    return re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", settings.get("region", ""))
 
 
-def aws_identity(result):
-    code, output = result
-    if code == 0:
-        try:
-            arn = json.loads(output)["Arn"]
-            if isinstance(arn, str) and re.fullmatch(r"arn:[!-~]{1,1024}", arn):
-                return arn
-        except (ValueError, KeyError, TypeError):
-            pass
-    return None
+def aws_environment(profile, candidate=None):
+    home = Path.home()
+    config = candidate or home / ".aws/config"
+    env = {k: os.environ[k] for k in ("PATH", "TERM", "LANG", "LC_ALL") if k in os.environ}
+    env.update(HOME=str(home), AWS_CONFIG_FILE=str(config), AWS_PROFILE=profile,
+               AWS_SHARED_CREDENTIALS_FILE=str(config.with_name("credentials")), AWS_PAGER="",
+               AWS_CLI_AUTO_PROMPT="off", AWS_EC2_METADATA_DISABLED="true",
+               AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true", BOTO_CONFIG=os.devnull)
+    return env
+
+
+def aws_sts(profile, settings, env, *, run=None):
+    args = ["aws", "sts", "get-caller-identity", "--profile", profile, "--output", "json"]
+    code, output, reason = cloud_probe(args, timeout=20, env=env, run=run)
+    if code:
+        return reason or "STS sin confirmar"
+    try:
+        identity = json.loads(output)
+        if (identity["Account"] == settings["sso_account_id"] and isinstance(identity["Arn"], str)
+                and aws_matches_sso(identity["Arn"], settings)):
+            return None
+    except (ValueError, KeyError, TypeError):
+        pass
+    return "cuenta o rol SSO sin confirmar"
+
+
+def verify_aws(ui, profile, snapshots, *, run=None, diagnose=None):
+    if not aws_unchanged(snapshots, ui):
+        return False
+    _, profiles = aws_profiles(snapshots)
+    reason = (aws_sts(profile, profiles[profile], aws_environment(profile), run=run)
+              if profile in profiles else "perfil sin SSO válido")
+    if not native_ini_unchanged(snapshots):
+        reason = "configuración modificada durante la verificación"
+    if diagnose and reason:
+        diagnose("Identidad STS sin confirmar: " + reason)
+    if ui:
+        ui.show("AWS CLI v2", [f"Identidad STS de {profile}: {reason or 'confirmada'}.",
+                              "Verifica el acceso por separado con la región y el recurso elegidos."])
+    return not reason
+
+
+def aws_job_config(profile, settings):
+    # Freeze only this assignment and portal. No other profiles, plugins, endpoints or credential sources.
+    isolated = configparser.ConfigParser(interpolation=None)
+    isolated[aws_header(profile)] = {k: v for k, v in settings.items() if k in AWS_SSO_FIELDS | {"region"}}
+    if "sso_session" in settings:
+        session = aws_session(settings.parser, settings["sso_session"])
+        isolated[session.name] = {k: v for k, v in session.items()
+                                  if k in AWS_SSO_PORTAL_FIELDS | {"sso_registration_scopes"}}
+    return isolated
+
+
+def aws_command(args):
+    """One API operation. Never forward arbitrary CLI options or a shell command."""
+    profile = args[1] if args[:1] == ["--profile"] and len(args) >= 3 else ""
+    operation = args[2:]
+    verify = operation == ["--verify"]
+    api = (len(operation) in (2, 4)
+           and all(re.fullmatch("[a-z][a-z0-9-]*", word) for word in operation[:2])
+           and operation[0] not in {"configure", "login", "logout", "sso", "sso-oidc", "history"}
+           and (len(operation) == 2 or (operation[2] == "--cli-input-json" and operation[3].startswith("{"))))
+    if not aws_profile_name(profile) or not (verify or api):
+        print("Uso: luchtar aws --profile NOMBRE --verify | SERVICIO OPERACIÓN [--cli-input-json OBJETO]",
+              file=sys.stderr)
+        return 2
+    directory = Path.home() / ".aws"
+    try:
+        snapshots = aws_files(directory)
+        _, profiles = aws_profiles(snapshots)
+        if profile not in profiles or not aws_region(profiles[profile]):
+            print("AWS: falta el perfil SSO o su región de trabajo.", file=sys.stderr)
+            return 1
+        settings = profiles[profile]
+        with tempfile.TemporaryDirectory(dir=directory, prefix=".aws-job-") as folder:
+            candidate = Path(folder) / "config"
+            candidate.touch(mode=0o600)
+            with candidate.open("w") as stream:
+                aws_job_config(profile, settings).write(stream)
+            env = aws_environment(profile, candidate)
+            snapshots.update(aws_files(candidate.parent))
+            reason = aws_sts(profile, settings, env)
+            if reason or not native_ini_unchanged(snapshots):
+                print("AWS: " + (reason or "configuración modificada durante la verificación"), file=sys.stderr)
+                return 1
+            if verify:
+                print("AWS_STS_IDENTITY_VERIFIED")
+                return 0
+            return execute(["aws", "--profile", profile, *operation], env=env,
+                           diagnostic=lambda error: print("Operación AWS: " + error, file=sys.stderr))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print("AWS: operación sin confirmar. Revisa la CLI y la configuración local.", file=sys.stderr)
+        return 1
 
 
 GCLOUD_ACCOUNT = ("gcloud", "auth", "list", "--filter=status:ACTIVE", "--format=value(account)")
@@ -1874,20 +2003,20 @@ def disconnect_gcloud(ui, run, launch, cwd):
     return True
 
 
-def disconnect_aws(ui, launch, cwd):
+def disconnect_aws(ui, launch, cwd, *, profile="default", snapshots=None):
     name = "AWS CLI v2"
     directory = Path.home() / ".aws"
-    snapshots = aws_files(directory)
+    snapshots = snapshots or aws_files(directory)
     config, credentials = (parse_aws_ini(content) for content in snapshots.values())
-    source = aws_default_method(config, credentials)
-    if source in ("unmanaged", "incomplete_credentials"):
-        ui.show(name, ["Método de default heredado, mixto, incompleto o no gestionado. Revisa los archivos nativos de AWS."])
+    source = aws_method(config, credentials, profile)
+    if source in ("unmanaged", "incomplete_credentials") or (profile != "default" and source != "sso"):
+        ui.show(name, ["Método de acceso heredado, mixto, incompleto o no gestionado. Revisa los archivos nativos de AWS."])
         return False
     if source == "none":
         ui.show(name, ["No se observó una fuente gestionable en default. Comprueba el método nativo."])
         return False
-    if aws_default_referenced(config, credentials):
-        ui.show(name, ["Otro perfil depende de default. Se conservó su acceso."])
+    if aws_referenced(config, credentials, profile):
+        ui.show(name, ["Otro perfil depende de esta configuración. Se conservó su acceso."])
         return False
     if source == "login":
         session = config["default"]["login_session"]
@@ -1900,27 +2029,26 @@ def disconnect_aws(ui, launch, cwd):
                   "Los procesos que ya cargaron credenciales pueden seguir usándolas hasta que expiren."]
     elif source == "sso":
         fields = AWS_SSO_FIELDS
-        notice = ["Se quitará la cuenta SSO de default. Se conservarán las sesiones y la caché de AWS.",
+        notice = [f"Se quitará el vínculo local SSO de {profile}. Se conservarán las sesiones y la caché de AWS.",
                   "El cierre de sesión de la CLI afectaría a todas las cuentas SSO."]
     else:
         fields = AWS_KEY_FIELDS
         notice = [f"Se retirarán las claves de default en ~/.aws/{source}. Se conservan los demás ajustes.",
                   "La revocación remota se gestiona en AWS."]
     path = directory / ("credentials" if source == "credentials" else "config")
-    updated = aws_without_fields(snapshots[path], fields)
+    updated = aws_without_fields(snapshots[path], fields, aws_header(profile))
     if not ui.confirm("Desconectar AWS CLI v2", notice) or not aws_unchanged(snapshots, ui):
         return False
     if source == "login" and not cloud_launch(
             ["aws", "logout", "--profile", "default"], ui, name, "Salida de la consola",
             "Comprueba la sesión local de default. Se conservó el vínculo.", cwd=cwd, launch=launch):
         return False
-    if not write_private_provider_file(path, lambda stream: stream.write(updated),
-                                       before_replace=lambda: aws_unchanged(snapshots, ui)):
+    if not aws_publish(path, updated, snapshots, ui):
         return False
-    if aws_default()[0] != "none":
-        ui.show(name, ["Retirada local sin confirmar. Revisa la fuente de credenciales de default en AWS."])
+    if private_provider_bytes(path) != updated.encode():
+        ui.show(name, ["Retirada local sin confirmar. Revisa la configuración en AWS."])
         return False
-    ui.show(name, ["Se desvinculó default. Puedes conectar una cuenta con SSO."])
+    ui.show(name, [f"Se desvinculó {profile}. Puedes conectar una cuenta con SSO."])
     return True
 
 
@@ -2121,8 +2249,11 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
                               configured(config / "drive/session.json"), route="project-os-drive")]
         elif name == "ADB":
             methods = [method("device_transport", "adb devices (may start ADB)")]
-        elif name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI"}:
-            native = {"AWS CLI v2": "default_profile", "OCI CLI": "default_api_key",
+        elif name == "AWS CLI v2":
+            methods = [dict(native_method("sso_profile", name, "aws"),
+                            verify_profile=f"{launcher} aws --profile NOMBRE --verify")]
+        elif name in {"OCI CLI", "Google Cloud CLI"}:
+            native = {"OCI CLI": "default_api_key",
                       "Google Cloud CLI": "native_oauth"}
             methods = [native_method(native[name], name, provider["tool"])]
         else:
@@ -2792,18 +2923,12 @@ def verify_cloud_cli(name, provider, ui, *, root, run, interactive, observe, dia
 
     if name == "AWS CLI v2":
         try:
-            source, settings = aws_default()
+            ok = verify_aws(ui, "default", aws_files(Path.home() / ".aws"), run=run, diagnose=diagnose)
         except (OSError, ValueError) as exc:
             return fail("Configuración local de AWS", subprocess_failure(exc), "Revisa los archivos nativos.")
-        if source != "sso":
-            return fail("AWS", "default sin SSO", "Conecta una cuenta de IAM Identity Center.")
-        code, output, reason = cloud_probe(list(provider["verify"]), run=run, cwd=root, timeout=20)
-        arn = aws_identity((code, output))
-        if not aws_matches_sso(arn, settings):
-            return fail("Identidad STS de default", reason or "cuenta o rol SSO sin confirmar",
-                        "Revisa la sesión, configuración y conectividad.")
-        return report("verified", ["Identidad STS de default: " + arn,
-                                   "Verifica el acceso por separado con la región y el recurso elegidos."])
+        if observe:
+            observe("verified" if ok else "unconfirmed")
+        return ok
     if name == "OCI CLI":
         path = Path.home() / ".oci/config"
         try:
@@ -3360,7 +3485,11 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
             ui.show(name, ["Configuración cancelada. No se modificó DEFAULT."])
         return bool(ok)
     if name == "AWS CLI v2":
-        return configure_aws(ui, native_launch, cwd=root, reconnect=edit, run=native_run)
+        snapshots = aws_files(Path.home() / ".aws")
+        if not edit and aws_profiles(snapshots)[0] == "sso":
+            ui.show(name, ["default ya tiene SSO. Elige la acción sobre el perfil."])
+            return False
+        return configure_aws(ui, native_launch, cwd=root, reconnect=edit, run=native_run, snapshots=snapshots)
     if name in {"Google Cloud CLI", "Netlify"}:
         if not edit and native_verify(name, provider, ui, root=root, run=native_run):
             return True

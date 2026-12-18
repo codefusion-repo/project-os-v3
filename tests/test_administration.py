@@ -2499,6 +2499,8 @@ class IntegrationDiscovery(unittest.TestCase):
         self.assertEqual(set(empty["toolchains"]), set(setup.build_toolchains().TOOLS))
         self.assertEqual(empty["integrations"]["Git y GitHub"]["tools"], {"git": True, "gh": False})
         self.assertFalse(empty["integrations"]["ADB"]["tools"]["adb"])
+        aws = empty["integrations"]["AWS CLI v2"]["authentication"][0]
+        self.assertEqual(aws["verify_profile"], "luchtar aws --profile NOMBRE --verify")
         self.assertEqual(empty["toolchains"]["node"]["authentication"], "not_applicable")
         absent = empty["integrations"]["Infisical"]["authentication"]
         self.assertEqual([method["state"] for method in absent], ["not_configured", "not_configured"])
@@ -2669,11 +2671,16 @@ class IntegrationDiscovery(unittest.TestCase):
                 self.assertEqual(json.loads(out.getvalue())["state"], expected)
 
     def test_selective_native_routes_use_existing_identity_guards(self):
+        cfg = self.home / ".aws/config"
+        cfg.parent.mkdir(mode=0o700)
+        cfg.touch(mode=0o600)
+        cfg.write_text("[default]\nsso_account_id = 123456789012\nsso_role_name = Test\n"
+                       "sso_region = sample\nsso_start_url = https://fixture.invalid/start\n")
         cases = (
             ("Netlify", {"NETLIFY_AUTH_TOKEN": "sentinel"}, {"NETLIFY_USE_LEGACY_AUTH_STORAGE": "1"},
              (0, '{"id":"private-account"}')),
             ("AWS CLI v2", {"AWS_ACCESS_KEY_ID": "sentinel"}, {"AWS_PROFILE": "default"},
-             (0, '{"Arn":"arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_Test_abc/private-account"}')),
+             (0, '{"Account":"123456789012","Arn":"arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_Test_abc/private-account"}')),
             ("OCI CLI", {"OCI_CLI_AUTH": "sentinel"}, {"OCI_CLI_AUTH": "api_key", "OCI_CLI_PROFILE": "DEFAULT"},
              (0, '{"data":"private-account"}')),
         )
@@ -2681,7 +2688,7 @@ class IntegrationDiscovery(unittest.TestCase):
             with self.subTest(name=name), contextlib.redirect_stdout(io.StringIO()) as out:
                 calls = []
                 def fake_probe(args, **kwargs):
-                    env = setup.native_environment(args)
+                    env = kwargs.get("env") or setup.native_environment(args)
                     calls.append((args, kwargs, env))
                     for key, value in required.items():
                         self.assertEqual(env[key], value)
@@ -2689,8 +2696,6 @@ class IntegrationDiscovery(unittest.TestCase):
                         self.assertNotIn(key, env)
                     return response
                 with (patch.dict(os.environ, overrides), patch.object(setup, "probe", side_effect=fake_probe),
-                      patch.object(setup, "aws_default", return_value=(
-                          "sso", {"sso_account_id": "123456789012", "sso_role_name": "Test"})),
                       patch.object(setup, "read_native_ini", return_value=
                                    setup.parse_native_ini(b"[DEFAULT]\nregion = fixture\n"))):
                     self.assertEqual(setup.integration_verify(ROOT, name), 0)
@@ -2699,6 +2704,9 @@ class IntegrationDiscovery(unittest.TestCase):
                     self.assertEqual(args[:6], ["oci", "os", "ns", "get", "--config-file",
                                                 str(Path.home() / ".oci/config")])
                     self.assertTrue(options["detach"])
+                elif name == "AWS CLI v2":
+                    self.assertEqual(calls[0][0], ["aws", "sts", "get-caller-identity", "--profile", "default",
+                                                    "--output", "json"])
                 else:
                     self.assertEqual(calls[0][0], list(setup.NATIVE[name]["verify"]))
                 self.assertNotIn("private-account", out.getvalue())
