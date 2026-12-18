@@ -10,7 +10,7 @@
 | Ubuntu | El usuario operativo conserva herramientas, sesiones y proyectos en Linux. La TUI administra una distribución por ruta gestionada. La lista de proyectos es una preferencia privada. |
 | ChatGPT | GitHub Connector opera sobre GitHub con permisos propios. [Local Bridge](../local-bridge/README.md) ejecuta Jobs en Ubuntu. Codex es una CLI opcional que comparte el mismo terminal y usuario. |
 
-En el WSL dedicado usa una cuenta operativa por proveedor y selecciona el destino por su identificador nativo. AWS admite varios perfiles de IAM Identity Center. Las credenciales de servicio permanecen separadas de las sesiones del operador.
+En el WSL dedicado usa una cuenta operativa por proveedor y selecciona el destino por su identificador nativo. AWS admite varios perfiles de IAM Identity Center y OCI varios perfiles de firma API. Las credenciales de servicio permanecen separadas de las sesiones del operador.
 
 El instalador interno `install.sh` acredita la procedencia del verificador del clon antes de ejecutarlo. Windows resuelve main una vez durante el registro, obtiene las fuentes oficiales por SHA y vincula esa revisión al digest administrativo y al launcher en el registro existente. El alta WSL comprueba que main aún coincide con el registro antes de preparar Ubuntu, consulta una vez el resultado del workflow de push exacto y vincula SHA e ID de CI en el staging temporal protegido durante la misma invocación, incluido su reinicio. La instalación UI usa esa acreditación (o consulta CI para su revisión seleccionada en una operación autónoma), valida bytes, permisos y dependencias con hashes locales, construye y verifica el venv real cuando es necesario (sin crear uno descartable en la preparación), y comprueba main por Git antes de publicar. El pipeline y las protecciones del repositorio garantizan los checks obligatorios; el instalador UI no audita las reglas ni exige el receipt de Bridge. El alta limpia de Windows consume tres consultas REST identificadas (main al registrar, main antes de preparar y CI), más descargas Raw y transporte Git. Las renovaciones y recuperaciones pueden requerir otras consultas. El alta de Bridge recibe solo el SHA consentido; el instalador acredita una vez el workflow de push exacto y su receipt de wheel, coteja el digest construido y conserva la guarda Git. El mantenimiento conserva SHA, CI y digest autorizados y los revalida al ejecutar con la sesión GitHub nativa. Las protecciones de main y los jobs obligatorios se administran en GitHub, no se auditan de nuevo en el consumidor.
 
@@ -52,6 +52,21 @@ luchtar aws --profile qa ec2 describe-instances --cli-input-json '{"MaxResults":
 `luchtar aws --profile NOMBRE --verify` comprueba solo la identidad. La forma `luchtar aws --profile NOMBRE SERVICIO OPERACIÓN` admite como única opción adicional `--cli-input-json` con un objeto literal. Usa operaciones de API nativas, argumentos sin secretos y protege la salida del recurso. El proceso recibe una copia temporal de la asignación SSO y su región, sin credenciales alternativas ni variables AWS heredadas. STS debe confirmar la cuenta y el rol de ese perfil en la misma invocación. Si falta, cambia durante la comprobación o falla la identidad, la operación se bloquea. El comando devuelve el código de la operación cuando llega a ejecutarla. La protección se limita a esta vía explícita. La terminal y los demás Jobs conservan su entorno.
 
 Si la sesión venció, renuévala. Si falta una cuenta o un rol, comprueba la asignación en el portal. Si STS confirma la identidad pero el servicio deniega el acceso, revisa permisos, recurso y región. Consulta la [prueba aislada de TUI y Jobs](../local-bridge/WSL-VALIDATION.md#aws-cli-v2-y-jobs).
+
+### OCI CLI por perfil
+
+En **Integraciones → OCI CLI** ves el perfil, la región de trabajo y el estado de acceso sin intervención. **Conectar cuenta** prepara `DEFAULT`. **Agregar perfil con nombre** abre el mismo asistente para otro [perfil nativo](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/sdkconfig.htm). Usa hasta 64 caracteres ASCII, primero letra o número y luego letras, números, puntos, guiones o guiones bajos. **Elegir perfil** aparece si hay varias opciones. La selección dura hasta salir del menú.
+
+Elige **N** para automatización o **S** para proteger la clave con una frase que solo se pide en la terminal. El alta registra una clave pública en Oracle. **Verificar conexión** comprueba el namespace sin registrar claves. Si el alta quedó pendiente, elige ese perfil y retoma la clave en **Conectar cuenta** o **Cambiar cuenta o clave**. **Desconectar localmente** retira la sección elegida y conserva las claves, incluso las compartidas. Si otros perfiles dependen de valores de `DEFAULT`, el asistente bloquea cambios que los afectarían.
+
+`luchtar integrations --verify 'OCI CLI'` conserva la verificación de `DEFAULT`. Para Jobs usa un perfil explícito con usuario, tenancy, huella, ruta absoluta de clave y región propios. Cada invocación aísla esos campos en memoria y descarta variables OCI, preferencias y frases guardadas. Si aparece `interaction_required`, la operación se detiene antes de consultar el compartimento.
+
+```sh
+luchtar oci --profile DEFAULT --verify
+luchtar oci --profile qa --verify --compartment-id "$COMPARTMENT_OCID"
+```
+
+La primera lectura comprueba [GetNamespace](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/os/ns/get.html). La segunda exige además [GetCompartment](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/iam/compartment/get.html) en la región del perfil. Comprueba que el OCID devuelto coincide con el solicitado y muestra solo la confirmación. Ver el compartimento no acredita acceso a las instancias ni a otros recursos que contiene. Consulta la [validación de TUI y Jobs](../local-bridge/WSL-VALIDATION.md#oci-cli-y-jobs).
 
 ## Selector opcional de Project OS
 
