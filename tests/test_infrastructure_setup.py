@@ -741,6 +741,8 @@ else:
         for error, message, after_sts in (
                 ("SSO session has expired", "vencida", False),
                 ("ForbiddenException when calling the GetRoleCredentials operation", "asignación", False),
+                ("An error occurred (UnauthorizedOperation) when calling the DescribeInstances operation",
+                 "Operación AWS: acceso denegado (UnauthorizedOperation). Revisa la región y los permisos", True),
                 ("AccessDenied", "Operación AWS: acceso denegado", True)):
             denied = subprocess.CompletedProcess([], 254, "", error + " private-marker")
             with (patch.object(subprocess, "run", side_effect=[identity, denied] if after_sts else [denied]) as run,

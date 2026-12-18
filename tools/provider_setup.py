@@ -142,6 +142,7 @@ def native_failure(code, stderr=""):
          "error de red o TLS informado por la CLI"),
         (r"readtimeout|connect timeout|connection timed out|read timed out", "la CLI informó un tiempo de espera agotado"),
         (r"throttlingexception|toomanyrequests|resource_exhausted|quota.exceeded", "límite o cuota informados por la CLI"),
+        (r"\bunauthorizedoperation\b", "acceso denegado (UnauthorizedOperation). Revisa la región y los permisos"),
         (r"accessdenied|permission.denied|notauthorizedornotfound|forbidden", "acceso denegado o recurso no visible"),
         (r"expiredtoken|invalidclienttokenid|unrecognizedclient|notauthenticated|invalid_grant|unauthenticated",
          "sesión o credencial rechazada por la CLI"),
