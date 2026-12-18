@@ -222,6 +222,11 @@ def cloud_launch(args, ui, name, stage, next_step, *, cwd=None, launch=None, cap
                 execute(args, cwd=cwd, diagnostic=diagnostics.append if capture_stderr else None, **options))
         if not code:
             return True
+        if name == "OCI CLI" and code == 79:  # Private exit status from oci_browser.py.
+            ui.show(name, ["Oracle rechazó el alta por el límite de tres claves API de este usuario.",
+                           "En Agregar perfil con nombre puedes reutilizar un acceso existente.",
+                           "Se conservan los perfiles y las claves."])
+            return False
         reason = diagnostics[0] if diagnostics else native_failure(code)
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         reason = subprocess_failure(exc)
@@ -1436,12 +1441,11 @@ def native_profile_name(name, default):
                 and (name == default or name.lower() != "default"))
 
 
-def publish_oci(ui, path, profile, snapshots, registration=None):
+def publish_oci(ui, path, profile, snapshots, staged=None):
     before = snapshots[path]
     blocks = native_ini_blocks(before or b"")
     expected = parse_native_ini(before)
-    if registration:
-        staged = snapshots[registration]
+    if staged is not None:
         blocks[profile] = native_ini_blocks(staged)[profile]
         expected[profile] = parse_native_ini(staged)[profile]
     else:
@@ -1507,12 +1511,16 @@ def oci_namespace(path, ui, *, cwd, run, interactive, profile="DEFAULT"):
     return None, "respuesta sin namespace confirmado", "unconfirmed"
 
 
+def oci_complete(settings):
+    return (all(settings.get(k) for k in OCI_FIELDS)
+            and re.fullmatch(r"[a-z0-9-]{1,50}", settings["region"])
+            and settings["key_file"].startswith(("/", "~/")))
+
+
 @contextmanager
 def oci_config(profile, settings):
     # Pin the signing identity and region. Do not inherit DEFAULT, pass_phrase or CLI preferences.
-    if (not all(settings.get(k) for k in OCI_FIELDS)
-            or not re.fullmatch(r"[a-z0-9-]{1,50}", settings["region"])
-            or not settings["key_file"].startswith(("/", "~/"))):
+    if not oci_complete(settings):
         raise ValueError("Incomplete OCI profile")
     config = parse_native_ini(None)
     config[profile] = {k: settings[k] for k in OCI_FIELDS}
@@ -1527,7 +1535,8 @@ def oci_command(args):
     """Verify the namespace and optionally the requested compartment, without exposing identifiers."""
     profile = args[1] if args[:1] == ["--profile"] and len(args) >= 3 else ""
     scoped = (len(args) == 5 and args[3] == "--compartment-id"
-              and re.fullmatch(r"ocid1\.compartment\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{1,255}", args[4]))
+              and re.fullmatch(r"ocid1\.(?:compartment|tenancy)\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{1,255}",
+                               args[4]))
     if not oci_profile_name(profile) or args[2] != "--verify" or (len(args) != 3 and not scoped):
         print("Uso: luchtar oci --profile NOMBRE --verify [--compartment-id OCID]", file=sys.stderr)
         return 2
@@ -1537,6 +1546,9 @@ def oci_command(args):
         config = parse_native_ini(before)
         if profile not in config:
             print("OCI: perfil sin configurar.", file=sys.stderr)
+            return 1
+        if scoped and args[4].startswith("ocid1.tenancy.") and args[4] != config[profile].get("tenancy"):
+            print("OCI: la raíz solicitada no corresponde al perfil.", file=sys.stderr)
             return 1
         with oci_config(profile, config[profile]) as target:
             namespace, reason, state = oci_namespace(target, None, cwd=None, run=None, interactive=False, profile=profile)
@@ -1587,9 +1599,9 @@ def oci_registration(ui, directory, profile="DEFAULT"):
                     ("s", "[S] Sí — Nueva clave con frase para uso interactivo"),
                     ("back", "Volver")])
     return ui.menu(f"OCI · {profile} · ¿Proteger la nueva clave con una frase?", options, focus="back", shortcuts=("n", "s"),
-                   descriptions=["N o S abre el navegador y registra una clave pública en Oracle (puerto 8181).",
+                   descriptions=["N o S muestra un enlace para registrar una clave pública en Oracle (puerto 8181).",
                                  "La privada queda en WSL. Sin frase, quien pueda leerla podrá usarla.",
-                                 "Si llegas al límite de claves, cancela sin borrar ninguna.",
+                                 "Cada usuario admite tres claves. Para el mismo usuario puedes reutilizar un acceso.",
                                  f"Solo se cambiará {profile} si OCI confirma el acceso."])
 
 
@@ -1623,6 +1635,31 @@ def oci_bootstrap(provider, ui, launch, directory, cwd, mode, stream, profile):
     finally:
         with suppress(OSError):
             home.rmdir()
+
+
+def reuse_oci(ui, profile, source, region, snapshots, *, cwd=None, run=None):
+    path = Path.home() / ".oci/config"
+    config = parse_native_ini(snapshots[path])
+    if (not oci_profile_name(profile) or profile == "DEFAULT" or profile in config
+            or source not in config or not oci_profile_name(source) or oci_pending(path.parent, profile)
+            or not native_ini_unchanged(snapshots)):
+        ui.show("OCI CLI", ["El destino o la configuración cambió. Revisa los perfiles."])
+        return False
+    settings = {**config[source], "region": region}
+    if not oci_complete(settings):
+        ui.show("OCI CLI", ["Revisa la región y los campos de firma del perfil de origen."])
+        return False
+    # Publish exactly the five verified fields, including the existing key path.
+    with oci_config(profile, settings) as candidate:
+        staged = candidate.read_bytes()
+        namespace, reason, _ = oci_namespace(candidate, ui, profile=profile, cwd=cwd, run=run, interactive=True)
+    if not namespace:
+        ui.show("OCI CLI", [f"No se guardó {profile}. {reason}. Se conserva {source}."])
+        return False
+    if not publish_oci(ui, path, profile, snapshots, staged):
+        return False
+    ui.show("OCI CLI", [f"OCI confirmó el namespace de {profile} en {region}. Comparte la clave de {source}."])
+    return True
 
 
 def configure_oci(provider, ui, launch, *, edit, cwd=None, run=None, profile="DEFAULT", snapshots=None):
@@ -1688,7 +1725,7 @@ def configure_oci(provider, ui, launch, *, edit, cwd=None, run=None, profile="DE
                                 "Registro pendiente. Elige Retomar para probar la misma clave."])
             return False
         snapshots = {path: before, registration: content}
-        if not publish_oci(ui, path, profile, snapshots, registration):
+        if not publish_oci(ui, path, profile, snapshots, content):
             return False
         try:
             if private_provider_bytes(registration) == content:
