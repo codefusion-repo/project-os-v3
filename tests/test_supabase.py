@@ -73,7 +73,7 @@ class Supabase(unittest.TestCase):
         elif home == self.secondary:
             user = dict(email=self.other, id="private-second")
         else:
-            user = dict(email=self.login_email, id="private-second")
+            user = dict(email=self.login_email, id=self.login_id)
         data = {("whoami",): user, ("orgs", "list"): {"message": "", "organizations": self.orgs},
                 ("projects", "list"): {"message": "", "projects": self.projects}}[tuple(args[1:-4])]
         return subprocess.CompletedProcess(args, 0, json.dumps(data), "private")
@@ -260,6 +260,7 @@ class Supabase(unittest.TestCase):
 
     def menu(self, *choices, consent=True):
         ui = RecordingUI(consent)
+        ui.entry = Mock(return_value=None)
         ui.menu = Mock(side_effect=[*choices, "back"])
         with patch.object(setup, "native_detect", return_value="Instalado"):
             tui.Administration(selector, setup, ui=ui).native("Supabase")
@@ -285,7 +286,7 @@ class Supabase(unittest.TestCase):
                           if call.args[0][1] == "projects"], [str(self.secondary)])
         self.assertNotIn("private", str(ui.shown))
 
-    def login(self, email, code=0):
+    def login(self, email, code=0, identifier=None):
         def launch(args, *, cwd, env):
             self.assertEqual(args, ["supabase", "login", "--profile", "supabase"])
             self.assertEqual(cwd, "/")
@@ -294,8 +295,71 @@ class Supabase(unittest.TestCase):
             self.assertNotIn(stage, (self.primary, self.secondary))
             self.write_session(stage)
             self.login_email = email
+            self.login_id = identifier or (self.user["id"] if email == self.user["email"] else "private-second")
             return code
         return patch.object(setup, "execute", side_effect=launch)
+
+    def test_wrong_secondary_identity_before_menu_blocks_both_actions(self):
+        def wrong_identity(args, **kwargs):
+            if args[1] == "whoami" and kwargs["env"]["SUPABASE_HOME"] == str(self.secondary):
+                user = dict(email="third@example.invalid", id="private-third")
+                return subprocess.CompletedProcess(args, 0, json.dumps(user))
+            return self.cli(args, **kwargs)
+
+        self.run.side_effect = wrong_identity
+        before = setup.supabase_accounts()
+        for action in ("repair", "disconnect"):
+            with self.subTest(action=action), self.login(self.other) as login:
+                ui = self.menu("account:" + self.other, action)
+                self.assertFalse(ui.confirmations)
+                self.assertIn("identidad", str(ui.shown))
+                self.assertNotIn("third@example.invalid", str(ui.shown))
+                login.assert_not_called()
+                self.assertEqual(setup.supabase_accounts(), before)
+        self.assertFalse(any(c.args[0][1] == "logout" for c in self.run.call_args_list))
+
+    def test_unavailable_identity_preserves_primary_and_secondary(self):
+        self.run.side_effect = lambda *args, **kwargs: subprocess.CompletedProcess([], 1, "", "private")
+        before = setup.supabase_accounts()
+        for email in ("", self.other):
+            for action in ("repair", "disconnect"):
+                with self.subTest(email=email, action=action):
+                    ui = self.menu("account:" + email, action)
+                    self.assertFalse(ui.confirmations)
+                    ui.entry.assert_not_called()
+                    self.assertIn("vencida", str(ui.shown))
+                    self.assertNotIn("private", str(ui.shown))
+                    self.assertEqual(setup.supabase_accounts(), before)
+        self.assertTrue(all(c.args[0][1] == "whoami" for c in self.run.call_args_list))
+
+    def test_identity_changes_after_confirmation_without_file_change(self):
+        before = setup.supabase_accounts()
+        for action in ("repair", "disconnect"):
+            calls = []
+
+            def changed(args, **kwargs):
+                if args[1] == "whoami" and kwargs["env"]["SUPABASE_HOME"] == str(self.secondary):
+                    calls.append(args)
+                    if len(calls) > 1:
+                        return subprocess.CompletedProcess(args, 0, json.dumps(dict(email=self.other, id="new-id")))
+                return self.cli(args, **kwargs)
+
+            self.run.side_effect = changed
+            with self.subTest(action=action), self.login(self.other):
+                ui = self.menu("account:" + self.other, action)
+                self.assertIn(self.other, str(ui.confirmations))
+                self.assertGreaterEqual(len(calls), 2)
+                self.assertEqual(setup.supabase_accounts(), before)
+                self.assertFalse(list(self.primary.glob(".login-*")))
+        self.assertFalse(any(c.args[0][1] == "logout" for c in self.run.call_args_list))
+
+    def test_same_email_different_native_id_cannot_replace_session(self):
+        before = setup.supabase_accounts()
+        with self.login(self.other, identifier="different-id"):
+            ui = self.menu("account:" + self.other, "repair")
+        self.assertIn("Cuenta distinta", str(ui.shown))
+        self.assertEqual(setup.supabase_accounts(), before)
+        self.assertFalse(list(self.primary.glob(".login-*")))
 
     def test_native_add_reconnect_disconnect_leave_primary_untouched(self):
         before = setup.supabase_stamp(self.primary)
@@ -362,8 +426,10 @@ class Supabase(unittest.TestCase):
         token = self.secondary / "access-token"
         token.unlink()
         self.write_session(self.secondary)
-        with self.assertRaises(ValueError):
-            setup.supabase_action(RecordingUI(), sessions, "disconnect", self.other)
+        ui = RecordingUI()
+        setup.supabase_action(ui, sessions, "disconnect", self.other)
+        self.assertFalse(ui.confirmations)
+        self.assertIn("identidad", str(ui.shown))
         with patch.object(setup, "binary_version", return_value="2.99.0"):
             self.menu("account:" + self.other, "disconnect")
             self.assertEqual(setup.supabase_command(["--account", self.other, *self.args[2:]]), 1)

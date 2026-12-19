@@ -3702,31 +3702,52 @@ def supabase_change(root):
         os.close(fd)
 
 
+def supabase_selected_identity(ui, session, email, expected=None):
+    # A secondary directory names the intended account, not the owner of its current token.
+    try:
+        identity = supabase_identity(session)
+    except (OSError, ValueError, RecursionError):
+        ui.show("Supabase", ["No se pudo confirmar la identidad. Se conserva la sesión.",
+                             "Revisa la conexión. Si está vencida, consulta docs/PRODUCT.md → Supabase CLI."])
+        return None
+    if identity[0] != email or (expected is not None and identity != expected):
+        ui.show("Supabase", ["La identidad no coincide con la selección. Se conserva la sesión.",
+                             "Verifica la cuenta en la CLI y vuelve a abrir el menú."])
+        return None
+    return identity
+
+
 def supabase_action(ui, accounts, action, email=None):
     session = accounts.get(email)
     if action == "verify":
         ok = supabase_verify(session, email) if session else False
         ui.show("Supabase", ["Conexión confirmada." if ok else "Cuenta o acceso sin confirmar."])
         return
-    if action not in ("add", "repair", "disconnect") or (action != "add" and not session):
+    if action == "add":
+        if email is not None:
+            return
+    elif action not in ("repair", "disconnect") or not session:
         return
     if not supabase_supported():
         ui.show("Supabase", ["Usa Supabase CLI 3.x desde 3.7.0 para aislar las sesiones."])
         return
     if action == "add" and "" in accounts:
-        ui.show("Supabase", ["Primero confirma o reconecta la cuenta predeterminada."])
+        ui.show("Supabase", ["Verifica la cuenta predeterminada. Si está vencida, consulta docs/PRODUCT.md → Supabase CLI."])
+        return
+    selected = supabase_selected_identity(ui, session, email) if session else None
+    if session and not selected:
         return
     title = {"add": "Agregar cuenta", "repair": "Reconectar cuenta", "disconnect": "Desconectar cuenta"}[action]
-    notice = ["Autoriza la cuenta nueva en Supabase CLI."] if action == "add" else [
-        email or "Sesión predeterminada sin confirmar.", "Espera a que terminen los Jobs de esta cuenta."]
+    notice = ([selected[0], "Espera a que terminen los Jobs de esta cuenta."] if selected else
+              ["Autoriza la cuenta nueva en Supabase CLI."])
     if not ui.confirm(title + " de Supabase", notice):
         return
     root = Path.home() / ".supabase"
     if action == "disconnect":
-        home, stamp = session
+        home, _ = session
         with supabase_change(root):
-            if supabase_stamp(home) != stamp:
-                raise ValueError
+            if not supabase_selected_identity(ui, session, email, selected):
+                return
             code, _ = probe(["supabase", "logout", "--profile", "supabase", "--yes"],
                             cwd="/", env=supabase_env(home))
             removed = supabase_stamp(home) is None
@@ -3734,11 +3755,6 @@ def supabase_action(ui, accounts, action, email=None):
                               "Retirada sin confirmar. Revisa el estado local antes de reintentar."])
         return
     # Never let an interrupted login or the wrong browser account replace an existing session.
-    if action == "repair" and not email:
-        email = ui.entry("Correo de la cuenta predeterminada")
-        if not supabase_email(email) or email.lower() in accounts:
-            return
-        email = email.lower()
     if not owned_directory(root, create=True) or any(os.path.lexists(p / ".git") for p in (root, *root.parents)):
         raise PermissionError
     with tempfile.TemporaryDirectory(prefix=".login-", dir=root) as folder:
@@ -3747,8 +3763,9 @@ def supabase_action(ui, accounts, action, email=None):
             ui.show("Supabase", ["Conexión cancelada o fallida. Se conservan las sesiones anteriores."])
             return
         candidate = (stage, supabase_stamp(stage))
-        actual, _ = supabase_identity(candidate)
-        if (email and actual != email) or (not session and actual in accounts):
+        candidate_identity = supabase_identity(candidate)
+        actual = candidate_identity[0]
+        if (selected and candidate_identity != selected) or (not selected and actual in accounts):
             ui.show("Supabase", ["Cuenta distinta o ya conectada. No se sustituyó ninguna sesión."])
             return
         with supabase_change(root):
@@ -3756,6 +3773,8 @@ def supabase_action(ui, accounts, action, email=None):
                 ui.show("Supabase", ["Las sesiones cambiaron. Vuelve a elegir."])
                 return
             if session:
+                if not supabase_selected_identity(ui, session, email, selected):
+                    return
                 home, stamp = session
             else:
                 extra = root / "accounts" / actual

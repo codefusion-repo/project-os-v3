@@ -148,7 +148,7 @@ Conserva directorios ajenos y respaldos `.previous-<tool>` o `.failed-<tool>-<id
 
 ### Supabase CLI y Jobs
 
-1. Ejecuta `python -B -m unittest discover -s tests -p test_supabase.py -v`. Los dobles cubren dos identidades simultáneas, proyectos homónimos, vínculos locales, cancelación, reconexión con otro correo y retirada individual. Usa directorios y credenciales ficticios para las pruebas de escritura.
+1. Ejecuta `python -B -m unittest discover -s tests -p test_supabase.py -v`. Los dobles cubren dos identidades simultáneas, proyectos homónimos, vínculos locales, cancelación y retirada individual. Verifica que una identidad distinta de la etiqueta antes de abrir el menú, una sesión no verificable o un cambio de ID tras confirmar impidan tanto la reconexión como la desconexión sin sustituir archivos ni ejecutar `logout`. Usa directorios y credenciales ficticios para las pruebas de escritura.
 2. En **Integraciones → Supabase** comprueba que se conserva la sesión existente. Con una cuenta deben verse sus acciones y **Agregar cuenta**. Con varias, elige el correo antes de verificar. La verificación general debe pedir una cuenta cuando hay varias.
 3. Solo si se autoriza una segunda conexión, usa **Agregar cuenta** y completa el login nativo. Verifica que la primera conserva su identidad. No cambies sesiones durante Jobs que dependan de ellas.
 4. Ejecuta la [verificación por Job](../docs/PRODUCT.md#supabase-cli) con cuenta, organización y referencia explícitas, desde cada checkout autorizado. Para la prueba simultánea usa directorios independientes. Comprueba el marcador y el código de salida. Si pruebas una referencia de otra organización, espera rechazo por acceso solo cuando esa cuenta realmente carezca de visibilidad del destino.
