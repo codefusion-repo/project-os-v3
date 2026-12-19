@@ -122,7 +122,14 @@ La cuenta debe estar en gcloud. Si falta, la operación se detiene. La lectura u
 
 ### Google Play
 
-Conecta la cuenta de origen en **Integraciones → Google Cloud CLI**. Google Play reutiliza esa sesión nativa de gcloud. Las APIs y la delegación se administran en Google Cloud. El acceso a cada app se concede en Play Console. Consulta la [guía de Google](https://developers.google.com/android-publisher/getting_started).
+En **Integraciones → Google Cloud CLI** conecta la cuenta de origen. Google Play reutiliza esa sesión nativa de gcloud.
+
+Antes del primer Job, en **Google Cloud → APIs y servicios → Biblioteca**, selecciona el proyecto de Google Cloud que usará la integración. Comprueba estas dos APIs y solicita su habilitación al administrador si falta alguna.
+
+- [IAM Service Account Credentials API](https://console.cloud.google.com/apis/library/iamcredentials.googleapis.com) (`iamcredentials.googleapis.com`) permite solicitar un token temporal para la cuenta de servicio.
+- [Google Play Android Developer API](https://console.cloud.google.com/apis/library/androidpublisher.googleapis.com) (`androidpublisher.googleapis.com`, Android Publisher) permite consultar lanzamientos y operar sobre las apps autorizadas.
+
+Habilitar las APIs no concede acceso a una app. En **Play Console → Usuarios y permisos**, comprueba que el correo de la cuenta de servicio tenga acceso a la app concreta con los permisos mínimos para la operación. Consulta la [guía de Google](https://developers.google.com/android-publisher/getting_started).
 
 Ejecuta las operaciones de Play desde Jobs. En cada consulta o publicación indica la cuenta de origen (`CUENTA`) y el correo de la cuenta de servicio (`SERVICIO`). Si el origen no está disponible, el Job se detiene. No hay un perfil de Play ni un destino predeterminado. Cualquier referencia local creada por versiones anteriores queda intacta y se ignora.
 
