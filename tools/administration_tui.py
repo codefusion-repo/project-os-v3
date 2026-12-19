@@ -308,6 +308,7 @@ RESEND_VERIFICATION = {
 
 class Administration:
     def __init__(self, selector, providers, *, ui=None):
+        self.selector = selector
         self.local = selector.project_local
         self.root = selector.ROOT
         # Keep the verified predicate for this TUI session, not a mutable path.
@@ -431,7 +432,7 @@ class Administration:
                    "AWS CLI v2": "Infraestructura AWS",
                    "OCI CLI": "Infraestructura Oracle Cloud",
                    "Google Cloud CLI": "Infraestructura Google Cloud",
-                   "Google Play": "Consulta de lanzamientos por aplicación y track",
+                   "Google Play": "Perfiles, consultas y pruebas internas con AAB",
                    "ADB": "Dispositivos y emuladores autorizados"}
         focus = None
         while True:
@@ -461,44 +462,7 @@ class Administration:
                 self.native(choice)
 
     def play(self):
-        name = "Google Play"
-        choice = self.ui.menu(name, [("identity", "Verificar identidad"), ("releases", "Consultar lanzamientos"),
-                                     ("back", "Volver")], descriptions=self.providers.PROVIDER_GUIDANCE[name])
-        if choice not in ("identity", "releases"):
-            return
-        accounts = self.providers.gcloud_accounts(cwd="/")
-        if not accounts:
-            self.ui.show(name, ["Revisa la instalación y las cuentas de Google Cloud CLI."])
-            return
-        if len(accounts) == 1:
-            account, = accounts
-        else:
-            account = self.ui.menu("Cuenta de origen de gcloud", [(email, email) for email in accounts])
-            if account not in accounts:
-                return
-        service = self.ui.entry("Correo de la cuenta de servicio de Play")
-        if not service:
-            return
-        package = track = None
-        info = [f"Origen: {account}", f"Cuenta de servicio: {service}"]
-        if choice == "releases":
-            package = self.ui.entry("ID de aplicación Android (packageName)")
-            if not package:
-                return
-            track = self.ui.entry("Identificador del track")
-            if not track:
-                return
-            info.extend([f"Aplicación: {package}", f"Track: {track}"])
-        if not self.ui.confirm("Solicitar acceso temporal", info):
-            return
-        releases, error = self.providers.play_verify(account, service, package, track)
-        if error:
-            self.ui.show(name, [error])
-        elif releases is None:
-            self.ui.show(name, ["IAM emitió un token temporal. Acceso a aplicaciones sin comprobar."])
-        else:
-            self.ui.show(name, [f"Lectura confirmada · {package} · {track}",
-                                *(releases or ["Sin lanzamientos visibles."])])
+        self.selector.load_tool("play_tui").run(self.ui, self.providers, self.selector)
 
     def toolchains_quiescent(self):
         if not os.path.lexists(self.instance):

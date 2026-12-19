@@ -393,10 +393,8 @@ PROVIDER_GUIDANCE = {
         "Elige una cuenta y verifica el ID del proyecto sin cambiar la configuración activa.",
         "Las credenciales de aplicaciones (ADC) se administran aparte."),
     "Google Play": (
-        "Usa Google Cloud CLI con una cuenta autorizada para asumir la cuenta de servicio de Play.",
-        "Verificar identidad solicita un token temporal sin elegir una app ni comprobar permisos de Play.",
-        "Consultar lanzamientos usa la app y el track que indiques. No publica versiones.",
-        "Para comprobar un AAB firmado desde un Job, usa luchtar play --check-bundle --help."),
+        "La identidad comprueba IAM. La consulta comprueba lectura de una app y un track.",
+        "Ninguna acredita publicación. Validar un AAB es local y no requiere cuenta."),
     "ADB": (
         "Inicia únicamente el emulador o dispositivo autorizado y prepara el transporte nativo.",
         "Configurar admite host:puerto para TCP; vacío comprueba el transporte actual.",
@@ -2361,9 +2359,14 @@ def play_releases(data, track):
     return result
 
 
+def play_identity_valid(account, service):
+    return (isinstance(account, str) and isinstance(service, str)
+            and GCLOUD_EMAIL.fullmatch(account) is not None and re.fullmatch(
+                rf"{GCLOUD_PROJECT.pattern}@{GCLOUD_PROJECT.pattern}\.iam\.gserviceaccount\.com", service) is not None)
+
+
 def play_token(account, service, package=None, track=None):
-    if not GCLOUD_EMAIL.fullmatch(account) or not re.fullmatch(
-            rf"{GCLOUD_PROJECT.pattern}@{GCLOUD_PROJECT.pattern}\.iam\.gserviceaccount\.com", service):
+    if not play_identity_valid(account, service):
         return None, "Revisa el correo de gcloud y el de la cuenta de servicio de Play."
     if package is not None or track is not None:
         if not package or len(package) > 255 or not re.fullmatch(
@@ -2420,6 +2423,10 @@ def play_error(stage, exc):
         exc.close()
         reason = {401: "autenticación rechazada", 403: "acceso denegado o API no habilitada",
                   404: "recurso inexistente o no visible"}.get(exc.code, "consulta rechazada")
+        if exc.code == 403 and stage == "IAM Credentials":
+            reason += ". Revisa IAM Credentials API e iam.serviceAccounts.getAccessToken sobre la cuenta de servicio."
+        elif exc.code == 403 and stage == "Google Play":
+            reason += ". Revisa Android Publisher API y el acceso de lectura de la cuenta de servicio a esta app."
         return f"{stage} · HTTP {exc.code} · {reason}"
     if isinstance(exc, (OSError, http.client.HTTPException)):
         return f"{stage} · error de red o TLS."
