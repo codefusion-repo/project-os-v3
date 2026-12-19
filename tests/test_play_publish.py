@@ -8,10 +8,10 @@ from email.message import Message
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 from urllib.response import addinfourl
 
-from test_administration import load, selector, setup, tui
+from test_administration import load, selector, setup
 
 play = load("play_publish")
 real_prepare = play.prepare
@@ -187,73 +187,3 @@ class PublishInternal(unittest.TestCase):
             self.assertEqual(selector.main(["play", "--check-bundle", *self.params]), 0)
             get.assert_called_once_with(selector.ROOT, "c" * 40, "tools/PlayBundle.java", isolated=True)
             run.assert_called_once_with(["--check-bundle", *self.params], setup, "reviewed")
-
-    def menu(self, *, online=True, consent=True, track="internal"):
-        ui = Mock()
-        ui.menu.side_effect = ["publish", track] if online else ["check"]
-        ui.entry.side_effect = ([SERVICE] if online else []) + [
-            str(self.source), "org.example.sample", "42", DIGEST, "a" * 64]
-
-        def confirm(title, lines):
-            self.check.assert_called_once()
-            self.auth.assert_not_called()
-            self.assertFalse(self.requests)
-            for expected in (ACCOUNT, SERVICE, "org.example.sample", track, "42", DIGEST, "a" * 64, str(self.source)):
-                self.assertIn(expected, "\n".join(lines))
-            return consent
-
-        ui.confirm.side_effect = confirm
-        admin = tui.Administration(selector, setup, ui=ui)
-        with patch.object(setup, "gcloud_accounts", return_value={ACCOUNT: True}) as accounts, \
-                patch.object(selector.project_local, "managed_revision", return_value="c" * 40), \
-                patch.object(selector.project_local, "git_document", return_value="reviewed") as get, \
-                patch.object(selector, "load_tool", side_effect=[load("play_tui"), play]):
-            admin.play()
-            get.assert_called_once_with(selector.ROOT, "c" * 40, "tools/PlayBundle.java", isolated=True)
-        if not online:
-            accounts.assert_not_called()
-        self.assertNotRegex(str(ui.mock_calls), "private-token|private-body|fixture-edit")
-        return ui
-
-    def test_menu_local_validation_does_not_use_accounts_or_http(self):
-        ui = self.menu(online=False)
-        self.assertIn("PLAY_BUNDLE_VERIFIED", str(ui.show.call_args))
-        self.assertEqual(self.check.call_args.args[-1], "reviewed")
-        ui.confirm.assert_not_called()
-        self.auth.assert_not_called()
-        self.assertFalse(self.requests)
-
-    def test_menu_cancel_after_snapshot_discards_it_before_authentication(self):
-        ui = self.menu(consent=False)
-        ui.confirm.assert_called_once()
-        self.assertFalse(self.check.call_args.args[2].exists())
-        self.auth.assert_not_called()
-        self.assertFalse(self.requests)
-
-    def test_menu_invalid_bundle_never_offers_to_publish(self):
-        self.check.side_effect = play.Stop("AAB rechazado")
-        ui = self.menu()
-        ui.confirm.assert_not_called()
-        self.auth.assert_not_called()
-        self.assertFalse(self.requests)
-
-    def test_menu_rejects_non_internal_destination(self):
-        ui = self.menu(track="production")
-        ui.confirm.assert_not_called()
-        self.check.assert_not_called()
-        self.auth.assert_not_called()
-        self.assertFalse(self.requests)
-
-    def test_menu_confirmed_publication_uses_snapshot_and_verifies_release(self):
-        ui = self.menu()
-        ui.confirm.assert_called_once()
-        self.auth.assert_called_once_with(ACCOUNT, SERVICE, "org.example.sample", "internal")
-        self.assertFalse(self.responses)
-        self.assertIn("PLAY_INTERNAL_VERSION_OBSERVED 42 PUBLISHED", str(ui.show.call_args))
-
-    def test_menu_pending_review_is_not_a_success(self):
-        self.responses[-1] = {"releases": [dict(LIVE["releases"][0],
-                                             releaseLifecycleState="RELEASE_LIFECYCLE_STATE_IN_REVIEW")]}
-        ui = self.menu()
-        self.assertIn("sin publicación confirmada", str(ui.show.call_args))
-        self.assertNotIn("Versión publicada", str(ui.show.call_args))

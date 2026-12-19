@@ -391,10 +391,8 @@ PROVIDER_GUIDANCE = {
         "Una clave con frase requiere desbloqueo para cada uso.",),
     "Google Cloud CLI": (
         "Elige una cuenta y verifica el ID del proyecto sin cambiar la configuración activa.",
-        "Las credenciales de aplicaciones (ADC) se administran aparte."),
-    "Google Play": (
-        "La identidad comprueba IAM. La consulta comprueba lectura de una app y un track.",
-        "Ninguna acredita publicación. Validar un AAB es local y no requiere cuenta."),
+        "Las credenciales de aplicaciones (ADC) se administran aparte.",
+        "Para Google Play conecta aquí la cuenta de origen. Usa luchtar play desde un Job."),
     "ADB": (
         "Inicia únicamente el emulador o dispositivo autorizado y prepara el transporte nativo.",
         "Configurar admite host:puerto para TCP; vacío comprueba el transporte actual.",
@@ -2359,14 +2357,9 @@ def play_releases(data, track):
     return result
 
 
-def play_identity_valid(account, service):
-    return (isinstance(account, str) and isinstance(service, str)
-            and GCLOUD_EMAIL.fullmatch(account) is not None and re.fullmatch(
-                rf"{GCLOUD_PROJECT.pattern}@{GCLOUD_PROJECT.pattern}\.iam\.gserviceaccount\.com", service) is not None)
-
-
 def play_token(account, service, package=None, track=None):
-    if not play_identity_valid(account, service):
+    if not GCLOUD_EMAIL.fullmatch(account) or not re.fullmatch(
+            rf"{GCLOUD_PROJECT.pattern}@{GCLOUD_PROJECT.pattern}\.iam\.gserviceaccount\.com", service):
         return None, "Revisa el correo de gcloud y el de la cuenta de servicio de Play."
     if package is not None or track is not None:
         if not package or len(package) > 255 or not re.fullmatch(

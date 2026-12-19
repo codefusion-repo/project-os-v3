@@ -11,7 +11,6 @@ import subprocess
 import sys
 import tempfile
 
-
 INTERNAL_TRACKS = ("internal", "qa")
 
 
@@ -55,7 +54,7 @@ def prepare(args, root, folder, verifier):
     return snapshot
 
 
-def publish(args, provider, bundle, token, report):
+def publish(args, provider, bundle, token):
     package = "/androidpublisher/v3/applications/" + args.package
     track, version = args.track, args.version_code
     number = int(version)
@@ -115,7 +114,7 @@ def publish(args, provider, bundle, token, report):
         stage = "Lectura posterior"
         for state, codes in read():
             if number in codes:
-                report(f"PLAY_INTERNAL_VERSION_OBSERVED {version} {state} {args.sha256}")
+                print("PLAY_INTERNAL_VERSION_OBSERVED", version, state, args.sha256)
                 return 0 if state == "PUBLISHED" else 3
         raise Stop("Commit recibido. Versión todavía sin confirmar. Consulta el track antes de reintentar.")
     except (OSError, http.client.HTTPException, ValueError, RecursionError) as exc:
@@ -124,7 +123,7 @@ def publish(args, provider, bundle, token, report):
             try:
                 for state, codes in read():
                     if number in codes:
-                        report(f"PLAY_INTERNAL_RECONCILIATION {version} {state}")
+                        print("PLAY_INTERNAL_RECONCILIATION", version, state)
             except (OSError, http.client.HTTPException, ValueError, RecursionError):
                 pass
         raise Stop(provider.play_error(stage, exc) + " Revisa Play Console antes de reintentar.") from None
@@ -143,35 +142,26 @@ def command(argv, provider, verifier):
     if len(flags) != len(set(flags)) or any(not f.startswith("--") or "=" in f for f in flags):
         print("Usa cada opción una vez y con un valor separado.", file=sys.stderr)
         return 2
-    return execute(parser.parse_args(argv[1:]), provider, verifier, online=online)
-
-
-def execute(args, provider, verifier, *, online, confirm=None, report=print):
+    args = parser.parse_args(argv[1:])
     root = provider.provider_directory()
     try:
-        if online:
-            require(args.track in INTERNAL_TRACKS, "Solo se admiten pruebas internas.")
         require(provider.owned_directory(root, private=True), "Revisa la instalación privada de herramientas.")
         with tempfile.TemporaryDirectory(prefix="luchtar-play-", dir="/tmp") as tmp:
             snapshot = prepare(args, root, Path(tmp), verifier)
             if not online:
-                report(f"PLAY_BUNDLE_VERIFIED {args.version_code} {args.sha256}")
+                print("PLAY_BUNDLE_VERIFIED", args.version_code, args.sha256)
                 return 0
-            if confirm is not None and not confirm():
-                report("Publicación cancelada. No se solicitó acceso a Google Play.")
-                return 2
             lock = hashlib.sha256(args.package.encode()).hexdigest()
             with provider.private_lock(root / (".play-" + lock + ".lock")), snapshot.open("rb") as bundle:
                 snapshot.unlink()
                 token, error = provider.play_token(args.account, args.service_account, args.package, args.track)
                 if error:
                     raise Stop(error)
-                return publish(args, provider, bundle, token, report)
+                return publish(args, provider, bundle, token)
     except Stop as exc:
-        message = str(exc)
+        print(str(exc), file=sys.stderr)
     except BlockingIOError:
-        message = "Otra operación está usando esta aplicación."
+        print("Otra operación está usando esta aplicación.", file=sys.stderr)
     except (OSError, subprocess.SubprocessError):
-        message = "Revisa el archivo, espacio disponible y herramientas Android de Luchtar."
-    report(message, file=sys.stderr)
+        print("Revisa el archivo, espacio disponible y herramientas Android de Luchtar.", file=sys.stderr)
     return 1

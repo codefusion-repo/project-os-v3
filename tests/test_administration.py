@@ -2239,7 +2239,8 @@ class VisualPresentation(unittest.TestCase):
         setup_action.assert_not_called()
         session.assert_not_called()
         options = ui.menu.call_args.args[1]
-        self.assertEqual([key for key, _ in options], [*setup.INTEGRATIONS, "toolchains", "back"])
+        interactive = [name for name in setup.INTEGRATIONS if name != "Google Play"]
+        self.assertEqual([key for key, _ in options], [*interactive, "toolchains", "back"])
         self.assertTrue(all(" — " in label for _, label in options[:-1]))
 
 
@@ -2315,8 +2316,8 @@ class ProjectDiscoveryMenu(unittest.TestCase):
 
 
 class ProviderGuidanceAndCleanup(unittest.TestCase):
-    def test_every_integration_has_contextual_guidance_without_new_actions(self):
-        self.assertEqual(set(setup.PROVIDER_GUIDANCE), set(setup.INTEGRATIONS))
+    def test_interactive_integrations_have_contextual_guidance_without_new_actions(self):
+        self.assertEqual(set(setup.PROVIDER_GUIDANCE), set(setup.INTEGRATIONS) - {"Google Play"})
         for name, lines in setup.PROVIDER_GUIDANCE.items():
             with self.subTest(name=name):
                 self.assertGreaterEqual(len(lines), 2)
@@ -2508,6 +2509,8 @@ class IntegrationDiscovery(unittest.TestCase):
         auth = play["authentication"][0]
         self.assertEqual(auth["verify"], "luchtar play --account CORREO --service-account CUENTA_IAM --verify")
         self.assertIn("--package PAQUETE --track TRACK --verify", auth["verify_track"])
+        self.assertEqual(auth["check_bundle"], "luchtar play --check-bundle --help")
+        self.assertEqual(auth["publish_internal"], "luchtar play --publish-internal --help")
         self.assertEqual(empty["toolchains"]["node"]["authentication"], "not_applicable")
         absent = empty["integrations"]["Infisical"]["authentication"]
         self.assertEqual([method["state"] for method in absent], ["not_configured", "not_configured"])

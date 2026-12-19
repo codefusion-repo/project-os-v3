@@ -308,7 +308,6 @@ RESEND_VERIFICATION = {
 
 class Administration:
     def __init__(self, selector, providers, *, ui=None):
-        self.selector = selector
         self.local = selector.project_local
         self.root = selector.ROOT
         # Keep the verified predicate for this TUI session, not a mutable path.
@@ -431,19 +430,19 @@ class Administration:
                    "Firebase": "CLI y proyectos Google",
                    "AWS CLI v2": "Infraestructura AWS",
                    "OCI CLI": "Infraestructura Oracle Cloud",
-                   "Google Cloud CLI": "Infraestructura Google Cloud",
-                   "Google Play": "Perfiles, consultas y pruebas internas con AAB",
+                   "Google Cloud CLI": "Cuentas de gcloud para Google Cloud y Google Play",
                    "ADB": "Dispositivos y emuladores autorizados"}
         focus = None
         while True:
             status = self.status()
             options = []
             inventory = self.providers.integration_inventory(self.root)
-            for name, row in inventory["integrations"].items():
-                tools = row["tools"]
+            # The inventory also advertises noninteractive Job commands.
+            for name, description in details.items():
+                tools = inventory["integrations"][name]["tools"]
                 observed = (" · en PATH" if all(tools.values()) else
                             " · PATH incompleto" if any(tools.values()) else " · fuera de PATH") if tools else ""
-                options.append((name, name + " — " + details[name] + observed))
+                options.append((name, name + " — " + description + observed))
             options.append(("toolchains", "Herramientas de compilación — Instalar y administrar SDKs y toolchains"))
             choice = self.ui.menu("Integraciones", options + [("back", "Volver")],
                                   descriptions=self.bridge_summary(status), focus=focus)
@@ -454,15 +453,10 @@ class Administration:
                 self.toolchains()
             elif choice == "Local Bridge":
                 self.bridge()
-            elif choice == "Google Play":
-                self.play()
             elif choice in {"Google Drive", "Resend"}:
                 self.api_provider(choice)
             else:
                 self.native(choice)
-
-    def play(self):
-        self.selector.load_tool("play_tui").run(self.ui, self.providers, self.selector)
 
     def toolchains_quiescent(self):
         if not os.path.lexists(self.instance):
