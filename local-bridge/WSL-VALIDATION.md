@@ -146,6 +146,12 @@ Conserva directorios ajenos y respaldos `.previous-<tool>` o `.failed-<tool>-<id
 - **Infisical** separa SSO y Machine Identity. Verifica el [método elegido](../docs/PRODUCT.md#descubrimiento-de-integraciones). **Google Drive** usa OAuth Desktop y **Resend** conserva la credencial del servicio. Su verificación distingue lectura restringida (`restricted_api_key`), rechazo y estado incierto sin enviar correo. Comprueba [entrega y avisos](README.md#artefactos-y-entrega) por separado.
 - Para Vercel, Cloudflare, Firebase y Netlify consulta [sesiones y despliegue](WEB-DEPLOYMENT.md).
 
+### Firebase CLI y Jobs
+
+1. Ejecuta `python -m unittest discover -s tests -p test_administration.py -k firebase` con el entorno de pruebas existente. El doble de `firebase` prueba que, con una sola sesión, **Verificar** actúa directamente. Con una cuenta vencida que aparece primero y otra válida, elige cada una y comprueba que la consulta recibe su correo explícito y devuelve el estado correspondiente. Cancela el selector y la confirmación de desconexión. Simula retirar solo la segunda cuenta y confirma que la primera, Firebase CLI, ADC y los archivos de proyecto se conservan. La reconexión guiada presenta el correo y el procedimiento nativo sin abrir OAuth.
+2. La prueba del launcher solapa dos invocaciones simuladas en directorios independientes para dos IDs, con la cuenta válida y un destino de Hosting en uno de los Jobs. Rechaza un ID ausente en la respuesta, la cuenta ausente o vencida y una redirección local del alias, sitio o target. Verifica los códigos de salida y los marcadores del [comando por Job](WEB-DEPLOYMENT.md#firebase-por-cuenta-y-proyecto).
+3. Registra solo estado, código de salida y marcadores saneados. Omite inventario, correos, IDs, respuestas, rutas y enlaces OAuth. Los dobles cubren las acciones de la TUI y la ruta de comando que usaría un Job. La aceptación física de la TUI, OAuth con un navegador, el scheduler de Bridge y los permisos y sitios reales requieren comprobación aparte.
+
 ## CLI opcionales de infraestructura
 
 Instala en espacio de usuario. Para AWS v2, **Conectar con SSO** ofrece preparar `unzip` y `gpg` faltantes mediante Windows. Repite **Conectar con SSO** tras APT. Conserva AWS v1 externo. Para OCI comprueba que la ruta añadida solo expone `oci`. Verifica una lectura autorizada del recurso además de la sesión.

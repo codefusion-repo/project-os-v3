@@ -80,8 +80,8 @@ def native_environment(args):
         "supabase": {"SUPABASE_ACCESS_TOKEN"},
         "vercel": {"VERCEL_TOKEN", "VERCEL_ACCESS_TOKEN", "VERCEL_API_URL"},
         "netlify": {"NETLIFY_AUTH_TOKEN", "NETLIFY_SITE_ID", "NETLIFY_API_HOST", "NETLIFY_API_URL"},
-        "firebase": {"FIREBASE_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
-                     "GCLOUD_PROJECT", "DEBUG", "FIREBASE_DEBUG_PATH", "FORCE_COLOR"},
+        "firebase": {"GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "DEBUG",
+                     "FORCE_COLOR", "IS_FIREBASE_MCP", "MONOSPACE_ENV"},
     }
     if tool in credential_overrides:
         # Administrative session actions must not silently select an ambient token or destination.
@@ -89,6 +89,7 @@ def native_environment(args):
         if tool == "netlify":
             env["NETLIFY_USE_LEGACY_AUTH_STORAGE"] = "1"
         elif tool == "firebase":
+            env = {key: value for key, value in env.items() if not key.startswith("FIREBASE_")}
             # A stored account with unusable OAuth credentials can still fall
             # through to ADC in requireAuth. Limit only these CLI processes.
             env.update(GOOGLE_APPLICATION_CREDENTIALS=os.devnull, NO_COLOR="1")
@@ -381,8 +382,8 @@ PROVIDER_GUIDANCE = {
         "Conecta mediante OAuth nativo. Las referencias PAT existentes en Infisical se administran aparte.",
         "Verificar consulta la identidad real; los sitios, permisos y créditos se comprueban al desplegar."),
     "Firebase": (
-        "Completa el login Google de Firebase CLI con la cuenta dedicada.",
-        "Verificar consulta proyectos accesibles; no crea proyectos ni activa facturación."),
+        "Administra las sesiones OAuth de Firebase CLI. Google Cloud y ADC se administran aparte.",
+        "Verifica el ID de proyecto y, para Hosting, el destino local desde el Job."),
     "AWS CLI v2": (
         "Cada perfil de IAM Identity Center elige una cuenta, un rol y una región.",
         "La región SSO corresponde al portal. Verifica los permisos de cada recurso en su región."),
@@ -2777,6 +2778,9 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
         elif name == "Google Cloud CLI":
             methods = [dict(native_method("native_oauth", name, provider["tool"]),
                             verify_project=f"{launcher} gcloud --account CORREO --project ID --verify")]
+        elif name == "Firebase":
+            methods = [dict(native_method("native_oauth", name, provider["tool"]),
+                            verify_project=f"{launcher} firebase --account CORREO --project ID --verify")]
         else:
             methods = [native_method("native_session", name, provider["tool"])]
         rows[name] = {"tools": available(tools), "authentication": methods}
@@ -3405,23 +3409,163 @@ def firebase_accounts(run):
         return ()
     active = re.findall(r"^Logged in as (\S+)$", output, re.MULTILINE)
     others = re.findall(r"^ - (\S+)$", output, re.MULTILINE)
-    if not code and len(active) == 1 and all(valid_git_email(email) for email in active + others):
-        return tuple(active + others)
+    accounts = tuple(active + others)
+    if (not code and len(active) == 1 and len(set(accounts)) == len(accounts)
+            and all(firebase_email(email) for email in accounts)):
+        return accounts
     return None
 
 
-def firebase_verify(provider, ui, run, accounts, *, observe=None):
-    account = accounts[0] if accounts else None
-    if not account:
+def firebase_email(email):
+    return (email.isascii() and email.isprintable() and not email.startswith("-")
+            and valid_git_email(email))
+
+
+def select_firebase_account(ui, accounts, *, interactive=True, observe=None):
+    if not accounts:
         if observe is not None and accounts == ():
             observe("not_authenticated")
         ui.show("Firebase", ["Sin cuenta OAuth de Firebase CLI." if accounts == () else
                              "No se pudo consultar la sesión OAuth de Firebase CLI."])
-        return False
+        return None
+    if len(accounts) == 1:
+        return accounts[0]
+    if not interactive:
+        if observe is not None:
+            observe("account_required")
+        ui.show("Firebase", ["Elige una cuenta explícita."])
+        return None
+    choice = ui.menu("Cuenta OAuth de Firebase", [
+        (email, email + (" · predeterminada" if index == 0 else ""))
+        for index, email in enumerate(accounts)
+    ] + [("back", "Volver")])
+    return choice if choice in accounts else None
+
+
+def firebase_verify(provider, ui, run, account):
     ok = run([*provider["verify"], "--account", account])[0] == 0
     ui.show("Firebase", ["Cuenta OAuth CLI: " + account, "Consulta de proyectos confirmada." if ok else
                          "Consulta de proyectos sin confirmar. Usa Reconectar para renovar la sesión."])
     return ok
+
+
+def firebase_config(path, *, optional=False):
+    def object_pairs(pairs):
+        data = dict(pairs)
+        if len(pairs) != len(data) or "__proto__" in data:
+            raise ValueError
+        return data
+
+    def invalid_constant(_):
+        raise ValueError
+
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        if optional:
+            return {}
+        raise
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError
+        content = stream.read(1024 * 1024 + 1)
+    if len(content) > 1024 * 1024:
+        raise ValueError
+    data = json.loads(content.decode("utf-8"), object_pairs_hook=object_pairs,
+                      parse_constant=invalid_constant)
+    if not isinstance(data, dict):
+        raise ValueError
+    return data
+
+
+def firebase_local_destination(cwd, project, site, target):
+    # Same default config search as Firebase CLI when no --config is supplied.
+    root = next((parent for parent in (cwd, *cwd.parents)
+                 if (parent / "firebase.json").is_file()), cwd)
+    try:
+        rc = firebase_config(root / ".firebaserc", optional=True)
+        aliases = rc.get("projects", {})
+        if not isinstance(aliases, dict):
+            raise ValueError
+        if project in aliases and aliases[project] != project:
+            resolved = aliases[project]
+            detail = (f"lo sustituye por {resolved}" if isinstance(resolved, str)
+                      and FIREBASE_PROJECT.fullmatch(resolved) else "lo sustituye por otro valor")
+            return f".firebaserc usa el ID solicitado {project} como alias y {detail}."
+    except (OSError, ValueError, RecursionError):
+        return "No se pudo verificar .firebaserc como JSON local."
+    if site is None:
+        return None
+    try:
+        hosting = firebase_config(root / "firebase.json").get("hosting")
+        configs = hosting if isinstance(hosting, list) else [hosting]
+        if any(not isinstance(config, dict) or ("site" in config and "target" in config)
+               for config in configs):
+            raise ValueError
+        only = target or site
+        sites = [config for config in configs if config.get("site") == only]
+        targets = [config for config in configs if config.get("target") == only]
+        if target is None:
+            if len(sites) != 1:
+                configured = configs[0].get("site") if len(configs) == 1 else None
+                if isinstance(configured, str) and FIREBASE_SITE.fullmatch(configured):
+                    return f"firebase.json declara el sitio {configured}. Se esperaba el sitio {site}."
+                return f"firebase.json no identifica un único sitio explícito {site}."
+        else:
+            if sites or len(targets) != 1:
+                return f"firebase.json no identifica un único target {target} sin un sitio homónimo."
+            mapped = rc.get("targets", {}).get(project, {}).get("hosting", {}).get(target)
+            if mapped != [site]:
+                detail = (f"apunta a {mapped[0]}" if isinstance(mapped, list) and len(mapped) == 1
+                          and isinstance(mapped[0], str) and FIREBASE_SITE.fullmatch(mapped[0])
+                          else "no apunta a un único sitio")
+                return f"El target {target} de {project} {detail}. Se esperaba el sitio {site}."
+    except (OSError, ValueError, RecursionError, AttributeError):
+        return "No se pudo verificar la configuración local de Hosting."
+    return None
+
+
+FIREBASE_PROJECT = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
+FIREBASE_SITE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+FIREBASE_TARGET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+
+
+def firebase_command(args):
+    usage = "Uso: luchtar firebase --account CORREO --project ID --verify [--site SITIO [--target TARGET]]"
+    if (len(args) not in (5, 7, 9) or args[:5:2] != ["--account", "--project", "--verify"]
+            or (len(args) >= 7 and args[5] != "--site") or (len(args) == 9 and args[7] != "--target")):
+        print(usage, file=sys.stderr)
+        return 2
+    account, project = args[1], args[3]
+    site = args[6] if len(args) >= 7 else None
+    target = args[8] if len(args) == 9 else None
+    if (not firebase_email(account) or not FIREBASE_PROJECT.fullmatch(project)
+            or (site is not None and not FIREBASE_SITE.fullmatch(site))
+            or (target is not None and not FIREBASE_TARGET.fullmatch(target))):
+        print("Firebase: cuenta, ID de proyecto o destino inválido.", file=sys.stderr)
+        return 2
+    try:
+        error = firebase_local_destination(Path.cwd(), project, site, target)
+        if error:
+            print("Firebase: " + error, file=sys.stderr)
+            return 1
+        with firebase_admin_directory() as cwd:
+            accounts = firebase_accounts(lambda argv: probe(argv, cwd=cwd))
+            if not accounts or account not in accounts:
+                print("Firebase: la cuenta solicitada no está confirmada en Firebase CLI.", file=sys.stderr)
+                return 1
+            code, output = probe([*NATIVE["Firebase"]["verify"], "--account", account,
+                                  "--project", project, "--json"], cwd=cwd, timeout=30)
+        result = json.loads(output) if not code else {}
+        projects = result.get("result") if isinstance(result, dict) and result.get("status") == "success" else None
+        if not isinstance(projects, list) or not any(
+                isinstance(row, dict) and row.get("projectId") == project for row in projects):
+            raise ValueError
+    except (OSError, ValueError, RecursionError):
+        print("Firebase: la consulta OAuth no confirmó el ID exacto del proyecto solicitado.", file=sys.stderr)
+        return 1
+    print("FIREBASE_PROJECT_VERIFIED" + (" HOSTING_CONFIG_VERIFIED" if site is not None else ""))
+    return 0
 
 
 CLOUD_VERIFY_SCOPE = {"AWS CLI v2": "sts_caller_identity", "OCI CLI": "iam_region_list",
@@ -3513,7 +3657,8 @@ def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=
                        "Netlify no confirmó el acceso de la sesión OAuth."])
         return ok
     if name == "Firebase":
-        return firebase_verify(provider, ui, run, firebase_accounts(run), observe=observe)
+        account = select_firebase_account(ui, firebase_accounts(run), interactive=interactive, observe=observe)
+        return bool(account and firebase_verify(provider, ui, run, account))
     if name == "Git":
         name_value, email = git_identity(run)
         ok = valid_git_name(name_value) and valid_git_email(email)
@@ -3591,17 +3736,19 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
         return True
     if name == "Firebase":
         accounts = firebase_accounts(run)
-        if not accounts:
-            return firebase_verify(provider, ui, run, accounts)
-        account = accounts[0]
-        if not ui.confirm("Desconectar Firebase", [
-                "Cierra la sesión OAuth CLI de " + account + ". Las credenciales ADC se administran aparte."]):
+        account = select_firebase_account(ui, accounts)
+        if not account:
             return False
-        code = launch([*provider["logout"], account])
+        if not ui.confirm("Desconectar Firebase", [
+                "Firebase CLI cerrará la sesión de " + account + ". Puede interrumpir operaciones que la usen.",
+                *(["Firebase CLI elegirá una nueva cuenta predeterminada al retirar esta."]
+                  if account == accounts[0] and len(accounts) > 1 else [])]):
+            return False
+        code = launch([*provider["logout"], account, "--interactive"])
         remaining = firebase_accounts(run)
-        removed = remaining is not None and account not in remaining
-        ui.show(name, ["Cuenta OAuth CLI retirada." if removed else "Retirada de la cuenta OAuth CLI sin confirmar.",
-                       *(["La CLI informó un error al cerrar sesión."] if code else [])])
+        removed = not code and remaining is not None and set(remaining) == set(accounts) - {account}
+        ui.show(name, ["Cuenta OAuth CLI retirada." if removed else
+                       "Retirada sin confirmar. Comprueba las sesiones de Firebase CLI antes de reintentar."])
         return removed
     if name == "ADB":
         if not ui.confirm("Desconectar ADB", [
@@ -4037,24 +4184,34 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
         return native_verify(name, provider, ui, root=root, run=run, which=which, adb_serial=endpoint or None)
     if name == "Firebase":
         accounts = firebase_accounts(run)
-        if accounts is None or (accounts and not edit):
-            return firebase_verify(provider, ui, run, accounts)
-        expected = accounts[0] if accounts else None
-        if not ui.confirm("Reconectar Firebase" if edit else "Configurar Firebase", [
-                "Completa OAuth en el navegador con la cuenta operativa dedicada de Firebase CLI.",
-                *(["Cuenta actual: " + expected] if expected else [])]):
+        if accounts is None or edit:
+            account = select_firebase_account(ui, accounts)
+            if account:
+                ui.show(name, [
+                    "Cuenta: " + account,
+                    "Firebase CLI 16.0.1 puede sustituir la cuenta predeterminada al usar login --reauth.",
+                    "Fuera del proyecto ejecuta firebase login:add --no-localhost --interactive, sin correo.",
+                    "Elige ese mismo correo en el navegador. Firebase CLI actualiza la cuenta elegida allí.",
+                    "Después, verifica la conexión de esa cuenta en Integraciones.",
+                ])
             return False
-        login = list(provider["login"])
-        if expected:
-            login.extend(["--reauth", "--account", expected])
-        if launch(login):
-            ui.show(name, ["Autenticación OAuth interrumpida o fallida."])
+        if not ui.confirm("Agregar cuenta de Firebase" if accounts else "Conectar Firebase", [
+                "Completa OAuth en el navegador con la cuenta de Firebase que quieres conectar.",
+                *(["Elige una cuenta nueva. Si eliges una ya registrada, Firebase CLI puede renovar su sesión."]
+                  if accounts else [])]):
+            return False
+        login = ["firebase", "login:add", "--no-localhost"] if accounts else list(provider["login"])
+        if launch([*login, "--interactive"]):
+            ui.show(name, ["Autenticación OAuth interrumpida o fallida. Comprueba las sesiones antes de reintentar."])
             return False
         observed = firebase_accounts(run)
-        if expected and observed and observed[0] != expected:
-            ui.show(name, [f"Firebase CLI quedó con {observed[0]}. La reconexión de {expected} sigue sin confirmarse."])
+        added = set(observed or ()) - set(accounts)
+        if (len(added) != 1 or not observed
+                or (accounts and (observed[0] != accounts[0] or set(accounts) - set(observed)))):
+            ui.show(name, ["Firebase CLI no confirmó una única cuenta nueva. Revisa las sesiones antes de reintentar."])
             return False
-        return firebase_verify(provider, ui, run, observed)
+        account, = added
+        return firebase_verify(provider, ui, run, account)
     # Prepare before reading/authenticating the native session. A selected
     # setup/repair can create or tighten the directory; Verify never does.
     if name == "GitHub CLI" and not prepare_native_gh(ui, approved=True):
