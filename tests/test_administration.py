@@ -431,19 +431,21 @@ class Providers(unittest.TestCase):
         login = ("login", "--no-localhost", "--interactive")
         add = ("login:add", "--no-localhost", "--interactive")
         logout = ("logout", second, "--interactive")
+        row = "account:" + second
         cases = (
-            ([first, second], ["verify", second], True, [verify_second], [first, second], "confirmada."),
-            ([first, second], ["verify", first], True, [verify_first], [first, second], "sin confirmar."),
-            ([first, second], ["verify", "back"], True, [], [first, second], ""),
-            ([first, second], ["repair", second], True, [], [first, second], "login:add"),
-            ([first, second], ["disconnect", second], False, [], [first, second], ""),
-            ([first, second], ["disconnect", second], True, [logout], [first], "retirada."),
-            ([first, second], ["configure"], False, [], [first, second], ""),
-            ([first, second], ["configure"], True, [add, verify_added], [first, second, added], "confirmada."),
+            ([first, second], [row, "verify"], True, [verify_second], [first, second], "confirmada."),
+            ([first, second], ["account:" + first, "verify"], True, [verify_first], [first, second], "sin confirmar."),
+            ([first, second], [row, "back"], True, [], [first, second], ""),
+            ([first, second], [row, "repair"], True, [], [first, second], "login:add"),
+            ([first, second], [row, "disconnect"], False, [], [first, second], ""),
+            ([first, second], [row, "disconnect"], True, [logout], [first], "retirada."),
+            ([first, second], ["add"], False, [], [first, second], ""),
+            ([first, second], ["add"], True, [add, verify_added], [first, second, added], "confirmada."),
+            ([second], ["add"], True, [add, verify_added], [second, added], "confirmada."),
             ([second], ["verify"], True, [verify_second], [second], "confirmada."),
             ([second], ["disconnect"], True, [logout], [], "retirada."),
-            ([], ["configure"], True, [login, verify_added], [added], "confirmada."),
-            ([], ["verify"], True, [], [], "Sin cuenta OAuth"),
+            ([], ["add"], True, [login, verify_added], [added], "confirmada."),
+            ([], [], True, [], [], ""),
         )
         with tempfile.TemporaryDirectory() as folder:
             project = Path(folder)
@@ -462,7 +464,30 @@ class Providers(unittest.TestCase):
                 with self.subTest(initial=initial, choices=choices, consent=consent):
                     accounts = initial.copy()
                     ui = RecordingUI(consent)
-                    ui.menu = Mock(side_effect=[*choices, "back"])
+                    steps = iter([*choices, "back"])
+
+                    def menu(title, options, **kwargs):
+                        items = dict(options)
+                        if title == "Firebase":
+                            self.assertEqual(items.get("add"), "Agregar cuenta" if accounts else "Conectar cuenta")
+                            if len(accounts) == 1:
+                                self.assertIn(accounts[0], str(kwargs["descriptions"]))
+                            rows = ["account:" + a for a in accounts] if len(accounts) > 1 else []
+                            self.assertEqual([key for key in items if key.startswith("account:")], rows)
+                            if rows:
+                                self.assertIn("predeterminada", items[rows[0]])
+                                for key, email in zip(rows, accounts):
+                                    self.assertIn(email, items[key])
+                            for action in ("verify", "repair", "disconnect"):
+                                self.assertEqual(action in items, len(accounts) == 1)
+                        else:
+                            self.assertIn(choices[0].split(":", 1)[1], title)
+                            self.assertEqual(set(items), {"verify", "repair", "disconnect", "back"})
+                        choice = next(steps)
+                        self.assertIn(choice, items)
+                        return choice
+
+                    ui.menu = Mock(side_effect=menu)
                     ui.command_result = ui.show
                     admin = tui.Administration(selector, setup, ui=ui)
                     admin.root = project
@@ -504,13 +529,33 @@ class Providers(unittest.TestCase):
                     self.assertEqual(ui.menu.call_count, len(choices) + 1)
                     self.assertIn(message, str(ui.shown))
                     self.assertNotIn("private project output", str(ui.shown))
-                    if choices == ["repair", second]:
+                    if choices == [row, "repair"]:
                         self.assertIn(second, str(ui.shown))
                         self.assertNotIn(first, str(ui.shown))
             self.assertEqual(config.read_text(), "{}")
             self.assertEqual(rc.read_text(), '{"projects":{"default":"other-project"}}')
             self.assertEqual(adc.read_text(), "synthetic SDK ADC")
             self.assertEqual(old_log.read_text(), "preserved")
+
+    def test_firebase_disappearing_selection_never_falls_back_to_remaining_account(self):
+        first, second = "first@example.invalid", "second@example.invalid"
+        for action in ("verify", "repair", "disconnect"):
+            with self.subTest(action=action):
+                ui = RecordingUI()
+                ui.menu = Mock(side_effect=["account:" + second, action, "back"])
+                ui.confirm = Mock(return_value=True)
+                remaining = (0, "Logged in as " + first)
+                with (patch.object(setup, "native_detect", return_value="Instalado"),
+                      patch.object(setup, "prepare_native_tool", return_value=True),
+                      patch.object(setup, "probe", side_effect=[
+                          (0, f"Logged in as {first}\n - {second}"), remaining, remaining]) as probe,
+                      patch.object(setup, "execute") as launch):
+                    tui.Administration(selector, setup, ui=ui).native("Firebase")
+                self.assertTrue(all(c.args[0] == ["firebase", "login:list", "--non-interactive"]
+                                    for c in probe.call_args_list))
+                self.assertIn("ya no está disponible", str(ui.shown))
+                ui.confirm.assert_not_called()
+                launch.assert_not_called()
 
     def test_firebase_failed_or_cancelled_native_actions_are_unconfirmed(self):
         account = "account@example.invalid"
@@ -644,7 +689,7 @@ class Providers(unittest.TestCase):
                 return temporary
 
             ui = Mock()
-            ui.menu.side_effect = ["repair", "back"]
+            ui.menu.return_value = "back"
             admin = tui.Administration(selector, setup, ui=ui)
             with (patch.object(tui.tempfile, "TemporaryDirectory", side_effect=inside_project),
                   patch.object(setup, "native_detect", return_value="Instalado"),
@@ -653,9 +698,8 @@ class Providers(unittest.TestCase):
                 admin.native("Firebase")
             run.assert_not_called()
             configure.assert_not_called()
-            ui.command_result.assert_called_once()
-            self.assertIn("Operación sin confirmar", str(ui.command_result.call_args))
-            self.assertIn("Sesión OAuth CLI sin confirmar", str(ui.menu.call_args.kwargs["descriptions"]))
+            self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["versions", "back"])
+            self.assertIn("firebase login:list", str(ui.menu.call_args.kwargs["descriptions"]))
             self.assertTrue(paths)
             self.assertFalse(any(path.exists() for path in paths))
 

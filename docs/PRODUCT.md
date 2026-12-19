@@ -38,11 +38,13 @@ Autoriza el programa y sus descendientes para los secretos seleccionados. Recibe
 
 ### Firebase CLI
 
-En **Integraciones → Firebase**, **Conectar o agregar cuenta** usa `firebase login` para el alta inicial y `firebase login:add` para otra cuenta. El navegador decide qué cuenta autoriza. Comprueba el correo antes de aceptar OAuth. Con una cuenta, las acciones se aplican directamente. Con varias, **Verificar**, **Reconectar cuenta** y **Desconectar** piden elegir el correo. **Verificar** consulta la lista de proyectos con esa cuenta. Para una comprobación automática del ID exacto, usa el [comando por Job](../local-bridge/WEB-DEPLOYMENT.md#firebase-por-cuenta-y-proyecto).
+En **Integraciones → Firebase**, usa **Conectar cuenta** para la primera sesión (`firebase login`) y **Agregar cuenta** para las siguientes (`firebase login:add`). Comprueba el correo en el navegador antes de autorizarlo.
+
+Con una sesión verás el correo y sus acciones directamente. Con varias verás los correos de Firebase CLI y una marca junto a la cuenta predeterminada. Elige un correo para **Verificar conexión**, **Reconectar cuenta** o **Desconectar cuenta**. **Agregar cuenta** permanece en el menú principal de Firebase. Elegir un correo en la TUI conserva la cuenta predeterminada. **Verificar conexión** consulta la lista de proyectos con el correo elegido. Para una comprobación automática del ID exacto, usa el [comando por Job](../local-bridge/WEB-DEPLOYMENT.md#firebase-por-cuenta-y-proyecto).
 
 En firebase-tools 16.0.1, `login --reauth --account` puede sustituir la cuenta predeterminada y `login:add CORREO` rechaza un correo ya registrado. Para recuperar una sesión, **Reconectar cuenta** muestra el correo seleccionado y los pasos nativos. Fuera de un proyecto, ejecuta `firebase login:add --no-localhost --interactive` sin correo y selecciona esa misma cuenta en el navegador. La CLI renueva la sesión de la cuenta que autorices allí. Después, vuelve a verificar el correo elegido. Usa `firebase login:list` en formato humano. Su variante JSON contiene credenciales.
 
-**Desconectar** invoca `firebase logout CORREO` tras confirmación. Puede interrumpir los Jobs que usan esa sesión. Si retiras la cuenta predeterminada y quedan otras, Firebase CLI designa su reemplazo. Las sesiones de Google Cloud y sus ADC se gestionan aparte. `luchtar integrations --verify Firebase` consulta la sesión cuando hay una sola cuenta y devuelve `account_required` cuando hay varias. Consulta la [prueba aislada de TUI y Jobs](../local-bridge/WSL-VALIDATION.md#firebase-cli-y-jobs).
+**Desconectar cuenta** invoca `firebase logout CORREO` tras confirmación. Puede interrumpir los Jobs que usan esa sesión. Si retiras la cuenta predeterminada y quedan otras, Firebase CLI designa su reemplazo. Las sesiones de Google Cloud y sus ADC se gestionan aparte. `luchtar integrations --verify Firebase` consulta la sesión cuando hay una sola cuenta y devuelve `account_required` cuando hay varias. Consulta la [prueba aislada de TUI y Jobs](../local-bridge/WSL-VALIDATION.md#firebase-cli-y-jobs).
 
 ### AWS CLI v2 por perfil
 
