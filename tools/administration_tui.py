@@ -762,19 +762,34 @@ class Administration:
         return [("project", "Verificar proyecto"), ("repair", "Reconectar cuenta"),
                 ("disconnect", "Revocar acceso de esta cuenta")]
 
+    @staticmethod
+    def account_options(labels, info, actions):
+        if not labels:
+            return [("add", "Conectar cuenta")]
+        if len(labels) == 1:
+            info.append(state_row("Cuenta", next(iter(labels.values()))))
+            return [*actions, ("add", "Agregar cuenta")]
+        return [("account:" + email, label) for email, label in labels.items()] + [("add", "Agregar cuenta")]
+
     def gcloud_options(self, accounts, info):
         if accounts is None:
             info.append("No se pudieron identificar las cuentas. Revisa gcloud auth list.")
             return []
-        options = []
-        for account, active in accounts.items():
-            label = account + (" · activa" if active else "")
-            if len(accounts) == 1:
-                info.append(state_row("Cuenta", label))
-                options.extend(self.gcloud_actions())
-            else:
-                options.append(("account:" + account, label))
-        return options + [("add", "Agregar cuenta" if accounts else "Conectar cuenta")]
+        labels = {email: email + (" · activa" if active else "") for email, active in accounts.items()}
+        return self.account_options(labels, info, self.gcloud_actions())
+
+    @staticmethod
+    def firebase_actions():
+        return [("verify", "Verificar conexión"), ("repair", "Reconectar cuenta"),
+                ("disconnect", "Desconectar cuenta")]
+
+    def firebase_options(self, accounts, info):
+        if accounts is None:
+            info.append("No se pudieron identificar las cuentas. Revisa firebase login:list.")
+            return []
+        labels = {email: email + (" · predeterminada" if i == 0 else "")
+                  for i, email in enumerate(accounts)}
+        return self.account_options(labels, info, self.firebase_actions())
 
     def gcloud_action(self, choice, accounts, cwd):
         if choice == "add":
@@ -802,6 +817,7 @@ class Administration:
         cloud = native_name in self.providers.CLOUD_VERIFY_SCOPE
         oci = name == "OCI CLI"
         gcloud = name == "Google Cloud CLI"
+        firebase = name == "Firebase"
         oci_saved = False
         last_verification = None
         while True:
@@ -810,7 +826,7 @@ class Administration:
                        ("repair", "Reconectar — Volver a autenticar la cuenta")]
             if name == "AWS CLI v2":
                 options = [("configure", "Conectar con SSO")]
-            elif oci or gcloud:
+            elif oci or gcloud or firebase:
                 options = [("configure", "Conectar cuenta")]
             if (github and installed == "Instalado" and os.environ.get("LUCHTAR_CONSOLE") == "1"
                     and not shutil.which("gh", path="/usr/bin:/bin")):
@@ -838,15 +854,14 @@ class Administration:
                 elif gcloud:
                     accounts = self.providers.gcloud_accounts(cwd=self.root)
                     options = self.gcloud_options(accounts, info)
-                elif name == "Firebase":
-                    info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
-                    options = [("configure", "Conectar o agregar cuenta"),
-                               ("repair", "Reconectar cuenta")]
+                elif firebase:
+                    accounts = self.providers.firebase_accounts(self.providers.probe)
+                    options = self.firebase_options(accounts, info)
                 elif last_verification:
                     info.append(state_row("Última verificación", last_verification))
                 else:
                     info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
-                if not oci and not gcloud and name != "AWS CLI v2":
+                if not (oci or gcloud or firebase) and name != "AWS CLI v2":
                     options += [("verify", "Verificar — Consultar estado y sesión"),
                                 ("disconnect", "Desconectar — Retirar sesión local")]
             options.append(("versions", "Consultar versiones — " + provider["tool"] + " · Instalar o actualizar"))
@@ -863,6 +878,20 @@ class Administration:
                 else:
                     self.versions(native_name, provider)
                 continue
+            selected = {}
+            if firebase and installed == "Instalado":
+                if choice == "add":
+                    choice = "configure"
+                elif choice.startswith("account:"):
+                    account = choice.split(":", 1)[1]
+                    selected["account"] = account
+                    choice = self.ui.menu("Firebase · " + account, self.firebase_actions() + [("back", "Volver")])
+                    if choice in (None, "back"):
+                        continue
+                elif accounts and len(accounts) == 1:
+                    selected["account"] = accounts[0]
+                else:
+                    continue
             try:
                 with self.native_cwd(name) as cwd:
                     if name == "AWS CLI v2" and installed == "Instalado" and choice != "configure":
@@ -873,7 +902,7 @@ class Administration:
                         self.gcloud_action(choice, accounts, cwd)
                     elif choice in ("configure", "repair"):
                         configured = self.providers.native_setup(native_name, provider, self.ui, root=cwd,
-                                                                 edit=choice == "repair")
+                                                                 edit=choice == "repair", **selected)
                         if configured and github:
                             self.providers.native_setup("Git", self.providers.NATIVE["Git"], self.ui,
                                                         root=cwd)
@@ -890,15 +919,12 @@ class Administration:
                                                          interactive=True, observe=evidence.append)
                             if evidence and not oci:
                                 last_verification = cloud_verification_label(name, evidence[-1])
-                        elif name == "Firebase":
-                            self.providers.native_verify(native_name, provider, self.ui, root=cwd,
-                                                         interactive=True)
                         else:
-                            self.providers.native_verify(native_name, provider, self.ui, root=cwd)
+                            self.providers.native_verify(native_name, provider, self.ui, root=cwd, **selected)
                         if github:
                             self.providers.native_verify("Git", self.providers.NATIVE["Git"], self.ui, root=cwd)
                     else:
-                        self.providers.native_disconnect(native_name, provider, self.ui, root=cwd)
+                        self.providers.native_disconnect(native_name, provider, self.ui, root=cwd, **selected)
             except (KeyboardInterrupt, EOFError):
                 self.ui.command_result(name, ["Operación cancelada."])
             except (BlockingIOError, subprocess.TimeoutExpired) as exc:

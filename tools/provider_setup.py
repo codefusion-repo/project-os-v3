@@ -2599,11 +2599,6 @@ def native_session_state(name, provider):
                 "Sin API token configurado")
     if name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Netlify"}:
         return "Consulta el acceso nativo con Verificar."
-    if name == "Firebase":
-        accounts = firebase_accounts(probe)
-        if accounts:
-            return "Cuenta OAuth CLI guardada · usa Verificar."
-        return "Sin cuenta OAuth CLI" if accounts == () else "Sesión OAuth CLI sin confirmar"
     if name == "ADB":
         return "Consulta los dispositivos con Verificar."
     if name == "GitHub CLI" and not prepare_native_gh(None, verify_only=True):
@@ -3421,25 +3416,24 @@ def firebase_email(email):
             and valid_git_email(email))
 
 
-def select_firebase_account(ui, accounts, *, interactive=True, observe=None):
+def select_firebase_account(ui, accounts, account=None, *, observe=None):
     if not accounts:
         if observe is not None and accounts == ():
             observe("not_authenticated")
         ui.show("Firebase", ["Sin cuenta OAuth de Firebase CLI." if accounts == () else
                              "No se pudo consultar la sesión OAuth de Firebase CLI."])
         return None
+    if account is not None:
+        if account not in accounts:
+            ui.show("Firebase", ["La cuenta seleccionada ya no está disponible. Revisa las cuentas."])
+            return None
+        return account
     if len(accounts) == 1:
         return accounts[0]
-    if not interactive:
-        if observe is not None:
-            observe("account_required")
-        ui.show("Firebase", ["Elige una cuenta explícita."])
-        return None
-    choice = ui.menu("Cuenta OAuth de Firebase", [
-        (email, email + (" · predeterminada" if index == 0 else ""))
-        for index, email in enumerate(accounts)
-    ] + [("back", "Volver")])
-    return choice if choice in accounts else None
+    if observe is not None:
+        observe("account_required")
+    ui.show("Firebase", ["Elige una cuenta explícita."])
+    return None
 
 
 def firebase_verify(provider, ui, run, account):
@@ -3637,7 +3631,7 @@ def verify_cloud_cli(name, provider, ui, *, root, run, interactive, observe, dia
 
 
 def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=None, observe=None,
-                  interactive=False, diagnose=None, profile="DEFAULT"):
+                  interactive=False, diagnose=None, profile="DEFAULT", account=None):
     if name in CLOUD_VERIFY_SCOPE:
         return verify_cloud_cli(name, provider, ui, root=root, run=run, interactive=interactive,
                                 observe=observe, diagnose=diagnose, profile=profile)
@@ -3657,7 +3651,7 @@ def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=
                        "Netlify no confirmó el acceso de la sesión OAuth."])
         return ok
     if name == "Firebase":
-        account = select_firebase_account(ui, firebase_accounts(run), interactive=interactive, observe=observe)
+        account = select_firebase_account(ui, firebase_accounts(run), account, observe=observe)
         return bool(account and firebase_verify(provider, ui, run, account))
     if name == "Git":
         name_value, email = git_identity(run)
@@ -3711,7 +3705,7 @@ def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=
     return ok
 
 
-def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
+def native_disconnect(name, provider, ui, *, root, run=None, launch=None, account=None):
     if name in CLOUD_VERIFY_SCOPE:
         return disconnect_cloud_cli(name, ui, run, launch, root)
     run = run or (lambda args: probe(args, cwd=root))
@@ -3736,7 +3730,7 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None):
         return True
     if name == "Firebase":
         accounts = firebase_accounts(run)
-        account = select_firebase_account(ui, accounts)
+        account = select_firebase_account(ui, accounts, account)
         if not account:
             return False
         if not ui.confirm("Desconectar Firebase", [
@@ -4127,7 +4121,8 @@ def prepare_codex(ui, run):
     return True
 
 
-def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None, edit=False, reconnect=None):
+def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None, edit=False, reconnect=None,
+                 account=None):
     native_run, native_launch = run, launch
     if run is None:
         run = lambda args: probe(args, cwd=root)
@@ -4185,7 +4180,7 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
     if name == "Firebase":
         accounts = firebase_accounts(run)
         if accounts is None or edit:
-            account = select_firebase_account(ui, accounts)
+            account = select_firebase_account(ui, accounts, account)
             if account:
                 ui.show(name, [
                     "Cuenta: " + account,
