@@ -94,6 +94,26 @@ La cuenta debe estar en gcloud. Si falta, la operación se detiene. La lectura u
 
 **Revocar acceso de esta cuenta** solicita confirmación. [La revocación de un usuario](https://docs.cloud.google.com/sdk/gcloud/reference/auth/revoke) invalida su token y puede interrumpir otras operaciones que lo utilicen. Para cambiar de cuenta basta elegir otra. Consulta la [prueba en TUI y Jobs](../local-bridge/WSL-VALIDATION.md#google-cloud-cli-y-jobs).
 
+### Google Play
+
+En **Integraciones → Google Play** puedes verificar la identidad antes de crear o elegir una app. Selecciona la cuenta de origen de Google Cloud CLI si hay varias e indica el correo de la cuenta de servicio de Play. Para un Job, pasa ambas identidades en cada invocación. Luchtar no guarda proyectos ni destinos predeterminados.
+
+```sh
+luchtar play --account "$CUENTA" --service-account "$SERVICIO" --verify
+```
+
+**Verificar identidad** exige una sesión de gcloud y acceso previo a [IAM Credentials](https://cloud.google.com/iam/docs/reference/credentials/rest/v1/projects.serviceAccounts/generateAccessToken) con `iam.serviceAccounts.getAccessToken` sobre esa cuenta de servicio. Usa una identidad dedicada con privilegios mínimos. Delegar permite actuar como ella. El SDK puede mantener su caché y reafirmar permisos locales. Luchtar solicita un token de 5 minutos con alcance `androidpublisher` y lo mantiene en memoria. `PLAY_TOKEN_ISSUED ACCESS_NOT_CHECKED` solo acredita la emisión por IAM. No descargues claves JSON ni pegues tokens en el chat.
+
+**Consultar lanzamientos** requiere además [Android Publisher habilitada y acceso en Play Console](https://developers.google.com/android-publisher/getting_started) para esa cuenta de servicio y app. Usa el ID de aplicación Android y el [identificador del track](https://developers.google.com/android-publisher/tracks) en esa operación. Se admiten letras y dígitos ASCII y, después del primer carácter, punto, guion, guion bajo y dos puntos (máximo 128 caracteres).
+
+```sh
+luchtar play --account "$CUENTA" --service-account "$SERVICIO" --package "$PAQUETE" --track "$TRACK" --verify
+```
+
+`PLAY_TRACK_READ_VERIFIED` indica lectura y el número de lanzamientos devueltos. [La consulta directa](https://developers.google.com/android-publisher/api-ref/rest/v3/applications.tracks.releases/list) devuelve hasta 20 lanzamientos no obsoletos, con estado y códigos de versión cuando están disponibles. Un resultado vacío no acredita una versión publicada. Un 403 exige revisar el acceso o la API de la etapa indicada. La consulta no crea ediciones ni acredita permisos de publicación. Se usa la API directamente para evitar instalar [Fastlane](https://docs.fastlane.tools/actions/upload_to_play_store/) para esta lectura.
+
+Antes de distribuir, el titular debe completar registro, verificaciones, acuerdos, alta de la app, firma de distribución y declaraciones aplicables en Play Console. Para cuentas personales creadas después del 13 de noviembre de 2023, [Google exige una prueba cerrada](https://support.google.com/googleplay/android-developer/answer/14151465) con al menos 12 participantes inscritos continuamente durante 14 días antes de solicitar acceso a producción. Comprueba los requisitos vigentes de tu cuenta en la consola. [Validación con TUI y Jobs](../local-bridge/WSL-VALIDATION.md#google-play-y-jobs).
+
 ## Selector opcional de Project OS
 
 El selector prepara un prompt privado a partir de los objetos Git verificados de la metodología central. No ejecuta el encargo. Ejemplo desde la carpeta del proyecto con el repositorio y el número de issue correspondientes.

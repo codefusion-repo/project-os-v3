@@ -338,7 +338,7 @@ NATIVE = {
 # Administrative navigation only. The terminal can use any native tool.
 INTEGRATIONS = ("Git y GitHub", "Codex", "Local Bridge", "Infisical", "Resend",
                 "Google Drive", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase",
-                "AWS CLI v2", "OCI CLI", "Google Cloud CLI", "ADB")
+                "AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Google Play", "ADB")
 
 
 # Operational guidance, not new actions, grants or authentication flows.
@@ -392,6 +392,10 @@ PROVIDER_GUIDANCE = {
     "Google Cloud CLI": (
         "Elige una cuenta y verifica el ID del proyecto sin cambiar la configuración activa.",
         "Las credenciales de aplicaciones (ADC) se administran aparte."),
+    "Google Play": (
+        "Usa Google Cloud CLI con una cuenta autorizada para asumir la cuenta de servicio de Play.",
+        "Verificar identidad solicita un token temporal sin elegir una app ni comprobar permisos de Play.",
+        "Consultar lanzamientos usa la app y el track que indiques. No publica versiones."),
     "ADB": (
         "Inicia únicamente el emulador o dispositivo autorizado y prepara el transporte nativo.",
         "Configurar admite host:puerto para TCP; vacío comprueba el transporte actual.",
@@ -648,7 +652,7 @@ def read_netlify_reference():
     return validate_netlify_reference(json.loads(raw))
 
 
-def infisical_json(domain, endpoint, *, payload=None, token=None):
+def _https_json(domain, endpoint, *, payload=None, token=None, expect_ok=False):
     # Use the configured HTTPS origin; do not follow redirects with credentials.
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
@@ -660,21 +664,27 @@ def infisical_json(domain, endpoint, *, payload=None, token=None):
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(domain + endpoint,
         data=json.dumps(payload).encode() if payload is not None else None, headers=headers)
+    # WSL uses the system CA bundle. Load it directly so caller-provided
+    # proxy settings and OpenSSL trust paths do not select the recipient.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(cafile="/etc/ssl/certs/ca-certificates.crt")
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context), NoRedirect())
+    with opener.open(request, timeout=20) as response:
+        if expect_ok and response.getcode() != 200:
+            raise ValueError
+        raw = response.read(65537)
+    if len(raw) > 65536:
+        raise ValueError
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError
+    return data
+
+
+def infisical_json(domain, endpoint, *, payload=None, token=None):
     try:
-        # WSL uses the system CA bundle. Load it directly so caller-provided
-        # proxy settings and OpenSSL trust paths do not select the recipient.
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.load_verify_locations(cafile="/etc/ssl/certs/ca-certificates.crt")
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context), NoRedirect())
-        with opener.open(request, timeout=20) as response:
-            raw = response.read(65537)
-        if len(raw) > 65536:
-            raise ValueError("INFISICAL_RESPONSE_INVALID")
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            raise ValueError("INFISICAL_RESPONSE_INVALID")
-        return data
+        return _https_json(domain, endpoint, payload=payload, token=token)
     except urllib.error.HTTPError as exc:
         # Do not propagate remote body, URLs, or credential-bearing exceptions.
         raise ValueError("INFISICAL_HTTP_" + str(exc.code)) from None
@@ -2314,6 +2324,108 @@ def gcloud_command(args):
     return 0
 
 
+PLAY_IDENTITY = "play --account CORREO --service-account CUENTA_IAM"
+PLAY_TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]+")
+PLAY_STATES = {"UNSPECIFIED", "DRAFT", "NOT_SENT_FOR_REVIEW", "IN_REVIEW",
+               "APPROVED_NOT_PUBLISHED", "NOT_APPROVED", "PUBLISHED"}
+
+
+def play_releases(data, track):
+    # Empty repeated fields may be omitted. Never print developer-supplied release names.
+    releases = data.get("releases", [] if not data else None)
+    if not isinstance(releases, list) or len(releases) > 20:
+        raise ValueError
+    result = []
+    for release in releases:
+        if not isinstance(release, dict) or release.get("track") != track:
+            raise ValueError
+        state = release.get("releaseLifecycleState", "RELEASE_LIFECYCLE_STATE_UNSPECIFIED")
+        artifacts = release.get("activeArtifacts", [])
+        if (not isinstance(state, str) or not state.startswith("RELEASE_LIFECYCLE_STATE_")
+                or state.removeprefix("RELEASE_LIFECYCLE_STATE_") not in PLAY_STATES
+                or not isinstance(artifacts, list)):
+            raise ValueError
+        codes = []
+        for artifact in artifacts:
+            code = artifact.get("versionCode") if isinstance(artifact, dict) else None
+            if type(code) is not int or not 1 <= code <= 2100000000:
+                raise ValueError
+            codes.append(str(code))
+        result.append(state.removeprefix("RELEASE_LIFECYCLE_STATE_") + " · versionCode " + (", ".join(codes) or "—"))
+    return result
+
+
+def play_verify(account, service, package=None, track=None):
+    if not GCLOUD_EMAIL.fullmatch(account) or not re.fullmatch(
+            rf"{GCLOUD_PROJECT.pattern}@{GCLOUD_PROJECT.pattern}\.iam\.gserviceaccount\.com", service):
+        return None, "Revisa el correo de gcloud y el de la cuenta de servicio de Play."
+    if package is not None or track is not None:
+        if not package or len(package) > 255 or not re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", package):
+            return None, "Usa el ID de aplicación Android (packageName)."
+        if not track or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", track):
+            return None, "Identificador de track no admitido."
+    accounts = gcloud_accounts(cwd="/")
+    if accounts is None or account not in accounts:
+        return None, "Cuenta de origen sin confirmar. Revisa Google Cloud CLI."
+    error = gcloud_config_error(cwd="/")
+    if error:
+        return None, error
+    _, source, reason = cloud_probe(["gcloud", "auth", "print-access-token", "--account", account, "--quiet"],
+                                    cwd="/", timeout=30)
+    if reason:
+        return None, reason
+    stage = "gcloud"
+    try:
+        source = source.strip()
+        if not PLAY_TOKEN.fullmatch(source):
+            raise ValueError
+        stage = "IAM Credentials"
+        auth = _https_json("https://iamcredentials.googleapis.com",
+                           f"/v1/projects/-/serviceAccounts/{service}:generateAccessToken",
+                           payload={"scope": ["https://www.googleapis.com/auth/androidpublisher"],
+                                    "lifetime": "300s"}, token=source, expect_ok=True)
+        token = auth.get("accessToken")
+        if not isinstance(token, str) or not PLAY_TOKEN.fullmatch(token):
+            raise ValueError
+        if package is None:
+            return None, None  # IAM issued a token. No Play resource was queried.
+        stage = "Google Play"
+        data = _https_json("https://androidpublisher.googleapis.com",
+                           f"/androidpublisher/v3/applications/{package}/tracks/{track}/releases",
+                           token=token, expect_ok=True)
+        return play_releases(data, track), None
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        reason = {401: "autenticación rechazada", 403: "acceso denegado o API no habilitada",
+                  404: "recurso inexistente o no visible"}.get(exc.code, "consulta rechazada")
+        return None, f"{stage} · HTTP {exc.code} · {reason}"
+    except (OSError, http.client.HTTPException):
+        return None, f"{stage} · error de red o TLS."
+    except (ValueError, RecursionError):
+        return None, f"{stage} · respuesta incompatible con la consulta."
+
+
+def play_command(args):
+    flags = ["--account", "--service-account"]
+    if len(args) == 9:
+        flags.extend(["--package", "--track"])
+    if len(args) not in (5, 9) or args[::2] != flags + ["--verify"]:
+        print(f"Uso: {LAUNCHER_NAME} {PLAY_IDENTITY} [--package PAQUETE --track TRACK] --verify", file=sys.stderr)
+        return 2
+    releases, error = play_verify(*args[1::2])
+    if error:
+        print("Google Play: " + error, file=sys.stderr)
+        return 1
+    if releases is None:
+        print("PLAY_TOKEN_ISSUED ACCESS_NOT_CHECKED")
+        return 0
+    print("PLAY_TRACK_READ_VERIFIED", len(releases))
+    for release in releases:
+        print(release)
+    return 0
+
+
 def connect_gcloud(ui, *, account=None, cwd=None, run=None, launch=None):
     name = "Google Cloud CLI"
     reconnect = account is not None
@@ -2635,6 +2747,11 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
         elif name == "OCI CLI":
             methods = [dict(native_method("default_api_key", name, "oci"),
                             verify_profile=f"{launcher} oci --profile NOMBRE --verify")]
+        elif name == "Google Play":
+            tools = ("gcloud",)
+            identity = f"{launcher} {PLAY_IDENTITY}"
+            methods = [dict(method("service_account_impersonation", identity + " --verify", route=f"{launcher} play"),
+                            verify_track=identity + " --package PAQUETE --track TRACK --verify")]
         elif name == "Google Cloud CLI":
             methods = [dict(native_method("native_oauth", name, provider["tool"]),
                             verify_project=f"{launcher} gcloud --account CORREO --project ID --verify")]
