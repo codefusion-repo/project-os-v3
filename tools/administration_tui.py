@@ -838,6 +838,10 @@ class Administration:
                 elif gcloud:
                     accounts = self.providers.gcloud_accounts(cwd=self.root)
                     options = self.gcloud_options(accounts, info)
+                elif name == "Firebase":
+                    info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
+                    options = [("configure", "Conectar o agregar cuenta"),
+                               ("repair", "Reconectar cuenta")]
                 elif last_verification:
                     info.append(state_row("Última verificación", last_verification))
                 else:
@@ -886,6 +890,9 @@ class Administration:
                                                          interactive=True, observe=evidence.append)
                             if evidence and not oci:
                                 last_verification = cloud_verification_label(name, evidence[-1])
+                        elif name == "Firebase":
+                            self.providers.native_verify(native_name, provider, self.ui, root=cwd,
+                                                         interactive=True)
                         else:
                             self.providers.native_verify(native_name, provider, self.ui, root=cwd)
                         if github:

@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
 import io
 import importlib.util
@@ -10,6 +11,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -418,198 +420,216 @@ class Providers(unittest.TestCase):
                 launch.assert_called_once_with(list(provider["logout"]))
         self.assertNotIn("logout", setup.NATIVE["ADB"])
 
-    def test_firebase_oauth_lifecycle_uses_explicit_account_and_leaves_sdk_adc(self):
-        provider = setup.NATIVE["Firebase"]
-        login_list = ["firebase", "login:list", "--non-interactive"]
-        account = "dedicated@example.invalid"
-        absent = (0, '⚠  No authorized accounts, run "firebase login"\n')
-        logged = (0, "Logged in as " + account + "\n")
-        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
-            adc = Path(folder) / ".config/gcloud/application_default_credentials.json"
-            adc.parent.mkdir(parents=True)
-            adc.write_text("synthetic SDK ADC")
-            ui = RecordingUI()
-            # Even a rc=0 from the projects API via ADC cannot establish CLI OAuth.
-            run = Mock(side_effect=lambda args: absent if args == login_list else (0, "fixture"))
-            self.assertFalse(setup.native_verify("Firebase", provider, ui, root=ROOT, run=run))
-            run.assert_called_once_with(login_list)
-            with patch.object(setup, "prepare_native_tool", return_value=True):
-                launch = Mock(return_value=0)
-                run = Mock(side_effect=[absent, logged, (0, "private-project-output")])
-                self.assertTrue(setup.native_setup("Firebase", provider, ui, root=ROOT, run=run, launch=launch))
-                launch.assert_called_once_with(list(provider["login"]))
-                run.assert_called_with([*provider["verify"], "--account", account])
-                self.assertNotIn("private-project-output", str(ui.shown))
-                launch.reset_mock()
-                other = "other@example.invalid"
-                changed = (0, f"Logged in as {other}\n - {account}\n")
-                run = Mock(side_effect=[logged, changed])
-                self.assertFalse(setup.native_setup("Firebase", provider, ui, root=ROOT, run=run, launch=launch, edit=True))
-                launch.assert_called_once_with([*provider["login"], "--reauth", "--account", account])
-                self.assertEqual([call.args[0] for call in run.call_args_list], [login_list, login_list])
-                self.assertIn(f"La reconexión de {account} sigue sin confirmarse.", ui.shown[-1][1][0])
-                self.assertIn(other, ui.shown[-1][1][0])
-                run = Mock(side_effect=[logged, logged, (0, "")])
-                self.assertTrue(setup.native_setup("Firebase", provider, ui, root=ROOT, run=run, launch=launch, edit=True))
-                run.assert_called_with([*provider["verify"], "--account", account])
-                run = Mock(side_effect=[logged, logged, (1, "")])
-                self.assertFalse(setup.native_setup("Firebase", provider, ui, root=ROOT, run=run, launch=launch, edit=True))
-                launch.assert_called_with([*provider["login"], "--reauth", "--account", account])
-                launch.reset_mock()
-                self.assertFalse(setup.native_setup("Firebase", provider, RecordingUI(False), root=ROOT,
-                                                    run=Mock(return_value=absent), launch=launch))
-                launch.assert_not_called()
-                launch.return_value = 130
-                run = Mock(return_value=absent)
-                self.assertFalse(setup.native_setup("Firebase", provider, ui, root=ROOT, run=run, launch=launch))
-                run.assert_called_once_with(login_list)
-            launch = Mock(return_value=0)
-            self.assertFalse(setup.native_disconnect("Firebase", provider, ui, root=ROOT,
-                                                     run=Mock(side_effect=[logged, logged]), launch=launch))
-            self.assertTrue(setup.native_disconnect("Firebase", provider, ui, root=ROOT,
-                                                    run=Mock(side_effect=[logged, absent]), launch=launch))
-            launch.assert_called_with(["firebase", "logout", account])
-            with patch.dict(os.environ, {"GOOGLE_APPLICATION_CREDENTIALS": str(adc), "FIREBASE_TOKEN": "fixture"}):
-                env = setup.native_environment(login_list)
-                self.assertEqual(env["GOOGLE_APPLICATION_CREDENTIALS"], os.devnull)
-                self.assertNotIn("FIREBASE_TOKEN", env)
-                self.assertEqual(os.environ["GOOGLE_APPLICATION_CREDENTIALS"], str(adc))
-            self.assertEqual(adc.read_text(), "synthetic SDK ADC")
-
-    def test_firebase_tui_uses_global_oauth_outside_project_for_all_actions(self):
-        account_a = "first@example.invalid"
-        account_b = "second@example.invalid"
+    def test_firebase_tui_selects_sessions_without_switching_default(self):
+        first = "expired@example.invalid"
+        second = "valid@example.invalid"
+        added = "added@example.invalid"
         listing = ("login:list", "--non-interactive")
-        login = ("login", "--no-localhost")
-        reauth = (*login, "--reauth", "--account", account_a)
-        projects_a = ("projects:list", "--non-interactive", "--account", account_a)
-        projects_b = ("projects:list", "--non-interactive", "--account", account_b)
+        verify_first = ("projects:list", "--non-interactive", "--account", first)
+        verify_second = ("projects:list", "--non-interactive", "--account", second)
+        verify_added = ("projects:list", "--non-interactive", "--account", added)
+        login = ("login", "--no-localhost", "--interactive")
+        add = ("login:add", "--no-localhost", "--interactive")
+        logout = ("logout", second, "--interactive")
         cases = (
-            ("repair", account_a, account_b, True, [listing, reauth, listing],
-             f"La reconexión de {account_a} sigue sin confirmarse."),
-            ("repair", account_a, account_a, True, [listing, reauth, listing, projects_a],
-             "Consulta de proyectos confirmada."),
-            ("repair", account_a, None, True, [listing, reauth], "Operación cancelada."),
-            ("repair", account_a, None, False, [listing], ""),
-            ("configure", account_b, None, True, [listing, projects_b], "Consulta de proyectos confirmada."),
-            ("configure", None, account_b, True, [listing, login, listing, projects_b],
-             "Consulta de proyectos confirmada."),
-            ("verify", account_b, None, True, [listing, projects_b], "Consulta de proyectos confirmada."),
-            ("verify", None, None, True, [listing], "Sin cuenta OAuth de Firebase CLI."),
-            ("disconnect", account_b, None, True, [listing, ("logout", account_b), listing],
-             "Cuenta OAuth CLI retirada."),
-            ("verify", "failed", None, True, [listing], "No se pudo consultar la sesión OAuth"),
-            ("back", None, None, True, [], ""),
+            ([first, second], ["verify", second], True, [verify_second], [first, second], "confirmada."),
+            ([first, second], ["verify", first], True, [verify_first], [first, second], "sin confirmar."),
+            ([first, second], ["verify", "back"], True, [], [first, second], ""),
+            ([first, second], ["repair", second], True, [], [first, second], "login:add"),
+            ([first, second], ["disconnect", second], False, [], [first, second], ""),
+            ([first, second], ["disconnect", second], True, [logout], [first], "retirada."),
+            ([first, second], ["configure"], False, [], [first, second], ""),
+            ([first, second], ["configure"], True, [add, verify_added], [first, second, added], "confirmada."),
+            ([second], ["verify"], True, [verify_second], [second], "confirmada."),
+            ([second], ["disconnect"], True, [logout], [], "retirada."),
+            ([], ["configure"], True, [login, verify_added], [added], "confirmada."),
+            ([], ["verify"], True, [], [], "Sin cuenta OAuth"),
         )
         with tempfile.TemporaryDirectory() as folder:
-            project = Path(folder).resolve()
-            checkout = project / "checkout"
-            checkout.mkdir()
-            bin_dir = project / "bin"
-            bin_dir.mkdir()
-            firebase_path = bin_dir / "firebase"
-            firebase_path.write_text("#!/bin/sh\nexit 99\n")
-            firebase_path.chmod(0o700)
-            (project / "firebase.json").write_text("{}")
-            adc = project / "sdk-adc.json"
+            project = Path(folder)
+            config = project / "firebase.json"
+            config.write_text("{}")
+            rc = project / ".firebaserc"
+            rc.write_text('{"projects":{"default":"other-project"}}')
+            adc = project / "adc.json"
             adc.write_text("synthetic SDK ADC")
-            project_log = checkout / "firebase-debug.log"
-            override_log = project / "firebase-override.log"
-            project_log.write_text("project evidence")
-            override_log.write_text("override evidence")
-            with (patch.dict(os.environ, {"PATH": str(bin_dir), "TMPDIR": str(project),
-                                          "FIREBASE_TOKEN": "synthetic",
-                                          "GOOGLE_APPLICATION_CREDENTIALS": str(adc),
-                                          "FORCE_COLOR": "0", "FIREBASE_DEBUG_PATH": str(override_log)}),
-                  patch.object(tempfile, "tempdir", None)):
-                for action, initial, oauth_account, consent, expected, message in cases:
-                    with self.subTest(action=action, initial=initial, oauth=oauth_account, consent=consent):
-                        ui = RecordingUI(consent)
-                        ui.menu = Mock(side_effect=[action, "back"])
-                        ui.command_result = ui.show
-                        admin = tui.Administration(selector, setup, ui=ui)
-                        admin.root = checkout
-                        global_account = initial
-                        commands = []
-                        paths = []
+            old_log = project / "firebase-debug.log"
+            old_log.write_text("preserved")
+            env = {"TMPDIR": folder, "FIREBASE_TOKEN": "fixture", "FIREBASE_API_URL": "fixture",
+                   "GOOGLE_APPLICATION_CREDENTIALS": str(adc), "FIREBASE_DEBUG_PATH": str(old_log),
+                   "FORCE_COLOR": "0"}
+            for initial, choices, consent, expected, remaining, message in cases:
+                with self.subTest(initial=initial, choices=choices, consent=consent):
+                    accounts = initial.copy()
+                    ui = RecordingUI(consent)
+                    ui.menu = Mock(side_effect=[*choices, "back"])
+                    ui.command_result = ui.show
+                    admin = tui.Administration(selector, setup, ui=ui)
+                    admin.root = project
+                    commands = []
+                    paths = []
 
-                        def firebase(args, *, cwd, env, **_):
-                            nonlocal global_account
-                            tool, *flags = args
-                            self.assertEqual(tool, "firebase")
-                            self.assertNotIn("FIREBASE_TOKEN", env)
-                            path = Path(cwd or Path.cwd()).resolve()
-                            if flags == ["--version"]:
-                                self.assertNotIn("GOOGLE_APPLICATION_CREDENTIALS", env)
-                                self.assertEqual(env["HOME"], str(path))
-                                self.assertNotEqual(env["HOME"], str(Path.home()))
-                            else:
-                                self.assertEqual(env["GOOGLE_APPLICATION_CREDENTIALS"], os.devnull)
-                                self.assertEqual(env.get("HOME"), os.environ.get("HOME"))
-                            commands.append(tuple(flags))
-                            paths.append(path)
-                            # Model the v15.38.1 logger's scoped creation and cleanup.
-                            log = Path(env.get("FIREBASE_DEBUG_PATH", path / "firebase-debug.log"))
-                            log.write_text("synthetic native log")
-                            log.unlink()
-                            # The project selects A from the retained accounts. OAuth writes
-                            # the global default independently of that selection.
-                            in_project = any((parent / "firebase.json").is_file()
-                                             for parent in (path, *path.parents))
-                            selected = account_a if in_project else global_account
-                            if flags == ["--version"]:
-                                output = "15.38.1\n"
-                            elif tuple(flags) == listing:
-                                # Colorette treats FORCE_COLOR by presence, including "0".
-                                command = "\x1b[1mfirebase login\x1b[22m" if (
-                                    "FORCE_COLOR" in env or "NO_COLOR" not in env) else "firebase login"
-                                empty = f'⚠  No authorized accounts, run "{command}"\n'
-                                if selected == "failed":
-                                    return subprocess.CompletedProcess(args, 1, stdout=empty)
-                                output = f"Logged in as {selected}\n" if selected else empty
-                                if selected == account_b and initial == account_a:
-                                    output += f" - {account_a}\n"
-                                elif selected == account_a and global_account == account_b:
-                                    output += f" - {account_b}\n"
-                            elif flags[0] == "login":
-                                if oauth_account is None:
-                                    raise KeyboardInterrupt
-                                global_account = oauth_account
-                                output = ""
-                            elif flags[0] == "logout":
-                                global_account = None
-                                output = ""
-                            elif flags[0] == "projects:list":
-                                output = "synthetic projects"
-                            else:
-                                self.fail(f"Unexpected Firebase arguments: {flags}")
+                    def firebase(args, *, cwd, env, **_):
+                        tool, *flags = args
+                        self.assertEqual(tool, "firebase")
+                        path = Path(cwd)
+                        paths.append(path)
+                        self.assertFalse(path.is_relative_to(project))
+                        self.assertFalse(any(key.startswith("FIREBASE_") for key in env))
+                        self.assertNotIn("FORCE_COLOR", env)
+                        self.assertEqual(env["NO_COLOR"], "1")
+                        self.assertEqual(env["GOOGLE_APPLICATION_CREDENTIALS"], os.devnull)
+                        command = tuple(flags)
+                        commands.append(command)
+                        if command == listing:
+                            output = ('⚠  No authorized accounts, run "firebase login"\n' if not accounts else
+                                      f"Logged in as {accounts[0]}\n" + "".join(f" - {a}\n" for a in accounts[1:]))
                             return subprocess.CompletedProcess(args, 0, stdout=output)
-
-                        with patch.object(setup.subprocess, "run", side_effect=firebase):
-                            admin.native("Firebase")
-                        version = ("--version",)
-                        action_commands = [version, *expected] if action in ("configure", "repair") else expected
-                        if action == "back":
-                            self.assertEqual(commands, [version, listing])
-                            self.assertFalse(ui.shown)
+                        if command in (login, add):
+                            accounts.append(added)
+                        elif command == logout:
+                            accounts.remove(second)
                         else:
-                            self.assertEqual(commands, [version, listing, *action_commands, version, listing])
-                            session_paths = {path for flags, path in zip(commands[2:-2], paths[2:-2])
-                                             if flags != version}
-                            self.assertEqual(len(session_paths), 1)
-                        for path in paths:
-                            self.assertFalse(path.is_relative_to(project))
-                            self.assertFalse(path.exists())
-                        status = ("Sesión OAuth CLI sin confirmar" if initial == "failed" else
-                                  "Cuenta OAuth CLI guardada" if initial else "Sin cuenta OAuth CLI")
-                        self.assertIn(status, str(ui.menu.call_args_list[0].kwargs["descriptions"]))
-                        if message:
-                            self.assertIn(message, str(ui.shown))
-                        elif action == "repair":
-                            self.assertEqual(ui.shown, [("Firebase", ["Instalado"])])
+                            self.assertIn(command, [verify_first, verify_second, verify_added])
+                        return subprocess.CompletedProcess(args, int(command == verify_first),
+                                                           stdout="private project output")
+
+                    with (patch.dict(os.environ, env),
+                          patch.object(setup, "native_detect", return_value="Instalado"),
+                          patch.object(setup.subprocess, "run", side_effect=firebase)):
+                        admin.native("Firebase")
+                    self.assertEqual([command for command in commands if command != listing], expected)
+                    self.assertEqual(accounts, remaining)
+                    self.assertTrue(all(not path.exists() for path in paths))
+                    self.assertEqual(ui.menu.call_count, len(choices) + 1)
+                    self.assertIn(message, str(ui.shown))
+                    self.assertNotIn("private project output", str(ui.shown))
+                    if choices == ["repair", second]:
+                        self.assertIn(second, str(ui.shown))
+                        self.assertNotIn(first, str(ui.shown))
+            self.assertEqual(config.read_text(), "{}")
+            self.assertEqual(rc.read_text(), '{"projects":{"default":"other-project"}}')
             self.assertEqual(adc.read_text(), "synthetic SDK ADC")
-            self.assertEqual(project_log.read_text(), "project evidence")
-            self.assertEqual(override_log.read_text(), "override evidence")
+            self.assertEqual(old_log.read_text(), "preserved")
+
+    def test_firebase_failed_or_cancelled_native_actions_are_unconfirmed(self):
+        account = "account@example.invalid"
+        logged = (0, "Logged in as " + account)
+        provider = setup.NATIVE["Firebase"]
+        with patch.object(setup, "prepare_native_tool", return_value=True):
+            launch = Mock(return_value=130)
+            absent = (0, 'No authorized accounts, run "firebase login"')
+            run = Mock(return_value=absent)
+            self.assertFalse(setup.native_setup("Firebase", provider, RecordingUI(),
+                                                 root=ROOT, run=run, launch=launch))
+            run.assert_called_once_with(["firebase", "login:list", "--non-interactive"])
+            unchanged = Mock(return_value=logged)
+            ui = RecordingUI()
+            self.assertFalse(setup.native_disconnect("Firebase", provider, ui, root=ROOT,
+                                                      run=unchanged, launch=Mock(return_value=0)))
+            self.assertIn("Retirada sin confirmar", str(ui.shown))
+            with (patch.object(setup, "probe", return_value=(
+                    0, f"Logged in as {account}\n - second@example.invalid")) as probe,
+                  contextlib.redirect_stdout(io.StringIO()) as out):
+                self.assertEqual(setup.integration_verify(ROOT, "Firebase"), 1)
+                self.assertEqual(json.loads(out.getvalue())["state"], "account_required")
+                self.assertNotIn(account, out.getvalue())
+            probe.assert_called_once()
+            self.assertEqual(probe.call_args.args[0], ["firebase", "login:list", "--non-interactive"])
+
+    def test_firebase_job_project_checks_overlap_in_independent_checkouts(self):
+        first, second = "expired@example.invalid", "valid@example.invalid"
+        listing = ["firebase", "login:list", "--non-interactive"]
+        barrier = threading.Barrier(2, timeout=5)
+        job = threading.local()
+
+        def probe(args, *, cwd, **kwargs):
+            self.assertFalse((cwd / "firebase.json").exists())
+            self.assertFalse((cwd / ".firebaserc").exists())
+            if args == listing:
+                return 0, f"Logged in as {first}\n - {second}"
+            self.assertEqual(args, ["firebase", "projects:list", "--non-interactive", "--account", second,
+                                    "--project", job.project, "--json"])
+            self.assertEqual(kwargs["timeout"], 30)
+            barrier.wait()
+            return 0, json.dumps({"status": "success", "result": [
+                {"projectId": "other-project", "displayName": "private output"},
+                {"projectId": job.project},
+            ]})
+
+        def invoke(cwd, project, hosting):
+            job.cwd, job.project = cwd, project
+            return selector.main(["firebase", "--account", second, "--project", project, "--verify", *hosting])
+
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder)
+            one, two = parent / "one", parent / "two"
+            one.mkdir()
+            two.mkdir()
+            config = one / "firebase.json"
+            config.write_text('{"hosting":{"target":"preview","public":"dist"}}')
+            rc = one / ".firebaserc"
+            rc.write_text('{"targets":{"first-project":{"hosting":{"preview":["example-site"]}}}}')
+            before = (config.read_bytes(), rc.read_bytes())
+            with (patch.object(selector.project_local, "managed_revision", return_value="a" * 40),
+                  patch.object(selector, "load_tool", return_value=setup),
+                  patch.object(setup, "activate_native_paths"),
+                  patch.object(setup, "probe", side_effect=probe),
+                  patch.object(Path, "cwd", side_effect=lambda: job.cwd),
+                  contextlib.redirect_stdout(io.StringIO()) as out,
+                  ThreadPoolExecutor(max_workers=2) as pool):
+                a = pool.submit(invoke, one, "first-project", ["--site", "example-site", "--target", "preview"])
+                b = pool.submit(invoke, two, "second-project", [])
+                self.assertEqual((a.result(), b.result()), (0, 0))
+            self.assertCountEqual(out.getvalue().splitlines(), [
+                "FIREBASE_PROJECT_VERIFIED", "FIREBASE_PROJECT_VERIFIED HOSTING_CONFIG_VERIFIED",
+            ])
+            self.assertEqual((config.read_bytes(), rc.read_bytes()), before)
+
+    def test_firebase_job_blocks_mismatched_destinations_and_unconfirmed_access(self):
+        account = "selected@example.invalid"
+        argv = ["--account", account, "--project", "first-project", "--verify"]
+        hosting = ["--site", "expected-site"]
+        cases = (
+            ({"projects": {"first-project": "different-project"}}, {}, [], "different-project"),
+            ({}, {"hosting": {"site": "different-site"}}, hosting, "declara el sitio different-site"),
+            ({"targets": {"first-project": {"hosting": {"web": ["different-site"]}}}},
+             {"hosting": {"target": "web"}}, [*hosting, "--target", "web"], "apunta a different-site"),
+            ({"targets": {"first-project": {"hosting": {"web": ["expected-site"]}}}},
+             {"hosting": [{"target": "web"}, {"site": "web"}]}, [*hosting, "--target", "web"], "homónimo"),
+        )
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "cwd", return_value=Path(folder)):
+            root = Path(folder)
+            for rc, conf, options, reason in cases:
+                with self.subTest(reason=reason):
+                    (root / ".firebaserc").write_text(json.dumps(rc))
+                    (root / "firebase.json").write_text(json.dumps(conf))
+                    with (patch.object(setup, "probe") as probe,
+                          contextlib.redirect_stderr(io.StringIO()) as err):
+                        self.assertEqual(setup.firebase_command([*argv, *options]), 1)
+                        self.assertIn(reason, err.getvalue())
+                    probe.assert_not_called()
+            (root / ".firebaserc").unlink()
+            (root / "firebase.json").write_text('{"hosting":{"site":"expected-site","public":"dist"}}')
+            logged = (0, "Logged in as " + account)
+            project = (0, '{"status":"success","result":[{"projectId":"first-project"}]}')
+            with (patch.object(setup, "probe", side_effect=[logged, project]),
+                  contextlib.redirect_stdout(io.StringIO()) as out):
+                self.assertEqual(setup.firebase_command([*argv, *hosting]), 0)
+                self.assertEqual(out.getvalue().strip(), "FIREBASE_PROJECT_VERIFIED HOSTING_CONFIG_VERIFIED")
+            for projects in ((1, "private OAuth error"), (0, '{"status":"success","result":[{"projectId":"different-project"}]}')):
+                with (patch.object(setup, "probe", side_effect=[logged, projects]) as probe,
+                      contextlib.redirect_stderr(io.StringIO()) as err,
+                      contextlib.redirect_stdout(io.StringIO()) as out):
+                    self.assertEqual(setup.firebase_command(argv), 1)
+                self.assertIn("ID exacto", err.getvalue())
+                self.assertNotIn("private OAuth error", err.getvalue())
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(probe.call_count, 2)
+            with (patch.object(setup, "probe", return_value=(0, "Logged in as other@example.invalid")) as probe,
+                  contextlib.redirect_stderr(io.StringIO())):
+                self.assertEqual(setup.firebase_command(argv), 1)
+            probe.assert_called_once()
 
     def test_firebase_tui_stops_before_using_a_temporary_directory_inside_project(self):
         with tempfile.TemporaryDirectory() as folder:

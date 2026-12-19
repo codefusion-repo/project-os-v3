@@ -10,10 +10,30 @@ Selecciona la cuenta dedicada en **Integraciones**. Comprueba [versión y proced
 |---|---|---|
 | [Vercel](https://vercel.com/docs/cli) | `vercel whoami` y proyecto/equipo enlazado | `vercel deploy` sin `--prod`. Identifica el deployment antes de [promover](https://vercel.com/docs/cli/promote) o [restaurar](https://vercel.com/docs/cli/rollback). |
 | [Netlify](https://docs.netlify.com/api-and-cli-guides/cli-guides/get-started-with-cli/) | `netlify api getCurrentUser`, `netlify status` y política del sitio | Si el PR ya genera Deploy Preview, comprueba contexto, PR y commit. Para un draft manual usa `netlify deploy --site ID --dir DIR`. Consulta la [API](https://docs.netlify.com/api-and-cli-guides/api-guides/get-started-with-api/) para restaurar un deploy por ID. `--prod` puede reconstruir. |
-| [Firebase Hosting](https://firebase.google.com/docs/hosting/test-preview-deploy) | `firebase login:list`, `firebase projects:list --account CUENTA` y `firebase hosting:sites:list --project ID` | Revisa `firebase.json`, target y directorio. Usa `firebase hosting:channel:deploy CANAL --project ID --only TARGET`. Comprueba caducidad. `firebase hosting:clone SITIO:CANAL DESTINO:live` publica en vivo. Limita el alcance a Hosting. |
+| [Firebase Hosting](https://firebase.google.com/docs/hosting/test-preview-deploy) | [Comprobación por cuenta, proyecto y sitio](#firebase-por-cuenta-y-proyecto) | Verifica el destino antes de autorizar la preview y comprueba su caducidad. Una clonación hacia `live` publica en producción. |
 | [Cloudflare Workers](https://developers.cloudflare.com/workers/wrangler/commands/workers/) | `luchtar cloudflare --verify` y cuenta del Worker | `versions upload` prepara la versión. `versions deploy` activa una existente. Consulta `versions list`, `versions view`, `deployments list` y `deployments status` antes de un [rollback](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/). |
 
-Firebase comprueba la cuenta OAuth explícita. Desconectar verifica su retirada y conserva las credenciales ADC independientes. Para Cloudflare guarda un API token mínimo en el campo oculto, con ID para tokens de cuenta. Desconectar retira la copia local.
+Para Cloudflare guarda un API token mínimo en el campo oculto, con ID para tokens de cuenta. Desconectar retira la copia local.
+
+## Firebase por cuenta y proyecto
+
+Conecta la [sesión OAuth de Firebase CLI](../docs/PRODUCT.md#firebase-cli) antes de ejecutar el Job. Indica el correo y el ID de proyecto, con 6 a 30 caracteres en minúsculas, en cada operación. Para una lectura ajena a Hosting basta esta comprobación.
+
+```sh
+luchtar firebase --account "$CUENTA" --project "$PROYECTO" --verify
+```
+
+El Job recibe `FIREBASE_PROJECT_VERIFIED` si la lista consultada con esa sesión contiene exactamente el ID pedido. La consulta corre fuera del proyecto y descarta el token de entorno y ADC. Si `.firebaserc` usa ese ID como alias para otro proyecto, la comprobación falla antes de consultar Firebase.
+
+Para Hosting, ejecuta la comprobación desde el mismo directorio del Job, con la revisión y el `firebase.json` que usará la futura operación nativa. Indica siempre el sitio esperado. Si `firebase.json` declara `"site"`, usa solo `--site`. Si declara `"target"`, agrega `--target` y exige que `.firebaserc` vincule ese target a un único sitio para el proyecto.
+
+```sh
+luchtar firebase --account "$CUENTA" --project "$PROYECTO" --verify --site "$SITIO" --target "$TARGET" || exit $?
+```
+
+La salida `HOSTING_CONFIG_VERIFIED` confirma esa selección local. Cualquier discrepancia bloquea el Job antes de la publicación. El verificador admite los archivos locales por defecto en JSON estricto y un destino explícito por comprobación. Confirma aparte en Firebase Console que el sitio pertenece a ese proyecto y que la cuenta tiene el permiso requerido. En firebase-tools 16.0.1 los comandos `hosting:sites:get` y `hosting:sites:list` pueden intentar habilitar la API. La comprobación de Luchtar solo consulta la lista de proyectos.
+
+En una preview autorizada usa la CLI nativa con `--account "$CUENTA" --project "$PROYECTO" --only "$TARGET"`, o el sitio en `--only` cuando el sitio está declarado directamente. Usa los mismos archivos y directorio y una sesión sin overrides de credenciales. Repite la comprobación si cambian la revisión, la configuración o la cuenta. Revisa el directorio publicado, los hooks, los rewrites y la caducidad antes de autorizar la preview.
 
 ## Netlify mediante Infisical
 

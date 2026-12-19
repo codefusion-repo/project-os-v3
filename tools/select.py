@@ -1053,7 +1053,8 @@ def configure_project(project, config, args):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] in ("aws", "oci", "gcloud", "play", "netlify", "cloudflare", "infisical", "integrations"):
+    if argv and argv[0] in ("aws", "oci", "gcloud", "play", "firebase", "netlify", "cloudflare", "infisical",
+                            "integrations"):
         revision = project_local.managed_revision(ROOT, clean=True)
         if not revision:
             print('Usa el launcher de la instalación gestionada.', file=sys.stderr)
@@ -1067,6 +1068,8 @@ def main(argv=None):
             return provider.oci_command(argv[1:])
         if argv[0] == "gcloud":
             return provider.gcloud_command(argv[1:])
+        if argv[0] == "firebase":
+            return provider.firebase_command(argv[1:])
         if argv[0] == "play":
             if argv[1:2] in (["--check-bundle"], ["--publish-internal"]):
                 verifier = project_local.git_document(ROOT, revision, "tools/PlayBundle.java", isolated=True)
