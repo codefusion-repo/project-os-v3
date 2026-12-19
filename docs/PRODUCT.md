@@ -96,7 +96,11 @@ La cuenta debe estar en gcloud. Si falta, la operación se detiene. La lectura u
 
 ### Google Play
 
-En **Integraciones → Google Play** puedes verificar la identidad antes de crear o elegir una app. Selecciona la cuenta de origen de Google Cloud CLI si hay varias e indica el correo de la cuenta de servicio de Play. Para un Job, pasa ambas identidades en cada invocación. Luchtar no guarda proyectos ni destinos predeterminados.
+En **Integraciones → Google Play**, abre **Guía de configuración y permisos** para revisar las APIs, la delegación en IAM y la invitación por app en Play Console. Estos pasos se administran en Google. Luchtar no concede roles.
+
+**Administrar perfiles** permite crear, editar y eliminar referencias locales. Cada perfil guarda su nombre, el correo de origen de gcloud y el de la cuenta de servicio en `~/.config/project-os/play/profiles.json` privado. Eliminar la referencia conserva ambas cuentas y sus permisos. También puedes indicar las identidades sin guardarlas. Si el origen deja de estar disponible, revisa Google Cloud CLI o edita el perfil. No se elige otra cuenta automáticamente.
+
+Selecciona la identidad en cada operación. Puedes verificarla sin elegir app. Para **Consultar lanzamientos y diagnosticar acceso** indica el paquete y el track en cada consulta. Los Jobs siguen recibiendo ambas identidades de forma explícita. No se guarda un proyecto, app, track, AAB ni token en el perfil.
 
 ```sh
 luchtar play --account "$CUENTA" --service-account "$SERVICIO" --verify
@@ -125,7 +129,9 @@ luchtar play --check-bundle --aab "$AAB" --sha256 "$SHA256" --cert-sha256 "$CERT
   --package "$PAQUETE" --version-code "$VERSION"
 ```
 
-**Publicación real desde un Job.** Confirma antes la autorización del titular, la primera carga manual cuando corresponda, el certificado y el permiso de la cuenta de servicio para distribuir en pruebas. Comprueba en Play Console que no hay ediciones, cambios pendientes ni otra publicación en curso. Reserva la app y esa identidad durante toda la operación. [Crear una edición](https://developers.google.com/android-publisher/edits) puede invalidar otra de la misma identidad. El bloqueo de Luchtar solo coordina Jobs del mismo usuario local. El [commit](https://developers.google.com/android-publisher/api-ref/rest/v3/edits/commit) pide bloquearse ante una revisión en curso.
+En la TUI usa **Validar AAB firmado** sin cuenta ni conexión o **Publicar en pruebas internas** con una identidad autorizada. Ambas opciones piden ruta absoluta, paquete, versión y las dos huellas. Para publicar, selecciona el identificador interno y revisa la confirmación con las identidades, destino y artefacto. Se valida de nuevo la copia que se va a enviar. Cancelar en este punto descarta la copia antes de solicitar el token. Una validación local nunca autoriza una publicación futura.
+
+**Publicación real desde la TUI o un Job.** Confirma antes la autorización del titular, la primera carga manual cuando corresponda, el certificado y el permiso de la cuenta de servicio para distribuir en pruebas. Comprueba en Play Console que no hay ediciones, cambios pendientes ni otra publicación en curso. Reserva la app y esa identidad durante toda la operación. [Crear una edición](https://developers.google.com/android-publisher/edits) puede invalidar otra de la misma identidad. El bloqueo de Luchtar solo coordina operaciones de la TUI y Jobs del mismo usuario local. El [commit](https://developers.google.com/android-publisher/api-ref/rest/v3/edits/commit) pide bloquearse ante una revisión en curso.
 
 Confirma el identificador de pruebas internas para móvil antes de ejecutar. La [guía de Google](https://developers.google.com/android-publisher/tracks) indica `qa` y [Fastlane](https://docs.fastlane.tools/actions/upload_to_play_store/) usa `internal`. No elijas un track personalizado. La operación exige un único candidato coincidente en la edición y se detiene si aparecen ambos. Sustituye como máximo una entrega completada de una sola versión anterior. La [subida](https://developers.google.com/android-publisher/api-ref/rest/v3/edits.bundles/upload) reutiliza el archivo comprobado en esta invocación y valida su digest y versión antes de asignarlo a los testers.
 
