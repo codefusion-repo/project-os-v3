@@ -412,7 +412,7 @@ class Preparation(unittest.TestCase):
 
     def test_effects_override_configuration(self):
         files = {"/proc/1/stat": "1 (systemd) " + "0 " * 20, "/proc/uptime": "100 0",
-                 "/proc/1/comm": "systemd\n", "/proc/self/mountinfo": "1 2 3 4 / - ext4 fs",
+                 "/proc/1/comm": "systemd\n", "/proc/self/mountinfo": "1 2 3 / / rw - ext4 fs rw",
                  "/proc/meminfo": "MemTotal: 8100000 kB\nSwapTotal: 4194300 kB\n"}
         expected = ["mirrored", "8388608", "4", "4194304"]
         self.command.return_value.stdout = "mirrored"
@@ -425,18 +425,51 @@ class Preparation(unittest.TestCase):
             for values in (["nat", *expected[1:]], [*expected[:2], "8", expected[3]], [expected[0], "4000000", *expected[2:]], [*expected[:3], "0"]):
                 with self.assertRaises(SystemExit):
                     wsl.effective(50, values)
-            files["/proc/self/mountinfo"] += "\n4 5 6 7 /usr/lib/wsl/drivers - 9p drvfs"
+            files["/proc/self/mountinfo"] += "\n4 5 6 / /usr/lib/wsl/drivers ro - 9p drivers ro"
             wsl.effective(50, [])
             for since, init, mount, reason in (
                     (195, "systemd", "", "wsl.conf"),
                     (50, "init", "", "PID 1 todavía"),
-                    (50, "systemd", "\n4 5 6 7 /mnt/c - 9p drvfs", "montajes compartidos")):
+                    (50, "systemd", "\n4 5 6 / /mnt/c rw - 9p drvfs rw", "montajes compartidos")):
                 files["/proc/1/comm"] = init
                 files["/proc/self/mountinfo"] += mount
                 with redirect_stderr(io.StringIO()) as diagnostic, self.assertRaises(SystemExit) as stop:
                     wsl.effective(since, [])
                 self.assertEqual(stop.exception.code, 75)
                 self.assertIn(reason, diagnostic.getvalue())
+
+    def test_usbipd_requires_its_exact_read_only_export_and_no_other_share(self):
+        # mountinfo escapes the source, but the 9p aname contains a literal space.
+        usb = (r"52 11 0:84 / /run/usbipd-win ro,relatime shared:12 - 9p "
+               r"C:\134Program\040Files\134usbipd-win\134WSL "
+               r"ro,aname=drvfs;path=C:\Program Files\usbipd-win\WSL;umask=222;symlinkroot=/mnt/,cache=0x5")
+        drivers = "11 1 0:2 / /usr/lib/wsl/drivers ro - 9p drivers ro"
+        files = {"/proc/1/stat": "1 (systemd) " + "0 " * 20, "/proc/uptime": "100 0",
+                 "/proc/1/comm": "systemd\n", "/proc/self/mountinfo": drivers + "\n" + usb,
+                 "/proc/meminfo": "MemTotal: 8100000 kB\nSwapTotal: 4194300 kB\n"}
+        with (patch.object(Path, "read_text", lambda path: files[str(path)]),
+              patch.object(Path, "iterdir", return_value=[Path("eth0")]),
+              patch.object(wsl.time, "time", return_value=200)):
+            wsl.effective(50, [], quiet=True)
+            for bad in (
+                usb.replace("ro,relatime", "rw,relatime"), usb.replace("ro,aname", "rw,aname"),
+                usb.replace("umask=222", "umask=000"), usb.replace("ro,aname", "ro,rw,aname"),
+                usb.replace(r"\134WSL", r"\134Other"), usb.replace(r"\WSL;", r"\Other;"),
+                usb.replace("9p", "drvfs"), usb.replace("9p", "virtiofs"),
+                usb.replace("/ /run", "/sub /run"), usb.replace("/run/usbipd-win", "/run/usbipd-win-old"),
+                usb + ",aname=other", usb + "\n53 11 0:84 / /srv/alias ro - 9p drvfs ro",
+                usb.split(" ro,aname")[0], usb + "\n" + usb,
+                usb + "\n53 52 0:90 / /run/usbipd-win/bin ro - tmpfs tmpfs ro",
+                usb + "\n53 52 0:90 / /run/usbipd-win ro - tmpfs tmpfs ro",
+                *(usb + "\n53 11 0:99 / /mnt/c ro - " + fs + " host ro"
+                  for fs in ("9p", "drvfs", "virtiofs")),
+            ):
+                files["/proc/self/mountinfo"] = drivers + "\n" + bad
+                with self.subTest(mount=bad), redirect_stderr(io.StringIO()) as msg, self.assertRaises(SystemExit) as stop:
+                    wsl.effective(50, [], quiet=True)
+                self.assertEqual(stop.exception.code, 75)
+                self.assertIn("montajes compartidos", msg.getvalue())
+                self.assertNotIn("Program", msg.getvalue())
 
     def test_session_follows_bridge_maintenance_and_replacement_only_on_exit(self):
         # Real pidfds and flock, with short-lived children in place of the user units.

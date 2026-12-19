@@ -371,13 +371,41 @@ def base_missing():
                                            capture=True, check=False).stdout != "installed")
 
 
+def shared_windows_mounts(mountinfo):
+    """Recognize only the read-only usbipd helper export alongside WSL drivers."""
+    target = "/run/usbipd-win"
+    source = r"C:\Program Files\usbipd-win\WSL"
+    # mountinfo escapes the source field, but 9p renders its aname literally.
+    encoded = source.replace("\\", r"\134").replace(" ", r"\040")
+    export = f"aname=drvfs;path={source};umask=222;symlinkroot=/mnt/"
+    seen = False
+    for line in mountinfo.splitlines():
+        left, separator, right = line.partition(" - ")
+        fields = left.split()
+        if not separator or len(fields) < 6:
+            return True
+        root, path, flags = fields[3:6]
+        fs, _, details = right.partition(" ")
+        if path == target:
+            device, _, options = details.partition(" ")
+            vfs, superblock = flags.split(","), options.split(",")
+            if (seen or fs != "9p" or root != "/" or device != encoded
+                    or any("ro" not in opts or "rw" in opts for opts in (vfs, superblock))
+                    or [opt for opt in superblock if opt.startswith("aname=")] != [export]):
+                return True
+            seen = True
+        elif path.startswith(target + "/"):
+            return True
+        elif fs in {"9p", "drvfs", "virtiofs"} and path != "/usr/lib/wsl/drivers":
+            return True
+    return not mountinfo
+
+
 def effective(since, expected, *, quiet=False):
     # PID 1 may have restarted long after the shared WSL VM booted.
     start = int(Path("/proc/1/stat").read_text().rsplit(")", 1)[1].split()[19])
     boot = time.time() - float(Path("/proc/uptime").read_text().split()[0])
-    mounts = [line.split(" - ", 1) for line in Path("/proc/self/mountinfo").read_text().splitlines()]
-    shared = any(right.split()[0] in {"9p", "drvfs", "virtiofs"} and left.split()[4] != "/usr/lib/wsl/drivers"
-                 for left, right in mounts)
+    shared = shared_windows_mounts(Path("/proc/self/mountinfo").read_text())
     # WSL2's VM-wide binfmt handler is not the distro's interop permission.
     # Validate the protected per-distro policy at provision/dispatch, and
     # verify boot time and actual shared mounts here. Do not touch VM handlers.
