@@ -48,6 +48,10 @@ LAUNCHER_NAME = "luchtar"
 
 def native_environment(args):
     tool = Path(args[0]).name
+    if tool == "sentry":
+        return {**installer_environment(Path.home()), "SENTRY_URL": "https://sentry.io",
+                "SENTRY_CLI_NO_TELEMETRY": "1", "SENTRY_CLI_NO_UPDATE_CHECK": "1",
+                "SENTRY_CLI_NO_AUTO_REPAIR": "1", "SENTRY_NO_CACHE": "1"}
     if tool == "git" and args[1:2] == ["-C"]:
         return {"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), "LC_ALL": "C",
                 "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
@@ -291,7 +295,7 @@ def guide(mode, run=probe, out=print):
     if mode not in MODES:
         raise ValueError("Modo inválido")
     out("Luchtar — configuración de proveedores de la instalación")
-    for name in ("git", "gh", "python3", "codex", "infisical", "vercel", "wrangler", "netlify", "firebase", "aws", "oci", "gcloud", "adb", "systemctl"):
+    for name in ("git", "gh", "python3", "codex", "infisical", "vercel", "wrangler", "netlify", "firebase", "sentry", "aws", "oci", "gcloud", "adb", "systemctl"):
         rc, _ = version_output([name, "--version"], run=run)
         out(name + ": " + ("AVAILABLE" if rc == 0 else "UNAVAILABLE_OR_FAILED"))
     if mode in ("terminal", "both"):
@@ -326,6 +330,7 @@ NATIVE = {
     "Firebase": {"tool": "firebase", "verify": ("firebase", "projects:list", "--non-interactive"),
                  "login": ("firebase", "login", "--no-localhost"), "logout": ("firebase", "logout"),
                  "package": "firebase-tools"},
+    "Sentry": {"tool": "sentry"},
     "AWS CLI v2": {"tool": "aws"},
     "OCI CLI": {"tool": "oci", "login": ("oci", "setup", "bootstrap")},
     "Google Cloud CLI": {"tool": "gcloud", "login": ("gcloud", "auth", "login")},
@@ -338,7 +343,7 @@ NATIVE = {
 
 # Administrative navigation only. The terminal can use any native tool.
 INTEGRATIONS = ("Git y GitHub", "Codex", "Local Bridge", "Infisical", "Resend",
-                "Google Drive", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase",
+                "Google Drive", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase", "Sentry",
                 "AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Google Play", "ADB")
 
 
@@ -384,6 +389,9 @@ PROVIDER_GUIDANCE = {
     "Firebase": (
         "Administra las sesiones OAuth de Firebase CLI. Google Cloud y ADC se administran aparte.",
         "Verifica el ID de proyecto y, para Hosting, el destino local desde el Job."),
+    "Sentry": (
+        "Sesiones OAuth de sentry.io. El DSN de la aplicación no sirve para consultar la API.",
+        "Verifica la organización y el proyecto desde un Job con una única sesión nativa."),
     "AWS CLI v2": (
         "Cada perfil de IAM Identity Center elige una cuenta, un rol y una región.",
         "La región SSO corresponde al portal. Verifica los permisos de cada recurso en su región."),
@@ -2773,6 +2781,9 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
         elif name == "Google Cloud CLI":
             methods = [dict(native_method("native_oauth", name, provider["tool"]),
                             verify_project=f"{launcher} gcloud --account CORREO --project ID --verify")]
+        elif name == "Sentry":
+            methods = [dict(native_method("native_oauth", name, provider["tool"]),
+                            verify_project=f"{launcher} {SENTRY_VERIFY}")]
         elif name == "Firebase":
             methods = [dict(native_method("native_oauth", name, provider["tool"]),
                             verify_project=f"{launcher} firebase --account CORREO --project ID --verify")]
@@ -2804,7 +2815,12 @@ def integration_verify(root, name):
     scope = "authentication_or_native_access"
     details = {}
     try:
-        if name == "Google Drive":
+        if name == "Sentry":
+            scope = "local_sessions_only"
+            accounts = sentry_accounts()
+            if accounts is not None:
+                state = "observed" if any(usable for _, usable in accounts.values()) else "unconfirmed"
+        elif name == "Google Drive":
             python = bridge_runtime(root)
             if python:
                 code, _ = probe([str(python), "-I", "-B", "-m",
@@ -3395,6 +3411,109 @@ def edit_git_identity(ui, run, launch):
         return False
     ui.show("Git y GitHub", ["Identidad Git configurada. No equivale a una cuenta autenticada."])
     return True
+
+
+# Sentry CLI (sentry, not sentry-cli). Use its OAuth store, never a project
+# .sentryclirc, inherited API token, DSN or alternate server.
+SENTRY_SCOPES = ["--scope", "project:read", "--scope", "org:read"]
+SENTRY_VERIFY = "sentry --account CORREO --org ORG --project PROYECTO --verify"
+
+
+def sentry_accounts():
+    home = Path.home()
+    # Never silently substitute the default store for a custom one.
+    if os.environ.get("SENTRY_CONFIG_DIR") or os.environ.get("XDG_CONFIG_HOME", "") not in ("", str(home / ".config")):
+        return None
+    # The CLI imports legacy rc tokens into its own environment before dispatch.
+    if any(os.path.lexists(folder / ".sentryclirc") for folder in
+           (Path("/"), home, home / ".sentry", home / ".config/sentry")):
+        return None
+    code, output = probe(["sentry", "auth", "list", "--json", "--fields", "id,email,host,usable"], cwd="/")
+    if code:
+        return None
+    try:
+        rows = json.loads(output)
+        accounts = {}
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            email, identifier = row["email"], row["id"]
+            if (row["host"] != "https://sentry.io" or not isinstance(row["usable"], bool)
+                    or not isinstance(email, str) or not valid_git_email(email) or not email.isascii()
+                    or not email.isprintable() or email.startswith("-") or "," in email or ":" in email
+                    or email in accounts or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", identifier)):
+                return None
+            accounts[email] = (identifier, row["usable"])
+        return accounts
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
+def sentry_session(ui, accounts, account=None, *, disconnect=False):
+    if disconnect:
+        if not account or not ui.confirm("Desconectar cuenta de Sentry", [
+                account, "Puede interrumpir los Jobs que usan esta sesión."]):
+            return
+    elif not ui.confirm("Conectar con Sentry", [
+            account or "Autoriza la cuenta en el navegador.",
+            "La CLI puede activar la cuenta y reemplazar su sesión anterior."]):
+        return
+    if sentry_accounts() != accounts:
+        ui.show("Sentry", ["Las sesiones cambiaron o no se pudieron confirmar. Vuelve a elegir."])
+        return
+    if disconnect:
+        # Native ID, never an implicit logout of the active account.
+        code, _ = probe(["sentry", "auth", "logout", accounts[account][0]], cwd="/")
+    else:
+        try:
+            code = execute(["sentry", "auth", "login", *([account] if account else []), *SENTRY_SCOPES], cwd="/")
+        except (OSError, KeyboardInterrupt):
+            code = 1
+    current = sentry_accounts()
+    if code or current is None:
+        message = "Acción sin confirmar. Revisa sentry auth list."
+    elif disconnect:
+        message = "Cuenta desconectada." if account not in current else "Desconexión sin confirmar."
+    else:
+        # The CLI can exit successfully after declining its own prompt.
+        message = "Revisa las sesiones en el menú. El acceso a proyectos se comprueba en un Job."
+    ui.show("Sentry", [message])
+
+
+def sentry_command(args):
+    if (len(args) != 7 or args[::2] != ["--account", "--org", "--project", "--verify"]
+            or not all(re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", value) for value in (args[3], args[5]))):
+        print("Uso: luchtar " + SENTRY_VERIFY, file=sys.stderr)
+        return 2
+    email, org, project = args[1::2]
+    accounts = sentry_accounts()
+    # sentry api can route to another stored account using its organization cache.
+    # --account is supported by org list, not by api. Never switch global state.
+    if not accounts or email not in accounts:
+        error = "Cuenta sin confirmar. Revisa sentry auth list."
+    elif len(accounts) != 1:
+        error = "Varias cuentas. sentry api no permite fijar la identidad por petición."
+    elif not accounts[email][1]:
+        error = "Sesión vencida o no utilizable."
+    else:
+        code, output = probe(["sentry", "api", f"projects/{org}/{project}/", "--method", "GET",
+                              "--json", "--fields", "slug,organization.slug"], cwd="/", timeout=30)
+        try:
+            result = json.loads(output)
+            status = result.get("status") if isinstance(result, dict) else None
+            body = result.get("body") if isinstance(result, dict) else None
+            if (not code and status == 200 and isinstance(body, dict) and body.get("slug") == project
+                    and isinstance(body.get("organization"), dict) and body["organization"].get("slug") == org
+                    and sentry_accounts() == accounts):
+                print("SENTRY_PROJECT_VERIFIED")
+                return 0
+            error = {401: "Sesión inválida o vencida.", 403: "Permisos insuficientes.",
+                     404: "Proyecto ausente o no visible.", 429: "Límite de solicitudes alcanzado."}.get(
+                         status, "Cuenta o destino sin confirmar.")
+        except (ValueError, TypeError):
+            error = "No se pudo verificar la respuesta de Sentry."
+    print("Sentry: " + error, file=sys.stderr)
+    return 1
 
 
 def firebase_accounts(run):

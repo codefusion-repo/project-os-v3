@@ -52,6 +52,7 @@ En **Integraciones**, elige solo lo que necesites. Las acciones varían según l
 | Conexión | Local Bridge |
 | Secretos | Infisical |
 | Backend | Supabase, Firebase |
+| Observabilidad | [Sentry](docs/PRODUCT.md#sentry-cli) |
 | Despliegue | Vercel, Cloudflare, Netlify |
 | Infraestructura | AWS CLI v2, OCI CLI, Google Cloud CLI |
 | Archivos y comunicación | Google Drive, Resend |

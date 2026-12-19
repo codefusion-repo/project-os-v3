@@ -163,7 +163,7 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(result["status"], "observed")
         tools = result["data"]["native_tools_available"]
         self.assertTrue(tools["aws"])
-        for name in ("wrangler", "netlify", "firebase", "oci", "gcloud"):
+        for name in ("wrangler", "netlify", "firebase", "sentry", "oci", "gcloud"):
             self.assertIs(tools[name], False)
 
     def test_failure_and_invalid_section_do_not_leak(self):

@@ -428,6 +428,7 @@ class Administration:
                    "Cloudflare": "Wrangler y API token de Workers",
                    "Netlify": "CLI y sitios autorizados",
                    "Firebase": "CLI y proyectos Google",
+                   "Sentry": "Cuentas de Sentry CLI",
                    "AWS CLI v2": "Infraestructura AWS",
                    "OCI CLI": "Infraestructura Oracle Cloud",
                    "Google Cloud CLI": "Cuentas de gcloud para Google Cloud y Google Play",
@@ -810,7 +811,39 @@ class Administration:
         elif choice == "disconnect":
             self.providers.disconnect_gcloud(self.ui, account, cwd=cwd)
 
+    def sentry(self):
+        actions = [("repair", "Reconectar cuenta"), ("disconnect", "Desconectar cuenta")]
+        while True:
+            if not shutil.which("sentry"):
+                self.ui.show("Sentry", ["Instala la CLI sentry (no sentry-cli) desde cli.sentry.dev/getting-started/."])
+                return
+            accounts = self.providers.sentry_accounts()
+            if accounts is None:
+                self.ui.show("Sentry", ["Revisa sentry auth list, la versión de sentry y los archivos .sentryclirc.",
+                                        "Usa el almacén predeterminado y cuentas OAuth de sentry.io con correo."])
+                return
+            info = list(self.providers.PROVIDER_GUIDANCE["Sentry"])
+            if len(accounts) > 1:
+                info.append("Con varias sesiones, la CLI no garantiza qué cuenta consultará el proyecto.")
+            labels = {email: email if usable else email + " · requiere reconexión"
+                      for email, (_, usable) in accounts.items()}
+            options = self.account_options(labels, info, actions)
+            choice = self.ui.menu("Sentry", options + [("back", "Volver")], descriptions=info)
+            if choice in (None, "back"):
+                return
+            account = None
+            if choice.startswith("account:"):
+                account = choice.split(":", 1)[1]
+                choice = self.ui.menu("Sentry · " + account, actions + [("back", "Volver")])
+                if choice in (None, "back"):
+                    continue
+            elif choice != "add":
+                account = next(iter(accounts))
+            self.providers.sentry_session(self.ui, accounts, account, disconnect=choice == "disconnect")
+
     def native(self, name):
+        if name == "Sentry":
+            return self.sentry()
         github = name == "Git y GitHub"
         provider = self.providers.NATIVE["GitHub CLI" if github else name]
         native_name = "GitHub CLI" if github else name

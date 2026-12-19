@@ -1496,7 +1496,7 @@ class ProductionAdministration(unittest.TestCase):
     @patch.object(setup, "prepare_codex", return_value=True)
     def test_catalog_and_native_sessions(self, prepare):
         self.assertEqual(set(setup.INTEGRATIONS), {"Git y GitHub", "Codex", "Local Bridge",
-            "Infisical", "Resend", "Google Drive", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase",
+            "Infisical", "Resend", "Google Drive", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase", "Sentry",
             "AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Google Play", "ADB"})
         self.assertEqual(setup.NATIVE["Infisical"]["verify"], ("infisical", "login", "status"))
         calls = []
