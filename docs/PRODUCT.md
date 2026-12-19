@@ -46,6 +46,22 @@ En firebase-tools 16.0.1, `login --reauth --account` puede sustituir la cuenta p
 
 **Desconectar cuenta** invoca `firebase logout CORREO` tras confirmación. Puede interrumpir los Jobs que usan esa sesión. Si retiras la cuenta predeterminada y quedan otras, Firebase CLI designa su reemplazo. Las sesiones de Google Cloud y sus ADC se gestionan aparte. `luchtar integrations --verify Firebase` consulta la sesión cuando hay una sola cuenta y devuelve `account_required` cuando hay varias. Consulta la [prueba aislada de TUI y Jobs](../local-bridge/WSL-VALIDATION.md#firebase-cli-y-jobs).
 
+### Sentry CLI
+
+Usa [Sentry CLI](https://cli.sentry.dev/getting-started/) (`sentry` en el PATH de Ubuntu, contrato contrastado con [4.9.0](https://github.com/getsentry/toolkit/tree/cli%404.9.0/packages/cli)). El ejecutable anterior `sentry-cli` y el DSN de ingestión no sirven para este flujo. La instalación queda a cargo del operador.
+
+En **Integraciones → Sentry**, conecta la cuenta de sentry.io mediante [OAuth nativo](https://cli.sentry.dev/commands/auth/). Se solicitan `project:read` y `org:read`. La CLI conserva las sesiones y puede cambiar la activa al conectar. El menú muestra los correos locales y permite reconectar por correo o desconectar por identificador nativo con confirmación. Evita cambios de sesión durante Jobs. No pegues tokens ni códigos de acceso en el chat.
+
+`luchtar integrations --verify Sentry` observa la disponibilidad local de sesiones. Para comprobar acceso desde un Job, indica el correo y los dos slugs exactos.
+
+```sh
+luchtar sentry --account "$CUENTA" --org "$ORG" --project "$PROYECTO" --verify
+```
+
+`SENTRY_PROJECT_VERIFIED` confirma que la [lectura del proyecto](https://docs.sentry.io/api/projects/retrieve-a-project/) devolvió la organización y el proyecto pedidos. No acredita acceso a eventos. El Job utiliza el almacén predeterminado de la CLI, ignora tokens y destinos heredados, y se detiene ante rutas de configuración personalizadas, archivos globales `.sentryclirc` o cuentas que no puede identificar. La CLI puede renovar su propia sesión.
+
+Con varias sesiones, [`sentry api`](https://cli.sentry.dev/commands/api/) puede elegir otra cuenta por organización. La verificación del proyecto exige una sola sesión coincidente y vuelve a comprobarla al terminar. No cambia la activa. El estado local y el acceso del conector de chat son independientes del resultado del Job. Consulta la [prueba de aceptación](../local-bridge/WSL-VALIDATION.md#sentry-cli-y-jobs).
+
 ### AWS CLI v2 por perfil
 
 En **Integraciones → AWS CLI v2**, conserva `default` sin migración. **Agregar perfil SSO con nombre** abre el mismo [asistente de IAM Identity Center](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sso.html) por código de dispositivo. Elige un nombre libre de hasta 64 caracteres ASCII, con letra o número inicial y luego letras, números, puntos, guiones o guiones bajos. Se gestionan las secciones nativas `[default]` y `[profile NOMBRE]`. La sesión identifica el portal y su región. Varios perfiles de la misma identidad pueden compartirla y elegir cuentas, roles o regiones de trabajo distintos. Para otra identidad usa otra sesión y una ventana privada.

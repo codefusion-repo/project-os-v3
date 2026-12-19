@@ -146,6 +146,13 @@ Conserva directorios ajenos y respaldos `.previous-<tool>` o `.failed-<tool>-<id
 - **Infisical** separa SSO y Machine Identity. Verifica el [método elegido](../docs/PRODUCT.md#descubrimiento-de-integraciones). **Google Drive** usa OAuth Desktop y **Resend** conserva la credencial del servicio. Su verificación distingue lectura restringida (`restricted_api_key`), rechazo y estado incierto sin enviar correo. Comprueba [entrega y avisos](README.md#artefactos-y-entrega) por separado.
 - Para Vercel, Cloudflare, Firebase y Netlify consulta [sesiones y despliegue](WEB-DEPLOYMENT.md).
 
+### Sentry CLI y Jobs
+
+1. Ejecuta `python -m unittest discover -s tests -p test_sentry.py`. Los dobles cubren el menú, la cancelación, la selección de cuenta y dos Jobs simultáneos con el mismo slug en organizaciones distintas, uno con acceso y otro con 403.
+2. Para validar una instalación real, comprueba en **Integraciones → Sentry** la sesión esperada. Si ya existe, vuelve sin reconectar. Con varias cuentas comprueba el rechazo por ambigüedad y conserva todas las sesiones.
+3. Con una sesión autorizada ejecuta la [consulta desde un Job](../docs/PRODUCT.md#sentry-cli). Espera `SENTRY_PROJECT_VERIFIED` y exit 0 solo ante coincidencia. Si hay un segundo destino autorizado para la prueba negativa, comprueba el rechazo sin conceder ni retirar permisos. Un 404 también puede ocultar un destino inaccesible. Ante 429, respeta el límite.
+4. Registra versión, resultado y límites sin correos, URLs privadas ni respuestas de la API. No consultes incidencias ni emitas eventos. Si la CLI necesita renovar credenciales y el encargo exige preservarlas, detente antes de la consulta.
+
 ### Firebase CLI y Jobs
 
 1. Ejecuta `python -m unittest discover -s tests -p test_administration.py -k firebase` con el entorno de pruebas existente. Comprueba con el doble de Firebase que **Conectar cuenta** cambia a **Agregar cuenta** tras la primera sesión. Con una cuenta, verifica directamente. Con varias, elige primero el correo en el menú de Firebase y luego **Verificar conexión**. Prueba una sesión vencida y otra válida. Comprueba el correo explícito de cada consulta. Vuelve sin elegir acción, cancela la desconexión y simula que la cuenta elegida desaparece antes de actuar. Ninguna acción debe pasar a la cuenta restante. Simula retirar solo la segunda cuenta y confirma que la primera, Firebase CLI, ADC y los archivos de proyecto se conservan. La reconexión guiada presenta el correo y el procedimiento nativo sin abrir OAuth.
