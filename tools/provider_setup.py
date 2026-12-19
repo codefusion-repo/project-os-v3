@@ -48,6 +48,9 @@ LAUNCHER_NAME = "luchtar"
 
 def native_environment(args):
     tool = Path(args[0]).name
+    if tool == "supabase":
+        return {**{key: value for key, value in os.environ.items() if not key.startswith("SUPABASE_")},
+                "DO_NOT_TRACK": "1"}
     if tool == "sentry":
         return {**installer_environment(Path.home()), "SENTRY_URL": "https://sentry.io",
                 "SENTRY_CLI_NO_TELEMETRY": "1", "SENTRY_CLI_NO_UPDATE_CHECK": "1",
@@ -81,7 +84,6 @@ def native_environment(args):
         return env
     credential_overrides = {
         "codex": {"CODEX_API_KEY", "OPENAI_API_KEY"},
-        "supabase": {"SUPABASE_ACCESS_TOKEN"},
         "vercel": {"VERCEL_TOKEN", "VERCEL_ACCESS_TOKEN", "VERCEL_API_URL"},
         "netlify": {"NETLIFY_AUTH_TOKEN", "NETLIFY_SITE_ID", "NETLIFY_API_HOST", "NETLIFY_API_URL"},
         "firebase": {"GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "DEBUG",
@@ -375,8 +377,8 @@ PROVIDER_GUIDANCE = {
         "Google Auth Platform → Clients: crea un cliente OAuth Desktop app y descarga su JSON.",
         "Autoriza la cuenta dedicada del agente con scope drive.file; conserva el JSON fuera de Git."),
     "Supabase": (
-        "Completa login con la cuenta autorizada en la CLI oficial.",
-        "Verificar consulta los proyectos accesibles; no vincula ni modifica un proyecto."),
+        "La sesión nativa es compartida. Reconectar o desconectar afecta a todos los Jobs que la usan.",
+        "Verificar consulta proyectos visibles. Comprueba cuenta, organización y referencia en cada Job."),
     "Vercel": (
         "Completa login nativo con la cuenta autorizada y comprueba el equipo en Vercel.",
         "Verificar consulta la identidad; no vincula proyectos ni ejecuta despliegues."),
@@ -2784,6 +2786,9 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
         elif name == "Sentry":
             methods = [dict(native_method("native_oauth", name, provider["tool"]),
                             verify_project=f"{launcher} {SENTRY_VERIFY}")]
+        elif name == "Supabase":
+            methods = [dict(native_method("native_session", name, provider["tool"]),
+                            verify_project=f"{launcher} {SUPABASE_VERIFY}")]
         elif name == "Firebase":
             methods = [dict(native_method("native_oauth", name, provider["tool"]),
                             verify_project=f"{launcher} firebase --account CORREO --project ID --verify")]
@@ -3525,12 +3530,12 @@ def firebase_accounts(run):
     others = re.findall(r"^ - (\S+)$", output, re.MULTILINE)
     accounts = tuple(active + others)
     if (not code and len(active) == 1 and len(set(accounts)) == len(accounts)
-            and all(firebase_email(email) for email in accounts)):
+            and all(account_email(email) for email in accounts)):
         return accounts
     return None
 
 
-def firebase_email(email):
+def account_email(email):
     return (email.isascii() and email.isprintable() and not email.startswith("-")
             and valid_git_email(email))
 
@@ -3562,7 +3567,7 @@ def firebase_verify(provider, ui, run, account):
     return ok
 
 
-def firebase_config(path, *, optional=False):
+def strict_json(content):
     def object_pairs(pairs):
         data = dict(pairs)
         if len(pairs) != len(data) or "__proto__" in data:
@@ -3572,11 +3577,15 @@ def firebase_config(path, *, optional=False):
     def invalid_constant(_):
         raise ValueError
 
+    return json.loads(content, object_pairs_hook=object_pairs, parse_constant=invalid_constant)
+
+
+def project_text(path, *, optional=False):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         if optional:
-            return {}
+            return None
         raise
     with os.fdopen(fd, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
@@ -3584,11 +3593,115 @@ def firebase_config(path, *, optional=False):
         content = stream.read(1024 * 1024 + 1)
     if len(content) > 1024 * 1024:
         raise ValueError
-    data = json.loads(content.decode("utf-8"), object_pairs_hook=object_pairs,
-                      parse_constant=invalid_constant)
+    return content.decode("utf-8")
+
+
+def firebase_config(path, *, optional=False):
+    content = project_text(path, optional=optional)
+    data = {} if content is None else strict_json(content)
     if not isinstance(data, dict):
         raise ValueError
     return data
+
+
+SUPABASE_SESSION_WARNING = "Supabase comparte sesión entre destinos. Espera a que terminen los Jobs que la usan."
+SUPABASE_VERIFY = "supabase --account CORREO --org SLUG --project-ref REF --verify"
+
+
+def supabase_read(*command):
+    # Keep checkout settings, .env and ambient credentials out of the CLI.
+    code, output = probe(["supabase", *command, "--output-format", "json"], cwd="/", timeout=30)
+    if code:
+        raise ValueError
+    return strict_json(output)
+
+
+def supabase_identity(email):
+    user = supabase_read("whoami")
+    if (not isinstance(user, dict) or user.get("email") != email
+            or not isinstance(user.get("id"), str) or not user["id"].strip()):
+        raise ValueError
+    return user["id"]
+
+
+def supabase_match(rows, key, expected):
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError
+    match, = (row for row in rows if row.get(key) == expected)
+    return match
+
+
+def supabase_links(cwd, org, ref):
+    # Inspect both CLI layouts, even if an older link would be shadowed.
+    links = {}
+    for root in (cwd, *cwd.parents):
+        base = root / "supabase"
+        for parent, names in ((base, (".link.json",)), (base / ".temp", ("project-ref", "linked-project.json"))):
+            try:
+                mode = parent.lstat().st_mode
+            except FileNotFoundError:
+                break
+            if not stat.S_ISDIR(mode):
+                raise ValueError
+            for name in names:
+                path = parent / name
+                raw = project_text(path, optional=True)
+                if raw is None:
+                    continue
+                if name == "project-ref":
+                    project = {"ref": raw.strip()}
+                else:
+                    project = strict_json(raw)
+                    if name == ".link.json":
+                        if project["active_branch"]["ref"] != ref or not isinstance(project["fetchedAt"], str):
+                            raise ValueError
+                        project = project["project"]
+                if project["ref"] != ref or project.get("organization_slug", org) != org:
+                    raise ValueError
+                links[path] = project.get("organization_id")
+                if "organization_id" in project and not isinstance(links[path], str):
+                    raise ValueError
+    return links
+
+
+def supabase_command(args):
+    if (len(args) != 7 or args[::2] != ["--account", "--org", "--project-ref", "--verify"]
+            or not account_email(args[1]) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", args[3])
+            or not re.fullmatch(r"[a-z]{20}", args[5])):
+        print("Uso: luchtar " + SUPABASE_VERIFY, file=sys.stderr)
+        return 2
+    email, org, ref = args[1::2]
+    try:
+        error = "Vínculo local inválido o en conflicto con el destino."
+        cwd = Path.cwd()
+        links = supabase_links(cwd, org, ref)
+        error = "Identidad sin confirmar. Revisa la sesión de usuario de la CLI."
+        identity = supabase_identity(email)
+        error = "Organización ausente, ambigua o inaccesible."
+        org_id = supabase_match(supabase_read("orgs", "list")["organizations"], "slug", org)["id"]
+        if not isinstance(org_id, str) or not org_id.strip():
+            raise ValueError
+        error = "El vínculo local apunta a otra organización."
+        if any(value is not None and value != org_id for value in links.values()):
+            raise ValueError
+        error = "Referencia ausente, ambigua o inaccesible en la organización."
+        project = supabase_match(supabase_read("projects", "list")["projects"], "ref", ref)
+        if project["organization_id"] != org_id or project["organization_slug"] != org:
+            raise ValueError
+        error = "Proyecto visible sin estado ACTIVE_HEALTHY confirmado."
+        if project.get("status") != "ACTIVE_HEALTHY":
+            raise ValueError
+        error = "La identidad cambió o dejó de estar disponible."
+        if supabase_identity(email) != identity:
+            raise ValueError
+        error = "El vínculo local cambió o entró en conflicto durante la consulta."
+        if supabase_links(cwd, org, ref) != links:
+            raise ValueError
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        print("Supabase: " + error, file=sys.stderr)
+        return 1
+    print("SUPABASE_PROJECT_VERIFIED")
+    return 0
 
 
 def firebase_local_destination(cwd, project, site, target):
@@ -3652,7 +3765,7 @@ def firebase_command(args):
     account, project = args[1], args[3]
     site = args[6] if len(args) >= 7 else None
     target = args[8] if len(args) == 9 else None
-    if (not firebase_email(account) or not FIREBASE_PROJECT.fullmatch(project)
+    if (not account_email(account) or not FIREBASE_PROJECT.fullmatch(project)
             or (site is not None and not FIREBASE_SITE.fullmatch(site))
             or (target is not None and not FIREBASE_TARGET.fullmatch(target))):
         print("Firebase: cuenta, ID de proyecto o destino inválido.", file=sys.stderr)
@@ -3901,6 +4014,7 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None, accoun
         return False
     if not ui.confirm("Desconectar " + name, [
             "Cierra la sesión nativa mediante el proveedor. Puede requerir iniciar sesión nuevamente.",
+            *([SUPABASE_SESSION_WARNING] if name == "Supabase" else []),
             "No se eliminan proyectos ni se modifican permisos del Bridge."]):
         return False
     if launch(list(command)):
@@ -4349,6 +4463,7 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
         if not ui.confirm("Editar configuración" if edit else "Autenticar " + name,
                           ["Completa el consentimiento en la CLI o navegador oficial.",
                            "La sesión nativa puede cambiar; el proveedor puede no conservarla si falla el proceso.",
+                           *([SUPABASE_SESSION_WARNING] if name == "Supabase" else []),
                            "No se garantiza rollback de la sesión nativa. Verifica el resultado antes de operar.",
                            *(["Git HTTPS reutilizará esta sesión y configurará su helper global. Luchtar prepara los permisos del directorio nativo."] if name == "GitHub CLI" else [])]):
             return
