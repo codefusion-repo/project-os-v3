@@ -1054,7 +1054,8 @@ def configure_project(project, config, args):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] in ("aws", "oci", "gcloud", "play", "netlify", "cloudflare", "infisical", "integrations"):
-        if not project_local.managed_revision(ROOT, clean=True):
+        revision = project_local.managed_revision(ROOT, clean=True)
+        if not revision:
             print('Usa el launcher de la instalación gestionada.', file=sys.stderr)
             return 2
         # Explicit execution of a native provider CLI, independent of prompt generation.
@@ -1067,6 +1068,9 @@ def main(argv=None):
         if argv[0] == "gcloud":
             return provider.gcloud_command(argv[1:])
         if argv[0] == "play":
+            if argv[1:2] in (["--check-bundle"], ["--publish-internal"]):
+                verifier = project_local.git_document(ROOT, revision, "tools/PlayBundle.java", isolated=True)
+                return load_tool("play_publish").command(argv[1:], provider, verifier)
             return provider.play_command(argv[1:])
         if argv[0] == "integrations":
             if len(argv) == 3 and argv[1] == "--verify":

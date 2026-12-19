@@ -395,7 +395,8 @@ PROVIDER_GUIDANCE = {
     "Google Play": (
         "Usa Google Cloud CLI con una cuenta autorizada para asumir la cuenta de servicio de Play.",
         "Verificar identidad solicita un token temporal sin elegir una app ni comprobar permisos de Play.",
-        "Consultar lanzamientos usa la app y el track que indiques. No publica versiones."),
+        "Consultar lanzamientos usa la app y el track que indiques. No publica versiones.",
+        "Para comprobar un AAB firmado desde un Job, usa luchtar play --check-bundle --help."),
     "ADB": (
         "Inicia únicamente el emulador o dispositivo autorizado y prepara el transporte nativo.",
         "Configurar admite host:puerto para TCP; vacío comprueba el transporte actual.",
@@ -652,7 +653,7 @@ def read_netlify_reference():
     return validate_netlify_reference(json.loads(raw))
 
 
-def _https_json(domain, endpoint, *, payload=None, token=None, expect_ok=False):
+def _https_json(domain, endpoint, *, payload=None, token=None, expect_ok=False, method=None, bundle=None):
     # Use the configured HTTPS origin; do not follow redirects with credentials.
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
@@ -660,17 +661,22 @@ def _https_json(domain, endpoint, *, payload=None, token=None, expect_ok=False):
     headers = {"Accept": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
-    if payload is not None:
+    data = None
+    if bundle is not None:
+        headers["Content-Type"] = "application/octet-stream"
+        headers["Content-Length"] = str(os.fstat(bundle.fileno()).st_size)
+        data = bundle
+    elif payload is not None:
         headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(domain + endpoint,
-        data=json.dumps(payload).encode() if payload is not None else None, headers=headers)
+        data = json.dumps(payload).encode()
+    request = urllib.request.Request(domain + endpoint, data=data, headers=headers, method=method)
     # WSL uses the system CA bundle. Load it directly so caller-provided
     # proxy settings and OpenSSL trust paths do not select the recipient.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.load_verify_locations(cafile="/etc/ssl/certs/ca-certificates.crt")
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context), NoRedirect())
-    with opener.open(request, timeout=20) as response:
+    with opener.open(request, timeout=120 if bundle is not None else 20) as response:
         if expect_ok and response.getcode() != 200:
             raise ValueError
         raw = response.read(65537)
@@ -2350,12 +2356,12 @@ def play_releases(data, track):
             code = artifact.get("versionCode") if isinstance(artifact, dict) else None
             if type(code) is not int or not 1 <= code <= 2100000000:
                 raise ValueError
-            codes.append(str(code))
-        result.append(state.removeprefix("RELEASE_LIFECYCLE_STATE_") + " · versionCode " + (", ".join(codes) or "—"))
+            codes.append(code)
+        result.append((state.removeprefix("RELEASE_LIFECYCLE_STATE_"), codes))
     return result
 
 
-def play_verify(account, service, package=None, track=None):
+def play_token(account, service, package=None, track=None):
     if not GCLOUD_EMAIL.fullmatch(account) or not re.fullmatch(
             rf"{GCLOUD_PROJECT.pattern}@{GCLOUD_PROJECT.pattern}\.iam\.gserviceaccount\.com", service):
         return None, "Revisa el correo de gcloud y el de la cuenta de servicio de Play."
@@ -2388,22 +2394,36 @@ def play_verify(account, service, package=None, track=None):
         token = auth.get("accessToken")
         if not isinstance(token, str) or not PLAY_TOKEN.fullmatch(token):
             raise ValueError
-        if package is None:
-            return None, None  # IAM issued a token. No Play resource was queried.
-        stage = "Google Play"
+        return token, None
+    except (OSError, http.client.HTTPException, ValueError, RecursionError) as exc:
+        return None, play_error(stage, exc)
+
+
+def play_verify(account, service, package=None, track=None):
+    token, error = play_token(account, service, package, track)
+    if error or package is None:
+        return None, error  # No Play resource was queried.
+    stage = "Google Play"
+    try:
         data = _https_json("https://androidpublisher.googleapis.com",
                            f"/androidpublisher/v3/applications/{package}/tracks/{track}/releases",
                            token=token, expect_ok=True)
-        return play_releases(data, track), None
-    except urllib.error.HTTPError as exc:
+        result = [state + " · versionCode " + (", ".join(map(str, codes)) or "—")
+                  for state, codes in play_releases(data, track)]
+        return result, None
+    except (OSError, http.client.HTTPException, ValueError, RecursionError) as exc:
+        return None, play_error(stage, exc)
+
+
+def play_error(stage, exc):
+    if isinstance(exc, urllib.error.HTTPError):
         exc.close()
         reason = {401: "autenticación rechazada", 403: "acceso denegado o API no habilitada",
                   404: "recurso inexistente o no visible"}.get(exc.code, "consulta rechazada")
-        return None, f"{stage} · HTTP {exc.code} · {reason}"
-    except (OSError, http.client.HTTPException):
-        return None, f"{stage} · error de red o TLS."
-    except (ValueError, RecursionError):
-        return None, f"{stage} · respuesta incompatible con la consulta."
+        return f"{stage} · HTTP {exc.code} · {reason}"
+    if isinstance(exc, (OSError, http.client.HTTPException)):
+        return f"{stage} · error de red o TLS."
+    return f"{stage} · respuesta incompatible con la consulta."
 
 
 def play_command(args):
@@ -2751,7 +2771,9 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
             tools = ("gcloud",)
             identity = f"{launcher} {PLAY_IDENTITY}"
             methods = [dict(method("service_account_impersonation", identity + " --verify", route=f"{launcher} play"),
-                            verify_track=identity + " --package PAQUETE --track TRACK --verify")]
+                            verify_track=identity + " --package PAQUETE --track TRACK --verify",
+                            check_bundle=f"{launcher} play --check-bundle --help",
+                            publish_internal=f"{launcher} play --publish-internal --help")]
         elif name == "Google Cloud CLI":
             methods = [dict(native_method("native_oauth", name, provider["tool"]),
                             verify_project=f"{launcher} gcloud --account CORREO --project ID --verify")]

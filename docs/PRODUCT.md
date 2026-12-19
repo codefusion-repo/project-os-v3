@@ -114,6 +114,29 @@ luchtar play --account "$CUENTA" --service-account "$SERVICIO" --package "$PAQUE
 
 Antes de distribuir, el titular debe completar registro, verificaciones, acuerdos, alta de la app, firma de distribución y declaraciones aplicables en Play Console. Para cuentas personales creadas después del 13 de noviembre de 2023, [Google exige una prueba cerrada](https://support.google.com/googleplay/android-developer/answer/14151465) con al menos 12 participantes inscritos continuamente durante 14 días antes de solicitar acceso a producción. Comprueba los requisitos vigentes de tu cuenta en la consola. [Validación con TUI y Jobs](../local-bridge/WSL-VALIDATION.md#google-play-y-jobs).
 
+#### Pruebas internas desde un AAB firmado
+
+Usa un AAB de distribución de la revisión aprobada. Conserva la evidencia del build y toma de ella el SHA-256 del archivo y el `versionCode`. Obtén por separado la huella del certificado de **subida** registrado en Play Console. Ambas huellas se pasan como 64 caracteres hexadecimales en minúsculas sin separadores. No uses el certificado de firma de Google, la clave QA ni un APK. El comando no compila, firma ni solicita claves privadas.
+
+Con JDK 17 y Android SDK gestionados por Luchtar, comprueba localmente la copia del archivo, las firmas de sus entradas, el paquete y la versión del manifiesto. Esta comprobación no solicita un token ni acredita que Google vaya a aceptar el bundle.
+
+```sh
+luchtar play --check-bundle --aab "$AAB" --sha256 "$SHA256" --cert-sha256 "$CERTIFICADO" \
+  --package "$PAQUETE" --version-code "$VERSION"
+```
+
+**Publicación real desde un Job.** Confirma antes la autorización del titular, la primera carga manual cuando corresponda, el certificado y el permiso de la cuenta de servicio para distribuir en pruebas. Comprueba en Play Console que no hay ediciones, cambios pendientes ni otra publicación en curso. Reserva la app y esa identidad durante toda la operación. [Crear una edición](https://developers.google.com/android-publisher/edits) puede invalidar otra de la misma identidad. El bloqueo de Luchtar solo coordina Jobs del mismo usuario local. El [commit](https://developers.google.com/android-publisher/api-ref/rest/v3/edits/commit) pide bloquearse ante una revisión en curso.
+
+Confirma el identificador de pruebas internas para móvil antes de ejecutar. La [guía de Google](https://developers.google.com/android-publisher/tracks) indica `qa` y [Fastlane](https://docs.fastlane.tools/actions/upload_to_play_store/) usa `internal`. No elijas un track personalizado. La operación exige un único candidato coincidente en la edición y se detiene si aparecen ambos. Sustituye como máximo una entrega completada de una sola versión anterior. La [subida](https://developers.google.com/android-publisher/api-ref/rest/v3/edits.bundles/upload) reutiliza el archivo comprobado en esta invocación y valida su digest y versión antes de asignarlo a los testers.
+
+```sh
+luchtar play --publish-internal --account "$CUENTA" --service-account "$SERVICIO" \
+  --package "$PAQUETE" --track "$TRACK" --version-code "$VERSION" \
+  --aab "$AAB" --sha256 "$SHA256" --cert-sha256 "$CERTIFICADO"
+```
+
+Solo la relectura de la versión como `PUBLISHED` devuelve 0. Otro estado observado devuelve 3 y requiere seguimiento. Tras un error o interrupción, consulta el track con `--verify` y contrasta la edición, el código de versión y el bundle en Play Console antes de decidir si procede reintentar. Una edición sin commit puede seguir abierta hasta caducar. No hay reintento automático ni rollback de una versión distribuida.
+
 ## Selector opcional de Project OS
 
 El selector prepara un prompt privado a partir de los objetos Git verificados de la metodología central. No ejecuta el encargo. Ejemplo desde la carpeta del proyecto con el repositorio y el número de issue correspondientes.

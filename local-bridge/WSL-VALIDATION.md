@@ -159,6 +159,7 @@ Instala en espacio de usuario. Para AWS v2, **Conectar con SSO** ofrece preparar
 1. Comprueba **Integraciones → Google Play → Verificar identidad** con una cuenta de origen y una cuenta de servicio autorizadas. Cancela antes de confirmar y comprueba que no se solicita el token de Play. Repite con confirmación. El [Job de identidad](../docs/PRODUCT.md#google-play) debe funcionar sin app ni directorio de proyecto. Distingue emisión de token y acceso al recurso.
 2. Solo con un destino autorizado, usa **Consultar lanzamientos** y el Job con el mismo paquete y track. Contrasta los estados y códigos de versión visibles con Play Console. Un resultado vacío acredita únicamente la lectura. Repite con otro destino autorizado para comprobar la selección por operación.
 3. Usa dobles para probar denegación, redirección y track distinto. No cambies permisos para forzar fallos. Conserva únicamente resultados saneados y códigos de salida. Sin acceso real, registra la prueba de la API como pendiente.
+4. Para [pruebas internas desde un AAB firmado](../docs/PRODUCT.md#pruebas-internas-desde-un-aab-firmado), usa `--check-bundle` con un bundle desechable. Comprueba que se rechazan certificado, paquete, versión y digest distintos y una entrada sin firmar. Ejecuta `test_play_publish` con transporte simulado. Comprueba que el commit ambiguo solo produce una consulta de conciliación. La prueba real requiere autorización explícita de subida y distribución a testers.
 
 ### Google Cloud CLI y Jobs
 
