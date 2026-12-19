@@ -1053,8 +1053,8 @@ def configure_project(project, config, args):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] in ("aws", "oci", "gcloud", "play", "firebase", "sentry", "netlify", "cloudflare", "infisical",
-                            "integrations"):
+    if argv and argv[0] in ("aws", "oci", "gcloud", "play", "firebase", "supabase", "sentry", "netlify", "cloudflare",
+                            "infisical", "integrations"):
         revision = project_local.managed_revision(ROOT, clean=True)
         if not revision:
             print('Usa el launcher de la instalación gestionada.', file=sys.stderr)
@@ -1068,6 +1068,8 @@ def main(argv=None):
             return provider.oci_command(argv[1:])
         if argv[0] == "gcloud":
             return provider.gcloud_command(argv[1:])
+        if argv[0] == "supabase":
+            return provider.supabase_command(argv[1:])
         if argv[0] == "sentry":
             return provider.sentry_command(argv[1:])
         if argv[0] == "firebase":

@@ -146,6 +146,13 @@ Conserva directorios ajenos y respaldos `.previous-<tool>` o `.failed-<tool>-<id
 - **Infisical** separa SSO y Machine Identity. Verifica el [método elegido](../docs/PRODUCT.md#descubrimiento-de-integraciones). **Google Drive** usa OAuth Desktop y **Resend** conserva la credencial del servicio. Su verificación distingue lectura restringida (`restricted_api_key`), rechazo y estado incierto sin enviar correo. Comprueba [entrega y avisos](README.md#artefactos-y-entrega) por separado.
 - Para Vercel, Cloudflare, Firebase y Netlify consulta [sesiones y despliegue](WEB-DEPLOYMENT.md).
 
+### Supabase CLI y Jobs
+
+1. Ejecuta `python -B -m unittest discover -s tests -p test_supabase.py -v`. Los dobles ejercitan dos Jobs simultáneos con proyectos homónimos en dos organizaciones, cancelación de cambios de sesión, errores de identidad y ambos formatos de vínculo. No usan la red ni credenciales reales.
+2. En **Integraciones → Supabase**, usa **Verificar** con la sesión nativa existente. Comprueba el aviso de sesión compartida antes de cancelar cualquier cambio de cuenta. No reconectes ni desconectes para probar un destino.
+3. En un Job con el checkout correspondiente como `cwd`, ejecuta la [verificación de Supabase](../docs/PRODUCT.md#supabase-cli) con los tres datos autorizados. Comprueba el marcador y el código de salida. Si hay dos destinos autorizados, repite con cada uno y comprueba que cruzar sus organizaciones y referencias falla. Usa fixtures para conflictos de vínculo y proyectos que no estén disponibles.
+4. Registra versión, resultados y límites sin correos, identificadores, respuestas, tokens ni cadenas de conexión. Comprueba que los vínculos y la sesión se conservan. La prueba no requiere SQL, claves de proyecto ni cambios de permisos.
+
 ### Sentry CLI y Jobs
 
 1. Ejecuta `python -m unittest discover -s tests -p test_sentry.py`. Los dobles cubren el menú, la cancelación, la selección de cuenta y dos Jobs simultáneos con el mismo slug en organizaciones distintas, uno con acceso y otro con 403.

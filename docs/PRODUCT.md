@@ -46,6 +46,22 @@ En firebase-tools 16.0.1, `login --reauth --account` puede sustituir la cuenta p
 
 **Desconectar cuenta** invoca `firebase logout CORREO` tras confirmación. Puede interrumpir los Jobs que usan esa sesión. Si retiras la cuenta predeterminada y quedan otras, Firebase CLI designa su reemplazo. Las sesiones de Google Cloud y sus ADC se gestionan aparte. `luchtar integrations --verify Firebase` consulta la sesión cuando hay una sola cuenta y devuelve `account_required` cuando hay varias. Consulta la [prueba aislada de TUI y Jobs](../local-bridge/WSL-VALIDATION.md#firebase-cli-y-jobs).
 
+### Supabase CLI
+
+En **Integraciones → Supabase**, conecta la cuenta con la [CLI oficial](https://supabase.com/docs/reference/cli/introduction). Si ya está conectada, usa **Verificar**. Al igual que `luchtar integrations --verify Supabase`, consulta la lista de proyectos visibles. Una lista vacía no confirma acceso a ningún destino. Reconectar o desconectar afecta a la sesión nativa compartida. Espera a que terminen los Jobs que la usan. Luchtar no guarda perfiles ni asigna permisos.
+
+Desde el directorio del proyecto, cada Job identifica la cuenta esperada, el slug de la organización y la referencia de 20 letras minúsculas. El correo comprueba la identidad de la sesión existente. No cambia de cuenta.
+
+```sh
+luchtar supabase --account "$CORREO" --org "$SLUG" --project-ref "$REF" --verify
+```
+
+El contrato de [CLI 3.7.0](https://github.com/supabase/cli/tree/6666a6af5b243e968de4ff42a98dfe8133925682/apps/cli/src/commands) requiere una sesión de usuario para `whoami`, lectura de organizaciones y de proyectos. El Job contrasta correo e ID antes y después, cruza `orgs list` y `projects list` por slug, ID de organización y referencia exacta, sin inferir destinos por nombre. Ejecuta esas consultas fuera del checkout y sin variables `SUPABASE_*`. Si la sesión es insuficiente, detente sin ampliar permisos.
+
+Se admite un checkout sin vincular. Se comprueban en el directorio actual y sus ancestros los [vínculos nativos](https://github.com/supabase/cli/blob/6666a6af5b243e968de4ff42a98dfe8133925682/apps/cli/src/shared/config/link-snapshot.ts) de `supabase/.temp/{project-ref,linked-project.json}` y `supabase/.link.json`. Un dato ilegible, una rama activa distinta del proyecto, un vínculo contradictorio incluso heredado o un cambio de destino bloquean la verificación. No se ejecutan `link`, `unlink` ni migraciones.
+
+`SUPABASE_PROJECT_VERIFIED` y exit 0 confirman visibilidad de metadatos y estado `ACTIVE_HEALTHY` en ese momento. Un proyecto pausado puede ser visible y fallar esta comprobación. Exit 2 indica argumentos inválidos y exit 1 una comprobación fallida. Ante cualquier error detén la operación. El resultado no acredita acceso a la base de datos, no concede escritura ni bloquea cambios posteriores. Toda operación posterior necesita autorización y el mismo destino explícito (`--remote="$REF"` en comandos compatibles).
+
 ### Sentry CLI
 
 Usa [Sentry CLI](https://cli.sentry.dev/getting-started/) (`sentry` en el PATH de Ubuntu, contrato contrastado con [4.9.0](https://github.com/getsentry/toolkit/tree/cli%404.9.0/packages/cli)). El ejecutable anterior `sentry-cli` y el DSN de ingestión no sirven para este flujo. La instalación queda a cargo del operador.
