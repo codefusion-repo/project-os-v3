@@ -423,7 +423,7 @@ class Administration:
                    "Infisical": "Sesión de usuario o Machine Identity",
                    "Resend": "Envío mediante la cuenta autorizada",
                    "Google Drive": "Entrega privada de archivos",
-                   "Supabase": "CLI y acceso nativo a proyectos",
+                   "Supabase": "Cuentas de Supabase CLI",
                    "Vercel": "CLI y sesión de despliegue",
                    "Cloudflare": "Wrangler y API token de Workers",
                    "Netlify": "CLI y sitios autorizados",
@@ -780,7 +780,7 @@ class Administration:
         return self.account_options(labels, info, self.gcloud_actions())
 
     @staticmethod
-    def firebase_actions():
+    def connection_actions():
         return [("verify", "Verificar conexión"), ("repair", "Reconectar cuenta"),
                 ("disconnect", "Desconectar cuenta")]
 
@@ -790,7 +790,7 @@ class Administration:
             return []
         labels = {email: email + (" · predeterminada" if i == 0 else "")
                   for i, email in enumerate(accounts)}
-        return self.account_options(labels, info, self.firebase_actions())
+        return self.account_options(labels, info, self.connection_actions())
 
     def gcloud_action(self, choice, accounts, cwd):
         if choice == "add":
@@ -851,6 +851,7 @@ class Administration:
         oci = name == "OCI CLI"
         gcloud = name == "Google Cloud CLI"
         firebase = name == "Firebase"
+        supabase = name == "Supabase"
         oci_saved = False
         last_verification = None
         while True:
@@ -859,7 +860,7 @@ class Administration:
                        ("repair", "Reconectar — Volver a autenticar la cuenta")]
             if name == "AWS CLI v2":
                 options = [("configure", "Conectar con SSO")]
-            elif oci or gcloud or firebase:
+            elif oci or gcloud or firebase or supabase:
                 options = [("configure", "Conectar cuenta")]
             if (github and installed == "Instalado" and os.environ.get("LUCHTAR_CONSOLE") == "1"
                     and not shutil.which("gh", path="/usr/bin:/bin")):
@@ -890,11 +891,21 @@ class Administration:
                 elif firebase:
                     accounts = self.providers.firebase_accounts(self.providers.probe)
                     options = self.firebase_options(accounts, info)
+                elif supabase:
+                    try:
+                        accounts = self.providers.supabase_accounts()
+                        labels = {email: (email or "Sin confirmar") +
+                                  (" · predeterminada" if home == Path.home() / ".supabase" else "")
+                                  for email, (home, _) in accounts.items()}
+                        options = self.account_options(labels, info, self.connection_actions())
+                    except (OSError, ValueError):
+                        info.append("Sesiones de Supabase ambiguas o inseguras. Revisa los directorios nativos.")
+                        options = []
                 elif last_verification:
                     info.append(state_row("Última verificación", last_verification))
                 else:
                     info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
-                if not (oci or gcloud or firebase) and name != "AWS CLI v2":
+                if not (oci or gcloud or firebase or supabase) and name != "AWS CLI v2":
                     options += [("verify", "Verificar — Consultar estado y sesión"),
                                 ("disconnect", "Desconectar — Retirar sesión local")]
             options.append(("versions", "Consultar versiones — " + provider["tool"] + " · Instalar o actualizar"))
@@ -912,22 +923,28 @@ class Administration:
                     self.versions(native_name, provider)
                 continue
             selected = {}
-            if firebase and installed == "Instalado":
-                if choice == "add":
-                    choice = "configure"
-                elif choice.startswith("account:"):
+            if (firebase or supabase) and installed == "Instalado":
+                account = None
+                if choice.startswith("account:"):
                     account = choice.split(":", 1)[1]
-                    selected["account"] = account
-                    choice = self.ui.menu("Firebase · " + account, self.firebase_actions() + [("back", "Volver")])
+                    choice = self.ui.menu(name + " · " + (account or "Predeterminada"),
+                                          self.connection_actions() + [("back", "Volver")])
                     if choice in (None, "back"):
                         continue
-                elif accounts and len(accounts) == 1:
-                    selected["account"] = accounts[0]
-                else:
-                    continue
+                elif choice != "add":
+                    if not accounts or len(accounts) != 1:
+                        continue
+                    account = next(iter(accounts))
+                if firebase:
+                    if choice == "add":
+                        choice = "configure"
+                    else:
+                        selected["account"] = account
             try:
                 with self.native_cwd(name) as cwd:
-                    if name == "AWS CLI v2" and installed == "Instalado" and choice != "configure":
+                    if supabase and installed == "Instalado":
+                        self.providers.supabase_action(self.ui, accounts, choice, account)
+                    elif name == "AWS CLI v2" and installed == "Instalado" and choice != "configure":
                         self.aws_action(choice, profiles, snapshots)
                     elif oci and installed == "Instalado":
                         oci_saved = self.oci_action(choice, profile, profiles, snapshots, provider, cwd)

@@ -321,8 +321,7 @@ NATIVE = {
                    "apt": "gh"},
     "Codex": {"tool": "codex", "verify": ("codex", "login", "status"),
               "login": ("codex", "login"), "logout": ("codex", "logout"), "package": "@openai/codex"},
-    "Supabase": {"tool": "supabase", "release": "supabase", "verify": ("supabase", "projects", "list"),
-                 "login": ("supabase", "login"), "logout": ("supabase", "logout")},
+    "Supabase": {"tool": "supabase", "release": "supabase"},
     "Vercel": {"tool": "vercel", "verify": ("vercel", "whoami"),
                "login": ("vercel", "login"), "logout": ("vercel", "logout"), "package": "vercel"},
     "Cloudflare": {"tool": "wrangler", "package": "wrangler"},
@@ -377,8 +376,8 @@ PROVIDER_GUIDANCE = {
         "Google Auth Platform → Clients: crea un cliente OAuth Desktop app y descarga su JSON.",
         "Autoriza la cuenta dedicada del agente con scope drive.file; conserva el JSON fuera de Git."),
     "Supabase": (
-        "La sesión nativa es compartida. Reconectar o desconectar afecta a todos los Jobs que la usan.",
-        "Verificar consulta proyectos visibles. Comprueba cuenta, organización y referencia en cada Job."),
+        "Cada cuenta usa una sesión de Supabase CLI. Agregar conserva la predeterminada.",
+        "Verifica el acceso aquí y especifica cuenta, organización y referencia en cada Job."),
     "Vercel": (
         "Completa login nativo con la cuenta autorizada y comprueba el equipo en Vercel.",
         "Verificar consulta la identidad; no vincula proyectos ni ejecuta despliegues."),
@@ -3604,24 +3603,191 @@ def firebase_config(path, *, optional=False):
     return data
 
 
-SUPABASE_SESSION_WARNING = "Supabase comparte sesión entre destinos. Espera a que terminen los Jobs que la usan."
 SUPABASE_VERIFY = "supabase --account CORREO --org SLUG --project-ref REF --verify"
 
 
-def supabase_read(*command):
-    # Keep checkout settings, .env and ambient credentials out of the CLI.
-    code, output = probe(["supabase", *command, "--output-format", "json"], cwd="/", timeout=30)
-    if code:
+def supabase_email(email):
+    # A secondary native CLI directory is a single private path component.
+    return (isinstance(email, str) and account_email(email) and not email.startswith(".")
+            and not any(c in email for c in "/\\:"))
+
+
+def supabase_stamp(home):
+    root = Path.home() / ".supabase"
+    for folder in (root,) if home == root else (root, home.parent, home):
+        if not os.path.lexists(folder):
+            return None
+        if not owned_directory(folder, private=folder != root) or os.path.lexists(folder / ".git"):
+            raise PermissionError
+    token = home / "access-token"
+    if not private_provider_file(token):
+        return None
+    info = token.lstat()
+    return info.st_dev, info.st_ino, info.st_ctime_ns
+
+
+def supabase_env(home):
+    return {**native_environment(["supabase"]), "SUPABASE_HOME": str(home), "SUPABASE_NO_KEYRING": "1"}
+
+
+def supabase_read(session, *command):
+    home, stamp = session
+    if not stamp or supabase_stamp(home) != stamp:
+        raise ValueError
+    code, output = probe(["supabase", *command, "--profile", "supabase", "--output-format", "json"],
+                         cwd="/", timeout=30, env=supabase_env(home))
+    if code or supabase_stamp(home) != stamp:
         raise ValueError
     return strict_json(output)
 
 
-def supabase_identity(email):
-    user = supabase_read("whoami")
-    if (not isinstance(user, dict) or user.get("email") != email
+def supabase_identity(session):
+    user = supabase_read(session, "whoami")
+    if (not isinstance(user, dict) or not supabase_email(user.get("email"))
             or not isinstance(user.get("id"), str) or not user["id"].strip()):
         raise ValueError
-    return user["id"]
+    return user["email"].lower(), user["id"]
+
+
+def supabase_accounts():
+    root = Path.home() / ".supabase"
+    accounts = {}
+    stamp = supabase_stamp(root)
+    if stamp:
+        try:
+            email, _ = supabase_identity((root, stamp))
+        except (ValueError, RecursionError):
+            email = ""  # Keep the native session visible even when offline or expired.
+        accounts[email] = (root, stamp)
+    extra = root / "accounts"
+    if os.path.lexists(extra):
+        if not owned_directory(extra, private=True):
+            raise PermissionError
+        for home in sorted(extra.iterdir()):
+            email = home.name
+            if not supabase_email(email) or email != email.lower():
+                continue
+            stamp = supabase_stamp(home)
+            if stamp:
+                if email in accounts:
+                    raise ValueError
+                accounts[email] = (home, stamp)
+    return accounts
+
+
+def supabase_verify(session, email):
+    try:
+        if session[0] != Path.home() / ".supabase" and not supabase_supported():
+            return False
+        identity = supabase_identity(session)
+        return (identity[0] == email and isinstance(supabase_read(session, "projects", "list")["projects"], list)
+                and supabase_identity(session) == identity)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return False
+
+
+def supabase_supported():
+    version = binary_version("supabase", "supabase", run=probe)
+    return bool(version and (3, 7, 0) <= tuple(map(int, version.split("."))) < (4,))
+
+
+@contextmanager
+def supabase_change(root):
+    # Serialize the final session checks and changes across TUIs. Jobs never take this lock.
+    fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def supabase_selected_identity(ui, session, email, expected=None):
+    # A secondary directory names the intended account, not the owner of its current token.
+    try:
+        identity = supabase_identity(session)
+    except (OSError, ValueError, RecursionError):
+        ui.show("Supabase", ["No se pudo confirmar la identidad. Se conserva la sesión.",
+                             "Revisa la conexión. Si está vencida, consulta docs/PRODUCT.md → Supabase CLI."])
+        return None
+    if identity[0] != email or (expected is not None and identity != expected):
+        ui.show("Supabase", ["La identidad no coincide con la selección. Se conserva la sesión.",
+                             "Verifica la cuenta en la CLI y vuelve a abrir el menú."])
+        return None
+    return identity
+
+
+def supabase_action(ui, accounts, action, email=None):
+    session = accounts.get(email)
+    if action == "verify":
+        ok = supabase_verify(session, email) if session else False
+        ui.show("Supabase", ["Conexión confirmada." if ok else "Cuenta o acceso sin confirmar."])
+        return
+    if action == "add":
+        if email is not None:
+            return
+    elif action not in ("repair", "disconnect") or not session:
+        return
+    if not supabase_supported():
+        ui.show("Supabase", ["Usa Supabase CLI 3.x desde 3.7.0 para aislar las sesiones."])
+        return
+    if action == "add" and "" in accounts:
+        ui.show("Supabase", ["Verifica la cuenta predeterminada. Si está vencida, consulta docs/PRODUCT.md → Supabase CLI."])
+        return
+    selected = supabase_selected_identity(ui, session, email) if session else None
+    if session and not selected:
+        return
+    title = {"add": "Agregar cuenta", "repair": "Reconectar cuenta", "disconnect": "Desconectar cuenta"}[action]
+    notice = ([selected[0], "Espera a que terminen los Jobs de esta cuenta."] if selected else
+              ["Autoriza la cuenta nueva en Supabase CLI."])
+    if not ui.confirm(title + " de Supabase", notice):
+        return
+    root = Path.home() / ".supabase"
+    if action == "disconnect":
+        home, _ = session
+        with supabase_change(root):
+            if not supabase_selected_identity(ui, session, email, selected):
+                return
+            code, _ = probe(["supabase", "logout", "--profile", "supabase", "--yes"],
+                            cwd="/", env=supabase_env(home))
+            removed = supabase_stamp(home) is None
+        ui.show("Supabase", ["Sesión local retirada." if removed and not code else
+                              "Retirada sin confirmar. Revisa el estado local antes de reintentar."])
+        return
+    # Never let an interrupted login or the wrong browser account replace an existing session.
+    if not owned_directory(root, create=True) or any(os.path.lexists(p / ".git") for p in (root, *root.parents)):
+        raise PermissionError
+    with tempfile.TemporaryDirectory(prefix=".login-", dir=root) as folder:
+        stage = Path(folder)
+        if execute(["supabase", "login", "--profile", "supabase"], cwd="/", env=supabase_env(stage)):
+            ui.show("Supabase", ["Conexión cancelada o fallida. Se conservan las sesiones anteriores."])
+            return
+        candidate = (stage, supabase_stamp(stage))
+        candidate_identity = supabase_identity(candidate)
+        actual = candidate_identity[0]
+        if (selected and candidate_identity != selected) or (not selected and actual in accounts):
+            ui.show("Supabase", ["Cuenta distinta o ya conectada. No se sustituyó ninguna sesión."])
+            return
+        with supabase_change(root):
+            if supabase_accounts() != accounts:
+                ui.show("Supabase", ["Las sesiones cambiaron. Vuelve a elegir."])
+                return
+            if session:
+                if not supabase_selected_identity(ui, session, email, selected):
+                    return
+                home, stamp = session
+            else:
+                extra = root / "accounts" / actual
+                home = extra if accounts or os.path.lexists(extra) else root
+                stamp = None
+                if home != root and (not owned_directory(home.parent, create=True, private=True)
+                                     or not owned_directory(home, create=True, private=True)):
+                    raise PermissionError
+            if supabase_stamp(home) != stamp or supabase_stamp(stage) != candidate[1]:
+                raise ValueError
+            # Publish only the CLI-created file, without reading tokens or changing modes.
+            os.replace(stage / "access-token", home / "access-token")
+    ui.show("Supabase", ["Cuenta conectada.", actual])
 
 
 def supabase_match(rows, key, expected):
@@ -3666,7 +3832,7 @@ def supabase_links(cwd, org, ref):
 
 def supabase_command(args):
     if (len(args) != 7 or args[::2] != ["--account", "--org", "--project-ref", "--verify"]
-            or not account_email(args[1]) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", args[3])
+            or not supabase_email(args[1]) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", args[3])
             or not re.fullmatch(r"[a-z]{20}", args[5])):
         print("Uso: luchtar " + SUPABASE_VERIFY, file=sys.stderr)
         return 2
@@ -3676,23 +3842,32 @@ def supabase_command(args):
         cwd = Path.cwd()
         links = supabase_links(cwd, org, ref)
         error = "Identidad sin confirmar. Revisa la sesión de usuario de la CLI."
-        identity = supabase_identity(email)
+        root = Path.home() / ".supabase"
+        email = email.lower()
+        extra = root / "accounts" / email
+        home = extra if os.path.lexists(extra) else root
+        if home != root and not supabase_supported():
+            raise ValueError
+        session = home, supabase_stamp(home)
+        identity = supabase_identity(session)
+        if identity[0] != email:
+            raise ValueError
         error = "Organización ausente, ambigua o inaccesible."
-        org_id = supabase_match(supabase_read("orgs", "list")["organizations"], "slug", org)["id"]
+        org_id = supabase_match(supabase_read(session, "orgs", "list")["organizations"], "slug", org)["id"]
         if not isinstance(org_id, str) or not org_id.strip():
             raise ValueError
         error = "El vínculo local apunta a otra organización."
         if any(value is not None and value != org_id for value in links.values()):
             raise ValueError
         error = "Referencia ausente, ambigua o inaccesible en la organización."
-        project = supabase_match(supabase_read("projects", "list")["projects"], "ref", ref)
+        project = supabase_match(supabase_read(session, "projects", "list")["projects"], "ref", ref)
         if project["organization_id"] != org_id or project["organization_slug"] != org:
             raise ValueError
         error = "Proyecto visible sin estado ACTIVE_HEALTHY confirmado."
         if project.get("status") != "ACTIVE_HEALTHY":
             raise ValueError
         error = "La identidad cambió o dejó de estar disponible."
-        if supabase_identity(email) != identity:
+        if supabase_identity(session) != identity:
             raise ValueError
         error = "El vínculo local cambió o entró en conflicto durante la consulta."
         if supabase_links(cwd, org, ref) != links:
@@ -3872,6 +4047,15 @@ def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=
         result = verify_cloudflare_token(*read_cloudflare_token())
         ui.show(name, [cloudflare_verification(result)])
         return result[0]
+    if name == "Supabase":
+        accounts = supabase_accounts()
+        if account is None:
+            if len(accounts) != 1:
+                if accounts and observe:
+                    observe("account_required")
+                return False
+            account = next(iter(accounts))
+        return bool(account in accounts and supabase_verify(accounts[account], account))
     if name == "Netlify":
         code, output = run(list(provider["verify"]))
         try:
@@ -4014,7 +4198,6 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None, accoun
         return False
     if not ui.confirm("Desconectar " + name, [
             "Cierra la sesión nativa mediante el proveedor. Puede requerir iniciar sesión nuevamente.",
-            *([SUPABASE_SESSION_WARNING] if name == "Supabase" else []),
             "No se eliminan proyectos ni se modifican permisos del Bridge."]):
         return False
     if launch(list(command)):
@@ -4368,6 +4551,9 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
         return
     if name == "Codex" and not edit and not prepare_codex(ui, run):
         return False
+    if name == "Supabase":
+        # Installation returns to the account menu. Never run an implicit login.
+        return True
     if name == "Cloudflare":
         return configure_cloudflare(ui, reconnect=edit)
     if name == "OCI CLI":
@@ -4463,7 +4649,6 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
         if not ui.confirm("Editar configuración" if edit else "Autenticar " + name,
                           ["Completa el consentimiento en la CLI o navegador oficial.",
                            "La sesión nativa puede cambiar; el proveedor puede no conservarla si falla el proceso.",
-                           *([SUPABASE_SESSION_WARNING] if name == "Supabase" else []),
                            "No se garantiza rollback de la sesión nativa. Verifica el resultado antes de operar.",
                            *(["Git HTTPS reutilizará esta sesión y configurará su helper global. Luchtar prepara los permisos del directorio nativo."] if name == "GitHub CLI" else [])]):
             return
