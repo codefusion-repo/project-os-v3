@@ -9,9 +9,9 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from test_administration import RecordingUI, selector, setup
+from test_administration import RecordingUI, selector, setup, tui
 
 
 class Supabase(unittest.TestCase):
@@ -19,13 +19,21 @@ class Supabase(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, {
             "HOME": str(self.root), "SUPABASE_ACCESS_TOKEN": "private", "SUPABASE_PROJECT_ID": "other",
-            "SUPABASE_WORKDIR": "other", "SUPABASE_PROFILE": "other", "SUPABASE_API_URL": "other"}))
+            "SUPABASE_HOME": "other", "SUPABASE_WORKDIR": "other", "SUPABASE_PROFILE": "other", "SUPABASE_API_URL": "other"}))
         self.cwd = self.enterContext(patch.object(Path, "cwd", return_value=self.root))
         self.run = self.enterContext(patch.object(subprocess, "run", side_effect=self.cli))
+        self.enterContext(patch.object(setup, "binary_version", return_value="3.7.0"))
         self.launch = self.enterContext(patch.object(setup, "execute"))
         self.out = self.enterContext(redirect_stdout(io.StringIO()))
         self.err = self.enterContext(redirect_stderr(io.StringIO()))
         self.user = {"email": "user@example.invalid", "id": "private-id"}
+        self.primary = self.root / ".supabase"
+        self.other = "second@example.invalid"
+        self.secondary = self.primary / "accounts" / self.other
+        for home in (self.primary, self.secondary.parent, self.secondary):
+            home.mkdir(mode=0o700)
+        self.write_session(self.primary)
+        self.write_session(self.secondary)
         self.orgs = [{"id": "org-a", "slug": "alpha"}, {"id": "org-b", "slug": "beta"}]
         self.projects = [dict(name="same", ref=letter * 20, organization_id=org["id"],
                               organization_slug=org["slug"], status="ACTIVE_HEALTHY",
@@ -41,14 +49,33 @@ class Supabase(unittest.TestCase):
             self.assertNotIn(value, self.out.getvalue() + self.err.getvalue())
         self.launch.assert_not_called()
 
+    @staticmethod
+    def write_session(home):
+        with open(home / "access-token", "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
+            f.write("private-fixture")
+
     def cli(self, args, **kwargs):
         self.assertEqual(kwargs["cwd"], "/")
         self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
-        self.assertFalse(any(key.startswith("SUPABASE_") for key in kwargs["env"]))
+        env = kwargs["env"]
+        self.assertEqual({key for key in env if key.startswith("SUPABASE_")},
+                         {"SUPABASE_HOME", "SUPABASE_NO_KEYRING"})
+        self.assertEqual(env["SUPABASE_NO_KEYRING"], "1")
+        home = Path(env["SUPABASE_HOME"])
+        if args[1] == "logout":
+            self.assertEqual(args, ["supabase", "logout", "--profile", "supabase", "--yes"])
+            (home / "access-token").unlink()
+            return subprocess.CompletedProcess(args, 0, "", "private")
         self.assertEqual(args[0], "supabase")
-        self.assertEqual(args[-2:], ["--output-format", "json"])
-        data = {("whoami",): self.user, ("orgs", "list"): {"message": "", "organizations": self.orgs},
-                ("projects", "list"): {"message": "", "projects": self.projects}}[tuple(args[1:-2])]
+        self.assertEqual(args[-4:], ["--profile", "supabase", "--output-format", "json"])
+        if home == self.primary:
+            user = self.user
+        elif home == self.secondary:
+            user = dict(email=self.other, id="private-second")
+        else:
+            user = dict(email=self.login_email, id="private-second")
+        data = {("whoami",): user, ("orgs", "list"): {"message": "", "organizations": self.orgs},
+                ("projects", "list"): {"message": "", "projects": self.projects}}[tuple(args[1:-4])]
         return subprocess.CompletedProcess(args, 0, json.dumps(data), "private")
 
     def test_concurrent_jobs_same_name_different_orgs_and_links(self):
@@ -174,18 +201,178 @@ class Supabase(unittest.TestCase):
         cached.write_text(json.dumps(dict(self.projects[0], organization_id="wrong")))
         self.assertEqual(setup.supabase_command(self.args), 1)
 
-    def test_cancel_shared_session_changes_preserves_both_destinations(self):
-        provider = setup.NATIVE["Supabase"]
-        ui = RecordingUI(False)
-        native = lambda args: (0, "private")
-        with patch.object(setup, "prepare_native_tool", return_value=True):
-            setup.native_setup("Supabase", provider, ui, root=self.root, run=native, edit=True)
-            setup.native_disconnect("Supabase", provider, ui, root=self.root, run=native)
-        self.assertEqual(len(ui.confirmations), 2)
-        for prompt in ui.confirmations:
-            self.assertIn("comparte sesión", str(prompt))
-            self.assertNotIn("private", str(prompt))
+    def test_two_identities_concurrent_without_global_switch(self):
+        barrier = threading.Barrier(2, timeout=5)
+        seen = {self.primary: [], self.secondary: []}
+
+        def concurrent(args, **kwargs):
+            home = Path(kwargs["env"]["SUPABASE_HOME"])
+            seen[home].append(args[1])
+            if args[1] == "projects":
+                barrier.wait()
+            result = self.cli(args, **kwargs)
+            if args[1] == "projects":
+                result.stdout = json.dumps({"projects": [self.projects[int(home == self.secondary)]]})
+            return result
+
+        self.run.side_effect = concurrent
+        second = ["--account", self.other, "--org", "beta", "--project-ref", "b" * 20, "--verify"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(list(pool.map(setup.supabase_command, (self.args, second))), [0, 0])
+        for calls in seen.values():
+            self.assertEqual(calls, ["whoami", "orgs", "projects", "whoami"])
+        self.assertEqual(os.environ["SUPABASE_HOME"], "other")
+        self.assertEqual(self.out.getvalue().split(), ["SUPABASE_PROJECT_VERIFIED"] * 2)
+
+    def test_missing_changed_or_inaccessible_session_never_falls_back(self):
+        second = ["--account", self.other, *self.args[2:]]
+        token = self.secondary / "access-token"
+        token.unlink()
+        self.assertEqual(setup.supabase_command(second), 1)
+        token.symlink_to(self.primary / "access-token")
+        self.assertEqual(setup.supabase_command(second), 1)
+        token.unlink()
+        self.write_session(self.secondary)
         self.run.assert_not_called()
-        for project in self.projects:
-            args = [*self.args[:3], project["organization_slug"], "--project-ref", project["ref"], "--verify"]
-            self.assertEqual(setup.supabase_command(args), 0)
+        self.run.side_effect = [subprocess.CompletedProcess([], 0, json.dumps(self.user))]
+        self.assertEqual(setup.supabase_command(second), 1)
+        self.run.assert_called_once()
+        self.assertEqual(self.run.call_args.kwargs["env"]["SUPABASE_HOME"], str(self.secondary))
+
+        def switch(args, **kwargs):
+            if args[1] == "orgs":
+                token.unlink()
+                self.write_session(self.secondary)
+            return self.cli(args, **kwargs)
+
+        self.run.side_effect = switch
+        self.assertEqual(setup.supabase_command(second), 1)
+        self.assertNotIn("projects", [call.args[0][1] for call in self.run.call_args_list])
+
+    def test_reject_path_components_and_symlinked_account_root(self):
+        for email in ("../user@example.invalid", "x/y@example.invalid", "a:b@example.invalid"):
+            self.assertEqual(setup.supabase_command(["--account", email, *self.args[2:]]), 2)
+        folder = self.secondary.parent
+        folder.rename(self.root / "other")
+        folder.symlink_to(self.root / "other", target_is_directory=True)
+        self.assertEqual(setup.supabase_command(["--account", self.other, *self.args[2:]]), 1)
+        self.run.assert_not_called()
+
+    def menu(self, *choices, consent=True):
+        ui = RecordingUI(consent)
+        ui.menu = Mock(side_effect=[*choices, "back"])
+        with patch.object(setup, "native_detect", return_value="Instalado"):
+            tui.Administration(selector, setup, ui=ui).native("Supabase")
+        return ui
+
+    def test_tui_single_add_then_select_verify_and_cancel(self):
+        token = self.secondary / "access-token"
+        token.unlink()
+        ui = self.menu("add", consent=False)
+        self.assertIn(("add", "Agregar cuenta"), ui.menu.call_args_list[0].args[1])
+        self.assertIn(self.user["email"], str(ui.menu.call_args_list[0].kwargs["descriptions"]))
+        self.assertFalse(token.exists())
+        self.write_session(self.secondary)
+        row = "account:" + self.other
+        for choice in ("back", "repair", "disconnect"):
+            ui = self.menu(row, choice, consent=False)
+            self.assertIn((row, self.other), ui.menu.call_args_list[0].args[1])
+            self.assertIn(self.other, ui.menu.call_args_list[1].args[0])
+            self.assertTrue(token.exists())
+        ui = self.menu(row, "verify")
+        self.assertIn("Conexión confirmada", str(ui.shown))
+        self.assertEqual([call.kwargs["env"]["SUPABASE_HOME"] for call in self.run.call_args_list
+                          if call.args[0][1] == "projects"], [str(self.secondary)])
+        self.assertNotIn("private", str(ui.shown))
+
+    def login(self, email, code=0):
+        def launch(args, *, cwd, env):
+            self.assertEqual(args, ["supabase", "login", "--profile", "supabase"])
+            self.assertEqual(cwd, "/")
+            self.assertNotIn("SUPABASE_ACCESS_TOKEN", env)
+            stage = Path(env["SUPABASE_HOME"])
+            self.assertNotIn(stage, (self.primary, self.secondary))
+            self.write_session(stage)
+            self.login_email = email
+            return code
+        return patch.object(setup, "execute", side_effect=launch)
+
+    def test_native_add_reconnect_disconnect_leave_primary_untouched(self):
+        before = setup.supabase_stamp(self.primary)
+        token = self.secondary / "access-token"
+        token.unlink()
+        with self.login(self.other):
+            ui = self.menu("add")
+            self.assertIn("Cuenta conectada", str(ui.shown))
+            first = setup.supabase_stamp(self.secondary)
+            self.assertTrue(first)
+            self.menu("account:" + self.other, "repair")
+            self.assertNotEqual(setup.supabase_stamp(self.secondary), first)
+        ui = self.menu("account:" + self.other, "disconnect")
+        self.assertIn("Sesión local retirada", str(ui.shown))
+        self.assertFalse(token.exists())
+        self.assertEqual(setup.supabase_stamp(self.primary), before)
+        self.assertEqual(setup.supabase_command(self.args), 0)
+
+    def test_readd_last_disconnected_account_with_empty_directory(self):
+        self.menu("account:" + self.other, "disconnect")
+        self.menu("disconnect")
+        self.assertEqual(setup.supabase_accounts(), {})
+        with self.login(self.other):
+            self.menu("add")
+        self.assertEqual(list(setup.supabase_accounts()), [self.other])
+        self.assertFalse((self.primary / "access-token").exists())
+        self.assertEqual(setup.supabase_command(["--account", self.other, *self.args[2:]]), 0)
+
+    def test_first_login_and_primary_repair_keep_other_accounts_isolated(self):
+        for home in (self.primary, self.secondary):
+            (home / "access-token").unlink()
+        with self.login(self.user["email"]):
+            self.menu("add")
+        first = setup.supabase_stamp(self.primary)
+        self.assertTrue(first)
+        self.write_session(self.secondary)
+        other = setup.supabase_stamp(self.secondary)
+        with self.login(self.user["email"]):
+            self.menu("account:" + self.user["email"], "repair")
+        self.assertNotEqual(setup.supabase_stamp(self.primary), first)
+        self.assertEqual(setup.supabase_stamp(self.secondary), other)
+
+    def test_stale_menu_cannot_overwrite_concurrent_login(self):
+        accounts = setup.supabase_accounts()
+        before = setup.supabase_stamp(self.primary)
+        with self.login(self.user["email"]), setup.supabase_change(self.primary):
+            with self.assertRaises(BlockingIOError):
+                setup.supabase_action(RecordingUI(), accounts, "repair", self.user["email"])
+        self.assertEqual(setup.supabase_stamp(self.primary), before)
+        self.assertFalse(list(self.primary.glob(".login-*")))
+
+    def test_cancelled_wrong_or_duplicate_login_preserves_sessions(self):
+        accounts = setup.supabase_accounts()
+        for email, code, actions in ((self.other, 1, ["account:" + self.other, "repair"]),
+                                     (self.user["email"], 0, ["account:" + self.other, "repair"]),
+                                     (self.user["email"], 0, ["add"]), (self.other, 0, ["add"])):
+            with self.login(email, code):
+                self.menu(*actions)
+            self.assertEqual(setup.supabase_accounts(), accounts)
+            self.assertFalse(list(self.primary.glob(".login-*")))
+
+    def test_no_implicit_disconnect_after_change_or_with_old_cli(self):
+        sessions = setup.supabase_accounts()
+        token = self.secondary / "access-token"
+        token.unlink()
+        self.write_session(self.secondary)
+        with self.assertRaises(ValueError):
+            setup.supabase_action(RecordingUI(), sessions, "disconnect", self.other)
+        with patch.object(setup, "binary_version", return_value="2.99.0"):
+            self.menu("account:" + self.other, "disconnect")
+            self.assertEqual(setup.supabase_command(["--account", self.other, *self.args[2:]]), 1)
+        self.assertTrue(token.exists())
+        self.assertFalse(any(c.args[0][1] == "logout" for c in self.run.call_args_list))
+
+    def test_diagnostics_require_explicit_account_when_ambiguous(self):
+        self.assertEqual(setup.integration_verify(self.root, "Supabase"), 1)
+        self.assertIn("account_required", self.out.getvalue())
+        self.assertNotIn("projects", [c.args[0][1] for c in self.run.call_args_list])
+        (self.primary / "access-token").unlink()
+        self.assertEqual(setup.integration_verify(self.root, "Supabase"), 0)

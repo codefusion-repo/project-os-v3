@@ -117,7 +117,7 @@ class Providers(unittest.TestCase):
                 setup.drive_import_directory(home)
 
     def test_existing_sessions_are_reused_in_common_flow(self):
-        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Infisical"):
+        for name in ("GitHub CLI", "Codex", "Vercel", "Infisical"):
             provider = setup.NATIVE[name]
             ui = RecordingUI()
             if name == "Infisical":
@@ -403,7 +403,7 @@ class Providers(unittest.TestCase):
             self.assertEqual(path.read_text(), "fixture")
 
     def test_native_disconnect_requires_consent_and_supported_command(self):
-        for name in ("GitHub CLI", "Codex", "Supabase", "Vercel", "Netlify", "Infisical"):
+        for name in ("GitHub CLI", "Codex", "Vercel", "Netlify", "Infisical"):
             provider = setup.NATIVE[name]
             launch = Mock(return_value=0)
             with (self.subTest(name=name), tempfile.TemporaryDirectory() as directory,

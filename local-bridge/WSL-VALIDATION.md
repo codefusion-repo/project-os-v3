@@ -148,10 +148,11 @@ Conserva directorios ajenos y respaldos `.previous-<tool>` o `.failed-<tool>-<id
 
 ### Supabase CLI y Jobs
 
-1. Ejecuta `python -B -m unittest discover -s tests -p test_supabase.py -v`. Los dobles ejercitan dos Jobs simultáneos con proyectos homónimos en dos organizaciones, cancelación de cambios de sesión, errores de identidad y ambos formatos de vínculo. No usan la red ni credenciales reales.
-2. En **Integraciones → Supabase**, usa **Verificar** con la sesión nativa existente. Comprueba el aviso de sesión compartida antes de cancelar cualquier cambio de cuenta. No reconectes ni desconectes para probar un destino.
-3. En un Job con el checkout correspondiente como `cwd`, ejecuta la [verificación de Supabase](../docs/PRODUCT.md#supabase-cli) con los tres datos autorizados. Comprueba el marcador y el código de salida. Si hay dos destinos autorizados, repite con cada uno y comprueba que cruzar sus organizaciones y referencias falla. Usa fixtures para conflictos de vínculo y proyectos que no estén disponibles.
-4. Registra versión, resultados y límites sin correos, identificadores, respuestas, tokens ni cadenas de conexión. Comprueba que los vínculos y la sesión se conservan. La prueba no requiere SQL, claves de proyecto ni cambios de permisos.
+1. Ejecuta `python -B -m unittest discover -s tests -p test_supabase.py -v`. Los dobles cubren dos identidades simultáneas, proyectos homónimos, vínculos locales, cancelación, reconexión con otro correo y retirada individual. Usa directorios y credenciales ficticios para las pruebas de escritura.
+2. En **Integraciones → Supabase** comprueba que se conserva la sesión existente. Con una cuenta deben verse sus acciones y **Agregar cuenta**. Con varias, elige el correo antes de verificar. La verificación general debe pedir una cuenta cuando hay varias.
+3. Solo si se autoriza una segunda conexión, usa **Agregar cuenta** y completa el login nativo. Verifica que la primera conserva su identidad. No cambies sesiones durante Jobs que dependan de ellas.
+4. Ejecuta la [verificación por Job](../docs/PRODUCT.md#supabase-cli) con cuenta, organización y referencia explícitas, desde cada checkout autorizado. Para la prueba simultánea usa directorios independientes. Comprueba el marcador y el código de salida. Si pruebas una referencia de otra organización, espera rechazo por acceso solo cuando esa cuenta realmente carezca de visibilidad del destino.
+5. Registra versión, resultados y límites sin correos, rutas privadas, tokens ni respuestas de la API. No se requieren SQL, claves de proyecto ni cambios de permisos.
 
 ### Sentry CLI y Jobs
 
