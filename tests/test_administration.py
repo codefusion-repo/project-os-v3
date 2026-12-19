@@ -1433,7 +1433,7 @@ class ProductionAdministration(unittest.TestCase):
     def test_catalog_and_native_sessions(self, prepare):
         self.assertEqual(set(setup.INTEGRATIONS), {"Git y GitHub", "Codex", "Local Bridge",
             "Infisical", "Resend", "Google Drive", "Supabase", "Vercel", "Cloudflare", "Netlify", "Firebase",
-            "AWS CLI v2", "OCI CLI", "Google Cloud CLI", "ADB"})
+            "AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Google Play", "ADB"})
         self.assertEqual(setup.NATIVE["Infisical"]["verify"], ("infisical", "login", "status"))
         calls = []
         ok = setup.native_setup("Codex", setup.NATIVE["Codex"], RecordingUI(), root=ROOT,
@@ -2503,6 +2503,11 @@ class IntegrationDiscovery(unittest.TestCase):
         self.assertEqual(aws["verify_profile"], "luchtar aws --profile NOMBRE --verify")
         gcloud = empty["integrations"]["Google Cloud CLI"]["authentication"][0]
         self.assertEqual(gcloud["verify_project"], "luchtar gcloud --account CORREO --project ID --verify")
+        play = empty["integrations"]["Google Play"]
+        self.assertEqual(play["tools"], {"gcloud": False})
+        auth = play["authentication"][0]
+        self.assertEqual(auth["verify"], "luchtar play --account CORREO --service-account CUENTA_IAM --verify")
+        self.assertIn("--package PAQUETE --track TRACK --verify", auth["verify_track"])
         self.assertEqual(empty["toolchains"]["node"]["authentication"], "not_applicable")
         absent = empty["integrations"]["Infisical"]["authentication"]
         self.assertEqual([method["state"] for method in absent], ["not_configured", "not_configured"])

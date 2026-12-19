@@ -154,6 +154,12 @@ Instala en espacio de usuario. Para AWS v2, **Conectar con SSO** ofrece preparar
 - **OCI CLI**. Comprueba el [alta y los Jobs por perfil](#oci-cli-y-jobs).
 - **Google Cloud CLI**. Comprueba [cuentas, selección de proyecto y Jobs](#google-cloud-cli-y-jobs).
 
+### Google Play y Jobs
+
+1. Comprueba **Integraciones → Google Play → Verificar identidad** con una cuenta de origen y una cuenta de servicio autorizadas. Cancela antes de confirmar y comprueba que no se solicita el token de Play. Repite con confirmación. El [Job de identidad](../docs/PRODUCT.md#google-play) debe funcionar sin app ni directorio de proyecto. Distingue emisión de token y acceso al recurso.
+2. Solo con un destino autorizado, usa **Consultar lanzamientos** y el Job con el mismo paquete y track. Contrasta los estados y códigos de versión visibles con Play Console. Un resultado vacío acredita únicamente la lectura. Repite con otro destino autorizado para comprobar la selección por operación.
+3. Usa dobles para probar denegación, redirección y track distinto. No cambies permisos para forzar fallos. Conserva únicamente resultados saneados y códigos de salida. Sin acceso real, registra la prueba de la API como pendiente.
+
 ### Google Cloud CLI y Jobs
 
 1. Con cuentas de prueba autorizadas, comprueba el [flujo por cuenta y proyecto](../docs/PRODUCT.md#google-cloud-cli-por-cuenta-y-proyecto). Con una cuenta deben aparecer sus acciones. Agrega otra y cancela una reconexión. Verifica que la cuenta y el proyecto activos siguen iguales y que ADC permanece intacto. Evita registrar correos, IDs, enlaces, códigos y tokens.
