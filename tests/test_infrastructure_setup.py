@@ -379,7 +379,7 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         self.ui.menu.side_effect = ["back"]
         with patch.object(setup, "native_detect", return_value="Instalado"):
             tui.Administration(selector, setup, ui=self.ui).native(name)
-        self.assertEqual([i for i, _ in self.ui.menu.call_args.args[1]], ["legacy", "add", "versions", "back"])
+        self.assertEqual([i for i, _ in self.ui.menu.call_args.args[1]], ["legacy", "add", "add-root", "versions", "back"])
         for edit in (False, True):
             with patch.object(setup, "prepare_native_tool", return_value=True):
                 self.assertFalse(setup.native_setup(name, setup.NATIVE[name], self.ui, root=ROOT, run=run,
@@ -392,15 +392,15 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         run.assert_not_called()
         self.ui.confirm.return_value = True
         self.assertTrue(setup.disconnect_aws(self.ui, launch, ROOT))
-        launch.assert_called_once_with(["aws", "logout", "--profile", "default"])
+        launch.assert_called_once_with(["aws", "logout", "--profile", "default"], env=setup.aws_environment("default"))
         self.assertEqual(cfg.read_bytes(), original + other)
         self.assertEqual(setup.aws_profiles(setup.aws_files(self.home / ".aws"))[0], "none")
         self.ui.menu.side_effect = ["back"]
         with patch.object(setup, "native_detect", return_value="Instalado"):
             tui.Administration(selector, setup, ui=self.ui).native(name)
-        # The unrelated named section still exists. Only SSO setup is available after logout.
+        # The unrelated named section still exists. Default remains SSO only.
         options = dict(self.ui.menu.call_args.args[1])
-        self.assertEqual(list(options), ["configure", "add", "versions", "back"])
+        self.assertEqual(list(options), ["configure", "add", "add-root", "versions", "back"])
         self.assertIn("SSO", options["configure"])
         self.assertIn("SSO", options["add"])
 
@@ -420,7 +420,7 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         self.assertFalse(setup.disconnect_aws(self.ui, launch, ROOT))
         self.assertEqual(cfg.read_bytes(), original)
 
-        def edit(_):
+        def edit(_, *, env):
             cfg.write_bytes(original + b"# edited\n")
             return 0
 
@@ -440,7 +440,7 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         with patch.object(setup, "native_detect", return_value="Instalado"):
             tui.Administration(selector, setup, ui=self.ui).native("AWS CLI v2")
         self.assertEqual([i for i, _ in self.ui.menu.call_args.args[1]],
-                         ["verify", "repair", "switch", "disconnect", "add", "versions", "back"])
+                         ["verify", "repair", "switch", "disconnect", "add", "add-root", "versions", "back"])
         launch = Mock(return_value=0)
         arn = "arn:aws:sts::000000000000:assumed-role/AWSReservedSSO_Example_abcdef/user"
         opts = ["--profile", "default", "--use-device-code", "--no-browser"]
@@ -593,6 +593,69 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
                  "sso_role_name = Build\nregion = eu-west-1\n")
         cfg.write_text(default + named)
         return cfg, default, named
+
+    def test_aws_tui_root_login_renew_verify_and_scoped_logout(self):
+        cfg, default, _ = self.aws_pair()
+        cfg.write_text(default)
+        account = "111111111111"
+        arn = f"arn:aws:iam::{account}:root"
+        named = f"[profile owner]\nregion = eu-west-1\nlogin_session = {arn}\n"
+        self.ui.entry.side_effect = ["owner", account]
+        self.ui.menu.side_effect = ["add-root", "profile:owner", "verify", "profile:owner", "repair",
+                                    "profile:owner", "disconnect", "back"]
+        commands = []
+
+        def native(args, *, env, **_):
+            self.assertEqual(env["AWS_PROFILE"], "owner")
+            self.assertEqual(args[args.index("--profile") + 1], "owner")
+            self.assertNotIn("AWS_ACCESS_KEY_ID", env)
+            commands.append(args[1])
+            if args[1] == "login":
+                self.assertIn("--remote", args)
+                candidate = Path(env["AWS_CONFIG_FILE"])
+                self.assertNotEqual(candidate, cfg)
+                candidate.write_text(default + named)
+            elif args[1] == "sts":
+                return result(json.dumps({"Account": account, "Arn": arn}))
+            else:
+                self.assertEqual(args, ["aws", "logout", "--profile", "owner"])
+                with patch.object(setup.subprocess, "run") as job:
+                    self.assertEqual(setup.aws_command(["--profile", "owner", "--verify"]), 1)
+                    job.assert_not_called()
+            return result()
+
+        with (patch.dict(os.environ, {"AWS_ACCESS_KEY_ID": "ignored"}),
+              patch.object(setup, "native_detect", return_value="Instalado"),
+              patch.object(setup.subprocess, "run", side_effect=native)):
+            tui.Administration(selector, setup, ui=self.ui).native("AWS CLI v2")
+        self.assertEqual(commands, ["login", "sts", "sts", "login", "sts", "logout"])
+        self.assertIn("owner · 111111111111 · root", str(self.ui.menu.call_args_list[1]))
+        self.assertEqual(cfg.read_text(), default + "[profile owner]\nregion = eu-west-1\n")
+
+    def test_aws_root_refuses_default_mismatch_mixed_and_shared_logout(self):
+        cfg, default, _ = self.aws_pair()
+        cfg.write_text(default)
+        arn = "arn:aws:iam::111111111111:root"
+        named = f"[profile owner]\nregion = us-east-1\nlogin_session = {arn}\n"
+        launch, run = Mock(), Mock()
+        for profile, account in (("default", "111111111111"), ("owner", "123")):
+            self.assertFalse(setup.configure_aws(self.ui, launch, profile=profile, root_account=account, run=run))
+        self.ui.confirm.return_value = False
+        self.assertIsNone(setup.configure_aws(self.ui, launch, profile="owner", root_account="111111111111", run=run))
+        launch.assert_not_called()
+        self.ui.confirm.return_value = True
+        for data in (named.replace("111111111111", "222222222222"), named + "credential_process = ignored\n",
+                     named + "[other]\n", named):
+            def login(args, *, env):
+                Path(env["AWS_CONFIG_FILE"]).write_text(default + data)
+                return 0
+            run.return_value = (0, '{"Account":"111111111111","Arn":"arn:aws:iam::111111111111:user/notroot"}')
+            self.assertFalse(setup.configure_aws(self.ui, login, profile="owner", root_account="111111111111", run=run))
+            self.assertEqual(cfg.read_text(), default)
+        self.assertEqual(run.call_count, 1)
+        cfg.write_text(default + named + named.replace("profile owner", "profile shared"))
+        self.assertFalse(setup.disconnect_aws(self.ui, launch, ROOT, profile="owner"))
+        launch.assert_not_called()
 
     def test_aws_tui_add_select_verify_renew_and_unlink_shared_session(self):
         cfg, default, named = self.aws_pair()

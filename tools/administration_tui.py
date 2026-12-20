@@ -610,16 +610,17 @@ class Administration:
             yield self.root
 
     def aws_options(self, snapshots, info):
-        source, profiles = self.providers.aws_profiles(snapshots)
+        source, profiles = self.providers.aws_profiles(snapshots, include_root=True)
         options = []
         for profile, settings in profiles.items():
-            label = " · ".join((profile, settings["sso_account_id"], settings["sso_role_name"],
+            root = self.providers.aws_root_account(settings)
+            label = " · ".join((profile, root or settings["sso_account_id"], "root" if root else settings["sso_role_name"],
                                 settings.get("region") or "sin región de trabajo"))
             if len(profiles) > 1:
                 options.append(("profile:" + profile, label))
             else:
-                info.append(state_row("Perfil SSO", label))
-                options.extend(self.aws_actions(profile))
+                info.append(state_row("Perfil root" if root else "Perfil SSO", label))
+                options.extend(self.aws_actions(profile, settings))
         if source == "none":
             options.append(("configure", "Conectar con SSO en default"))
         elif source in ("login", "config", "credentials"):
@@ -628,10 +629,14 @@ class Administration:
             info.append("Acceso de default no gestionado. Revisa los archivos nativos.")
         if any(snapshots.values()):
             options.append(("add", "Agregar perfil SSO con nombre"))
+        options.append(("add-root", "Conectar root de consola con nombre"))
         return options, profiles
 
     @staticmethod
-    def aws_actions(profile):
+    def aws_actions(profile, settings):
+        if "login_session" in settings:
+            return [("verify", "Verificar conexión"), ("repair", "Renovar sesión root"),
+                    ("disconnect", "Cerrar sesión root y desvincular")]
         actions = [("verify", "Verificar conexión"), ("repair", "Renovar sesión SSO")]
         if profile == "default":
             actions.append(("switch", "Cambiar cuenta SSO de default"))
@@ -640,10 +645,10 @@ class Administration:
     def aws_action(self, choice, profiles, snapshots):
         if choice.startswith("profile:"):
             profile = choice.split(":", 1)[1]
-            choice = self.ui.menu("AWS · " + profile, self.aws_actions(profile) + [("back", "Volver")])
+            choice = self.ui.menu("AWS · " + profile, self.aws_actions(profile, profiles[profile]) + [("back", "Volver")])
             if choice in (None, "back"):
                 return
-        elif choice == "add":
+        elif choice in ("add", "add-root"):
             profile = self.ui.entry("Perfil nuevo (letras, números, punto, guion o guion bajo)")
             if not profile:
                 return
@@ -659,8 +664,13 @@ class Administration:
         elif choice in ("disconnect", "legacy"):
             self.providers.disconnect_aws(self.ui, None, self.root, profile=profile, snapshots=snapshots)
         else:
+            account = self.providers.aws_root_account(profiles.get(profile, {}))
+            if choice == "add-root":
+                account = self.ui.entry("ID de cuenta AWS esperado (12 dígitos)")
+                if not account:
+                    return
             self.providers.configure_aws(self.ui, None, cwd=self.root, profile=profile,
-                                         reconnect=choice == "repair", snapshots=snapshots)
+                                         reconnect=choice == "repair", snapshots=snapshots, root_account=account)
 
     def oci_options(self, info, *, just_saved=False):
         path = Path.home() / ".oci/config"
