@@ -17,7 +17,9 @@ Para Cloudflare guarda un API token mínimo en el campo oculto, con ID para toke
 
 ## Vercel por usuario, equipo y proyecto
 
-La [TUI de Vercel](../docs/PRODUCT.md#vercel-cli) administra sesiones. ChatGPT elige la cuenta, el usuario, el equipo y el proyecto por operación según el encargo y la fuente autorizada. Si quedan varias posibilidades, consulta al PM antes de operar. Un nombre compartido entre proyectos o una sesión predeterminada disponible no resuelven la ambigüedad.
+La [TUI de Vercel](../docs/PRODUCT.md#vercel-cli) administra sesiones. Cada lectura de Luchtar protege el perfil consultado y la CLI de Luchtar mantiene esa protección durante toda la verificación. Los procesos externos de Vercel no toman ese bloqueo. Evita reconectar su perfil mientras estén en curso.
+
+ChatGPT elige la cuenta, el usuario, el equipo y el proyecto por operación según el encargo y la fuente autorizada. Si quedan varias posibilidades, consulta al PM antes de operar. Un nombre compartido entre proyectos o una sesión predeterminada disponible no resuelven la ambigüedad.
 
 Para descubrir los IDs desde un Job de lectura, limita las consultas al alcance autorizado. Mantén privados los alias e IDs. Filtra las respuestas en memoria y evita registrar JSON nativo, rutas o credenciales.
 

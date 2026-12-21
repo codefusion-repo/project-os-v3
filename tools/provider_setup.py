@@ -3679,11 +3679,11 @@ VERCEL_SESSION_ERROR = "Identidad sin confirmar. Revisa la conexión y si la ses
 
 
 @contextmanager
-def session_change(root):
-    # Serialize the final session checks and changes across TUIs. Jobs never take this lock.
+def session_change(root, *, shared=False):
+    # Session changes are exclusive. Vercel readers share only their own profile.
     fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         yield
     finally:
         os.close(fd)
@@ -3704,20 +3704,25 @@ def vercel_name(name):
     return bool(re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", name) and name != "default")
 
 
-def vercel_stamp(directory):
-    # Inspect metadata only. Reject links anywhere the CLI might read or write.
-    if not owned_directory(directory, private=True) or not owned_directory(directory.parent, private=True):
-        raise PermissionError
-    credentials = {}
+def vercel_files(directory):
     for path in directory.iterdir():
         info = path.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
                 or info.st_mode & 0o022):
             raise PermissionError
-        if path.name in ("auth.json", "credentials.json"):
+        yield path.name, info
+
+
+def vercel_stamp(directory):
+    # Inspect metadata only. Reject links anywhere the CLI might read or write.
+    if not owned_directory(directory, private=True) or not owned_directory(directory.parent, private=True):
+        raise PermissionError
+    credentials = {}
+    for name, info in vercel_files(directory):
+        if name in ("auth.json", "credentials.json"):
             if info.st_mode & 0o077:
                 raise PermissionError
-            credentials[path.name] = (info.st_ino, info.st_ctime_ns)
+            credentials[name] = (info.st_ino, info.st_ctime_ns)
     if not credentials:
         raise ValueError
     return directory.stat().st_ino, credentials
@@ -3729,7 +3734,16 @@ def vercel_profile(name):
     folder = vercel_root() / name
     if not owned_directory(folder, private=True):
         raise PermissionError
-    directory, = folder.iterdir()
+    entries = list(folder.iterdir())
+    # Older logins could leave late CLI metadata beside the verified identity.
+    residue = folder / "new"
+    if len(entries) == 2 and residue in entries:
+        if not owned_directory(residue) or any(
+                filename not in ("config.json", "telemetry-version-context.json")
+                for filename, _ in vercel_files(residue)):
+            raise ValueError
+        entries.remove(residue)
+    directory, = entries
     if not VERCEL_USER.fullmatch(directory.name):
         raise ValueError
     return directory, vercel_stamp(directory)
@@ -3759,12 +3773,13 @@ def vercel_read(endpoint, session=None, *, team=None, paginate=False):
     if paginate:
         args.append("--paginate")
     if session is not None:
+        args.extend(["--global-config", str(session[0])])
+    with session_change(session[0], shared=True) if session else nullcontext():
         if not vercel_unchanged(session):
             raise ValueError
-        args.extend(["--global-config", str(session[0])])
-    code, output = probe(args, cwd="/", timeout=30)
-    if code or not vercel_unchanged(session):
-        raise ValueError
+        code, output = probe(args, cwd="/", timeout=30)
+        if code or not vercel_unchanged(session):
+            raise ValueError
     data = strict_json(output)
     if paginate:
         # CLI 69.4 combines the collection from every page into one array.
@@ -3810,12 +3825,12 @@ def vercel_publish(root, name, session, stage):
 
 
 def vercel_change(ui, accounts, action, name, available):
-    if not available(action):
+    if not available(action, name):
         return
     if name == "default":
         if action == "repair" and ui.confirm("Conectar o reconectar Vercel", [
                 "El login puede sustituir la sesión predeterminada para todos sus equipos.",
-                "Espera a que terminen los Jobs."]) and available(action):
+                "Espera a que terminen los Jobs."]) and available(action, name):
             if execute(["vercel", "login"], cwd="/"):
                 ui.show("Vercel", ["Login interrumpido o fallido. Comprueba la identidad antes de reintentar."])
             else:
@@ -3836,16 +3851,16 @@ def vercel_change(ui, accounts, action, name, available):
     if action == "disconnect":
         if ui.confirm(f"Desconectar perfil · {name}", [
                 "Se eliminará solo este perfil local, sin revocar el acceso remoto.",
-                "Espera a que terminen los Jobs."]) and available(action):
+                "Espera a que terminen los Jobs."]) and available(action, name):
             root = vercel_root()
-            with session_change(root):
+            with session_change(root), session_change(session[0]):
                 vercel_publish(root, name, session, None)
             ui.show("Vercel", ["Perfil local desconectado."])
         return
-    notice = ("Espera a que terminen los Jobs antes de sustituir esta sesión." if session else
+    notice = ("Se comprobará el mismo usuario antes de sustituir solo esta sesión." if session else
               "Se creará un perfil nuevo y se conservarán todas las sesiones.")
     if not ui.confirm(f"Conectar perfil · {name}", [
-            "Autoriza la identidad en Vercel CLI.", notice]) or not available(action):
+            "Autoriza la identidad en Vercel CLI.", notice]) or not available(action, name):
         return
     root = vercel_root(create=True)
     with tempfile.TemporaryDirectory(prefix=".login-", dir=root) as temp:
@@ -3864,13 +3879,20 @@ def vercel_change(ui, accounts, action, name, available):
         if session and session[0].name != user:
             ui.show("Vercel", ["El usuario no coincide. Se conserva la sesión anterior."])
             return
-        candidate.rename(stage / user)
-        if not available(action):
+        # Keep the login path out of the published folder, including any late CLI writes.
+        profile = stage / "profile"
+        profile.mkdir(mode=0o700)
+        candidate.rename(profile / user)
+        if not available(action, name):
             return
-        with session_change(root):
-            if vercel_stamp(stage / user) != stamp:
-                raise ValueError
-            vercel_publish(root, name, session, stage)
+        try:
+            with session_change(root), (session_change(session[0]) if session else nullcontext()):
+                if vercel_stamp(profile / user) != stamp:
+                    raise ValueError
+                vercel_publish(root, name, session, profile)
+        except BlockingIOError:
+            ui.show("Vercel", ["Perfil ocupado. Se conservó la sesión. Vuelve a intentarlo."])
+            return
     ui.show("Vercel", ["Usuario verificado · " + user])
 
 
@@ -3932,7 +3954,8 @@ def vercel_command(args):
         return 2
     try:
         session = None if account == "default" else vercel_profile(account)
-        error = vercel_verify(args[1], args[3], args[5], session)
+        with session_change(session[0], shared=True) if session else nullcontext():
+            error = vercel_verify(args[1], args[3], args[5], session)
     except (OSError, ValueError, RuntimeError):
         error = "Perfil ausente o inseguro. Revisa Integraciones."
     if error:
