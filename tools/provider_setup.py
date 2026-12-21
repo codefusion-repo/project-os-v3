@@ -48,6 +48,15 @@ LAUNCHER_NAME = "luchtar"
 
 def native_environment(args):
     tool = Path(args[0]).name
+    if tool == "vercel":
+        env = installer_environment(Path.home())
+        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        if args[1:2] == ["api"]:
+            # Missing credentials must not start the CLI's agent login flow.
+            env["CI"] = "1"
+        return env
     if tool == "supabase":
         return {**{key: value for key, value in os.environ.items() if not key.startswith("SUPABASE_")},
                 "DO_NOT_TRACK": "1"}
@@ -84,7 +93,6 @@ def native_environment(args):
         return env
     credential_overrides = {
         "codex": {"CODEX_API_KEY", "OPENAI_API_KEY"},
-        "vercel": {"VERCEL_TOKEN", "VERCEL_ACCESS_TOKEN", "VERCEL_API_URL"},
         "netlify": {"NETLIFY_AUTH_TOKEN", "NETLIFY_SITE_ID", "NETLIFY_API_HOST", "NETLIFY_API_URL"},
         "firebase": {"GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "DEBUG",
                      "FORCE_COLOR", "IS_FIREBASE_MCP", "MONOSPACE_ENV"},
@@ -322,8 +330,7 @@ NATIVE = {
     "Codex": {"tool": "codex", "verify": ("codex", "login", "status"),
               "login": ("codex", "login"), "logout": ("codex", "logout"), "package": "@openai/codex"},
     "Supabase": {"tool": "supabase", "release": "supabase"},
-    "Vercel": {"tool": "vercel", "verify": ("vercel", "whoami"),
-               "login": ("vercel", "login"), "logout": ("vercel", "logout"), "package": "vercel"},
+    "Vercel": {"tool": "vercel", "package": "vercel"},
     "Cloudflare": {"tool": "wrangler", "package": "wrangler"},
     "Netlify": {"tool": "netlify", "verify": ("netlify", "api", "getCurrentUser"),
                 "login": ("netlify", "login"), "logout": ("netlify", "logout"),
@@ -379,8 +386,8 @@ PROVIDER_GUIDANCE = {
         "Cada cuenta usa una sesión de Supabase CLI. Agregar conserva la predeterminada.",
         "Verifica el acceso aquí y especifica cuenta, organización y referencia en cada Job."),
     "Vercel": (
-        "Completa login nativo con la cuenta autorizada y comprueba el equipo en Vercel.",
-        "Verificar consulta la identidad; no vincula proyectos ni ejecuta despliegues."),
+        "Cambiar de equipo reutiliza la sesión. La selección termina al volver.",
+        "Cada Job debe verificar los tres IDs desde su propio directorio. Elegir no publica."),
     "Cloudflare": (
         "Introduce un API token de mínimo alcance en el campo oculto. Usa la cuenta y el Worker explícitos.",
         "Usa el subcomando cloudflare para publicar artefactos precompilados. Verificar consulta el API token."),
@@ -2788,6 +2795,9 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
         elif name == "Supabase":
             methods = [dict(native_method("native_session", name, provider["tool"]),
                             verify_project=f"{launcher} {SUPABASE_VERIFY}")]
+        elif name == "Vercel":
+            methods = [dict(native_method("native_session", name, provider["tool"]),
+                            verify_project=f"{launcher} {VERCEL_VERIFY}")]
         elif name == "Firebase":
             methods = [dict(native_method("native_oauth", name, provider["tool"]),
                             verify_project=f"{launcher} firebase --account CORREO --project ID --verify")]
@@ -3603,6 +3613,142 @@ def firebase_config(path, *, optional=False):
     return data
 
 
+VERCEL_VERIFY = "vercel --user USER_ID --team TEAM_ID --project PROJECT_ID --verify"
+VERCEL_USER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+VERCEL_TEAM = re.compile(r"team_[A-Za-z0-9]{1,43}")
+VERCEL_PROJECT = re.compile(r"prj_[A-Za-z0-9]{1,128}")
+VERCEL_SESSION_ERROR = "Identidad sin confirmar. Revisa la conexión y si la sesión venció."
+
+
+def vercel_read(endpoint, *, team=None, paginate=False):
+    args = ["vercel", "api", endpoint, "--raw", "--non-interactive"]
+    if team:
+        args.extend(["--scope", team])
+    if paginate:
+        args.append("--paginate")
+    code, output = probe(args, cwd="/", timeout=30)
+    if code:
+        raise ValueError
+    data = strict_json(output)
+    if paginate:
+        # CLI 69.4 combines the collection from every page into one array.
+        if not isinstance(data, list):
+            raise ValueError
+    elif not isinstance(data, dict) or "error" in data:
+        raise ValueError
+    return data
+
+
+def vercel_user():
+    user = vercel_read("/v2/user")["user"]["id"]
+    if not VERCEL_USER.fullmatch(user):
+        raise ValueError
+    return user
+
+
+def vercel_links(cwd, team, project):
+    links = []
+    for root in (cwd, *cwd.parents):
+        folder = root / ".vercel"
+        # Don't guess which legacy or multi-project mapping the CLI would use.
+        if os.path.lexists(root / ".now"):
+            raise ValueError
+        try:
+            mode = folder.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(mode) or os.path.lexists(folder / "repo.json"):
+            raise ValueError
+        content = project_text(folder / "project.json", optional=True)
+        if content is not None:
+            link = strict_json(content)
+            if (link["orgId"], link["projectId"]) != (team, project):
+                raise ValueError
+            links.append(root)
+    return links
+
+
+def vercel_verify(user, team, project):
+    local_error = "Vínculo local incompatible, ilegible o modificado. Revisa .vercel y .now."
+    try:
+        error = local_error
+        cwd = Path.cwd()
+        links = vercel_links(cwd, team, project)
+        error = VERCEL_SESSION_ERROR
+        if vercel_user() != user:
+            return "La sesión pertenece a otro usuario."
+        error = "No se pudo confirmar el proyecto y su equipo. Revisa los IDs y el acceso."
+        result = vercel_read("/v9/projects/" + project, team=team)
+        if result["id"] != project or result["accountId"] != team:
+            return error
+        error = VERCEL_SESSION_ERROR
+        if vercel_user() != user:
+            return "La identidad cambió durante la consulta."
+        error = local_error
+        if vercel_links(cwd, team, project) != links:
+            return error
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return error
+    return None
+
+
+def vercel_command(args):
+    if (len(args) != 7 or args[::2] != ["--user", "--team", "--project", "--verify"]
+            or not VERCEL_USER.fullmatch(args[1]) or not VERCEL_TEAM.fullmatch(args[3])
+            or not VERCEL_PROJECT.fullmatch(args[5])):
+        print("Uso: luchtar " + VERCEL_VERIFY, file=sys.stderr)
+        return 2
+    error = vercel_verify(args[1], args[3], args[5])
+    if error:
+        print("Vercel: " + error, file=sys.stderr)
+        return 1
+    print("VERCEL_PROJECT_VERIFIED")
+    return 0
+
+
+def vercel_pick(ui, title, rows, pattern, label, *, team=None):
+    options = {}
+    for row in rows:
+        key = row["id"]
+        if not pattern.fullmatch(key) or key in options or (team and row["accountId"] != team):
+            raise ValueError
+        name = row.get(label)
+        options[key] = key + (" · " + name if isinstance(name, str) and name.isprintable() else "")
+    if not options:
+        ui.show(title, ["Sin destinos visibles para esta selección."])
+        return None
+    if len(options) == 1:
+        return next(iter(options))
+    selected = ui.menu(title, [*options.items(), ("back", "Volver")])
+    return selected if selected in options else None
+
+
+def vercel_target(ui):
+    try:
+        error = VERCEL_SESSION_ERROR
+        user = vercel_user()
+        error = "Equipos sin confirmar. Revisa la sesión y el acceso."
+        team = vercel_pick(ui, "Equipo · " + user, vercel_read("/v2/teams", paginate=True),
+                           VERCEL_TEAM, "slug")
+        if not team:
+            return
+        error = "Proyectos sin confirmar. Revisa el equipo y el acceso."
+        projects = vercel_read("/v10/projects", team=team, paginate=True)
+        project = vercel_pick(ui, "Proyecto · " + team, projects, VERCEL_PROJECT, "name", team=team)
+        if not project:
+            return
+        error = vercel_verify(user, team, project)
+    except (ValueError, KeyError, TypeError, RecursionError):
+        ui.show("Vercel", [error])
+        return
+    if error:
+        ui.show("Vercel", [error])
+        return
+    ui.menu("Vercel · Lectura verificada", [("back", "Desvincular este destino y volver")],
+            descriptions=["Usuario · " + user, "Equipo · " + team, "Proyecto · " + project,
+                          "Solo se descarta esta selección. Se conservan la sesión, los vínculos y los Jobs."])
+
+
 SUPABASE_VERIFY = "supabase --account CORREO --org SLUG --project-ref REF --verify"
 
 
@@ -4039,6 +4185,14 @@ def verify_cloud_cli(name, provider, ui, *, root, run, interactive, observe, dia
 
 def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=None, observe=None,
                   interactive=False, diagnose=None, profile="DEFAULT", account=None):
+    if name == "Vercel":
+        try:
+            user = vercel_user()
+        except (ValueError, KeyError, TypeError, RecursionError):
+            ui.show(name, [VERCEL_SESSION_ERROR])
+            return False
+        ui.show(name, ["Usuario verificado · " + user, "Verifica el destino antes de operar."])
+        return True
     if name in CLOUD_VERIFY_SCOPE:
         return verify_cloud_cli(name, provider, ui, root=root, run=run, interactive=interactive,
                                 observe=observe, diagnose=diagnose, profile=profile)
@@ -4554,6 +4708,16 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
     if name == "Supabase":
         # Installation returns to the account menu. Never run an implicit login.
         return True
+    if name == "Vercel":
+        if edit:
+            if not ui.confirm("Conectar o reconectar Vercel", [
+                    "No hay aislamiento entre identidades. El login puede sustituir la sesión de todos los equipos.",
+                    "Espera a que terminen los Jobs. Para cambiar de equipo vuelve a Verificar destino."]):
+                return False
+            if (native_launch or execute)(["vercel", "login"], cwd="/"):
+                ui.show(name, ["Login interrumpido o fallido. Comprueba la identidad antes de reintentar."])
+                return False
+        return native_verify(name, provider, ui, root=root)
     if name == "Cloudflare":
         return configure_cloudflare(ui, reconnect=edit)
     if name == "OCI CLI":

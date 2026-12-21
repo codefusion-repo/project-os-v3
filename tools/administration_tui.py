@@ -424,7 +424,7 @@ class Administration:
                    "Resend": "Envío mediante la cuenta autorizada",
                    "Google Drive": "Entrega privada de archivos",
                    "Supabase": "Cuentas de Supabase CLI",
-                   "Vercel": "CLI y sesión de despliegue",
+                   "Vercel": "Usuario, equipo y proyecto",
                    "Cloudflare": "Wrangler y API token de Workers",
                    "Netlify": "CLI y sitios autorizados",
                    "Firebase": "CLI y proyectos Google",
@@ -858,7 +858,13 @@ class Administration:
             installed = self.providers.native_detect(provider)
             options = [("configure", "Configurar — Preparar herramienta y reutilizar sesión"),
                        ("repair", "Reconectar — Volver a autenticar la cuenta")]
-            if name == "AWS CLI v2":
+            if name == "Vercel":
+                options = [("configure", "Preparar herramienta y comprobar sesión")]
+                if installed == "Instalado":
+                    options = [("target", "Verificar destino — Elegir equipo y proyecto"),
+                               ("verify", "Verificar identidad"),
+                               ("repair", "Conectar o reconectar identidad")]
+            elif name == "AWS CLI v2":
                 options = [("configure", "Conectar con SSO")]
             elif oci or gcloud or firebase or supabase:
                 options = [("configure", "Conectar cuenta")]
@@ -905,7 +911,7 @@ class Administration:
                     info.append(state_row("Última verificación", last_verification))
                 else:
                     info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
-                if not (oci or gcloud or firebase or supabase) and name != "AWS CLI v2":
+                if not (oci or gcloud or firebase or supabase) and name not in ("AWS CLI v2", "Vercel"):
                     options += [("verify", "Verificar — Consultar estado y sesión"),
                                 ("disconnect", "Desconectar — Retirar sesión local")]
             options.append(("versions", "Consultar versiones — " + provider["tool"] + " · Instalar o actualizar"))
@@ -942,7 +948,9 @@ class Administration:
                         selected["account"] = account
             try:
                 with self.native_cwd(name) as cwd:
-                    if supabase and installed == "Instalado":
+                    if name == "Vercel" and choice == "target":
+                        self.providers.vercel_target(self.ui)
+                    elif supabase and installed == "Instalado":
                         self.providers.supabase_action(self.ui, accounts, choice, account)
                     elif name == "AWS CLI v2" and installed == "Instalado" and choice != "configure":
                         self.aws_action(choice, profiles, snapshots)
@@ -951,6 +959,12 @@ class Administration:
                     elif gcloud and installed == "Instalado":
                         self.gcloud_action(choice, accounts, cwd)
                     elif choice in ("configure", "repair"):
+                        if name == "Vercel" and choice == "repair":
+                            status = self.status()
+                            if (status.get("active_jobs") or status.get("unconfirmed_process_trees")
+                                    or status.get("jobs_unverified") or status.get("unavailable")):
+                                self.ui.show(name, ["Hay Jobs activos o sin verificar. Revisa Job Monitor antes del login."])
+                                continue
                         configured = self.providers.native_setup(native_name, provider, self.ui, root=cwd,
                                                                  edit=choice == "repair", **selected)
                         if configured and github:

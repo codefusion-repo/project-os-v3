@@ -8,12 +8,28 @@ Selecciona la cuenta dedicada en **Integraciones**. Comprueba [versión y proced
 
 | Servicio | Verificación | Preview y activación |
 |---|---|---|
-| [Vercel](https://vercel.com/docs/cli) | `vercel whoami` y proyecto/equipo enlazado | `vercel deploy` sin `--prod`. Identifica el deployment antes de [promover](https://vercel.com/docs/cli/promote) o [restaurar](https://vercel.com/docs/cli/rollback). |
+| [Vercel](https://vercel.com/docs/cli) | [Usuario, equipo y proyecto por operación](#vercel-por-usuario-equipo-y-proyecto) | `vercel deploy` sin `--prod`. Identifica el deployment antes de [promover](https://vercel.com/docs/cli/promote) o [restaurar](https://vercel.com/docs/cli/rollback). |
 | [Netlify](https://docs.netlify.com/api-and-cli-guides/cli-guides/get-started-with-cli/) | `netlify api getCurrentUser`, `netlify status` y política del sitio | Si el PR ya genera Deploy Preview, comprueba contexto, PR y commit. Para un draft manual usa `netlify deploy --site ID --dir DIR`. Consulta la [API](https://docs.netlify.com/api-and-cli-guides/api-guides/get-started-with-api/) para restaurar un deploy por ID. `--prod` puede reconstruir. |
 | [Firebase Hosting](https://firebase.google.com/docs/hosting/test-preview-deploy) | [Comprobación por cuenta, proyecto y sitio](#firebase-por-cuenta-y-proyecto) | Verifica el destino antes de autorizar la preview y comprueba su caducidad. Una clonación hacia `live` publica en producción. |
 | [Cloudflare Workers](https://developers.cloudflare.com/workers/wrangler/commands/workers/) | `luchtar cloudflare --verify` y cuenta del Worker | `versions upload` prepara la versión. `versions deploy` activa una existente. Consulta `versions list`, `versions view`, `deployments list` y `deployments status` antes de un [rollback](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/). |
 
 Para Cloudflare guarda un API token mínimo en el campo oculto, con ID para tokens de cuenta. Desconectar retira la copia local.
+
+## Vercel por usuario, equipo y proyecto
+
+Desde el directorio de la fuente autorizada, pasa los IDs nativos obtenidos en [Integraciones → Vercel](../docs/PRODUCT.md#vercel-cli). El usuario corresponde a la persona autenticada. El equipo (`team_…`) es el propietario del proyecto (`prj_…`). Aunque dos proyectos tengan el mismo nombre, cada uno tiene su propio ID.
+
+```sh
+luchtar vercel --user "$USUARIO_ID" --team "$EQUIPO_ID" --project "$PROYECTO_ID" --verify || exit $?
+```
+
+Con [`vercel api`](https://vercel.com/docs/cli/api) de CLI 69.4.0, Luchtar consulta el [usuario](https://vercel.com/docs/rest-api/user/get-the-user) antes y después de leer el [proyecto](https://vercel.com/docs/rest-api/projects/find-a-project-by-id-or-name) por ID con `--scope` del equipo. Compara `user.id`, `id` y `accountId`. Las consultas se ejecutan fuera de la fuente sin heredar tokens, destino ni URL de API del entorno. La TUI también consulta los equipos y proyectos visibles con paginación.
+
+Se admite una carpeta sin vincular. Si existe `.vercel/project.json` en el directorio actual o un ancestro, `orgId` y `projectId` deben coincidir. Un conflicto, un vínculo ilegible o un cambio de destino durante la lectura detiene la operación. La comprobación se detiene también ante `.now` o el mapa de monorepo `.vercel/repo.json`, que requiere resolver las rutas por separado. Conserva los archivos y revisa la fuente elegida.
+
+`VERCEL_PROJECT_VERIFIED` y exit 0 confirman la lectura en ese momento. Exit 2 indica argumentos inválidos y exit 1 una comprobación fallida. Detente ante cualquier error. La TUI comprueba su directorio de inicio. Repite la verificación en cada Job y si cambia la fuente, la sesión o el destino.
+
+La comprobación no concede escritura ni despliega. Para una preview autorizada por separado, confirma permisos, plan y automatizaciones. Usa la misma sesión sin overrides de autenticación o API. En esa única invocación de `vercel deploy` fija [`--scope "$EQUIPO_ID"`, `VERCEL_ORG_ID="$EQUIPO_ID"` y `VERCEL_PROJECT_ID="$PROYECTO_ID"`](https://vercel.com/docs/cli/global-options). Evita `--project` contradictorio, `vercel switch` y `vercel link`. Verifica el deployment y su destino antes de cualquier acción posterior.
 
 ## Firebase por cuenta y proyecto
 
