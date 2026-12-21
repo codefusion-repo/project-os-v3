@@ -851,23 +851,27 @@ class Administration:
                 account = next(iter(accounts))
             self.providers.sentry_session(self.ui, accounts, account, disconnect=choice == "disconnect")
 
-    def vercel_available(self, action):
+    def vercel_available(self, action, account):
         status = self.status()
         if status.get("mutation_reason") or status.get("unavailable"):
             self.ui.show("Vercel", ["No se pudo verificar la instalación o el servicio. Revisa Local Bridge."])
             return False
-        if action == "add":
+        if action == "add" or (action == "repair" and account != "default"):
             return True
         if (status.get("active_jobs") or status.get("unconfirmed_process_trees") or status.get("jobs_unverified")
                 or (os.path.lexists(self.instance) and status.get("prepared") is not False
                     and (status.get("active_jobs") != 0 or status.get("unconfirmed_process_trees") != 0))):
-            self.ui.show("Vercel", ["Hay Jobs activos o sin verificar. Revisa Job Monitor antes de cambiar sesiones."])
+            reason = ("El login de default sustituye la sesión global de Vercel CLI."
+                      if account == "default" else "Desconectar elimina la sesión local del perfil.")
+            self.ui.show("Vercel", [reason, "Hay Jobs activos o sin verificar. Revisa Job Monitor.",
+                                    "Puedes reconectar un perfil con nombre desde la lista."])
             return False
         return True
 
     @staticmethod
     def vercel_actions(account):
-        actions = [("verify", "Verificar identidad"), ("repair", "Conectar o reconectar identidad")]
+        actions = [("verify", "Verificar identidad"),
+                   ("repair", "Conectar o reconectar sesión global" if account == "default" else "Reconectar cuenta")]
         if account != "default":
             actions.append(("disconnect", "Desconectar perfil local"))
         return actions
@@ -932,9 +936,9 @@ class Administration:
                         info.append("Perfiles de Vercel inseguros o incompletos. Revisa los directorios privados.")
                         options = []
                     else:
-                        labels = {key: f"{key} · {session[0].name}" if session else "Predeterminada"
-                                  for key, session in accounts.items()}
-                        options = self.account_options(labels, info, self.vercel_actions("default"))
+                        options = [("account:" + key, f"{key} · {session[0].name}" if session else
+                                    "default · Sesión global de Vercel CLI") for key, session in accounts.items()]
+                        options.append(("add", "Agregar cuenta"))
                 elif supabase:
                     try:
                         accounts = self.providers.supabase_accounts()
@@ -978,11 +982,11 @@ class Administration:
                     if choice in (None, "back"):
                         continue
                 elif choice != "add":
-                    if not accounts or len(accounts) != 1:
+                    if vercel or not accounts or len(accounts) != 1:
                         continue
                     account = next(iter(accounts))
-                if vercel:
-                    selected["account"] = accounts.get(account)
+                if vercel and choice != "add":
+                    selected["account"] = accounts[account]
                 if firebase:
                     if choice == "add":
                         choice = "configure"
