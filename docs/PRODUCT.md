@@ -42,11 +42,13 @@ En **Integraciones → Vercel**, **Predeterminada** reutiliza la sesión de Verc
 
 Para otra identidad, elige **Agregar cuenta**, asigna un alias local de 1 a 48 caracteres (`a-z`, dígitos, `-` y `_`, empieza por letra o número, `default` reservado) y confirma el login nativo. Revisa la cuenta en el navegador. La CLI guarda su sesión en archivos privados bajo `~/.config/project-os/vercel/PERFIL/USUARIO_ID`. El menú incorpora el perfil tras verificar el ID de usuario. No hay un selector global.
 
-- **Verificar identidad** consulta el usuario de la cuenta elegida. Para cambiar de equipo usa **Verificar destino**. Solo tendrás que elegir si hay varios equipos o proyectos. Conserva el alias y los tres IDs para el [Job de Vercel](../local-bridge/WEB-DEPLOYMENT.md#vercel-por-usuario-equipo-y-proyecto).
-- **Desvincular este destino y volver** descarta únicamente la selección de esa consulta. **Desconectar perfil local** elimina la sesión y configuración privada del perfil adicional confirmado. Conserva los vínculos de proyecto y las demás cuentas. La revocación remota se gestiona aparte en Vercel.
+- **Verificar identidad** consulta solo el usuario de la cuenta elegida. ChatGPT elige cuenta, equipo y proyecto según el contexto de cada operación y consulta al PM si hay ambigüedad. El [Job de Vercel](../local-bridge/WEB-DEPLOYMENT.md#vercel-por-usuario-equipo-y-proyecto) verifica los tres IDs y los vínculos desde la fuente autorizada.
+- **Desconectar perfil local** elimina la sesión y configuración privada del perfil adicional confirmado. Conserva los vínculos de proyecto y las demás cuentas. La revocación remota se gestiona aparte en Vercel.
 - **Conectar o reconectar identidad** en un perfil adicional prepara una sesión nueva y exige el mismo ID antes de sustituir la anterior. En la predeterminada, confirmar abre el login global y puede cambiar la identidad para todos sus equipos. Comprueba la identidad después de cualquier interrupción.
 
-La TUI bloquea cambios de sesión con Jobs activos o sin verificar. Esta consulta no reserva la sesión. Espera a que terminen las operaciones y evita iniciar otras durante los cambios. Ante un perfil inseguro o incompleto revisa propietario, permisos y enlaces. Conserva los archivos si aparece `.previous-PERFIL` tras una interrupción y recupera el directorio anterior solo si falta el perfil y has comprobado su procedencia.
+Con Jobs activos o sin verificar puedes agregar un alias nuevo. Si ya existe o alguien lo ocupa durante el login, el alta se detiene sin sustituirlo. La TUI sigue bloqueando las reconexiones y desconexiones hasta comprobar que terminaron los Jobs. Esa consulta no reserva la sesión. Evita iniciar otras operaciones durante esos cambios.
+
+Si la TUI no puede verificar la instalación o el servicio de Bridge, revisa **Local Bridge** antes de cambiar o agregar sesiones. Ante un perfil inseguro o incompleto revisa propietario, permisos y enlaces. Conserva los archivos si aparece `.previous-PERFIL` tras una interrupción y recupera el directorio anterior solo si falta el perfil y has comprobado su procedencia.
 
 ### Firebase CLI
 
