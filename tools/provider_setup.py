@@ -2578,25 +2578,29 @@ def disconnect_aws(ui, launch, cwd, *, profile="default", snapshots=None):
     if aws_referenced(config, credentials, profile):
         ui.show(name, ["Otro perfil depende de esta configuración. Se conservó su acceso."])
         return False
+    notice = [f"Se eliminará el perfil local {profile} completo, incluidos región, formato y demás ajustes.",
+              "Se retirarán sus secciones de config y credentials. Se conservarán los demás perfiles."]
     if source == "login":
         session = config[header]["login_session"]
         if any(doc[section].get("login_session") == session for doc in (config, credentials)
                for section in doc.sections() if doc is not config or section != header):
             ui.show(name, ["Otro perfil comparte la sesión de consola. Se conservó su acceso."])
             return False
-        fields = {"login_session"}
-        notice = [f"Se cerrará la sesión de consola y se quitará el vínculo de {profile}.",
-                  "Los procesos que ya cargaron credenciales pueden seguir usándolas hasta que expiren."]
+        notice.extend(["Se cerrará la sesión de consola de ese perfil.",
+                       "Los procesos que ya cargaron credenciales pueden seguir usándolas hasta que expiren."])
     elif source == "sso":
-        fields = AWS_SSO_FIELDS
-        notice = [f"Se quitará el vínculo local SSO de {profile}. Se conservarán las sesiones y la caché de AWS.",
-                  "El cierre de sesión de la CLI afectaría a todas las cuentas SSO."]
+        notice.append("Se conservarán las sesiones y la caché de SSO para los demás perfiles.")
     else:
-        fields = AWS_KEY_FIELDS
-        notice = [f"Se retirarán las claves de default en ~/.aws/{source}. Se conservan los demás ajustes.",
-                  "La revocación remota se gestiona en AWS."]
-    path = directory / ("credentials" if source == "credentials" else "config")
-    updated = aws_without_fields(snapshots[path], fields, aws_header(profile))
+        notice.append("La revocación remota de las claves se gestiona en AWS.")
+
+    updates = {}
+    for path, doc, section in ((directory / "config", config, header),
+                               (directory / "credentials", credentials, profile)):
+        if doc.remove_section(section):
+            blocks = native_ini_blocks(snapshots[path])
+            # Comments before the next header may describe the neighboring profile.
+            blocks[section] = [line for line in blocks[section] if line.lstrip().startswith(("#", ";"))]
+            updates[path] = aws_render(blocks, doc)
     if not ui.confirm("Desconectar AWS CLI v2", notice) or not aws_unchanged(snapshots, ui):
         return False
     if source == "login" and not cloud_launch(
@@ -2604,12 +2608,24 @@ def disconnect_aws(ui, launch, cwd, *, profile="default", snapshots=None):
             f"Comprueba la sesión local de {profile}. Se conservó el vínculo.", cwd=cwd, launch=launch,
             env=aws_environment(profile)):
         return False
-    if not aws_publish(path, updated, snapshots, ui):
+    # Remove auxiliary settings first. A failed second write must never restore credentials.
+    auth = directory / ("credentials" if source == "credentials" else "config")
+    current = snapshots.copy()
+    auxiliary = next((path for path in updates if path != auth), None)
+    if auxiliary:
+        if not aws_publish(auxiliary, updates[auxiliary], current, ui):
+            return False
+        current[auxiliary] = updates[auxiliary].encode()
+    try:
+        if not aws_publish(auth, updates[auth], current, ui):
+            return False
+    finally:
+        if auxiliary and private_provider_bytes(auth) == snapshots[auth]:
+            aws_publish(auxiliary, snapshots[auxiliary].decode(), current, ui)
+    current[auth] = updates[auth].encode()
+    if not aws_unchanged(current, ui):
         return False
-    if private_provider_bytes(path) != updated.encode():
-        ui.show(name, ["Retirada local sin confirmar. Revisa la configuración en AWS."])
-        return False
-    ui.show(name, [f"Se desvinculó {profile}. Puedes conectar una cuenta con SSO."])
+    ui.show(name, [f"Se eliminó el perfil local {profile}."])
     return True
 
 

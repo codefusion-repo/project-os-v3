@@ -624,10 +624,10 @@ class Administration:
         if source == "none":
             options.append(("configure", "Conectar con SSO en default"))
         elif source in ("login", "config", "credentials"):
-            options.append(("legacy", "Desconectar acceso anterior de default"))
+            options.append(("legacy", "Eliminar perfil local default"))
         elif source != "sso":
             info.append("Acceso de default no gestionado. Revisa los archivos nativos.")
-        if any(snapshots.values()):
+        if any(data is not None for data in snapshots.values()):
             options.append(("add", "Agregar perfil SSO con nombre"))
         options.append(("add-root", "Conectar root de consola con nombre"))
         return options, profiles
@@ -636,11 +636,11 @@ class Administration:
     def aws_actions(profile, settings):
         if "login_session" in settings:
             return [("verify", "Verificar conexión"), ("repair", "Renovar sesión root"),
-                    ("disconnect", "Cerrar sesión root y desvincular")]
+                    ("disconnect", "Cerrar sesión root y eliminar perfil local")]
         actions = [("verify", "Verificar conexión"), ("repair", "Renovar sesión SSO")]
         if profile == "default":
             actions.append(("switch", "Cambiar cuenta SSO de default"))
-        return actions + [("disconnect", "Desvincular perfil SSO localmente")]
+        return actions + [("disconnect", "Eliminar perfil SSO local")]
 
     def aws_action(self, choice, profiles, snapshots):
         if choice.startswith("profile:"):

@@ -338,7 +338,7 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         self.assertIn("edited", credentials.read_text())
         self.ui.confirm.side_effect = None
         self.assertTrue(disconnect())
-        self.assertEqual(dict(setup.read_native_ini(config)["default"]), {"region": "fixture-region"})
+        self.assertNotIn("default", setup.read_native_ini(config))
         self.assertIn("edited", credentials.read_text())
         self.assertFalse(disconnect())
         launch.assert_not_called()
@@ -363,7 +363,7 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
             self.ui.confirm.return_value = True
             self.assertTrue(disconnect())
             launch.assert_not_called()
-            self.assertEqual(config.read_text(), base + (session if reference in sso else ""))
+            self.assertEqual(config.read_text(), session if reference in sso else "")
             self.assertEqual(setup.aws_profiles(setup.aws_files(self.home / ".aws"))[0], "none")
 
     def test_aws_previous_login_cannot_verify_reconnect_or_restore_root(self):
@@ -393,7 +393,7 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         self.ui.confirm.return_value = True
         self.assertTrue(setup.disconnect_aws(self.ui, launch, ROOT))
         launch.assert_called_once_with(["aws", "logout", "--profile", "default"], env=setup.aws_environment("default"))
-        self.assertEqual(cfg.read_bytes(), original + other)
+        self.assertEqual(cfg.read_bytes(), b"# note\r\n" + other)
         self.assertEqual(setup.aws_profiles(setup.aws_files(self.home / ".aws"))[0], "none")
         self.ui.menu.side_effect = ["back"]
         with patch.object(setup, "native_detect", return_value="Instalado"):
@@ -630,7 +630,7 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
             tui.Administration(selector, setup, ui=self.ui).native("AWS CLI v2")
         self.assertEqual(commands, ["login", "sts", "sts", "login", "sts", "logout"])
         self.assertIn("owner · 111111111111 · root", str(self.ui.menu.call_args_list[1]))
-        self.assertEqual(cfg.read_text(), default + "[profile owner]\nregion = eu-west-1\n")
+        self.assertEqual(cfg.read_text(), default)
 
     def test_aws_root_refuses_default_mismatch_mixed_and_shared_logout(self):
         cfg, default, _ = self.aws_pair()
@@ -687,14 +687,17 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
                                     ["sts", "get-caller-identity"], ["sso", "login"], ["sts", "get-caller-identity"]])
         self.assertIn("qa · 111111111111 · Build · eu-west-1", str(self.ui.menu.call_args_list[3]))
         self.assertIn("local", str(self.ui.confirm.call_args))
-        self.assertEqual(cfg.read_bytes(), original + b"[profile qa]\nregion = eu-west-1\n")
+        self.assertEqual(cfg.read_bytes(), original)
 
     def test_aws_relink_last_named_profile_requires_consent_and_no_other_access(self):
         cfg, default, named = self.aws_pair()
         portal = default[default.index("[sso-session org]"):]
         cfg.write_text(portal + named)
         self.assertTrue(setup.disconnect_aws(self.ui, None, ROOT, profile="qa"))
-        retained = cfg.read_bytes()
+        self.assertEqual(cfg.read_text(), portal)
+        # A section left by an older version can still be reclaimed explicitly.
+        retained = portal.encode() + b"[profile qa]\nregion = eu-west-1\n"
+        cfg.write_bytes(retained)
         self.ui.menu.side_effect = ["back"]
         with patch.object(setup, "native_detect", return_value="Instalado"):
             tui.Administration(selector, setup, ui=self.ui).native("AWS CLI v2")
@@ -719,6 +722,45 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
                     "Arn": "arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_Build_abcd/fixture"}
         self.assertTrue(setup.configure_aws(self.ui, wizard, profile="qa", run=lambda _: (0, json.dumps(identity))))
         self.assertEqual(cfg.read_text(), portal + named)
+
+    def test_aws_disconnect_removes_both_sections_and_keeps_other_profiles(self):
+        cfg, default, named = self.aws_pair()
+        stored = cfg.with_name("credentials")
+        stored.touch(mode=0o600)
+        neighbor = b"[qa-other]\r\nregion = eu-west-2\r\n"
+        stored.write_bytes(b"[qa]\r\noutput = json\r\n" + neighbor)
+        cfg.write_text(named + default)
+        self.ui.confirm.return_value = False
+        self.assertFalse(setup.disconnect_aws(self.ui, None, ROOT, profile="qa"))
+        self.assertIn("[qa]", stored.read_text())
+        self.assertEqual(cfg.read_text(), named + default)
+        self.ui.confirm.return_value = True
+        self.assertTrue(setup.disconnect_aws(self.ui, None, ROOT, profile="qa"))
+        self.assertEqual(stored.read_bytes(), neighbor)
+        self.assertEqual(cfg.read_text(), default)
+        self.assertIn("default", setup.aws_profiles(setup.aws_files(cfg.parent))[1])
+
+    def test_aws_disconnect_default_keys_last_and_restore_settings_on_failure(self):
+        cfg, _, named = self.aws_pair()
+        cfg.write_text("[default]\nregion = us-east-1\n" + named)
+        stored = cfg.with_name("credentials")
+        stored.touch(mode=0o600)
+        keys = "[default]\naws_access_key_id = fixture\naws_secret_access_key = fixture\n"
+        stored.write_text(keys)
+        before = setup.aws_files(cfg.parent)
+        publish = setup.aws_publish
+
+        def fail_keys(path, *args):
+            if path == stored:
+                return False
+            return publish(path, *args)
+
+        with patch.object(setup, "aws_publish", side_effect=fail_keys):
+            self.assertFalse(setup.disconnect_aws(self.ui, None, ROOT))
+        self.assertEqual(setup.aws_files(cfg.parent), before)
+        self.assertTrue(setup.disconnect_aws(self.ui, None, ROOT))
+        self.assertEqual(cfg.read_text(), named)
+        self.assertEqual(stored.read_bytes(), b"")
 
     def test_aws_named_collisions_cancellation_dependencies_and_races(self):
         cfg, default, named = self.aws_pair()
