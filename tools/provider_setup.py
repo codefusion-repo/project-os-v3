@@ -50,9 +50,13 @@ def native_environment(args):
     tool = Path(args[0]).name
     if tool == "vercel":
         env = installer_environment(Path.home())
-        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME"):
-            if key in os.environ:
-                env[key] = os.environ[key]
+        if "--global-config" in args:
+            directory = args[args.index("--global-config") + 1]
+            env.update(VERCEL_AUTH_CONFIG_DIR=directory, VERCEL_TOKEN_STORAGE="file")
+        else:
+            for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+                if key in os.environ:
+                    env[key] = os.environ[key]
         if args[1:2] == ["api"]:
             # Missing credentials must not start the CLI's agent login flow.
             env["CI"] = "1"
@@ -386,7 +390,7 @@ PROVIDER_GUIDANCE = {
         "Cada cuenta usa una sesión de Supabase CLI. Agregar conserva la predeterminada.",
         "Verifica el acceso aquí y especifica cuenta, organización y referencia en cada Job."),
     "Vercel": (
-        "Cambiar de equipo reutiliza la sesión. La selección termina al volver.",
+        "Agregar cuenta aísla otra identidad. Para cambiar de equipo usa Verificar destino.",
         "Cada Job debe verificar los tres IDs desde su propio directorio. Elegir no publica."),
     "Cloudflare": (
         "Introduce un API token de mínimo alcance en el campo oculto. Usa la cuenta y el Worker explícitos.",
@@ -3667,21 +3671,99 @@ def firebase_config(path, *, optional=False):
     return data
 
 
-VERCEL_VERIFY = "vercel --user USER_ID --team TEAM_ID --project PROJECT_ID --verify"
+VERCEL_VERIFY = "vercel [--account PERFIL] --user USER_ID --team TEAM_ID --project PROJECT_ID --verify"
 VERCEL_USER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 VERCEL_TEAM = re.compile(r"team_[A-Za-z0-9]{1,43}")
 VERCEL_PROJECT = re.compile(r"prj_[A-Za-z0-9]{1,128}")
 VERCEL_SESSION_ERROR = "Identidad sin confirmar. Revisa la conexión y si la sesión venció."
 
 
-def vercel_read(endpoint, *, team=None, paginate=False):
+@contextmanager
+def session_change(root):
+    # Serialize the final session checks and changes across TUIs. Jobs never take this lock.
+    fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def vercel_root(*, create=False):
+    root = Path.home() / ".config/project-os/vercel"
+    if (not root.is_absolute() or root.resolve() != root
+            or any(os.path.lexists(p / ".git") for p in (root, *root.parents))):
+        raise PermissionError
+    if create or os.path.lexists(root):
+        if not owned_directory(root, create=create, private=True):
+            raise PermissionError
+    return root
+
+
+def vercel_name(name):
+    return bool(re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", name) and name != "default")
+
+
+def vercel_stamp(directory):
+    # Inspect metadata only. Reject links anywhere the CLI might read or write.
+    if not owned_directory(directory, private=True) or not owned_directory(directory.parent, private=True):
+        raise PermissionError
+    credentials = {}
+    for path in directory.iterdir():
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+                or info.st_mode & 0o022):
+            raise PermissionError
+        if path.name in ("auth.json", "credentials.json"):
+            if info.st_mode & 0o077:
+                raise PermissionError
+            credentials[path.name] = (info.st_ino, info.st_ctime_ns)
+    if not credentials:
+        raise ValueError
+    return directory.stat().st_ino, credentials
+
+
+def vercel_profile(name):
+    if not vercel_name(name):
+        raise ValueError
+    folder = vercel_root() / name
+    if not owned_directory(folder, private=True):
+        raise PermissionError
+    directory, = folder.iterdir()
+    if not VERCEL_USER.fullmatch(directory.name):
+        raise ValueError
+    return directory, vercel_stamp(directory)
+
+
+def vercel_accounts(info):
+    accounts = {"default": None}
+    root = vercel_root()
+    if root.exists():
+        for folder in sorted(root.iterdir()):
+            if vercel_name(folder.name):
+                try:
+                    accounts[folder.name] = vercel_profile(folder.name)
+                except (OSError, ValueError):
+                    info.append(f"Perfil {folder.name} inseguro o incompleto. Revisa su directorio privado.")
+    return accounts
+
+
+def vercel_unchanged(session):
+    return session is None or vercel_stamp(session[0]) == session[1]
+
+
+def vercel_read(endpoint, session=None, *, team=None, paginate=False):
     args = ["vercel", "api", endpoint, "--raw", "--non-interactive"]
     if team:
         args.extend(["--scope", team])
     if paginate:
         args.append("--paginate")
+    if session is not None:
+        if not vercel_unchanged(session):
+            raise ValueError
+        args.extend(["--global-config", str(session[0])])
     code, output = probe(args, cwd="/", timeout=30)
-    if code:
+    if code or not vercel_unchanged(session):
         raise ValueError
     data = strict_json(output)
     if paginate:
@@ -3693,11 +3775,98 @@ def vercel_read(endpoint, *, team=None, paginate=False):
     return data
 
 
-def vercel_user():
-    user = vercel_read("/v2/user")["user"]["id"]
-    if not VERCEL_USER.fullmatch(user):
+def vercel_user(session=None, *, login=False):
+    user = vercel_read("/v2/user", session)["user"]["id"]
+    if not VERCEL_USER.fullmatch(user) or (session and not login and session[0].name != user):
         raise ValueError
     return user
+
+
+def vercel_publish(root, name, session, stage):
+    folder = root / name
+    previous = root / (".previous-" + name)
+    if os.path.lexists(previous):
+        raise ValueError
+    if session:
+        if vercel_profile(name) != session:
+            raise ValueError
+        # Only retire directories containing known native files.
+        for entry in session[0].iterdir():
+            if entry.name not in ("auth.json", "credentials.json", "config.json", "telemetry-device.json",
+                                  "telemetry-session.json", "telemetry-version-context.json"):
+                raise ValueError
+        folder.rename(previous)
+    elif os.path.lexists(folder):
+        raise ValueError
+    if stage:
+        try:
+            stage.rename(folder)
+        except BaseException:
+            if session:
+                previous.rename(folder)
+            raise
+    if session:
+        shutil.rmtree(previous)
+
+
+def vercel_change(ui, accounts, action, name, available):
+    if name == "default":
+        if action == "repair" and ui.confirm("Conectar o reconectar Vercel", [
+                "El login puede sustituir la sesión predeterminada para todos sus equipos.",
+                "Espera a que terminen los Jobs. Para cambiar de equipo vuelve a Verificar destino."]) and available():
+            if execute(["vercel", "login"], cwd="/"):
+                ui.show("Vercel", ["Login interrumpido o fallido. Comprueba la identidad antes de reintentar."])
+            else:
+                native_verify("Vercel", NATIVE["Vercel"], ui, root="/")
+        return
+    if action == "add":
+        name = ui.entry("Perfil nuevo · minúsculas, números, guion o guion bajo")
+        if not name:
+            return
+        if not vercel_name(name) or name in accounts or os.path.lexists(vercel_root() / name):
+            ui.show("Vercel", ["Nombre inválido o ya usado. Empieza por letra o número, máximo 48 caracteres."])
+            return
+    elif action not in ("repair", "disconnect") or not accounts.get(name):
+        return
+    session = accounts.get(name)
+    if action == "disconnect":
+        if ui.confirm(f"Desconectar perfil · {name}", [
+                "Se eliminará solo este perfil local, sin revocar el acceso remoto.",
+                "Espera a que terminen los Jobs."]) and available():
+            root = vercel_root()
+            with session_change(root):
+                vercel_publish(root, name, session, None)
+            ui.show("Vercel", ["Perfil local desconectado."])
+        return
+    if not ui.confirm(f"Conectar perfil · {name}", [
+            "Autoriza la identidad en Vercel CLI. Se conservará la sesión predeterminada.",
+            "Espera a que terminen los Jobs."]) or not available():
+        return
+    root = vercel_root(create=True)
+    with tempfile.TemporaryDirectory(prefix=".login-", dir=root) as temp:
+        stage = Path(temp)
+        candidate = stage / "new"
+        candidate.mkdir(mode=0o700)
+        if execute(["vercel", "login", "--global-config", str(candidate)], cwd="/"):
+            ui.show("Vercel", ["Login interrumpido o fallido. Se conservan los perfiles."])
+            return
+        try:
+            stamp = vercel_stamp(candidate)
+            user = vercel_user((candidate, stamp), login=True)
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            ui.show("Vercel", [VERCEL_SESSION_ERROR, "Se conservan los perfiles."])
+            return
+        if session and session[0].name != user:
+            ui.show("Vercel", ["El usuario no coincide. Se conserva la sesión anterior."])
+            return
+        candidate.rename(stage / user)
+        if not available():
+            return
+        with session_change(root):
+            if vercel_stamp(stage / user) != stamp:
+                raise ValueError
+            vercel_publish(root, name, session, stage)
+    ui.show("Vercel", ["Usuario verificado · " + user])
 
 
 def vercel_links(cwd, team, project):
@@ -3718,25 +3887,25 @@ def vercel_links(cwd, team, project):
             link = strict_json(content)
             if (link["orgId"], link["projectId"]) != (team, project):
                 raise ValueError
-            links.append(root)
+            links.append((root, content))
     return links
 
 
-def vercel_verify(user, team, project):
+def vercel_verify(user, team, project, session=None):
     local_error = "Vínculo local incompatible, ilegible o modificado. Revisa .vercel y .now."
     try:
         error = local_error
         cwd = Path.cwd()
         links = vercel_links(cwd, team, project)
         error = VERCEL_SESSION_ERROR
-        if vercel_user() != user:
+        if vercel_user(session) != user:
             return "La sesión pertenece a otro usuario."
         error = "No se pudo confirmar el proyecto y su equipo. Revisa los IDs y el acceso."
-        result = vercel_read("/v9/projects/" + project, team=team)
+        result = vercel_read("/v9/projects/" + project, session, team=team)
         if result["id"] != project or result["accountId"] != team:
             return error
         error = VERCEL_SESSION_ERROR
-        if vercel_user() != user:
+        if vercel_user(session) != user:
             return "La identidad cambió durante la consulta."
         error = local_error
         if vercel_links(cwd, team, project) != links:
@@ -3747,12 +3916,20 @@ def vercel_verify(user, team, project):
 
 
 def vercel_command(args):
-    if (len(args) != 7 or args[::2] != ["--user", "--team", "--project", "--verify"]
+    account = "default"
+    if args[:1] == ["--account"] and len(args) >= 2:
+        account, args = args[1], args[2:]
+    if ((account != "default" and not vercel_name(account))
+            or len(args) != 7 or args[::2] != ["--user", "--team", "--project", "--verify"]
             or not VERCEL_USER.fullmatch(args[1]) or not VERCEL_TEAM.fullmatch(args[3])
             or not VERCEL_PROJECT.fullmatch(args[5])):
         print("Uso: luchtar " + VERCEL_VERIFY, file=sys.stderr)
         return 2
-    error = vercel_verify(args[1], args[3], args[5])
+    try:
+        session = None if account == "default" else vercel_profile(account)
+        error = vercel_verify(args[1], args[3], args[5], session)
+    except (OSError, ValueError, RuntimeError):
+        error = "Perfil ausente o inseguro. Revisa Integraciones."
     if error:
         print("Vercel: " + error, file=sys.stderr)
         return 1
@@ -3777,22 +3954,22 @@ def vercel_pick(ui, title, rows, pattern, label, *, team=None):
     return selected if selected in options else None
 
 
-def vercel_target(ui):
+def vercel_target(ui, session=None):
     try:
         error = VERCEL_SESSION_ERROR
-        user = vercel_user()
+        user = vercel_user(session)
         error = "Equipos sin confirmar. Revisa la sesión y el acceso."
-        team = vercel_pick(ui, "Equipo · " + user, vercel_read("/v2/teams", paginate=True),
+        team = vercel_pick(ui, "Equipo · " + user, vercel_read("/v2/teams", session, paginate=True),
                            VERCEL_TEAM, "slug")
         if not team:
             return
         error = "Proyectos sin confirmar. Revisa el equipo y el acceso."
-        projects = vercel_read("/v10/projects", team=team, paginate=True)
+        projects = vercel_read("/v10/projects", session, team=team, paginate=True)
         project = vercel_pick(ui, "Proyecto · " + team, projects, VERCEL_PROJECT, "name", team=team)
         if not project:
             return
-        error = vercel_verify(user, team, project)
-    except (ValueError, KeyError, TypeError, RecursionError):
+        error = vercel_verify(user, team, project, session)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         ui.show("Vercel", [error])
         return
     if error:
@@ -3891,17 +4068,6 @@ def supabase_supported():
     return bool(version and (3, 7, 0) <= tuple(map(int, version.split("."))) < (4,))
 
 
-@contextmanager
-def supabase_change(root):
-    # Serialize the final session checks and changes across TUIs. Jobs never take this lock.
-    fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
-    finally:
-        os.close(fd)
-
-
 def supabase_selected_identity(ui, session, email, expected=None):
     # A secondary directory names the intended account, not the owner of its current token.
     try:
@@ -3945,7 +4111,7 @@ def supabase_action(ui, accounts, action, email=None):
     root = Path.home() / ".supabase"
     if action == "disconnect":
         home, _ = session
-        with supabase_change(root):
+        with session_change(root):
             if not supabase_selected_identity(ui, session, email, selected):
                 return
             code, _ = probe(["supabase", "logout", "--profile", "supabase", "--yes"],
@@ -3968,7 +4134,7 @@ def supabase_action(ui, accounts, action, email=None):
         if (selected and candidate_identity != selected) or (not selected and actual in accounts):
             ui.show("Supabase", ["Cuenta distinta o ya conectada. No se sustituyó ninguna sesión."])
             return
-        with supabase_change(root):
+        with session_change(root):
             if supabase_accounts() != accounts:
                 ui.show("Supabase", ["Las sesiones cambiaron. Vuelve a elegir."])
                 return
@@ -4241,8 +4407,8 @@ def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=
                   interactive=False, diagnose=None, profile="DEFAULT", account=None):
     if name == "Vercel":
         try:
-            user = vercel_user()
-        except (ValueError, KeyError, TypeError, RecursionError):
+            user = vercel_user(account)
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
             ui.show(name, [VERCEL_SESSION_ERROR])
             return False
         ui.show(name, ["Usuario verificado · " + user, "Verifica el destino antes de operar."])
@@ -4763,14 +4929,6 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
         # Installation returns to the account menu. Never run an implicit login.
         return True
     if name == "Vercel":
-        if edit:
-            if not ui.confirm("Conectar o reconectar Vercel", [
-                    "No hay aislamiento entre identidades. El login puede sustituir la sesión de todos los equipos.",
-                    "Espera a que terminen los Jobs. Para cambiar de equipo vuelve a Verificar destino."]):
-                return False
-            if (native_launch or execute)(["vercel", "login"], cwd="/"):
-                ui.show(name, ["Login interrumpido o fallido. Comprueba la identidad antes de reintentar."])
-                return False
         return native_verify(name, provider, ui, root=root)
     if name == "Cloudflare":
         return configure_cloudflare(ui, reconnect=edit)

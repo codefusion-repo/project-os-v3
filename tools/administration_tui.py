@@ -851,6 +851,24 @@ class Administration:
                 account = next(iter(accounts))
             self.providers.sentry_session(self.ui, accounts, account, disconnect=choice == "disconnect")
 
+    def vercel_available(self):
+        status = self.status()
+        if (status.get("active_jobs") or status.get("unconfirmed_process_trees") or status.get("mutation_reason")
+                or status.get("jobs_unverified") or status.get("unavailable")
+                or (os.path.lexists(self.instance) and status.get("prepared") is not False
+                    and (status.get("active_jobs") != 0 or status.get("unconfirmed_process_trees") != 0))):
+            self.ui.show("Vercel", ["Hay Jobs activos o sin verificar. Revisa Job Monitor antes de cambiar sesiones."])
+            return False
+        return True
+
+    @staticmethod
+    def vercel_actions(account):
+        actions = [("target", "Verificar destino — Elegir equipo y proyecto"),
+                   ("verify", "Verificar identidad"), ("repair", "Conectar o reconectar identidad")]
+        if account != "default":
+            actions.append(("disconnect", "Desconectar perfil local"))
+        return actions
+
     def native(self, name):
         if name == "Sentry":
             return self.sentry()
@@ -862,18 +880,15 @@ class Administration:
         gcloud = name == "Google Cloud CLI"
         firebase = name == "Firebase"
         supabase = name == "Supabase"
+        vercel = name == "Vercel"
         oci_saved = False
         last_verification = None
         while True:
             installed = self.providers.native_detect(provider)
             options = [("configure", "Configurar — Preparar herramienta y reutilizar sesión"),
                        ("repair", "Reconectar — Volver a autenticar la cuenta")]
-            if name == "Vercel":
+            if vercel:
                 options = [("configure", "Preparar herramienta y comprobar sesión")]
-                if installed == "Instalado":
-                    options = [("target", "Verificar destino — Elegir equipo y proyecto"),
-                               ("verify", "Verificar identidad"),
-                               ("repair", "Conectar o reconectar identidad")]
             elif name == "AWS CLI v2":
                 options = [("configure", "Conectar con SSO")]
             elif oci or gcloud or firebase or supabase:
@@ -907,6 +922,16 @@ class Administration:
                 elif firebase:
                     accounts = self.providers.firebase_accounts(self.providers.probe)
                     options = self.firebase_options(accounts, info)
+                elif vercel:
+                    try:
+                        accounts = self.providers.vercel_accounts(info)
+                    except (OSError, ValueError, RuntimeError):
+                        info.append("Perfiles de Vercel inseguros o incompletos. Revisa los directorios privados.")
+                        options = []
+                    else:
+                        labels = {key: f"{key} · {session[0].name}" if session else "Predeterminada"
+                                  for key, session in accounts.items()}
+                        options = self.account_options(labels, info, self.vercel_actions("default"))
                 elif supabase:
                     try:
                         accounts = self.providers.supabase_accounts()
@@ -939,18 +964,22 @@ class Administration:
                     self.versions(native_name, provider)
                 continue
             selected = {}
-            if (firebase or supabase) and installed == "Instalado":
+            if (firebase or supabase or vercel) and installed == "Instalado":
                 account = None
                 if choice.startswith("account:"):
                     account = choice.split(":", 1)[1]
-                    choice = self.ui.menu(name + " · " + (account or "Predeterminada"),
-                                          self.connection_actions() + [("back", "Volver")])
+                    if account not in accounts:
+                        continue
+                    actions = self.vercel_actions(account) if vercel else self.connection_actions()
+                    choice = self.ui.menu(name + " · " + (account or "Predeterminada"), actions + [("back", "Volver")])
                     if choice in (None, "back"):
                         continue
                 elif choice != "add":
                     if not accounts or len(accounts) != 1:
                         continue
                     account = next(iter(accounts))
+                if vercel:
+                    selected["account"] = accounts.get(account)
                 if firebase:
                     if choice == "add":
                         choice = "configure"
@@ -958,8 +987,11 @@ class Administration:
                         selected["account"] = account
             try:
                 with self.native_cwd(name) as cwd:
-                    if name == "Vercel" and choice == "target":
-                        self.providers.vercel_target(self.ui)
+                    if vercel and choice == "target":
+                        self.providers.vercel_target(self.ui, selected["account"])
+                    elif vercel and choice in ("add", "repair", "disconnect"):
+                        if self.vercel_available():
+                            self.providers.vercel_change(self.ui, accounts, choice, account, self.vercel_available)
                     elif supabase and installed == "Instalado":
                         self.providers.supabase_action(self.ui, accounts, choice, account)
                     elif name == "AWS CLI v2" and installed == "Instalado" and choice != "configure":
@@ -969,12 +1001,6 @@ class Administration:
                     elif gcloud and installed == "Instalado":
                         self.gcloud_action(choice, accounts, cwd)
                     elif choice in ("configure", "repair"):
-                        if name == "Vercel" and choice == "repair":
-                            status = self.status()
-                            if (status.get("active_jobs") or status.get("unconfirmed_process_trees")
-                                    or status.get("jobs_unverified") or status.get("unavailable")):
-                                self.ui.show(name, ["Hay Jobs activos o sin verificar. Revisa Job Monitor antes del login."])
-                                continue
                         configured = self.providers.native_setup(native_name, provider, self.ui, root=cwd,
                                                                  edit=choice == "repair", **selected)
                         if configured and github:

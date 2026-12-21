@@ -19,8 +19,16 @@ Para Cloudflare guarda un API token mínimo en el campo oculto, con ID para toke
 
 Desde el directorio de la fuente autorizada, pasa los IDs nativos obtenidos en [Integraciones → Vercel](../docs/PRODUCT.md#vercel-cli). El usuario corresponde a la persona autenticada. El equipo (`team_…`) es el propietario del proyecto (`prj_…`). Aunque dos proyectos tengan el mismo nombre, cada uno tiene su propio ID.
 
+Para la sesión predeterminada omite `--account` o usa `--account default`.
+
 ```sh
 luchtar vercel --user "$USUARIO_ID" --team "$EQUIPO_ID" --project "$PROYECTO_ID" --verify || exit $?
+```
+
+Para un perfil adicional, cada Job indica su alias y el usuario esperado. Si el perfil falta, cambió o es inseguro, detente. Nunca reintentes sin el alias. Dos Jobs pueden verificar perfiles distintos en paralelo.
+
+```sh
+luchtar vercel --account "$PERFIL" --user "$USUARIO_ID" --team "$EQUIPO_ID" --project "$PROYECTO_ID" --verify || exit $?
 ```
 
 Con [`vercel api`](https://vercel.com/docs/cli/api) de CLI 69.4.0, Luchtar consulta el [usuario](https://vercel.com/docs/rest-api/user/get-the-user) antes y después de leer el [proyecto](https://vercel.com/docs/rest-api/projects/find-a-project-by-id-or-name) por ID con `--scope` del equipo. Compara `user.id`, `id` y `accountId`. Las consultas se ejecutan fuera de la fuente sin heredar tokens, destino ni URL de API del entorno. La TUI también consulta los equipos y proyectos visibles con paginación.
@@ -29,7 +37,15 @@ Se admite una carpeta sin vincular. Si existe `.vercel/project.json` en el direc
 
 `VERCEL_PROJECT_VERIFIED` y exit 0 confirman la lectura en ese momento. Exit 2 indica argumentos inválidos y exit 1 una comprobación fallida. Detente ante cualquier error. La TUI comprueba su directorio de inicio. Repite la verificación en cada Job y si cambia la fuente, la sesión o el destino.
 
-La comprobación no concede escritura ni despliega. Para una preview autorizada por separado, confirma permisos, plan y automatizaciones. Usa la misma sesión sin overrides de autenticación o API. En esa única invocación de `vercel deploy` fija [`--scope "$EQUIPO_ID"`, `VERCEL_ORG_ID="$EQUIPO_ID"` y `VERCEL_PROJECT_ID="$PROYECTO_ID"`](https://vercel.com/docs/cli/global-options). Evita `--project` contradictorio, `vercel switch` y `vercel link`. Verifica el deployment y su destino antes de cualquier acción posterior.
+La selección dura una invocación. Para repetir la lectura con la CLI nativa en un perfil adicional, usa los mismos valores verificados y [`--global-config`](https://vercel.com/docs/cli/global-options). Este ejemplo comprueba la identidad fuera de la fuente. Mantén privada la respuesta.
+
+```sh
+directorio="$HOME/.config/project-os/vercel/$PERFIL/$USUARIO_ID"
+(cd / && env -i HOME="$HOME" PATH="$PATH" CI=1 VERCEL_TOKEN_STORAGE=file VERCEL_AUTH_CONFIG_DIR="$directorio" \
+  vercel api /v2/user --raw --non-interactive --global-config "$directorio") || exit $?
+```
+
+Para la predeterminada conserva el contexto XDG original y omite las dos variables de perfil y `--global-config`. La comprobación no concede escritura ni despliega. Para una preview autorizada por separado, confirma permisos, plan y automatizaciones. Mantén el mismo contexto de cuenta, incluido el directorio y ambas variables si usas un perfil adicional. Excluye tokens y URL de API heredados. En esa única invocación de `vercel deploy` fija [`--scope "$EQUIPO_ID"`, `VERCEL_ORG_ID="$EQUIPO_ID"` y `VERCEL_PROJECT_ID="$PROYECTO_ID"`](https://vercel.com/docs/cli/global-options). Evita `--project` contradictorio, `vercel switch` y `vercel link`. Verifica el deployment y su destino antes de cualquier acción posterior.
 
 ## Firebase por cuenta y proyecto
 
