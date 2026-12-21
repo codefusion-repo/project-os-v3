@@ -4968,11 +4968,30 @@ def github_root(*, create=False):
 def github_stamp(directory):
     if not prepare_native_gh(None, verify_only=True, directory=directory):
         raise PermissionError
-    # gh can migrate hosts.yml on first read if its matching config.yml was discarded.
     files = (directory / "hosts.yml", directory / "config.yml")
     if directory != native_gh_directory() and set(directory.iterdir()) != set(files):
         raise PermissionError
-    return tuple((s.st_dev, s.st_ino, s.st_ctime_ns) for s in map(Path.lstat, files))
+    return {path.name: github_file_stamp(path.lstat()) for path in files}
+
+
+def github_file_stamp(info):
+    return info.st_dev, info.st_ino, info.st_ctime_ns
+
+
+def github_snapshot(directory, home):
+    # Even a failed API read can migrate both YAML files. Only expose disposable copies to gh.
+    stamp = github_stamp(directory)
+    for name, expected in stamp.items():
+        fd = os.open(directory / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            if github_file_stamp(os.fstat(fd)) != expected:
+                raise PermissionError
+            fd_out = os.open(home / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd_out, "wb") as target:
+                shutil.copyfileobj(source, target)
+    if github_stamp(directory) != stamp:
+        raise PermissionError
+    return stamp
 
 
 def github_accounts():
@@ -5027,8 +5046,11 @@ def github_target(checkout, repo):
                   read("remote", "get-url", "--push", "--all", "origin")):
         if value not in (url, url + ".git"):
             raise ValueError
-    name, email = (read("config", "--get", "user." + field) for field in ("name", "email"))
-    author = name + " <" + email + ">" if valid_git_name(name) and valid_git_email(email) else "sin confirmar"
+    ident = read("-c", "user.useConfigOnly=true", "var", "GIT_AUTHOR_IDENT")
+    match = re.fullmatch(r"(.+) <([^<>]+)> \d+ [+-]\d{4}", ident)
+    author = "sin confirmar"
+    if match and valid_git_name(match[1]) and valid_git_email(match[2]):
+        author = f"{match[1]} <{match[2]}>"
     if not author.isprintable() or re.search(r"://|gh[pousr]_|github_pat_", author, re.I):
         author = "sin confirmar"
     return target, author, git
@@ -5048,9 +5070,9 @@ def github_verify(checkout, account, repo=None):
             account, = accounts
         directory = accounts[account]
         with session_change(directory, shared=True), tempfile.TemporaryDirectory(dir="/tmp") as folder:
-            stamp = github_stamp(directory)
             home = Path(folder)
-            gh, env = github_environment(home, directory)
+            stamp = github_snapshot(directory, home)
+            gh, env = github_environment(home, home)
             login = github_login(gh, env, home)
             if account != GITHUB_DEFAULT and account != login:
                 raise ValueError

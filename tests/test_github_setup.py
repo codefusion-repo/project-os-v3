@@ -30,7 +30,7 @@ class GithubSetup(unittest.TestCase):
         self.repo = self.checkout("one")
         self.barrier = None
         self.calls = []
-        self.fail = ""
+        self.failure = ""
         self.probe = setup.probe
         self.enterContext(patch.object(setup, "probe", self.offline))
 
@@ -60,7 +60,7 @@ class GithubSetup(unittest.TestCase):
         if args[0] == self.git and "ls-remote" not in args:
             return self.probe(args, cwd=cwd, env=env)
         if args[-1] == "--help":
-            return 0, "--insecure-storage" if self.fail != "unsupported" else ""
+            return 0, "--insecure-storage" if self.failure != "unsupported" else ""
         login = (Path(env["GH_CONFIG_DIR"]) / "hosts.yml").read_text()
         self.assertEqual(env["GH_HOST"], "github.com")
         self.assertNotEqual(cwd, self.repo)
@@ -68,12 +68,12 @@ class GithubSetup(unittest.TestCase):
         if args[0] == self.git:
             self.assertIn("credential.helper=!/fixture/gh auth git-credential", args)
             self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
-            return int(self.fail == "git"), "sensitive"
+            return int(self.failure == "git"), "sensitive"
         if "user" in args:
             if self.barrier:
                 self.barrier.wait(timeout=5)
             return 0, login
-        return int(self.fail == "gh"), args[-3].removeprefix("repos/")
+        return int(self.failure == "gh"), args[-3].removeprefix("repos/")
 
     def test_simultaneous_accounts_and_independent_authors(self):
         root = setup.github_root(create=True)
@@ -107,7 +107,7 @@ class GithubSetup(unittest.TestCase):
         self.assertFalse(self.calls)
 
     def test_split_access_and_single_account_job(self):
-        for self.fail, layer in (("git", "Git HTTPS"), ("gh", "API gh"), ("", "")):
+        for self.failure, layer in (("git", "Git HTTPS"), ("gh", "API gh"), ("", "")):
             with patch.object(Path, "cwd", return_value=self.repo), redirect_stdout(io.StringIO()) as output:
                 result = setup.github_command(["--repo", "one/same", "--verify"])
             self.assertEqual(result, int(bool(layer)))
@@ -139,21 +139,21 @@ class GithubSetup(unittest.TestCase):
         def login(args, *, cwd, env):
             self.assertIn("--insecure-storage", args)
             self.assertEqual(env["HOME"], str(cwd))
-            self.session(Path(env["GH_CONFIG_DIR"]), "bob" if self.fail == "mismatch" else "alice")
+            self.session(Path(env["GH_CONFIG_DIR"]), "bob" if self.failure == "mismatch" else "alice")
             return 0
 
         with patch.object(setup, "execute", side_effect=login) as auth:
-            self.fail = "unsupported"
+            self.failure = "unsupported"
             setup.github_action(self.ui, "add", None)
             auth.assert_not_called()
-            self.fail = ""
+            self.failure = ""
             setup.github_action(self.ui, "add", None)
             directory = setup.github_accounts()["alice"]
             original = setup.github_stamp(directory)
-            self.fail = "mismatch"
+            self.failure = "mismatch"
             setup.github_action(self.ui, "repair", "alice")
             self.assertEqual(setup.github_stamp(directory), original)
-            self.fail = ""
+            self.failure = ""
             other = self.session(setup.github_root() / "bob", "bob")
             with setup.session_change(other.parent, shared=True):
                 setup.github_action(self.ui, "repair", "alice")
@@ -165,6 +165,60 @@ class GithubSetup(unittest.TestCase):
         self.assertEqual(other.read_text(), "bob")
         self.assertEqual(self.default.read_text(), "operator")
         self.assertEqual(list(setup.github_root().iterdir()), [other.parent])
+
+    def test_gh_migration_never_writes_back_on_success_or_failed_login(self):
+        config = self.default.with_name("config.yml")
+        original = {config: b"git_protocol: https\n", self.default: b"operator"}
+
+        def migrating_gh(args, *, cwd, env):
+            result = self.offline(args, cwd=cwd, env=env)
+            if "GH_CONFIG_DIR" in env:
+                directory = Path(env["GH_CONFIG_DIR"])
+                used.append(directory)
+                if "user" in args:
+                    for path, content in original.items():
+                        copy = directory / path.name
+                        self.assertEqual(copy.read_bytes(), content)
+                        self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+                        copy.write_bytes(content + b"\n")
+                    if fail:
+                        return 1, ""
+            return result
+
+        for fail in (False, True):
+            used = []
+            for path, content in original.items():
+                path.write_bytes(content)
+            with self.subTest(fail=fail), patch.object(setup, "probe", migrating_gh):
+                ok, lines = setup.github_verify(self.repo, "@default")
+                self.assertEqual({path: path.read_bytes() for path in original}, original)
+                self.assertEqual(ok, not fail, lines)
+                self.assertEqual(len(used), 1 if fail else 3)
+                self.assertEqual(len(set(used)), 1)
+                self.assertFalse(used[0].exists())
+
+    def test_author_overrides_are_resolved_by_git(self):
+        cases = (("Project Author", None), (None, "repo@example.invalid"),
+                 ("Project Author", "repo@example.invalid"))
+        for index, (name, email) in enumerate(cases):
+            with self.subTest(name=name, email=email):
+                owner = f"case{index}"
+                repo = self.checkout(owner)
+                if name:
+                    self.local(repo, "config", "author.name", name)
+                if email:
+                    self.local(repo, "config", "author.email", email)
+                ok, lines = setup.github_verify(repo, "@default")
+                self.assertTrue(ok, lines)
+                expected = (name or "Author " + owner) + " <" + (email or owner + "@example.invalid") + ">"
+                self.assertIn("Autor Git · " + expected, lines)
+
+    def test_sensitive_author_is_not_displayed(self):
+        self.local(self.repo, "config", "author.name", "https://sensitive@example.invalid")
+        ok, lines = setup.github_verify(self.repo, "@default")
+        self.assertTrue(ok, lines)
+        self.assertIn("Autor Git · sin confirmar", lines)
+        self.assertNotIn("sensitive", str(lines))
 
     def test_custom_native_directory_and_missing_author(self):
         custom = self.home / "private-gh"
