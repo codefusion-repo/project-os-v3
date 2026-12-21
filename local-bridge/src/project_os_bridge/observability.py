@@ -17,14 +17,16 @@ def browser_authority(verifier):
     import hashlib
     import json
     from .workos_auth import BROWSER_ACCESS, private_file
-    from .maintenance import read_json
+    from .maintenance import TUNNEL_CONTROLS, read_json
     if not verifier.enabled():
         raise PermissionError("BROWSER_NOT_AUTHORIZED")
     marker = private_file(verifier.state_dir / BROWSER_ACCESS)
+    controls = verifier.state_dir / TUNNEL_CONTROLS
+    changed = private_file(controls).st_ctime_ns if os.path.lexists(controls) else None
     runtime = read_json(verifier.state_dir.parent / "service/runtime.json", 4096)
     instance = hashlib.sha256(json.dumps(
         [verifier.issuer, verifier.resource, verifier.subject, verifier.client_id,
-         runtime["tunnel"], runtime["tunnel_id"]], sort_keys=True,
+         runtime["tunnel"], runtime["tunnel_id"], changed], sort_keys=True,
         separators=(",", ":")).encode()).hexdigest()
     return [marker.st_dev, marker.st_ino, marker.st_ctime_ns, instance]
 

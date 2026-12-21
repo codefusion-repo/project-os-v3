@@ -38,6 +38,9 @@ class AuthTests(unittest.TestCase):
         self.root=Path(temp.name).resolve()
         self.flag=self.root/"allow-browser"
         self.flag.touch(mode=0o600)
+        from project_os_bridge.maintenance import save, TUNNEL_CONTROLS
+        save(self.root / TUNNEL_CONTROLS, {url: {"name": "", "enabled": True, "browser": True}
+                                          for url in (RESOURCE, RESOURCE + "_other")})
         self.jwks=JWKS(ISSUER)
         self.document={"keys":[self.jwk(self.key,"one")]}
         self.fetch=patch.object(self.jwks,"fetch",side_effect=lambda: self.document).start()
@@ -630,13 +633,32 @@ class AuthTests(unittest.TestCase):
                     "Accept": "application/json, text/event-stream",
                     "MCP-Protocol-Version": "2025-11-25",
                     "Authorization": "Bearer " + self.token({"aud": resource})}).status_code
-            for disabled in (RESOURCE, other):
-                save(self.root / CONTROLS, {disabled: {"enabled": False, "name": ""}})
+            for disabled, field in ((RESOURCE, "enabled"), (other, "browser"), (RESOURCE, "browser")):
+                rows = {url: {"enabled": True, "browser": True, "name": ""} for url in (RESOURCE, other)}
+                rows[disabled][field] = False
+                save(self.root / CONTROLS, rows)
                 self.assertEqual(call(8765, RESOURCE), 403 if disabled == RESOURCE else 200)
                 self.assertEqual(call(19443, other), 403 if disabled == other else 200)
+            del rows[RESOURCE]
+            save(self.root / CONTROLS, rows)
+            self.assertEqual(call(8765, RESOURCE), 403)
+            self.assertEqual(call(19443, other), 200)
             save(self.root / CONTROLS, {"invalid": True})
             self.assertEqual(call(8765, RESOURCE), 403)
             self.assertEqual(call(19443, other), 403)
+
+    def test_removed_primary_is_only_a_readiness_probe_even_with_stale_grant(self):
+        other = RESOURCE + "_other"
+        app = build_http_app(self.verifier, Jobs(self.root), listeners={19443: other}, probe_only=True)
+        with TestClient(app, base_url="https://127.0.0.1:8765") as client:
+            self.assertEqual(client.get("/.well-known/oauth-protected-resource/mcp").status_code, 200)
+            self.assertEqual(client.post("/mcp").status_code, 401)
+            for port, resource, expected in ((8765, RESOURCE, 403), (19443, other, 200)):
+                response = client.post(f"https://127.0.0.1:{port}/mcp", headers={
+                    "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-11-25",
+                    "Authorization": "Bearer " + self.token({"aud": resource})},
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+                self.assertEqual(response.status_code, expected)
 
     def test_concurrent_listeners_share_jobs_but_not_token_audiences(self):
         jobs = Jobs(self.root)

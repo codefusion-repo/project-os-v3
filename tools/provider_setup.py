@@ -372,7 +372,7 @@ PROVIDER_GUIDANCE = {
         "Prepara AuthKit y el usuario dedicado en WorkOS Connect; habilita CIMD.",
         "Resource Indicator: URL MCP pública exacta del conector. Clave runtime del túnel: Read + Use.",
         "Configura OAuth/CIMD en ChatGPT con el dominio AuthKit sin barra final.",
-        "Introduce los valores privados solo en la TUI local. Iniciar reutiliza la instancia.",
+        "Introduce los valores privados solo en la TUI local. Concede acceso Browser por túnel.",
         "Comprueba health autenticado desde Browser. Guía: README.md, Conectar con ChatGPT."),
     "Infisical": (
         "Usuario: navegador/SSO o CLI. Machine Identity: habilita Universal Auth en Infisical.",
@@ -5228,7 +5228,7 @@ def bridge_local(root, instance, *args, run=probe, python=None, page=None):
             return 1, {}
         command = local_source_command(root, revision, "project_os_bridge.admin", python or sys.executable)
     options = {}
-    timeout = 60 if python and args[0] not in ("reconnect", "recover-reconnect", "control-tunnel") else 10 if status else None
+    timeout = 60 if python and args[0] not in ("reconnect", "recover-reconnect", "pause", "control-tunnel") else 10 if status else None
     if page is not None:
         # Project paths are private. Do not put the registry on the command line.
         options["input_text"] = json.dumps(page)
