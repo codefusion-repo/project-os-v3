@@ -85,7 +85,11 @@ class Vercel(unittest.TestCase):
     def login(self, args, **kwargs):
         self.assertEqual(args[:3], ["vercel", "login", "--global-config"])
         self.assertEqual(kwargs, {"cwd": "/"})
-        self.assertEqual(setup.native_environment(args)["VERCEL_AUTH_CONFIG_DIR"], args[3])
+        env = setup.native_environment(args)
+        self.assertEqual(env["VERCEL_AUTH_CONFIG_DIR"], args[3])
+        self.assertEqual(env["VERCEL_TOKEN_STORAGE"], "file")
+        self.assertFalse({"VERCEL_TOKEN", "VERCEL_API_URL", "NOW_TOKEN", "NODE_OPTIONS",
+                          "XDG_DATA_HOME", "XDG_CONFIG_HOME", "VERCEL_ORG_ID", "VERCEL_PROJECT_ID"} & env.keys())
         directory = Path(args[3])
         self.assertTrue(setup.owned_directory(directory, private=True))
         (directory / "credentials.json").touch(mode=0o600)
@@ -102,36 +106,27 @@ class Vercel(unittest.TestCase):
         self.assertNotIn("disconnect", dict(ui.menu.call_args_list[0].args[1]))
         return ui
 
-    def test_tui_release_one_target_then_verify_its_namesake(self):
-        ui = self.menu("target", "team_B", "back", "target", "team_A", "back", "back")
-        for call, key in zip((ui.menu.call_args_list[2], ui.menu.call_args_list[5]), "BA"):
-            self.assertEqual(call.kwargs["descriptions"][:3],
-                             ["Usuario · user123", "Equipo · team_" + key, "Proyecto · prj_" + key])
-        self.assertFalse(self.link.parent.exists())
-        self.assertFalse(ui.confirmations)
-        self.assertEqual(os.environ["VERCEL_ORG_ID"], "team_B")
+    def test_job_discovers_projects_for_explicit_profile(self):
+        directory = self.profile()
+        session = setup.vercel_accounts([])["work"]
+        teams = setup.vercel_read("/v2/teams", session, paginate=True)
+        self.assertEqual(teams, self.teams)
+        for team in teams:
+            projects = setup.vercel_read("/v10/projects", session, team=team["id"], paginate=True)
+            self.assertEqual(projects, [row for row in self.projects if row["accountId"] == team["id"]])
+        for call in self.run.call_args_list:
+            self.assertEqual(call.args[0][-2:], ["--global-config", str(directory)])
 
-    def test_single_team_and_project_skip_selectors_and_cancel_multiple(self):
-        self.menu("target", None, "back")
-        self.assertEqual(self.run.call_count, 2)
-        self.teams.pop()
-        self.projects[1]["accountId"] = "team_A"
-        self.menu("target", None, "back")
-        self.assertEqual(self.run.call_count, 5)
-        self.projects.pop()
-        ui = self.menu("target", "back", "back")
-        self.assertIn("Proyecto · prj_A", ui.menu.call_args_list[1].kwargs["descriptions"])
-
-    def test_tui_ambiguous_empty_expired_or_local_conflict(self):
-        first, second = self.teams
-        for self.teams in ([], [first, first], [{"id": "--help"}]):
-            self.assertTrue(self.menu("target", "back").shown)
-        self.teams = [second]
+    def test_tui_only_verifies_identity_even_with_a_conflicting_link(self):
         self.link.parent.mkdir()
-        self.link.write_text('{"orgId":"team_A","projectId":"prj_A"}')
-        self.assertIn("Vínculo", str(self.menu("target", "back").shown))
+        self.link.write_text('{"orgId":"team_B","projectId":"prj_B"}')
+        ui = self.menu("verify", "back")
+        self.assertEqual(set(dict(ui.menu.call_args_list[0].args[1])),
+                         {"verify", "repair", "add", "versions", "back"})
+        self.assertIn("user123", str(ui.shown))
+        self.assertEqual(self.run.call_count, 1)
         self.run.side_effect = [subprocess.CompletedProcess([], 1, "private", "private")]
-        self.assertIn("sesión", str(self.menu("target", "back").shown))
+        self.assertIn("sesión", str(self.menu("verify", "back").shown))
 
     def test_session_reuse_and_explicit_reconnect_only(self):
         ui = self.menu("verify", "repair", "back")
@@ -144,26 +139,68 @@ class Vercel(unittest.TestCase):
             self.assertIn("user123", str(ui.shown))
         self.assertFalse(setup.native_disconnect("Vercel", setup.NATIVE["Vercel"], ui, root=self.root))
 
-    def test_active_or_unverified_jobs_prevent_login_but_not_reads(self):
-        for status in ({"active_jobs": 1}, {"jobs_unverified": True}, {"unavailable": True}):
-            with patch.object(tui.Administration, "status", return_value=status):
-                ui = self.menu("repair", "verify", "back", consent=True)
+    def test_jobs_allow_only_new_profiles_and_reads(self):
+        self.login_user = "second"
+        (self.root / ".project-os-bridge").mkdir()
+        for alias, status in (("busy", {"active_jobs": 1}), ("unknown", {"jobs_unverified": True}),
+                              ("pending", {"unconfirmed_process_trees": 1}), ("missing", {"prepared": True})):
+            before = setup.vercel_accounts([])
+            with (self.subTest(alias=alias), patch.object(tui.Administration, "status", return_value=status),
+                  patch.object(setup, "execute", side_effect=self.login) as login):
+                ui = self.menu("add", "back", consent=True, alias=alias)
+                login.assert_called_once()
+                self.assertNotIn("Espera", str(ui.confirmations))
+                after = setup.vercel_accounts([])
+                self.assertEqual(after[alias][0].name, "second")
+                self.assertEqual(after.keys() - before.keys(), {alias})
+                self.assertEqual({key: after[key] for key in before}, before)
+                login.reset_mock()
+                profile = "account:" + alias
+                ui = self.menu("add", profile, "repair", profile, "disconnect", "account:default", "repair",
+                               profile, "verify", "back", consent=True, alias=alias)
                 self.assertFalse(ui.confirmations)
-                self.assertIn("user123", str(ui.shown))
+                login.assert_not_called()
+                self.assertIn("second", str(ui.shown))
+                self.assertEqual(setup.vercel_accounts([]), after)
+
+    def test_add_requires_integrity_even_after_login(self):
+        self.login_user = "second"
+        invalid = {"mutation_reason": "distribution_unverified"}
+        for status in (invalid, {"unavailable": True}):
+            with patch.object(tui.Administration, "status", return_value=status):
+                self.assertFalse(self.menu("add", "back", consent=True).confirmations)
+        with (patch.object(tui.Administration, "status", side_effect=[{}, {}, invalid]),
+              patch.object(setup, "execute", side_effect=self.login) as login):
+            self.menu("add", "back", consent=True)
+            login.assert_called_once()
+        self.assertEqual(list(setup.vercel_root().iterdir()), [])
+
+    def test_add_rejects_alias_claimed_during_login(self):
+        self.login_user = "newuser"
+
+        def competing_login(*args, **kwargs):
+            self.profile()
+            return self.login(*args, **kwargs)
+
+        with (patch.object(tui.Administration, "status", return_value={"active_jobs": 1}),
+              patch.object(setup, "execute", side_effect=competing_login)):
+            self.menu("add", "back", consent=True)
+        self.assertEqual(setup.vercel_profile("work")[0].name, "second")
+        self.assertEqual(list(setup.vercel_root().iterdir()), [setup.vercel_root() / "work"])
 
     def test_add_select_verify_reconnect_and_disconnect_only_this_profile(self):
         self.login_user = "second"
         with patch.object(setup, "execute", side_effect=self.login) as login:
-            ui = self.menu("add", "account:work", "verify", "account:work", "target", "team_B", "back",
+            ui = self.menu("add", "account:work", "verify",
                            "account:work", "repair", "back", consent=True)
             self.assertEqual(login.call_count, 2)
         self.assertIn("account:default", dict(ui.menu.call_args_list[1].args[1]))
         self.assertEqual(set(dict(ui.menu.call_args_list[2].args[1])),
-                         {"verify", "target", "repair", "disconnect", "back"})
-        self.assertIn("Usuario · second", str(ui.menu.call_args_list))
+                         {"verify", "repair", "disconnect", "back"})
+        self.assertIn("second", str(ui.shown))
         home = setup.vercel_root() / "work/second"
         self.assertTrue((home / "credentials.json").is_file())
-        self.assertEqual(sum(c.args[0][-1] == str(home) for c in self.run.call_args_list), 7)
+        self.assertEqual(sum(c.args[0][-1] == str(home) for c in self.run.call_args_list), 1)
         other = self.profile("personal", "third")
         self.menu("account:work", "disconnect", "back")
         self.assertTrue(home.exists())
@@ -174,25 +211,23 @@ class Vercel(unittest.TestCase):
         self.assertFalse(self.link.parent.exists())
 
     def test_failed_login_wrong_browser_and_jobs_starting_during_login(self):
-        self.login_user = "other"
         self.menu("add", "back")
         with patch.object(setup, "execute", return_value=1):
             self.menu("add", "back", consent=True)
+        self.assertEqual(list(setup.vercel_root().iterdir()), [])
+        self.profile()
+        before = setup.vercel_accounts([])
         with patch.object(setup, "execute", side_effect=self.login):
+            self.login_user = "second"
             with patch.object(tui.Administration, "status", side_effect=[{}, {}, {"active_jobs": 1}]):
-                self.menu("add", "back", consent=True)
-            self.assertEqual(list(setup.vercel_root().iterdir()), [])
-            self.profile()
-            before = setup.vercel_accounts([])
+                self.menu("account:work", "repair", "back", consent=True)
+            self.assertEqual(before, setup.vercel_accounts([]))
+            self.login_user = "other"
             ui = self.menu("account:work", "repair", "back", consent=True)
             self.assertIn("no coincide", str(ui.shown))
             self.run.side_effect = [subprocess.CompletedProcess([], 1, "", "private")]
             self.menu("add", "back", consent=True, alias="another")
             self.assertEqual(before, setup.vercel_accounts([]))
-        with patch.object(tui.Administration, "status", return_value={"jobs_unverified": True}):
-            ui = self.menu("add", "account:work", "repair", "account:work", "disconnect", "back", consent=True)
-            self.assertFalse(ui.confirmations)
-        self.assertEqual(before, setup.vercel_accounts([]))
 
     def test_interrupted_replacement_restores_only_previous_profile(self):
         self.login_user = "second"
@@ -255,7 +290,7 @@ class Vercel(unittest.TestCase):
         self.assertEqual(setup.vercel_command(["--account", "work", *self.args]), 1)
         self.assertEqual(self.run.call_count, 1)
         with self.assertRaises(ValueError):
-            setup.vercel_change(RecordingUI(), accounts, "disconnect", "work", lambda: True)
+            setup.vercel_change(RecordingUI(), accounts, "disconnect", "work", lambda action: True)
         self.assertTrue(directory.exists())
 
     def test_inventory_distinguishes_user_from_project(self):

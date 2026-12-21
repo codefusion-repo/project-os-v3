@@ -390,8 +390,8 @@ PROVIDER_GUIDANCE = {
         "Cada cuenta usa una sesión de Supabase CLI. Agregar conserva la predeterminada.",
         "Verifica el acceso aquí y especifica cuenta, organización y referencia en cada Job."),
     "Vercel": (
-        "Agregar cuenta aísla otra identidad. Para cambiar de equipo usa Verificar destino.",
-        "Cada Job debe verificar los tres IDs desde su propio directorio. Elegir no publica."),
+        "Agregar cuenta crea una sesión aislada y conserva las demás.",
+        "ChatGPT elige la cuenta y el destino por operación. El Job verifica los tres IDs."),
     "Cloudflare": (
         "Introduce un API token de mínimo alcance en el campo oculto. Usa la cuenta y el Worker explícitos.",
         "Usa el subcomando cloudflare para publicar artefactos precompilados. Verificar consulta el API token."),
@@ -3810,10 +3810,12 @@ def vercel_publish(root, name, session, stage):
 
 
 def vercel_change(ui, accounts, action, name, available):
+    if not available(action):
+        return
     if name == "default":
         if action == "repair" and ui.confirm("Conectar o reconectar Vercel", [
                 "El login puede sustituir la sesión predeterminada para todos sus equipos.",
-                "Espera a que terminen los Jobs. Para cambiar de equipo vuelve a Verificar destino."]) and available():
+                "Espera a que terminen los Jobs."]) and available(action):
             if execute(["vercel", "login"], cwd="/"):
                 ui.show("Vercel", ["Login interrumpido o fallido. Comprueba la identidad antes de reintentar."])
             else:
@@ -3826,21 +3828,24 @@ def vercel_change(ui, accounts, action, name, available):
         if not vercel_name(name) or name in accounts or os.path.lexists(vercel_root() / name):
             ui.show("Vercel", ["Nombre inválido o ya usado. Empieza por letra o número, máximo 48 caracteres."])
             return
-    elif action not in ("repair", "disconnect") or not accounts.get(name):
-        return
-    session = accounts.get(name)
+        session = None
+    else:
+        session = accounts.get(name)
+        if action not in ("repair", "disconnect") or not session:
+            return
     if action == "disconnect":
         if ui.confirm(f"Desconectar perfil · {name}", [
                 "Se eliminará solo este perfil local, sin revocar el acceso remoto.",
-                "Espera a que terminen los Jobs."]) and available():
+                "Espera a que terminen los Jobs."]) and available(action):
             root = vercel_root()
             with session_change(root):
                 vercel_publish(root, name, session, None)
             ui.show("Vercel", ["Perfil local desconectado."])
         return
+    notice = ("Espera a que terminen los Jobs antes de sustituir esta sesión." if session else
+              "Se creará un perfil nuevo y se conservarán todas las sesiones.")
     if not ui.confirm(f"Conectar perfil · {name}", [
-            "Autoriza la identidad en Vercel CLI. Se conservará la sesión predeterminada.",
-            "Espera a que terminen los Jobs."]) or not available():
+            "Autoriza la identidad en Vercel CLI.", notice]) or not available(action):
         return
     root = vercel_root(create=True)
     with tempfile.TemporaryDirectory(prefix=".login-", dir=root) as temp:
@@ -3860,7 +3865,7 @@ def vercel_change(ui, accounts, action, name, available):
             ui.show("Vercel", ["El usuario no coincide. Se conserva la sesión anterior."])
             return
         candidate.rename(stage / user)
-        if not available():
+        if not available(action):
             return
         with session_change(root):
             if vercel_stamp(stage / user) != stamp:
@@ -3935,49 +3940,6 @@ def vercel_command(args):
         return 1
     print("VERCEL_PROJECT_VERIFIED")
     return 0
-
-
-def vercel_pick(ui, title, rows, pattern, label, *, team=None):
-    options = {}
-    for row in rows:
-        key = row["id"]
-        if not pattern.fullmatch(key) or key in options or (team and row["accountId"] != team):
-            raise ValueError
-        name = row.get(label)
-        options[key] = key + (" · " + name if isinstance(name, str) and name.isprintable() else "")
-    if not options:
-        ui.show(title, ["Sin destinos visibles para esta selección."])
-        return None
-    if len(options) == 1:
-        return next(iter(options))
-    selected = ui.menu(title, [*options.items(), ("back", "Volver")])
-    return selected if selected in options else None
-
-
-def vercel_target(ui, session=None):
-    try:
-        error = VERCEL_SESSION_ERROR
-        user = vercel_user(session)
-        error = "Equipos sin confirmar. Revisa la sesión y el acceso."
-        team = vercel_pick(ui, "Equipo · " + user, vercel_read("/v2/teams", session, paginate=True),
-                           VERCEL_TEAM, "slug")
-        if not team:
-            return
-        error = "Proyectos sin confirmar. Revisa el equipo y el acceso."
-        projects = vercel_read("/v10/projects", session, team=team, paginate=True)
-        project = vercel_pick(ui, "Proyecto · " + team, projects, VERCEL_PROJECT, "name", team=team)
-        if not project:
-            return
-        error = vercel_verify(user, team, project, session)
-    except (OSError, ValueError, KeyError, TypeError, RecursionError):
-        ui.show("Vercel", [error])
-        return
-    if error:
-        ui.show("Vercel", [error])
-        return
-    ui.menu("Vercel · Lectura verificada", [("back", "Desvincular este destino y volver")],
-            descriptions=["Usuario · " + user, "Equipo · " + team, "Proyecto · " + project,
-                          "Solo se descarta esta selección. Se conservan la sesión, los vínculos y los Jobs."])
 
 
 SUPABASE_VERIFY = "supabase --account CORREO --org SLUG --project-ref REF --verify"
@@ -4411,7 +4373,7 @@ def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             ui.show(name, [VERCEL_SESSION_ERROR])
             return False
-        ui.show(name, ["Usuario verificado · " + user, "Verifica el destino antes de operar."])
+        ui.show(name, ["Usuario verificado · " + user, "El Job verificará el equipo y el proyecto."])
         return True
     if name in CLOUD_VERIFY_SCOPE:
         return verify_cloud_cli(name, provider, ui, root=root, run=run, interactive=interactive,

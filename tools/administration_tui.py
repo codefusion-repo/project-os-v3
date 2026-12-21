@@ -424,7 +424,7 @@ class Administration:
                    "Resend": "Envío mediante la cuenta autorizada",
                    "Google Drive": "Entrega privada de archivos",
                    "Supabase": "Cuentas de Supabase CLI",
-                   "Vercel": "Usuario, equipo y proyecto",
+                   "Vercel": "Cuentas de Vercel CLI",
                    "Cloudflare": "Wrangler y API token de Workers",
                    "Netlify": "CLI y sitios autorizados",
                    "Firebase": "CLI y proyectos Google",
@@ -851,10 +851,14 @@ class Administration:
                 account = next(iter(accounts))
             self.providers.sentry_session(self.ui, accounts, account, disconnect=choice == "disconnect")
 
-    def vercel_available(self):
+    def vercel_available(self, action):
         status = self.status()
-        if (status.get("active_jobs") or status.get("unconfirmed_process_trees") or status.get("mutation_reason")
-                or status.get("jobs_unverified") or status.get("unavailable")
+        if status.get("mutation_reason") or status.get("unavailable"):
+            self.ui.show("Vercel", ["No se pudo verificar la instalación o el servicio. Revisa Local Bridge."])
+            return False
+        if action == "add":
+            return True
+        if (status.get("active_jobs") or status.get("unconfirmed_process_trees") or status.get("jobs_unverified")
                 or (os.path.lexists(self.instance) and status.get("prepared") is not False
                     and (status.get("active_jobs") != 0 or status.get("unconfirmed_process_trees") != 0))):
             self.ui.show("Vercel", ["Hay Jobs activos o sin verificar. Revisa Job Monitor antes de cambiar sesiones."])
@@ -863,8 +867,7 @@ class Administration:
 
     @staticmethod
     def vercel_actions(account):
-        actions = [("target", "Verificar destino — Elegir equipo y proyecto"),
-                   ("verify", "Verificar identidad"), ("repair", "Conectar o reconectar identidad")]
+        actions = [("verify", "Verificar identidad"), ("repair", "Conectar o reconectar identidad")]
         if account != "default":
             actions.append(("disconnect", "Desconectar perfil local"))
         return actions
@@ -987,11 +990,8 @@ class Administration:
                         selected["account"] = account
             try:
                 with self.native_cwd(name) as cwd:
-                    if vercel and choice == "target":
-                        self.providers.vercel_target(self.ui, selected["account"])
-                    elif vercel and choice in ("add", "repair", "disconnect"):
-                        if self.vercel_available():
-                            self.providers.vercel_change(self.ui, accounts, choice, account, self.vercel_available)
+                    if vercel and choice in ("add", "repair", "disconnect"):
+                        self.providers.vercel_change(self.ui, accounts, choice, account, self.vercel_available)
                     elif supabase and installed == "Instalado":
                         self.providers.supabase_action(self.ui, accounts, choice, account)
                     elif name == "AWS CLI v2" and installed == "Instalado" and choice != "configure":
