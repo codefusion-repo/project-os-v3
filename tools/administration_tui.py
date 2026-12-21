@@ -591,7 +591,7 @@ class Administration:
                 ("disconnect", "Retirar — Eliminar la referencia local"),
                 ("back", "Volver")], descriptions=[
                     state_row("Herramienta", installed),
-                    "Canal de instalación mediante Universal Auth. Configurar en el menú anterior usa OAuth nativo."],
+                    "Servicio mediante Universal Auth. La sesión OAuth se administra en su propia fila."],
                 focus=focus)
             if choice in (None, "back"):
                 return
@@ -897,6 +897,7 @@ class Administration:
         firebase = name == "Firebase"
         supabase = name == "Supabase"
         vercel = name == "Vercel"
+        netlify = name == "Netlify"
         oci_saved = False
         last_verification = None
         while True:
@@ -914,8 +915,8 @@ class Administration:
                 options.append(("system-gh", "Instalar gh de sistema — Habilitar mantenimiento de Bridge"))
             if github and shutil.which("git"):
                 options.append(("author", "Editar autor Git — Cambiar identidad de los commits"))
-            if name == "Netlify" and self.providers.netlify_reference_path().is_file():
-                options.append(("pat", "PAT en Infisical — Administrar referencia existente"))
+            if netlify:
+                options = [("configure", "Preparar herramienta")]
             info = [state_row("Herramienta", installed)]
             if installed == "Instalado" or name == "Cloudflare":
                 if oci:
@@ -938,6 +939,16 @@ class Administration:
                 elif firebase:
                     accounts = self.providers.firebase_accounts(self.providers.probe)
                     options = self.firebase_options(accounts, info)
+                elif netlify:
+                    try:
+                        accounts = self.providers.netlify_accounts()
+                    except (OSError, ValueError, RuntimeError):
+                        accounts = {}
+                        options = []
+                        info.append("Configuración OAuth de Netlify CLI ilegible o insegura.")
+                    else:
+                        options = [("account:" + uid, label) for uid, label in accounts.items()]
+                        options.append(("add", "Agregar cuenta"))
                 elif vercel:
                     try:
                         accounts = self.providers.vercel_accounts(info)
@@ -962,9 +973,11 @@ class Administration:
                     info.append(state_row("Última verificación", last_verification))
                 else:
                     info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
-                if not (oci or gcloud or firebase or supabase) and name not in ("AWS CLI v2", "Vercel"):
+                if not (oci or gcloud or firebase or supabase or netlify) and name not in ("AWS CLI v2", "Vercel"):
                     options += [("verify", "Verificar — Consultar estado y sesión"),
                                 ("disconnect", "Desconectar — Retirar sesión local")]
+            if netlify and os.path.lexists(self.providers.netlify_reference_path()):
+                options.insert(-1, ("pat", "Servicio · PAT en Infisical"))
             options.append(("versions", "Consultar versiones — " + provider["tool"] + " · Instalar o actualizar"))
             if github:
                 options.append(("git-versions", "Consultar versiones — git · Instalar o actualizar"))
@@ -980,7 +993,7 @@ class Administration:
                     self.versions(native_name, provider)
                 continue
             selected = {}
-            if (firebase or supabase or vercel) and installed == "Instalado":
+            if (firebase or supabase or vercel or (netlify and choice != "pat")) and installed == "Instalado":
                 account = None
                 if choice.startswith("account:"):
                     account = choice.split(":", 1)[1]
@@ -991,7 +1004,7 @@ class Administration:
                     if choice in (None, "back"):
                         continue
                 elif choice != "add":
-                    if vercel or not accounts or len(accounts) != 1:
+                    if vercel or netlify or not accounts or len(accounts) != 1:
                         continue
                     account = next(iter(accounts))
                 if vercel and choice != "add":
@@ -1003,7 +1016,15 @@ class Administration:
                         selected["account"] = account
             try:
                 with self.native_cwd(name) as cwd:
-                    if vercel and choice in ("add", "repair", "disconnect"):
+                    if netlify and installed == "Instalado" and choice != "pat":
+                        try:
+                            self.providers.netlify_oauth(self.ui, choice, account)
+                        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                            self.ui.show(name, ["OAuth sin confirmar. Revisa la sesión y los archivos privados de la CLI."])
+                    elif netlify and choice == "configure":
+                        self.providers.prepare_native_tool(name, provider, self.ui, run=self.providers.probe,
+                                                           launch=self.providers.execute, which=shutil.which)
+                    elif vercel and choice in ("add", "repair", "disconnect"):
                         self.providers.vercel_change(self.ui, accounts, choice, account, self.vercel_available)
                     elif supabase and installed == "Instalado":
                         self.providers.supabase_action(self.ui, accounts, choice, account)
