@@ -1054,7 +1054,7 @@ def configure_project(project, config, args):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] in ("aws", "oci", "gcloud", "play", "firebase", "supabase", "vercel", "sentry", "netlify", "cloudflare",
-                            "infisical", "integrations"):
+                            "infisical", "integrations", "github"):
         revision = project_local.managed_revision(ROOT, clean=True)
         if not revision:
             print('Usa el launcher de la instalación gestionada.', file=sys.stderr)
@@ -1062,6 +1062,8 @@ def main(argv=None):
         # Explicit execution of a native provider CLI, independent of prompt generation.
         provider = load_tool("provider_setup")
         provider.activate_native_paths(ROOT)
+        if argv[0] == "github":
+            return provider.github_command(argv[1:])
         if argv[0] == "aws":
             return provider.aws_command(argv[1:])
         if argv[0] == "oci":
@@ -1126,6 +1128,7 @@ def main(argv=None):
                      f'AWS: {prog} aws --profile NOMBRE --verify. '
                      f'OCI: {prog} oci --profile NOMBRE --verify [--compartment-id OCID]. '
                      f'Infisical: {prog} infisical --verify machine|user. '
+                     f'GitHub: {prog} github --accounts | [--account LOGIN|@default] --repo OWNER/REPO --verify. '
                      f'Cloudflare: {prog} cloudflare --accounts | [--default] --account ID --worker NOMBRE --verify. Recuperación: {prog} bridge-local status. '
                      f'Netlify: {prog} netlify --accounts | (--oauth | --service) USER_ID --team TEAM_ID --site SITE_ID --verify. '
                      f'PAT mediante Infisical: {prog} netlify --verify | <comando nativo>.')

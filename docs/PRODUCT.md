@@ -52,6 +52,18 @@ Luchtar admite perfiles anteriores que conserven junto al ID una carpeta `new` c
 
 Si la TUI no puede verificar la instalación o el servicio de Bridge, revisa **Local Bridge** antes de cambiar o agregar sesiones. Ante un perfil inseguro o incompleto revisa propietario, permisos y enlaces. Conserva los archivos si aparece `.previous-PERFIL` tras una interrupción y recupera el directorio anterior solo si falta el perfil y has comprobado su procedencia.
 
+### Git y GitHub
+
+En **Integraciones → Git y GitHub**, elige una fila de github.com y **Verificar conexión**. Indica la carpeta del checkout. La TUI muestra por separado el login autenticado y el [autor efectivo de Git](https://git-scm.com/docs/git-var) en el checkout. Git resuelve `author.name` y `author.email` por encima de `user.name` y `user.email`. Si faltan datos, se indica «sin confirmar». **Editar autor Git** modifica la identidad global con consentimiento y las identidades locales mantienen su precedencia.
+
+`@default` usa la configuración nativa de mantenimiento de [gh](https://cli.github.com/manual/gh_help_environment) y solo permite verificar. **Agregar cuenta** pide el login esperado y abre el [flujo web de gh](https://cli.github.com/manual/gh_auth_login) en un HOME temporal. Requiere `--insecure-storage` para evitar el llavero compartido. Con tu consentimiento guarda el token sin cifrar en `~/.config/project-os/github/LOGIN/hosts.yml` privado. Protege también las copias de seguridad de WSL.
+
+**Reconectar cuenta** exige el mismo login antes de reemplazar la sesión local. **Desconectar cuenta** retira los archivos nativos `config.yml` y `hosts.yml` y la carpeta de esa fila. La revocación remota se gestiona en GitHub. Si esa sesión está en uso por otra comprobación de Luchtar, vuelve a intentarlo cuando termine. Las demás cuentas siguen disponibles. Evita editar estos archivos con otra CLI durante la operación.
+
+Desde el checkout del Job, ChatGPT identifica la cuenta y el repositorio según el encargo y pregunta si hay ambigüedad. Consulta las filas con `luchtar github --accounts`. Ejecuta `luchtar github --account LOGIN --repo OWNER/REPO --verify`. Usa `@default` para la sesión nativa. Con una sola fila puedes omitir `--account`. Comprueba que el login devuelto coincide con el esperado.
+
+La consulta requiere un único `origin` HTTPS coherente para lectura y envío. Comprueba la API y `git ls-remote` por separado con una misma copia temporal privada de `config.yml` y `hosts.yml`, sin heredar tokens. Si gh migra el formato, solo cambia la copia. Esta se elimina al finalizar, incluso si falla la consulta. Un repositorio público puede responder por HTTPS anónimo. El resultado acredita lectura en esa operación. Los comandos posteriores de Git y gh, el conector GitHub y los permisos de escritura se verifican por separado.
+
 ### Cloudflare Workers
 
 En **Integraciones → Cloudflare**, cada cuenta tiene una fila y un menú con **Verificar conexión**, **Reconectar cuenta** y **Desconectar cuenta**. **Agregar cuenta** solicita el ID de destino, el tipo de API token y el valor en un campo oculto. Usa **Consultar versiones** para instalar o actualizar Wrangler cuando haga falta.

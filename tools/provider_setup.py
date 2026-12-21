@@ -362,9 +362,8 @@ INTEGRATIONS = ("Git y GitHub", "Codex", "Local Bridge", "Infisical", "Resend",
 # Operational guidance, not new actions, grants or authentication flows.
 PROVIDER_GUIDANCE = {
     "Git y GitHub": (
-        "Usa la cuenta GitHub autorizada y completa el login en el navegador oficial.",
-        "Git HTTPS reutiliza gh; el autor Git es independiente de la cuenta autenticada.",
-        "Configurar y Reconectar preparan el directorio privado de gh automáticamente."),
+        "Autor Git y cuenta de github.com se verifican por separado.",
+        "La sesión de mantenimiento se conserva. Agrega las demás cuentas en filas independientes."),
     "Codex": (
         "Configurar prepara la ejecución autónoma en WSL dedicado antes del login opcional.",
         "Verificar consulta la sesión. Comprueba permisos efectivos, modelo y esfuerzo en cada Job."),
@@ -456,11 +455,15 @@ def owned_directory(path, *, create=False, private=False):
         return False
 
 
-def prepare_native_gh(ui, *, verify_only=False, approved=False):
+def native_gh_directory():
+    return Path(os.environ.get("GH_CONFIG_DIR") or
+                (Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "gh"))
+
+
+def prepare_native_gh(ui, *, verify_only=False, approved=False, directory=None):
     """Prepare only the effective gh directory, through trusted descriptors."""
     home = Path.home()
-    directory = Path(os.environ.get("GH_CONFIG_DIR") or
-                     (Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config")) / "gh"))
+    directory = directory or native_gh_directory()
     descriptors = []
     try:
         if (not directory.is_absolute() or ".." in directory.parts
@@ -4044,7 +4047,7 @@ VERCEL_SESSION_ERROR = "Identidad sin confirmar. Revisa la conexión y si la ses
 
 @contextmanager
 def session_change(root, *, shared=False):
-    # Session changes are exclusive. Vercel readers share only their own profile.
+    # Session changes are exclusive. Readers share only their own profile.
     fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
@@ -4053,8 +4056,8 @@ def session_change(root, *, shared=False):
         os.close(fd)
 
 
-def vercel_root(*, create=False):
-    root = Path.home() / ".config/project-os/vercel"
+def session_root(provider, *, create=False):
+    root = Path.home() / ".config/project-os" / provider
     if (not root.is_absolute() or root.resolve() != root
             or any(os.path.lexists(p / ".git") for p in (root, *root.parents))):
         raise PermissionError
@@ -4062,6 +4065,10 @@ def vercel_root(*, create=False):
         if not owned_directory(root, create=create, private=True):
             raise PermissionError
     return root
+
+
+def vercel_root(*, create=False):
+    return session_root("vercel", create=create)
 
 
 def vercel_name(name):
@@ -4944,6 +4951,237 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None, accoun
                    "Sigue disponible una sesión nativa." if active else
                    "Logout ejecutado. Verificación inconclusa. Comprueba la cuenta en la CLI oficial."])
     return False
+
+
+GITHUB_LOGIN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?", re.I | re.ASCII)
+GITHUB_DEFAULT = "@default"
+
+
+def github_root(*, create=False):
+    root = session_root("github")
+    native = native_gh_directory().resolve()
+    if native == root or root in native.parents or native in root.parents:
+        raise PermissionError
+    return session_root("github", create=True) if create else root
+
+
+def github_stamp(directory):
+    if not prepare_native_gh(None, verify_only=True, directory=directory):
+        raise PermissionError
+    files = (directory / "hosts.yml", directory / "config.yml")
+    if directory != native_gh_directory() and set(directory.iterdir()) != set(files):
+        raise PermissionError
+    return {path.name: github_file_stamp(path.lstat()) for path in files}
+
+
+def github_file_stamp(info):
+    return info.st_dev, info.st_ino, info.st_ctime_ns
+
+
+def github_snapshot(directory, home):
+    # Even a failed API read can migrate both YAML files. Only expose disposable copies to gh.
+    stamp = github_stamp(directory)
+    for name, expected in stamp.items():
+        fd = os.open(directory / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            if github_file_stamp(os.fstat(fd)) != expected:
+                raise PermissionError
+            fd_out = os.open(home / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd_out, "wb") as target:
+                shutil.copyfileobj(source, target)
+    if github_stamp(directory) != stamp:
+        raise PermissionError
+    return stamp
+
+
+def github_accounts():
+    accounts = {}
+    native = native_gh_directory()
+    if os.path.lexists(native / "hosts.yml"):
+        accounts[GITHUB_DEFAULT] = native
+    root = github_root()
+    if root.exists():
+        for folder in sorted(root.iterdir()):
+            if GITHUB_LOGIN.fullmatch(folder.name) and folder.name == folder.name.lower():
+                accounts[folder.name] = folder
+    return accounts
+
+
+def github_environment(home, directory):
+    gh, search = credential_cli("gh")
+    env = {**installer_environment(home), "PATH": search, "GH_CONFIG_DIR": str(directory),
+           "GH_HOST": "github.com", "GH_NO_UPDATE_NOTIFIER": "1", "GH_PROMPT_DISABLED": "1",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
+           "GIT_CEILING_DIRECTORIES": str(home.parent), "DBUS_SESSION_BUS_ADDRESS": "disabled:"}
+    return gh, env
+
+
+def github_login(gh, env, home):
+    code, value = probe([gh, "api", "--hostname", "github.com", "user", "--jq", ".login"],
+                        cwd=home, env=env)
+    if code or not GITHUB_LOGIN.fullmatch(value.strip()):
+        raise ValueError
+    return value.strip().lower()
+
+
+def github_target(checkout, repo):
+    git, search = credential_cli("git")
+    env = {**installer_environment(Path.home()), "PATH": search}
+    if os.environ.get("XDG_CONFIG_HOME"):
+        env["XDG_CONFIG_HOME"] = os.environ["XDG_CONFIG_HOME"]
+
+    def read(*args):
+        code, value = probe([git, *args], cwd=checkout, env=env)
+        return "" if code else value.removesuffix("\n")
+
+    origin = read("config", "--get-all", "remote.origin.url")
+    url = origin.removesuffix(".git")
+    target = url.removeprefix("https://github.com/")
+    owner, _, name = target.partition("/")
+    if (url == target or not GITHUB_LOGIN.fullmatch(owner) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", name)
+            or name in (".", "..") or (repo and repo.lower() != target.lower())):
+        raise ValueError
+    push = read("config", "--get-all", "remote.origin.pushurl")
+    for value in (origin, push or origin, read("remote", "get-url", "--all", "origin"),
+                  read("remote", "get-url", "--push", "--all", "origin")):
+        if value not in (url, url + ".git"):
+            raise ValueError
+    ident = read("-c", "user.useConfigOnly=true", "var", "GIT_AUTHOR_IDENT")
+    match = re.fullmatch(r"(.+) <([^<>]+)> \d+ [+-]\d{4}", ident)
+    author = "sin confirmar"
+    if match and valid_git_name(match[1]) and valid_git_email(match[2]):
+        author = f"{match[1]} <{match[2]}>"
+    if not author.isprintable() or re.search(r"://|gh[pousr]_|github_pat_", author, re.I):
+        author = "sin confirmar"
+    return target, author, git
+
+
+def github_verify(checkout, account, repo=None):
+    try:
+        target, author, git = github_target(checkout, repo)
+    except (OSError, ValueError):
+        return False, ["Revisa el checkout y el origen HTTPS de github.com para lectura y envío."]
+    lines = ["Repositorio · github.com/" + target, "Autor Git · " + author]
+    try:
+        accounts = github_accounts()
+        if not account:
+            if len(accounts) != 1:
+                return False, lines + ["Selecciona una cuenta con --account."]
+            account, = accounts
+        directory = accounts[account]
+        with session_change(directory, shared=True), tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            home = Path(folder)
+            stamp = github_snapshot(directory, home)
+            gh, env = github_environment(home, home)
+            login = github_login(gh, env, home)
+            if account != GITHUB_DEFAULT and account != login:
+                raise ValueError
+            lines.append("Cuenta gh · " + login)
+            rc, actual = probe([gh, "api", "--hostname", "github.com", "repos/" + target,
+                                "--jq", ".full_name"], env=env, cwd=home)
+            api = not rc and actual.strip().lower() == target.lower()
+            # Never run the transport under the checkout's config, helpers or URL rewrites.
+            rc, _ = probe([git, "-c", "credential.helper=", "-c",
+                           "credential.helper=!" + shlex.quote(gh) + " auth git-credential",
+                           "-c", "http.followRedirects=false", "ls-remote",
+                           "https://github.com/" + target + ".git", "HEAD"], env=env, cwd=home)
+            if stamp != github_stamp(directory):
+                raise ValueError
+            lines += ["API gh · " + ("lectura confirmada" if api else "sin confirmar"),
+                      "Git HTTPS · " + ("lectura confirmada" if not rc else "sin confirmar")]
+            return api and not rc, lines
+    except (KeyError, OSError, RuntimeError, ValueError):
+        return False, lines + ["Cuenta ausente, ocupada, insegura o distinta de la esperada."]
+
+
+def github_command(args):
+    if args == ["--accounts"]:
+        try:
+            print(json.dumps(list(github_accounts())))
+            return 0
+        except (OSError, ValueError, RuntimeError):
+            print("Revisa las sesiones en Integraciones.", file=sys.stderr)
+            return 1
+    account = None
+    if args[:1] == ["--account"] and len(args) >= 2:
+        account, args = args[1].lower(), args[2:]
+    if account == "" or len(args) != 3 or args[::2] != ["--repo", "--verify"] or not args[1]:
+        print("Uso: luchtar github [--account LOGIN|@default] --repo OWNER/REPO --verify", file=sys.stderr)
+        return 2
+    ok, lines = github_verify(Path.cwd(), account, args[1])
+    print("\n".join(lines))
+    return 0 if ok else 1
+
+
+def github_action(ui, action, account):
+    title = "Git y GitHub"
+    if action == "verify":
+        checkout = ui.entry("Ruta del checkout con origin HTTPS", paths=True, default=str(Path.cwd()))
+        if checkout:
+            _, lines = github_verify(Path(checkout).expanduser(), account)
+            ui.show(title, lines)
+        return
+    if action == "add":
+        account = ui.entry("Login de GitHub que vas a conectar")
+        if not account:
+            return
+        account = account.lower()
+    if not account or not GITHUB_LOGIN.fullmatch(account) or action not in ("add", "repair", "disconnect"):
+        raise ValueError
+    directory = github_root() / account
+    hosts = directory / "hosts.yml"
+    if action == "add" and os.path.lexists(directory):
+        ui.show(title, ["La cuenta ya tiene una fila. Usa Reconectar cuenta."])
+        return
+    before = None if action == "add" else github_stamp(directory)
+    if action == "disconnect":
+        if ui.confirm("Desconectar " + account, ["Retira solo la sesión local de esta fila.",
+                                                "El acceso concedido en GitHub sigue vigente."]):
+            with session_change(directory):
+                if github_stamp(directory) != before:
+                    raise ValueError
+                hosts.unlink()
+                (directory / "config.yml").unlink()
+                directory.rmdir()
+            ui.show(title, ["Cuenta desconectada."])
+        return
+    if not ui.confirm("Conectar " + account, [
+            "Usa el navegador oficial de GitHub. Verifica la cuenta antes de autorizar.",
+            "gh guardará el token sin cifrar en un archivo privado (0600) dentro de esta distribución.",
+            "Se reemplaza solo esta fila tras verificar el login."]):
+        return
+    root = github_root(create=True)
+    with tempfile.TemporaryDirectory(dir=root, prefix=".login-") as folder:
+        home = Path(folder)
+        candidate = home / "gh"
+        candidate.mkdir(mode=0o700)
+        gh, env = github_environment(home, candidate)
+        del env["GH_PROMPT_DISABLED"]
+        env["GIT_CONFIG_GLOBAL"] = str(home / ".gitconfig")
+        login = [gh, "auth", "login"]
+        code, help_text = probe([*login, "--help"], cwd=home, env=env)
+        if code or "--insecure-storage" not in help_text:
+            ui.show(title, ["Esta versión de gh no confirma almacenamiento aislado."])
+            return
+        if execute([*login, "--web", "--hostname", "github.com", "--git-protocol", "https",
+                    "--insecure-storage"], cwd=home, env=env):
+            ui.show(title, ["Conexión interrumpida o fallida. Se conserva la sesión local anterior."])
+            return
+        verified = github_stamp(candidate)
+        if github_login(gh, env, home) != account or github_stamp(candidate) != verified:
+            ui.show(title, ["La sesión no corresponde al login solicitado."])
+            return
+        if before is None:
+            with session_change(root):
+                if os.path.lexists(directory):
+                    raise FileExistsError
+                candidate.rename(directory)
+        else:
+            with session_change(directory):
+                if github_stamp(directory) != before:
+                    raise ValueError
+                publish_provider_file(candidate / "hosts.yml", hosts)
+    ui.show(title, ["Cuenta verificada · github.com/" + account])
 
 
 def github_https_ready(run, which):
