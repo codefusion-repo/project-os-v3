@@ -11,9 +11,7 @@ Prepara la cuenta dedicada en **Integraciones**. Comprueba [versión y procedenc
 | [Vercel](https://vercel.com/docs/cli) | [Usuario, equipo y proyecto por operación](#vercel-por-usuario-equipo-y-proyecto) | `vercel deploy` sin `--prod`. Identifica el deployment antes de [promover](https://vercel.com/docs/cli/promote) o [restaurar](https://vercel.com/docs/cli/rollback). |
 | [Netlify](https://docs.netlify.com/api-and-cli-guides/cli-guides/get-started-with-cli/) | `netlify api getCurrentUser`, `netlify status` y política del sitio | Si el PR ya genera Deploy Preview, comprueba contexto, PR y commit. Para un draft manual usa `netlify deploy --site ID --dir DIR`. Consulta la [API](https://docs.netlify.com/api-and-cli-guides/api-guides/get-started-with-api/) para restaurar un deploy por ID. `--prod` puede reconstruir. |
 | [Firebase Hosting](https://firebase.google.com/docs/hosting/test-preview-deploy) | [Comprobación por cuenta, proyecto y sitio](#firebase-por-cuenta-y-proyecto) | Verifica el destino antes de autorizar la preview y comprueba su caducidad. Una clonación hacia `live` publica en producción. |
-| [Cloudflare Workers](https://developers.cloudflare.com/workers/wrangler/commands/workers/) | `luchtar cloudflare --verify` y cuenta del Worker | `versions upload` prepara la versión. `versions deploy` activa una existente. Consulta `versions list`, `versions view`, `deployments list` y `deployments status` antes de un [rollback](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/). |
-
-Para Cloudflare guarda un API token mínimo en el campo oculto, con ID para tokens de cuenta. Desconectar retira la copia local.
+| [Cloudflare Workers](https://developers.cloudflare.com/workers/wrangler/commands/workers/) | [Verificación por cuenta y Worker](#publicación-precompilada-de-cloudflare) | `versions upload` prepara la versión. `versions deploy` activa una existente. Consulta `versions list`, `versions view`, `deployments list` y `deployments status` antes de un [rollback](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/). |
 
 ## Vercel por usuario, equipo y proyecto
 
@@ -98,6 +96,27 @@ Para una acción nativa autorizada por separado, `luchtar netlify <comando nativ
 
 ## Publicación precompilada de Cloudflare
 
+### Seleccionar el destino
+
+Consulta las [filas de Cloudflare](../docs/PRODUCT.md#cloudflare-workers) con `luchtar cloudflare --accounts`. Mantén privados los IDs. Con una sola fila basta `luchtar cloudflare --verify` para comprobar el token. Para el Worker, usa el ID de cuenta y el nombre efectivo. Si eliges la fila original, antepone `--default` a `--account`. Una cuenta que falta nunca recurre al token original.
+
+```bash
+destino=(--account "$CUENTA_ID" --worker "$WORKER")
+luchtar cloudflare "${destino[@]}" --verify
+```
+
+La verificación hace un [GET de despliegues](https://developers.cloudflare.com/api/workers/deployments/methods/list/). Espera `CLOUDFLARE_WORKER_VERIFIED` y salida 0. Distingue token rechazado, consulta restringida y destino ausente. Un fallo de red queda sin confirmar. No solicita privilegios generales, carga código ni activa versiones.
+
+Con [entornos de Wrangler](https://developers.cloudflare.com/workers/wrangler/environments/), usa el `name` declarado en el entorno o el nombre base con el sufijo del entorno. Ejemplo para `app` con `env.test` y sin nombre propio en esa sección.
+
+```bash
+luchtar cloudflare --account "$CUENTA_ID" --worker app-test --verify --env=test --config=wrangler.toml
+```
+
+Para verificar u operar versiones, `--config` selecciona el archivo que se coteja. Si lo omites se busca la configuración Wrangler más cercana en la carpeta o sus ancestros. Se admite TOML y JSON estricto, incluso en archivos con extensión JSONC si no contienen comentarios ni comas finales. Ante ambigüedad, `legacy_env=false` o discrepancias de cuenta, nombre o entorno, detente. Para un entorno explícito se necesita su sección. Wrangler recibe el nombre efectivo y el ID de cuenta en un directorio temporal para operar versiones.
+
+### Compilar y publicar
+
 Construye sin credenciales de Cloudflare. Ejemplo de build local con Wrangler en el directorio del proyecto:
 
 ```bash
@@ -108,14 +127,16 @@ Construye sin credenciales de Cloudflare. Ejemplo de build local con Wrangler en
 )
 ```
 
-Revisa módulos, sourcemaps y assets. En `publish.json` declara `main`, `assets.directory` o ambos. Mantén cuenta, rutas, bindings y fecha de compatibilidad del destino. Usa JSON estricto sin claves duplicadas. Excluye `build.command`, Containers, Sites y Pages también en `env`. Para Cap'n Proto usa `unsafe.capnp.compiled_schema`.
+Revisa módulos, sourcemaps y assets. En `publish.json` declara `name`, `account_id` y `main`, `assets.directory` o ambos. Mantén cuenta, rutas, bindings y fecha de compatibilidad del destino. Usa JSON estricto sin claves duplicadas. Excluye `build.command`, Containers, Sites y Pages también en `env`. Para Cap'n Proto usa `unsafe.capnp.compiled_schema`.
 
-Elige una operación. La segunda también activa el Worker y aplica configuración.
+Indica el destino también en los comandos que antes usaban el único token. Con autorización para cargar, prepara una versión sin activarla. Si usas un entorno, añade el mismo `--env` a cada paso.
 
 ```bash
-luchtar cloudflare versions upload --config=publish.json --no-bundle
-luchtar cloudflare deploy --config=publish.json --no-bundle
+luchtar cloudflare "${destino[@]}" versions upload --config=publish.json --no-bundle
+luchtar cloudflare "${destino[@]}" versions list --config=publish.json --json
 ```
+
+La activación requiere autorización aparte. Usa `versions deploy "$VERSION_ID@100%" --config=publish.json` con el mismo prefijo de destino. La alternativa `deploy --config=publish.json --no-bundle` carga y activa en una sola operación. Para una simulación sin entregar el token añade `--dry-run`.
 
 El launcher exige Wrangler 4 estable, intérprete verificado y soporte de configuración explícita, `--no-bundle`, `--env-file` y, para deploy, `--no-autoconfig`. Admite `--env`, `--dry-run`, `--outdir`, `--outfile`, `--message` y `--tag` una vez tras el comando. Pasa un [archivo de entorno vacío](https://developers.cloudflare.com/workers/wrangler/system-environment-variables/). Conserva las variables declaradas en Wrangler y el entorno seleccionado. Revalida la configuración antes de ejecutar con el token y entorno restringido. Mantén estables configuración y artefactos. Wrangler aún inspecciona módulos y assets.
 

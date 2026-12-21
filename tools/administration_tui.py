@@ -898,6 +898,7 @@ class Administration:
         supabase = name == "Supabase"
         vercel = name == "Vercel"
         netlify = name == "Netlify"
+        cloudflare = name == "Cloudflare"
         oci_saved = False
         last_verification = None
         while True:
@@ -918,7 +919,7 @@ class Administration:
             if netlify:
                 options = [("configure", "Preparar herramienta")]
             info = [state_row("Herramienta", installed)]
-            if installed == "Instalado" or name == "Cloudflare":
+            if installed == "Instalado" or cloudflare:
                 if oci:
                     try:
                         options, profile, profiles, snapshots = self.oci_options(info, just_saved=oci_saved)
@@ -939,13 +940,14 @@ class Administration:
                 elif firebase:
                     accounts = self.providers.firebase_accounts(self.providers.probe)
                     options = self.firebase_options(accounts, info)
-                elif netlify:
+                elif netlify or cloudflare:
                     try:
-                        accounts = self.providers.netlify_accounts()
+                        accounts = (self.providers.cloudflare_accounts() if cloudflare else
+                                    self.providers.netlify_accounts())
                     except (OSError, ValueError, RuntimeError):
                         accounts = {}
                         options = []
-                        info.append("Configuración OAuth de Netlify CLI ilegible o insegura.")
+                        info.append(f"Configuración de {name} ilegible o insegura.")
                     else:
                         options = [("account:" + uid, label) for uid, label in accounts.items()]
                         options.append(("add", "Agregar cuenta"))
@@ -973,7 +975,7 @@ class Administration:
                     info.append(state_row("Última verificación", last_verification))
                 else:
                     info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
-                if not (oci or gcloud or firebase or supabase or netlify) and name not in ("AWS CLI v2", "Vercel"):
+                if not (oci or gcloud or firebase or supabase or netlify or cloudflare) and name not in ("AWS CLI v2", "Vercel"):
                     options += [("verify", "Verificar — Consultar estado y sesión"),
                                 ("disconnect", "Desconectar — Retirar sesión local")]
             if netlify and os.path.lexists(self.providers.netlify_reference_path()):
@@ -993,7 +995,7 @@ class Administration:
                     self.versions(native_name, provider)
                 continue
             selected = {}
-            if (firebase or supabase or vercel or (netlify and choice != "pat")) and installed == "Instalado":
+            if cloudflare or (installed == "Instalado" and (firebase or supabase or vercel or (netlify and choice != "pat"))):
                 account = None
                 if choice.startswith("account:"):
                     account = choice.split(":", 1)[1]
@@ -1004,9 +1006,11 @@ class Administration:
                     if choice in (None, "back"):
                         continue
                 elif choice != "add":
-                    if vercel or netlify or not accounts or len(accounts) != 1:
+                    if vercel or netlify or cloudflare or not accounts or len(accounts) != 1:
                         continue
                     account = next(iter(accounts))
+                if cloudflare:
+                    selected["account"] = account
                 if vercel and choice != "add":
                     selected["account"] = accounts[account]
                 if firebase:
@@ -1016,7 +1020,9 @@ class Administration:
                         selected["account"] = account
             try:
                 with self.native_cwd(name) as cwd:
-                    if netlify and installed == "Instalado" and choice != "pat":
+                    if cloudflare and choice in ("add", "repair"):
+                        self.providers.configure_cloudflare(self.ui, reconnect=choice == "repair", profile=account)
+                    elif netlify and installed == "Instalado" and choice != "pat":
                         try:
                             self.providers.netlify_oauth(self.ui, choice, account)
                         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):

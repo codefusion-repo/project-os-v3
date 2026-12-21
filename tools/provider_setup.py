@@ -393,8 +393,8 @@ PROVIDER_GUIDANCE = {
         "Agregar cuenta crea una sesión aislada y conserva las demás.",
         "ChatGPT elige la cuenta y el destino por operación. El Job verifica los tres IDs."),
     "Cloudflare": (
-        "Introduce un API token de mínimo alcance en el campo oculto. Usa la cuenta y el Worker explícitos.",
-        "Usa el subcomando cloudflare para publicar artefactos precompilados. Verificar consulta el API token."),
+        "Agrega una cuenta por ID con un API token de mínimo alcance. La fila default conserva el token original.",
+        "Verificar comprueba el token. El Job selecciona cuenta, Worker y entorno por operación."),
     "Netlify": (
         "Agregar cuenta abre una sesión OAuth aislada. El PAT de servicio usa Infisical.",
         "ChatGPT elige cuenta y destino por operación. Cada Job comprueba usuario, equipo y sitio."),
@@ -1320,6 +1320,7 @@ CLOUDFLARE_VERIFICATION = {
     "cloudflare_rejected": "Cloudflare rechazó el API token o lo devolvió deshabilitado. Usa Reconectar.",
     "cloudflare_restricted": "Cloudflare restringió la consulta. Comprueba el ámbito y los permisos del token.",
     "cloudflare_identity_restricted": "API token activo. La consulta de identidad está restringida.",
+    "cloudflare_missing": "Worker o entorno ausente en la cuenta seleccionada.",
     "cloudflare_unconfirmed": "Cloudflare sin confirmar. Comprueba la conexión y vuelve a verificar.",
 }
 
@@ -1329,12 +1330,37 @@ def valid_cloudflare_token(token):
             and not token.startswith(("cfoat_", "cfort_")))
 
 
-def cloudflare_token_path():
-    return Path.home() / ".config/project-os/cloudflare/token.json"
+def cloudflare_token_path(profile="default"):
+    folder = Path.home() / ".config/project-os/cloudflare"
+    if profile == "default":
+        return folder / "token.json"
+    if not CLOUDFLARE_ACCOUNT_ID.fullmatch(profile):
+        raise ValueError("CLOUDFLARE_TARGET")
+    return folder / (profile + ".json")
 
 
-def read_cloudflare_token():
-    path = cloudflare_token_path()
+def cloudflare_accounts():
+    # The original token stays in place. Inventory never needs to read a token.
+    folder = cloudflare_token_path().parent
+    if not os.path.lexists(folder):
+        return {}
+    if not owned_directory(folder):
+        raise PermissionError
+    rows = {}
+    for path in sorted(folder.glob("*.json")):
+        if path.name == "token.json":
+            key = "default"
+        elif CLOUDFLARE_ACCOUNT_ID.fullmatch(path.stem):
+            key = path.stem
+        else:
+            continue
+        if private_provider_file(path, limit=4096):
+            rows[key] = "default · API token original" if key == "default" else "Cuenta · " + key
+    return rows
+
+
+def read_cloudflare_token(profile="default"):
+    path = cloudflare_token_path(profile)
     if not private_provider_file(path, limit=4096):
         return None, None
     try:
@@ -1347,7 +1373,8 @@ def read_cloudflare_token():
             data = json.loads(stream.read(4096))
         token, account = data["token"], data["account"]
         if valid_cloudflare_token(token) and (account is None or (isinstance(account, str) and CLOUDFLARE_ACCOUNT_ID.fullmatch(account))):
-            return token, account
+            if profile == "default" or account in (None, profile):
+                return token, account
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return None, None
@@ -1363,14 +1390,16 @@ def cloudflare_api(endpoint, token):
                                               "Accept": "application/json"})
     try:
         with urllib.request.build_opener(NoRedirect()).open(request, timeout=15) as response:
-            data = json.loads(response.read(65536))
-        if data.get("success") is True and isinstance(data.get("result"), dict):
+            data = json.loads(response.read(1024 * 1024))
+        if data.get("success") is True and isinstance(data.get("result"), (dict, list)):
             return data["result"], None
     except urllib.error.HTTPError as exc:
         code = exc.code
         exc.close()
-        if code == 401:
+        if code == 401 or (code == 400 and endpoint.endswith("/tokens/verify")):
             return None, "cloudflare_rejected"
+        if code == 404 and endpoint.endswith("/deployments"):
+            return None, "cloudflare_missing"
         if code == 403:
             return None, "cloudflare_restricted"
     except (OSError, ValueError, AttributeError, http.client.HTTPException):
@@ -1378,14 +1407,14 @@ def cloudflare_api(endpoint, token):
     return None, "cloudflare_unconfirmed"
 
 
-def verify_cloudflare_token(token, account):
+def verify_cloudflare_token(token, account, *, target=None):
     if not token:
         return False, None, "cloudflare_token_required"
     endpoint = f"/accounts/{account}/tokens/verify" if account else "/user/tokens/verify"
     result, diagnostic = cloudflare_api(endpoint, token)
     if diagnostic:
         return False, None, diagnostic
-    status = result.get("status")
+    status = result.get("status") if isinstance(result, dict) else None
     if status == "expired":
         return False, None, "cloudflare_expired"
     if status == "disabled":
@@ -1395,11 +1424,18 @@ def verify_cloudflare_token(token, account):
     if account:
         # The official endpoint confirms the account scope. Its result.id is the token ID.
         return True, account, None
+    if target and target != "default":
+        # An active user token may have no Workers access in the selected account.
+        scripts, error = cloudflare_api(f"/accounts/{target}/workers/scripts", token)
+        if error or not isinstance(scripts, list):
+            return False, None, error or "cloudflare_unconfirmed"
     holder, diagnostic = cloudflare_api("/user", token)
     if diagnostic == "cloudflare_restricted":
         return True, None, "cloudflare_identity_restricted"
     if diagnostic:
         return False, None, diagnostic
+    if not isinstance(holder, dict):
+        return False, None, "cloudflare_unconfirmed"
     for field in ("email", "id"):
         identity = holder.get(field)
         if isinstance(identity, str) and re.fullmatch(r"[!-~]{1,256}", identity) and token not in identity:
@@ -1407,42 +1443,96 @@ def verify_cloudflare_token(token, account):
     return True, None, None
 
 
-def wrangler_uses_token(args):
-    # Inspect only the command path and Wrangler's credential-related global flags.
-    # Publication has a separate contract; other commands with project execution
-    # stay outside token dispatch.
-    flags = {"--cwd", "--config", "-c", "--env", "-e"}
-    blocked = {"--profile", "--no-profile", "--env-file", "--envFile", "--no-env-file", "--no-envFile",
-               "--install-skills", "--installSkills"}
-    if any(arg.partition("=")[0] in blocked for arg in args):
-        raise ValueError("WRANGLER_CREDENTIAL_OVERRIDE")
-    if args in ([], ["--help"], ["-h"], ["--version"], ["-v"]):
-        return False
-    words = iter(args)
-    path = []
-    for arg in words:
-        flag, equals, _ = arg.partition("=")
-        if flag in flags:
-            if not equals:
-                next(words, None)
-        elif arg.startswith("-"):
-            break
-        else:
-            path.append(arg)
-            if len(path) == 2:
+CLOUDFLARE_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,254}")
+
+
+def cloudflare_selection(args):
+    """Only a sole credential can be implicit, and only for an identity check."""
+    original = args[:1] == ["--default"]
+    if original:
+        args = args[1:]
+    if args == ["--verify"]:
+        if original:
+            return "default", None, None, args
+        accounts = cloudflare_accounts()
+        if len(accounts) > 1:
+            raise ValueError("CLOUDFLARE_TARGET")
+        return next(iter(accounts), "default"), None, None, args
+    if len(args) < 3 or args[0] != "--account" or not CLOUDFLARE_ACCOUNT_ID.fullmatch(args[1]):
+        raise ValueError("CLOUDFLARE_TARGET")
+    account = args[1]
+    profile = "default" if original else account
+    if args[2:] == ["--verify"]:
+        return profile, account, None, args[2:]
+    if len(args) < 5 or args[2] != "--worker" or not CLOUDFLARE_NAME.fullmatch(args[3]):
+        raise ValueError("CLOUDFLARE_TARGET")
+    return profile, account, args[3], args[4:]
+
+
+def cloudflare_target(config, account, worker, environment):
+    # The Job names the effective Worker, including any environment suffix.
+    if not isinstance(config, dict) or config.get("legacy_env", True) is not True:
+        raise ValueError("CLOUDFLARE_TARGET")
+    section = {}
+    if environment:
+        environments = config.get("env")
+        if not (CLOUDFLARE_NAME.fullmatch(environment) and isinstance(environments, dict)
+                and isinstance(environments.get(environment), dict)):
+            raise ValueError("CLOUDFLARE_TARGET")
+        section = environments[environment]
+    name = config.get("name", worker)
+    if environment:
+        if not isinstance(name, str):
+            raise ValueError("CLOUDFLARE_TARGET")
+        name = section.get("name", name + "-" + environment)
+    if name != worker or section.get("account_id", config.get("account_id", account)) != account:
+        raise ValueError("CLOUDFLARE_TARGET")
+
+
+def check_cloudflare_project(account, worker, environment, path):
+    if not path:
+        cwd = Path.cwd()
+        for root in (cwd, *cwd.parents):
+            found = [root / ("wrangler." + ext) for ext in ("toml", "jsonc", "json")
+                     if os.path.lexists(root / ("wrangler." + ext))]
+            if found:
+                path, = found
                 break
-    if path[:1] == ["rollback"] or tuple(path) in {
-            ("versions", "list"), ("versions", "view"), ("versions", "deploy"),
+    if not path:
+        if environment:
+            raise ValueError("CLOUDFLARE_TARGET")
+        return
+    path = Path(path)
+    try:
+        content = project_text(path)
+        if path.suffix == ".toml":
+            import tomllib
+            config = tomllib.loads(content)
+        else:
+            config = strict_json(content)
+    except (ValueError, OSError, RecursionError):
+        raise ValueError("CLOUDFLARE_TARGET") from None
+    cloudflare_target(config, account, worker, environment)
+
+
+def wrangler_operation(args):
+    """Separate target options from native arguments. No project discovery for version commands."""
+    publication = args[:1] == ["deploy"] or args[:2] == ["versions", "upload"]
+    size = 1 if args[0] in ("deploy", "rollback", "--verify") else 2
+    if size == 2 and tuple(args[:2]) not in {
+            ("versions", "list"), ("versions", "view"), ("versions", "upload"), ("versions", "deploy"),
             ("deployments", "list"), ("deployments", "status")}:
-        return True
-    raise ValueError("WRANGLER_TOKEN_COMMAND")
-
-
-def wrangler_publication_args(args):
-    """Accept only the native command paths and unambiguous long options."""
-    size = 1 if args[:1] == ["deploy"] else 2
+        raise ValueError("WRANGLER_TOKEN_COMMAND")
     options = {}
-    values = {"--config", "--env", "--outfile", "--outdir", "--message", "--tag"}
+    native = args[:size]
+    values = {"--config", "--env"}
+    switches = set()
+    if publication:
+        values.update(("--outfile", "--outdir", "--message", "--tag"))
+        switches.update(("--dry-run", "--no-bundle"))
+    elif args[0] != "--verify":
+        values.update(("--message", "--version-id", "--percentage"))
+        switches.update(("--yes", "--json"))
     pending = iter(args[size:])
     for arg in pending:
         flag, equals, value = arg.partition("=")
@@ -1451,21 +1541,30 @@ def wrangler_publication_args(args):
         if flag in values:
             if not equals:
                 value = next(pending, "")
-            if not value or (not equals and value.startswith("-")):
+            if not value or value.startswith("-"):
                 raise ValueError("WRANGLER_PUBLICATION_ARGS")
             options[flag] = value
-        elif flag in {"--dry-run", "--no-bundle"} and not equals:
+        elif flag in switches and not equals:
             options[flag] = None
+        elif (not publication and args[0] != "--verify"
+              and re.fullmatch(r"[a-fA-F0-9][a-fA-F0-9-]*(?:@\d+(?:\.\d+)?%)?", arg)):
+            native.append(arg)
         else:
             raise ValueError("WRANGLER_PUBLICATION_ARGS")
-    if "--config" not in options or "--no-bundle" not in options:
-        raise ValueError("WRANGLER_PUBLICATION_ARGS")
-    path = Path(options["--config"]).absolute()
-    options["--config"] = str(path)
-    if size == 1:
-        options["--no-autoconfig"] = None
-    return [*args[:size], *(flag if value is None else f"{flag}={value}"
-                           for flag, value in options.items())], path
+    path = options.get("--config")
+    environment = options.get("--env")
+    if publication:
+        if not path or "--no-bundle" not in options:
+            raise ValueError("WRANGLER_PUBLICATION_ARGS")
+        path = Path(path).absolute()
+        options["--config"] = str(path)
+        if size == 1:
+            options["--no-autoconfig"] = None
+    else:
+        options.pop("--config", None)
+        options.pop("--env", None)
+    native.extend(flag if value is None else f"{flag}={value}" for flag, value in options.items())
+    return native, path, environment, publication
 
 
 def read_wrangler_publication(path):
@@ -1477,22 +1576,14 @@ def read_wrangler_publication(path):
 
 
 def validate_wrangler_publication(path):
-    def invalid(*_):
+    def invalid():
         raise ValueError("WRANGLER_PUBLICATION_CONFIG")
-
-    def object_pairs(pairs):
-        data = dict(pairs)
-        # jsonc-parser builds JS objects via property assignment.
-        if len(pairs) != len(data) or "__proto__" in data:
-            invalid()
-        return data
 
     if path.suffix != ".json":
         invalid()
     try:
         content = read_wrangler_publication(path)
-        config = json.loads(content.decode("utf-8"), object_pairs_hook=object_pairs,
-                            parse_constant=invalid)
+        config = strict_json(content.decode("utf-8"))
     except (OSError, ValueError, RecursionError):
         raise ValueError("WRANGLER_PUBLICATION_CONFIG") from None
     if not isinstance(config, dict) or not isinstance(config.get("env", {}), dict):
@@ -1509,7 +1600,7 @@ def validate_wrangler_publication(path):
             if (not isinstance(schema, dict) or not isinstance(schema.get("compiled_schema"), str)
                     or not schema["compiled_schema"] or {"base_path", "source_schemas"} & schema.keys()):
                 invalid()
-    return content
+    return content, config
 
 
 def cloudflare_verification(result):
@@ -1521,36 +1612,66 @@ def cloudflare_verification(result):
             CLOUDFLARE_VERIFICATION["cloudflare_unconfirmed"])
 
 
-def configure_cloudflare(ui, *, reconnect):
-    path = cloudflare_token_path()
-    if private_provider_file(path, limit=4096) and not reconnect:
-        return native_verify("Cloudflare", NATIVE["Cloudflare"], ui, root=None)
+def configure_cloudflare(ui, *, reconnect, profile="default"):
+    if profile is None:
+        profile = ui.entry("ID de cuenta de destino (vacío cancela)")
+        if not profile:
+            return None
+        if not CLOUDFLARE_ACCOUNT_ID.fullmatch(profile):
+            ui.show("Cloudflare", ["ID de cuenta inválido."])
+            return False
+    path = cloudflare_token_path(profile)
+    exists = private_provider_file(path, limit=4096)
+    if exists and not reconnect:
+        ui.show("Cloudflare", ["Cuenta ya registrada. Usa Reconectar cuenta."])
+        return False
+    if reconnect and not exists:
+        return False
+    before = path.stat() if exists else None
+    if profile != "default":
+        kind = ui.menu("API token · " + profile, [
+            ("account", "Token de cuenta"), ("user", "Token de usuario"), ("back", "Volver")])
+        if kind not in ("user", "account"):
+            return None
+        account = profile if kind == "account" else None
     token = ui.entry("API token de Cloudflare (vacío cancela)", secret=True)
     if not token:
         return None
     if not valid_cloudflare_token(token):
         ui.show("Cloudflare", [CLOUDFLARE_VERIFICATION["cloudflare_rejected"]])
         return False
-    account = ui.entry("ID de cuenta para token de cuenta (vacío para token de usuario)")
+    if profile == "default":
+        account = ui.entry("ID de cuenta para token de cuenta (vacío para token de usuario)")
     if account and not CLOUDFLARE_ACCOUNT_ID.fullmatch(account):
         ui.show("Cloudflare", ["ID de cuenta inválido."])
         return False
-    result = verify_cloudflare_token(token, account or None)
+    if reconnect and profile == "default" and read_cloudflare_token()[1] != (account or None):
+        ui.show("Cloudflare", ["El ámbito original no coincide. Agrega otra cuenta."])
+        return False
+    result = verify_cloudflare_token(token, account or None, target=profile)
     ui.show("Cloudflare", [cloudflare_verification(result)])
     if not result[0]:
         return False
     if (any(os.path.lexists(p / ".git") for p in path.parents)
             or not owned_directory(path.parent, create=True, private=True)):
         raise PermissionError("Unsafe Cloudflare configuration directory")
-    private_provider_file(path, limit=4096)
-    write_private_provider_file(path, lambda stream: json.dump({"token": token, "account": account or None}, stream))
+
+    def unchanged():
+        return path.stat() == before if private_provider_file(path, limit=4096) else before is None
+
+    with session_change(path.parent):
+        if not write_private_provider_file(path, lambda stream: json.dump(
+                {"token": token, "account": account or None}, stream), before_replace=unchanged):
+            ui.show("Cloudflare", ["La cuenta cambió. Actualiza la lista."])
+            return False
     return True
 
 
 def cloudflare_command(args):
     """Run the existing token-restricted Wrangler operations with the dedicated credential."""
     errors = {
-        "WRANGLER_PUBLICATION_ARGS": "Usa deploy o versions upload con --config=ARCHIVO.json y --no-bundle.",
+        "CLOUDFLARE_TARGET": "Comprueba --account ID, --worker NOMBRE, --env y la configuración local. Para el token original usa --default.",
+        "WRANGLER_PUBLICATION_ARGS": "Opciones no admitidas. Para publicar usa --config=ARCHIVO.json y --no-bundle.",
         "WRANGLER_PUBLICATION_CONFIG": "Usa JSON de publicación válido y sin builds, Containers, Pages ni Sites.",
         "WRANGLER_PUBLICATION_VERSION": "La publicación requiere Wrangler 4 estable con las opciones de aislamiento.",
         "WRANGLER_ENV_FILE_REQUIRED": "Usa una versión de Wrangler con --env-file.",
@@ -1558,19 +1679,42 @@ def cloudflare_command(args):
         "WRANGLER_CREDENTIAL_OVERRIDE": "Opción incompatible con el canal de API token de Cloudflare.",
     }
     try:
-        if args == ["--verify"]:
-            result = verify_cloudflare_token(*read_cloudflare_token())
-            print(cloudflare_verification(result))
-            return 0 if result[0] else 1
-        publication = args[:1] == ["deploy"] or args[:2] == ["versions", "upload"]
-        if publication:
-            command_args, path = wrangler_publication_args(args)
-            content = validate_wrangler_publication(path)
-        else:
-            uses_token = wrangler_uses_token(args)
+        if args == ["--accounts"]:
+            print(json.dumps(list(cloudflare_accounts())))
+            return 0
+        info = args in ([], ["--help"], ["-h"], ["--version"], ["-v"])
+        publication = False
+        if info:
             command_args = args
+        else:
+            profile, account, worker, args = cloudflare_selection(args)
+            command_args, path, environment, publication = wrangler_operation(args)
+            if publication:
+                content, config = validate_wrangler_publication(path)
+                if not config.get("name"):
+                    raise ValueError("CLOUDFLARE_TARGET")
+                cloudflare_target(config, account, worker, environment)
+            elif worker:
+                check_cloudflare_project(account, worker, environment, path)
+            if args[0] == "--verify":
+                token, owner = read_cloudflare_token(profile)
+                if owner and account and owner != account:
+                    raise ValueError("CLOUDFLARE_TARGET")
+                result = verify_cloudflare_token(token, owner, target=None if worker else account)
+                if not result[0] or not worker:
+                    print(cloudflare_verification(result))
+                    return 0 if result[0] else 1
+                endpoint = f"/accounts/{account}/workers/scripts/{worker}/deployments"
+                data, error = cloudflare_api(endpoint, token)
+                if isinstance(data, dict):
+                    data = data.get("deployments")
+                if error or not isinstance(data, list):
+                    print(CLOUDFLARE_VERIFICATION[error or "cloudflare_unconfirmed"], file=sys.stderr)
+                    return 1
+                print("CLOUDFLARE_WORKER_VERIFIED")
+                return 0
         executable, search = credential_cli("wrangler")
-        with tempfile.TemporaryDirectory(prefix="project-os-wrangler-") as folder:
+        with tempfile.TemporaryDirectory(prefix="project-os-wrangler-", dir="/tmp") as folder:
             # No inherited credential variables, dotenv, OAuth state or project-local CLI config during probes.
             home = Path(folder)
             env = {**installer_environment(home), "PATH": search, "XDG_CONFIG_HOME": str(home / ".config"),
@@ -1593,19 +1737,25 @@ def cloudflare_command(args):
                     raise ValueError("WRANGLER_PUBLICATION_VERSION")
             if not publication and not re.search(r"(?m)^\s*--env-file\s", probe_wrangler("--help")):
                 raise ValueError("WRANGLER_ENV_FILE_REQUIRED")
-            if publication or uses_token:
-                token, _ = read_cloudflare_token()
-                if not token:
-                    print(CLOUDFLARE_VERIFICATION["cloudflare_token_required"], file=sys.stderr)
-                    return 1
-                if any(token in arg for arg in args):
-                    raise ValueError("WRANGLER_CREDENTIAL_OVERRIDE")
-                env["CLOUDFLARE_API_TOKEN"] = token
+            if not info:
+                if not publication:
+                    command_args.append("--name=" + worker)
+                env["CLOUDFLARE_ACCOUNT_ID"] = account
+                if "--dry-run" not in command_args:
+                    token, owner = read_cloudflare_token(profile)
+                    if not token:
+                        print(CLOUDFLARE_VERIFICATION["cloudflare_token_required"], file=sys.stderr)
+                        return 1
+                    if owner and owner != account:
+                        raise ValueError("CLOUDFLARE_TARGET")
+                    if any(token in arg for arg in command_args):
+                        raise ValueError("WRANGLER_CREDENTIAL_OVERRIDE")
+                    env["CLOUDFLARE_API_TOKEN"] = token
             if publication and read_wrangler_publication(path) != content:
                 raise ValueError("WRANGLER_PUBLICATION_CONFIG")
-            end = command_args.index("--") if "--" in command_args else len(command_args)
-            command = [executable, *command_args[:end], "--env-file=/dev/null", *command_args[end:]]
-            return subprocess.run(command, env=env, umask=0o077, check=False).returncode
+            command = [executable, *command_args, "--env-file=/dev/null"]
+            return subprocess.run(command, cwd=None if publication else home, env=env,
+                                  umask=0o077, check=False).returncode
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(errors.get(str(exc), "Operación Cloudflare sin confirmar. Comprueba Wrangler y la sesión."),
               file=sys.stderr)
@@ -2880,10 +3030,7 @@ def disconnect_oci(ui, profile="DEFAULT", snapshots=None):
 
 
 def native_session_state(name, provider):
-    if name == "Cloudflare":
-        return ("API token guardado · usa Verificar" if os.path.lexists(cloudflare_token_path()) else
-                "Sin API token configurado")
-    if name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Netlify"}:
+    if name in {"AWS CLI v2", "OCI CLI", "Google Cloud CLI", "Netlify", "Cloudflare"}:
         return "Consulta el acceso nativo con Verificar."
     if name == "ADB":
         return "Consulta los dispositivos con Verificar."
@@ -3032,8 +3179,13 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
             methods = [native_method("native_oauth", "Netlify", "netlify"),
                        method("pat_via_infisical", f"{launcher} netlify --verify", machine(pat=True), route=f"{launcher} netlify")]
         elif name == "Cloudflare":
-            methods = [method("api_token", f"{launcher} cloudflare --verify",
-                              configured(cloudflare_token_path(), limit=4096), route=f"{launcher} cloudflare")]
+            try:
+                accounts = cloudflare_accounts()
+                state = "configured" if accounts else "not_configured"
+            except (OSError, ValueError):
+                accounts, state = {}, "unknown"
+            check = "--accounts" if len(accounts) > 1 else "--verify"
+            methods = [method("api_token", f"{launcher} cloudflare {check}", state, route=f"{launcher} cloudflare")]
         elif name == "Resend":
             tools = ("project-os-resend",)
             methods = [method("api_key", "project-os-resend verify", configured(config / "resend/session.json"))]
@@ -4615,7 +4767,7 @@ def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=
                                 observe=observe, diagnose=diagnose, profile=profile)
     run = run or (lambda args: probe(args, cwd=root))
     if name == "Cloudflare":
-        result = verify_cloudflare_token(*read_cloudflare_token())
+        result = verify_cloudflare_token(*read_cloudflare_token(account or "default"), target=account)
         ui.show(name, [cloudflare_verification(result)])
         return result[0]
     if name == "Supabase":
@@ -4698,17 +4850,22 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None, accoun
     run = run or (lambda args: probe(args, cwd=root))
     launch = launch or (lambda args: execute(args, cwd=root))
     if name == "Cloudflare":
-        path = cloudflare_token_path()
+        path = cloudflare_token_path(account or "default")
         try:
             if not private_provider_file(path, limit=4096):
                 if owned_directory(path.parent):
                     sync_provider_directory(path.parent)
                 ui.show(name, ["Sin API token local."])
                 return False
+            before = path.stat()
             if not ui.confirm("Desconectar Cloudflare", [
-                    "Retira el API token local. La revocación remota se gestiona en Cloudflare."]):
+                    account or "default", "Retira solo este API token local. La revocación remota se gestiona en Cloudflare."]):
                 return False
-            path.unlink(missing_ok=True)
+            with session_change(path.parent):
+                if not private_provider_file(path, limit=4096) or path.stat() != before:
+                    ui.show(name, ["La cuenta cambió. Actualiza la lista."])
+                    return False
+                path.unlink()
             sync_provider_directory(path.parent)
         except OSError:
             ui.show(name, ["No se confirmó la retirada del API token local."])
