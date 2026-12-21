@@ -450,7 +450,10 @@ def serve_with_worker(server, jobs, verifier, readiness, *, sockets=None):
     thread = threading.Thread(target=worker)
     thread.start()
     try:
-        server.run(sockets=sockets)
+        if sockets is None:
+            server.run()
+        else:
+            server.run(sockets=sockets)
     finally:
         stop.set()
         thread.join()
