@@ -4968,10 +4968,11 @@ def github_root(*, create=False):
 def github_stamp(directory):
     if not prepare_native_gh(None, verify_only=True, directory=directory):
         raise PermissionError
-    if directory != native_gh_directory() and set(directory.iterdir()) != {directory / "hosts.yml"}:
+    # gh can migrate hosts.yml on first read if its matching config.yml was discarded.
+    files = (directory / "hosts.yml", directory / "config.yml")
+    if directory != native_gh_directory() and set(directory.iterdir()) != set(files):
         raise PermissionError
-    info = (directory / "hosts.yml").lstat()
-    return info.st_dev, info.st_ino, info.st_ctime_ns
+    return tuple((s.st_dev, s.st_ino, s.st_ctime_ns) for s in map(Path.lstat, files))
 
 
 def github_accounts():
@@ -5118,6 +5119,7 @@ def github_action(ui, action, account):
                 if github_stamp(directory) != before:
                     raise ValueError
                 hosts.unlink()
+                (directory / "config.yml").unlink()
                 directory.rmdir()
             ui.show(title, ["Cuenta desconectada."])
         return
@@ -5143,18 +5145,15 @@ def github_action(ui, action, account):
                     "--insecure-storage"], cwd=home, env=env):
             ui.show(title, ["Conexión interrumpida o fallida. Se conserva la sesión local anterior."])
             return
-        if not prepare_native_gh(None, verify_only=True, directory=candidate) or github_login(gh, env, home) != account:
-            ui.show(title, ["La sesión no corresponde al login solicitado o el almacenamiento no es privado."])
+        verified = github_stamp(candidate)
+        if github_login(gh, env, home) != account or github_stamp(candidate) != verified:
+            ui.show(title, ["La sesión no corresponde al login solicitado."])
             return
-        # Publish only the private native file. Leave other profiles available during OAuth.
         if before is None:
-            ready = home / "ready"
-            ready.mkdir(mode=0o700)
-            (candidate / "hosts.yml").rename(ready / "hosts.yml")
             with session_change(root):
                 if os.path.lexists(directory):
                     raise FileExistsError
-                ready.rename(directory)
+                candidate.rename(directory)
         else:
             with session_change(directory):
                 if github_stamp(directory) != before:

@@ -36,6 +36,7 @@ class GithubSetup(unittest.TestCase):
 
     def session(self, path, name):
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (path / "config.yml").touch(mode=0o600)
         hosts = path / "hosts.yml"
         hosts.touch(mode=0o600)
         hosts.write_text(name)
@@ -175,6 +176,13 @@ class GithubSetup(unittest.TestCase):
         self.assertIn("Cuenta gh · other", lines)
         self.assertIn("Autor Git · sin confirmar", lines)
         self.assertEqual(self.default.read_text(), "operator")
+
+    def test_missing_native_config_blocks_before_gh_can_migrate_credentials(self):
+        hosts = self.session(setup.github_root(create=True) / "alice", "alice")
+        (hosts.parent / "config.yml").unlink()
+        self.assertFalse(setup.github_verify(self.repo, "alice")[0])
+        self.assertFalse(self.calls)
+        self.assertEqual(hosts.read_text(), "alice")
 
     def test_unsafe_or_wrong_session_never_falls_back(self):
         root = setup.github_root(create=True)
