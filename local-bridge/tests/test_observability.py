@@ -31,6 +31,9 @@ class BrowserObservationTests(unittest.TestCase):
                  patch("project_os_bridge.lifecycle.systemctl", side_effect=systemctl):
                 record_browser_connection(verifier)
                 self.assertIsNotNone(browser_connection(verifier))
+                save(state / "tunnel-controls.json", {})
+                self.assertIsNone(browser_connection(verifier))
+                record_browser_connection(verifier)
                 invocation = "b" * 32
                 self.assertIsNone(browser_connection(verifier))
                 invocation = "a" * 32

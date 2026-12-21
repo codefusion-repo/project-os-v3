@@ -1852,7 +1852,7 @@ class CleanInstallRegressions(unittest.TestCase):
 
 class ContextualBridgeMenu(unittest.TestCase):
     def state(self, **overrides):
-        return {"prepared": True, "browser_enabled": True, "browser_marker": True,
+        return {"prepared": True, "browser_global": True, "browser_enabled": True, "browser_marker": True,
                 "revision": "a" * 40, "service": {"active": "active", "pending_job": False},
                 "maintenance_enabled": True, "maintenance_state": "idle", **overrides}
 
@@ -1878,13 +1878,13 @@ class ContextualBridgeMenu(unittest.TestCase):
 
     def test_single_tunnel_has_direct_actions(self):
         url = "https://api.openai.com/v1/mcp/tunnel_one"
-        rows = {url: {"state": "running", "name": "Trabajo", "enabled": True}}
+        rows = {url: {"state": "running", "name": "Trabajo", "enabled": True, "browser": True}}
         admin, ui = self.admin(["stop-tunnel", "back"])
         with (patch.object(admin, "status", return_value=self.state(active_jobs=1)),
               patch.object(admin, "query", return_value=rows), patch.object(admin, "action") as action):
             admin.bridge()
         menu = ui.menu.call_args
-        self.assertIn("Trabajo · En ejecución", menu.kwargs["descriptions"])
+        self.assertIn("Trabajo · En ejecución · Browser autorizado", menu.kwargs["descriptions"])
         self.assertNotIn(url, dict(menu.args[1]))
         self.assertNotIn("start-tunnel", dict(menu.args[1]))
         self.assertEqual(dict(menu.args[1])["stop-tunnel"], "Desconectar")
@@ -1893,9 +1893,11 @@ class ContextualBridgeMenu(unittest.TestCase):
     def test_mixed_tunnels_individual_and_global_actions(self):
         one = "https://api.openai.com/v1/mcp/tunnel_one"
         two = one + "_two"
-        rows = {one: {"state": "running", "name": "", "enabled": True},
-                two: {"state": "stopped", "name": "Trabajo", "enabled": False}}
-        for choices, operation, targets in (([one, "stop-tunnel"], "stop", [one]),
+        rows = {one: {"state": "running", "name": "", "enabled": True, "browser": False},
+                two: {"state": "stopped", "name": "Trabajo", "enabled": False, "browser": True}}
+        for choices, operation, targets in (([one, "grant-tunnel"], "grant", [one]),
+                                            ([two, "revoke-tunnel"], "revoke", [two]),
+                                            ([one, "stop-tunnel"], "stop", [one]),
                                             ([two, "start-tunnel"], "start", [two]),
                                             (["start-tunnel"], "start", []), (["stop-tunnel"], "stop", [])):
             admin, ui = self.admin(choices + ["back"])
@@ -1903,23 +1905,33 @@ class ContextualBridgeMenu(unittest.TestCase):
                   patch.object(admin, "query", return_value=rows), patch.object(admin, "action") as action):
                 admin.bridge()
             options = dict(ui.menu.call_args_list[0].args[1])
-            self.assertEqual(options[two], "Trabajo · Detenido")
+            self.assertEqual(options[two], "Trabajo · Detenido · Browser autorizado")
+            self.assertNotIn("pause", options)
+            if targets:
+                self.assertIn(choices[1], dict(ui.menu.call_args_list[1].args[1]))
             self.assertEqual(options["start-tunnel"], "Iniciar todos")
             self.assertEqual(options["stop-tunnel"], "Desconectar todos")
             self.assertEqual(options["verify-tunnel"], "Verificar todos")
             action.assert_called_once_with("control-tunnel", "a" * 40, operation, *targets)
 
+    def test_normal_stop_is_separate_from_emergency(self):
+        admin, ui = self.admin(["pause", "back"])
+        with (patch.object(admin, "status", return_value=self.state()),
+              patch.object(admin, "query", return_value={}), patch.object(admin, "action") as action):
+            admin.bridge()
+        self.assertTrue({"pause", "disconnect"} <= dict(ui.menu.call_args.args[1]).keys())
+        action.assert_called_once_with("pause", "a" * 40)
+
     def test_tunnel_verification_and_safe_credential_changes(self):
         url = "https://api.openai.com/v1/mcp/tunnel_one"
-        rows = {url: {"state": "stopped", "name": "", "enabled": False}}
+        rows = {url: {"state": "stopped", "name": "", "enabled": False, "browser": False}}
         admin, ui = self.admin(["verify-tunnel", "renew-tunnel", "remove-tunnel", "back"])
         with (patch.object(admin, "status", return_value=self.state()),
               patch.object(admin, "query", return_value=rows) as query, patch.object(admin, "action") as action):
             admin.bridge()
             query.assert_any_call("verify-tunnel", url)
             action.assert_not_called()
-            stopped = self.state(browser_marker=False, browser_enabled=False,
-                                 service={"active": "inactive", "pending_job": False})
+            stopped = self.state(service={"active": "inactive", "pending_job": False})
             admin.tunnel_action("renew-tunnel", dict(stopped, active_jobs=1), url)
             action.assert_not_called()
             admin.tunnel_action("add-tunnel", stopped, None)

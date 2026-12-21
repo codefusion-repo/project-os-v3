@@ -11,7 +11,7 @@ from subprocess import TimeoutExpired
 
 from .lifecycle import UNIT, systemctl
 from .local_recovery import quiescent
-from .maintenance import TUNNEL_CONTROLS as CONTROLS, private_bytes, read_json, save, sync_dir
+from .maintenance import TUNNEL_CONTROLS as CONTROLS, marker_stamp, private_bytes, read_json, save, sync_dir
 from .maintenance_guard import require_no_local_recovery
 from .readiness import read_metadata, verify_metadata
 from .service_setup import prompt_runtime_key, valid_runtime_key, write_new
@@ -53,6 +53,7 @@ def controls(state):
     for url, entry in data.items():
         validate_resource(url)
         if (not isinstance(entry, dict) or type(entry.get("enabled")) is not bool
+                or type(entry.get("browser", False)) is not bool
                 or not isinstance(entry.get("name"), str)
                 or not re.fullmatch(r"[\w .-]{0,64}", entry["name"])):
             raise ValueError("Invalid tunnel settings")
@@ -69,28 +70,57 @@ def save_bounded(path, data):
     save(path, data)
 
 
-def select(root, primary, target, *, enable, cold=False, name=None):
-    """Caller holds the maintenance and lifecycle locks. None targets all."""
-    urls = resources(root, primary)
-    if not urls or (target is not None and target not in urls):
-        raise ValueError("Unknown tunnel")
+def registered(root, primary):
+    """Migrate only explicit, previously enabled clients behind the global opt-in."""
     state = root / "state"
     settings = controls(state)
-    for url in urls:
-        entry = settings.setdefault(url, {"enabled": True, "name": ""})
-        if target is None or url == target:
-            if name is None:
+    # During a fenced restart the marker is suspended, not withdrawn.
+    opted_in = os.path.lexists(state / BROWSER_ACCESS)
+    result = {}
+    for url in resources(root, primary):
+        entry = settings.get(url, {})
+        result[url] = {"name": entry.get("name", ""), "enabled": selected(settings, url),
+                       "browser": opted_in and entry.get("browser", entry.get("enabled", False))}
+    return result
+
+
+def reconcile(state, settings):
+    """Caller excludes the supervisor's status writer and other settings writers."""
+    if settings != controls(state):
+        save_bounded(state / CONTROLS, settings)
+    path = state / OBSERVATION
+    if os.path.lexists(path):
+        record = read_json(path)
+        clients = record["clients"]
+        if not isinstance(clients, dict):
+            raise ValueError("Invalid tunnel status")
+        if clients.keys() - settings.keys():
+            record["clients"] = {url: row for url, row in clients.items() if url in settings}
+            save(path, record)
+
+
+def select(root, primary, target, *, enable=None, cold=False, name=None, browser=None):
+    """Caller holds maintenance and lifecycle locks. Only connection can target all."""
+    state = root / "state"
+    access = state / BROWSER_ACCESS
+    if os.path.lexists(access):
+        marker_stamp(access, b"")
+    settings = registered(root, primary)
+    if not settings or (target is None and enable is None) or (target is not None and target not in settings):
+        raise ValueError("Unknown tunnel")
+    if browser is not None:
+        settings[target]["browser"] = browser
+    elif name is not None:
+        if not re.fullmatch(r"[\w .-]{0,64}", name):
+            raise ValueError("Invalid tunnel name")
+        settings[target]["name"] = name
+    else:
+        for url, entry in settings.items():
+            if target is None or url == target:
                 entry["enabled"] = enable
-            elif re.fullmatch(r"[\w .-]{0,64}", name):
-                entry["name"] = name
-            else:
-                raise ValueError("Invalid tunnel name")
-        elif cold:
-            entry["enabled"] = False
-    if primary not in urls:
-        settings[primary] = {"enabled": False, "name": ""}
-        urls.append(primary)
-    save_bounded(state / CONTROLS, {url: settings[url] for url in urls})
+            elif cold:
+                entry["enabled"] = False
+    save_bounded(state / CONTROLS, settings)
 
 
 def change(maintenance, primary, resource, key=None, *, renew=False):
@@ -99,20 +129,23 @@ def change(maintenance, primary, resource, key=None, *, renew=False):
     if key is not None and not valid_runtime_key(key):
         raise ValueError("Invalid credential")
     with quiescent(maintenance):
-        root = maintenance.root
+        root, state = maintenance.root, maintenance.state
         require_no_local_recovery(root)
-        if os.path.lexists(maintenance.state / BROWSER_ACCESS):
-            raise PermissionError("Withdraw Browser access first")
+        if os.path.lexists(state / BROWSER_ACCESS):
+            marker_stamp(state / BROWSER_ACCESS, b"")
         maintenance.idle_jobs(check_schema=True)
+        settings = registered(root, primary)
+        if (resource in settings) != (renew or key is None):
+            raise ValueError("Duplicate or unknown tunnel")
+        # Forget stale authority before publishing a replacement credential.
+        if key is not None and not renew:
+            reconcile(state, settings)
+            settings[resource] = {"enabled": False, "browser": False, "name": ""}
+            save_bounded(state / CONTROLS, settings)
         service = root / "service"
         if resource == primary:
             path = service / "runtime-key"
-            exists = bool(private_bytes(path, 4096))
-            if exists != (renew or key is None):
-                raise ValueError("Duplicate or unknown tunnel")
-            if key is None:
-                # Deny the retained local readiness listener before erasing the key.
-                select(root, primary, primary, enable=False)
+            private_bytes(path, 4096)
             with tempfile.TemporaryDirectory(dir=service) as folder:
                 staged = Path(folder) / "runtime-key"
                 write_new(staged, (key or "").encode("ascii"))
@@ -123,10 +156,12 @@ def change(maintenance, primary, resource, key=None, *, renew=False):
             if key is None:
                 del entries[resource]
             else:
-                if (resource in entries) != renew:
-                    raise ValueError("Duplicate or unknown tunnel")
                 entries[resource] = key
             save_bounded(service / "tunnels.json", entries)
+        if key is None:
+            del settings[resource]
+        if key is None or renew:
+            reconcile(state, settings)
 
 
 def add_interactive(maintenance, primary, resource=None):
@@ -156,13 +191,14 @@ def observed(state):
 
 def inventory(root, verifier, active, *, verify=False, target=None):
     state = root / "state"
-    settings = controls(state)
+    settings = registered(root, verifier.resource)
     clients = observed(state) if active else {}
     rows = {}
-    for url in resources(root, verifier.resource):
+    for url, entry in settings.items():
         if target is not None and target != url:
             continue
-        enabled = active and selected(settings, url)
+        enabled = active and entry["enabled"]
+        browser = entry["browser"] and verifier.enabled()
         status = "unknown" if active else "stopped"
         client = clients.get(url)
         if (isinstance(client, list) and len(client) == 2 and client[0] in ("running", "retrying", "stopped")
@@ -176,9 +212,8 @@ def inventory(root, verifier, active, *, verify=False, target=None):
                     private_file(ca)
                     context = ssl.create_default_context(cafile=str(ca))
                     verify_metadata(read_metadata(context, port), verifier, resource=url)
-                    status = "verified" if enabled and verifier.enabled() else "revoked"
+                    status = "verified"
                 except (OSError, ValueError, RuntimeError, http.client.HTTPException):
                     status = "failed"
-        rows[url] = {"name": settings.get(url, {}).get("name", ""),
-                     "state": status, "enabled": enabled}
+        rows[url] = {"name": entry["name"], "browser": browser, "state": status, "enabled": enabled}
     return rows

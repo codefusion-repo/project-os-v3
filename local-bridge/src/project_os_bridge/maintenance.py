@@ -26,6 +26,7 @@ import time
 FLAG = "allow-remote-maintenance"
 FLAGS = ("allow-browser",)
 TUNNEL_CONTROLS = "tunnel-controls.json"
+TUNNEL_BROWSER = "browser"
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 PATH = re.compile(r"/[A-Za-z0-9_./-]+")
 UNIT = "project-os-bridge-maintenance.service"
@@ -1101,24 +1102,24 @@ class Maintenance:
             check_idle_jobs = run_path(str(Path(__file__).with_name("core.py")))["check_idle_jobs"]
         check_idle_jobs(self.state, check_schema=check_schema)
 
-    def require_legacy_tunnels(self):
-        """Older supervisors require the primary and start every registered client."""
+    def require_legacy_tunnels(self, *, selection):
+        """Older servers admit every selected resource behind the global marker."""
         service = self.root / "service"
         if not private_bytes(service / "runtime-key", 4096):
             raise PermissionError("Rollback requires the original tunnel")
         path = self.state / TUNNEL_CONTROLS
-        if not os.path.lexists(path):
-            return
-        settings = read_json(path)
+        settings = read_json(path) if os.path.lexists(path) else {}
         if not isinstance(settings, dict):
             raise ValueError("Invalid tunnel selection")
         urls = {read_json(self.root / "oauth.json")["resource"]}
         registry = service / "tunnels.json"
         if os.path.lexists(registry):
             urls.update(read_json(registry))
-        for url in urls & settings.keys():
-            row = settings[url]
-            if not isinstance(row, dict) or row.get("enabled") is not True:
+        for url in urls:
+            row = settings.get(url)
+            if not isinstance(row, dict) or row.get(TUNNEL_BROWSER, row.get("enabled")) is not True:
+                raise PermissionError("Rollback cannot preserve Browser restrictions")
+            if not selection and row.get("enabled") is not True:
                 raise PermissionError("Rollback cannot preserve tunnel selection")
 
     def preflight(self, record):
@@ -1169,9 +1170,10 @@ class Maintenance:
                 # A rollback that removes the remote maintenance API needs local
                 # recovery instead; don't strand the operator without status.
                 source = git(self.kit, "show", target + ":local-bridge/src/project_os_bridge/maintenance.py")
-                if f'TUNNEL_CONTROLS = "{TUNNEL_CONTROLS}"' not in source.splitlines():
+                if f'TUNNEL_BROWSER = "{TUNNEL_BROWSER}"' not in source.splitlines():
                     with diagnostic_step("runtime_profile"):
-                        self.require_legacy_tunnels()
+                        selection = f'TUNNEL_CONTROLS = "{TUNNEL_CONTROLS}"' in source.splitlines()
+                        self.require_legacy_tunnels(selection=selection)
             coordinator["require_production_revision"](self.kit, target)
             self.verify_launcher(head)
         if update:

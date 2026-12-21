@@ -17,8 +17,8 @@ from pathlib import Path
 from .workos_auth import load_config, private_directory, private_file
 from .lifecycle import exclusive_lock
 from .service_setup import checked_path, valid_runtime_key
-from .maintenance import save
-from .tunnels import OBSERVATION, additional, controls, selected
+from .maintenance import Maintenance, save
+from .tunnels import OBSERVATION, additional, controls, reconcile, registered, selected
 from .readiness import read_metadata, verify_metadata
 
 
@@ -202,7 +202,9 @@ def drain_bridge_stderr(stream):
 
 
 def start_bridge(bridge_cmd, tunnel_cmd, env, tunnel_env, verifier, extra):
-    tunnels = [Tunnel(tunnel_cmd, tunnel_env, 8765, verifier.resource)]
+    tunnels = []
+    if tunnel_env.get("CONTROL_PLANE_API_KEY") != "":
+        tunnels.append(Tunnel(tunnel_cmd, tunnel_env, 8765, verifier.resource))
     # Reserve every loopback socket until the Bridge inherits it. The
     # ephemeral ports are local transport details, never OAuth identities.
     with ExitStack() as sockets:
@@ -243,8 +245,7 @@ def tick_clients(tunnels, now, stop, state, previous):
     for tunnel in tunnels:
         if stop.is_set():
             return
-        enabled = (settings is not None and selected(settings, tunnel.resource)
-                   and tunnel.env.get("CONTROL_PLANE_API_KEY") != "")
+        enabled = settings is not None and selected(settings, tunnel.resource)
         tunnel.tick(now, enabled)
         status = "running" if tunnel.child is not None else "retrying" if enabled else "stopped"
         clients[tunnel.resource] = [status, tunnel.port]
@@ -276,7 +277,11 @@ def supervise(bridge_cmd, tunnel_cmd, env, tunnel_env, context, verifier, stop, 
                 print("BRIDGE_TLS_READINESS_TIMEOUT", flush=True)
                 raise RuntimeError("Local TLS readiness failed")
             try:
+                # The maintenance probe survives removal of the first client.
+                verify_metadata(read_metadata(context, 8765), verifier)
                 for tunnel in tunnels:
+                    if tunnel.port == 8765:
+                        continue
                     verify_metadata(read_metadata(context, tunnel.port), verifier, resource=tunnel.resource)
                 break
             except (OSError, ValueError):
@@ -310,6 +315,8 @@ def run(root):
         try:
             require_no_local_recovery(root)
             bridge_cmd, tunnel_cmd, env, tunnel_env, context, verifier = commands(root)
+            with Maintenance(root, Path(sys.prefix).parent.parent).locked():
+                reconcile(root / "state", registered(root, verifier.resource))
             extra = additional(root, verifier.resource)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError):
             print("BRIDGE_STARTUP_FAILURE stage=configuration", flush=True)

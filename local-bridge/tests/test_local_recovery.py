@@ -58,10 +58,10 @@ class LocalRecoveryTests(unittest.TestCase):
             change(self.maintenance, primary, other, key)
         self.snapshot.return_value["active"] = "inactive"
         marker = self.state / "allow-browser"
-        marker.touch(mode=0o600)
+        tls.write_new(marker, admin.RECONNECT_FENCE)
         with self.assertRaises(PermissionError):
             change(self.maintenance, primary, other, key)
-        marker.unlink()
+        marker.write_bytes(b"")
         self.assertFalse(registry.exists())
         change(self.maintenance, primary, other, key)
         self.assertEqual(registry.stat().st_mode & 0o777, 0o600)

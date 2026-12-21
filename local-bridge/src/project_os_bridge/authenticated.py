@@ -87,9 +87,10 @@ class BridgeServer(MCPServer):
 
 
 def tunnel_enabled(verifier):
-    from .tunnels import controls, selected
+    from .tunnels import controls
     try:
-        return verifier.enabled() and selected(controls(verifier.state_dir), verifier.resource)
+        entry = controls(verifier.state_dir).get(verifier.resource, {})
+        return verifier.enabled() and entry.get("enabled", False) and entry.get("browser", False)
     except (OSError, ValueError):
         return False
 
@@ -308,7 +309,7 @@ class LocalAuthorizationMiddleware:
         # AuthenticationMiddleware has already verified the bearer token.
         if (scope["type"] == "http" and scope["path"] == "/mcp"
                 and isinstance(scope.get("user"), AuthenticatedUser)):
-            if not tunnel_enabled(self.verifier):
+            if self.primary is None or not tunnel_enabled(self.verifier):
                 response = JSONResponse({"error": "local_access_revoked"}, status_code=403)
                 await response(scope, receive, send)
                 return
@@ -361,9 +362,10 @@ def resource_app(verifier, jobs, primary, **services):
     return app
 
 
-def build_http_app(verifier, jobs, *, audit=None, limit=120, listeners=None, **services):
+def build_http_app(verifier, jobs, *, audit=None, limit=120, listeners=None, probe_only=False, **services):
     """One admission budget and audit for all authenticated resources."""
-    primary = resource_app(verifier, jobs, verifier, **services)
+    # No admission on the maintenance socket after removing its client, even with stale controls.
+    primary = resource_app(verifier, jobs, None if probe_only else verifier, **services)
     audit = audit or Audit(jobs.root)
     if not listeners:
         primary.add_middleware(RequestGate, audit=audit, limit=limit)
@@ -515,7 +517,9 @@ def main():
                 raise ValueError("Unexpected Bridge listener")
             listeners = dict(zip((port for _, port in endpoints[1:]), resources, strict=True))
             del resources
-            app = build_http_app(verifier, jobs, listeners=listeners,
+            key = root / "service/runtime-key"
+            probe_only = not os.path.lexists(key) or private_file(key).st_size == 0
+            app = build_http_app(verifier, jobs, listeners=listeners, probe_only=probe_only,
                                  diagnostics=diagnostics, maintenance=maintenance)
             import uvicorn
             server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=8765, access_log=False, **tls))

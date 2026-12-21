@@ -10,7 +10,6 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
-import tempfile
 
 from .artifacts import Artifacts
 from .core import Jobs, SLOT_LIMIT, STATES, check_jobs_files, checkout_scope, date, overlaps, verify_jobs_integrity
@@ -144,7 +143,6 @@ def has_reconnect_fence(path):
 
 def reconnect(root, maintenance, expected, *, recover_fence=False, operation=None, resource=None):
     from .maintenance_guard import require_no_installation, require_no_local_recovery
-    from .service_setup import write_new
 
     deferred = {"state": "deferred"}
     access = maintenance.state / BROWSER_ACCESS
@@ -173,12 +171,24 @@ def reconnect(root, maintenance, expected, *, recover_fence=False, operation=Non
                 return {**deferred, "reason": "reconnect_fenced"}
             if recover_fence and not fenced:
                 return {**deferred, "reason": "runtime_changed"}
-            if operation:
+            if operation in ("start", "stop", "grant", "revoke"):
                 from .tunnels import select
                 from .workos_auth import load_config
                 verifier = load_config(root / "oauth.json", maintenance.state)
-                if before["active"] == "active" and verifier.enabled():
-                    # No restart, grant change, queue check or worker interruption.
+                if operation in ("grant", "revoke"):
+                    if resource is None:
+                        raise ValueError("A single tunnel is required")
+                    grant = operation == "grant"
+                    first = grant and not os.path.lexists(access)
+                    if first:
+                        # Do not resume an old queue on a fresh authorization.
+                        maintenance.idle_jobs(check_schema=True)
+                    select(root, verifier.resource, resource, browser=grant)
+                    if first:
+                        marker(maintenance.state, BROWSER_ACCESS, True)
+                        sync_dir(maintenance.state)
+                    return {"state": "selected"}
+                if before["active"] == "active":
                     select(root, verifier.resource, resource, enable=operation == "start")
                     return {"state": "selected"}
                 if operation != "start" or before["active"] != "inactive":
@@ -188,35 +198,36 @@ def reconnect(root, maintenance, expected, *, recover_fence=False, operation=Non
             except ADMIN_ERRORS:
                 return {**deferred, "reason": "jobs_or_cleanup_unconfirmed"}
             private_directory(access.parent)
-            if operation:
+            if operation == "start":
                 select(root, verifier.resource, resource, enable=True, cold=True)
             if recover_fence:
                 stamp = marker_stamp(access, token)
             elif os.path.lexists(access):
                 stamp = marker_stamp(access, b"", replacement=token)
             else:
-                # Publish a nonempty fence atomically, without replacing a grant.
-                with tempfile.TemporaryDirectory(dir=access.parent, prefix=".reconnect-") as pending:
-                    staged = Path(pending) / BROWSER_ACCESS
-                    write_new(staged, token)
-                    os.link(staged, access, follow_symlinks=False)
-                sync_dir(access.parent)
-                stamp = marker_stamp(access, token)
+                # Without a grant admission is already closed. Only an explicit
+                # per-resource grant can create the marker under these locks.
+                stamp = None
         # Admission rechecks the Browser marker under maintenance.locked().
         # Keep the lifecycle lock, but allow HTTP and the worker to drain.
-        if before["active"] != "inactive" or recover_fence:
+        if before["active"] != "inactive" or recover_fence or operation == "pause":
             stopped = operate(unit, "stop")
-            if recover_fence and (stopped["active"] != "inactive" or stopped["pending_job"]):
+            if stopped["active"] != "inactive" or stopped["pending_job"]:
                 return {**deferred, "reason": "service_transition"}
-        marker_stamp(access, token, stamp=stamp)
+        if stamp is not None:
+            marker_stamp(access, token, stamp=stamp)
         if recover_fence:
             access.unlink()
             sync_dir(access.parent)
             return {"state": "fence_withdrawn"}
-        operate(unit, "link")
-        operate(unit, "start")
+        if operation != "pause":
+            operate(unit, "link")
+            operate(unit, "start")
         # Explicit withdrawal removes the marker. Never recreate it here.
-        marker_stamp(access, token, stamp=stamp, replacement=b"")
+        if stamp is not None:
+            marker_stamp(access, token, stamp=stamp, replacement=b"")
+        if operation == "pause":
+            return {"state": "paused"}
     return {"state": "reconnected"}
 
 
@@ -227,7 +238,10 @@ def status(root, verifier, maintenance):
     result = {"revision": installed_receipt()["sha"], "prepared": prepared}
     if prepared:
         service = operate(prepared_unit(root, allow_fenced=True), "status")
-        result.update(service=service, browser_enabled=verifier.enabled(),
+        from .tunnels import registered
+        global_access = verifier.enabled()
+        granted = global_access and any(row["browser"] for row in registered(root, verifier.resource).values())
+        result.update(service=service, browser_enabled=granted, browser_global=global_access,
                       browser_marker=os.path.lexists(verifier.state_dir / BROWSER_ACCESS),
                       reconnect_fenced=has_reconnect_fence(verifier.state_dir / BROWSER_ACCESS),
                       browser_connection=browser_connection(verifier) if service["active"] == "active" else None,
@@ -317,8 +331,9 @@ def main():
     commands.add_parser("verify-tunnel").add_argument("resource", nargs="?")
     control = commands.add_parser("control-tunnel")
     control.add_argument("revision")
-    control.add_argument("operation", choices=("start", "stop"))
+    control.add_argument("operation", choices=("start", "stop", "grant", "revoke"))
     control.add_argument("resource", nargs="?")
+    commands.add_parser("pause").add_argument("revision")
     service = commands.add_parser("service")
     service.add_argument("operation", choices=("start", "stop", "restart"))
     for action in ("connect", "disconnect"):
@@ -452,14 +467,19 @@ def main():
                 elif action == "rename-tunnel":
                     name = input("Nombre local (vacío para usar el ID): ").strip()
                     with maintenance.locked(), exclusive_lifecycle():
-                        select(root, verifier.resource, args.resource, enable=None, name=name)
+                        select(root, verifier.resource, args.resource, name=name)
                 else:
                     add_interactive(maintenance, verifier.resource, getattr(args, "resource", None))
             except (EOFError, KeyboardInterrupt):
                 parser.exit(1, "Operación cancelada. Consulta los túneles registrados.\n")
             return
-        elif action in ("reconnect", "recover-reconnect"):
-            result = reconnect(root, maintenance, args.revision, recover_fence=action == "recover-reconnect")
+        elif action in ("reconnect", "recover-reconnect", "pause"):
+            result = reconnect(root, maintenance, args.revision, recover_fence=action == "recover-reconnect",
+                               operation="pause" if action == "pause" else None)
+        elif action == "service" and args.operation == "restart":
+            result = reconnect(root, maintenance, installed_receipt()["sha"])
+            if result["state"] != "reconnected":
+                raise RuntimeError("Restart deferred")
         elif action == "diagnostics":
             import ssl
             from .diagnostics import Diagnostics, SECTIONS
@@ -529,24 +549,13 @@ def main():
                 record = maintenance.current()
                 if record and record["state"] not in TERMINAL:
                     raise RuntimeError("Maintenance already in progress")
-                if action in ("connect", "service"):
+                if action == "maintenance-access":
+                    marker(verifier.state_dir, FLAG, args.setting == "enable")
+                else:
                     from .maintenance_guard import require_no_installation, require_no_local_recovery
                     require_no_installation(Path(sys.executable))
                     require_no_local_recovery(root)
                     Jobs(verifier.state_dir, read_only=True).verify_schema()
-                if action == "connect":
-                    operate(unit, "link")
-                    operate(unit, "start")
-                    if not os.path.lexists(verifier.state_dir / BROWSER_ACCESS):
-                        cancel_queued(verifier.state_dir, verifier.subject)
-                    marker(verifier.state_dir, BROWSER_ACCESS, True)
-                elif action == "maintenance-access":
-                    marker(verifier.state_dir, FLAG, args.setting == "enable")
-                else:
-                    if args.operation == "restart":
-                        operate(unit, "stop")
-                        observe_stopped(verifier.state_dir)
-                        operate(unit, "reset-failed")
                     operate(unit, "link")
                     operate(unit, "start")
             result = {"observed": True}

@@ -139,10 +139,14 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse(service.active.exists())
         self.assertFalse((service.state / m.FLAGS[0]).exists())
 
+    def authorized_verifier(self, service):
+        resource = "https://api.openai.com/v1/mcp/tunnel_fixture"
+        m.save(service.state / m.TUNNEL_CONTROLS, {resource: {"enabled": True, "browser": True, "name": ""}})
+        return SimpleNamespace(subject="fixture", client_id="fixture-client", state_dir=service.state,
+                               enabled=service.enabled, issuer="https://issuer.example", resource=resource)
+
     def assert_mcp_admission(self, service, *, ready, state, request_state=None):
-        verifier = SimpleNamespace(subject="fixture", client_id="fixture-client",
-                                   state_dir=service.state, enabled=service.enabled,
-                                   issuer="https://issuer.example", resource="https://bridge.example/mcp")
+        verifier = self.authorized_verifier(service)
         server = authenticated.build_server(verifier, Jobs(service.state), maintenance=service)
         token = SimpleNamespace(subject=verifier.subject, client_id=verifier.client_id,
                                 scopes=[authenticated.SCOPE], expires_at=time.time() + 60)
@@ -745,9 +749,7 @@ class MaintenanceTests(unittest.TestCase):
     def test_reconnect_closes_actual_mcp_admission_before_releasing_maintenance_lock(self):
         service = self.service
         jobs = Jobs(service.state)
-        verifier = SimpleNamespace(subject="fixture", client_id="fixture-client",
-                                   state_dir=service.state, enabled=service.enabled,
-                                   issuer="https://issuer.example", resource="https://bridge.example/mcp")
+        verifier = self.authorized_verifier(service)
         server = authenticated.build_server(verifier, jobs, maintenance=service)
         token = SimpleNamespace(subject=verifier.subject, client_id=verifier.client_id,
                                 scopes=[authenticated.SCOPE], expires_at=time.time() + 60)
@@ -783,6 +785,7 @@ class MaintenanceTests(unittest.TestCase):
                     release.set()
                     with self.assertRaises(ToolError):
                         admission.result(timeout=5)
+                    return {"active": "inactive", "pending_job": False}
 
             operate.side_effect = check
             try:
@@ -804,8 +807,8 @@ class MaintenanceTests(unittest.TestCase):
                     self.assertEqual(action, "stop")
                     if withdraw:
                         m.revoke_browser(self.root)
-                    else:
-                        raise RuntimeError("unconfirmed stop")
+                        return {"active": "inactive", "pending_job": False}
+                    raise RuntimeError("unconfirmed stop")
 
                 operate.side_effect = stop
                 with self.assertRaises((OSError, RuntimeError)):
@@ -1101,7 +1104,8 @@ class MaintenanceTests(unittest.TestCase):
         primary = service / "runtime-key"
         primary.touch(mode=0o600)
         secondary = "https://api.openai.com/v1/mcp/tunnel_two"
-        m.save(self.root / "oauth.json", {"resource": "https://api.openai.com/v1/mcp/tunnel_one"})
+        original = "https://api.openai.com/v1/mcp/tunnel_one"
+        m.save(self.root / "oauth.json", {"resource": original})
         m.save(service / "tunnels.json", {secondary: "fixture"})
         m.save(self.service.venv / m.RECEIPT, TARGET)
         self.submit(action="rollback", expected=NEW, target=OLD, wheel=PREVIOUS["wheel_sha256"], run_id=None)
@@ -1113,16 +1117,26 @@ class MaintenanceTests(unittest.TestCase):
               patch("runpy.run_path", return_value=coordinator), patch.object(m, "git", return_value="") as git):
             record = self.service.current()
             primary.write_bytes(b"fixture")
-            self.service.preflight(record)  # Legacy target with all clients enabled.
             selection = self.service.state / m.TUNNEL_CONTROLS
-            m.save(selection, {secondary: {"enabled": False, "name": ""}})
+            rows = {url: {"enabled": True, "name": ""} for url in (original, secondary)}
+            m.save(selection, rows)
+            self.service.preflight(record)  # Legacy target with all clients enabled.
+            rows[secondary].update(enabled=False, browser=True)
+            m.save(selection, rows)
+            with self.assertRaisesRegex(m.DiagnosticFailure, "PERMISSION_DENIED"):
+                self.service.preflight(record)
+            git.return_value = f'TUNNEL_CONTROLS = "{m.TUNNEL_CONTROLS}"'
+            self.service.preflight(record)  # Target understands individual selection.
+            rows[secondary].update(enabled=True, browser=False)
+            m.save(selection, rows)
             with self.assertRaisesRegex(m.DiagnosticFailure, "PERMISSION_DENIED"):
                 self.service.preflight(record)
             git.return_value = Path(m.__file__).read_text()
-            self.service.preflight(record)  # Target understands individual selection.
+            self.service.preflight(record)  # Only this target enforces Browser grants.
             git.return_value = ""
-            m.save(selection, {secondary: {"enabled": True, "name": "Trabajo"},
-                               secondary + "_removed": {"enabled": False, "name": ""}})
+            rows[secondary]["browser"] = True
+            rows[secondary + "_removed"] = {"enabled": False, "name": ""}
+            m.save(selection, rows)
             self.service.preflight(record)
             primary.write_bytes(b"")
             self.assertFalse(self.service.run(record["request"]["id"]))

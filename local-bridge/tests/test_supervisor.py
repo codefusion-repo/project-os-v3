@@ -198,7 +198,8 @@ class TunnelControlTests(unittest.TestCase):
         self.enterContext(patch.object(admin, "prepared_unit"))
         self.snapshot = self.enterContext(patch.object(admin, "snapshot",
             return_value={"active": "inactive", "pending_job": False}))
-        self.system = self.enterContext(patch.object(admin, "operate"))
+        self.system = self.enterContext(patch.object(admin, "operate",
+            return_value={"active": "inactive", "pending_job": False}))
         self.control = lambda op, url=None: admin.reconnect(
             self.root, self.maintenance, self.rev, operation=op, resource=url)
         self.settings = lambda: tunnels.controls(self.state)
@@ -208,6 +209,7 @@ class TunnelControlTests(unittest.TestCase):
         from project_os_bridge.supervised import Tunnel, tick_clients
         from project_os_bridge.tunnels import inventory, observed, select
 
+        self.control("grant", self.two)
         self.assertEqual(self.control("start", self.two)["state"], "reconnected")
         self.assertEqual([c.args[1] for c in self.system.call_args_list], ["link", "start"])
         self.snapshot.return_value["active"] = "active"
@@ -233,14 +235,14 @@ class TunnelControlTests(unittest.TestCase):
             first = one.child
             first.poll.return_value = None
             self.assertIs(two.child, sibling)
-            select(self.root, self.one, self.two, enable=None, name="Personal")
+            select(self.root, self.one, self.two, name="Personal")
             self.control("stop", self.one)
             report = tick(report)
             first.terminate.assert_called_once()
             sibling.terminate.assert_not_called()
             rows = inventory(self.root, self.verifier, True)
             self.assertEqual(rows[self.one]["state"], "stopped")
-            self.assertEqual(rows[self.two], {"state": "running", "enabled": True, "name": "Personal"})
+            self.assertEqual(rows[self.two], {"state": "running", "enabled": True, "browser": True, "name": "Personal"})
             self.assertNotIn("synthetic", str(rows))
             self.control("stop")
             tick(report)
@@ -251,6 +253,126 @@ class TunnelControlTests(unittest.TestCase):
         self.assertEqual(self.verifier.access_stamp(), grant)
         self.system.assert_not_called()
         self.idle.assert_not_called()
+
+    def test_pause_restart_reconnect_and_global_revocation(self):
+        from project_os_bridge.authenticated import tunnel_enabled
+        from project_os_bridge.maintenance import revoke_browser
+        from project_os_bridge.workos_auth import load_config
+
+        self.control("start")
+        self.assertFalse(self.verifier.enabled())
+        self.snapshot.return_value["active"] = "active"
+        self.control("grant", self.one)
+        self.control("grant", self.two)
+        self.system.reset_mock()
+        self.idle.reset_mock()
+        stamp = self.verifier.access_stamp()
+        self.control("revoke", self.two)
+        self.assertEqual(stamp, self.verifier.access_stamp())
+        self.assertTrue(tunnel_enabled(self.verifier))
+        self.assertTrue(self.settings()[self.two]["enabled"])
+        self.system.assert_not_called()
+        self.idle.assert_not_called()
+
+        self.idle.side_effect = RuntimeError("busy")
+        self.assertEqual(self.control("pause")["state"], "deferred")
+        self.system.assert_not_called()
+        self.idle.side_effect = None
+        self.assertEqual(self.control("pause")["state"], "paused")
+        self.assertEqual([c.args[1] for c in self.system.call_args_list], ["stop"])
+        self.snapshot.return_value["active"] = "inactive"
+        self.control("start")
+        self.snapshot.return_value["active"] = "active"
+        self.control(None)
+        restarted = load_config(self.root / "oauth.json", self.state)
+        self.assertTrue(tunnel_enabled(restarted))
+        self.assertFalse(self.settings()[self.two]["browser"])
+        revoke_browser(self.root)
+        self.control(None)
+        self.assertFalse(restarted.enabled())
+        self.control("grant", self.two)
+        self.assertFalse(tunnel_enabled(restarted))
+        self.assertTrue(self.settings()[self.two]["browser"])
+
+    def test_revoke_last_grant_while_job_runs(self):
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from project_os_bridge.core import Jobs
+        from project_os_bridge.worker import run_pending
+
+        self.control("grant", self.one)
+        self.snapshot.return_value["active"] = "active"
+        stamp = self.verifier.access_stamp()
+        jobs = Jobs(self.state)
+        actor = self.verifier.subject
+        job = jobs.submit(actor, "touch ready; while [ ! -f finish ]; do sleep .05; done",
+                          str(self.root), "test-active")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            running = pool.submit(run_pending, jobs, enabled=lambda: self.verifier.access_stamp() == stamp)
+            try:
+                deadline = time.monotonic() + 5
+                while not (self.root / "ready").exists():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.02)
+                self.control("revoke", self.one)
+                self.control("stop")
+                self.assertFalse(self.settings()[self.one]["browser"])
+                self.assertEqual(jobs.get(actor, job["job_id"])["state"], "RUNNING")
+            finally:
+                (self.root / "finish").touch()
+            running.result(timeout=5)
+        self.assertEqual(jobs.get(actor, job["job_id"])["state"], "SUCCEEDED")
+        self.system.assert_not_called()
+
+    def test_legacy_selection_is_snapshot_before_start_and_stale_rows_are_pruned(self):
+        from project_os_bridge.maintenance import read_json, save
+        from project_os_bridge import supervised
+        from project_os_bridge.tunnels import CONTROLS, OBSERVATION, registered
+
+        stale = self.two + "_deleted"
+        old = {url: {"enabled": url != self.one, "name": "Work"} for url in (self.one, self.two, stale)}
+        save(self.state / CONTROLS, old)
+        self.assertFalse(any(row["browser"] for row in registered(self.root, self.one).values()))
+        (self.state / "allow-browser").touch(mode=0o600)
+        save(self.state / OBSERVATION, {"clients": {stale: ["stopped", 8765]}})
+        commands = ([], [], {}, {}, None, self.verifier)
+        with (patch.object(supervised, "commands", return_value=commands),
+              patch.object(supervised.signal, "signal"), patch.object(supervised, "supervise")):
+            supervised.run(self.root)
+        self.assertNotIn(stale, self.settings())
+        self.assertEqual(read_json(self.state / OBSERVATION)["clients"], {})
+        self.control("start")
+        self.assertFalse(self.settings()[self.one]["browser"])
+        self.assertTrue(self.settings()[self.two]["browser"])
+        self.assertEqual(self.settings()[self.one]["name"], "Work")
+
+    def test_deleting_either_client_forgets_authority_and_observations(self):
+        from project_os_bridge.maintenance import read_json, save
+        from project_os_bridge.tunnels import OBSERVATION, change
+        from project_os_bridge.authenticated import tunnel_enabled
+        from project_os_bridge.supervised import start_bridge, tick_clients
+        from threading import Event
+
+        for removed, kept in ((self.one, self.two), (self.two, self.one)):
+            self.control("grant", removed)
+            self.control("grant", kept)
+            save(self.state / OBSERVATION, {"clients": {removed: ["stopped", 8765], kept: ["stopped", 1234]}})
+            with patch("project_os_bridge.tunnels.quiescent"):
+                change(self.maintenance, self.one, removed)
+                self.assertEqual(list(self.settings()), [kept])
+                self.assertEqual(list(read_json(self.state / OBSERVATION)["clients"]), [kept])
+                self.assertTrue(self.settings()[kept]["browser"])
+                if removed == self.one:
+                    self.assertFalse(tunnel_enabled(self.verifier))
+                    with patch("socket.socket"), patch("project_os_bridge.supervised.subprocess.Popen"):
+                        _, clients = start_bridge([], ["client", "--mcp.server-url", "fixture"], {},
+                            {"CONTROL_PLANE_API_KEY": ""}, self.verifier, {kept: "synthetic"})
+                        self.assertEqual([client.resource for client in clients], [kept])
+                        clients[0].port = 19443
+                        tick_clients(clients, 0, Event(), self.state, None)
+                    self.assertNotIn(removed, read_json(self.state / OBSERVATION)["clients"])
+                change(self.maintenance, self.one, removed, "replacement-key-01")
+                self.assertEqual(self.settings()[removed], {"name": "", "enabled": False, "browser": False})
 
     def test_stop_timeout_after_kill_keeps_sibling_and_retries_only_pending_stop(self):
         from subprocess import TimeoutExpired
