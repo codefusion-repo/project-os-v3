@@ -36,6 +36,14 @@ luchtar infisical --machine run --projectId ID --env ENTORNO --path RUTA -- PROG
 
 Autoriza el programa y sus descendientes para los secretos seleccionados. Reciben un HOME temporal y el PATH del programa, sin variables reservadas de arranque. Protege también sus salidas. Para `luchtar cloudflare` y `luchtar netlify` consulta [despliegue web](../local-bridge/WEB-DEPLOYMENT.md).
 
+### Vercel CLI
+
+En **Integraciones → Vercel**, comprueba la identidad humana con **Verificar identidad**. `luchtar integrations --verify Vercel` también comprueba solo la sesión. Para cambiar de equipo usa **Verificar destino**. La TUI reutiliza la sesión y solo pide elegir cuando hay varios equipos o proyectos visibles. Compara los tres IDs antes de usarlos en un [Job de Vercel](../local-bridge/WEB-DEPLOYMENT.md#vercel-por-usuario-equipo-y-proyecto).
+
+**Desvincular este destino y volver** descarta la selección de esa consulta. No hay un destino guardado en Luchtar. Los vínculos nativos, la sesión compartida y los demás Jobs siguen disponibles.
+
+Si la sesión falta o venció, revisa primero la conectividad. **Conectar o reconectar identidad** abre `vercel login` tras avisar y pedir confirmación. Luchtar no aísla dos usuarios de Vercel. La TUI bloquea el login si detecta Jobs activos o no puede comprobar el estado de Bridge configurado. Esta consulta no reserva la sesión. Evita iniciar Jobs durante la reconexión y espera a que terminen las demás operaciones de la cuenta. Tras un intento fallido o cancelado en el navegador comprueba de nuevo la identidad.
+
 ### Firebase CLI
 
 En **Integraciones → Firebase**, usa **Conectar cuenta** para la primera sesión (`firebase login`) y **Agregar cuenta** para las siguientes (`firebase login:add`). Comprueba el correo en el navegador antes de autorizarlo.
