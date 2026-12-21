@@ -1126,7 +1126,7 @@ def main(argv=None):
                      f'AWS: {prog} aws --profile NOMBRE --verify. '
                      f'OCI: {prog} oci --profile NOMBRE --verify [--compartment-id OCID]. '
                      f'Infisical: {prog} infisical --verify machine|user. '
-                     f'Cloudflare: {prog} cloudflare --verify. Recuperación: {prog} bridge-local status. '
+                     f'Cloudflare: {prog} cloudflare --accounts | [--default] --account ID --worker NOMBRE --verify. Recuperación: {prog} bridge-local status. '
                      f'Netlify: {prog} netlify --accounts | (--oauth | --service) USER_ID --team TEAM_ID --site SITE_ID --verify. '
                      f'PAT mediante Infisical: {prog} netlify --verify | <comando nativo>.')
     args = parser.parse_args(argv)
