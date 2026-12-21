@@ -86,6 +86,14 @@ class BridgeServer(MCPServer):
             raise
 
 
+def tunnel_enabled(verifier):
+    from .tunnels import controls, selected
+    try:
+        return verifier.enabled() and selected(controls(verifier.state_dir), verifier.resource)
+    except (OSError, ValueError):
+        return False
+
+
 def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
     mcp = BridgeServer("Project OS Local Bridge", token_verifier=verifier,
                     auth=AuthSettings.model_validate({
@@ -96,7 +104,7 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
 
     def principal():
         token = get_access_token()
-        if (not verifier.enabled() or token is None or token.subject != verifier.subject
+        if (not tunnel_enabled(verifier) or token is None or token.subject != verifier.subject
                 or token.client_id != verifier.client_id or SCOPE not in token.scopes
                 or token.expires_at is None or token.expires_at <= time.time()):
             raise PermissionError("DENIED")
@@ -290,7 +298,8 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
 
 class LocalAuthorizationMiddleware:
     """Deny authenticated requests without issuing an OAuth challenge."""
-    def __init__(self, app, verifier, *, observe_browser=False):
+    def __init__(self, app, verifier, *, primary, observe_browser=False):
+        self.primary = primary
         self.app = app
         self.verifier = verifier
         self.observe_browser = observe_browser
@@ -299,14 +308,14 @@ class LocalAuthorizationMiddleware:
         # AuthenticationMiddleware has already verified the bearer token.
         if (scope["type"] == "http" and scope["path"] == "/mcp"
                 and isinstance(scope.get("user"), AuthenticatedUser)):
-            if not self.verifier.enabled():
+            if not tunnel_enabled(self.verifier):
                 response = JSONResponse({"error": "local_access_revoked"}, status_code=403)
                 await response(scope, receive, send)
                 return
             if self.observe_browser:
                 from .observability import record_browser_connection
                 try:
-                    await asyncio.to_thread(record_browser_connection, self.verifier)
+                    await asyncio.to_thread(record_browser_connection, self.primary)
                 except (OSError, ValueError, TypeError, KeyError, RuntimeError):
                     logging.getLogger(__name__).warning("Browser connection observation unavailable")
         await self.app(scope, receive, send)
@@ -347,7 +356,7 @@ def resource_app(verifier, jobs, primary, **services):
     if len(positions) != 1:
         raise RuntimeError("Expected exactly one authentication middleware")
     app.user_middleware.insert(positions[0] + 1,
-                               Middleware(LocalAuthorizationMiddleware, verifier=primary,
+                               Middleware(LocalAuthorizationMiddleware, verifier=verifier, primary=primary,
                                           observe_browser="INVOCATION_ID" in os.environ))
     return app
 

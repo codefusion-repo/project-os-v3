@@ -618,6 +618,26 @@ class AuthTests(unittest.TestCase):
             with jobs.transaction() as conn:
                 self.assertEqual(conn.execute("SELECT count(*) FROM jobs").fetchone()[0], 1)
 
+    def test_stopping_one_tunnel_denies_its_valid_token_only(self):
+        from project_os_bridge.maintenance import save
+        from project_os_bridge.tunnels import CONTROLS
+        other = RESOURCE + "_other"
+        app = build_http_app(self.verifier, Jobs(self.root), listeners={19443: other})
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+        with TestClient(app) as client:
+            def call(port, resource):
+                return client.post(f"https://127.0.0.1:{port}/mcp", json=request, headers={
+                    "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": "2025-11-25",
+                    "Authorization": "Bearer " + self.token({"aud": resource})}).status_code
+            for disabled in (RESOURCE, other):
+                save(self.root / CONTROLS, {disabled: {"enabled": False, "name": ""}})
+                self.assertEqual(call(8765, RESOURCE), 403 if disabled == RESOURCE else 200)
+                self.assertEqual(call(19443, other), 403 if disabled == other else 200)
+            save(self.root / CONTROLS, {"invalid": True})
+            self.assertEqual(call(8765, RESOURCE), 403)
+            self.assertEqual(call(19443, other), 403)
+
     def test_concurrent_listeners_share_jobs_but_not_token_audiences(self):
         jobs = Jobs(self.root)
         other = RESOURCE + "_other"

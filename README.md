@@ -33,7 +33,7 @@ luchtar
 - **Ubuntu existente.** Luchtar muestra el motivo si descarta una cuenta. Si ninguna sirve y el nombre o directorio habitual está ocupado, indica un nombre libre para una cuenta operativa nueva o pulsa Intro para cancelar. Revisa la cuenta y el plan antes de aceptar. Los proyectos, permisos y sesiones de la cuenta anterior permanecen allí.
 - Si Ubuntu aún no está listo, Luchtar vuelve a comprobar el arranque una vez antes de abrir la interfaz. Si el error persiste, revisa el diagnóstico de PID 1, montajes, fecha de `/etc/wsl.conf` o sesión de usuario. Guarda los trabajos antes de reiniciar la distribución afectada. Usa `-Reparar` solo cuando corresponda revalidar la instalación.
 - **En los siguientes inicios**, Luchtar te ofrece instalar una revisión nueva si puede verificarla. Puedes rechazarla. Sin conexión, evidencia o permiso de mantenimiento se abre la instalación sana. Tras una actualización correcta, vuelve a ejecutar `luchtar`. En la TUI puedes consultar **Entorno y diagnóstico** y buscar revisiones manualmente en **Actualización**.
-- **Con Local Bridge preparado**, el coordinador requiere una sesión de GitHub CLI de sistema (`gh`), acceso local habilitado y permiso de mantenimiento remoto. Revisa los Jobs antes de continuar. Solo si aceptas ambos alcances, usa **Integraciones → Local Bridge → Reconectar** y **Opciones avanzadas → Habilitar mantenimiento remoto del kit**. Puedes solicitar la actualización desde la TUI o desde Browser con autorización. Si la solicitud queda en curso, comprueba el resultado en **Job Monitor** antes de salir. Actualizar el entorno Ubuntu no renueva el [comando de Windows](local-bridge/SECURITY.md#consola-de-administración).
+- **Con Local Bridge preparado**, el coordinador requiere una sesión de GitHub CLI de sistema (`gh`), acceso local habilitado y permiso de mantenimiento remoto. Revisa los Jobs antes de continuar. Solo si aceptas ambos alcances, usa **Integraciones → Local Bridge → Iniciar** y **Opciones avanzadas → Habilitar mantenimiento remoto del kit**. Puedes solicitar la actualización desde la TUI o desde Browser con autorización. Si la solicitud queda en curso, comprueba el resultado en **Job Monitor** antes de salir. Actualizar el entorno Ubuntu no renueva el [comando de Windows](local-bridge/SECURITY.md#consola-de-administración).
 
 ### Configurar herramientas
 
@@ -95,7 +95,7 @@ En la TUI abre **Integraciones → Local Bridge → Configurar**. Revisa el SHA 
 | ID de usuario WorkOS (oculto) | El ID de Users, distinto del correo y la organización |
 | Clave runtime de OpenAI (oculta) | La clave restringida del túnel |
 
-Elige **Reconectar** solo si aceptas dar a esa identidad acceso a un terminal con los archivos, la red y las sesiones del usuario WSL. Usa **Verificar** para consultar el servicio y HTTPS local. El túnel inicia conexiones salientes. No abras puertos entrantes. El servicio activo todavía no acredita una conexión autenticada.
+Elige **Iniciar** solo si aceptas dar a esa identidad acceso a un terminal con los archivos, la red y las sesiones del usuario WSL. Usa **Verificar** para consultar el servicio y HTTPS local. El túnel inicia conexiones salientes. No abras puertos entrantes. El servicio activo todavía no acredita una conexión autenticada.
 
 ### 4. Autorizar el complemento y probarlo
 
@@ -112,11 +112,15 @@ Elige **Reconectar** solo si aceptas dar a esa identidad acceso a un terminal co
 Cada cuenta puede usar su propio túnel y complemento. Todas las conexiones autorizadas comparten el mismo usuario WorkOS, terminal, sesiones locales, cola, historial y evidencias. Usa esta opción solo cuando las cuentas deban tener el mismo acceso.
 
 1. En la cuenta adicional repite el paso 1. En el mismo entorno WorkOS añade la nueva URL MCP como **Resource Indicator** y conserva la anterior.
-2. Espera a que terminen los Jobs y el mantenimiento. Si el servicio está activo, usa **Desconectar**. En **Integraciones → Local Bridge → Túneles → Registrar túnel** introduce la nueva URL y su clave restringida en el campo oculto. El túnel principal conserva su configuración.
-3. **Reconectar** inicia todos los túneles. En cada cuenta completa el paso 4 con su propio túnel y el mismo usuario WorkOS. Comprueba `health` desde cada chat. La última conexión observada en la TUI puede proceder de cualquiera de ellos.
+2. Espera a que terminen los Jobs y el mantenimiento. Si el servicio está activo, usa **Detener servicio y retirar acceso**. En **Integraciones → Local Bridge → Agregar túnel** introduce la nueva URL y su clave restringida en el campo oculto.
+3. Elige **Iniciar todos** o abre un túnel y pulsa **Iniciar**. En cada cuenta completa el paso 4 con su propio túnel y el mismo usuario WorkOS. Comprueba `health` desde cada chat.
 4. Para probar el uso simultáneo, solicita dos Jobs en carpetas independientes con distintas `request_key`. Consulta ambos en **Job Monitor**. Las [reglas de la cola](local-bridge/README.md#admisión-y-limpieza) se aplican al conjunto.
 
-Para retirar un túnel adicional, espera y desconecta como en el paso 2, elige **Retirar** y reconecta. Esto elimina su configuración local. Gestiona las claves y autorizaciones externas en sus respectivos proveedores. Desconectar afecta a todos los túneles.
+Con un túnel tienes las acciones a la vista. Con varios, selecciona su nombre o ID para operar sobre uno o usa **Iniciar todos**, **Verificar todos** y **Desconectar todos**. **Asignar nombre local** cambia solo la etiqueta en Luchtar.
+
+- Al arrancar el servicio con **Iniciar** desde un túnel se activa solo ese cliente. Con el servicio activo se conservan las demás conexiones. **Desconectar** cierra el cliente elegido y bloquea sus nuevas solicitudes. Incluso al desconectar todos, el Bridge sigue ejecutando los Jobs admitidos.
+- **Verificar** comprueba el estado local del cliente y los metadatos HTTPS de su recurso. La última conexión autenticada que muestra el Bridge puede proceder de cualquiera de las cuentas.
+- Para **Renovar API key** o **Eliminar túnel**, espera a que terminen los Jobs, detén el servicio como en el paso 2 y selecciona el túnel. La eliminación retira la clave local. Gestiona las claves y autorizaciones externas en sus respectivos proveedores.
 
 [Guía del túnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) · [Permisos](https://github.com/openai/tunnel-client/blob/master/docs/permissions.md) · [AuthKit MCP](https://workos.com/docs/authkit/mcp) · [Complementos privados](https://developers.openai.com/api/docs/guides/custom-mcp-server)
 
@@ -127,7 +131,7 @@ Guarda el código en el sistema de archivos Linux. **Proyectos** permite recorda
 - Sigue hasta siete Jobs compatibles en **Job Monitor**. La misma clave y entrada recuperan el Job original. Para cancelar usa `cancel_job`. Ante una interrupción pide `reconcile_job` y comprueba la limpieza y los efectos remotos antes de reintentar.
 - Para conservar un archivo pide registrarlo como artefacto. Verifica el tamaño y SHA-256 de la descarga. Un Job exitoso por sí solo no acredita entrega.
 - Al salir de la TUI abierta desde Windows con `luchtar`, la sesión de WSL sigue abierta mientras se ejecuta Local Bridge o su mantenimiento. Puedes cerrar PowerShell y volver a abrir la TUI con `luchtar`. Cerrar la interfaz **mantiene el acceso autorizado**. Terminar la distribución, apagar WSL o reiniciar Windows interrumpe la sesión. Luchtar no activa el inicio automático.
-- Antes de desconectar o reemplazar herramientas revisa los Jobs. **Desconectar** retira acceso y detiene Bridge, puede interrumpir tareas y conserva el historial. Revoca por separado las autorizaciones de WorkOS y los proveedores cuando corresponda.
+- Antes de desconectar o reemplazar herramientas revisa los Jobs. **Detener servicio y retirar acceso** detiene Bridge, puede interrumpir tareas y conserva el historial. Revoca por separado las autorizaciones de WorkOS y los proveedores cuando corresponda.
 
 ## Si algo falla
 
@@ -138,7 +142,7 @@ Guarda el código en el sistema de archivos Linux. **Proyectos** permite recorda
 | Complemento ausente o túnel desconectado | Comprueba instalación, workspace, asociación, salida HTTPS y **Local Bridge → Verificar**. Si falla TLS revisa CA, vigencia y auditoría. Mantén la validación activa. |
 | 403 en Platform | Para gestionar revisa **Read + Manage**. Para seleccionar o ejecutar revisa **Read + Use**, también en la clave runtime. |
 | 401 en MCP | Revisa consentimiento, usuario, emisor, cliente, expiración y audiencia exacta. Reautoriza y prueba `health`. |
-| 403 en MCP con token válido | El acceso local está retirado. Comprueba Jobs y mantenimiento antes de autorizar **Reconectar**. |
+| 403 en MCP con token válido | El acceso local está retirado. Comprueba Jobs y mantenimiento antes de autorizar **Iniciar**. |
 
 Para incidencias persistentes consulta [recuperación y aceptación](local-bridge/WSL-VALIDATION.md). La aceptación física de la instalación limpia sigue pendiente.
 

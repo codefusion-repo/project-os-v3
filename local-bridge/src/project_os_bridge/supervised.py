@@ -15,10 +15,10 @@ import time
 from pathlib import Path
 
 from .workos_auth import load_config, private_directory, private_file
-from .authenticated import tls_options
 from .lifecycle import exclusive_lock
 from .service_setup import checked_path, valid_runtime_key
-from .tunnels import additional
+from .maintenance import save
+from .tunnels import OBSERVATION, additional, controls, selected
 from .readiness import read_metadata, verify_metadata
 
 
@@ -44,12 +44,13 @@ def commands(root):
     if config["tunnel_id"] != verifier.resource.rsplit("/", 1)[-1]:
         raise ValueError("Tunnel identity mismatch")
     key = read_private(service / "runtime-key", 4096)
-    if not valid_runtime_key(key):
+    if key and not valid_runtime_key(key):
         raise ValueError("Invalid runtime key")
     if read_private(service / "tunnel.yaml", 16) != "{}\n":
         raise ValueError("Unexpected tunnel configuration")
     ca, cert, cert_key = (service / name for name in ("ca.pem","server.pem","server-key.pem"))
     private_file(ca)
+    from .authenticated import tls_options
     tls_options(cert, cert_key)
     # Trust only this private CA for the readiness probe.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -140,12 +141,22 @@ class Tunnel:
     retry_at: float = 0
     launched_at: float = 0
 
-    def tick(self, now):
+    def tick(self, now, enabled=True):
+        if not enabled:
+            if self.child is not None:
+                try:
+                    stop_child(self.child, 10)
+                except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                    # Never take down the Bridge or a sibling on a failed stop.
+                    return
+                self.child = None
+            self.failures = self.retry_at = 0
+            return
         if self.child is not None:
             code = self.child.poll()
             if code is None:
                 return
-            print(f"TUNNEL_EXIT code={code}; bridge retained", flush=True)
+            print(f"TUNNEL_EXIT code={code}; bridge retained port={self.port}", flush=True)
             self.child = None
             if now - self.launched_at >= 60:
                 self.failures = 0
@@ -159,7 +170,7 @@ class Tunnel:
                 print("HTTPS_BRIDGE_READY; TUNNEL_STARTED (remote readiness unverified)", flush=True)
                 return
             except OSError as exc:
-                print(f"TUNNEL_START_FAILED errno={exc.errno}; bridge retained", flush=True)
+                print(f"TUNNEL_START_FAILED errno={exc.errno}; bridge retained port={self.port}", flush=True)
         self.failures += 1
         self.retry_at = now + (60 if self.failures >= 3 else 2)
 
@@ -223,7 +234,29 @@ def start_bridge(bridge_cmd, tunnel_cmd, env, tunnel_env, verifier, extra):
     return bridge, tunnels
 
 
-def supervise(bridge_cmd, tunnel_cmd, env, tunnel_env, context, verifier, stop, *, extra=None):
+def tick_clients(tunnels, now, stop, state, previous):
+    try:
+        settings = controls(state) if state else {}
+    except (OSError, ValueError):
+        settings = None  # Fail closed without interrupting the worker.
+    clients = {}
+    for tunnel in tunnels:
+        if stop.is_set():
+            return
+        enabled = (settings is not None and selected(settings, tunnel.resource)
+                   and tunnel.env.get("CONTROL_PLANE_API_KEY") != "")
+        tunnel.tick(now, enabled)
+        status = "running" if tunnel.child is not None else "retrying" if enabled else "stopped"
+        clients[tunnel.resource] = [status, tunnel.port]
+    if state and clients != previous:
+        try:
+            save(state / OBSERVATION, {"invocation": os.environ.get("INVOCATION_ID"), "clients": clients})
+        except (OSError, ValueError):
+            return  # A diagnostic write must not terminate running Jobs.
+    return clients
+
+
+def supervise(bridge_cmd, tunnel_cmd, env, tunnel_env, context, verifier, stop, *, extra=None, state=None):
     if stop.is_set():
         return
     bridge, tunnels = start_bridge(bridge_cmd, tunnel_cmd, env, tunnel_env, verifier, extra or {})
@@ -250,15 +283,13 @@ def supervise(bridge_cmd, tunnel_cmd, env, tunnel_env, context, verifier, stop, 
                 stop.wait(0.25)
         if stop.is_set():
             return
+        previous = None
         while not stop.is_set():
             code = bridge.poll()
             if code is not None:
                 print(f"BRIDGE_EXIT phase=running code={code}", flush=True)
                 raise BridgeExited("Bridge exited")
-            now = time.monotonic()
-            for tunnel in tunnels:
-                if not stop.is_set():
-                    tunnel.tick(now)
+            previous = tick_clients(tunnels, time.monotonic(), stop, state, previous)
             stop.wait(0.5)
     finally:
         try:
@@ -288,7 +319,7 @@ def run(root):
             signal.signal(sig, lambda *_:stop.set())
         for attempt in range(3):
             try:
-                supervise(bridge_cmd, tunnel_cmd, env, tunnel_env, context, verifier, stop, extra=extra)
+                supervise(bridge_cmd, tunnel_cmd, env, tunnel_env, context, verifier, stop, extra=extra, state=root / "state")
                 return
             except BridgeExited as exc:
                 if stop.is_set():

@@ -25,6 +25,7 @@ import time
 
 FLAG = "allow-remote-maintenance"
 FLAGS = ("allow-browser",)
+TUNNEL_CONTROLS = "tunnel-controls.json"
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 PATH = re.compile(r"/[A-Za-z0-9_./-]+")
 UNIT = "project-os-bridge-maintenance.service"
@@ -1100,6 +1101,26 @@ class Maintenance:
             check_idle_jobs = run_path(str(Path(__file__).with_name("core.py")))["check_idle_jobs"]
         check_idle_jobs(self.state, check_schema=check_schema)
 
+    def require_legacy_tunnels(self):
+        """Older supervisors require the primary and start every registered client."""
+        service = self.root / "service"
+        if not private_bytes(service / "runtime-key", 4096):
+            raise PermissionError("Rollback requires the original tunnel")
+        path = self.state / TUNNEL_CONTROLS
+        if not os.path.lexists(path):
+            return
+        settings = read_json(path)
+        if not isinstance(settings, dict):
+            raise ValueError("Invalid tunnel selection")
+        urls = {read_json(self.root / "oauth.json")["resource"]}
+        registry = service / "tunnels.json"
+        if os.path.lexists(registry):
+            urls.update(read_json(registry))
+        for url in urls & settings.keys():
+            row = settings[url]
+            if not isinstance(row, dict) or row.get("enabled") is not True:
+                raise PermissionError("Rollback cannot preserve tunnel selection")
+
     def preflight(self, record):
         req = record["request"]
         with diagnostic_step("admission"):
@@ -1147,7 +1168,10 @@ class Maintenance:
                     raise ValueError("Rollback identity mismatch")
                 # A rollback that removes the remote maintenance API needs local
                 # recovery instead; don't strand the operator without status.
-                git(self.kit, "cat-file", "-e", target + ":local-bridge/src/project_os_bridge/maintenance.py")
+                source = git(self.kit, "show", target + ":local-bridge/src/project_os_bridge/maintenance.py")
+                if f'TUNNEL_CONTROLS = "{TUNNEL_CONTROLS}"' not in source.splitlines():
+                    with diagnostic_step("runtime_profile"):
+                        self.require_legacy_tunnels()
             coordinator["require_production_revision"](self.kit, target)
             self.verify_launcher(head)
         if update:

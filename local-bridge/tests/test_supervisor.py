@@ -165,3 +165,141 @@ class StartupDiagnosticsTests(unittest.TestCase):
             with self.assertRaises(BridgeExited) as raised:
                 supervise(["bridge"], ["tunnel"], {}, {}, Mock(), Mock(), Event())
         self.assertFalse(raised.exception.retryable)
+
+
+class TunnelControlTests(unittest.TestCase):
+    def setUp(self):
+        from contextlib import nullcontext
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from project_os_bridge import admin, tunnels
+        from project_os_bridge.maintenance import Maintenance, save
+        from project_os_bridge.service_setup import write_new
+        from project_os_bridge.workos_auth import load_config
+
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.state = self.root / "state"
+        self.state.mkdir(mode=0o700)
+        service = self.root / "service"
+        service.mkdir(mode=0o700)
+        self.one = "https://api.openai.com/v1/mcp/tunnel_one"
+        self.two = self.one + "_two"
+        self.rev = "a" * 40
+        write_new(service / "runtime-key", b"synthetic-primary")
+        save(service / "tunnels.json", {self.two: "synthetic-secondary"})
+        save(self.root / "oauth.json", {"issuer": "https://fixture.authkit.app",
+                                      "resource": self.one, "subject": "user_fixture"})
+        self.verifier = load_config(self.root / "oauth.json", self.state)
+        self.maintenance = Maintenance(self.root, self.root / "kit")
+        self.enterContext(patch.object(self.maintenance, "bound_checkout"))
+        self.idle = self.enterContext(patch.object(self.maintenance, "idle_jobs"))
+        self.enterContext(patch.object(admin, "installed_receipt", return_value={"sha": self.rev}))
+        self.enterContext(patch.object(admin, "exclusive_lifecycle", side_effect=nullcontext))
+        self.enterContext(patch.object(admin, "prepared_unit"))
+        self.snapshot = self.enterContext(patch.object(admin, "snapshot",
+            return_value={"active": "inactive", "pending_job": False}))
+        self.system = self.enterContext(patch.object(admin, "operate"))
+        self.control = lambda op, url=None: admin.reconnect(
+            self.root, self.maintenance, self.rev, operation=op, resource=url)
+        self.settings = lambda: tunnels.controls(self.state)
+
+    def test_cold_start_one_live_change_and_global_disconnect_preserve_worker(self):
+        from threading import Event
+        from project_os_bridge.supervised import Tunnel, tick_clients
+        from project_os_bridge.tunnels import inventory, observed, select
+
+        self.assertEqual(self.control("start", self.two)["state"], "reconnected")
+        self.assertEqual([c.args[1] for c in self.system.call_args_list], ["link", "start"])
+        self.snapshot.return_value["active"] = "active"
+        self.system.reset_mock()
+        self.idle.reset_mock()
+        grant = self.verifier.access_stamp()
+        self.assertIsNotNone(grant)
+        one, two = Tunnel(["one"], {}, 8765, self.one), Tunnel(["two"], {}, 19343, self.two)
+        stop = Event()
+        def tick(previous=None):
+            return tick_clients([one, two], 5, stop, self.state, previous)
+
+        with (patch("project_os_bridge.supervised.subprocess.Popen") as spawn,
+              patch.dict("os.environ", {"INVOCATION_ID": "b" * 32}),
+              patch("project_os_bridge.tunnels.systemctl", return_value=Mock(returncode=0, stdout="b" * 32)) as unit):
+            spawn.side_effect = [Mock(), Mock()]
+            report = tick()
+            self.assertIsNone(one.child)
+            sibling = two.child
+            sibling.poll.return_value = None
+            self.control("start")
+            report = tick(report)
+            first = one.child
+            first.poll.return_value = None
+            self.assertIs(two.child, sibling)
+            select(self.root, self.one, self.two, enable=None, name="Personal")
+            self.control("stop", self.one)
+            report = tick(report)
+            first.terminate.assert_called_once()
+            sibling.terminate.assert_not_called()
+            rows = inventory(self.root, self.verifier, True)
+            self.assertEqual(rows[self.one]["state"], "stopped")
+            self.assertEqual(rows[self.two], {"state": "running", "enabled": True, "name": "Personal"})
+            self.assertNotIn("synthetic", str(rows))
+            self.control("stop")
+            tick(report)
+            sibling.terminate.assert_called_once()
+            self.assertEqual(spawn.call_count, 2)
+            unit.return_value.stdout = "c" * 32
+            self.assertEqual(observed(self.state), {})
+        self.assertEqual(self.verifier.access_stamp(), grant)
+        self.system.assert_not_called()
+        self.idle.assert_not_called()
+
+    def test_stop_timeout_after_kill_keeps_sibling_and_retries_only_pending_stop(self):
+        from subprocess import TimeoutExpired
+        from threading import Event
+        from project_os_bridge.supervised import Tunnel, tick_clients
+        from project_os_bridge.tunnels import inventory
+
+        self.control("start", self.two)
+        stuck, sibling = Mock(), Mock()
+        stuck.poll.return_value = sibling.poll.return_value = None
+        stuck.wait.side_effect = [TimeoutExpired("one", 10), TimeoutExpired("one", 5)]
+        one = Tunnel(["one"], {}, 8765, self.one, stuck)
+        two = Tunnel(["two"], {}, 19343, self.two, sibling)
+        report = tick_clients([one, two], 5, Event(), self.state, None)
+        stuck.kill.assert_called_once()
+        self.assertIs(one.child, stuck)
+        with patch("project_os_bridge.tunnels.observed", return_value=report):
+            self.assertEqual(inventory(self.root, self.verifier, True)[self.one]["state"], "stopping")
+        stuck.poll.return_value = -9
+        report = tick_clients([one, two], 6, Event(), self.state, report)
+        self.assertEqual(report[self.one][0], "stopped")
+        self.assertIs(two.child, sibling)
+        sibling.terminate.assert_not_called()
+
+    def test_fence_busy_cold_start_and_unknown_resource_never_start(self):
+        self.idle.side_effect = RuntimeError("busy")
+        self.assertEqual(self.control("start", self.two)["state"], "deferred")
+        self.assertEqual(self.settings(), {})
+        self.idle.side_effect = None
+        with self.assertRaises(ValueError):
+            self.control("start", self.two + "_other")
+        self.system.assert_not_called()
+        self.assertFalse(self.verifier.enabled())
+        self.assertEqual(self.settings(), {})
+
+    def test_renew_remove_and_restore_original_client(self):
+        from project_os_bridge.tunnels import additional, change, resources
+        key = self.root / "service/runtime-key"
+        other = additional(self.root, self.one)
+        with patch("project_os_bridge.tunnels.quiescent"):
+            change(self.maintenance, self.one, self.one, "replacement-key-01", renew=True)
+            self.assertEqual(key.read_text(), "replacement-key-01")
+            self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+            change(self.maintenance, self.one, self.one)
+            self.assertEqual(key.read_bytes(), b"")
+            self.assertEqual(resources(self.root, self.one), [self.two])
+            self.assertEqual(additional(self.root, self.one), other)
+            change(self.maintenance, self.one, self.one, "replacement-key-02")
+            change(self.maintenance, self.one, self.two, "replacement-key-03", renew=True)
+            self.assertEqual(resources(self.root, self.one), [self.one, self.two])
+            self.assertEqual(key.read_text(), "replacement-key-02")
+            self.assertEqual(additional(self.root, self.one)[self.two], "replacement-key-03")

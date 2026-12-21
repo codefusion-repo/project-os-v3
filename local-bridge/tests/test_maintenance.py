@@ -140,7 +140,8 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse((service.state / m.FLAGS[0]).exists())
 
     def assert_mcp_admission(self, service, *, ready, state, request_state=None):
-        verifier = SimpleNamespace(subject="fixture", client_id="fixture-client", enabled=service.enabled,
+        verifier = SimpleNamespace(subject="fixture", client_id="fixture-client",
+                                   state_dir=service.state, enabled=service.enabled,
                                    issuer="https://issuer.example", resource="https://bridge.example/mcp")
         server = authenticated.build_server(verifier, Jobs(service.state), maintenance=service)
         token = SimpleNamespace(subject=verifier.subject, client_id=verifier.client_id,
@@ -744,7 +745,8 @@ class MaintenanceTests(unittest.TestCase):
     def test_reconnect_closes_actual_mcp_admission_before_releasing_maintenance_lock(self):
         service = self.service
         jobs = Jobs(service.state)
-        verifier = SimpleNamespace(subject="fixture", client_id="fixture-client", enabled=service.enabled,
+        verifier = SimpleNamespace(subject="fixture", client_id="fixture-client",
+                                   state_dir=service.state, enabled=service.enabled,
                                    issuer="https://issuer.example", resource="https://bridge.example/mcp")
         server = authenticated.build_server(verifier, jobs, maintenance=service)
         token = SimpleNamespace(subject=verifier.subject, client_id=verifier.client_id,
@@ -1092,6 +1094,43 @@ class MaintenanceTests(unittest.TestCase):
         lifecycle.assert_called_once_with("status")
         self.assertEqual(self.service.status("request-1")["diagnostic"]["step"], "rollback_identity")
         self.assertTrue(self.service.enabled())
+
+    def test_rollback_checks_tunnel_compatibility_before_stopping(self):
+        service = self.root / "service"
+        m.save(service / "runtime.json", {"tunnel": "fixture", "tunnel_id": "tunnel_one"})
+        primary = service / "runtime-key"
+        primary.touch(mode=0o600)
+        secondary = "https://api.openai.com/v1/mcp/tunnel_two"
+        m.save(self.root / "oauth.json", {"resource": "https://api.openai.com/v1/mcp/tunnel_one"})
+        m.save(service / "tunnels.json", {secondary: "fixture"})
+        m.save(self.service.venv / m.RECEIPT, TARGET)
+        self.submit(action="rollback", expected=NEW, target=OLD, wheel=PREVIOUS["wheel_sha256"], run_id=None)
+        tx = {"phase": "installed", "wheel": WHEEL, "prior": {"reviewed": PREVIOUS}}
+        coordinator = {"BACKUP": ".venv-install.rollback", "validate_completed": Mock(return_value=tx),
+                       "require_production_revision": Mock()}
+        with (patch.object(self.service, "lifecycle") as lifecycle, patch.object(self.service, "idle_jobs"),
+              patch.object(self.service, "checkout", return_value=(NEW, "main")),
+              patch("runpy.run_path", return_value=coordinator), patch.object(m, "git", return_value="") as git):
+            record = self.service.current()
+            primary.write_bytes(b"fixture")
+            self.service.preflight(record)  # Legacy target with all clients enabled.
+            selection = self.service.state / m.TUNNEL_CONTROLS
+            m.save(selection, {secondary: {"enabled": False, "name": ""}})
+            with self.assertRaisesRegex(m.DiagnosticFailure, "PERMISSION_DENIED"):
+                self.service.preflight(record)
+            git.return_value = Path(m.__file__).read_text()
+            self.service.preflight(record)  # Target understands individual selection.
+            git.return_value = ""
+            m.save(selection, {secondary: {"enabled": True, "name": "Trabajo"},
+                               secondary + "_removed": {"enabled": False, "name": ""}})
+            self.service.preflight(record)
+            primary.write_bytes(b"")
+            self.assertFalse(self.service.run(record["request"]["id"]))
+            status = self.service.status("request-1")
+            self.assertEqual(status["state"], "BLOCKED")
+            self.assertTrue(self.service.enabled())
+            self.assertEqual(status["diagnostic"]["step"], "runtime_profile")
+            self.assertTrue(all(op == call("status") for op in lifecycle.call_args_list))
 
     def test_update_preflight_reuses_identical_ancestry_check(self):
         self.submit()
