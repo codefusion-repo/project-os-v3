@@ -911,6 +911,22 @@ class Administration:
                 options = [("configure", "Conectar con SSO")]
             elif oci or gcloud or firebase or supabase:
                 options = [("configure", "Conectar cuenta")]
+            if github:
+                options = []
+                try:
+                    accounts = self.providers.github_accounts()
+                    default = self.providers.GITHUB_DEFAULT
+                    if installed != "Instalado":
+                        options.append(("prepare", "Preparar herramienta"))
+                    else:
+                        options = [("account:" + key, key + " · github.com" +
+                                    (" · mantenimiento" if key == default else "")) for key in accounts]
+                        if default not in accounts:
+                            options.append(("configure", "Configurar sesión de mantenimiento"))
+                        options.append(("add", "Agregar cuenta"))
+                except (OSError, ValueError, RuntimeError):
+                    options = []
+                    installed = "Configuración de GitHub insegura"
             if (github and installed == "Instalado" and os.environ.get("LUCHTAR_CONSOLE") == "1"
                     and not shutil.which("gh", path="/usr/bin:/bin")):
                 options.append(("system-gh", "Instalar gh de sistema — Habilitar mantenimiento de Bridge"))
@@ -920,7 +936,9 @@ class Administration:
                 options = [("configure", "Preparar herramienta")]
             info = [state_row("Herramienta", installed)]
             if installed == "Instalado" or cloudflare:
-                if oci:
+                if github:
+                    info.append("Selecciona una cuenta para comprobar un repositorio.")
+                elif oci:
                     try:
                         options, profile, profiles, snapshots = self.oci_options(info, just_saved=oci_saved)
                         oci_saved = False
@@ -975,7 +993,7 @@ class Administration:
                     info.append(state_row("Última verificación", last_verification))
                 else:
                     info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
-                if not (oci or gcloud or firebase or supabase or netlify or cloudflare) and name not in ("AWS CLI v2", "Vercel"):
+                if not (github or oci or gcloud or firebase or supabase or netlify or cloudflare) and name not in ("AWS CLI v2", "Vercel"):
                     options += [("verify", "Verificar — Consultar estado y sesión"),
                                 ("disconnect", "Desconectar — Retirar sesión local")]
             if netlify and os.path.lexists(self.providers.netlify_reference_path()):
@@ -995,13 +1013,17 @@ class Administration:
                     self.versions(native_name, provider)
                 continue
             selected = {}
-            if cloudflare or (installed == "Instalado" and (firebase or supabase or vercel or (netlify and choice != "pat"))):
+            github_row = github and (choice == "add" or choice.startswith("account:"))
+            if github_row or cloudflare or (installed == "Instalado" and
+                                            (firebase or supabase or vercel or (netlify and choice != "pat"))):
                 account = None
                 if choice.startswith("account:"):
                     account = choice.split(":", 1)[1]
                     if account not in accounts:
                         continue
                     actions = self.vercel_actions(account) if vercel else self.connection_actions()
+                    if github and account == default:
+                        actions = [action for action in actions if action[0] == "verify"]
                     choice = self.ui.menu(name + " · " + (account or "Predeterminada"), actions + [("back", "Volver")])
                     if choice in (None, "back"):
                         continue
@@ -1020,7 +1042,12 @@ class Administration:
                         selected["account"] = account
             try:
                 with self.native_cwd(name) as cwd:
-                    if cloudflare and choice in ("add", "repair"):
+                    if github_row:
+                        self.providers.github_action(self.ui, choice, account)
+                    elif github and choice == "prepare":
+                        self.providers.prepare_native_tool(native_name, provider, self.ui, run=self.providers.probe,
+                                                           launch=self.providers.execute, which=shutil.which)
+                    elif cloudflare and choice in ("add", "repair"):
                         self.providers.configure_cloudflare(self.ui, reconnect=choice == "repair", profile=account)
                     elif netlify and installed == "Instalado" and choice != "pat":
                         try:
@@ -1041,11 +1068,8 @@ class Administration:
                     elif gcloud and installed == "Instalado":
                         self.gcloud_action(choice, accounts, cwd)
                     elif choice in ("configure", "repair"):
-                        configured = self.providers.native_setup(native_name, provider, self.ui, root=cwd,
-                                                                 edit=choice == "repair", **selected)
-                        if configured and github:
-                            self.providers.native_setup("Git", self.providers.NATIVE["Git"], self.ui,
-                                                        root=cwd)
+                        self.providers.native_setup(native_name, provider, self.ui, root=cwd,
+                                                    edit=choice == "repair", **selected)
                     elif choice == "system-gh" and github:
                         self.providers.install_apt_packages("gh para mantenimiento", ("gh",), self.ui)
                     elif choice == "pat":
@@ -1061,8 +1085,6 @@ class Administration:
                                 last_verification = cloud_verification_label(name, evidence[-1])
                         else:
                             self.providers.native_verify(native_name, provider, self.ui, root=cwd, **selected)
-                        if github:
-                            self.providers.native_verify("Git", self.providers.NATIVE["Git"], self.ui, root=cwd)
                     else:
                         self.providers.native_disconnect(native_name, provider, self.ui, root=cwd, **selected)
             except (KeyboardInterrupt, EOFError):
