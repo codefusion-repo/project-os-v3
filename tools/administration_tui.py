@@ -1156,6 +1156,7 @@ class Administration:
                     prepared and (service.get("active") != "inactive" or service.get("pending_job"))):
                 options.append(("disconnect", "Desconectar — Retirar acceso y detener servicio"))
             if prepared and not unavailable and not status.get("mutation_reason"):
+                options.append(("tunnels", "Túneles — Administrar conexiones simultáneas"))
                 options.append(("advanced", "Opciones avanzadas — Administrar mantenimiento remoto"))
             if prepared and reconnect_reason:
                 info.append(self.reconnect_message(reconnect_reason))
@@ -1181,6 +1182,8 @@ class Administration:
                     self.prepare_bridge()
             elif choice == "diagnose":
                 self.diagnostics()
+            elif choice == "tunnels":
+                self.bridge_tunnels(status)
             elif choice == "advanced":
                 self.bridge_advanced()
             elif choice == "reconnect":
@@ -1241,6 +1244,31 @@ class Administration:
             self.ui.show("Local Bridge", [self.reconnect_message(reason)])
             return False
         return self.action("reconnect", status["revision"])
+
+    def bridge_tunnels(self, status):
+        tunnels = self.query("tunnels")
+        if not tunnels:
+            self.ui.show("Túneles", ["No se pudo consultar el registro de túneles."])
+            return
+        service = status["service"]
+        extra = tunnels["extra"]
+        info = ["Principal · " + tunnels["primary"].rsplit("/", 1)[-1],
+                "Al reconectar, todos comparten el usuario WorkOS, los Jobs y sus evidencias."]
+        if (service["active"] != "inactive" or service["pending_job"] or status.get("browser_marker")
+                or status.get("browser_enabled") or self.reconnect_reason(status)):
+            self.ui.show("Túneles", info + [url.rsplit("/", 1)[-1] for url in extra] + [
+                "Para editar, espera a que terminen los Jobs y el mantenimiento y usa Desconectar."])
+            return
+        options = [("add", "Registrar túnel")]
+        options.extend((url, "Retirar · " + url.rsplit("/", 1)[-1]) for url in extra)
+        choice = self.ui.menu("Túneles", options + [("back", "Volver")], descriptions=info)
+        if choice == "add" and self.ui.confirm("Registrar túnel", [
+                "Registra primero la URL MCP como Resource Indicator en el mismo entorno WorkOS.",
+                "Usa una clave restringida a Tunnels Read + Use. Reconectar habilitará todos los túneles."]):
+            self.action("add-tunnel")
+        elif choice in extra and self.ui.confirm("Retirar túnel", [
+                choice, "Se eliminará su clave local. La autorización externa se conserva."]):
+            self.action("remove-tunnel", choice)
 
     def bridge_advanced(self):
         while True:

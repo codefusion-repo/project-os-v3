@@ -263,6 +263,10 @@ def prepare_initial_jobs(state):
     sync_dir(state)
 
 
+def valid_runtime_key(key):
+    return isinstance(key, str) and re.fullmatch(r"[!-~]{16,4096}", key)
+
+
 def prepare_service(root, tunnel, runtime_key):
     if os.getuid() == 0:
         raise PermissionError("Unprivileged account required")
@@ -275,7 +279,7 @@ def prepare_service(root, tunnel, runtime_key):
     info = tunnel.stat()
     if not tunnel.is_file() or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022 or not os.access(tunnel, os.X_OK):
         raise PermissionError("Trusted executable required")
-    if not isinstance(runtime_key, str) or not re.fullmatch(r"[!-~]{16,4096}", runtime_key):
+    if not valid_runtime_key(runtime_key):
         raise ValueError("Invalid runtime key format")
     python = Path(sys.executable)
     if not SAFE_PATH.fullmatch(str(python)) or not python.is_absolute():
@@ -297,6 +301,16 @@ def prepare_service(root, tunnel, runtime_key):
     return service
 
 
+def prompt_runtime_key(guided=True):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        while True:
+            key = getpass.getpass("Clave runtime de OpenAI del túnel (Read + Use, entrada oculta): " if guided else "Runtime API key (Read + Use only): ")
+            if not guided or valid_runtime_key(key):
+                return key
+            print("Formato inválido. Usa la clave runtime del túnel; Ctrl+C cancela.", file=sys.stderr)
+
+
 def interactive_prepare(root, *, tunnel=None, guided=False):
     if not sys.stdin.isatty() or not sys.stderr.isatty():
         raise ValueError("Interactive local terminal required")
@@ -304,13 +318,7 @@ def interactive_prepare(root, *, tunnel=None, guided=False):
         raise FileExistsError("Existing service preparation preserved")
     if tunnel is None:
         tunnel = Path(input("Verified tunnel-client executable (absolute path): ").strip())
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", getpass.GetPassWarning)
-        while True:
-            key = getpass.getpass("Clave runtime de OpenAI del túnel (Read + Use, entrada oculta): " if guided else "Runtime API key (Read + Use only): ")
-            if not guided or re.fullmatch(r"[!-~]{16,4096}", key):
-                break
-            print("Formato inválido. Usa la clave runtime del túnel; Ctrl+C cancela.", file=sys.stderr)
+    key = prompt_runtime_key(guided)
     prepare_service(root, tunnel, key)
     print("Servicio privado preparado; todavía no vinculado, iniciado ni autorizado." if guided else
           "Private service prepared; not linked, enabled, started or authorized.")

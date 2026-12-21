@@ -107,6 +107,17 @@ Elige **Reconectar** solo si aceptas dar a esa identidad acceso a un terminal co
 
    En **Job Monitor** busca el mismo ID. Espera la carpeta elegida, código 0 y limpieza confirmada.
 
+### Conectar otras cuentas al mismo Bridge
+
+Cada cuenta puede usar su propio túnel y complemento. Todas las conexiones autorizadas comparten el mismo usuario WorkOS, terminal, sesiones locales, cola, historial y evidencias. Usa esta opción solo cuando las cuentas deban tener el mismo acceso.
+
+1. En la cuenta adicional repite el paso 1. En el mismo entorno WorkOS añade la nueva URL MCP como **Resource Indicator** y conserva la anterior.
+2. Espera a que terminen los Jobs y el mantenimiento. Si el servicio está activo, usa **Desconectar**. En **Integraciones → Local Bridge → Túneles → Registrar túnel** introduce la nueva URL y su clave restringida en el campo oculto. El túnel principal conserva su configuración.
+3. **Reconectar** inicia todos los túneles. En cada cuenta completa el paso 4 con su propio túnel y el mismo usuario WorkOS. Comprueba `health` desde cada chat. La última conexión observada en la TUI puede proceder de cualquiera de ellos.
+4. Para probar el uso simultáneo, solicita dos Jobs en carpetas independientes con distintas `request_key`. Consulta ambos en **Job Monitor**. Las [reglas de la cola](local-bridge/README.md#admisión-y-limpieza) se aplican al conjunto.
+
+Para retirar un túnel adicional, espera y desconecta como en el paso 2, elige **Retirar** y reconecta. Esto elimina su configuración local. Gestiona las claves y autorizaciones externas en sus respectivos proveedores. Desconectar afecta a todos los túneles.
+
 [Guía del túnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) · [Permisos](https://github.com/openai/tunnel-client/blob/master/docs/permissions.md) · [AuthKit MCP](https://workos.com/docs/authkit/mcp) · [Complementos privados](https://developers.openai.com/api/docs/guides/custom-mcp-server)
 
 ## Trabajo cotidiano
