@@ -405,7 +405,7 @@ class Supabase(unittest.TestCase):
     def test_stale_menu_cannot_overwrite_concurrent_login(self):
         accounts = setup.supabase_accounts()
         before = setup.supabase_stamp(self.primary)
-        with self.login(self.user["email"]), setup.supabase_change(self.primary):
+        with self.login(self.user["email"]), setup.session_change(self.primary):
             with self.assertRaises(BlockingIOError):
                 setup.supabase_action(RecordingUI(), accounts, "repair", self.user["email"])
         self.assertEqual(setup.supabase_stamp(self.primary), before)

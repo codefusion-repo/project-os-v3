@@ -20,7 +20,8 @@ class Vercel(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {
             "HOME": str(self.root), "PATH": "/fixture", "VERCEL_TOKEN": "private",
             "VERCEL_API_URL": "other", "NOW_TOKEN": "private", "VERCEL_ORG_ID": "team_B",
-            "VERCEL_PROJECT_ID": "prj_B", "NODE_OPTIONS": "other"}, clear=True))
+            "VERCEL_PROJECT_ID": "prj_B", "NODE_OPTIONS": "other", "VERCEL_AUTH_CONFIG_DIR": "other",
+            "VERCEL_TOKEN_STORAGE": "keyring", "XDG_DATA_HOME": "other", "XDG_CONFIG_HOME": "other"}, clear=True))
         self.cwd = self.enterContext(patch.object(Path, "cwd", return_value=self.root))
         self.link = self.root / ".vercel/project.json"
         self.run = self.enterContext(patch.object(subprocess, "run", side_effect=self.cli))
@@ -42,13 +43,27 @@ class Vercel(unittest.TestCase):
         self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
         env = kwargs["env"]
         self.assertEqual(env["CI"], "1")
-        self.assertFalse(any(k.startswith(("VERCEL_", "NOW_", "NODE_")) for k in env))
+        user = self.user
+        if args[-2] == "--global-config":
+            directory = Path(args[-1])
+            self.assertEqual(env["VERCEL_AUTH_CONFIG_DIR"], str(directory))
+            self.assertEqual(env["VERCEL_TOKEN_STORAGE"], "file")
+            self.assertNotIn("XDG_DATA_HOME", env)
+            self.assertNotIn("XDG_CONFIG_HOME", env)
+            self.assertTrue(directory.is_relative_to(self.root))
+            user = {"user": {"id": self.login_user if directory.name == "new" else directory.name}}
+            args = args[:-2]
+        self.assertFalse(any(k.startswith(("VERCEL_", "NOW_", "NODE_")) for k in env
+                             if k not in ("VERCEL_AUTH_CONFIG_DIR", "VERCEL_TOKEN_STORAGE")))
+        if user is self.user:
+            self.assertNotIn("VERCEL_AUTH_CONFIG_DIR", env)
+            self.assertNotIn("VERCEL_TOKEN_STORAGE", env)
         self.assertEqual(args[:2], ["vercel", "api"])
         self.assertEqual(args[3:5], ["--raw", "--non-interactive"])
         endpoint = args[2]
         if endpoint == "/v2/user":
             self.assertEqual(args[5:], [])
-            data = self.user
+            data = user
         elif endpoint == "/v2/teams":
             self.assertEqual(args[5:], ["--paginate"])
             data = self.teams
@@ -60,9 +75,27 @@ class Vercel(unittest.TestCase):
             self.assertEqual(args[5:], ["--scope", data["accountId"]])
         return subprocess.CompletedProcess(args, 0, json.dumps(data), "private")
 
-    def menu(self, *choices, consent=False):
+    def profile(self, name="work", user="second"):
+        directory = setup.vercel_root(create=True) / name / user
+        directory.parent.mkdir(mode=0o700)
+        directory.mkdir(mode=0o700)
+        (directory / "auth.json").touch(mode=0o600)
+        return directory
+
+    def login(self, args, **kwargs):
+        self.assertEqual(args[:3], ["vercel", "login", "--global-config"])
+        self.assertEqual(kwargs, {"cwd": "/"})
+        self.assertEqual(setup.native_environment(args)["VERCEL_AUTH_CONFIG_DIR"], args[3])
+        directory = Path(args[3])
+        self.assertTrue(setup.owned_directory(directory, private=True))
+        (directory / "credentials.json").touch(mode=0o600)
+        return 0
+
+    def menu(self, *choices, consent=False, alias="work"):
         ui = RecordingUI(consent)
         ui.menu = Mock(side_effect=choices)
+        ui.entry = Mock(return_value=alias)
+        ui.command_result = ui.show
         with patch.object(setup, "native_detect", return_value="Instalado"):
             tui.Administration(selector, setup, ui=ui).native("Vercel")
         self.assertNotIn("private", str(ui.shown) + str(ui.menu.call_args_list))
@@ -118,6 +151,113 @@ class Vercel(unittest.TestCase):
                 self.assertFalse(ui.confirmations)
                 self.assertIn("user123", str(ui.shown))
 
+    def test_add_select_verify_reconnect_and_disconnect_only_this_profile(self):
+        self.login_user = "second"
+        with patch.object(setup, "execute", side_effect=self.login) as login:
+            ui = self.menu("add", "account:work", "verify", "account:work", "target", "team_B", "back",
+                           "account:work", "repair", "back", consent=True)
+            self.assertEqual(login.call_count, 2)
+        self.assertIn("account:default", dict(ui.menu.call_args_list[1].args[1]))
+        self.assertEqual(set(dict(ui.menu.call_args_list[2].args[1])),
+                         {"verify", "target", "repair", "disconnect", "back"})
+        self.assertIn("Usuario · second", str(ui.menu.call_args_list))
+        home = setup.vercel_root() / "work/second"
+        self.assertTrue((home / "credentials.json").is_file())
+        self.assertEqual(sum(c.args[0][-1] == str(home) for c in self.run.call_args_list), 7)
+        other = self.profile("personal", "third")
+        self.menu("account:work", "disconnect", "back")
+        self.assertTrue(home.exists())
+        self.menu("account:work", "disconnect", "account:default", "verify", "back", consent=True)
+        self.assertEqual(set(setup.vercel_accounts([])), {"personal", "default"})
+        self.assertTrue(other.exists())
+        self.assertNotIn("--global-config", self.run.call_args.args[0])
+        self.assertFalse(self.link.parent.exists())
+
+    def test_failed_login_wrong_browser_and_jobs_starting_during_login(self):
+        self.login_user = "other"
+        self.menu("add", "back")
+        with patch.object(setup, "execute", return_value=1):
+            self.menu("add", "back", consent=True)
+        with patch.object(setup, "execute", side_effect=self.login):
+            with patch.object(tui.Administration, "status", side_effect=[{}, {}, {"active_jobs": 1}]):
+                self.menu("add", "back", consent=True)
+            self.assertEqual(list(setup.vercel_root().iterdir()), [])
+            self.profile()
+            before = setup.vercel_accounts([])
+            ui = self.menu("account:work", "repair", "back", consent=True)
+            self.assertIn("no coincide", str(ui.shown))
+            self.run.side_effect = [subprocess.CompletedProcess([], 1, "", "private")]
+            self.menu("add", "back", consent=True, alias="another")
+            self.assertEqual(before, setup.vercel_accounts([]))
+        with patch.object(tui.Administration, "status", return_value={"jobs_unverified": True}):
+            ui = self.menu("add", "account:work", "repair", "account:work", "disconnect", "back", consent=True)
+            self.assertFalse(ui.confirmations)
+        self.assertEqual(before, setup.vercel_accounts([]))
+
+    def test_interrupted_replacement_restores_only_previous_profile(self):
+        self.login_user = "second"
+        directory = self.profile()
+        before = setup.vercel_accounts([])
+        rename = Path.rename
+
+        def interrupt(source, target):
+            if target == directory.parent and source.name.startswith(".login-"):
+                raise KeyboardInterrupt
+            return rename(source, target)
+
+        with patch.object(setup, "execute", side_effect=self.login), patch.object(Path, "rename", interrupt):
+            self.menu("account:work", "repair", "back", consent=True)
+        self.assertEqual(before, setup.vercel_accounts([]))
+        self.assertEqual(list(setup.vercel_root().iterdir()), [directory.parent])
+        (directory / "unrelated").touch()
+        self.menu("account:work", "disconnect", "back", consent=True)
+        self.assertTrue((directory / "unrelated").exists())
+        self.assertEqual(before, setup.vercel_accounts([]))
+
+    def test_explicit_default_missing_profile_and_wrong_user(self):
+        self.assertEqual(setup.vercel_command(["--account", "default", *self.args]), 0)
+        self.profile()
+        self.assertEqual(setup.vercel_command(["--account", "work", *self.args]), 1)
+        self.menu("account:work", "disconnect", "back", consent=True)
+        self.run.reset_mock()
+        self.assertEqual(setup.vercel_command(["--account", "work", *self.args]), 1)
+        self.run.assert_not_called()
+
+    def test_alias_path_and_native_links_fail_closed(self):
+        for name in ("", "Default", "a/b", "..", "-bad", "a" * 49):
+            self.menu("add", "back", consent=True, alias=name)
+            self.assertEqual(setup.vercel_command(["--account", name, *self.args]), 2)
+        self.menu("add", "back", consent=True, alias="default")
+
+        def verify():
+            self.assertEqual(setup.vercel_command(["--account", "work", *self.args]), 1)
+        verify()
+        directory = self.profile()
+        self.menu("add", "back", consent=True)
+        (directory / "config.json").symlink_to("missing")
+        verify()
+        (directory / "config.json").unlink()
+        folder = directory.parent
+        folder.rename(self.root / "outside")
+        folder.symlink_to(self.root / "outside")
+        verify()
+        self.run.assert_not_called()
+
+    def test_profile_replaced_during_read_or_before_disconnect(self):
+        directory = self.profile()
+
+        def replace(args, **kwargs):
+            (directory / "auth.json").unlink()
+            (directory / "auth.json").touch(mode=0o600)
+            return self.cli(args, **kwargs)
+        accounts = setup.vercel_accounts([])
+        self.run.side_effect = replace
+        self.assertEqual(setup.vercel_command(["--account", "work", *self.args]), 1)
+        self.assertEqual(self.run.call_count, 1)
+        with self.assertRaises(ValueError):
+            setup.vercel_change(RecordingUI(), accounts, "disconnect", "work", lambda: True)
+        self.assertTrue(directory.exists())
+
     def test_inventory_distinguishes_user_from_project(self):
         inventory = setup.integration_inventory(self.root, which=lambda _: None)
         method, = inventory["integrations"]["Vercel"]["authentication"]
@@ -128,11 +268,14 @@ class Vercel(unittest.TestCase):
         self.assertEqual(self.run.call_count, 1)
 
     def test_concurrent_jobs_verify_explicit_ids_and_preserve_links(self):
+        self.profile("job-a", "userA")
+        self.profile("job-b", "userB")
         local = threading.local()
         self.cwd.side_effect = lambda: local.cwd
         barrier = threading.Barrier(2, timeout=5)
 
         def concurrent(args, **kwargs):
+            self.assertEqual(args[-2:], ["--global-config", str(local.profile)])
             if args[2].startswith("/v9/"):
                 barrier.wait()
             return self.cli(args, **kwargs)
@@ -143,7 +286,10 @@ class Vercel(unittest.TestCase):
             link.parent.mkdir(parents=True)
             data = json.dumps(dict(orgId=row["accountId"], projectId=row["id"], projectName="same"))
             link.write_text(data)
-            result = selector.main(["vercel", "--user", "user123", "--team", row["accountId"],
+            key = row["id"][-1]
+            alias = "job-" + key.lower()
+            local.profile = setup.vercel_root() / alias / ("user" + key)
+            result = selector.main(["vercel", "--account", alias, "--user", "user" + key, "--team", row["accountId"],
                                     "--project", row["id"], "--verify"])
             self.assertEqual(link.read_text(), data)
             return result
