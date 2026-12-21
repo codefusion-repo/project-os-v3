@@ -252,6 +252,29 @@ class TunnelControlTests(unittest.TestCase):
         self.system.assert_not_called()
         self.idle.assert_not_called()
 
+    def test_stop_timeout_after_kill_keeps_sibling_and_retries_only_pending_stop(self):
+        from subprocess import TimeoutExpired
+        from threading import Event
+        from project_os_bridge.supervised import Tunnel, tick_clients
+        from project_os_bridge.tunnels import inventory
+
+        self.control("start", self.two)
+        stuck, sibling = Mock(), Mock()
+        stuck.poll.return_value = sibling.poll.return_value = None
+        stuck.wait.side_effect = [TimeoutExpired("one", 10), TimeoutExpired("one", 5)]
+        one = Tunnel(["one"], {}, 8765, self.one, stuck)
+        two = Tunnel(["two"], {}, 19343, self.two, sibling)
+        report = tick_clients([one, two], 5, Event(), self.state, None)
+        stuck.kill.assert_called_once()
+        self.assertIs(one.child, stuck)
+        with patch("project_os_bridge.tunnels.observed", return_value=report):
+            self.assertEqual(inventory(self.root, self.verifier, True)[self.one]["state"], "stopping")
+        stuck.poll.return_value = -9
+        report = tick_clients([one, two], 6, Event(), self.state, report)
+        self.assertEqual(report[self.one][0], "stopped")
+        self.assertIs(two.child, sibling)
+        sibling.terminate.assert_not_called()
+
     def test_fence_busy_cold_start_and_unknown_resource_never_start(self):
         self.idle.side_effect = RuntimeError("busy")
         self.assertEqual(self.control("start", self.two)["state"], "deferred")

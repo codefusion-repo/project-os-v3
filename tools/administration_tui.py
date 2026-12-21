@@ -1152,7 +1152,10 @@ class Administration:
             rows = None
             if prepared and not unavailable and not status.get("mutation_reason"):
                 rows = self.query("tunnels")
-                if rows is None:
+                # A retained runtime can return the original {primary, extra} inventory.
+                if rows is None or not all(isinstance(row, dict) and {"name", "state", "enabled"} <= row.keys()
+                                           for row in rows.values()):
+                    rows = None
                     info.append("Registro de túneles sin verificar.")
                 else:
                     self.tunnel_options(rows, status, info, options)
@@ -1270,6 +1273,7 @@ class Administration:
     def tunnel_label(url, row):
         label = row["name"] or url.rsplit("/", 1)[-1]
         state = {"running": "En ejecución", "retrying": "Reintentando", "stopped": "Detenido",
+                 "stopping": "Desconexión pendiente",
                  "verified": "Cliente activo · HTTPS y recurso verificados", "revoked": "Acceso retirado",
                  "failed": "Falló la verificación HTTPS"}.get(row["state"], "Sin confirmar")
         return label + " · " + state

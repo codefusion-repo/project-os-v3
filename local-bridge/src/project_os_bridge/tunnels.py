@@ -11,13 +11,12 @@ from subprocess import TimeoutExpired
 
 from .lifecycle import UNIT, systemctl
 from .local_recovery import quiescent
-from .maintenance import private_bytes, read_json, save, sync_dir
+from .maintenance import TUNNEL_CONTROLS as CONTROLS, private_bytes, read_json, save, sync_dir
 from .maintenance_guard import require_no_local_recovery
 from .readiness import read_metadata, verify_metadata
 from .service_setup import prompt_runtime_key, valid_runtime_key, write_new
 from .workos_auth import BROWSER_ACCESS, private_file, validate_resource
 
-CONTROLS = "tunnel-controls.json"
 OBSERVATION = "tunnel-status.json"
 
 
@@ -169,7 +168,9 @@ def inventory(root, verifier, active, *, verify=False, target=None):
         if (isinstance(client, list) and len(client) == 2 and client[0] in ("running", "retrying", "stopped")
                 and type(client[1]) is int and 0 < client[1] < 65536):
             status, port = client
-            if verify and status == "running":
+            if not enabled and status == "running":
+                status = "stopping"
+            elif verify and status == "running":
                 try:
                     ca = root / "service/ca.pem"
                     private_file(ca)

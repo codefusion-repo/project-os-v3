@@ -146,7 +146,7 @@ class Tunnel:
             if self.child is not None:
                 try:
                     stop_child(self.child, 10)
-                except (OSError, RuntimeError):
+                except (OSError, RuntimeError, subprocess.TimeoutExpired):
                     # Never take down the Bridge or a sibling on a failed stop.
                     return
                 self.child = None

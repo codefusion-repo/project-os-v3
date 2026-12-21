@@ -1861,6 +1861,21 @@ class ContextualBridgeMenu(unittest.TestCase):
         ui.menu = Mock(side_effect=choices)
         return tui.Administration(selector, setup, ui=ui), ui
 
+    def test_retained_runtime_keeps_diagnostics_and_withdrawal_without_tunnel_commands(self):
+        primary = "https://api.openai.com/v1/mcp/tunnel_one"
+        for extra in ([], [primary + "_two"]):
+            admin, ui = self.admin(["diagnose", "disconnect", "back"])
+            with (self.subTest(extra=extra), patch.object(admin, "status", return_value=self.state()),
+                  patch.object(admin, "query", return_value={"primary": primary, "extra": extra}),
+                  patch.object(admin, "diagnostics") as diagnostics, patch.object(admin, "action") as action):
+                admin.bridge()
+                options = dict(ui.menu.call_args.args[1])
+                self.assertIn("disconnect", options)
+                self.assertIn("diagnose", options)
+                self.assertFalse(any(key.endswith("-tunnel") for key in options))
+                diagnostics.assert_called_once()
+                action.assert_called_once_with("service", "stop")
+
     def test_single_tunnel_has_direct_actions(self):
         url = "https://api.openai.com/v1/mcp/tunnel_one"
         rows = {url: {"state": "running", "name": "Trabajo", "enabled": True}}
