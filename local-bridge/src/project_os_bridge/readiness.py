@@ -22,7 +22,7 @@ def read_metadata(context, port=8765):
         connection.close()
 
 
-def verify_metadata(metadata, verifier):
-    if (metadata.get("resource") != verifier.resource or
+def verify_metadata(metadata, verifier, *, resource=None):
+    if (metadata.get("resource") != (verifier.resource if resource is None else resource) or
             metadata.get("authorization_servers") != [verifier.issuer]):
         raise RuntimeError("Unexpected protected resource metadata")

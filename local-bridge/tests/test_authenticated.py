@@ -618,6 +618,45 @@ class AuthTests(unittest.TestCase):
             with jobs.transaction() as conn:
                 self.assertEqual(conn.execute("SELECT count(*) FROM jobs").fetchone()[0], 1)
 
+    def test_concurrent_listeners_share_jobs_but_not_token_audiences(self):
+        jobs = Jobs(self.root)
+        other = RESOURCE + "_other"
+        app = build_http_app(self.verifier, jobs, listeners={19443: other}, limit=7)
+        endpoints = [(8765, RESOURCE), (19443, other)]
+        with TestClient(app) as client:
+            def submit(index):
+                port, resource = endpoints[index]
+                url = f"https://127.0.0.1:{port}"
+                metadata = client.get(url + "/.well-known/oauth-protected-resource/mcp")
+                self.assertEqual(metadata.json()["resource"], resource)
+                directory = self.root / f"project-{index}"
+                directory.mkdir()
+                request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": {"name": "submit_terminal_job", "arguments": {
+                               "command": ["true"], "cwd": str(directory), "request_key": f"parallel-{index}"}}}
+                wrong_port, wrong_resource = endpoints[1 - index]
+                headers = {"Accept": "application/json, text/event-stream",
+                           "MCP-Protocol-Version": "2025-11-25",
+                           "Authorization": "Bearer " + self.token({"aud": wrong_resource})}
+                cross = client.post(url + "/mcp", json=request,
+                                    headers={**headers, "Host": f"127.0.0.1:{wrong_port}"})
+                self.assertEqual(cross.status_code, 401)
+                headers["Authorization"] = "Bearer " + self.token({"aud": resource})
+                response = client.post(url + "/mcp", json=request, headers=headers)
+                self.assertEqual(response.status_code, 200)
+                data = json.loads(response.json()["result"]["content"][0]["text"])
+                self.assertFalse(data["reused"])
+                return data["job_id"]
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                ids = list(pool.map(submit, range(2)))
+            claimed = [jobs.claim(), jobs.claim()]
+            self.assertEqual({job["id"] for job in claimed}, set(ids))
+            self.assertEqual({job["principal"] for job in claimed}, {SUBJECT})
+            self.assertIsNone(jobs.claim())
+            self.assertEqual(client.get("https://127.0.0.1:8765/mcp").status_code, 401)
+            self.assertEqual(client.get("https://127.0.0.1:19443/mcp").status_code, 429)
+
     def test_rate_limit_and_sanitized_audit(self):
         jobs=Jobs(self.root)
         app=build_http_app(self.verifier,jobs,limit=2)

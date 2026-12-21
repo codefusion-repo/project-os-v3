@@ -298,6 +298,9 @@ def main():
     parser.add_argument("--local-only", action="store_true", help="Read native service status without the runtime")
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("status")
+    commands.add_parser("tunnels")
+    commands.add_parser("add-tunnel")
+    commands.add_parser("remove-tunnel").add_argument("resource")
     service = commands.add_parser("service")
     service.add_argument("operation", choices=("start", "stop", "restart"))
     for action in ("connect", "disconnect"):
@@ -415,6 +418,19 @@ def main():
         verifier = load_config(root / "oauth.json", root / "state")
         if action == "status":
             result = status(root, verifier, maintenance)
+        elif action in ("tunnels", "add-tunnel", "remove-tunnel"):
+            from .tunnels import additional, add_interactive, change
+            if action == "tunnels":
+                result = {"primary": verifier.resource, "extra": list(additional(root, verifier.resource))}
+            else:
+                if action == "add-tunnel":
+                    try:
+                        add_interactive(maintenance, verifier.resource)
+                    except (EOFError, KeyboardInterrupt):
+                        parser.exit(1, "Alta cancelada. Consulta los túneles registrados.\n")
+                else:
+                    change(maintenance, verifier.resource, args.resource)
+                return
         elif action in ("reconnect", "recover-reconnect"):
             result = reconnect(root, maintenance, args.revision, recover_fence=action == "recover-reconnect")
         elif action == "diagnostics":

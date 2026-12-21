@@ -1,9 +1,12 @@
 """Supervise the authenticated loopback Bridge and its HTTPS tunnel."""
 import argparse
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 import json
 import os
 import re
 import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -14,7 +17,8 @@ from pathlib import Path
 from .workos_auth import load_config, private_directory, private_file
 from .authenticated import tls_options
 from .lifecycle import exclusive_lock
-from .service_setup import checked_path
+from .service_setup import checked_path, valid_runtime_key
+from .tunnels import additional
 from .readiness import read_metadata, verify_metadata
 
 
@@ -40,7 +44,7 @@ def commands(root):
     if config["tunnel_id"] != verifier.resource.rsplit("/", 1)[-1]:
         raise ValueError("Tunnel identity mismatch")
     key = read_private(service / "runtime-key", 4096)
-    if not re.fullmatch(r"[!-~]{16,4096}", key):
+    if not valid_runtime_key(key):
         raise ValueError("Invalid runtime key")
     if read_private(service / "tunnel.yaml", 16) != "{}\n":
         raise ValueError("Unexpected tunnel configuration")
@@ -117,19 +121,47 @@ def stop_child(child, timeout):
     wait_child(child, timeout)
 
 
-def stop_children(tunnel, bridge):
-    # Signal both before waiting: the worker must stop accepting new dispatch
-    # while a slow tunnel is exiting. Preserve tunnel-first signal ordering.
-    try:
-        request_stop(tunnel)
-    finally:
-        try:
-            request_stop(bridge)
-        finally:
+def stop_children(tunnels, bridge):
+    # Signal all children before waiting. A failure must not strand siblings.
+    with ExitStack() as waits, ExitStack() as signals:
+        for child, timeout in [(bridge, 90), *((tunnel, 10) for tunnel in tunnels)]:
+            waits.callback(wait_child, child, timeout)
+            signals.callback(request_stop, child)
+
+
+@dataclass
+class Tunnel:
+    command: list
+    env: dict = field(repr=False)
+    port: int
+    resource: str
+    child: subprocess.Popen | None = None
+    failures: int = 0
+    retry_at: float = 0
+    launched_at: float = 0
+
+    def tick(self, now):
+        if self.child is not None:
+            code = self.child.poll()
+            if code is None:
+                return
+            print(f"TUNNEL_EXIT code={code}; bridge retained", flush=True)
+            self.child = None
+            if now - self.launched_at >= 60:
+                self.failures = 0
+        elif now < self.retry_at:
+            return
+        else:
             try:
-                wait_child(tunnel, 10)
-            finally:
-                wait_child(bridge, 90)
+                self.child = subprocess.Popen(self.command, env=self.env, stdin=subprocess.DEVNULL,
+                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.launched_at = now
+                print("HTTPS_BRIDGE_READY; TUNNEL_STARTED (remote readiness unverified)", flush=True)
+                return
+            except OSError as exc:
+                print(f"TUNNEL_START_FAILED errno={exc.errno}; bridge retained", flush=True)
+        self.failures += 1
+        self.retry_at = now + (60 if self.failures >= 3 else 2)
 
 
 class BridgeExited(RuntimeError):
@@ -158,26 +190,45 @@ def drain_bridge_stderr(stream):
         print("BRIDGE_DIAGNOSTIC_UNAVAILABLE", flush=True)
 
 
-def supervise(bridge_cmd, tunnel_cmd, env, tunnel_env, context, verifier, stop):
-    bridge = tunnel = reader = None
-    # Check the port before starting the child; never reuse an existing listener.
-    import socket
-    try:
-        with socket.socket() as listener:
+def start_bridge(bridge_cmd, tunnel_cmd, env, tunnel_env, verifier, extra):
+    tunnels = [Tunnel(tunnel_cmd, tunnel_env, 8765, verifier.resource)]
+    # Reserve every loopback socket until the Bridge inherits it. The
+    # ephemeral ports are local transport details, never OAuth identities.
+    with ExitStack() as sockets:
+        fds = []
+        for resource, key in [(verifier.resource, None), *extra.items()]:
+            listener = sockets.enter_context(socket.socket())
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            listener.bind(("127.0.0.1",8765))
-    except OSError:
-        print("BRIDGE_LOCAL_PORT_UNAVAILABLE", flush=True)
-        raise
-    try:
-        if stop.is_set():
-            return
+            try:
+                listener.bind(("127.0.0.1", 8765 if key is None else 0))
+            except OSError:
+                print("BRIDGE_LOCAL_PORT_UNAVAILABLE", flush=True)
+                raise
+            fds.append(listener.fileno())
+            if key is not None:
+                port = listener.getsockname()[1]
+                cmd = tunnel_cmd.copy()
+                cmd[cmd.index("--mcp.server-url") + 1] = f"https://127.0.0.1:{port}/mcp"
+                cmd.extend(["--health.listen-addr", "127.0.0.1:0"])
+                client_env = dict(tunnel_env, CONTROL_PLANE_TUNNEL_ID=resource.rsplit("/", 1)[-1],
+                                  CONTROL_PLANE_API_KEY=key)
+                tunnels.append(Tunnel(cmd, client_env, port, resource))
+        args = [f"--listener-fd={fd}" for fd in fds]
         try:
-            bridge = subprocess.Popen(bridge_cmd, env=env, stdin=subprocess.DEVNULL,
+            bridge = subprocess.Popen(bridge_cmd + args, env=env, pass_fds=fds, stdin=subprocess.DEVNULL,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         except OSError as exc:
             print(f"BRIDGE_START_FAILED errno={exc.errno}", flush=True)
             raise
+    return bridge, tunnels
+
+
+def supervise(bridge_cmd, tunnel_cmd, env, tunnel_env, context, verifier, stop, *, extra=None):
+    if stop.is_set():
+        return
+    bridge, tunnels = start_bridge(bridge_cmd, tunnel_cmd, env, tunnel_env, verifier, extra or {})
+    reader = None
+    try:
         reader = threading.Thread(target=drain_bridge_stderr, args=(bridge.stderr,), daemon=True)
         reader.start()
         deadline = time.monotonic()+30
@@ -192,45 +243,26 @@ def supervise(bridge_cmd, tunnel_cmd, env, tunnel_env, context, verifier, stop):
                 print("BRIDGE_TLS_READINESS_TIMEOUT", flush=True)
                 raise RuntimeError("Local TLS readiness failed")
             try:
-                metadata = read_metadata(context)
-                verify_metadata(metadata, verifier)
+                for tunnel in tunnels:
+                    verify_metadata(read_metadata(context, tunnel.port), verifier, resource=tunnel.resource)
                 break
             except (OSError, ValueError):
                 stop.wait(0.25)
         if stop.is_set():
             return
-        failures = 0
-        retry_at = 0.0
-        launched_at = 0.0
         while not stop.is_set():
             code = bridge.poll()
             if code is not None:
                 print(f"BRIDGE_EXIT phase=running code={code}", flush=True)
                 raise BridgeExited("Bridge exited")
             now = time.monotonic()
-            if tunnel is not None:
-                code = tunnel.poll()
-                if code is not None:
-                    print(f"TUNNEL_EXIT code={code}; bridge retained", flush=True)
-                    tunnel = None
-                    if now - launched_at >= 60:
-                        failures = 0
-                    failures += 1
-                    retry_at = now + (60 if failures >= 3 else 2)
-            if tunnel is None and now >= retry_at:
-                try:
-                    tunnel = subprocess.Popen(tunnel_cmd, env=tunnel_env, stdin=subprocess.DEVNULL,
-                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    launched_at = now
-                    print("HTTPS_BRIDGE_READY; TUNNEL_STARTED (remote readiness unverified)", flush=True)
-                except OSError as exc:
-                    print(f"TUNNEL_START_FAILED errno={exc.errno}; bridge retained", flush=True)
-                    failures += 1
-                    retry_at = now + (60 if failures >= 3 else 2)
+            for tunnel in tunnels:
+                if not stop.is_set():
+                    tunnel.tick(now)
             stop.wait(0.5)
     finally:
         try:
-            stop_children(tunnel, bridge)
+            stop_children([t.child for t in tunnels], bridge)
         finally:
             if reader is not None:
                 reader.join(timeout=2)
@@ -247,6 +279,7 @@ def run(root):
         try:
             require_no_local_recovery(root)
             bridge_cmd, tunnel_cmd, env, tunnel_env, context, verifier = commands(root)
+            extra = additional(root, verifier.resource)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError):
             print("BRIDGE_STARTUP_FAILURE stage=configuration", flush=True)
             raise
@@ -255,7 +288,7 @@ def run(root):
             signal.signal(sig, lambda *_:stop.set())
         for attempt in range(3):
             try:
-                supervise(bridge_cmd, tunnel_cmd, env, tunnel_env, context, verifier, stop)
+                supervise(bridge_cmd, tunnel_cmd, env, tunnel_env, context, verifier, stop, extra=extra)
                 return
             except BridgeExited as exc:
                 if stop.is_set():

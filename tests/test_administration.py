@@ -1866,7 +1866,25 @@ class ContextualBridgeMenu(unittest.TestCase):
         with patch.object(admin, "status", return_value=self.state()):
             admin.bridge()
         self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
-                         ["Configurar", "Verificar", "Reconectar", "Desconectar", "Opciones avanzadas", "Consultar versiones", "Actualizar estado", "Volver"])
+                         ["Configurar", "Verificar", "Reconectar", "Desconectar", "Túneles", "Opciones avanzadas", "Consultar versiones", "Actualizar estado", "Volver"])
+
+    def test_concurrent_tunnels_are_edited_only_after_disconnect(self):
+        admin, ui = self.admin(["tunnels", "back"])
+        primary = "https://api.openai.com/v1/mcp/tunnel_one"
+        extra = primary + "_extra"
+        stopped = self.state(browser_marker=False, browser_enabled=False,
+                             service={"active": "inactive", "pending_job": False})
+        with (patch.object(admin, "status", return_value=self.state()),
+              patch.object(admin, "query", return_value={"primary": primary, "extra": [extra]}),
+              patch.object(admin, "action") as action):
+            admin.bridge()
+            admin.bridge_tunnels(dict(stopped, active_jobs=1))
+            action.assert_not_called()
+            ui.menu.side_effect = ["add", extra]
+            admin.bridge_tunnels(stopped)
+            action.assert_called_once_with("add-tunnel")
+            admin.bridge_tunnels(stopped)
+            action.assert_called_with("remove-tunnel", extra)
 
     def test_valid_runtime_without_service_guides_resume_without_reinstall(self):
         admin, ui = self.admin([])

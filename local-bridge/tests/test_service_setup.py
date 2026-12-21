@@ -35,23 +35,26 @@ class ServiceSetupTests(unittest.TestCase):
     @unittest.skipIf(os.getuid() == 0, "Requires unprivileged user")
     def test_installed_supervisor_command_serves_real_tls_readiness(self):
         import http.client
-        import subprocess
         import time
         from project_os_bridge.readiness import read_metadata, verify_metadata
+        from project_os_bridge.maintenance import save
+        from project_os_bridge.supervised import start_bridge
         if not (Path(sys.prefix) / ".project-os-bridge-install.json").is_file():
             self.skipTest("Requires the actual installed wheel and receipt")
         root = self.service_fixture()
-        bridge, _, env, _, context, verifier = commands(root)
+        bridge, client, env, client_env, context, verifier = commands(root)
         self.assertNotIn("--port", bridge)
-        child = subprocess.Popen(bridge, env=env, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        extra = {verifier.resource + "_second": "synthetic-second-runtime"}
+        save(root / "service/tunnels.json", extra)
+        child, tunnels = start_bridge(bridge, client, env, client_env, verifier, extra)
+        self.addCleanup(child.stderr.close)
         try:
             deadline = time.monotonic() + 25
             while time.monotonic() < deadline:
                 self.assertIsNone(child.poll(), "Installed Bridge exited before TLS readiness")
                 try:
-                    metadata = read_metadata(context)
-                    verify_metadata(metadata, verifier)
+                    for tunnel in tunnels:
+                        verify_metadata(read_metadata(context, tunnel.port), verifier, resource=tunnel.resource)
                     break
                 except (OSError, RuntimeError, ValueError):
                     time.sleep(0.2)

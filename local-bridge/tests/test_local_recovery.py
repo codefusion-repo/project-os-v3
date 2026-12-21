@@ -42,6 +42,44 @@ class LocalRecoveryTests(unittest.TestCase):
         self.snapshot = self.enterContext(patch.object(recovery, "snapshot",
             return_value={"active": "inactive", "pending_job": False}))
 
+    def test_private_tunnel_registration_requires_quiescence(self):
+        from project_os_bridge.tunnels import additional, change
+        primary = "https://api.openai.com/v1/mcp/tunnel_one"
+        other = primary + "_two"
+        key = "synthetic-runtime-key"
+        registry = self.service / "tunnels.json"
+        self.assertEqual(additional(self.root, primary), {})
+        for url in (primary, "https://wrong.invalid/path"):
+            with self.assertRaises(ValueError):
+                change(self.maintenance, primary, url, key)
+        self.snapshot.return_value["active"] = "active"
+        with self.assertRaises(RuntimeError):
+            change(self.maintenance, primary, other, key)
+        self.snapshot.return_value["active"] = "inactive"
+        marker = self.state / "allow-browser"
+        marker.touch(mode=0o600)
+        with self.assertRaises(PermissionError):
+            change(self.maintenance, primary, other, key)
+        marker.unlink()
+        self.assertFalse(registry.exists())
+        change(self.maintenance, primary, other, key)
+        self.assertEqual(registry.stat().st_mode & 0o777, 0o600)
+        with self.assertRaises(ValueError):
+            change(self.maintenance, primary, other, key)
+        with patch("os.replace", side_effect=OSError), self.assertRaises(OSError):
+            change(self.maintenance, primary, other)
+        self.assertEqual(additional(self.root, primary), {other: key})
+        change(self.maintenance, primary, other)
+        self.assertEqual(additional(self.root, primary), {})
+        registry.chmod(0o644)
+        with self.assertRaises(PermissionError):
+            additional(self.root, primary)
+        registry.chmod(0o600)
+        self.jobs.submit("user_fixture", ["true"], str(self.root), "pending")
+        with self.assertRaises(RuntimeError):
+            change(self.maintenance, primary, other, key)
+        self.assertEqual(additional(self.root, primary), {})
+
     def killed_during(self, method, touched, action, *args, owner=Path):
         original = getattr(owner, method)
 
@@ -305,7 +343,8 @@ class LocalRecoveryTests(unittest.TestCase):
             with http_lock(state):
                 yield
 
-        def serve(server, jobs, configured_verifier, readiness):
+        def serve(server, jobs, configured_verifier, readiness, *, sockets):
+            self.assertIsNone(sockets)
             server.config.load()
 
             def metadata(context):

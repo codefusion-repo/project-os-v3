@@ -1,11 +1,12 @@
 """The production OAuth/HTTPS MCP surface."""
 import argparse
 import asyncio
-from contextlib import contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 import fcntl
 import logging
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import ssl
 import stat
@@ -26,7 +27,7 @@ from starlette.middleware import Middleware
 from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
-from starlette.routing import Route
+from starlette.routing import Route, Router
 
 from .artifacts import Artifacts
 from .core import Jobs, SLOT_LIMIT
@@ -37,7 +38,7 @@ from .methodology import installed_context, installed_receipt
 from .readiness import read_metadata, verify_metadata
 from .security import Audit, RequestGate
 from .worker import reconcile, run_pending
-from .workos_auth import SCOPE, load_config, private_directory, private_file
+from .workos_auth import SCOPE, Verifier, load_config, private_directory, private_file
 
 
 WAIT_LIMIT = 30
@@ -311,8 +312,8 @@ class LocalAuthorizationMiddleware:
         await self.app(scope, receive, send)
 
 
-def build_http_app(verifier, jobs, *, audit=None, limit=120, **services):
-    """Use the same authenticated ASGI stack in production and HTTP tests."""
+def resource_app(verifier, jobs, primary, **services):
+    """Each local listener has exactly one SDK resource and token audience."""
     server = build_server(verifier, jobs, **services)
     app = server.streamable_http_app(
         stateless_http=True, json_response=True, max_request_body_size=65536,
@@ -346,12 +347,39 @@ def build_http_app(verifier, jobs, *, audit=None, limit=120, **services):
     if len(positions) != 1:
         raise RuntimeError("Expected exactly one authentication middleware")
     app.user_middleware.insert(positions[0] + 1,
-                               Middleware(LocalAuthorizationMiddleware, verifier=verifier,
+                               Middleware(LocalAuthorizationMiddleware, verifier=primary,
                                           observe_browser="INVOCATION_ID" in os.environ))
-    # Outer gate limits all HTTP requests, including malformed tokens before JWKS.
-    # No reliance on client-controlled IP headers.
-    app.add_middleware(RequestGate, audit=audit or Audit(jobs.root), limit=limit)
     return app
+
+
+def build_http_app(verifier, jobs, *, audit=None, limit=120, listeners=None, **services):
+    """One admission budget and audit for all authenticated resources."""
+    primary = resource_app(verifier, jobs, verifier, **services)
+    audit = audit or Audit(jobs.root)
+    if not listeners:
+        primary.add_middleware(RequestGate, audit=audit, limit=limit)
+        return primary
+
+    apps = {8765: primary}
+    for port, resource in listeners.items():
+        if port in apps:
+            raise ValueError("Duplicate local listener")
+        scoped = Verifier(verifier.issuer, resource, verifier.subject, verifier.state_dir, jwks=verifier.jwks)
+        apps[port] = resource_app(scoped, jobs, verifier, **services)
+
+    @asynccontextmanager
+    async def lifespan(_):
+        async with AsyncExitStack() as stack:
+            for app in apps.values():
+                await stack.enter_async_context(app.router.lifespan_context(app))
+            yield
+
+    async def dispatch(scope, receive, send):
+        # Uvicorn obtains server from getsockname(), never from Host or JWT.
+        app = apps[scope["server"][1]]
+        await app(scope, receive, send)
+
+    return RequestGate(Router(default=dispatch, lifespan=lifespan), audit=audit, limit=limit)
 
 
 def tls_options(cert, key):
@@ -386,7 +414,7 @@ def exclusive_http_service(root):
         os.close(fd)
 
 
-def serve_with_worker(server, jobs, verifier, readiness):
+def serve_with_worker(server, jobs, verifier, readiness, *, sockets=None):
     stop = threading.Event()
     failed = threading.Event()
 
@@ -422,7 +450,10 @@ def serve_with_worker(server, jobs, verifier, readiness):
     thread = threading.Thread(target=worker)
     thread.start()
     try:
-        server.run()
+        if sockets is None:
+            server.run()
+        else:
+            server.run(sockets=sockets)
     finally:
         stop.set()
         thread.join()
@@ -437,6 +468,7 @@ def main():
     parser.add_argument("--tls-cert", required=True, type=Path)
     parser.add_argument("--tls-key", required=True, type=Path)
     parser.add_argument("--supervised-ca", required=True, type=Path)
+    parser.add_argument("--listener-fd", type=int, action="append", default=[])
     args = parser.parse_args()
     os.umask(0o077)
     if os.getuid() == 0 or os.geteuid() != os.getuid():
@@ -465,7 +497,17 @@ def main():
             diagnostics = Diagnostics(verifier, root, tls_context=context)
             maintenance = Maintenance(root, venv.parents[1])
             jobs = Jobs(args.state_dir, create=False)
-            app = build_http_app(verifier, jobs, diagnostics=diagnostics, maintenance=maintenance)
+            from .tunnels import additional
+            resources = additional(root, verifier.resource)
+            sockets = [socket.socket(fileno=fd) for fd in args.listener_fd]
+            endpoints = [s.getsockname() for s in sockets]
+            if (endpoints and endpoints[0] != ("127.0.0.1", 8765)) or any(
+                    host != "127.0.0.1" for host, _ in endpoints):
+                raise ValueError("Unexpected Bridge listener")
+            listeners = dict(zip((port for _, port in endpoints[1:]), resources, strict=True))
+            del resources
+            app = build_http_app(verifier, jobs, listeners=listeners,
+                                 diagnostics=diagnostics, maintenance=maintenance)
             import uvicorn
             server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=8765, access_log=False, **tls))
             from .resend import reconcile_notifications
@@ -484,7 +526,7 @@ def main():
                                 pass  # Durable terminal state remains available after shutdown.
 
                 jobs.notify = notify
-                serve_with_worker(server, jobs, verifier, readiness)
+                serve_with_worker(server, jobs, verifier, readiness, sockets=sockets or None)
     except (OSError, RuntimeError, ValueError, sqlite3.Error):
         parser.exit(1 if stage == "worker" else 2, f"BRIDGE_STARTUP_FAILURE stage={stage}\n")
 
