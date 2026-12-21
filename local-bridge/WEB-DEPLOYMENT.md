@@ -71,16 +71,30 @@ En una preview autorizada usa la CLI nativa con `--account "$CUENTA" --project "
 
 ## Netlify mediante Infisical
 
-**Configurar** usa OAuth nativo. En WSL sin keychain, `NETLIFY_USE_LEGACY_AUTH_STORAGE=1 netlify api getCurrentUser` selecciona el mismo almacenamiento de archivo para esa invocación.
+### Comprobar una cuenta, un equipo y un sitio
 
-Solo con una referencia PAT existente, **PAT en Infisical** permite verificar, reconectar la Machine Identity o retirar el localizador. Retirarlo deshabilita este canal y conserva la sesión OAuth y el secreto remoto. Gestiona rotación y revocación en el proveedor.
+Consulta las [cuentas registradas en la TUI](../docs/PRODUCT.md#netlify-cli). Resuelve el origen y los IDs desde el encargo y el proyecto. Si hace falta, usa el inventario local y después una sola de las dos rutas de lectura. Mantén la salida con IDs y nombres en privado.
 
 ```sh
-luchtar netlify --verify
-luchtar netlify api listSites
+luchtar netlify --accounts
+luchtar netlify --oauth "$USUARIO_ID" --sites
+luchtar netlify --service --sites
 ```
 
-El launcher valida CLI e intérprete del sistema o prefijo gestionado antes de recuperar ese único secreto por Universal Auth. Entrega `NETLIFY_AUTH_TOKEN` al proceso con entorno restringido. Sus descendientes pueden heredarlo. Usa código confiable y protege la salida. La verificación usa una carpeta temporal y omite identidad y valores. Ante fallo se detiene sin cambiar de cuenta. Rechaza login, logout, switch, `--auth` y `--debug`. Evita opciones que sustituyan cuenta o API o revelen secretos.
+La respuesta de `--sites` identifica el usuario verificado y los sitios visibles con su ID y equipo. Si hay ambigüedad pide el identificador al PM. No deduzcas el equipo por el nombre del sitio. Desde la carpeta del proyecto, ejecuta **solo** la comprobación del origen elegido.
+
+```sh
+luchtar netlify --oauth "$USUARIO_ID" --team "$EQUIPO_ID" --site "$SITIO_ID" --verify
+luchtar netlify --service "$USUARIO_ID" --team "$EQUIPO_ID" --site "$SITIO_ID" --verify
+```
+
+Cada consulta usa Netlify CLI en un HOME temporal con un único token. El Job confirma el usuario y comprueba `id` y `account_id` mediante `getSite`. Si hay un vínculo `.netlify/state.json` en la carpeta o un ancestro, exige que `siteId` coincida y que el archivo se mantenga estable. La verificación no vincula, desvincula ni despliega. `NETLIFY_SITE_VERIFIED oauth` o `NETLIFY_SITE_VERIFIED service` y salida 0 acreditan lectura. Ante salida 1 revisa acceso, IDs y vínculo. La salida 2 indica argumentos inválidos.
+
+### Uso del PAT
+
+`--service` usa la referencia local a `NETLIFY_AUTH_TOKEN` mediante Universal Auth. Si falta o falla, detén el Job sin probar OAuth. `luchtar netlify --verify` comprueba solo la identidad de servicio. `luchtar integrations --verify Netlify` comprueba la sesión OAuth activa en la CLI.
+
+Para una acción nativa autorizada por separado, `luchtar netlify <comando nativo>` mantiene el canal de servicio y la carpeta de trabajo. El token puede llegar a los descendientes del proceso. Usa código confiable, protege la salida y comprueba permisos y destino antes de cualquier escritura. Gestiona el login fuera del comando de servicio.
 
 ## Publicación precompilada de Cloudflare
 

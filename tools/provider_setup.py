@@ -396,8 +396,8 @@ PROVIDER_GUIDANCE = {
         "Introduce un API token de mínimo alcance en el campo oculto. Usa la cuenta y el Worker explícitos.",
         "Usa el subcomando cloudflare para publicar artefactos precompilados. Verificar consulta el API token."),
     "Netlify": (
-        "Conecta mediante OAuth nativo. Las referencias PAT existentes en Infisical se administran aparte.",
-        "Verificar consulta la identidad real; los sitios, permisos y créditos se comprueban al desplegar."),
+        "Agregar cuenta abre una sesión OAuth aislada. El PAT de servicio usa Infisical.",
+        "ChatGPT elige cuenta y destino por operación. Cada Job comprueba usuario, equipo y sitio."),
     "Firebase": (
         "Administra las sesiones OAuth de Firebase CLI. Google Cloud y ADC se administran aparte.",
         "Verifica el ID de proyecto y, para Hosting, el destino local desde el Job."),
@@ -920,35 +920,246 @@ def netlify_secret(reference):
         raise ValueError("NETLIFY_SECRET_UNAVAILABLE")
     value = secret.get("secretValue")
     if (not isinstance(value, str) or not infisical_credential(value)
-            or value == "<hidden-by-infisical>"):
+            or value in ("<hidden-by-infisical>", "null")):
         raise ValueError("NETLIFY_SECRET_UNAVAILABLE")
     return value
 
 
+NETLIFY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+NETLIFY_VERIFY = "netlify (--oauth | --service) USER_ID --team TEAM_ID --site SITE_ID --verify"
+
+
+def netlify_file():
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / "netlify/config.json"
+
+
+def netlify_config(path):
+    # Netlify CLI stores users independently. Never switch the native active user for a Job.
+    if not private_provider_file(path):
+        return {}
+    data = strict_json(project_text(path))
+    if not isinstance(data, dict) or not isinstance(data.get("users", {}), dict):
+        raise ValueError
+    for uid, user in data.get("users", {}).items():
+        if (not NETLIFY_ID.fullmatch(uid) or not isinstance(user, dict) or user.get("id") != uid
+                or not isinstance(user.get("auth", {}), dict)):
+            raise ValueError
+    return data
+
+
+def netlify_accounts():
+    labels = {}
+    for uid, user in netlify_config(netlify_file()).get("users", {}).items():
+        email = user.get("email")
+        label = email + " · " if isinstance(email, str) and account_email(email) else ""
+        labels[uid] = "OAuth · " + label + uid
+    return labels
+
+
+def netlify_token(user):
+    auth = user.get("auth")
+    token = auth.get("token") if isinstance(auth, dict) else None
+    if not isinstance(token, str) or not infisical_credential(token) or token == "null":
+        raise ValueError
+    return token
+
+
+def netlify_environment(home, search):
+    return {**installer_environment(home), "PATH": search, "NETLIFY_USE_LEGACY_AUTH_STORAGE": "1",
+            "NETLIFY_CLI_TELEMETRY_DISABLED": "1"}
+
+
+def netlify_read(cli, token, operation, **params):
+    executable, search = cli
+    args = [executable, "api", operation]
+    if params:
+        args.extend(["--data", json.dumps(params)])
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        env = netlify_environment(Path(directory), search)
+        code, output = probe(args, cwd=directory, env={**env, "CI": "true", "NETLIFY_AUTH_TOKEN": token},
+                             timeout=30)
+    if code:
+        raise ValueError
+    return strict_json(output)
+
+
+def netlify_user(cli, token, expected=None):
+    identity = netlify_read(cli, token, "getCurrentUser")
+    uid = identity.get("id") if isinstance(identity, dict) else None
+    if not isinstance(uid, str) or not NETLIFY_ID.fullmatch(uid) or (expected and uid != expected):
+        raise ValueError
+    return uid
+
+
+def netlify_oauth(ui, action, uid):
+    path = netlify_file()
+    original = netlify_config(path).get("users", {}).get(uid)
+    if (action == "add") != (uid is None) or (uid is not None and not original):
+        raise ValueError
+    if action == "verify":
+        netlify_user(credential_cli("netlify"), netlify_token(original), uid)
+        ui.show("Netlify", ["OAuth verificado · " + uid])
+        return
+    if action == "disconnect":
+        if not ui.confirm("Desconectar cuenta OAuth", [uid, "Elimina solo su entrada local de Netlify CLI."]):
+            return
+    elif action in ("add", "repair"):
+        if not ui.confirm("Agregar cuenta OAuth" if not uid else "Reconectar cuenta OAuth", [
+                uid or "Autoriza una cuenta nueva en Netlify CLI.",
+                "Se comprobará la identidad antes de guardar la sesión local."]):
+            return
+        cli = credential_cli("netlify")
+        # Stage only the login. CLI caches and late writes never become part of the account.
+        with tempfile.TemporaryDirectory(dir=Path.home()) as directory:
+            home = Path(directory)
+            if execute([cli[0], "login", "--new"], cwd=directory, env=netlify_environment(home, cli[1])):
+                ui.show("Netlify", ["Login cancelado o fallido. Se conservan las sesiones."])
+                return
+            candidate = netlify_config(home / ".config/netlify/config.json")
+            selected = candidate.get("userId")
+            if not isinstance(selected, str) or selected not in candidate.get("users", {}) or (uid and uid != selected):
+                ui.show("Netlify", ["La identidad no coincide. Se conserva la sesión anterior."])
+                return
+            uid = selected
+            record = candidate["users"][uid]
+            token = netlify_token(record)
+            netlify_user(cli, token, uid)
+    else:
+        raise ValueError
+    if any(os.path.lexists(p / ".git") for p in path.parents) or not owned_directory(path.parent, create=True):
+        raise PermissionError
+    # Jobs use one in-memory token snapshot. Serialize only the short native file edit.
+    with session_change(path.parent):
+        data = netlify_config(path)
+        before = data.copy() if path.exists() else None
+        data["users"] = dict(data.get("users", {}))
+        users = data["users"]
+        if users.get(uid) != original:
+            ui.show("Netlify", ["Cuenta ya registrada o modificada. Actualiza la lista."])
+            return
+        if action == "disconnect":
+            del users[uid]
+            if data.get("userId") == uid:
+                data["userId"] = None
+        elif original:
+            users[uid] = {**original, "auth": {**original.get("auth", {}), "token": token}}
+        else:
+            if not users and not data.get("userId"):
+                data["userId"] = uid
+            users[uid] = record
+
+        def unchanged():
+            if before is None:
+                return not os.path.lexists(path)
+            return netlify_config(path) == before
+
+        content = json.dumps(data)
+        if len(content) > 65536 or not write_private_provider_file(
+                path, lambda stream: stream.write(content), before_replace=unchanged):
+            raise ValueError
+    ui.show("Netlify", ["Cuenta local retirada." if action == "disconnect" else "OAuth verificado · " + uid])
+
+
+def netlify_links(site):
+    links = []
+    cwd = Path.cwd()
+    for root in (cwd, *cwd.parents):
+        folder = root / ".netlify"
+        if folder.is_symlink():
+            raise ValueError
+        content = project_text(folder / "state.json", optional=True)
+        if content is not None:
+            data = strict_json(content)
+            if not isinstance(data, dict) or data.get("siteId") != site:
+                raise ValueError
+            links.append((root, content))
+    return links
+
+
+def netlify_sites(cli, token):
+    # Project only the identifiers needed to disambiguate destinations.
+    sites = {}
+    page = 1
+    while True:
+        rows = netlify_read(cli, token, "listSites", page=page, per_page=100)
+        if not isinstance(rows, list):
+            raise ValueError
+        for row in rows:
+            site, team, name = row["id"], row["account_id"], row["name"]
+            if (site in sites or not NETLIFY_ID.fullmatch(site) or not NETLIFY_ID.fullmatch(team)
+                    or not isinstance(name, str)):
+                raise ValueError
+            sites[site] = {"id": site, "team": team, "name": name}
+        if len(rows) < 100:
+            return list(sites.values())
+        page += 1
+
+
+def netlify_job(args):
+    source = args[0]
+    try:
+        if args == ["--accounts"]:
+            print(json.dumps({"oauth": list(netlify_accounts()), "service": bool(private_netlify_reference())}))
+            return 0
+        if source not in ("--oauth", "--service"):
+            return 2
+        listing = args[-1] == "--sites"
+        if listing and source == "--service" and len(args) == 2:
+            uid = None
+        elif ((listing and len(args) == 3) or (len(args) == 7 and
+                args[2::2] == ["--team", "--site", "--verify"])):
+            uid = args[1]
+            if not all(NETLIFY_ID.fullmatch(value) for value in args[1::2]):
+                return 2
+        else:
+            print("Uso: luchtar " + NETLIFY_VERIFY, file=sys.stderr)
+            return 2
+        if not listing:
+            team, site = args[3], args[5]
+            links = netlify_links(site)
+        cli = credential_cli("netlify")
+        if source == "--service":
+            reference = read_netlify_reference()
+            if not reference:
+                raise ValueError
+            token = netlify_secret(reference)
+        else:
+            token = netlify_token(netlify_config(netlify_file())["users"][uid])
+        user = netlify_user(cli, token, uid)
+        if listing:
+            print(json.dumps({"source": source[2:], "user": user, "sites": netlify_sites(cli, token)}))
+            return 0
+        result = netlify_read(cli, token, "getSite", site_id=site)
+        if result["id"] != site or result["account_id"] != team or netlify_links(site) != links:
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError):
+        print("Netlify " + source[2:] + ": revisa identidad, acceso, equipo, sitio y vínculo local.", file=sys.stderr)
+        return 1
+    print("NETLIFY_SITE_VERIFIED " + source[2:])
+    return 0
+
+
 def netlify_command(args, *, reference=None, verify=False):
     """Only the selected Netlify subprocess receives the managed Infisical secret."""
+    if args and args[0] in ("--accounts", "--oauth", "--service"):
+        return netlify_job(args)
     try:
         reference = read_netlify_reference() if reference is None else reference
         if reference is None:
-            raise ValueError("NETLIFY_REFERENCE_UNCONFIGURED")
-        if not verify and (not args or args[0] in {"login", "logout", "switch"} or any(
-                arg == "--auth" or arg.startswith("--auth=") or arg == "--debug" for arg in args)):
+            raise ValueError
+        if not verify and (not args or args[0].startswith("-") or args[0] in {"login", "logout", "switch"} or any(
+                arg.split("=")[0] in ("--auth", "--debug") or arg.startswith("-a") for arg in args)):
             return 2
-        executable, search = credential_cli("netlify")
+        cli = credential_cli("netlify")
         token = netlify_secret(reference)
         if verify:
-            # No project-local configuration, interactive prompts or raw identity output.
-            with tempfile.TemporaryDirectory() as directory:
-                env = {**installer_environment(Path(directory)), "PATH": search, "NETLIFY_AUTH_TOKEN": token}
-                result = subprocess.run([executable, "api", "getCurrentUser"], cwd=directory,
-                    env={**env, "CI": "true"}, stdin=subprocess.DEVNULL,
-                    capture_output=True, text=True, timeout=25, check=False)
-            identity = json.loads(result.stdout) if result.returncode == 0 else None
-            return 0 if isinstance(identity, dict) and bool(identity.get("id")) else 1
-        # An explicit native command, not a generic shell, global injection or fallback.
-        env = {**installer_environment(Path.home()), "PATH": search, "NETLIFY_AUTH_TOKEN": token}
-        return subprocess.run([executable, *args], env=env, check=False).returncode
-    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            netlify_user(cli, token)
+            return 0
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            env = netlify_environment(Path(directory), cli[1])
+            return subprocess.run([cli[0], *args], env={**env, "NETLIFY_AUTH_TOKEN": token}, check=False).returncode
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError):
         if not verify:
             print(f"NETLIFY_ACCESS_UNCONFIRMED: revisa la referencia y ejecuta {LAUNCHER_NAME} netlify --verify", file=sys.stderr)
         return 1
@@ -977,6 +1188,7 @@ def repair_netlify_reference(ui, *, root):
             "Comprueba NETLIFY_AUTH_TOKEN en la raíz del proyecto " + reference["project_id"]
             + " y entorno " + reference["environment"] + ".",
             "Usa Verificar después de recuperar el PAT.",
+            "La Machine Identity puede ser compartida. Reconfigurarla afecta a otros servicios.",
             "Continúa solo si necesitas volver a conectar la Machine Identity usada por esta referencia."]):
         return False
     return configure_infisical(ui, root, lambda args: execute(args, cwd=root), machine_only=True) == "machine"

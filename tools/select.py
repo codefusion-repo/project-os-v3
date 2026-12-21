@@ -1098,7 +1098,8 @@ def main(argv=None):
             print("NETLIFY_IDENTITY_VERIFIED" if result == 0 else "NETLIFY_ACCESS_UNCONFIRMED")
             return result
         if not argv[1:]:
-            print(f"Uso: {provider.LAUNCHER_NAME} netlify --verify | <comando nativo>", file=sys.stderr)
+            print(f"Uso: {provider.LAUNCHER_NAME} netlify --accounts | --verify | <comando nativo>\n"
+                  f"     {provider.LAUNCHER_NAME} {provider.NETLIFY_VERIFY}", file=sys.stderr)
             return 2
         return provider.netlify_command(argv[1:])
     prog = 'luchtar'
@@ -1126,7 +1127,8 @@ def main(argv=None):
                      f'OCI: {prog} oci --profile NOMBRE --verify [--compartment-id OCID]. '
                      f'Infisical: {prog} infisical --verify machine|user. '
                      f'Cloudflare: {prog} cloudflare --verify. Recuperación: {prog} bridge-local status. '
-                     f'Netlify mediante Infisical: {prog} netlify --verify | <comando nativo>.')
+                     f'Netlify: {prog} netlify --accounts | (--oauth | --service) USER_ID --team TEAM_ID --site SITE_ID --verify. '
+                     f'PAT mediante Infisical: {prog} netlify --verify | <comando nativo>.')
     args = parser.parse_args(argv)
     try:
         if args.providers:

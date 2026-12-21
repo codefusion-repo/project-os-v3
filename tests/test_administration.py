@@ -272,22 +272,15 @@ class Providers(unittest.TestCase):
         launch.assert_called_once_with(["netlify", "login", "--new"])
         self.assertNotIn("fixture@example.invalid", str(ui.shown))
 
-    def test_netlify_tui_probes_oauth_outside_the_project(self):
+    def test_netlify_tui_probes_selected_oauth_outside_the_project(self):
         ui = Mock()
-        ui.menu.side_effect = ["verify", "back"]
+        ui.menu.side_effect = ["account:one", "verify", "back"]
         admin = tui.Administration(selector, setup, ui=ui)
-
-        def verify(name, provider, ui, *, root):
-            cwd = Path(root)
-            self.assertNotEqual(cwd, ROOT)
-            self.assertEqual(list(cwd.iterdir()), [])
-            return True
-
         with (patch.object(setup, "native_detect", return_value="Instalado"),
-              patch.object(setup, "netlify_reference_path", return_value=Path("/fixture/absent")),
-              patch.object(setup, "native_verify", side_effect=verify) as action):
+              patch.object(setup, "netlify_accounts", return_value={"one": "OAuth · one"}),
+              patch.object(setup, "netlify_oauth") as action):
             admin.native("Netlify")
-        action.assert_called_once()
+        action.assert_called_once_with(ui, "verify", "one")
 
     def test_netlify_status_requires_real_verification(self):
         reference = {"project_id": "11111111-2222-3333-4444-555555555555", "environment": "dev"}
