@@ -140,7 +140,8 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse((service.state / m.FLAGS[0]).exists())
 
     def assert_mcp_admission(self, service, *, ready, state, request_state=None):
-        verifier = SimpleNamespace(subject="fixture", client_id="fixture-client", enabled=service.enabled,
+        verifier = SimpleNamespace(subject="fixture", client_id="fixture-client",
+                                   state_dir=service.state, enabled=service.enabled,
                                    issuer="https://issuer.example", resource="https://bridge.example/mcp")
         server = authenticated.build_server(verifier, Jobs(service.state), maintenance=service)
         token = SimpleNamespace(subject=verifier.subject, client_id=verifier.client_id,
@@ -744,7 +745,8 @@ class MaintenanceTests(unittest.TestCase):
     def test_reconnect_closes_actual_mcp_admission_before_releasing_maintenance_lock(self):
         service = self.service
         jobs = Jobs(service.state)
-        verifier = SimpleNamespace(subject="fixture", client_id="fixture-client", enabled=service.enabled,
+        verifier = SimpleNamespace(subject="fixture", client_id="fixture-client",
+                                   state_dir=service.state, enabled=service.enabled,
                                    issuer="https://issuer.example", resource="https://bridge.example/mcp")
         server = authenticated.build_server(verifier, jobs, maintenance=service)
         token = SimpleNamespace(subject=verifier.subject, client_id=verifier.client_id,
