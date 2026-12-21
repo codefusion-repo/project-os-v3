@@ -1861,30 +1861,57 @@ class ContextualBridgeMenu(unittest.TestCase):
         ui.menu = Mock(side_effect=choices)
         return tui.Administration(selector, setup, ui=ui), ui
 
-    def test_active_bridge_menu_has_one_disconnect_and_one_reconnect(self):
-        admin, ui = self.admin(["back"])
-        with patch.object(admin, "status", return_value=self.state()):
+    def test_single_tunnel_has_direct_actions(self):
+        url = "https://api.openai.com/v1/mcp/tunnel_one"
+        rows = {url: {"state": "running", "name": "Trabajo", "enabled": True}}
+        admin, ui = self.admin(["stop-tunnel", "back"])
+        with (patch.object(admin, "status", return_value=self.state(active_jobs=1)),
+              patch.object(admin, "query", return_value=rows), patch.object(admin, "action") as action):
             admin.bridge()
-        self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
-                         ["Configurar", "Verificar", "Reconectar", "Desconectar", "Túneles", "Opciones avanzadas", "Consultar versiones", "Actualizar estado", "Volver"])
+        menu = ui.menu.call_args
+        self.assertIn("Trabajo · En ejecución", menu.kwargs["descriptions"])
+        self.assertNotIn(url, dict(menu.args[1]))
+        self.assertNotIn("start-tunnel", dict(menu.args[1]))
+        self.assertEqual(dict(menu.args[1])["stop-tunnel"], "Desconectar")
+        action.assert_called_once_with("control-tunnel", "a" * 40, "stop", url)
 
-    def test_concurrent_tunnels_are_edited_only_after_disconnect(self):
-        admin, ui = self.admin(["tunnels", "back"])
-        primary = "https://api.openai.com/v1/mcp/tunnel_one"
-        extra = primary + "_extra"
-        stopped = self.state(browser_marker=False, browser_enabled=False,
-                             service={"active": "inactive", "pending_job": False})
+    def test_mixed_tunnels_individual_and_global_actions(self):
+        one = "https://api.openai.com/v1/mcp/tunnel_one"
+        two = one + "_two"
+        rows = {one: {"state": "running", "name": "", "enabled": True},
+                two: {"state": "stopped", "name": "Trabajo", "enabled": False}}
+        for choices, operation, targets in (([one, "stop-tunnel"], "stop", [one]),
+                                            ([two, "start-tunnel"], "start", [two]),
+                                            (["start-tunnel"], "start", []), (["stop-tunnel"], "stop", [])):
+            admin, ui = self.admin(choices + ["back"])
+            with (patch.object(admin, "status", return_value=self.state(active_jobs=1)),
+                  patch.object(admin, "query", return_value=rows), patch.object(admin, "action") as action):
+                admin.bridge()
+            options = dict(ui.menu.call_args_list[0].args[1])
+            self.assertEqual(options[two], "Trabajo · Detenido")
+            self.assertEqual(options["start-tunnel"], "Iniciar todos")
+            self.assertEqual(options["stop-tunnel"], "Desconectar todos")
+            self.assertEqual(options["verify-tunnel"], "Verificar todos")
+            action.assert_called_once_with("control-tunnel", "a" * 40, operation, *targets)
+
+    def test_tunnel_verification_and_safe_credential_changes(self):
+        url = "https://api.openai.com/v1/mcp/tunnel_one"
+        rows = {url: {"state": "stopped", "name": "", "enabled": False}}
+        admin, ui = self.admin(["verify-tunnel", "renew-tunnel", "remove-tunnel", "back"])
         with (patch.object(admin, "status", return_value=self.state()),
-              patch.object(admin, "query", return_value={"primary": primary, "extra": [extra]}),
-              patch.object(admin, "action") as action):
+              patch.object(admin, "query", return_value=rows) as query, patch.object(admin, "action") as action):
             admin.bridge()
-            admin.bridge_tunnels(dict(stopped, active_jobs=1))
+            query.assert_any_call("verify-tunnel", url)
             action.assert_not_called()
-            ui.menu.side_effect = ["add", extra]
-            admin.bridge_tunnels(stopped)
+            stopped = self.state(browser_marker=False, browser_enabled=False,
+                                 service={"active": "inactive", "pending_job": False})
+            admin.tunnel_action("renew-tunnel", dict(stopped, active_jobs=1), url)
+            action.assert_not_called()
+            admin.tunnel_action("add-tunnel", stopped, None)
             action.assert_called_once_with("add-tunnel")
-            admin.bridge_tunnels(stopped)
-            action.assert_called_with("remove-tunnel", extra)
+            for operation in ("renew-tunnel", "remove-tunnel"):
+                admin.tunnel_action(operation, stopped, url)
+                action.assert_called_with(operation, url)
 
     def test_valid_runtime_without_service_guides_resume_without_reinstall(self):
         admin, ui = self.admin([])
@@ -2236,6 +2263,7 @@ class ContextualBridgeMenu(unittest.TestCase):
         with (patch.object(tui.os.path, "lexists", return_value=True),
               patch.object(setup, "bridge_observer", return_value=(Path("/fixture/python"), {"sha": "a" * 40})),
               patch.object(setup, "bridge_query", side_effect=[initial, later]),
+              patch.object(admin, "query", return_value=None),
               patch.object(admin, "python", side_effect=[None, Path("/fixture/python")])):
             admin.bridge()
         old, new = ui.menu.call_args_list

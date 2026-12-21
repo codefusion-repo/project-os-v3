@@ -47,6 +47,7 @@ class LocalRecoveryTests(unittest.TestCase):
         primary = "https://api.openai.com/v1/mcp/tunnel_one"
         other = primary + "_two"
         key = "synthetic-runtime-key"
+        tls.write_new(self.service / "runtime-key", key.encode())
         registry = self.service / "tunnels.json"
         self.assertEqual(additional(self.root, primary), {})
         for url in (primary, "https://wrong.invalid/path"):

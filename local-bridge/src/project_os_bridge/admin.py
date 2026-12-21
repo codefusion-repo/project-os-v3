@@ -142,7 +142,7 @@ def has_reconnect_fence(path):
         return False
 
 
-def reconnect(root, maintenance, expected, *, recover_fence=False):
+def reconnect(root, maintenance, expected, *, recover_fence=False, operation=None, resource=None):
     from .maintenance_guard import require_no_installation, require_no_local_recovery
     from .service_setup import write_new
 
@@ -173,11 +173,23 @@ def reconnect(root, maintenance, expected, *, recover_fence=False):
                 return {**deferred, "reason": "reconnect_fenced"}
             if recover_fence and not fenced:
                 return {**deferred, "reason": "runtime_changed"}
+            if operation:
+                from .tunnels import select
+                from .workos_auth import load_config
+                verifier = load_config(root / "oauth.json", maintenance.state)
+                if before["active"] == "active" and verifier.enabled():
+                    # No restart, grant change, queue check or worker interruption.
+                    select(root, verifier.resource, resource, enable=operation == "start")
+                    return {"state": "selected"}
+                if operation != "start" or before["active"] != "inactive":
+                    return {**deferred, "reason": "service_transition"}
             try:
                 maintenance.idle_jobs(check_schema=True)
             except ADMIN_ERRORS:
                 return {**deferred, "reason": "jobs_or_cleanup_unconfirmed"}
             private_directory(access.parent)
+            if operation:
+                select(root, verifier.resource, resource, enable=True, cold=True)
             if recover_fence:
                 stamp = marker_stamp(access, token)
             elif os.path.lexists(access):
@@ -300,7 +312,13 @@ def main():
     commands.add_parser("status")
     commands.add_parser("tunnels")
     commands.add_parser("add-tunnel")
-    commands.add_parser("remove-tunnel").add_argument("resource")
+    for verb in ("remove", "renew", "rename"):
+        commands.add_parser(verb + "-tunnel").add_argument("resource")
+    commands.add_parser("verify-tunnel").add_argument("resource", nargs="?")
+    control = commands.add_parser("control-tunnel")
+    control.add_argument("revision")
+    control.add_argument("operation", choices=("start", "stop"))
+    control.add_argument("resource", nargs="?")
     service = commands.add_parser("service")
     service.add_argument("operation", choices=("start", "stop", "restart"))
     for action in ("connect", "disconnect"):
@@ -418,19 +436,28 @@ def main():
         verifier = load_config(root / "oauth.json", root / "state")
         if action == "status":
             result = status(root, verifier, maintenance)
-        elif action in ("tunnels", "add-tunnel", "remove-tunnel"):
-            from .tunnels import additional, add_interactive, change
-            if action == "tunnels":
-                result = {"primary": verifier.resource, "extra": list(additional(root, verifier.resource))}
-            else:
-                if action == "add-tunnel":
-                    try:
-                        add_interactive(maintenance, verifier.resource)
-                    except (EOFError, KeyboardInterrupt):
-                        parser.exit(1, "Alta cancelada. Consulta los túneles registrados.\n")
-                else:
+        elif action == "control-tunnel":
+            result = reconnect(root, maintenance, args.revision, operation=args.operation, resource=args.resource)
+        elif action in ("tunnels", "verify-tunnel"):
+            from .tunnels import inventory
+            service = snapshot(prepared_unit(root))
+            active = service["active"] == "active" and not service["pending_job"]
+            result = inventory(root, verifier, active, verify=action == "verify-tunnel",
+                               target=getattr(args, "resource", None))
+        elif action in ("add-tunnel", "renew-tunnel", "rename-tunnel", "remove-tunnel"):
+            from .tunnels import add_interactive, change, select
+            try:
+                if action == "remove-tunnel":
                     change(maintenance, verifier.resource, args.resource)
-                return
+                elif action == "rename-tunnel":
+                    name = input("Nombre local (vacío para usar el ID): ").strip()
+                    with maintenance.locked(), exclusive_lifecycle():
+                        select(root, verifier.resource, args.resource, enable=None, name=name)
+                else:
+                    add_interactive(maintenance, verifier.resource, getattr(args, "resource", None))
+            except (EOFError, KeyboardInterrupt):
+                parser.exit(1, "Operación cancelada. Consulta los túneles registrados.\n")
+            return
         elif action in ("reconnect", "recover-reconnect"):
             result = reconnect(root, maintenance, args.revision, recover_fence=action == "recover-reconnect")
         elif action == "diagnostics":
