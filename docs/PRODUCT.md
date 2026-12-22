@@ -26,13 +26,25 @@ En Ubuntu, `luchtar integrations` devuelve metadatos locales. Un receipt con cam
 
 `luchtar integrations --verify PROVEEDOR` ejecuta el verificador anunciado por el inventario. Puede consultar al proveedor. Para Local Bridge solo observa la unidad y el mantenimiento. Para Google Drive no realiza entregas. Verifica por separado el permiso del recurso.
 
+### Infisical
+
+**Integraciones → Infisical** separa **Usuario** (navegador, SSO o CLI) de las cuentas de [Universal Auth](https://infisical.com/docs/documentation/platform/identities/universal-auth). **Agregar cuenta** guarda la instancia HTTPS y los datos de máquina en un archivo privado 0600 por nombre local. Elige un nombre no sensible de hasta 64 caracteres alfanuméricos ASCII con punto, guion o guion bajo, empezando por letra o número. `user` está reservado. La identidad original conserva su archivo y se llama `default`.
+
+Abre una fila para **Verificar conexión**, **Reconectar cuenta** (también permite rotar las credenciales) o **Desconectar cuenta**. La sustitución requiere confirmación y autenticación correcta. Retirar una máquina elimina solo sus datos locales. El PAT de Netlify depende de `default`. Al retirarla, el servicio queda sin acceso aunque haya otras máquinas.
+
+ChatGPT resuelve la cuenta y el destino para cada Job desde el encargo. Mantén la salida de `--accounts` en privado. Si hay una sola máquina puedes omitir `--account NOMBRE`. Si hay varias, elige una explícitamente y pide el dato que falte si hay ambigüedad. Fija el nombre en automatizaciones que deban conservar la misma identidad. La cuenta determina la instancia. El proyecto, entorno y ruta se indican por operación, sin guardar secretos en preferencias.
+
 ```sh
-luchtar infisical --verify machine
+luchtar infisical --accounts
 luchtar infisical --verify user
-luchtar infisical --machine run --projectId ID --env ENTORNO --path RUTA -- PROGRAMA
+luchtar infisical --verify machine
+luchtar infisical --account NOMBRE --verify machine --projectId ID --env ENTORNO --path /api
+luchtar infisical --account NOMBRE --machine run --projectId ID --env ENTORNO --path /api -- PROGRAMA
 ```
 
-`machine` comprueba Universal Auth con un token efímero, `user` consulta la sesión humana. El alta y la verificación usan HTTPS directo con la CA del sistema y sin redirecciones. `--machine run` resuelve la CLI y su intérprete en rutas nativas verificadas. Solo la CLI de exportación recibe el token. El JSON pasa por una tubería privada acotada. Claves ocultas, duplicadas o reservadas, credenciales inválidas y errores de exportación impiden ejecutar el programa.
+Sin destino, `--verify machine` comprueba únicamente Universal Auth. **Verificar acceso al destino** y la verificación con proyecto y entorno comprueban una exportación legible sin ejecutar el programa ni mostrar valores. La ruta predeterminada es `/`. Una identidad inválida nunca recurre a la sesión humana.
+
+La autenticación usa HTTPS directo con la CA del sistema y sin redirecciones. Solo la CLI nativa verificada recibe el token efímero de exportación. El JSON pasa por una tubería privada acotada. Una exportación vacía o fallida, claves ocultas, duplicadas o reservadas y credenciales inválidas impiden iniciar el consumidor.
 
 Autoriza el programa y sus descendientes para los secretos seleccionados. Reciben un HOME temporal y el PATH del programa, sin variables reservadas de arranque. Protege también sus salidas. Para `luchtar cloudflare` y `luchtar netlify` consulta [despliegue web](../local-bridge/WEB-DEPLOYMENT.md).
 
@@ -78,7 +90,7 @@ Al cancelar o fallar una reconexión se conserva el acceso anterior. La retirada
 
 **Agregar cuenta** ejecuta el login nativo en un HOME temporal. La TUI comprueba el usuario antes de incorporar su entrada al [archivo de Netlify CLI](https://docs.netlify.com/api-and-cli-guides/cli-guides/get-started-with-cli/). En WSL usa almacenamiento privado en archivo con `NETLIFY_USE_LEGACY_AUTH_STORAGE=1`. No administra el llavero del sistema. Una reconexión exige el mismo ID y conserva la sesión anterior ante cancelación o fallo. La escritura se coordina entre operaciones de Luchtar. Evita editar la configuración con otra CLI al mismo tiempo.
 
-**Desconectar cuenta** retira la entrada OAuth elegida y deja vacía la selección nativa si era la activa. Cada Job en curso conserva su credencial en memoria. La revocación remota se gestiona en Netlify. Retirar la referencia de servicio conserva el secreto remoto y las sesiones OAuth. La Machine Identity de Infisical puede ser compartida. Comprueba su alcance antes de reconfigurarla.
+**Desconectar cuenta** retira la entrada OAuth elegida y deja vacía la selección nativa si era la activa. Cada Job en curso conserva su credencial en memoria. La revocación remota se gestiona en Netlify. Retirar la referencia de servicio conserva el secreto remoto y las sesiones OAuth. Comprueba las dependencias de [la cuenta de servicio](#infisical) antes de reconfigurarla.
 
 ### Firebase CLI
 

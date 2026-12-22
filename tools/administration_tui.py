@@ -885,6 +885,61 @@ class Administration:
             actions.append(("disconnect", "Desconectar perfil local"))
         return actions
 
+    def infisical_options(self, info):
+        options = [("account:user", "Usuario · Navegador / SSO o CLI")]
+        try:
+            accounts = self.providers.infisical_accounts()
+        except (OSError, ValueError):
+            info.append("Revisa la seguridad de los archivos locales de Universal Auth.")
+            return options
+        options.extend(("account:" + alias, alias + " · Universal Auth") for alias in accounts)
+        return options + [("add", "Agregar cuenta")]
+
+    def infisical_action(self, choice, provider, cwd):
+        name = "Infisical"
+        if choice == "add":
+            alias = self.ui.entry("Nombre local de Machine Identity (vacío cancela)",
+                                  default="default" if not self.providers.infisical_accounts() else "")
+            if alias:
+                self.providers.configure_infisical_machine(self.ui, alias, adding=True)
+            return
+        account = choice.removeprefix("account:")
+        actions = self.connection_actions()
+        if account != "user":
+            actions.insert(1, ("target", "Verificar acceso al destino"))
+        title = "Usuario" if account == "user" else account
+        action = self.ui.menu(name + " · " + title, actions + [("back", "Volver")])
+        if action == "verify":
+            self.providers.native_verify(name, provider, self.ui, root=cwd, account=account)
+        elif action == "target":
+            self.infisical_target(account)
+        elif action == "repair":
+            if account == "user":
+                self.providers.native_setup(name, provider, self.ui, root=cwd, edit=True, account=account)
+            else:
+                self.providers.configure_infisical_machine(self.ui, account)
+        elif action == "disconnect":
+            self.providers.native_disconnect(name, provider, self.ui, root=cwd, account=account)
+
+    def infisical_target(self, account):
+        project = self.ui.entry("ID del proyecto")
+        if not project:
+            return
+        environment = self.ui.entry("Entorno")
+        if not environment:
+            return
+        path = self.ui.entry("Ruta de secretos", default="/")
+        if not path:
+            return
+        try:
+            target = self.providers.infisical_target(project, environment, path)
+        except ValueError:
+            self.ui.show("Infisical", ["Revisa el proyecto, el entorno y la ruta absoluta."])
+            return
+        state = self.providers.infisical_machine_access_status(account, target)
+        self.ui.show("Infisical", ["Lectura verificada para el destino indicado." if state == "verified" else
+                                   "Lectura sin confirmar. Revisa permisos, destino y secretos disponibles."])
+
     def native(self, name):
         if name == "Sentry":
             return self.sentry()
@@ -899,6 +954,7 @@ class Administration:
         vercel = name == "Vercel"
         netlify = name == "Netlify"
         cloudflare = name == "Cloudflare"
+        infisical = name == "Infisical"
         oci_saved = False
         last_verification = None
         while True:
@@ -932,7 +988,7 @@ class Administration:
                 options.append(("system-gh", "Instalar gh de sistema — Habilitar mantenimiento de Bridge"))
             if github and shutil.which("git"):
                 options.append(("author", "Editar autor Git — Cambiar identidad de los commits"))
-            if netlify:
+            if netlify or infisical:
                 options = [("configure", "Preparar herramienta")]
             info = [state_row("Herramienta", installed)]
             if installed == "Instalado" or cloudflare:
@@ -958,6 +1014,8 @@ class Administration:
                 elif firebase:
                     accounts = self.providers.firebase_accounts(self.providers.probe)
                     options = self.firebase_options(accounts, info)
+                elif infisical:
+                    options = self.infisical_options(info)
                 elif netlify or cloudflare:
                     try:
                         accounts = (self.providers.cloudflare_accounts() if cloudflare else
@@ -993,7 +1051,7 @@ class Administration:
                     info.append(state_row("Última verificación", last_verification))
                 else:
                     info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
-                if not (github or oci or gcloud or firebase or supabase or netlify or cloudflare) and name not in ("AWS CLI v2", "Vercel"):
+                if not (github or oci or gcloud or firebase or supabase or netlify or cloudflare or infisical) and name not in ("AWS CLI v2", "Vercel"):
                     options += [("verify", "Verificar — Consultar estado y sesión"),
                                 ("disconnect", "Desconectar — Retirar sesión local")]
             if netlify and os.path.lexists(self.providers.netlify_reference_path()):
@@ -1054,7 +1112,9 @@ class Administration:
                             self.providers.netlify_oauth(self.ui, choice, account)
                         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                             self.ui.show(name, ["OAuth sin confirmar. Revisa la sesión y los archivos privados de la CLI."])
-                    elif netlify and choice == "configure":
+                    elif infisical and installed == "Instalado":
+                        self.infisical_action(choice, provider, cwd)
+                    elif (netlify or infisical) and choice == "configure":
                         self.providers.prepare_native_tool(name, provider, self.ui, run=self.providers.probe,
                                                            launch=self.providers.execute, which=shutil.which)
                     elif vercel and choice in ("add", "repair", "disconnect"):
