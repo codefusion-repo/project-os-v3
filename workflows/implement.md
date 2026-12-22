@@ -8,7 +8,7 @@ Entregar un resultado funcional y revisable dentro del alcance autorizado.
 Feature, corrección, refactor acotado o idea que necesita un slice vertical.
 ## Ruta rápida
 1. Inspecciona requisitos, instrucciones, estado y código relevante; conserva cambios existentes.
-2. Elige una solución simple; para prototipo define hipótesis y un camino entrada → lógica → salida visible.
+2. Aplica los [criterios de ingeniería](../PROJECT_OS.md#criterios-de-ingeniería) al diseñar, cambiar y probar. Para un prototipo, define hipótesis y un camino entrada → lógica → salida visible.
 3. Elige la superficie efectiva. Implementa, comprueba el resultado y corrige regresiones. Para prototipos, una carpeta local y un artefacto verificado pueden acreditar el resultado. Para cambios versionados, revisa el diff.
 4. Para cambios destinados a integración, prepara y publica un commit significativo dentro del alcance solicitado; reutiliza el PR existente o abre uno draft, aplica el template pull-request a su descripción vigente y execution o comment al registro material, y verifica contenido publicado, SHA remoto y checks disponibles. Aplica el contrato de operación solicitada y la [responsabilidad de publicación en delegación](../PROJECT_OS.md#trazabilidad-github-obligatoria) a estos pasos.
 ## Evidencia y validación
