@@ -300,13 +300,13 @@ class Providers(unittest.TestCase):
         reference = {"project_id": "11111111-2222-3333-4444-555555555555", "environment": "dev"}
         with patch.object(setup, "read_netlify_reference", side_effect=[None, reference]), \
                 patch.object(setup, "prepare_native_tool", return_value=True) as prepare, \
-                patch.object(setup, "configure_infisical", return_value="machine") as configure, \
+                patch.object(setup, "configure_infisical_machine", return_value="machine") as configure, \
                 patch.object(setup, "netlify_command") as command:
             self.assertFalse(setup.repair_netlify_reference(ui, root=ROOT))
             prepare.assert_not_called()
             self.assertTrue(setup.repair_netlify_reference(ui, root=ROOT))
             prepare.assert_not_called()
-        self.assertTrue(configure.call_args.kwargs["machine_only"])
+        configure.assert_called_once_with(ui, "default")
         command.assert_not_called()
 
     def test_netlify_retirement_returns_to_native_menu_without_a_remote_query(self):
@@ -2459,12 +2459,12 @@ class ProviderGuidanceAndCleanup(unittest.TestCase):
         ui.menu.return_value = "back"
         admin = tui.Administration(selector, setup, ui=ui)
         with patch.object(setup, "native_detect", return_value="Instalado"), \
-                patch.object(setup, "native_session_state", return_value="Sesión verificada"), \
+                patch.object(setup, "infisical_accounts", return_value=[]), \
                 patch.object(setup, "native_setup") as configure:
             admin.native("Infisical")
         configure.assert_not_called()
         self.assertEqual([key for key, _ in ui.menu.call_args.args[1]],
-                         ["configure", "repair", "verify", "disconnect", "versions", "back"])
+                         ["account:user", "add", "versions", "back"])
         self.assertTrue(set(setup.PROVIDER_GUIDANCE["Infisical"]).issubset(ui.menu.call_args.kwargs["descriptions"]))
 
     def test_clear_only_visible_terminal_and_never_redirected_output(self):

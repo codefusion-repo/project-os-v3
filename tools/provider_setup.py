@@ -375,7 +375,8 @@ PROVIDER_GUIDANCE = {
         "Comprueba health autenticado desde Browser. Guía: README.md, Conectar con ChatGPT."),
     "Infisical": (
         "Usuario: navegador/SSO o CLI. Machine Identity: habilita Universal Auth en Infisical.",
-        "Selecciona la instancia HTTPS correcta y prepara Client ID y Client Secret.",
+        "Agrega una cuenta con un nombre local, instancia HTTPS, Client ID y Client Secret.",
+        "Para rotar credenciales usa Reconectar cuenta en la fila correspondiente.",
         "Roles, acceso a proyectos y rotación se administran en Infisical; no pegues secretos en el chat."),
     "Resend": (
         "En Resend verifica el dominio del remitente y crea una API Key con acceso nativo apropiado.",
@@ -548,10 +549,38 @@ INFISICAL_MACHINE_KEYS = ("INFISICAL_DOMAIN", "INFISICAL_UNIVERSAL_AUTH_CLIENT_I
                           "INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET")
 
 
-def infisical_machine_path():
-    # One private file of native CLI environment inputs, not a token cache,
-    # provider policy, service, or per-project binding.
-    return Path.home() / ".config/project-os/infisical-machine.env"
+def infisical_machine_path(account="default"):
+    if not native_profile_name(account, "default") or account.lower() == "user":
+        raise ValueError("Invalid Infisical account")
+    # Netlify always uses the original inputs, even when a named account is the only one.
+    name = "infisical-machine" if account == "default" else "infisical-machine-" + account
+    return Path.home() / ".config/project-os" / (name + ".env")
+
+
+def infisical_accounts():
+    original = infisical_machine_path()
+    if not os.path.lexists(original.parent):
+        return []
+    if not owned_directory(original.parent):
+        raise PermissionError
+    accounts = ["default"] if private_infisical_machine() else []
+    for path in sorted(original.parent.iterdir()):
+        if path.name.startswith("infisical-machine-") and path.suffix == ".env":
+            account = path.stem.removeprefix("infisical-machine-")
+            if account == "default" or not private_infisical_machine(account):
+                raise ValueError("Ambiguous Infisical account")
+            accounts.append(account)
+    return accounts
+
+
+def infisical_selection(account):
+    if account is not None:
+        infisical_machine_path(account)
+        return account
+    accounts = infisical_accounts()
+    if len(accounts) > 1:
+        raise ValueError("INFISICAL_ACCOUNT_REQUIRED")
+    return accounts[0] if accounts else "default"
 
 
 def infisical_domain(value):
@@ -573,22 +602,21 @@ def infisical_credential(value):
                 and all(32 < ord(c) < 127 for c in value))
 
 
-def private_infisical_machine():
-    """Return a safe existing path, without reading credentials."""
-    path = infisical_machine_path()
-    if not os.path.lexists(path):
+def private_infisical_machine(account="default"):
+    path = infisical_machine_path(account)
+    return path if private_provider_file(path, limit=16384) else None
+
+
+def infisical_snapshot(account):
+    path = private_infisical_machine(account)
+    if not path:
         return None
-    if not owned_directory(path.parent) or any(os.path.lexists(p / ".git") for p in path.parents):
-        raise PermissionError("Unsafe Infisical configuration directory")
     info = path.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-            or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 16384):
-        raise PermissionError("Unsafe Infisical configuration file")
-    return path
+    return info.st_dev, info.st_ino, info.st_ctime_ns
 
 
-def read_infisical_machine():
-    path = private_infisical_machine()
+def read_infisical_machine(account="default"):
+    path = private_infisical_machine(account)
     if path is None:
         return None
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -616,21 +644,25 @@ def read_infisical_machine():
     return values
 
 
-def save_infisical_machine(values):
-    path = infisical_machine_path()
+def save_infisical_machine(values, account="default", *, before=None):
+    path = infisical_machine_path(account)
     if any(os.path.lexists(p / ".git") for p in path.parents):
         raise PermissionError("Infisical configuration must be outside Git")
     if not owned_directory(path.parent, create=True):
         raise PermissionError("Unsafe Infisical configuration directory")
-    private_infisical_machine()  # Refuse unsafe metadata; explicit repair may replace malformed contents.
+
     def write(stream):
         for key in INFISICAL_MACHINE_KEYS:
             stream.write(key + "=" + shlex.quote(values[key]) + "\n")
-    write_private_provider_file(path, write)
+
+    with session_change(path.parent):
+        if infisical_snapshot(account) != before:
+            raise ValueError("Infisical account changed")
+        write_private_provider_file(path, write)
 
 
 # Installation-wide Netlify secret locator, not a project binding or
-# token cache. The existing Universal Auth inputs remain the only machine login.
+# token cache. Only the default Universal Auth inputs apply to this reference.
 def netlify_reference_path():
     return infisical_machine_path().with_name("netlify-infisical.json")
 
@@ -714,12 +746,12 @@ def infisical_json(domain, endpoint, *, payload=None, token=None):
     except urllib.error.HTTPError as exc:
         # Do not propagate remote body, URLs, or credential-bearing exceptions.
         raise ValueError("INFISICAL_HTTP_" + str(exc.code)) from None
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         raise ValueError("INFISICAL_REQUEST_FAILED") from None
 
 
-def infisical_access(values=None):
-    values = read_infisical_machine() if values is None else values
+def infisical_access(values=None, *, account="default"):
+    values = read_infisical_machine(account) if values is None else values
     if not values:
         raise ValueError("INFISICAL_MACHINE_UNCONFIGURED")
     domain = values["INFISICAL_DOMAIN"]
@@ -732,13 +764,17 @@ def infisical_access(values=None):
     return domain, access
 
 
-def infisical_machine_access_status():
+def infisical_machine_access_status(account="default", target=None):
     try:
-        if not private_infisical_machine():
-            return "not_configured"
-        infisical_access()
+        if target:
+            infisical_export(account, target)
+        else:
+            values = read_infisical_machine(account)
+            if not values:
+                return "not_configured"
+            infisical_access(values)
         return "verified"
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
         return "denied" if str(exc) in {"INFISICAL_HTTP_401", "INFISICAL_HTTP_403"} else "unconfirmed"
 
 
@@ -836,75 +872,108 @@ def bounded_export(argv, *, env, cwd, limit=1024 * 1024, timeout=60):
                 process.wait()
 
 
+def infisical_target(project, environment, path):
+    if (not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", project)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", environment)
+            or not re.fullmatch(r"/[A-Za-z0-9_./-]{0,512}", path)
+            or ".." in path.split("/")):
+        raise ValueError("Invalid Infisical target")
+    return project, environment, path
+
+
+def infisical_destination(flags):
+    options = {}
+    fields = iter(flags)
+    for flag in fields:
+        key, separator, value = flag.partition("=")
+        if key not in ("--projectId", "--env", "--path") or key in options:
+            raise ValueError("Unexpected Infisical option")
+        if not separator:
+            value = next(fields, "")
+            if value.startswith("--"):
+                raise ValueError("Missing Infisical option")
+        options[key] = value
+    return infisical_target(options.get("--projectId", ""), options.get("--env", ""), options.get("--path", "/"))
+
+
+def infisical_secrets(rows):
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Empty or invalid Infisical export")
+    secrets = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("Unsupported secret record")
+        key, value = row.get("key"), row.get("value")
+        if (not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
+                or infisical_reserved(key) or key in secrets
+                or not isinstance(value, str) or "\0" in value or value == "<hidden-by-infisical>"
+                or row.get("secretValueHidden") is not False):
+            raise ValueError("Unsupported secret environment")
+        secrets[key] = value
+    return secrets
+
+
+def infisical_export(account, target):
+    executable, search = credential_cli("infisical")
+    domain, token = infisical_access(account=account)
+    project, environment, path = target
+    argv = [executable, "export", "--format", "json", "--silent", "--log-level", "error",
+            "--domain", domain, "--projectId", project, "--env", environment,
+            "--path", path, "--include-imports=false", "--secret-overriding=false", "--expand=false"]
+    with tempfile.TemporaryDirectory(prefix="project-os-infisical-", dir="/tmp") as home:
+        env = {"PATH": search, "HOME": home, "XDG_CONFIG_HOME": home,
+               "XDG_DATA_HOME": home, "LC_ALL": "C", "INFISICAL_TOKEN": token,
+               "INFISICAL_DOMAIN": domain, "INFISICAL_DISABLE_TELEMETRY": "1"}
+        return infisical_secrets(json.loads(bounded_export(argv, env=env, cwd=home)))
+
+
+def run_infisical_child(child, secrets):
+    # Only the export CLI gets the token. The program keeps the caller's PATH.
+    inherited = native_environment(["infisical"])
+    env = {key: value for key, value in inherited.items() if not infisical_reserved(key)}
+    env.update(secrets)
+    with tempfile.TemporaryDirectory(prefix="project-os-consumer-", dir="/tmp") as home:
+        env.update(PATH=inherited.get("PATH", os.defpath), HOME=home,
+                   XDG_CONFIG_HOME=home, XDG_DATA_HOME=home)
+        return subprocess.run(child, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode
+
+
+def infisical_report(method, state, scope="authentication"):
+    print(json.dumps({"id": "Infisical", "method": method, "state": state,
+                      "scope": scope, "observed_at": datetime.now(timezone.utc).isoformat()}))
+    return 0 if state == "verified" else 1
+
+
 def infisical_command(args):
-    if len(args) == 2 and args[0] == "--verify" and args[1] in {"machine", "user"}:
-        method = args[1]
-        state = (infisical_machine_access_status() if method == "machine" else
-                 infisical_user_status(lambda argv: probe(argv, cwd="/")))
-        print(json.dumps({"id": "Infisical", "method": method, "state": state,
-                          "scope": "authentication", "observed_at": datetime.now(timezone.utc).isoformat()}))
-        return 0 if state == "verified" else 1
-    # Use the native export command with explicit resource selection. Accept no
-    # caller flags that can change token source, domain, scope or logging.
-    import argparse
-    flags, separator, child = args[2:], False, []
-    if "--" in flags:
-        index = flags.index("--")
-        flags, separator, child = flags[:index], True, flags[index + 1:]
-    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
-    parser.add_argument("--projectId")
-    parser.add_argument("--env")
-    parser.add_argument("--path", default="/")
+    if args == ["--verify", "user"]:
+        return infisical_report("user", infisical_user_status(lambda argv: probe(argv, cwd="/")))
     try:
-        options, extra = parser.parse_known_args(flags)
-    except argparse.ArgumentError:
-        return 2
-    if (args[:2] != ["--machine", "run"] or not separator or not child or extra
-            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", options.projectId or "")
-            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", options.env or "")
-            or not re.fullmatch(r"/[A-Za-z0-9_./-]{0,512}", options.path)
-            or ".." in options.path.split("/")):
-        print(f"Uso: {LAUNCHER_NAME} infisical --verify machine|user | --machine run --projectId ID --env ENTORNO [--path RUTA] -- PROGRAMA",
-              file=sys.stderr)
+        if args == ["--accounts"]:
+            print(json.dumps({"accounts": infisical_accounts()}))
+            return 0
+        account = None
+        if args[:1] == ["--account"] and len(args) >= 2:
+            account, args = args[1], args[2:]
+        account = infisical_selection(account)
+        if args[:2] == ["--verify", "machine"]:
+            target = infisical_destination(args[2:]) if args[2:] else None
+            state = infisical_machine_access_status(account, target)
+            return infisical_report("machine", state, "resource" if target else "authentication")
+        if args[:2] != ["--machine", "run"] or "--" not in args[2:-1]:
+            raise ValueError("Missing Infisical command")
+        separator = args.index("--")
+        target = infisical_destination(args[2:separator])
+    except (ValueError, OSError):
+        print(f"Revisa {LAUNCHER_NAME} infisical --accounts, --account NOMBRE y el destino "
+              "--projectId ID --env ENTORNO [--path RUTA].", file=sys.stderr)
         return 2
     try:
-        executable, search = credential_cli("infisical")
-        domain, token = infisical_access()
-        with tempfile.TemporaryDirectory(prefix="project-os-infisical-", dir="/tmp") as home:
-            # The native export returns JSON through a private pipe. Unlike
-            # native run, its first target process never receives the auth token.
-            argv = [executable, "export", "--format", "json", "--silent", "--log-level", "error",
-                    "--domain", domain, "--projectId", options.projectId, "--env", options.env,
-                    "--path", options.path, "--include-imports=false",
-                    "--secret-overriding=false", "--expand=false"]
-            env = {"PATH": search, "HOME": home, "XDG_CONFIG_HOME": home,
-                   "XDG_DATA_HOME": home, "LC_ALL": "C", "INFISICAL_TOKEN": token,
-                   "INFISICAL_DOMAIN": domain, "INFISICAL_DISABLE_TELEMETRY": "1"}
-            rows = json.loads(bounded_export(argv, env=env, cwd=home))
-            if not isinstance(rows, list):
-                raise ValueError("Unconfirmed native export")
-            inherited = native_environment(["infisical"])
-            child_env = {key: value for key, value in inherited.items() if not infisical_reserved(key)}
-            # PATH is intentionally retained for the caller-authorized program,
-            # not for the CLI that receives the Universal Auth token.
-            child_env.update(PATH=inherited.get("PATH", os.defpath), HOME=home,
-                             XDG_CONFIG_HOME=home, XDG_DATA_HOME=home)
-            seen = set()
-            for row in rows:
-                key, value = row["key"], row["value"]
-                if (not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
-                        or infisical_reserved(key) or key in seen
-                        or not isinstance(value, str) or "\0" in value
-                        or row.get("secretValueHidden") is not False):
-                    raise ValueError("Unsupported secret environment")
-                seen.add(key)
-                child_env[key] = value
-            result = subprocess.run(child, env=child_env, stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        if result.returncode == 0:
+        secrets = infisical_export(account, target)
+        if run_infisical_child(args[separator + 1:], secrets) == 0:
             print("INFISICAL_MACHINE_OPERATION_SUCCEEDED")
             return 0
-    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
         pass
     print("INFISICAL_MACHINE_OPERATION_UNCONFIRMED", file=sys.stderr)
     return 1
@@ -1194,7 +1263,7 @@ def repair_netlify_reference(ui, *, root):
             "La Machine Identity puede ser compartida. Reconfigurarla afecta a otros servicios.",
             "Continúa solo si necesitas volver a conectar la Machine Identity usada por esta referencia."]):
         return False
-    return configure_infisical(ui, root, lambda args: execute(args, cwd=root), machine_only=True) == "machine"
+    return configure_infisical_machine(ui, "default") == "machine"
 
 
 def remove_infisical_file(path):
@@ -1248,40 +1317,70 @@ def infisical_user_verified(run):
     return infisical_user_status(run) == "verified"
 
 
-def configure_infisical(ui, root, launch, *, run=None, reuse=False, machine_only=False):
-    method = "machine" if machine_only else ui.menu("Autenticación Infisical", [
-        ("browser", "Usuario — Navegador / SSO (incluye cuentas sociales)"),
-        ("machine", "Machine Identity — Universal Auth"),
-        ("interactive", "Usuario — Credenciales en la CLI"), ("back", "Volver")],
-        descriptions=PROVIDER_GUIDANCE["Infisical"])
+def configure_infisical(ui, root, launch, *, run=None, reuse=False, user_only=False):
+    options = [("browser", "Usuario — Navegador / SSO (incluye cuentas sociales)"),
+               ("interactive", "Usuario — Credenciales en la CLI"), ("back", "Volver")]
+    if not user_only:
+        options.insert(1, ("machine", "Machine Identity — Universal Auth"))
+    method = ui.menu("Autenticación Infisical", options, descriptions=PROVIDER_GUIDANCE["Infisical"])
     if method in (None, "back"):
         return None
-    if method != "machine":
-        if reuse and run is not None and infisical_user_verified(run):
-            return "user"
-        if not ui.confirm("Autenticar usuario Infisical", [
-                "Completa el consentimiento en la CLI o navegador oficial.",
-                "La sesión de usuario puede cambiar; la Machine Identity no se reemplaza."]):
-            return None
-        if launch(["infisical", "login"] + (["-i"] if method == "interactive" else [])):
-            getattr(ui, "command_result", ui.show)("Infisical", ["Autenticación de usuario interrumpida o fallida."])
-            return None
+    if method == "machine":
+        return configure_infisical_machine(ui, "default", reuse=reuse)
+    if reuse and run is not None and infisical_user_verified(run):
         return "user"
-    try:
-        private_infisical_machine()
-        if reuse:
-            try:
-                values = read_infisical_machine()
-                if values is not None:
-                    infisical_access(values)
-            except ValueError:
-                values = None  # An explicitly confirmed setup can replace unconfirmed private inputs.
-            if values is not None:
-                ui.show("Infisical", ["Machine Identity existente verificada; no se modificó."])
-                return "machine"
-    except OSError:
-        ui.show("Infisical", ["La configuración local de Machine Identity no es segura. No se reemplazó."])
+    if not ui.confirm("Autenticar usuario Infisical", [
+            "Completa el consentimiento en la CLI o navegador oficial.",
+            "La sesión de usuario puede cambiar sin reemplazar las identidades de máquina."]):
         return None
+    if launch(["infisical", "login"] + (["-i"] if method == "interactive" else [])):
+        getattr(ui, "command_result", ui.show)("Infisical", ["Autenticación de usuario interrumpida o fallida."])
+        return None
+    return "user"
+
+
+def infisical_dependencies(account):
+    lines = ["Este cambio local afecta a futuros Jobs de la cuenta. No revoca credenciales remotas."]
+    if account == "default":
+        lines.append("El PAT de Netlify en Infisical depende exclusivamente de esta cuenta.")
+    return lines
+
+
+def configure_infisical_machine(ui, account, *, reuse=False, adding=False):
+    try:
+        before = infisical_snapshot(account)
+    except (OSError, ValueError):
+        ui.show("Infisical", ["Nombre inválido o configuración local insegura. No se reemplazó."])
+        return None
+    if before and adding:
+        ui.show("Infisical", ["Cuenta ya registrada. Usa Reconectar cuenta."])
+        return None
+    if before and reuse and infisical_machine_access_status(account) == "verified":
+        ui.show("Infisical", ["Machine Identity existente verificada sin cambios."])
+        return "machine"
+    values = infisical_inputs(ui)
+    if not values:
+        return None
+    if not ui.confirm("Configurar Machine Identity · " + account, [
+            "Luchtar confirmará Universal Auth por HTTPS en " + values["INFISICAL_DOMAIN"] + ".",
+            "Si funciona, Luchtar guardará únicamente los inputs nativos en un archivo 0600 del usuario.",
+            *infisical_dependencies(account)]):
+        return None
+    try:
+        infisical_access(values)
+    except (OSError, ValueError):
+        ui.show("Infisical", ["Universal Auth sin confirmar. Se conserva la configuración anterior."])
+        return None
+    try:
+        save_infisical_machine(values, account, before=before)
+    except (OSError, ValueError):
+        ui.show("Infisical", ["Guardado sin confirmar. Actualiza la lista y verifica la cuenta."])
+        return None
+    ui.show("Infisical", ["Machine Identity autenticada. Usa Verificar acceso al destino para probar los permisos."])
+    return "machine"
+
+
+def infisical_inputs(ui):
     region = ui.menu("Instancia Infisical", [
         ("https://app.infisical.com", "Cloud US"),
         ("https://eu.infisical.com", "Cloud EU"),
@@ -1295,25 +1394,31 @@ def configure_infisical(ui, root, launch, *, run=None, reuse=False, machine_only
         ui.show("Infisical", ["URL HTTPS inválida; no se enviaron credenciales."])
         return None
     client_id = ui.entry("Universal Auth Client ID (vacío cancela)", secret=True)
+    if not client_id:
+        return None
     secret = ui.entry("Universal Auth Client Secret (vacío cancela)", secret=True)
     if not all(infisical_credential(value) for value in (client_id, secret)):
         ui.show("Infisical", ["Credenciales incompletas o inválidas; no se guardaron cambios."])
         return None
-    values = dict(zip(INFISICAL_MACHINE_KEYS, (domain, client_id, secret)))
-    if not ui.confirm("Configurar Machine Identity", [
-            "Luchtar confirmará Universal Auth por HTTPS en " + domain + ".",
-            "Si funciona, Luchtar guardará únicamente los inputs nativos en un archivo 0600 del usuario.",
-            "No se guarda un token ni se alteran las sesiones de usuario o el entorno global."]):
-        return None
+    return dict(zip(INFISICAL_MACHINE_KEYS, (domain, client_id, secret)))
+
+
+def disconnect_infisical_machine(ui, account):
     try:
-        infisical_access(values)
+        before = infisical_snapshot(account)
+        if not ui.confirm("Retirar Machine Identity · " + account, [
+                "Elimina solo los inputs de Universal Auth guardados por Luchtar para esta cuenta.",
+                *infisical_dependencies(account)]):
+            return False
+        with session_change(infisical_machine_path().parent):
+            if infisical_snapshot(account) != before:
+                raise ValueError("Infisical account changed")
+            remove_infisical_file(private_infisical_machine(account))
     except (OSError, ValueError):
-        ui.show("Infisical", ["Universal Auth no confirmado. Revisa dominio y credenciales; se conserva la configuración anterior."])
-        return None
-    save_infisical_machine(values)
-    ui.show("Infisical", ["Machine Identity autenticada. La CLI puede renovar el acceso cuando lo necesite.",
-                         "Consulta el uso nativo en local-bridge/WSL-VALIDATION.md."])
-    return "machine"
+        ui.show("Infisical", ["Retirada sin confirmar. Actualiza la lista y revisa la configuración local."])
+        return False
+    ui.show("Infisical", ["Configuración local de Machine Identity retirada."])
+    return True
 
 
 CLOUDFLARE_ACCOUNT_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -3041,8 +3146,8 @@ def native_session_state(name, provider):
         return "Configuración privada o sesión pendiente"
     if name == "Infisical":
         try:
-            machine = "Machine Identity guardada" if private_infisical_machine() else "Machine Identity sin configurar"
-        except OSError:
+            machine = "Machine Identity guardada" if infisical_accounts() else "Machine Identity sin configurar"
+        except (OSError, ValueError):
             machine = "Machine Identity no verificable"
         return machine + " · sesión de usuario por verificar"
     return "Usa Verificar para consultar la sesión"
@@ -3132,13 +3237,11 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
         except (OSError, ValueError):
             return "unknown"
 
-    def machine(*, pat=False):
+    def netlify_pat_configuration():
         try:
-            identity = private_infisical_machine()
-            reference = private_netlify_reference() if pat else True
-            if identity and reference:
-                return "configured"
-            return "partial" if pat and reference else "not_configured"
+            if not private_netlify_reference():
+                return "not_configured"
+            return "configured" if private_infisical_machine() else "partial"
         except (OSError, ValueError):
             return "unknown"
 
@@ -3174,13 +3277,23 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
             # Local status is not a WorkOS authentication proof.
             local_status = f"{launcher} integrations --verify 'Local Bridge'"
         elif name == "Infisical":
-            methods = [method("universal_auth", f"{launcher} infisical --verify machine", machine(),
-                              route=f"{launcher} infisical --machine run"),
+            try:
+                accounts = infisical_accounts()
+                state = "configured" if accounts else "not_configured"
+            except (OSError, ValueError):
+                accounts, state = [], "unknown"
+            route = f"{launcher} infisical"
+            if len(accounts) > 1:
+                route += " --account NOMBRE"
+            methods = [dict(method("universal_auth", route + " --verify machine", state,
+                                   route=route + " --machine run"),
+                            accounts=f"{launcher} infisical --accounts",
+                            verify_target=route + " --verify machine --projectId ID --env ENTORNO --path RUTA"),
                        method("user_session", f"{launcher} infisical --verify user",
                               user_metadata(home / ".infisical/infisical-config.json"), route="infisical")]
         elif name == "Netlify":
             methods = [native_method("native_oauth", "Netlify", "netlify"),
-                       method("pat_via_infisical", f"{launcher} netlify --verify", machine(pat=True), route=f"{launcher} netlify")]
+                       method("pat_via_infisical", f"{launcher} netlify --verify", netlify_pat_configuration(), route=f"{launcher} netlify")]
         elif name == "Cloudflare":
             try:
                 accounts = cloudflare_accounts()
@@ -4832,13 +4945,14 @@ def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=
         ui.show(name, ["Configuración privada o sesión pendiente. Usa Configurar o Reconectar."])
         return False
     if name == "Infisical":
-        choice = ui.menu("Verificar Infisical", [
-            ("machine", "Machine Identity · solicitar token efímero"),
-            ("user", "Sesión de usuario"), ("back", "Volver")])
-        if choice not in ("machine", "user"):
-            return False
-        state = (infisical_machine_access_status() if choice == "machine" else
-                 infisical_user_status(run))
+        if account is None:
+            choice = ui.menu("Verificar Infisical", [
+                ("machine", "Machine Identity · solicitar token efímero · default"),
+                ("user", "Sesión de usuario"), ("back", "Volver")])
+            if choice not in ("machine", "user"):
+                return False
+            account = "default" if choice == "machine" else "user"
+        state = infisical_user_status(run) if account == "user" else infisical_machine_access_status(account)
         ui.show(name, [{"verified": "Autenticación verificada para el método seleccionado.",
                         "not_configured": "Machine Identity sin configurar.",
                         "denied": "Infisical denegó la autenticación del método seleccionado.",
@@ -4905,25 +5019,16 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None, accoun
             return False
         ui.show(name, ["ADB confirmó la desconexión TCP."])
         return True
-    if name == "Infisical" and os.path.lexists(infisical_machine_path().parent):
-        method = ui.menu("Desconectar Infisical", [
-            ("machine", "Retirar Machine Identity local o confirmar su retirada"),
-            ("user", "Cerrar sesión de usuario"),
-            ("back", "Volver")])
-        if method in (None, "back"):
-            return False
-        if method == "machine":
-            if not ui.confirm("Retirar Machine Identity", [
-                    "Elimina los inputs de Universal Auth guardados por Luchtar.",
-                    "No revoca las credenciales en el proveedor ni cierra la sesión de usuario."]):
+    if name == "Infisical":
+        if account is None and os.path.lexists(infisical_machine_path().parent):
+            method = ui.menu("Desconectar Infisical", [
+                ("machine", "Retirar Machine Identity local · default"),
+                ("user", "Cerrar sesión de usuario"), ("back", "Volver")])
+            if method not in ("machine", "user"):
                 return False
-            try:
-                remove_infisical_file(private_infisical_machine())
-            except OSError:
-                ui.show(name, ["Configuración Machine Identity insegura o no retirada; no se confirmó la desconexión."])
-                return False
-            ui.show(name, ["Configuración Machine Identity retirada. Revocación remota no realizada."])
-            return True
+            account = "default" if method == "machine" else "user"
+        if account not in (None, "user"):
+            return disconnect_infisical_machine(ui, account)
     command = provider.get("logout")
     if not command:
         return False
@@ -5599,7 +5704,7 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
     if name == "GitHub CLI" and not prepare_native_gh(ui, approved=True):
         return False
     if name == "Infisical":
-        method = configure_infisical(ui, root, launch, run=run, reuse=not edit)
+        method = configure_infisical(ui, root, launch, run=run, reuse=not edit, user_only=account == "user")
         if method == "machine":
             return True
         if method is None:
