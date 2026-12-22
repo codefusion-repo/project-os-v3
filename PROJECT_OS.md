@@ -22,11 +22,41 @@ Aplica este documento a cualquier proyecto, desde la revisión central vigente y
 
 No fuerces issues, subissues, handoffs o reportes sin valor. No separes review y closeout autorizado en operaciones artificiales. Un experimento expresamente local y descartable sin repo no exige consultas GitHub ni publicación; la excepción no aplica a cambios destinados a integración.
 
-## Simplicidad y proporcionalidad — evitar sobreingeniería
+## Criterios de ingeniería
 
-Elige la solución más simple que cumpla el objetivo, los criterios y las garantías de seguridad, integridad y permisos. Aplica KISS/YAGNI/DRY rigurosamente al sistema completo, incluidas pruebas, documentación y revisión. Antes de añadir un control o corregir un fallo recurrente evalúa retirar estados, duplicaciones, rutas o responsabilidades innecesarias. Justifica la complejidad por requisitos explícitos, riesgos materiales o límites observados. En review señala la complejidad injustificada con impacto material y explica la simplificación concreta, aunque CI sea exitoso. No crees gates ni informes para aplicar este criterio.
+Todo agente debe aplicar Clean Code, los cinco principios SOLID y KISS/YAGNI/DRY en todo el ciclo, incluidas las pruebas, la documentación y la propia metodología. Evalúa cada principio en el cambio y corrige los incumplimientos materiales dentro del alcance autorizado. No añadas gates, informes ni listas de cumplimiento por principio.
+
+### Simplicidad y proporcionalidad — evitar sobreingeniería
+
+Elige la solución más directa que cumpla el objetivo y las garantías de seguridad, integridad y permisos (KISS). Implementa solo lo necesario ahora (YAGNI). Centraliza una regla repetida cuando sus usos deban cambiar juntos (DRY). Mantén separados los casos que solo se parecen. Antes de añadir un control o corregir un fallo recurrente, busca estados, rutas o responsabilidades que puedas eliminar.
+
+Justifica la complejidad con un requisito explícito, un riesgo material o un límite observado. En scripts y prototipos prioriza legibilidad y ejecución directa. En sistemas evolutivos presta especial atención a los límites entre negocio e infraestructura en pagos, notificaciones, almacenamiento y repositorios. Evita capas, patrones o extracciones que solo anticipen variantes hipotéticas o fragmenten una operación cohesiva sin beneficio concreto.
 
 Reutiliza recursos instalados, caches y evidencia vigente. Trabaja mediante ramas Git en el checkout existente, sin copias, clones ni worktrees adicionales. Fetch y push ordinarios forman parte del trabajo con ramas. Conserva cambios ajenos, snapshots, artefactos y rollback disponibles. Evita descargas, dependencias e infraestructura innecesarias. Si falta un recurso indispensable informa la necesidad concreta antes de incorporarlo.
+
+### Clean Code
+
+- Usa nombres que expresen qué representa un dato o qué hace una función. Evita abreviaturas ambiguas.
+- Escribe funciones cortas con una tarea clara y pocos parámetros. Resuelve casos de salida con retornos tempranos para reducir el anidamiento.
+- Sigue el formato del proyecto. Aclara primero el código y reserva los comentarios para explicar el porqué de decisiones no evidentes.
+- Protege el comportamiento observable con pruebas que sigan siendo útiles al refactorizar la implementación.
+
+### SOLID
+
+| Principio | Señal de alerta | Decisión proporcional |
+|---|---|---|
+| **SRP · Responsabilidad única** | Un módulo cambia tanto por reglas de validación como por consultas a la base de datos o por la plantilla de un correo. | Separa los motivos de cambio independientes y mantén junta cada responsabilidad. |
+| **OCP · Abierto a extensión, cerrado a modificación** | Cada tipo nuevo obliga a retocar las mismas ramas en varios lugares. | Aísla la variación real para extenderla sin modificar la lógica estable. Conserva un condicional simple si basta. |
+| **LSP · Sustitución de Liskov** | Un sustituto ignora una operación prometida o responde «no soportado». | Cada implementación debe aceptar las entradas válidas y respetar los resultados, errores y efectos prometidos al cliente. |
+| **ISP · Segregación de interfaces** | Un contrato obliga a implementar métodos vacíos o a depender de operaciones ajenas. | Delimita contratos pequeños según las capacidades que necesita cada consumidor. |
+| **DIP · Inversión de dependencias** | Una regla de negocio construye un cliente HTTP o se acopla a una base de datos. | Haz que el negocio dependa de una abstracción que exprese su necesidad y conecta la infraestructura desde fuera. Puede bastar una función. |
+
+### Aplicación durante el ciclo
+
+- **Planificación y arquitectura.** Identifica el comportamiento que debes preservar, quién lo consume y qué puede cambiar de forma independiente. Elige el diseño mínimo que cubra esas necesidades.
+- **Implementación y refactorización.** Revisa el flujo completo y simplifica antes de extraer. Al refactorizar, comprueba el comportamiento antes y después del cambio.
+- **Debugging y testing.** Reproduce el fallo, corrige la causa y cubre la regresión pertinente. Si hay implementaciones intercambiables, verifica el mismo contrato en las afectadas, incluidos los errores relevantes.
+- **Review, incluido `review_for_close`.** Contrasta el diff, el código resultante y las pruebas con estos criterios. Un CI verde por sí solo no acredita calidad técnica. Ante un incumplimiento material o complejidad injustificada, muestra el escenario afectado, explica el impacto y propone la corrección más sencilla que conserve las garantías. Una señal aislada, una preferencia estética o la ausencia de un patrón no justifican bloquear. Aplica la [clasificación central de hallazgos](#implementación-testing-y-review).
 
 ## Selección y composición de skills
 
@@ -54,7 +84,13 @@ Implementar o corregir incluye edición, pruebas pertinentes, commit, push y PR 
 
 El mismo agente que implementó puede ejecutar `review_for_close` y el cierre en la misma sesión. No exijas otro agente, modelo, sesión, review adicional ni aprobación humana, salvo requisito explícito del PM o política aplicable. No introduzcas gates ni separaciones de roles ajenos al alcance, criterios o políticas vigentes.
 
-En review, lee PR, issue vinculado y estado, HEAD completo, base, diff, commits, checks, reviews/findings, permisos y reglas aplicables. Reporta severidad, ubicación, impacto y evidencia reproducible. Distingue defectos bloqueantes de limitaciones aceptables y mejoras no bloqueantes según impacto material sobre criterios de aceptación, seguridad, integridad, mantenibilidad u operación soportada; fundamenta la clasificación con evidencia y riesgo. Un fallo excepcional que mantiene un estado seguro, conserva los datos y dispone de recuperación explícita, viable y verificable no bloquea por sí solo por falta de recuperación automática, salvo que incumpla un requisito aplicable. No reduzcas garantías, permisos ni gates exigidos para obtener GO. Si hay defecto bloqueante, incertidumbre material, CI fallido o HEAD distinto, BLOCKED: informa la corrección requerida en el mismo PR y publica findings con SHA y evidencia; no fusiones ni cierres. Corrige código solo cuando la operación comprende implementación o corrección. Con PASS ejecuta de inmediato el closeout de `review_for_close`: marca ready si procede, merge solo con método permitido y guarda atómica del HEAD revisado. Verifica merged, SHA de merge, base y checks; si se exige CI post-merge, comprueba su resultado antes de cerrar el issue como closed/completed y verifica su estado. Si ya está cerrado no repitas. No cierres el PR de nuevo ni issues ajenos. Solo una review solicitada expresamente sin cierre termina en PASS / REVIEW SIN CIERRE; una consulta de solo lectura no publica. Si hay exclusión explícita, revocación, falta de capacidad o gate técnico pendiente, informa la acción omitida y su causa concreta, no solicites otra autorización. Ante fallo ambiguo consulta estado/historial antes de reintentar; no dupliques efectos. Aplica [review_for_close](workflows/review_for_close.md) y el [adapter browser](adapters/browser-chat.md#review-y-closeout-en-una-operación) para publicación, fallback y limpieza. No confundir review técnica con aprobación formal humana. Si no puedes publicar una review, ello no impide un closeout que cumple sus propios gates. Comprueba HEAD antes y después de publicar; identifica cada review material con ID único sin datos sensibles y SHA. Una review publicada puede registrar la ejecución sin comentario duplicado.
+En review, lee PR, issue vinculado y estado, HEAD completo, base, diff, commits, checks, reviews/findings, permisos y reglas aplicables. Aplica los [criterios de ingeniería](#criterios-de-ingeniería). Reporta severidad, ubicación, impacto y evidencia reproducible. Distingue defectos bloqueantes de limitaciones aceptables y mejoras no bloqueantes según impacto material sobre criterios de aceptación, seguridad, integridad, mantenibilidad u operación soportada; fundamenta la clasificación con evidencia y riesgo. Un fallo excepcional que mantiene un estado seguro, conserva los datos y dispone de recuperación explícita, viable y verificable no bloquea por sí solo por falta de recuperación automática, salvo que incumpla un requisito aplicable. No reduzcas garantías, permisos ni gates exigidos para obtener GO.
+
+Si hay defecto bloqueante, incertidumbre material, CI fallido o HEAD distinto, BLOCKED: informa la corrección requerida en el mismo PR y publica findings con SHA y evidencia; no fusiones ni cierres. Corrige código solo cuando la operación comprende implementación o corrección.
+
+Con PASS ejecuta de inmediato el closeout de `review_for_close`: marca ready si procede, merge solo con método permitido y guarda atómica del HEAD revisado. Verifica merged, SHA de merge, base y checks; si se exige CI post-merge, comprueba su resultado antes de cerrar el issue como closed/completed y verifica su estado. Si ya está cerrado no repitas. No cierres el PR de nuevo ni issues ajenos.
+
+Solo una review solicitada expresamente sin cierre termina en PASS / REVIEW SIN CIERRE; una consulta de solo lectura no publica. Si hay exclusión explícita, revocación, falta de capacidad o gate técnico pendiente, informa la acción omitida y su causa concreta, no solicites otra autorización. Ante fallo ambiguo consulta estado/historial antes de reintentar; no dupliques efectos. Aplica [review_for_close](workflows/review_for_close.md) y el [adapter browser](adapters/browser-chat.md#review-y-closeout-en-una-operación) para publicación, fallback y limpieza. No confundir review técnica con aprobación formal humana. Si no puedes publicar una review, ello no impide un closeout que cumple sus propios gates. Comprueba HEAD antes y después de publicar; identifica cada review material con ID único sin datos sensibles y SHA. Una review publicada puede registrar la ejecución sin comentario duplicado.
 
 ## Trazabilidad GitHub obligatoria
 

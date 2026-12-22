@@ -1,6 +1,6 @@
 # Adapter: agente de terminal
 
-Aplica [PROJECT_OS.md](https://github.com/codefusion-repo/project-os-v3/blob/main/PROJECT_OS.md) rigurosamente como autoridad metodológica. Aplica KISS/YAGNI/DRY al ciclo completo; CI verde no justifica complejidad innecesaria. Este adapter gobierna la ejecución de los agentes de terminal, incluido Codex, y el uso directo de terminal cuando corresponda. Aplica la [metodología común y continuidad](https://github.com/codefusion-repo/project-os-v3/blob/main/PROJECT_OS.md#metodología-común-y-continuidad-de-ejecución).
+Aplica [PROJECT_OS.md](https://github.com/codefusion-repo/project-os-v3/blob/main/PROJECT_OS.md) rigurosamente como autoridad metodológica. Aplica sus [criterios de ingeniería](https://github.com/codefusion-repo/project-os-v3/blob/main/PROJECT_OS.md#criterios-de-ingeniería) en todo el ciclo. Este adapter gobierna la ejecución de los agentes de terminal, incluido Codex, y el uso directo de terminal cuando corresponda. Aplica la [metodología común y continuidad](https://github.com/codefusion-repo/project-os-v3/blob/main/PROJECT_OS.md#metodología-común-y-continuidad-de-ejecución).
 
 ## Recuperación central y bootstrap
 

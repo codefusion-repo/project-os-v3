@@ -1,6 +1,6 @@
 # Adapter: Browser Chat
 
-Aplica [PROJECT_OS.md](../PROJECT_OS.md) rigurosamente desde la revisión central verificable. Aplica KISS/YAGNI/DRY al ciclo completo; CI verde no justifica complejidad innecesaria. Browser opera según el alcance autorizado.
+Aplica [PROJECT_OS.md](../PROJECT_OS.md) y sus [criterios de ingeniería](../PROJECT_OS.md#criterios-de-ingeniería) desde la revisión central verificable. Browser opera según el alcance autorizado.
 
 ## Metodología y contexto
 
