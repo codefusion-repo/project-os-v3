@@ -16,6 +16,11 @@ INPUTS = ("Assets", "Packages", "ProjectSettings")
 OVERLAY = Path(__file__).with_name("unity")
 TARGETS = {"Linux": "StandaloneLinux64", "Android": "Android"}
 MARKERS = (b"luchtar.qa", b"luchtarclock", b"luchtarqa", b"luchtar_qa", b"luchtar/ready")
+# Compressed data can hide QA markers from the byte scan, even in a .bytes asset.
+CONTAINER_HEADERS = (b"PK", b"\x1f\x8b", b"BZh", b"\xfd7zXZ\0", b"7z\xbc\xaf\x27\x1c",
+                     b"\x28\xb5\x2f\xfd", b"\x04\x22\x4d\x18", b"Rar!\x1a\x07", b"UnityFS\0")
+CONTAINER_SUFFIXES = {".zip", ".apk", ".jar", ".aar", ".aab", ".7z", ".gz", ".tar", ".tgz",
+                      ".bz2", ".xz", ".zst", ".rar", ".lz4", ".unitypackage"}
 
 
 def require(condition, reason):
@@ -70,6 +75,18 @@ def contaminated(data):
     return any(marker in plain for marker in MARKERS)
 
 
+def check_compiler_input(path):
+    # Project flags are independent of the build's extraScriptingDefines.
+    suffix = path.suffix.lower()
+    if suffix == ".rsp":
+        flags = path.read_bytes().replace(b"\0", b"")
+        require(not re.search(rb"\bLUCHTAR_QA\b", flags), "Símbolo QA en archivo de respuesta")
+    elif suffix == ".asmdef":
+        assembly = json.loads(path.read_bytes())
+        for entry in assembly.get("versionDefines") or []:
+            require(entry.get("define") != "LUCHTAR_QA", "Símbolo QA en definición de ensamblado")
+
+
 def stage(root, destination, profile):
     def git(*args, **options):
         return subprocess.run(["git", "-C", root, *args], check=True, stderr=subprocess.PIPE,
@@ -88,6 +105,8 @@ def stage(root, destination, profile):
                         not item.name.lower().endswith((".jks", ".keystore", ".p12", ".pem", ".key")),
                         "Entrada reservada o firma privada")
                 source.extract(item, destination, filter="data")
+                if item.isfile():
+                    check_compiler_input(destination / item.name)
     for name in ("manifest.json", "packages-lock.json"):
         dependencies = json.loads((destination / "Packages" / name).read_text())["dependencies"]
         for dep in dependencies.values():
@@ -106,6 +125,8 @@ def stage(root, destination, profile):
 
 def digest(stream, *, clean=False):
     sha = hashlib.sha256()
+    if clean:
+        check_container(stream)
     tail = b""
     while block := stream.read(1024 * 1024):
         if clean:
@@ -115,17 +136,19 @@ def digest(stream, *, clean=False):
     return sha.hexdigest()
 
 
-def check_container(path):
+def check_container(stream):
     # Compression libraries can contain the end-of-directory signature as a constant.
-    if zipfile.is_zipfile(path):
+    if zipfile.is_zipfile(stream):
         try:
-            with zipfile.ZipFile(path):
+            with zipfile.ZipFile(stream):
                 raise ValueError("Archivo anidado sin verificar")
         except zipfile.BadZipFile:
             pass
-    with path.open("rb") as stream:
-        require(not stream.read(4).startswith(b"PK") and path.suffix.lower() not in
-                (".zip", ".apk", ".jar", ".aar", ".aab", ".7z", ".gz", ".tar"), "Contenedor sin verificar")
+    stream.seek(0)
+    header = stream.read(512)
+    require(not header.startswith(CONTAINER_HEADERS) and header[257:262] != b"ustar"
+            and Path(stream.name).suffix.lower() not in CONTAINER_SUFFIXES, "Contenedor sin verificar")
+    stream.seek(0)
 
 
 def package_linux(player, package, profile):
@@ -147,8 +170,6 @@ def package_linux(player, package, profile):
                 continue
             name = path.relative_to(player).as_posix()
             require(qa or not contaminated(name.encode()), "Archivo QA inesperado")
-            if not qa:
-                check_container(path)
             with path.open("rb") as stream:
                 files[name] = digest(stream, clean=not qa)
             output.write(path, name)
@@ -163,6 +184,13 @@ def verify(package, evidence, revision, profile, target):
     with package.open("rb") as stream:
         expected = {"revision": revision, "profile": profile, "target": target, "sha256": digest(stream)}
     require(evidence == expected, "Evidencia ausente, ajena o artefacto modificado")
+    # A matching receipt can predate the current production checks.
+    if target == "Linux" and profile != "qa":
+        with zipfile.ZipFile(package) as archive:
+            for entry in archive.infolist():
+                require(not contaminated(entry.filename.encode()), "Archivo QA inesperado")
+                with archive.open(entry) as member:
+                    digest(member, clean=True)
 
 
 def verify_android(package, editor):

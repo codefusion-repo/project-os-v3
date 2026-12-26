@@ -35,7 +35,11 @@ El productor privado usa `project_os_bridge.unity.serve_unity(mailbox, apply_ges
 
 ## Exclusión y verificación
 
+Reserva `LUCHTAR_QA` para el perfil de QA. Si el proyecto declara el símbolo en ajustes, archivos de respuesta del compilador como `Assets/csc.rsp` o definiciones de versión de un ensamblado, la preparación se detiene antes de abrir el Editor. Retira la definición persistente y repite el build desde una revisión limpia.
+
 La vía de producción cubierta es Linux Mono. Comprueba la composición del Player, la ausencia de marcadores de la integración, el contenido del ZIP frente a cada archivo y el SHA-256. No distribuyas si no puedes inspeccionar el backend o los recursos. No se certifican contenedores opacos, código personalizado equivalente ni publicación Android. El build de QA tampoco autoriza una publicación.
+
+En desarrollo sin QA y en producción, el empaquetado y `verify` inspeccionan también los recursos de `StreamingAssets`. Rechazan los contenedores detectados que no pueden inspeccionar, incluidos gzip y ZIP aunque se renombren. Un recibo con digest coincidente no exime de la inspección. Si aparece un contenedor, retíralo o prepara los recursos en un formato inspeccionable.
 
 Conserva el recibo del Job en un canal independiente de confianza. Verifica de nuevo los bytes exactos antes de su consumo. No aceptes un recibo proporcionado junto a un ZIP de procedencia desconocida.
 
