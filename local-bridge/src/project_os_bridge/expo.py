@@ -40,25 +40,29 @@ class ExpoSession:
             raise ValueError("EXPO_INVALID_SELECTOR")
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            self._guard()
-            matches = self.driver.find_elements(strategy, label)
-            self._guard()
+            matches = self._observe(lambda: self.driver.find_elements(strategy, label))
             if len(matches) > 1:
                 raise ValueError("EXPO_AMBIGUOUS")
-            if matches and matches[0].is_displayed() and time.monotonic() < deadline:
-                self._guard()
+            if matches and self._observe(matches[0].is_displayed) and time.monotonic() < deadline:
                 return matches[0]
             time.sleep(.05)
         raise TimeoutError("EXPO_NOT_VISIBLE")
 
+    def _observe(self, operation):
+        return self._checked(operation, "EXPO_OBSERVATION_LOST")
+
     def _apply(self, operation):
+        self._checked(operation, "EXPO_UNCONFIRMED")
+
+    def _checked(self, operation, failure):
         self._guard()
         try:
-            operation()
+            result = operation()
         except Exception:
             self._closed = True
-            raise RuntimeError("EXPO_UNCONFIRMED") from None
+            raise RuntimeError(failure) from None
         self._guard()
+        return result
 
     def tap(self, selector):
         self._apply(self.wait(selector).click)

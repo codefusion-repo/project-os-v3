@@ -11,6 +11,7 @@ import tarfile
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from expo_android import channel
 from expo_artifacts import evidence, local_path, read_policy, require
 
 LOCKS = {"package-lock.json": "npm", "yarn.lock": "yarn", "pnpm-lock.yaml": "pnpm",
@@ -129,8 +130,10 @@ def resolve(source, target, env, *, qa=False):
                 "Cliente o destino de actualizaciones no previsto")
     else:
         route = target["updates"]
-        require(updates.get("enabled", True) and updates.get("url") == route["url"]
+        require(updates.get("enabled", True) is True and updates.get("url") == route["url"]
                 and config.get("runtimeVersion") == route["runtimeVersion"], "Runtime o URL inesperados")
+        require((source / "node_modules/expo-updates/package.json").is_file(), "Falta expo-updates")
+        require(channel(updates.get("requestHeaders")) == route["channel"], "Canal resuelto incorrecto")
 
 
 def build(root, options, policy):

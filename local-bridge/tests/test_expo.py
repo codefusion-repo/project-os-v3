@@ -64,6 +64,31 @@ class ExpoTests(unittest.TestCase):
         self.driver.session_id = "two"
         self.assertFalse(self.session.active())
 
+    def test_disconnected_observation_requires_new_binding(self):
+        item = Mock()
+        self.driver.find_elements.return_value = [item]
+        for operation in (self.driver.find_elements, item.is_displayed):
+            with self.subTest(operation=operation):
+                session = ExpoSession(self.driver, self.receipt, self.authorized)
+                operation.side_effect = ConnectionError("private driver error")
+                with self.assertRaisesRegex(RuntimeError, "^EXPO_OBSERVATION_LOST$"):
+                    session.tap(("id", "next"))
+                operation.side_effect = None
+                self.assertFalse(session.active())
+                with self.assertRaisesRegex(RuntimeError, "EXPO_SESSION_LOST"):
+                    session.tap(("id", "next"))
+                item.click.assert_not_called()
+                ExpoSession(self.driver, self.receipt, self.authorized).tap(("id", "next"))
+                item.click.assert_called_once()
+                item.click.reset_mock()
+
+    def test_empty_observation_keeps_binding(self):
+        item = Mock()
+        self.driver.find_elements.side_effect = [[], [item]]
+        self.session.tap(("id", "next"))
+        item.click.assert_called_once()
+        self.assertTrue(self.session.active())
+
     def test_uncertain_action_is_not_retried(self):
         item = Mock()
         item.click.side_effect = TimeoutError

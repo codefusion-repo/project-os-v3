@@ -9,6 +9,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from expo_android import channel
 import expo_artifacts as artifacts
 import expo_qa as qa
 
@@ -91,6 +92,23 @@ class ProjectTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Runtime"):
                 qa.resolve(self.app, target, {})
 
+    def test_resolved_updates_require_installed_client_and_matching_channel(self):
+        target = profile("qa")
+        target["updates"] = {"url": "https://example.invalid", "runtimeVersion": "qa", "channel": "internal"}
+        write(self.app / "node_modules/expo/bundledNativeModules.json", {"react-native": "0.81.5"})
+        updates = {"url": target["updates"]["url"], "requestHeaders": {"expo-channel-name": "internal"}}
+        config = {"android": {"package": target["package"]}, "updates": updates, "runtimeVersion": "qa"}
+        with patch.object(qa, "run", return_value=config):
+            with self.assertRaisesRegex(ValueError, "expo-updates"):
+                qa.resolve(self.app, target, {})
+            write(self.app / "node_modules/expo-updates/package.json", {})
+            qa.resolve(self.app, target, {})
+            for headers in ({}, {"expo-channel-name": "production"},
+                            {"Expo-Channel-Name": "production", "expo-channel-name": "internal"}):
+                updates["requestHeaders"] = headers
+                with self.assertRaisesRegex(ValueError, "Canal"):
+                    qa.resolve(self.app, target, {})
+
     def test_cancel_and_failed_build_remove_only_own_snapshot(self):
         original = self.lock.read_bytes()
         sibling = self.lab / "other-job"
@@ -132,11 +150,44 @@ class AndroidEvidenceTests(unittest.TestCase):
                 artifacts.read_policy(self.path)
 
     def test_native_updates_must_be_explicitly_disabled_when_present(self):
-        entry = 'E: meta-data\n A: android:name="expo.modules.updates.ENABLED"\n A: android:value=(type 0x12)'
+        entry = ('E: manifest\n  E: application\n    E: meta-data\n'
+                 '      A: android:name="expo.modules.updates.ENABLED"\n      A: android:value=(type 0x12)')
         artifacts.check_update_client(entry + "0x0", self.release)
         for value in ("0xffffffff", "@0x1", ""):
             with self.assertRaises(ValueError):
                 artifacts.check_update_client(entry + value, self.release)
+
+    def test_reserved_headers_cannot_override_native_route(self):
+        for header in ("Expo-Runtime-Version", "expo-platform"):
+            with self.assertRaisesRegex(ValueError, "reservada"):
+                channel({"expo-channel-name": "production", header: "qa"})
+
+    def test_native_route_requires_matching_application_metadata_and_resources(self):
+        route = {"url": "https://example.invalid/app", "runtimeVersion": "1-prod", "channel": "production"}
+        target = self.release | {"updates": route}
+        fields = {"ENABLED": "(type 0x12)0xffffffff", "EXPO_UPDATE_URL": json.dumps(route["url"]),
+                  "EXPO_RUNTIME_VERSION": "@0x7f010000", "UPDATES_CONFIGURATION_REQUEST_HEADERS_KEY":
+                  json.dumps(json.dumps({"expo-channel-name": "production"}))}
+        entries = [f'    E: meta-data (line=1)\n'
+                   f'      A: ns0:name(0x01010003)="expo.modules.updates.{name}"\n'
+                   f'      A: ns0:value(0x01010024)={value}\n' for name, value in fields.items()]
+        manifest = "E: manifest\n  E: application\n" + "".join(entries)
+        resources = ('config (default):\n  resource 0x7f010000 org.example:string/runtime: t=0x03\n'
+                     '    (string8) "1-prod"\n')
+        artifacts.check_update_client(manifest, target, resources)
+        artifacts.check_update_client(manifest.replace("@0x7f010000", '"1-prod"'), target)
+        for invalid in (manifest.replace("production", "internal"), manifest.replace("/app", "/qa"),
+                        manifest.replace("0xffffffff", "0x0"), manifest.replace("application", "activity"),
+                        manifest + entries[-1], manifest.replace(entries[2], "")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                artifacts.check_update_client(invalid, target, resources)
+        alternative = resources.replace("(default)", "fr").replace("1-prod", "1-qa")
+        for invalid in ("", resources.replace("1-prod", "1-qa"), resources + alternative,
+                        resources.replace("(default)", "fr")):
+            with self.subTest(resources=invalid), self.assertRaises(ValueError):
+                artifacts.check_update_client(manifest, target, invalid)
+        with self.assertRaises(ValueError):
+            artifacts.check_update_client(manifest, self.release, resources)
 
     def test_wrong_signature_debug_and_native_update_configuration(self):
         signer = "Signer #1 certificate SHA-256 digest: " + self.release["signer"]

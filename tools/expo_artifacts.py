@@ -7,6 +7,8 @@ import subprocess
 from urllib.parse import urlsplit
 from zipfile import ZipFile
 
+from expo_android import check_update_client
+
 
 def require(condition, message):
     if not condition:
@@ -68,20 +70,6 @@ def tool_output(*args):
     return subprocess.run(args, text=True, capture_output=True, check=True).stdout
 
 
-def check_update_client(manifest, target):
-    # Do not certify OTA-enabled binaries from a JavaScript configuration alone.
-    require(target["updates"] is None, "Falta acreditar la configuración nativa de actualizaciones")
-    for element in re.split(r"^\s*E: ", manifest, flags=re.M):
-        if "expo.modules.updates." not in element:
-            continue
-        require("EXPO_UPDATE_URL" not in element and "EXPO_RUNTIME_VERSION" not in element
-                and "UPDATES_CONFIGURATION_REQUEST_HEADERS_KEY" not in element,
-                "Destino de actualización inesperado")
-        if "expo.modules.updates.ENABLED" in element:
-            require(re.search(r"android:value[^\n]*=\(type 0x12\)0x0+\s*$", element, re.M),
-                    "No se pudo confirmar la desactivación de actualizaciones")
-
-
 def check_android(apk, target, tools):
     signatures = tool_output(tools / "apksigner", "verify", "--print-certs", apk)
     signers = re.findall(r"^Signer #\d+ certificate SHA-256 digest: ([a-f0-9]+)$", signatures, re.M)
@@ -91,7 +79,8 @@ def check_android(apk, target, tools):
             and "application-debuggable" not in badging, "APK de desarrollo o paquete incorrecto")
     manifest = tool_output(tools / "aapt", "dump", "xmltree", apk, "AndroidManifest.xml")
     require("E: instrumentation " not in manifest, "Instrumentación en el APK")
-    check_update_client(manifest, target)
+    resources = tool_output(tools / "aapt", "dump", "--values", "resources", apk) if target["updates"] else ""
+    check_update_client(manifest, target, resources)
 
 
 def inspect_apk(apk, target, tools, forbidden):

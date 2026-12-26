@@ -62,7 +62,7 @@ app.wait(("accessibility id", "Done"))
 app.serve(capture_app, apply_gesture)
 ```
 
-Elige `id` para un identificador expuesto por la app o `accessibility id` para una etiqueta accesible. Mantén los selectores y resultados esperados en el escenario. `serve` reutiliza el [canal visual del Job](../local-bridge/README.md#depuración-visual-por-pasos). Al perder foco o desconectar, descarta la sesión. Recupera la app y confirma el estado en una sesión nueva antes de decidir otra acción. Evita repetir operaciones inciertas.
+Elige `id` para un identificador expuesto por la app o `accessibility id` para una etiqueta accesible. Mantén los selectores y resultados esperados en el escenario. `serve` reutiliza el [canal visual del Job](../local-bridge/README.md#depuración-visual-por-pasos). Si la búsqueda de elementos o la consulta de visibilidad pierde la conexión, `EXPO_OBSERVATION_LOST` invalida la sesión. Una búsqueda sin coincidencias permite seguir esperando. Al perder foco o desconectar, descarta la sesión. Recupera la app y confirma el estado en una sesión nueva antes de decidir otra acción. Evita repetir operaciones inciertas.
 
 ## Verificar la entrega
 
@@ -75,9 +75,11 @@ python3 -IB "$CLI" verify "$JOB/release/app.apk" --stage release --revision "$SH
 
 Se comprueban el certificado con `apksigner`, el paquete y el manifiesto compilado con `aapt`, el inventario y los marcadores conocidos en nombres, DEX, bibliotecas, recursos y JS o Hermes. Se exige el digest del APK y del bundle. La inspección de bytes no demuestra por sí sola la ausencia de funciones de prueba arbitrarias. Revisa también la composición nativa y prueba en el destino que los controles internos no sean accesibles. Este flujo no autoriza distribución.
 
-## Actualizaciones fuera de línea
+## Actualizaciones remotas
 
-Para una prueba local sustituye `updates` por un objeto con `url` HTTPS, `channel` y `runtimeVersion`. Usa canales y versiones de ejecución diferentes. Un APK con actualizaciones habilitadas queda bloqueado hasta poder contrastar el cliente nativo. El ensayo siguiente solo verifica un inventario de contenido y destino, sin conectar EAS ni publicar.
+Para una prueba local sustituye `updates` por un objeto con `url` HTTPS, `channel` y `runtimeVersion`. Usa canales y versiones de ejecución diferentes. Instala `expo-updates` en la app y configura `updates.requestHeaders["expo-channel-name"]` con el canal esperado. Si hay un perfil EAS, su canal también debe coincidir. El proceso local no inyecta las cabeceras de EAS Build. Deja que el cliente establezca `expo-platform` y `expo-runtime-version`.
+
+El verificador contrasta la configuración resuelta y los metadatos de la aplicación en el APK firmado. Para las referencias a cadenas exige un valor predeterminado y coherencia entre configuraciones. Si faltan datos o hay discrepancias, revisa el manifiesto combinado y los recursos del perfil antes de regenerar el APK. Conserva `updates: null` en la política de proyectos sin cliente ni destino remoto.
 
 Junto al bundle y sus recursos prepara `update.json`. El campo `destination` debe coincidir con el objeto `updates` autorizado. Incluye cada archivo excepto el descriptor en `files`, con ruta relativa y SHA-256.
 
@@ -95,7 +97,7 @@ python3 -IB "$CLI" verify-update "$UPDATE" --stage release --revision "$SHA" \
   --policy "$POLICY" --evidence "$TRUSTED_UPDATE_RECEIPT"
 ```
 
-El primer comando emite un recibo candidato. Para el segundo usa la copia aprobada por el proceso independiente de procedencia. El inventario local no acredita el enrutamiento del servidor ni la aceptación de una actualización por el cliente instalado.
+El primer comando emite un recibo candidato. Para el segundo usa la copia aprobada por el proceso independiente de procedencia. Para comprobar la entrega usa un servidor HTTPS descartable. Ofrece primero solo la actualización de QA. Confirma que producción conserva su bundle integrado sin descargar el de QA. Luego habilita el destino de producción y comprueba en cada cliente el canal solicitado, el runtime y la versión activada. Retira los destinos de prueba al terminar. No publiques en canales reales.
 
 ## Fallos y retirada
 
