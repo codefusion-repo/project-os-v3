@@ -10,14 +10,15 @@ external set _command(JSFunction? callback);
 @JS('document.hasFocus')
 external bool _hasFocus();
 
+bool _mounted(FlameGame game) =>
+    game.isMounted && game.widgetBuildContext?.mounted == true;
+
 FlameGame? _mountedGame() {
   final games = <FlameGame>[];
   void visit(Element element) {
     if (element is StatefulElement && element.state is GameWidgetState) {
       final game = (element.state as GameWidgetState).currentGame;
-      if (game is FlameGame &&
-          game.isMounted &&
-          game.widgetBuildContext?.mounted == true) {
+      if (game is FlameGame && _mounted(game)) {
         games.add(game);
       }
     }
@@ -106,7 +107,8 @@ class _Session with WidgetsBindingObserver {
     _command = null;
     WidgetsBinding.instance.removeObserver(this);
     final game = _target;
-    if (game != null && identical(game, _mountedGame())) _resume(game);
+    // Discovery can become ambiguous while we still own the first game's pause.
+    if (game != null && _mounted(game)) _resume(game);
   }
 
   @override

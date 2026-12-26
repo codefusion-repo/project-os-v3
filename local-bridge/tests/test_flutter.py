@@ -1,10 +1,37 @@
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 from project_os_bridge.flutter import FlameClock, serve_flutter
+from project_os_bridge.visual import _apply
 
 
 class FlutterTests(unittest.TestCase):
+    def test_combined_gesture_requires_a_valid_step_before_touch(self):
+        events = []
+
+        def send(action, ticks):
+            events.append(action)
+            return "paused:1" if action == "step" else "paused:0"
+
+        clock = FlameClock(send)
+        request = {"gesture": {"start": {"x": 500, "y": 500}},
+                   "deadline_ns": time.monotonic_ns() + 1_000_000_000,
+                   "playback": {"action": "step", "ticks": 1}}
+
+        def attempt():
+            return _apply(request, lambda _: events.append("tap"), lambda: True, clock)
+
+        self.assertFalse(attempt())
+        self.assertEqual(events, [])
+        self.assertTrue(clock.control({"action": "pause", "ticks": 1}, lambda: True))
+        request["playback"]["ticks"] = 61
+        self.assertFalse(attempt())
+        self.assertEqual(events, ["pause"])
+        request["playback"]["ticks"] = 1
+        self.assertTrue(attempt())
+        self.assertEqual(events, ["pause", "tap", "step"])
+
     @patch("project_os_bridge.flutter.serve_visual")
     def test_plain_app_does_not_install_a_clock(self, visual):
         capture, tap, active = Mock(), Mock(), Mock()

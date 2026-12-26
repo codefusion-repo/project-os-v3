@@ -17,18 +17,20 @@ class FlameClock:
     def sync(self, active):
         return active() and self.command("status", 1) == f"{self.mode}:{self.tick}"
 
-    def control(self, command, active):
+    def can_control(self, command):
         action, ticks = command["action"], command["ticks"]
-        if type(ticks) is not int or not 1 <= ticks <= 60 or not active():
+        if type(ticks) is not int:
             return False
         if action == "step":
-            if self.mode != "paused":
-                return False
-            target, tick = "paused", self.tick + ticks
-        elif action in ("pause", "resume") and ticks == 1:
-            target, tick = ("paused" if action == "pause" else "normal"), self.tick
-        else:
+            return self.mode == "paused" and 1 <= ticks <= 60
+        return action in ("pause", "resume") and ticks == 1
+
+    def control(self, command, active):
+        if not self.can_control(command) or not active():
             return False
+        action, ticks = command["action"], command["ticks"]
+        target = "normal" if action == "resume" else "paused"
+        tick = self.tick + ticks if action == "step" else self.tick
         if self.command(action, ticks) != f"{target}:{tick}":
             return False
         self.mode, self.tick = target, tick
