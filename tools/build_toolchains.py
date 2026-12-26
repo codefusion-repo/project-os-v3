@@ -22,13 +22,14 @@ TOOLS = {
     "flutter": ("Flutter / Dart", ("flutter", "dart"), "Canal estable, Dart incluido"),
     "jdk": ("Java JDK", ("java", "javac"), "Temurin 17 LTS; respeta el JDK requerido por el proyecto"),
     "android": ("Android SDK", ("sdkmanager", "adb"), "Plataformas, build-tools y licencias nativas"),
+    "unity": ("Unity CLI", ("unity",), "Opcional · Linux/WSL. Editor, licencia y módulos se verifican por proyecto."),
     "gradle": ("Gradle", ("gradle",), "Opcional; prioriza el wrapper ./gradlew del proyecto"),
 }
 MARKER = ".project-os-toolchain.json"
 HOSTS = {"developer.android.com", "docs.cloud.google.com", "registry.npmjs.org", "awscli.amazonaws.com",
          "pypi.org", "files.pythonhosted.org", "nodejs.org", "storage.googleapis.com", "api.adoptium.net", "github.com",
          "release-assets.githubusercontent.com", "objects.githubusercontent.com",
-         "services.gradle.org", "downloads.gradle.org", "dl.google.com", "api.github.com"}
+         "services.gradle.org", "downloads.gradle.org", "public-cdn.cloud.unity3d.com", "dl.google.com", "api.github.com"}
 VERSION = re.compile(r"[A-Za-z0-9.+-]{1,64}\Z")
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 
@@ -189,6 +190,15 @@ def release(tool, machine=None, *, android_repo=None):
                 or unquote(url[len(prefix):]) != "jdk-" + version + "/" + filename):
             raise ValueError("Release Temurin inesperada")
         folder = None
+    elif tool == "unity":
+        base = "https://public-cdn.cloud.unity3d.com/hub/prod/cli/"
+        manifest = json.loads(metadata(base + "latest.json"))
+        version = manifest["version"]
+        item = manifest["binaries"]["linux-" + arch]
+        filename = "unity-linux-" + arch
+        if item["filename"] != filename or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            raise ValueError("Release Unity CLI no reconocida")
+        url, digest, folder = base + version + "/" + filename, item["sha256"], "unity"
     elif tool == "gradle":
         base = "https://services.gradle.org/"
         item = json.loads(metadata(base + "versions/current"))
@@ -467,7 +477,13 @@ def staged_source(installer_environment, ui, tool, stage, version, url, digest, 
     download(url, digest, archive)
     ui.progress("SHA-256 correcto. Extrayendo SDK…")
     target = stage / "content"
-    extract(archive, target, url.endswith(".zip"))
+    if tool == "unity":
+        binary = target / folder / "bin" / "unity"
+        binary.parent.mkdir(parents=True, mode=0o700)
+        archive.rename(binary)
+        binary.chmod(0o700)
+    else:
+        extract(archive, target, url.endswith(".zip"))
     children = list(target.iterdir())
     source = target / folder if folder else children[0] if len(children) == 1 else None
     if source is None or source.is_symlink() or not source.is_dir():
@@ -644,6 +660,9 @@ def _manage(provider, tool, action, ui, *, quiescent):
                     "Versión: " + version, "Fuente: " + url, "SHA-256: " + digest, "Destino: " + str(dst),
                     "Se verifica la release antes de sustituir el SDK; el anterior se conserva si falla la preparación.",
                     "Cierra compilaciones locales antes de instalar. Una nueva instalación no requiere detener el Bridge."]
+                if tool == "unity":
+                    details.extend(["Host Linux " + platform.machine() + " · solo CLI. No instala ni activa el Editor.",
+                                    "Sin CLI verificada, licencia y módulos quedan pendientes de diagnóstico por proyecto."])
                 if tool == "android":
                     details.extend(["Lee el acuerdo Android SDK en https://developer.android.com/studio#terms-and-conditions.",
                                     "Continuar confirma que aceptas ese acuerdo para descargar las herramientas.",

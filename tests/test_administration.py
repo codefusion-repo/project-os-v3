@@ -2605,6 +2605,19 @@ class ProjectCanonicalEdit(unittest.TestCase):
 
 
 class ToolchainNavigation(unittest.TestCase):
+    def test_unity_project_check_does_not_install_or_open_editor(self):
+        ui = Mock()
+        ui.menu.side_effect = ["project", "back"]
+        ui.entry.return_value = "/tmp/Unity Project"
+        module = setup.build_toolchains()
+        with (patch.object(module, "receipt", return_value=None),
+              patch.object(module, "manage") as manage,
+              patch.object(tui.subprocess, "run", return_value=Mock(stdout="Licencia pendiente")) as probe):
+            tui.Administration(selector, setup, ui=ui).toolchain(module, "unity")
+        self.assertIn("project", dict(ui.menu.call_args.args[1]))
+        self.assertEqual(probe.call_args.args[0][-2:], ["check", "/tmp/Unity Project"])
+        manage.assert_not_called()
+
     def test_toolchains_preserve_external_installation_actions(self):
         ui = Mock()
         admin = tui.Administration(selector, setup, ui=ui)

@@ -553,12 +553,22 @@ class Administration:
             options = [("configure", "Configurar — Instalar o reutilizar herramientas"),
                        ("verify", "Verificar — Consultar versiones y componentes"),
                        ("versions", "Consultar versión oficial — Sin instalar")]
+            if key == "unity":
+                options.append(("project", "Verificar proyecto — Editor, licencia y módulos"))
             if receipt:
                 options.extend([("update", "Actualizar — Consultar release oficial y preparar reemplazo"),
                                 ("remove", "Desinstalar — Retirar únicamente el SDK administrado")])
             action = self.ui.menu(name, options + [("back", "Volver")], descriptions=info)
             if action in (None, "back"):
                 return
+            if action == "project" and key == "unity":
+                project = self.ui.entry("Ruta del proyecto Unity", paths=True)
+                if project:
+                    probe = Path(__file__).with_name("unity_qa.py")
+                    result = subprocess.run([sys.executable, "-IB", str(probe), "check", project],
+                                            capture_output=True, text=True)
+                    self.ui.show(name, result.stdout.splitlines() or ["Diagnóstico no disponible"])
+                continue
             if action == "versions":
                 try:
                     version = module.release(key)[0]

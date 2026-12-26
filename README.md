@@ -58,7 +58,7 @@ En **Integraciones**, elige solo lo que necesites. Las acciones varían según l
 | Archivos y comunicación | Google Drive, Resend |
 | Móvil | ADB |
 
-En **Herramientas de compilación**, prepara las versiones de Node, Flutter, Java, Android y Gradle que requiera tu proyecto.
+En **Herramientas de compilación**, prepara las versiones de Node, Flutter, Java, Android, Gradle y [Unity CLI](docs/UNITY.md) que requiera tu proyecto.
 
 En **Android SDK → Configurar**, Luchtar consulta el catálogo de Google y propone por separado la última API estable y la última versión estable de Build-tools. Pulsa Intro en cada campo para aceptar la propuesta o edita la versión. Si falta una propuesta, completa el campo manualmente o pulsa Esc para cancelar. Revisa los paquetes antes de confirmar y acepta las licencias en `sdkmanager`. Puedes volver a **Configurar** para añadir otras versiones.
 
