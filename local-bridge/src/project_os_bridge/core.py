@@ -181,6 +181,7 @@ class Jobs:
         self.logs = root / "logs"
         self.read_only = read_only
         self.notify = lambda: None
+        self.visual_channels = {}
         if not read_only:
             if verify_on_create or (create and not os.path.lexists(self.db)):
                 mode = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
@@ -237,7 +238,7 @@ class Jobs:
         return result
 
     def submit(self, actor, command, cwd, request_key, stdin=None, label=None, *, create_cwd=False,
-               authorize=lambda: None):
+               visual=None, authorize=lambda: None):
         payload = terminal_input(command, cwd, stdin)
         if type(create_cwd) is not bool:
             raise ValueError("INVALID_CREATE_CWD")
@@ -247,6 +248,8 @@ class Jobs:
             raise ValueError("INVALID_REQUEST_KEY")
         if label is not None and (not label.strip() or len(label) > 80 or not label.isprintable()):
             raise ValueError("INVALID_LABEL")
+        if visual is not None:
+            payload["visual"] = visual
         fingerprint = digest([payload, label])
         with self.transaction() as conn:
             authorize()
