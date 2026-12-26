@@ -1,7 +1,7 @@
 # Windows PowerShell 5.1 or PowerShell 7. No Git or Linux interop required.
 [CmdletBinding()]
 param([Parameter(Position=0)][string]$Distribution, [switch]$Reparar,
-      [ValidateSet('Registrar','Vigilar','Estado','Revocar')][string]$AndroidUsb, [string]$BusId)
+      [ValidateSet('Registrar','Vigilar','Estado','Actualizar','Revocar')][string]$AndroidUsb, [string]$BusId)
 $script:Repo = 'https://api.github.com/repos/codefusion-repo/project-os-v3'
 $ErrorActionPreference = 'Stop'
 
@@ -575,10 +575,33 @@ function Get-UsbIdentity($Device) {
     return Get-Sha256 ([Text.Encoding]::ASCII.GetBytes($value))
 }
 
+function Invoke-Usbipd([string]$Arguments) {
+    # Windows PowerShell 5.1 can turn redirected informational stderr into
+    # NativeCommandError under Stop. Drain it separately and check the exit code.
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $script:Usbipd
+    $info.Arguments = $Arguments
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+    try { $process = [Diagnostics.Process]::Start($info) }
+    catch { throw 'No se pudo iniciar usbipd.' }
+    try {
+        $drain = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $output = $process.StandardOutput.ReadToEnd()
+        $process.WaitForExit()
+        $drain.GetAwaiter().GetResult() | Out-Null
+        if ($process.ExitCode -ne 0) { throw "usbipd exit=$($process.ExitCode)" }
+        return $output
+    } finally { $process.Dispose() }
+}
+
 function Get-UsbInventory {
-    $json = & $script:Usbipd state 2>$null
-    if ($LASTEXITCODE) { throw 'usbipd state no disponible.' }
-    $state = ($json -join [Environment]::NewLine) | ConvertFrom-Json
+    $json = Invoke-Usbipd 'state'
+    try { $state = ConvertFrom-Json -InputObject $json -ErrorAction Stop }
+    catch { throw 'Inventario USB incompatible.' }
     if ($null -eq $state.Devices) { throw 'Inventario USB incompatible.' }
     return $state.Devices
 }
@@ -618,25 +641,122 @@ function Connect-TrustedUsb($Name, $Fingerprint, $Device) {
     if (!$current -or $current.BusId -ne $Device.BusId -or
         $current.PersistedGuid -ne $Device.PersistedGuid) { throw 'Cambio el destino USB.' }
     if (!$current.ClientIPAddress) {
-        $null = & $script:Usbipd attach --wsl $Name --busid $current.BusId 2>$null
-        if ($LASTEXITCODE) { throw 'No se confirmo la conexion USB/IP.' }
+        $null = Invoke-Usbipd "attach --wsl $Name --busid $($current.BusId)"
     }
 }
 
-function Sync-TrustedUsb($Name) {
+function Sync-TrustedUsb($Name, $Progress = @{}) {
+    $Progress.Stage = 'WSL'
     $running = (Get-WslText @('--list','--running','--quiet')) -split '\r?\n'
     if ($Name -notin $running) { return }
+    $Progress.Stage = 'RESERVA'
     $fingerprint = Invoke-UsbEntry $Name 'usb-state'
     if ($fingerprint -eq 'idle') { return }
+    $Progress.Stage = 'INVENTARIO'
     $device = Find-TrustedUsb @(Get-UsbInventory) $fingerprint
     if (!$device) { return }
+    $Progress.Stage = 'RESERVA'
     if ((Invoke-UsbEntry $Name 'usb-state') -cne $fingerprint) { return }
+    $Progress.Stage = 'CONEXION'
     Connect-TrustedUsb $Name $fingerprint $device
+    $Progress.Stage = 'PERMISOS'
     $null = Invoke-UsbEntry $Name 'usb-grant'
+}
+
+# One volatile value per user and distribution. No native output or USB identity.
+function Set-UsbFailure($Name, $Failure) {
+    try {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Luchtar\AndroidUsb',
+            [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::Volatile)
+        try {
+            if ($Failure) { $key.SetValue($Name, $Failure) }
+            else { $key.DeleteValue($Name, $false) }
+        } finally { $key.Dispose() }
+    } catch { Write-Verbose 'Diagnostico USB no disponible.' }
+}
+
+function Invoke-UsbMonitor($Name, $TaskName) {
+    $delay = 3
+    $progress = @{}
+    $previous = $null
+    while (Get-ScheduledTask -TaskPath '\' -TaskName $TaskName -ErrorAction SilentlyContinue) {
+        $failure = ''
+        try {
+            Sync-TrustedUsb $Name $progress
+            $delay = 3
+        } catch {
+            $delay = [Math]::Min(30, 2 * $delay)
+            $failure = $progress.Stage
+            if ($_.Exception.Message -cmatch '\Ausbipd exit=-?[0-9]{1,10}\z') {
+                $failure += " $($_.Exception.Message)"
+            }
+            $failure += " reintento=$($delay)s"
+        }
+        if ($failure -cne $previous) {
+            Set-UsbFailure $Name $failure
+            $previous = $failure
+        }
+        Start-Sleep -Seconds $delay
+    }
+}
+
+function Get-UsbFailure($Name) {
+    try { return [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Luchtar\AndroidUsb', $Name, '') }
+    catch { return '' }
+}
+
+function Show-UsbStatus($Name, $Task, $Legacy) {
+    if ($Task) { Write-Host "Supervisor: $($Task.State)" }
+    else { Write-Host 'Supervisor: ausente' }
+    if ($Legacy) { Write-Host 'Accion anterior. Usa -AndroidUsb Actualizar sin sesion USB.' }
+    $failure = Get-UsbFailure $Name
+    if ($failure -is [string] -and $failure -cmatch '\A(WSL|RESERVA|INVENTARIO|CONEXION|PERMISOS)( usbipd exit=-?[0-9]{1,10})? reintento=(6|12|24|30)s\z') {
+        Write-Host "Ultimo fallo del supervisor: $failure"
+    }
+    $status = Invoke-UsbEntry $Name 'usb-state'
+    if ($status -eq 'idle') { Write-Host 'USB registrado, sin sesion.'; return }
+    $device = Find-TrustedUsb @(Get-UsbInventory) $status
+    if (!$device) { Write-Host 'Sin dispositivo unico, compartido y de confianza.' }
+    elseif (!$device.ClientIPAddress) { Write-Host 'Compartido. Pendiente de conexion USB/IP.' }
+    else { Write-Host 'USB/IP conectado a un cliente. Verifica permisos WSL y transporte ADB.' }
 }
 
 function Get-UsbMonitorArguments($Name, $Target) {
     return '-NoProfile -NonInteractive -WindowStyle Hidden -File "' + $Target + '" -AndroidUsb Vigilar -Distribution "' + $Name + '"'
+}
+
+function Get-UsbAction($Name, $Target, [switch]$Legacy) {
+    $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $arguments = Get-UsbMonitorArguments $Name $Target
+    if ($Legacy) { return @{Execute=$shell; Argument=$arguments} }
+    # A console created before PowerShell handles WindowStyle can leave a
+    # Windows Terminal tab open for the entire lifetime of the monitor.
+    return @{Execute=(Join-Path $env:SystemRoot 'System32\conhost.exe')
+             Argument=('--headless "' + $shell + '" ' + $arguments)}
+}
+
+function Test-LegacyUsbTask($Task, $Name, $Target) {
+    if (@($Task.Actions).Count -eq 1) {
+        foreach ($legacy in $false,$true) {
+            $expected = Get-UsbAction $Name $Target -Legacy:$legacy
+            if ($Task.Actions[0].Execute -eq $expected.Execute -and
+                $Task.Actions[0].Arguments -ceq $expected.Argument) { return $legacy }
+        }
+    }
+    throw 'Tarea USB ajena. Se conserva.'
+}
+
+function Update-UsbMonitor($Name, $Task, $Target) {
+    if (!$Task) { throw 'Falta el supervisor USB.' }
+    if ($Task.Principal.RunLevel -ne 'Limited' -or $Task.Principal.LogonType -ne 'Interactive') {
+        throw 'Tarea USB ajena. Se conserva.'
+    }
+    if (!(Test-LegacyUsbTask $Task $Name $Target)) { return }
+    if ((Invoke-UsbEntry $Name 'usb-state') -cne 'idle') { throw 'Espera el fin de la sesion USB.' }
+    $params = Get-UsbAction $Name $Target
+    $action = New-ScheduledTaskAction @params
+    $null = Set-ScheduledTask -TaskPath '\' -TaskName $Task.TaskName -Action $action
+    Write-Host 'Accion actualizada para el proximo inicio de sesion. No se detuvo el supervisor actual.'
 }
 
 function Register-UsbMonitor($TaskName, $Name, $Target) {
@@ -644,15 +764,14 @@ function Register-UsbMonitor($TaskName, $Name, $Target) {
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $arguments = Get-UsbMonitorArguments $Name $Target
-    $action = New-ScheduledTaskAction -Execute $shell -Argument $arguments
-    $null = Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings
+    $params = Get-UsbAction $Name $Target
+    $action = New-ScheduledTaskAction @params
+    $null = Register-ScheduledTask -TaskPath '\' -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings
 }
 
 function Revoke-TrustedUsb($Name, $TaskName) {
     $null = Invoke-UsbEntry $Name 'usb-revoke'
-    if ($TaskName) { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false }
+    if ($TaskName) { Unregister-ScheduledTask -TaskPath '\' -TaskName $TaskName -Confirm:$false }
 }
 
 function Invoke-AndroidUsb($Name, $Mode, $Bus, $Target) {
@@ -661,35 +780,23 @@ function Invoke-AndroidUsb($Name, $Mode, $Bus, $Target) {
     $script:Usbipd = Join-Path $env:ProgramFiles 'usbipd-win\usbipd.exe'
     $task = 'Luchtar-Android-' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value + '-' + $Name
     if ($Mode -eq 'Vigilar') {
-        $delay = 3
-        while (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) {
-            try {
-                Sync-TrustedUsb $Name
-                $delay = 3
-            } catch {
-                $delay = [Math]::Min(30, 2 * $delay)
-            }
-            Start-Sleep -Seconds $delay
-        }
+        Invoke-UsbMonitor $Name $task
         return
     }
     Assert-Wsl2 $Name
-    $existing = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
-    if ($existing) {
-        $expected = Get-UsbMonitorArguments $Name $Target
-        if (@($existing.Actions).Count -ne 1 -or $existing.Actions[0].Arguments -cne $expected) {
-            throw 'Tarea USB ajena. Se conserva.'
-        }
+    $existing = Get-ScheduledTask -TaskPath '\' -TaskName $task -ErrorAction SilentlyContinue
+    if ($Mode -eq 'Actualizar') {
+        Update-UsbMonitor $Name $existing $Target
+        return
     }
+    $legacy = $existing -and (Test-LegacyUsbTask $existing $Name $Target)
     if ($Mode -eq 'Estado') {
-        $status = Invoke-UsbEntry $Name 'usb-state'
-        if ($status -eq 'idle') { Write-Host 'USB registrado, sin sesion.' }
-        elseif ($status -cmatch '^[a-f0-9]{64}$') { Write-Host 'Sesion USB solicitada. Verifica el transporte ADB.' }
-        Write-Host "Supervisor: $($existing.State)"
+        Show-UsbStatus $Name $existing $legacy
         return
     }
     if ($Mode -eq 'Revocar') {
         Revoke-TrustedUsb $Name $existing.TaskName
+        Set-UsbFailure $Name ''
         return
     }
     if ($existing) { throw 'Ya existe un supervisor. Revisa Estado antes de cambiar de dispositivo.' }
@@ -707,7 +814,7 @@ function Invoke-AndroidUsb($Name, $Mode, $Bus, $Target) {
     try {
         Register-UsbMonitor $task $Name $Target
         $created = $true
-        Start-ScheduledTask -TaskName $task
+        Start-ScheduledTask -TaskPath '\' -TaskName $task
     } catch {
         Revoke-TrustedUsb $Name $(if ($created) { $task })
         throw 'No se pudo iniciar el supervisor USB.'
