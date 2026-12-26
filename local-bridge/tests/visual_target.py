@@ -1,6 +1,7 @@
 """Synthetic target for visual_exchange. No Android or game assets."""
 import secrets
 import struct
+import sys
 import time
 import zlib
 
@@ -29,10 +30,18 @@ class Target:
                              and (end["x"] - start["x"]) * self.delta > 0)
         self.start_round()
 
-    def capture(self):
+    def advance(self):
+        self.x += self.delta
+        if self.x < 22 or self.x > 138:
+            self.delta = -self.delta
+
+    def sample(self):
         if self.remaining:
-            self.x += self.delta
+            self.advance()
             self.remaining -= 1
+        return self.capture()
+
+    def capture(self):
         pixels = [bytearray(b"\x10\x20\x38" * 160) for _ in range(120)]
         for y in (39, 79):
             pixels[y] = b"\x48\x64\x82" * 160
@@ -51,4 +60,9 @@ class Target:
 if __name__ == "__main__":
     target = Target()
     deadline = time.monotonic() + 120
-    serve_visual(target.capture, target.swipe, lambda: time.monotonic() < deadline)
+    clock = None
+    if "--game" in sys.argv:
+        from project_os_bridge.game_clock import GameClock
+        clock = GameClock(target.advance, hz=30, paused=True)
+    serve_visual(target.capture if clock else target.sample, target.swipe,
+                 lambda: time.monotonic() < deadline, clock=clock)
