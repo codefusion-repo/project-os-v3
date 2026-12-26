@@ -25,6 +25,57 @@ El [servidor](src/project_os_bridge/authenticated.py) anuncia 16 operaciones con
 | `maintenance_status(request_key)` | Lectura | Estado y diagnóstico durable de mantenimiento. Conserva la clave para observarlo tras reinicio. |
 | `github_context(repository,numbers)` | Lectura remota | `owner/repo`, 1–5 números, hasta cinco páginas de comentarios por issue y límite de respuesta. Procedencia y `incomplete_numbers` explícitos. Conserva categorías nativas de auth, 403, 404 y cuota. Los archivos técnicos se leen vía Connector o terminal. |
 
+## Sesiones de QA por Job
+
+Desde la raíz del kit, `python3 -IB tools/qa.py "$PROYECTO"` devuelve la raíz relativa, el adaptador, el perfil y la entrada. Recorre las aplicaciones anidadas sin seguir enlaces de directorio. Si hay varias, indica la carpeta exacta. Detectar el proyecto no ejecuta su JavaScript, compila, instala ni concede acceso.
+
+| Proyecto | Selección |
+|---|---|
+| [Unity](../docs/UNITY.md) | Estructura del proyecto y versión exacta del Editor. |
+| [Flutter y Flame](../docs/FLUTTER.md) | El SDK lee el manifiesto y el lock. Usa `--entry main_qa.dart` si hay varias entradas. La dependencia directa resuelta distingue Flame. |
+| [Expo](../docs/EXPO.md) | App npm con lock y perfil `qa`. Para nombres personalizados usa `--policy "$POLITICA"`. La configuración dinámica y el APK se comprueban en el flujo de compilación. |
+
+### Vincular una aplicación
+
+Ejecuta el escenario dentro de un Job terminal autorizado, con `tools` y `local-bridge/src` de la misma revisión en la ruta de importación. El proveedor de la aplicación entrega [destinos inmutables](src/project_os_bridge/qa.py) con el identificador de `current_job()`, sesión, dispositivo, raíz, app, plataforma, perfil, revisión, digest y capacidades externas permitidas. El identificador se deriva del directorio de evidencia del worker. Es una referencia de correlación. La autoridad sigue en el proveedor y el Bridge.
+
+`bind` exige un destino inequívoco. Puedes acotar por `device` y `app`. El proveedor debe volver a consultar el destino antes de cada operación. `current()` devuelve la misma identidad completa únicamente mientras el encargo y el Job sigan vigentes, con foco, superficie desbloqueada y permiso válido. Devuelve `None` al cancelar, revocar, expirar o perder observación. Una pérdida observada invalida el vínculo definitivamente. Cada callback también debe proteger su propia operación, acotar los tiempos de espera y respetar la cancelación.
+
+Usa `verified` solo con la salida ya contrastada por el verificador del adaptador contra los bytes instalados. Un recibo cruzado bloquea la vinculación. Sin recibo, `session.limit` indica `QA_EXTERNAL_ONLY` o `QA_INCOMPATIBLE_PROFILE`. Solo quedan las capacidades ofrecidas en `session.target.external` entre `inspect`, `capture`, `tap`, `drag` y `text`. No se incorpora instrumentación a una aplicación instalada.
+
+### Acciones locales sincronizadas
+
+El escenario aporta las condiciones y las entradas. Este fragmento presupone un proveedor autorizado y métodos de la app que leen su estado y pulsan en la misma vista.
+
+```python
+import time
+from qa import discover
+from project_os_bridge.qa import bind
+from project_os_bridge.qa_actions import Observation, Rule
+
+project = discover(project_dir)
+session = bind(project, provider.targets(), current=provider.current)
+
+def observe():
+    started = time.monotonic_ns()
+    return Observation(started, provider.read_screen())
+
+save = Rule("tap", lambda screen: screen.can_save, lambda screen: screen.saved,
+            timeout_ms=3000, max_age_ms=200)
+try:
+    timings = session.run("guardar-1", save, observe, provider.tap_save)
+finally:
+    session.close()
+```
+
+La clave se consume una vez por sesión. El proveedor inicia una lectura nueva por cada solicitud y devuelve su marca de inicio. El plazo incluye espera y comprobación del efecto. La antigüedad máxima también limita la decisión. Los callbacks son síncronos y deben tener sus propios límites. La sesión no puede interrumpir una llamada bloqueada. Si el envío queda incierto, conserva el vínculo solo para `session.reconcile(observe, resolved)` con una comprobación explícita del estado. Si se perdió el vínculo, recupera el destino y comprueba el estado con una sesión nueva antes de decidir otra acción. No repitas la entrada incierta.
+
+Los tiempos en nanosegundos separan captura, decisión local, envío y primera observación del efecto. Mide aparte la recepción del agente. Para usar el canal de abajo llama a `session.serve(capture, gesture)` con capturas exclusivas de la aplicación. Un Player verificado puede aportar `mailbox` para Unity o `flame` para los pasos del motor. El reloj requiere la vinculación efectiva del adaptador. Al terminar el canal se cierra la sesión.
+
+### Ejemplo descartable
+
+Desde la raíz del checkout, envía un Job con `visual_ttl_ms=30000` y el comando `env PYTHONPATH=local-bridge/src python3 -B -u local-bridge/tests/qa_target.py`. El ejemplo usa metadatos sintéticos de Unity y dos escenarios locales, sin ejecutar un Player. Solicita tres cuadros con `visual_exchange`, desliza en la fila y dirección del objetivo y observa la franja verde o roja. El productor termina tras la respuesta o a los 120 segundos. El canal entrega muestras bajo demanda. No acredita vídeo continuo ni aislamiento del acceso directo a ADB. Para retirar el ejemplo cancela solo ese Job y confirma la limpieza. Los productores anteriores pueden seguir usando `serve_visual`.
+
 ## Depuración visual por pasos
 
 Un Job terminal con `visual_ttl_ms` entre 100 y 30000 recibe un descriptor privado durante su ejecución. El productor usa [serve_visual](src/project_os_bridge/visual.py) con tres funciones. `capture()` devuelve bytes PNG recientes (hasta 128 KiB), `apply_gesture(gesture)` aplica una única acción autorizada y `active()` devuelve falso al perder foco, bloquear la superficie, revocar el destino o terminar la sesión. Cada callback debe comprobar el destino en el momento de uso. El Bridge no captura el escritorio ni elige un dispositivo. El canal no requiere un nuevo Job por cada acción.

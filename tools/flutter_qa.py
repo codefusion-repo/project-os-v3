@@ -48,7 +48,7 @@ def select_entry(root, entry):
     return entry
 
 
-def inspect_project(root, entry):
+def inspect_project(root, entry, *, report=True):
     require(shutil.which("flutter"), "Flutter no disponible")
     for name in ("pubspec.yaml", "pubspec.lock"):
         path = root / name
@@ -64,7 +64,8 @@ def inspect_project(root, entry):
                             cwd=root, text=True, capture_output=True, timeout=45)
     require(not result.returncode, result.stderr.strip() or "No se pudo leer el proyecto")
     flame = json.loads(result.stdout)["flame"]
-    print(f"Flutter {sdk['flutterVersion']} · Dart {sdk['dartSdkVersion']} · {entry} · Flame {flame or 'ausente'}")
+    if report:
+        print(f"Flutter {sdk['flutterVersion']} · Dart {sdk['dartSdkVersion']} · {entry} · Flame {flame or 'ausente'}")
     return flame
 
 

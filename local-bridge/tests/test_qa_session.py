@@ -1,0 +1,188 @@
+from dataclasses import replace
+from pathlib import Path
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from project_os_bridge.qa import Project, Target, bind
+from project_os_bridge.qa_actions import Observation, Rule
+
+
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict("os.environ", PROJECT_OS_JOB_EVIDENCE="/example/jobs/job"))
+        self.project = Project(Path("/example"), "expo", "preview")
+        self.target = Target("job", "session", "mobile", self.project.root, "org.example.qa",
+                             "android", "preview", "1" * 40, "2" * 64,
+                             frozenset({"inspect", "capture", "text", "tap", "drag"}))
+        self.current = Mock(return_value=self.target)
+        self.receipt = dict(kind="apk", stage="qa", package=self.target.app, platform="android",
+                            profile="preview", revision=self.target.revision, sha256=self.target.sha256)
+        self.session = self.bind()
+        self.rule = Rule("tap", lambda value: value == "ready", lambda value: value == "saved")
+        self.perform = Mock()
+
+    def bind(self, *targets, **options):
+        return bind(self.project, targets or [self.target], current=self.current, **options)
+
+    @staticmethod
+    def observe(value="ready"):
+        return Observation(time.monotonic_ns(), value)
+
+    def test_binding_requires_a_job_even_for_external_access(self):
+        with patch.dict("os.environ", PROJECT_OS_JOB_EVIDENCE=""):
+            with self.assertRaisesRegex(RuntimeError, "JOB_REQUIRED"):
+                self.bind()
+
+    def test_choose_exact_authorized_destination_only(self):
+        other = replace(self.target, device="other")
+        for targets in ([other, self.target], [replace(self.target, job="wrong")],
+                        [replace(self.target, root=Path("/unrelated"))]):
+            with self.assertRaisesRegex(ValueError, "NOT_UNIQUE"):
+                self.bind(*targets)
+        session = self.bind(other, self.target, device="mobile", verified=self.receipt)
+        self.assertEqual(session.adapter, "expo")
+        for change in ({"stage": "release"}, {"package": "org.other"}, {"sha256": "3" * 64}):
+            with self.assertRaisesRegex(ValueError, "MISMATCH"):
+                self.bind(verified=self.receipt | change)
+
+    def test_incompatible_installation_retains_only_external_capabilities(self):
+        target = replace(self.target, profile="release", external=frozenset({"inspect", "capture"}))
+        self.current.return_value = target
+        session = self.bind(target)
+        self.assertEqual(session.limit, "QA_INCOMPATIBLE_PROFILE")
+        self.assertIsNone(session.adapter)
+        with self.assertRaisesRegex(ValueError, "UNAVAILABLE"):
+            session.run("save", self.rule, self.observe, self.perform)
+        with self.assertRaisesRegex(ValueError, "CLOCK_UNAVAILABLE"):
+            session.serve(Mock(), Mock(), flame=Mock())
+        self.perform.assert_not_called()
+
+    def test_verified_clocks_use_the_existing_adapters(self):
+        for adapter, platform in (("unity", "android"), ("flame", "web")):
+            self.project = Project(self.target.root, adapter, "qa", "main.dart" if adapter == "flame" else None)
+            target = replace(self.target, platform=platform, profile="qa")
+            self.current.return_value = target
+            receipt = dict(profile="qa", sha256=target.sha256, revision=target.revision)
+            if adapter == "unity":
+                receipt.update(target="Android")
+                handler, options = "serve_unity", {"mailbox": Mock()}
+            else:
+                receipt.update(platform="web", entry="main.dart", app_id=target.app)
+                handler, options = "serve_flutter", {"flame": Mock()}
+            session = self.bind(target, verified=receipt)
+            with patch("project_os_bridge.qa." + handler) as serve:
+                session.serve(Mock(), Mock(), **options)
+                serve.assert_called_once()
+            self.assertFalse(session.active())
+
+    def test_two_scenarios_only_use_fresh_observations(self):
+        self.assertEqual(self.session.limit, "QA_EXTERNAL_ONLY")
+        for key, action, initial, final in (("form", "text", "empty", "accepted"), ("game", "drag", 3, 5)):
+            state = [initial]
+            rule = Rule(action, lambda value: value == initial, lambda value: value == final)
+            timings = self.session.run(key, rule, lambda: self.observe(state[-1]), lambda value: state.append(final))
+            self.assertEqual(state, [initial, final])
+            self.assertEqual(set(timings), {"capture_ns", "decision_ns", "action_ns", "effect_ns", "elapsed_ns"})
+            self.assertTrue(all(value >= 0 for value in timings.values()))
+            with self.assertRaisesRegex(ValueError, "CONSUMED"):
+                self.session.run(key, rule, self.observe, self.perform)
+        self.perform.assert_not_called()
+
+    def test_timeout_and_stale_decision_never_act(self):
+        with self.assertRaisesRegex(TimeoutError, "EXPIRED"):
+            self.session.run("absent", replace(self.rule, timeout_ms=5), lambda: self.observe("absent"), self.perform)
+        with patch("project_os_bridge.qa_actions.time.monotonic_ns", return_value=10) as now:
+            def decide(value):
+                now.return_value += 250_000_000
+                return True
+
+            with self.assertRaisesRegex(TimeoutError, "STALE"):
+                self.session.run("slow", replace(self.rule, ready=decide), self.observe, self.perform)
+        self.perform.assert_not_called()
+
+    def test_loss_between_decision_and_action_is_terminal(self):
+        for cause in ("locked", "focus", "cancel", "revoked", "device", "session", "job", "sha256"):
+            with self.subTest(cause=cause):
+                session = self.bind()
+                changed = replace(self.target, **{cause: "other"}) if hasattr(self.target, cause) else None
+
+                def invalidate(value):
+                    self.current.return_value = changed
+                    return True
+
+                with self.assertRaisesRegex(RuntimeError, "SESSION_LOST"):
+                    session.run("save", replace(self.rule, ready=invalidate), self.observe, self.perform)
+                self.current.return_value = self.target
+                self.assertFalse(session.active())
+        self.perform.assert_not_called()
+
+    def test_replayed_or_failed_observation_disarms(self):
+        for capture in (lambda: Observation(0, "ready"), Mock(side_effect=ConnectionError)):
+            session = self.bind()
+            with self.assertRaisesRegex(RuntimeError, "OBSERVATION_LOST"):
+                session.run("save", self.rule, capture, self.perform)
+            self.assertFalse(session.active())
+        self.perform.assert_not_called()
+
+    def test_unknown_outcome_blocks_input_until_reconciliation(self):
+        for failure in (None, ConnectionError):
+            session = self.bind()
+            send = Mock(side_effect=failure)
+            with self.assertRaisesRegex(RuntimeError, "UNCONFIRMED"):
+                session.run("save", replace(self.rule, timeout_ms=10), self.observe, send)
+            with self.assertRaisesRegex(RuntimeError, "RECONCILE"):
+                session.run("other", self.rule, self.observe, send)
+            with self.assertRaisesRegex(RuntimeError, "UNCONFIRMED"):
+                session.reconcile(self.observe, self.rule.effect)
+            session.reconcile(lambda: self.observe("saved"), self.rule.effect)
+            with self.assertRaisesRegex(ValueError, "CONSUMED"):
+                session.run("save", self.rule, self.observe, send)
+            send.assert_called_once()
+
+    def test_unique_compatible_profile_but_no_guess_between_devices(self):
+        installed = replace(self.target, profile="release", app="org.example")
+        session = self.bind(installed, self.target)
+        self.assertEqual(session.target, self.target)
+        with self.assertRaisesRegex(ValueError, "NOT_UNIQUE"):
+            self.bind(installed, self.target, replace(self.target, device="second"))
+
+    def test_deadline_includes_capture_and_excludes_late_decisions(self):
+        decide = Mock(return_value=True)
+        with patch("project_os_bridge.qa_actions.time.monotonic_ns", return_value=1) as now:
+            def capture():
+                frame = self.observe()
+                now.return_value += 20_000_000
+                return frame
+
+            rule = replace(self.rule, ready=decide, timeout_ms=10)
+            with self.assertRaisesRegex(TimeoutError, "EXPIRED"):
+                self.session.run("expired", rule, capture, self.perform)
+        decide.assert_not_called()
+        self.perform.assert_not_called()
+
+    def test_reconciliation_cannot_accept_stale_state_or_overlap_an_action(self):
+        def dispatch(value):
+            with self.assertRaisesRegex(RuntimeError, "QA_BUSY"):
+                self.session.run("overlap", self.rule, self.observe, self.perform)
+            busy.append(True)
+            raise ConnectionError
+
+        busy = []
+        with self.assertRaisesRegex(RuntimeError, "UNCONFIRMED"):
+            self.session.run("first", self.rule, self.observe, dispatch)
+        self.assertEqual(busy, [True])
+        with patch("project_os_bridge.qa_actions.time.monotonic_ns", return_value=1) as now:
+            def late(value):
+                now.return_value += 500_000_000
+                return True
+
+            with self.assertRaises(TimeoutError):
+                self.session.reconcile(self.observe, late)
+        with self.assertRaisesRegex(RuntimeError, "RECONCILE"):
+            self.session.run("another", self.rule, self.observe, self.perform)
+        self.session.reconcile(lambda: self.observe("saved"), self.rule.effect)
+        state = ["ready"]
+        self.session.run("next", self.rule, lambda: self.observe(state[-1]), lambda _: state.append("saved"))
+        self.assertEqual(state, ["ready", "saved"])
+        self.perform.assert_not_called()
