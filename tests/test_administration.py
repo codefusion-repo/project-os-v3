@@ -2654,13 +2654,14 @@ class ToolchainNavigation(unittest.TestCase):
         admin = tui.Administration(selector, setup, ui=ui)
         module = setup.build_toolchains()
         ui.menu.return_value = "back"
+        common = ["configure", "verify", "versions", "project"]
         with patch.object(module, "receipt", return_value=None), patch.object(module, "manage") as manage:
             admin.toolchain(module, "node")
-        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["configure", "verify", "versions", "back"])
+        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], common + ["back"])
         manage.assert_not_called()
         with patch.object(module, "receipt", return_value={"version": "v24.23.0"}):
             admin.toolchain(module, "node")
-        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["configure", "verify", "versions", "update", "remove", "back"])
+        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], common + ["update", "remove", "back"])
 
     def test_version_menu_does_not_claim_current_when_effective_sdk_unconfirmed(self):
         ui = Mock()
