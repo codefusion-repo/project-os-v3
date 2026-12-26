@@ -575,7 +575,7 @@ function Get-UsbIdentity($Device) {
     return Get-Sha256 ([Text.Encoding]::ASCII.GetBytes($value))
 }
 
-function Invoke-Usbipd([string]$Arguments) {
+function Invoke-Usbipd([string]$Arguments, [ValidateRange(1,60000)][int]$TimeoutMs = 15000) {
     # Windows PowerShell 5.1 can turn redirected informational stderr into
     # NativeCommandError under Stop. Drain it separately and check the exit code.
     $info = [Diagnostics.ProcessStartInfo]::new()
@@ -589,12 +589,22 @@ function Invoke-Usbipd([string]$Arguments) {
     try { $process = [Diagnostics.Process]::Start($info) }
     catch { throw 'No se pudo iniciar usbipd.' }
     try {
+        # One deadline also covers pipes held open after the native client exits.
+        $clock = [Diagnostics.Stopwatch]::StartNew()
         $drain = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
-        $output = $process.StandardOutput.ReadToEnd()
-        $process.WaitForExit()
-        $drain.GetAwaiter().GetResult() | Out-Null
+        $output = $process.StandardOutput.ReadToEndAsync()
+        if (!$process.WaitForExit($TimeoutMs)) {
+            # Never stop the usbipd service, the WSL grant guardian or another client.
+            try { $process.Kill() } catch [InvalidOperationException] { }
+            $null = $process.WaitForExit(2000)
+            throw 'usbipd timeout'
+        }
+        $remaining = [Math]::Max(0, $TimeoutMs - [int]$clock.ElapsedMilliseconds)
+        if (![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($output, $drain), $remaining)) {
+            throw 'usbipd timeout'
+        }
         if ($process.ExitCode -ne 0) { throw "usbipd exit=$($process.ExitCode)" }
-        return $output
+        return $output.Result
     } finally { $process.Dispose() }
 }
 
@@ -634,15 +644,19 @@ function Invoke-UsbEntry($Name, $Action, $Fingerprint) {
     return ($result -join '').Replace([string][char]0, '').Trim()
 }
 
-function Connect-TrustedUsb($Name, $Fingerprint, $Device) {
+function Connect-TrustedUsb($Name, $Fingerprint, $Device, [switch]$Enroll) {
     # usbipd accepts a location. Resolve again immediately before attach,
     # then let the Linux side verify identity independently before access.
     $current = Find-TrustedUsb @(Get-UsbInventory) $Fingerprint
     if (!$current -or $current.BusId -ne $Device.BusId -or
         $current.PersistedGuid -ne $Device.PersistedGuid) { throw 'Cambio el destino USB.' }
+    # The last inventory may outlive the reservation. Only explicit enrollment
+    # precedes the first session. A retry always observes the current attachment.
+    if (!$Enroll -and (Invoke-UsbEntry $Name 'usb-state') -cne $Fingerprint) { return $false }
     if (!$current.ClientIPAddress) {
         $null = Invoke-Usbipd "attach --wsl $Name --busid $($current.BusId)"
     }
+    return $true
 }
 
 function Sync-TrustedUsb($Name, $Progress = @{}) {
@@ -655,10 +669,10 @@ function Sync-TrustedUsb($Name, $Progress = @{}) {
     $Progress.Stage = 'INVENTARIO'
     $device = Find-TrustedUsb @(Get-UsbInventory) $fingerprint
     if (!$device) { return }
+    $Progress.Stage = 'CONEXION'
+    if (!(Connect-TrustedUsb $Name $fingerprint $device)) { return }
     $Progress.Stage = 'RESERVA'
     if ((Invoke-UsbEntry $Name 'usb-state') -cne $fingerprint) { return }
-    $Progress.Stage = 'CONEXION'
-    Connect-TrustedUsb $Name $fingerprint $device
     $Progress.Stage = 'PERMISOS'
     $null = Invoke-UsbEntry $Name 'usb-grant'
 }
@@ -687,7 +701,7 @@ function Invoke-UsbMonitor($Name, $TaskName) {
         } catch {
             $delay = [Math]::Min(30, 2 * $delay)
             $failure = $progress.Stage
-            if ($_.Exception.Message -cmatch '\Ausbipd exit=-?[0-9]{1,10}\z') {
+            if ($_.Exception.Message -cmatch '\Ausbipd (exit=-?[0-9]{1,10}|timeout)\z') {
                 $failure += " $($_.Exception.Message)"
             }
             $failure += " reintento=$($delay)s"
@@ -710,7 +724,7 @@ function Show-UsbStatus($Name, $Task, $Legacy) {
     else { Write-Host 'Supervisor: ausente' }
     if ($Legacy) { Write-Host 'Accion anterior. Usa -AndroidUsb Actualizar sin sesion USB.' }
     $failure = Get-UsbFailure $Name
-    if ($failure -is [string] -and $failure -cmatch '\A(WSL|RESERVA|INVENTARIO|CONEXION|PERMISOS)( usbipd exit=-?[0-9]{1,10})? reintento=(6|12|24|30)s\z') {
+    if ($failure -is [string] -and $failure -cmatch '\A(WSL|RESERVA|INVENTARIO|CONEXION|PERMISOS)( usbipd (exit=-?[0-9]{1,10}|timeout))? reintento=(6|12|24|30)s\z') {
         Write-Host "Ultimo fallo del supervisor: $failure"
     }
     $status = Invoke-UsbEntry $Name 'usb-state'
@@ -808,7 +822,7 @@ function Invoke-AndroidUsb($Name, $Mode, $Bus, $Target) {
     $device = Find-TrustedUsb $devices $fingerprint
     if (!$device) { throw 'Requiere un dispositivo unico, compartido y con serie estable.' }
     if ((Read-Host "Confirma tu Android en $Bus para $Name. Conectar ahora y recuperar durante QA al iniciar sesion de Windows [s/N]") -ne 's') { return }
-    Connect-TrustedUsb $Name $fingerprint $device
+    $null = Connect-TrustedUsb $Name $fingerprint $device -Enroll
     $null = Invoke-UsbEntry $Name 'usb-enroll' $fingerprint
     $created = $false
     try {

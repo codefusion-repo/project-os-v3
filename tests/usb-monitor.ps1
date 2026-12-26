@@ -21,8 +21,92 @@ Expect-Failure { Invoke-Usbipd ($native + '7"') } '^usbipd exit=7$'
 Check ($ErrorActionPreference -eq 'Stop') 'error policy unchanged'
 Write-Host "Native stderr and exit codes passed on $($PSVersionTable.PSVersion)"
 
+# A child that fills both pipes and stalls must leave no client running.
+$marker = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString() + '.ps1')
+try {
+    [IO.File]::WriteAllText($marker, @'
+[IO.File]::WriteAllText("$PSCommandPath.pid", [string]$PID)
+[Console]::Error.WriteLine(('x' * 131072))
+[Console]::WriteLine(('y' * 131072))
+Start-Sleep -Seconds 30
+'@)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    Expect-Failure { Invoke-Usbipd ('-NoProfile -NonInteractive -File "' + $marker + '"') -TimeoutMs 3000 } '^usbipd timeout$'
+    Check ($clock.Elapsed.TotalSeconds -lt 10) 'bounded native call'
+    $childId = [int][IO.File]::ReadAllText("$marker.pid")
+    Check (!(Get-Process -Id $childId -ErrorAction SilentlyContinue)) 'only the stalled child exited'
+    Check ((Invoke-Usbipd ($native + '0"')).Trim() -ceq 'ok') 'successful call after timeout'
+} finally {
+    [IO.File]::Delete($marker)
+    [IO.File]::Delete("$marker.pid")
+}
+Write-Host 'Bounded native process and recovery passed'
+
+function New-UsbFixture {
+    return @{InstanceId='USB\VID_1234&PID_ABCD\TestPhone1'; BusId='2-5'; PersistedGuid='fixture'; ClientIPAddress=$null; IsForced=$false}
+}
+
 & {
-    $phone = @{InstanceId='USB\VID_1234&PID_ABCD\TestPhone1'; BusId='2-5'; PersistedGuid='fixture'; ClientIPAddress=$null; IsForced=$false}
+    $phone = New-UsbFixture
+    $fingerprint = Get-UsbIdentity $phone
+    $trace = [Collections.Generic.List[string]]::new()
+    function Get-WslText { 'Distro' }
+    function Get-UsbInventory {
+        $trace.Add('state')
+        return $phone
+    }
+    function Invoke-UsbEntry($Name, $Action) {
+        $trace.Add($Action)
+        if ($Action -ne 'usb-state') { return }
+        if ($trace.Contains('attach') -and $expiredDuringAttach) { return 'idle' }
+        if (@($trace | Where-Object { $_ -eq 'state' }).Count -lt 2) { return $fingerprint }
+        if ($finalReservation -eq 'revoked') { throw 'revoked' }
+        return $finalReservation
+    }
+    function Invoke-Usbipd($Arguments) {
+        $trace.Add('attach')
+        if ($uncertain) {
+            $phone.ClientIPAddress = '127.0.0.1'
+            throw 'usbipd timeout'
+        }
+    }
+    foreach ($finalReservation in 'idle',('a' * 64),'revoked') {
+        $trace.Clear()
+        if ($finalReservation -eq 'revoked') { Expect-Failure { Sync-TrustedUsb 'Distro' } '^revoked$' }
+        else { Sync-TrustedUsb 'Distro' }
+        Check (($trace -join ',') -ceq 'usb-state,state,state,usb-state') 'reservation lost during final inventory'
+    }
+    $trace.Clear()
+    Check (Connect-TrustedUsb 'Distro' $fingerprint $phone -Enroll) 'initial enrollment'
+    Check (($trace -join ',') -ceq 'state,attach') 'explicit enrollment before first session'
+    $trace.Clear()
+    $finalReservation = $fingerprint
+    $expiredDuringAttach = $true
+    Sync-TrustedUsb 'Distro'
+    Check ($trace.Contains('attach') -and !$trace.Contains('usb-grant')) 'no grant after expiration during attach'
+
+    $trace.Clear()
+    $expiredDuringAttach = $false
+    $uncertain = $true
+    $history = [Collections.Generic.List[string]]::new()
+    $rounds = [Collections.Generic.List[int]]::new()
+    function Get-ScheduledTask { return $rounds.Count -lt 2 }
+    function Set-UsbFailure($Name, $Failure) { $history.Add($Failure) }
+    function Start-Sleep($Seconds) {
+        $rounds.Add($Seconds)
+        if ($Seconds -eq 6) { Check (!$trace.Contains('usb-grant')) 'timeout cannot grant permissions' }
+    }
+    Invoke-UsbMonitor 'Distro' 'fixture'
+    Check (($history -join ',') -ceq 'CONEXION usbipd timeout reintento=6s,') 'timeout diagnostic and reset'
+    Check (($rounds -join ',') -eq '6,3') 'timeout retry then normal polling'
+    Check (@($trace | Where-Object { $_ -eq 'attach' }).Count -eq 1) 'no duplicate attach'
+    Check ($trace[-1] -eq 'usb-grant' -and $trace.LastIndexOf('state') -gt $trace.IndexOf('attach') -and
+        $trace.LastIndexOf('usb-state') -gt $trace.LastIndexOf('state')) 'fresh inventory and reservation before grant'
+}
+Write-Host 'Reservation changes and uncertain attachment passed'
+
+& {
+    $phone = New-UsbFixture
     $requested = Get-UsbIdentity $phone
     $events = [Collections.Generic.List[string]]::new()
     $retries = [Collections.Generic.List[int]]::new()
@@ -56,6 +140,8 @@ Write-Host "Native stderr and exit codes passed on $($PSVersionTable.PSVersion)"
     $task = @{State='Running'}
     $status = (Show-UsbStatus 'Distro' $task $true) -join ' '
     Check ($status -match 'Actualizar.*Pendiente' -and $status -notmatch "PRIVATE|TestPhone|2-5|$requested") 'safe pending status'
+    $saved = 'INVENTARIO usbipd timeout reintento=12s'
+    Check (((Show-UsbStatus 'Distro' $task $false) -join ' ') -match 'INVENTARIO usbipd timeout reintento=12s') 'safe timeout status'
     $phone.ClientIPAddress = '127.0.0.1'
     $saved = 'CONEXION usbipd exit=7 reintento=6s'
     $status = (Show-UsbStatus 'Distro' $task $false) -join ' '
