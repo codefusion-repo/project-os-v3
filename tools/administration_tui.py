@@ -553,6 +553,8 @@ class Administration:
             options = [("configure", "Configurar — Instalar o reutilizar herramientas"),
                        ("verify", "Verificar — Consultar versiones y componentes"),
                        ("versions", "Consultar versión oficial — Sin instalar")]
+            if key == "node":
+                options.append(("project", "Verificar proyecto — Expo y React Native"))
             if key == "flutter":
                 options.append(("project", "Verificar proyecto — Flutter, entrada y Flame"))
             if key == "unity":
@@ -563,10 +565,11 @@ class Administration:
             action = self.ui.menu(name, options + [("back", "Volver")], descriptions=info)
             if action in (None, "back"):
                 return
-            if action == "project" and key in ("unity", "flutter"):
-                project = self.ui.entry(f"Ruta del proyecto {key.capitalize()}", paths=True)
+            if action == "project" and key in ("unity", "flutter", "node"):
+                adapter = "expo" if key == "node" else key
+                project = self.ui.entry(f"Ruta del proyecto {adapter.capitalize()}", paths=True)
                 if project:
-                    probe = Path(__file__).with_name(f"{key}_qa.py")
+                    probe = Path(__file__).with_name(f"{adapter}_qa.py")
                     result = subprocess.run([sys.executable, "-IB", str(probe), "check", project],
                                             capture_output=True, text=True)
                     self.ui.show(name, (result.stderr if result.returncode else result.stdout).splitlines()
