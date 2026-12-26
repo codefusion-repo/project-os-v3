@@ -10,6 +10,17 @@ permissions:
   contents: read
 
 jobs:
+  usb-windows:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test USB supervisor with Windows PowerShell 5.1
+        shell: powershell
+        run: ./tests/usb-monitor.ps1
+
   tests:
     runs-on: ubuntu-24.04
     steps:
@@ -19,6 +30,9 @@ jobs:
       - name: Test Windows provisioning with WSL and hardware doubles
         shell: pwsh
         run: ./tests/provision.ps1
+      - name: Test USB supervisor with PowerShell Core
+        shell: pwsh
+        run: ./tests/usb-monitor.ps1
       - name: Test selector with required terminal dependency
         run: |
           python3 -m venv /tmp/project-os-ci-venv

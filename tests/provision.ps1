@@ -909,40 +909,33 @@ exit "$code"
     $other = $phone.Clone()
     $other.PersistedGuid = $null
     Assert-True (!(Find-TrustedUsb @($other) $fingerprint)) 'no compartir automaticamente'
-    $prior = $script:Usbipd
-    $script:Usbipd = 'Invoke-FixtureUsbipd'
     $calls = [Collections.Generic.List[string]]::new()
     function Get-WslText { return 'Distro' }
     function Get-UsbInventory { return $phone }
-    function Invoke-FixtureUsbipd {
-        $calls.Add(($args -join ' '))
-        $global:LASTEXITCODE = 0
+    function Invoke-Usbipd($Arguments) {
+        $calls.Add($Arguments)
     }
     function Invoke-UsbEntry($Name, $Action) {
         if ($Action -eq 'usb-state') { return $requested }
         $calls.Add($Action)
     }
-    try {
-        $requested = 'idle'
-        Sync-TrustedUsb 'Distro'
-        Assert-True (!$calls.Count) 'ningun attach fuera de sesion'
-        $requested = $fingerprint
-        Sync-TrustedUsb 'Otra'
-        Assert-True (!$calls.Count) 'no iniciar una distribucion parada'
-        Sync-TrustedUsb 'Distro'
-        $phone.ClientIPAddress = '127.0.0.1'
-        Sync-TrustedUsb 'Distro'
-        $phone.ClientIPAddress = $null
-        $phone.BusId = '2-7'
-        Sync-TrustedUsb 'Distro'
-        Assert-True (($calls -join ',') -ceq 'attach --wsl Distro --busid 1-3,usb-grant,usb-grant,attach --wsl Distro --busid 2-7,usb-grant') 'reutilizacion y cambio de puerto'
-        $old = $phone.Clone()
-        $phone.BusId = '1-4'
-        Assert-Blocked { Connect-TrustedUsb 'Distro' $fingerprint $old } 'Cambio el destino'
-        Assert-True ($calls.Count -eq 5) 'rechazo sin envio tras cambio de puerto'
-    } finally {
-        $script:Usbipd = $prior
-    }
+    $requested = 'idle'
+    Sync-TrustedUsb 'Distro'
+    Assert-True (!$calls.Count) 'ningun attach fuera de sesion'
+    $requested = $fingerprint
+    Sync-TrustedUsb 'Otra'
+    Assert-True (!$calls.Count) 'no iniciar una distribucion parada'
+    Sync-TrustedUsb 'Distro'
+    $phone.ClientIPAddress = '127.0.0.1'
+    Sync-TrustedUsb 'Distro'
+    $phone.ClientIPAddress = $null
+    $phone.BusId = '2-7'
+    Sync-TrustedUsb 'Distro'
+    Assert-True (($calls -join ',') -ceq 'attach --wsl Distro --busid 1-3,usb-grant,usb-grant,attach --wsl Distro --busid 2-7,usb-grant') 'reutilizacion y cambio de puerto'
+    $old = $phone.Clone()
+    $phone.BusId = '1-4'
+    Assert-Blocked { Connect-TrustedUsb 'Distro' $fingerprint $old } 'Cambio el destino'
+    Assert-True ($calls.Count -eq 5) 'rechazo sin envio tras cambio de puerto'
 }
 
 & {
@@ -952,8 +945,8 @@ exit "$code"
         $calls.Add($Action)
         if ($pending) { throw 'pendiente' }
     }
-    function Unregister-ScheduledTask($TaskName, $Confirm) {
-        Assert-True ($TaskName -eq 'fixture' -and !$Confirm) 'retirar solo la tarea propia'
+    function Unregister-ScheduledTask($TaskPath, $TaskName, $Confirm) {
+        Assert-True ($TaskPath -eq '\' -and $TaskName -eq 'fixture' -and !$Confirm) 'retirar solo la tarea propia'
         $calls.Add('remove')
         if ($fail) { throw 'fallo temporal' }
     }
