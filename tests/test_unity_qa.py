@@ -34,6 +34,12 @@ class UnityBuildTests(unittest.TestCase):
         self.git("add", ".")
         self.git("-c", "user.name=fixture", "-c", "user.email=fixture@example.org", "commit", "-qm", "scene")
 
+    def test_mcp_selects_only_the_cli_status_tool_for_the_requested_project(self):
+        with patch("sys.argv", ["unity_qa.py", "mcp", str(self.root)]), patch.object(qa.os, "execlp") as launch:
+            qa.main()
+        launch.assert_called_once_with("unity", "unity", "mcp", "--project-path", str(self.root.resolve()),
+                                       "--tools", "unity-status", "--cli-tools")
+
     def test_busy_missing_version_pending_license_and_missing_module(self):
         editor = self.lab / "Unity"
         editor.touch(mode=0o700)

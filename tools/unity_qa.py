@@ -262,7 +262,7 @@ def main():
         build(root, options.output, options.profile, options.target)
     elif options.command == "mcp":
         project_version(root)
-        os.execlp("unity", "unity", "mcp", "--project-path", str(root), "--tools", "status", "--cli-tools")
+        os.execlp("unity", "unity", "mcp", "--project-path", str(root), "--tools", "unity-status", "--cli-tools")
     else:
         preflight(root, None)
 
