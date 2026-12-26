@@ -54,6 +54,7 @@ def controls(state):
         validate_resource(url)
         if (not isinstance(entry, dict) or type(entry.get("enabled")) is not bool
                 or type(entry.get("browser", False)) is not bool
+                or type(entry.get("browser_revision", 0)) is not int
                 or not isinstance(entry.get("name"), str)
                 or not re.fullmatch(r"[\w .-]{0,64}", entry["name"])):
             raise ValueError("Invalid tunnel settings")
@@ -81,6 +82,8 @@ def registered(root, primary):
         entry = settings.get(url, {})
         result[url] = {"name": entry.get("name", ""), "enabled": selected(settings, url),
                        "browser": opted_in and entry.get("browser", entry.get("enabled", False))}
+        if "browser_revision" in entry:
+            result[url]["browser_revision"] = entry["browser_revision"]
     return result
 
 
@@ -109,7 +112,11 @@ def select(root, primary, target, *, enable=None, cold=False, name=None, browser
     if not settings or (target is None and enable is None) or (target is not None and target not in settings):
         raise ValueError("Unknown tunnel")
     if browser is not None:
-        settings[target]["browser"] = browser
+        entry = settings[target]
+        if entry["browser"] and not browser:
+            # A revoke and regrant may both occur between two visual requests.
+            entry["browser_revision"] = entry.get("browser_revision", 0) + 1
+        entry["browser"] = browser
     elif name is not None:
         if not re.fullmatch(r"[\w .-]{0,64}", name):
             raise ValueError("Invalid tunnel name")

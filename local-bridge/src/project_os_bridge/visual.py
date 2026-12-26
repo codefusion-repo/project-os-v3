@@ -34,6 +34,7 @@ class VisualChannel:
         self.ttl_ms = ttl_ms
         self.lock = threading.Lock()
         self.frame_id = None
+        self.frame_revision = None
         self.deadline = 0
 
     def exchange(self, binding, gesture, samples, authorize):
@@ -42,21 +43,26 @@ class VisualChannel:
         if not self.lock.acquire(blocking=False):
             raise ValueError("VISUAL_BUSY")
         try:
-            authorize()
-            if gesture is not None:
-                if gesture["frame_id"] != self.frame_id or time.monotonic_ns() >= self.deadline:
-                    raise ValueError("VISUAL_STALE_FRAME")
+            revision = authorize()
+            if gesture is not None and (gesture["frame_id"] != self.frame_id
+                                        or revision != self.frame_revision
+                                        or time.monotonic_ns() >= self.deadline):
+                raise ValueError("VISUAL_STALE_FRAME")
             # Consume before sending. Failure after send must never replay the action.
             self.frame_id = None
             frames = []
             for index in range(samples):
                 if index:
                     time.sleep(0.15)
-                authorize()
+                if authorize() != revision:
+                    raise PermissionError
                 frames.append(self._sample(gesture if index == 0 else None))
-            authorize()
+            if authorize() != revision:
+                raise PermissionError
             if time.monotonic_ns() >= self.deadline:
-                raise ValueError("VISUAL_STALE_FRAME")
+                # The producer may already have acted before feedback expired.
+                raise ValueError("VISUAL_UNCONFIRMED" if gesture is not None else "VISUAL_STALE_FRAME")
+            self.frame_revision = revision
             self.frame_id = secrets.token_hex(16)
             return {"frame_id": self.frame_id, "frames": frames,
                     "remaining_ms": (self.deadline - time.monotonic_ns()) // 1_000_000}

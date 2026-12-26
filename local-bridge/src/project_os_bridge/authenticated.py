@@ -102,13 +102,19 @@ class BridgeServer(MCPServer):
             raise
 
 
-def tunnel_enabled(verifier):
+def tunnel_revision(verifier):
     from .tunnels import controls
     try:
         entry = controls(verifier.state_dir).get(verifier.resource, {})
-        return verifier.enabled() and entry.get("enabled", False) and entry.get("browser", False)
+        if verifier.enabled() and entry.get("enabled") and entry.get("browser"):
+            return entry.get("browser_revision", 0)
     except (OSError, ValueError):
-        return False
+        return None
+    return None
+
+
+def tunnel_enabled(verifier):
+    return tunnel_revision(verifier) is not None
 
 
 def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
@@ -121,15 +127,17 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
 
     def principal():
         token = get_access_token()
-        if (not tunnel_enabled(verifier) or token is None or token.subject != verifier.subject
+        revision = tunnel_revision(verifier)
+        if (revision is None or token is None or token.subject != verifier.subject
                 or token.client_id != verifier.client_id or SCOPE not in token.scopes
                 or token.expires_at is None or token.expires_at <= time.time()):
             raise PermissionError("DENIED")
-        return token.subject
+        return token.subject, revision
 
     def actor_for_request():
         try:
-            return principal()
+            actor, _ = principal()
+            return actor
         except PermissionError:
             raise ToolError("DENIED") from None
 
@@ -234,10 +242,11 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
         binding = visual_binding()
 
         def authorize():
-            principal()
+            _, revision = principal()
             status = jobs.get(actor, job_id)
             if status["state"] != "RUNNING" or status["cancellation_requested"]:
                 raise ValueError("VISUAL_INACTIVE")
+            return revision
 
         def exchange():
             authorize()

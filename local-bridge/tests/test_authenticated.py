@@ -717,7 +717,20 @@ class AuthTests(unittest.TestCase):
                          [None, "TOKEN_MALFORMED", None, "TOKEN_MALFORMED", None])
 
     def test_visual_job_roundtrip(self):
+        from project_os_bridge import tunnels
         from project_os_bridge.worker import run_pending
+
+        state = self.root / "state"
+        state.mkdir(mode=0o700)
+        self.flag.rename(state / self.flag.name)
+        (self.root / tunnels.CONTROLS).rename(state / tunnels.CONTROLS)
+        self.verifier.state_dir = state
+        other = RESOURCE + "_other"
+
+        def reauthorize(resource):
+            with patch.object(tunnels, "resources", return_value=[RESOURCE, other]):
+                tunnels.select(self.root, RESOURCE, resource, browser=False)
+                tunnels.select(self.root, RESOURCE, resource, browser=True)
 
         jobs = Jobs(self.root)
         app = build_http_app(self.verifier, jobs)
@@ -758,8 +771,27 @@ class AuthTests(unittest.TestCase):
                                "end": {"x": 800, "y": 500}}
                     invoke("visual_exchange", job_id=job, error="INVALID",
                            gesture={**gesture, "start": {"x": 1001, "y": 5}})
+                    reauthorize(other)
                     feedback = invoke("visual_exchange", job_id=job, gesture=gesture)
                     self.assertNotEqual(feedback["frame_id"], reply["frame_id"])
+                    invoke("visual_exchange", job_id=job, gesture=gesture, error="VISUAL_STALE_FRAME")
+                    gesture["frame_id"] = feedback["frame_id"]
+                    reauthorize(RESOURCE)
+                    invoke("visual_exchange", job_id=job, gesture=gesture, error="VISUAL_STALE_FRAME")
+                    gesture["frame_id"] = invoke("visual_exchange", job_id=job)["frame_id"]
+                    feedback = invoke("visual_exchange", job_id=job, gesture=gesture)
+                    gesture["frame_id"] = feedback["frame_id"]
+                    # Expire only the reply, after the real producer has acted.
+                    channel = jobs.visual_channels[job]
+                    sample = channel._sample
+
+                    def late_feedback(action):
+                        image = sample(action)
+                        channel.deadline = 0
+                        return image
+
+                    with patch.object(channel, "_sample", late_feedback):
+                        invoke("visual_exchange", job_id=job, gesture=gesture, error="VISUAL_UNCONFIRMED")
                     invoke("visual_exchange", job_id=job, gesture=gesture, error="VISUAL_STALE_FRAME")
                     self.assertEqual(invoke("get_job_evidence", job_id=job, stream="stdout")["log"]["bytes_retained"], 0)
                 finally:

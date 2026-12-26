@@ -36,7 +36,7 @@ Un Job terminal con `visual_ttl_ms` entre 100 y 30000 recibe un descriptor priva
 
 El muestreo es bajo demanda. Entre peticiones de una ráfaga hay 150 ms más el tiempo del productor. No hay entrega continua ni garantía de FPS. `remaining_ms` es el margen local al preparar la respuesta. El contador corre desde el inicio de la última muestra. Ajusta el plazo a la estabilidad de la escena y pausa desde la app de prueba cuando lo permita. La red y la decisión del agente consumen ese margen.
 
-`VISUAL_BUSY` indica una operación concurrente. `VISUAL_STALE_FRAME` indica un cuadro vencido o sustituido. Si una respuesta se pierde o aparece `VISUAL_UNCONFIRMED`, la acción pudo ejecutarse. No repitas el gesto. Reconcilia el estado del destino antes de decidir cómo continuar. El canal se cierra ante un fallo de transporte. Consulta [límites de confianza](SECURITY.md#canal-visual).
+`VISUAL_BUSY` indica una operación concurrente. `VISUAL_STALE_FRAME` indica una referencia vencida, sustituida o anterior a la revocación del túnel. Si acompañaba a un gesto, el Bridge lo rechazó antes de enviarlo. Solicita otra muestra. Si la imagen posterior al envío vence, se devuelve `VISUAL_UNCONFIRMED`. Ante ese error, pérdida de respuesta o pérdida de acceso durante la operación, la acción pudo ejecutarse. No repitas el gesto. Reconcilia el estado del destino antes de decidir cómo continuar. El canal se cierra ante un fallo de transporte. Consulta [límites de confianza](SECURITY.md#canal-visual).
 
 ## Admisión y limpieza
 

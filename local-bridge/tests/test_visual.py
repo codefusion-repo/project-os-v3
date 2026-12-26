@@ -36,6 +36,36 @@ class ChannelTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "STALE"):
                 self.read({"frame_id": feedback["frame_id"]})
 
+    def test_slow_feedback_does_not_report_a_rejected_gesture(self):
+        applied = []
+        clock = Mock()
+        clock.monotonic_ns.return_value = 0
+
+        def capture():
+            if applied:
+                clock.monotonic_ns.return_value = 180_000_000
+            return PNG
+
+        self.channel.ttl_ms = 100
+        with (patch("project_os_bridge.visual.time", clock),
+              patch.dict("os.environ", PROJECT_OS_VISUAL_FD=str(self.producer.detach()))):
+            producer = threading.Thread(target=serve_visual, args=(capture, applied.append, lambda: True))
+            producer.start()
+            try:
+                action = {"frame_id": self.read()["frame_id"], "start": {"x": 100, "y": 200}}
+                with self.assertRaisesRegex(ValueError, "VISUAL_STALE_FRAME"):
+                    self.read(dict(action, frame_id="invalid"))
+                self.assertEqual(applied, [])
+                with self.assertRaisesRegex(ValueError, "VISUAL_UNCONFIRMED"):
+                    self.read(action)
+                with self.assertRaisesRegex(ValueError, "VISUAL_STALE_FRAME"):
+                    self.read(action)
+                self.assertEqual(applied, [action])
+            finally:
+                self.channel.connection.close()
+                producer.join(1)
+            self.assertFalse(producer.is_alive())
+
     def test_wrong_session_busy_and_revoked_do_not_send(self):
         with self.assertRaises(PermissionError):
             self.channel.exchange("other", None, 1, self.authorize)
