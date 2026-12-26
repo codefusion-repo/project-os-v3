@@ -553,6 +553,8 @@ class Administration:
             options = [("configure", "Configurar — Instalar o reutilizar herramientas"),
                        ("verify", "Verificar — Consultar versiones y componentes"),
                        ("versions", "Consultar versión oficial — Sin instalar")]
+            if key == "flutter":
+                options.append(("project", "Verificar proyecto — Flutter, entrada y Flame"))
             if key == "unity":
                 options.append(("project", "Verificar proyecto — Editor, licencia y módulos"))
             if receipt:
@@ -561,13 +563,14 @@ class Administration:
             action = self.ui.menu(name, options + [("back", "Volver")], descriptions=info)
             if action in (None, "back"):
                 return
-            if action == "project" and key == "unity":
-                project = self.ui.entry("Ruta del proyecto Unity", paths=True)
+            if action == "project" and key in ("unity", "flutter"):
+                project = self.ui.entry(f"Ruta del proyecto {key.capitalize()}", paths=True)
                 if project:
-                    probe = Path(__file__).with_name("unity_qa.py")
+                    probe = Path(__file__).with_name(f"{key}_qa.py")
                     result = subprocess.run([sys.executable, "-IB", str(probe), "check", project],
                                             capture_output=True, text=True)
-                    self.ui.show(name, result.stdout.splitlines() or ["Diagnóstico no disponible"])
+                    self.ui.show(name, (result.stderr if result.returncode else result.stdout).splitlines()
+                                 or ["Diagnóstico no disponible"])
                 continue
             if action == "versions":
                 try:
