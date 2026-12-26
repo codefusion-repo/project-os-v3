@@ -1,0 +1,18 @@
+import 'dart:js_interop';
+
+import 'package:flutter/widgets.dart';
+
+import 'ENTRY' as app;
+FLAME_IMPORT
+
+@JS('luchtarSemantics')
+external set _ready(JSBoolean value);
+
+void main() {
+  if (!const ['127.0.0.1', 'localhost', '::1'].contains(Uri.base.host)) throw StateError('QA requiere loopback');
+  WidgetsFlutterBinding.ensureInitialized();
+  WidgetsBinding.instance.ensureSemantics();
+  app.main();
+  FLAME_ATTACH
+  _ready = true.toJS;
+}

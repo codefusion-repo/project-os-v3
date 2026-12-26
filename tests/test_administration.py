@@ -2605,6 +2605,21 @@ class ProjectCanonicalEdit(unittest.TestCase):
 
 
 class ToolchainNavigation(unittest.TestCase):
+    def test_flutter_project_diagnostic_preserves_external_sdk(self):
+        ui = Mock()
+        ui.menu.side_effect = ["project", "back"]
+        ui.entry.return_value = "/tmp/Flutter App"
+        module = setup.build_toolchains()
+        failure = Mock(returncode=1, stderr="Falta pubspec.lock")
+        with (patch.object(module, "receipt", return_value=None),
+              patch.object(module, "manage") as manage,
+              patch.object(tui.subprocess, "run", return_value=failure) as probe):
+            tui.Administration(selector, setup, ui=ui).toolchain(module, "flutter")
+        self.assertIn("project", dict(ui.menu.call_args.args[1]))
+        self.assertEqual(probe.call_args.args[0][-2:], ["check", "/tmp/Flutter App"])
+        self.assertEqual(ui.show.call_args.args[1], ["Falta pubspec.lock"])
+        manage.assert_not_called()
+
     def test_unity_project_check_does_not_install_or_open_editor(self):
         ui = Mock()
         ui.menu.side_effect = ["project", "back"]
