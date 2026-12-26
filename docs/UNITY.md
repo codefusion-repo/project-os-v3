@@ -49,6 +49,15 @@ python3 -IB tools/unity_qa.py verify "$ZIP" --evidence "$TRUSTED_RECEIPT" --revi
 
 ## MCP opcional y pruebas
 
-Un cliente compatible puede lanzar `python3 -IB tools/unity_qa.py mcp "$PROJECT"` por stdio. El proceso se limita al estado del proyecto seleccionado y termina al cerrar el cliente. Si no hay Pipeline conectado, conserva el diagnóstico y usa la ruta batch. No se instala un segundo servidor ni se registran clientes.
+Un cliente compatible puede lanzar `python3 -IB tools/unity_qa.py mcp "$PROJECT"` por stdio. El lanzador selecciona `unity-status` por su nombre exacto. Llama a esa herramienta con `project_path` igual a la ruta absoluta del proyecto y confirma que la única instancia coincide en ruta y PID y está en estado `ready`. No uses la presencia de una herramienta como prueba de conexión.
 
-Validación con Unity CLI 1.4.0 y Editor 6000.7.1f1 en Linux/WSL. En una escena descartable con un objeto móvil y fondo sensible al clic, comprobar el mismo tick e imagen al pausar, un avance de doce ticks, gesto con cambio de fondo, cámara lenta y restauración. Repetir con pérdida de foco y caducidad. Abrir desarrollo y producción con un buzón de prueba vacío y comprobar que no se activa. Contrastar los tres Players y sus paquetes. El cliente MCP confirmó la lista restringida y el cierre. Falta una sesión con Pipeline conectado.
+Sin Pipeline conectado, Unity CLI 1.4.0 añade el diagnóstico `unity-cli-status`. La llamada a `unity-status` informa de error y devuelve cero instancias. Conserva el diagnóstico y usa la ruta batch. Al cerrar el cliente termina el servidor MCP. El lanzador no instala paquetes ni registra clientes.
+
+Para probar ambos estados con el entorno del Bridge, elige un proyecto descartable sin Editor abierto. Ejecuta el primer comando y luego abre ese proyecto con Pipeline, espera a que esté listo y usa el PID de esa instancia en el segundo. Las pruebas no abren ni cierran el Editor.
+
+```sh
+LUCHTAR_TEST_UNITY_PROJECT="$PROJECT" local-bridge/.venv/bin/python -IB -m unittest discover -s local-bridge/tests -p test_unity_mcp.py -k disconnected
+LUCHTAR_TEST_UNITY_PROJECT="$PROJECT" LUCHTAR_TEST_UNITY_PID="$EDITOR_PID" local-bridge/.venv/bin/python -IB -m unittest discover -s local-bridge/tests -p test_unity_mcp.py -k connected_reports_only
+```
+
+Validación con Unity CLI 1.4.0 y Editor 6000.7.1f1 en Linux/WSL. En una escena descartable con un objeto móvil y fondo sensible al clic, comprobar el mismo tick e imagen al pausar, un avance de doce ticks, gesto con cambio de fondo, cámara lenta y restauración. Repetir con pérdida de foco y caducidad. Abrir desarrollo y producción con un buzón de prueba vacío y comprobar que no se activa. Contrastar los tres Players y sus paquetes.
