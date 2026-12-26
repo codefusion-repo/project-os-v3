@@ -1,5 +1,6 @@
 """Own one Linux process tree, including descendants that start new sessions."""
 import ctypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,35 @@ def publish(path, code, error):
         os.close(fd)
 
 
+def isolate_adb():
+    """Deny direct TCP connections to the ADB server in this process tree."""
+    if os.uname().machine not in ("x86_64", "aarch64"):
+        raise OSError(errno.ENOSYS, "Landlock unsupported")
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def checked(result):
+        if result < 0:
+            raise OSError(ctypes.get_errno(), "ADB isolation unavailable")
+        return result
+
+    # Linux landlock_create_ruleset, landlock_add_rule, landlock_restrict_self.
+    connect_tcp = 1 << 1
+    pair = ctypes.c_uint64 * 2
+    rules = pair(0, connect_tcp)
+    fd = checked(libc.syscall(444, rules, ctypes.sizeof(rules), 0))
+    try:
+        # Landlock has port allowlists only. Leave other services unchanged.
+        rule = pair(connect_tcp, 0)
+        for port in range(65536):
+            if port != 5037:
+                rule[1] = port
+                checked(libc.syscall(445, fd, 2, rule, 0))
+        checked(libc.prctl(38, 1, 0, 0, 0))  # PR_SET_NO_NEW_PRIVS
+        checked(libc.syscall(446, fd, 0))
+    finally:
+        os.close(fd)
+
+
 def own(control, outcome, argv):
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
@@ -54,11 +84,13 @@ def own(control, outcome, argv):
         publish(outcome, None, None)
         return
     try:
-        visual = os.environ.get("PROJECT_OS_VISUAL_FD")
-        inherited = () if visual is None else (int(visual),)
+        if os.environ.pop("LUCHTAR_ADB_ISOLATION", None) == "1":
+            isolate_adb()
+        inherited = tuple(int(os.environ[key]) for key in ("PROJECT_OS_VISUAL_FD", "PROJECT_OS_ANDROID_FD")
+                          if key in os.environ)
         child = subprocess.Popen(argv, pass_fds=inherited)
-        if visual is not None:
-            os.close(int(visual))
+        for fd in inherited:
+            os.close(fd)
     except OSError as exc:
         # Report the native errno without including paths or command arguments.
         publish(outcome, None, "EXEC_ERRNO_" + str(exc.errno))

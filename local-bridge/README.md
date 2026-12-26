@@ -37,9 +37,11 @@ Desde la raíz del kit, `python3 -IB tools/qa.py "$PROYECTO"` devuelve la raíz 
 
 ### Recuperar la detección del teléfono
 
-Cuando el supervisor indique `USB_WAITING_DEVICE` tras cambiar de puerto, el productor puede llamar a [`qa_android.observe(usb_id, wait=30)`](../tools/qa_android.py) dentro de la reserva vigente. Obtén el VID:PID del inventario autorizado. Para diagnóstico desde el Job usa `python3 -IB tools/qa_android.py --usb-id "$VID_PID" --wait 30`. El plazo de reintento admite hasta 60 segundos. Cada consulta tiene su propio timeout.
+En un Bridge con [aislamiento de ADB](SECURITY.md#adb-de-windows-por-job), incluye `android_qa` en `submit_terminal_job` con `usb_id` (VID:PID del inventario autorizado) y `package` (paquete de la variante QA). La raíz del Job identifica el proyecto. Usa el servidor ADB de Windows ya conectado y el registro de confianza existente. Evita abrir `usb-session` en paralelo.
 
-La consulta usa únicamente el servidor ADB existente en loopback, sin iniciarlo ni detenerlo. Contrasta la serie con la huella del registro, exige un único USB y comprueba dos veces el transporte. El emulador puede seguir conectado. Solo se imprime el estado. `USB_ADB_OBSERVED` confirma que ADB ve el mismo teléfono. USB/IP puede seguir esperando. La reserva es compartida por la identidad Linux y no acredita al Job. Mantén las entradas desarmadas hasta verificar de nuevo sesión, boot, usuario, aplicación y foco. Si cambia el transporte crea una vinculación nueva y reconcilia la última acción antes de continuar. Ante RSA pendiente, ambigüedad o cambio de identidad, detén la recuperación.
+El productor consulta [`qa_android.current(wait=30)`](../tools/qa_android.py). Para diagnóstico, `python3 -IB tools/qa_android.py` imprime solo el estado. La espera reintenta desconexión, transporte cambiado, servidor ausente y estado offline. Cada consulta tiene su propio timeout. Si faltan permisos RSA, hay ambigüedad o se pierde el foco, detén la entrada.
+
+El resultado incluye el estado y una generación local al Job. `READY` exige el USB registrado, arranque completo, usuario 0 y foco en el paquete solicitado. Al cambiar la generación descarta la vinculación anterior. Antes de vincular de nuevo comprueba el perfil, el artefacto, la pantalla desbloqueada y el estado pendiente. No reenvíes acciones. El canal solo observa y se cierra con el Job.
 
 ### Vincular una aplicación
 

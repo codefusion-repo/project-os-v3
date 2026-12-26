@@ -238,7 +238,7 @@ class Jobs:
         return result
 
     def submit(self, actor, command, cwd, request_key, stdin=None, label=None, *, create_cwd=False,
-               visual=None, authorize=lambda: None):
+               visual=None, android_qa=None, authorize=lambda: None):
         payload = terminal_input(command, cwd, stdin)
         if type(create_cwd) is not bool:
             raise ValueError("INVALID_CREATE_CWD")
@@ -250,6 +250,8 @@ class Jobs:
             raise ValueError("INVALID_LABEL")
         if visual is not None:
             payload["visual"] = visual
+        if android_qa is not None:
+            payload["android_qa"] = android_qa
         fingerprint = digest([payload, label])
         with self.transaction() as conn:
             authorize()

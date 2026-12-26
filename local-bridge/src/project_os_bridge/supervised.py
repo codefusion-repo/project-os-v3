@@ -75,7 +75,7 @@ def commands(root):
     env = {"PATH": os.pathsep.join(map(str, dict.fromkeys((*paths, venv_bin)))),
            "HOME": str(home), "LC_ALL": "C", "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"}
     for name in ("GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
-                 "CODEX_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME"):
+                 "CODEX_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "LUCHTAR_ADB_ISOLATION"):
         if os.environ.get(name):
             env[name] = os.environ[name]
     for variable, name, executable in (("JAVA_HOME", "jdk", "bin/javac"),

@@ -41,6 +41,50 @@ class TerminalJobs(unittest.TestCase):
     def status(self, ident):
         return self.jobs.get(self.actor, ident)
 
+
+    def test_android_reconnect_and_direct_access_from_sibling_job(self):
+        from project_os_bridge import android
+        if ctypes.CDLL(None).syscall(444, 0, 0, 1) < 4:
+            self.skipTest("Landlock network support required")
+        registration = self.root / "registration"
+        registration.touch()
+        sibling = self.root / "sibling"
+        sibling.mkdir()
+        target = {"usb_id": "f00d:1234", "package": "org.example.qa"}
+        # The authorized consumer can only ask for its own readiness.
+        consumer = """import os, socket
+s = socket.socket(fileno=int(os.environ["PROJECT_OS_ANDROID_FD"]))
+s.settimeout(5)
+for expected in (b"READY 1", b"WAITING_DEVICE 1", b"READY 2", b"INACTIVE 2"):
+    s.sendall(b"?")
+    assert s.recv(64) == expected
+"""
+        ordinary = """import errno, os, socket
+assert "PROJECT_OS_ANDROID_FD" not in os.environ
+with socket.socket() as s:
+    assert s.connect_ex(("127.0.0.1", 5037)) == errno.EACCES
+"""
+        states = iter([android.Observation("READY", 7), android.Observation("WAITING_DEVICE"),
+                       android.Observation("READY", 8), android.Observation("INACTIVE")])
+
+        def probe(*, policy, **selection):
+            self.assertEqual(selection, target)
+            self.assertTrue(policy())
+            return next(states)
+
+        with (patch.dict(os.environ, LUCHTAR_ADB_ISOLATION="1"),
+              patch.object(android, "POLICY", registration),
+              patch.object(android, "_registered", return_value=b"a" * 64),
+              patch.object(android, "observe", side_effect=probe)):
+            first = self.jobs.submit(self.actor, [sys.executable, "-c", consumer], str(self.cwd),
+                                     "phone", android_qa=target)["job_id"]
+            other = self.jobs.submit(self.actor, [sys.executable, "-c", ordinary], str(sibling),
+                                     "ordinary")["job_id"]
+            run_pending(self.jobs, enabled=lambda: True)
+        for job in (first, other):
+            self.assertEqual(self.status(job)["state"], "SUCCEEDED",
+                             self.jobs.evidence(self.actor, job, "stderr", 0, 1024)["log"]["text"])
+
     def test_monitor_pages_preserve_focus_filters_counts_and_owner(self):
         from project_os_bridge.admin import monitor_snapshot
         service = Maintenance(self.root, self.cwd)

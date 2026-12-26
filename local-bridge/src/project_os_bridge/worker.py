@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 
+from .android import ANDROID_FD, attach_android
 from .core import LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, SLOT_LIMIT, checkout_scope, now
 from .lifecycle import UNIT
 from .private_paths import private_directory, private_file
@@ -191,7 +192,7 @@ def dispatch(jobs, job, enabled):
             env = dict(os.environ)
             # Native clients can preserve structured evidence in the existing Job directory.
             env["PROJECT_OS_JOB_EVIDENCE"] = str(path)
-            for key in (VISUAL_FD, "INVOCATION_ID", "CONTROL_PLANE_API_KEY", "CONTROL_PLANE_TUNNEL_ID"):
+            for key in (ANDROID_FD, VISUAL_FD, "INVOCATION_ID", "CONTROL_PLANE_API_KEY", "CONTROL_PLANE_TUNNEL_ID"):
                 env.pop(key, None)
             directory = Path(job["cwd"])
             created = None
@@ -212,13 +213,22 @@ def dispatch(jobs, job, enabled):
                 producer = resources.enter_context(attach_visual(jobs, ident, payload["visual"]))
                 env[VISUAL_FD] = str(producer.fileno())
                 inherited += (producer.fileno(),)
+            android = None
+            if "android_qa" in payload:
+                def active():
+                    return enabled() and not jobs.cancellation_requested(ident)
+
+                android = resources.enter_context(attach_android(payload["android_qa"], active))
+                env[ANDROID_FD] = str(android.fileno())
+                inherited += (android.fileno(),)
             owner = subprocess.Popen(
                 [sys.executable, "-I", str(Path(__file__).with_name("process_owner.py")),
                  str(control), str(result_path), *payload["argv"]],
                 cwd=job["cwd"], env=env, stdin=stdinput, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, pass_fds=inherited, start_new_session=True)
-            if producer is not None:
-                producer.close()
+            for client in (producer, android):
+                if client is not None:
+                    client.close()
             resources.enter_context(owner.stdout)
             resources.enter_context(owner.stderr)
             os.close(control)
