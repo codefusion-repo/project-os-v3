@@ -707,8 +707,179 @@ def hold_bridge():
         os.close(fd)
 
 
+# The Windows owner provisions one opt-in device per distribution. The
+# protected file doubles as a lease: process exit releases the lock in-kernel.
+USB_POLICY = Path("/etc/luchtar-android-usb")
+USB_SYS = Path("/sys/bus/usb/devices")
+
+
+def usb_device(fingerprint):
+    """Resolve a fresh, unique USB/IP device, never a cached bus or node."""
+    matches = []
+    for link in USB_SYS.iterdir():
+        if not re.fullmatch(r"\d+-\d+(?:\.\d+)*", link.name):
+            continue
+        device = link.resolve(strict=True)
+        if not any(p.name.startswith("vhci_hcd.") for p in device.parents):
+            continue
+        if not (device / "serial").is_file():
+            continue
+        vendor, product, serial = [(device / field).read_text().strip().lower()
+                                   for field in ("idVendor", "idProduct", "serial")]
+        if not re.fullmatch(r"[a-z0-9._-]{6,128}", serial):
+            continue
+        identity = f"{vendor}:{product}:{serial}".encode("ascii")
+        if hashlib.sha256(identity).hexdigest() == fingerprint:
+            matches.append(device)
+    require(len(matches) == 1, "USB ausente o ambiguo.")
+    device = matches[0]
+    fields = ("bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol")
+    interfaces = [entry for entry in device.glob(device.name + ":*")
+                  if [(entry / key).read_text().strip() for key in fields] == ["ff", "42", "01"]]
+    require(len(interfaces) == 1, "Interfaz ADB ausente o ambigua.")
+    bus, number = [int((device / field).read_text()) for field in ("busnum", "devnum")]
+    major, minor = map(int, (device / "dev").read_text().split(":"))
+    require(major == 189 and 1 <= bus <= 999 and 1 <= number <= 127, "Nodo USB inválido.")
+    return Path(f"/dev/bus/usb/{bus:03d}/{number:03d}"), os.makedev(major, minor)
+
+
+def check_usb_group(user):
+    group = grp.getgrgid(user.pw_gid)
+    require(user.pw_gid >= 1000 and group.gr_name == user.pw_name
+            and not set(group.gr_mem) - {user.pw_name}
+            and not any(p.pw_gid == user.pw_gid and p.pw_uid != user.pw_uid for p in pwd.getpwall()),
+            "USB requiere un grupo privado para la cuenta operativa.")
+
+
+def enroll_usb(user, fingerprint):
+    require(re.fullmatch("[0-9a-f]{64}", fingerprint), "Identidad USB inválida.")
+    require(not trusted(USB_POLICY, missing=True), "Revoca primero el dispositivo anterior.")
+    # Windows may report attach before sysfs has published the interfaces.
+    for attempt in range(6):
+        try:
+            usb_device(fingerprint)
+            break
+        except (OSError, SystemExit):
+            if attempt == 5:
+                raise
+            time.sleep(0.5)
+    with USB_POLICY.open("xb") as policy:
+        try:
+            os.fchown(policy.fileno(), 0, user.pw_gid)
+            policy.write((fingerprint + "\n").encode("ascii"))
+            policy.flush()
+            os.fchmod(policy.fileno(), 0o640)
+        except OSError:
+            USB_POLICY.unlink()
+            raise
+
+
+def usb_requested(policy):
+    if not os.fstat(policy.fileno()).st_nlink:
+        return False
+    try:
+        fcntl.flock(policy, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    fcntl.flock(policy, fcntl.LOCK_UN)
+    return False
+
+
+@contextmanager
+def usb_access(fd, expected, gid):
+    # Pin the opened node through cleanup. A new enumeration can reuse its path.
+    info = os.fstat(fd)
+    mode = stat.S_IMODE(info.st_mode)
+    require(stat.S_ISCHR(info.st_mode) and info.st_rdev == expected and info.st_uid == 0
+            and info.st_gid in (0, gid) and mode in (0o600, 0o640, 0o644, 0o660, 0o664)
+            and "system.posix_acl_access" not in os.listxattr(fd), "Permisos USB ajenos.")
+    try:
+        os.fchown(fd, -1, gid)
+        os.fchmod(fd, 0o660)
+        yield
+    finally:
+        os.fchown(fd, -1, info.st_gid)
+        os.fchmod(fd, mode)
+
+
+def grant_usb(policy, fingerprint, user):
+    require(usb_requested(policy), "Sesión USB inactiva.")
+    node, expected = usb_device(fingerprint)
+    for parent in reversed(node.parents):
+        trusted_parent(parent)
+    fd = os.open(node, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        require(usb_device(fingerprint) == (node, expected) and usb_requested(policy),
+                "Cambió el dispositivo o terminó la sesión.")
+        with usb_access(fd, expected, user.pw_gid):
+            while usb_requested(policy) and os.fstat(fd).st_nlink:
+                time.sleep(1)
+                if usb_device(fingerprint) != (node, expected):
+                    break
+    finally:
+        os.close(fd)
+
+
+def usb_session(policy, fingerprint, duration):
+    require(1 <= duration <= 3600, "Duración USB inválida.")
+    try:
+        fcntl.flock(policy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit("Ya hay una sesión USB activa.") from None
+    deadline = time.monotonic() + duration
+    previous = None
+    while os.fstat(policy.fileno()).st_nlink and time.monotonic() < deadline:
+        try:
+            node, _ = usb_device(fingerprint)
+            state = "USB_READY" if os.access(node, os.R_OK | os.W_OK) else "USB_WAITING_ACCESS"
+        except (OSError, SystemExit):
+            state = "USB_WAITING_DEVICE"
+        if state != previous:
+            print(state, flush=True)
+            previous = state
+        time.sleep(1)
+
+
+def usb_action(user, action, args):
+    admin = action in ("usb-enroll", "usb-revoke", "usb-grant")
+    uid = 0 if admin else user.pw_uid
+    require(os.getuid() == os.geteuid() == uid and not os.environ.get("WSL_INTEROP"),
+            "Contexto USB inválido.")
+    require(len(args) == int(action in ("usb-enroll", "usb-session")), "Argumentos USB inválidos.")
+    os.umask(0o077)
+    if admin:
+        os.environ.clear()
+        os.environ.update(SYSTEM)
+    if action != "usb-revoke":
+        check_usb_group(user)
+    if action in ("usb-enroll", "usb-grant", "usb-session"):
+        operational(user, native=not admin)
+        effective(CONF.stat().st_mtime, [], quiet=True)
+    if action == "usb-enroll":
+        return enroll_usb(user, args[0])
+    info = trusted(USB_POLICY)
+    require(info.st_gid == user.pw_gid and stat.S_IMODE(info.st_mode) == 0o640
+            and info.st_size == 65, "Registro USB inválido.")
+    with USB_POLICY.open("r+" if action == "usb-grant" else "r", encoding="ascii") as policy:
+        fingerprint = policy.read().strip()
+        require(re.fullmatch("[0-9a-f]{64}", fingerprint), "Registro USB inválido.")
+        if action == "usb-revoke":
+            USB_POLICY.unlink()
+        elif action == "usb-state":
+            print(fingerprint if usb_requested(policy) else "idle")
+        elif action == "usb-grant":
+            # POSIX record locks are independent of the operator's flock on Linux.
+            # Two supervisors must never save and restore each other's permissions.
+            fcntl.lockf(policy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            grant_usb(policy, fingerprint, user)
+        elif action == "usb-session":
+            usb_session(policy, fingerprint, int(args[0]))
+
+
 def dispatch(name, action, args):
     user = account(name)
+    if action in ("usb-enroll", "usb-state", "usb-session", "usb-revoke", "usb-grant"):
+        return usb_action(user, action, args)
     if action == "apt":
         versioned = (len(args) == 3 and args[0] in ("install", "upgrade")
                      and args[1] in ("git", "gh", "adb")

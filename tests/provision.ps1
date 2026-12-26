@@ -892,3 +892,55 @@ exit "$code"
 } finally {
     [IO.Directory]::Delete($dir, $true)
 }
+
+# Isolate command doubles from the installer's existing tests.
+& {
+    $fingerprint = '71659b124b995a1df39f6aca94a88703a2464d854a51c579da7e4954a103f645'
+    $phone = @{InstanceId='USB\VID_1234&PID_ABCD\TestPhone1'; BusId='1-3'; PersistedGuid='fixture'; ClientIPAddress=$null; IsForced=$false}
+    Assert-True ((Get-UsbIdentity $phone) -ceq $fingerprint) 'misma huella Windows y WSL'
+    $other = $phone.Clone()
+    $other.InstanceId = 'USB\VID_1234&PID_ABCD\OtherPhone'
+    Assert-True (!(Find-TrustedUsb @($other) $fingerprint)) 'otro telefono en el mismo puerto'
+    $other.BusId = '1-9'
+    $other.InstanceId = $phone.InstanceId
+    Assert-True (!(Find-TrustedUsb @($phone,$other) $fingerprint)) 'rechazar serie duplicada'
+    $other.InstanceId = 'USB\VID_1234&PID_ABCD\7&1aaa&0&4'
+    Assert-True (!(Get-UsbIdentity $other)) 'no confiar en ruta de Windows'
+    $other = $phone.Clone()
+    $other.PersistedGuid = $null
+    Assert-True (!(Find-TrustedUsb @($other) $fingerprint)) 'no compartir automaticamente'
+    $prior = $script:Usbipd
+    $script:Usbipd = 'Invoke-FixtureUsbipd'
+    $calls = [Collections.Generic.List[string]]::new()
+    function Get-WslText { return 'Distro' }
+    function Get-UsbInventory { return $phone }
+    function Invoke-FixtureUsbipd {
+        $calls.Add(($args -join ' '))
+        $global:LASTEXITCODE = 0
+    }
+    function Invoke-UsbEntry($Name, $Action) {
+        if ($Action -eq 'usb-state') { return $requested }
+        $calls.Add($Action)
+    }
+    try {
+        $requested = 'idle'
+        Sync-TrustedUsb 'Distro'
+        Assert-True (!$calls.Count) 'ningun attach fuera de sesion'
+        $requested = $fingerprint
+        Sync-TrustedUsb 'Otra'
+        Assert-True (!$calls.Count) 'no iniciar una distribucion parada'
+        Sync-TrustedUsb 'Distro'
+        $phone.ClientIPAddress = '127.0.0.1'
+        Sync-TrustedUsb 'Distro'
+        $phone.ClientIPAddress = $null
+        $phone.BusId = '2-7'
+        Sync-TrustedUsb 'Distro'
+        Assert-True (($calls -join ',') -ceq 'attach --wsl Distro --busid 1-3,usb-grant,usb-grant,attach --wsl Distro --busid 2-7,usb-grant') 'reutilizacion y cambio de puerto'
+        $old = $phone.Clone()
+        $phone.BusId = '1-4'
+        Assert-Blocked { Connect-TrustedUsb 'Distro' $fingerprint $old } 'Cambio el destino'
+        Assert-True ($calls.Count -eq 5) 'rechazo sin envio tras cambio de puerto'
+    } finally {
+        $script:Usbipd = $prior
+    }
+}

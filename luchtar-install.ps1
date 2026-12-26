@@ -1,6 +1,7 @@
 # Windows PowerShell 5.1 or PowerShell 7. No Git or Linux interop required.
 [CmdletBinding()]
-param([Parameter(Position=0)][string]$Distribution, [switch]$Reparar)
+param([Parameter(Position=0)][string]$Distribution, [switch]$Reparar,
+      [ValidateSet('Registrar','Vigilar','Estado','Revocar')][string]$AndroidUsb, [string]$BusId)
 $script:Repo = 'https://api.github.com/repos/codefusion-repo/project-os-v3'
 $ErrorActionPreference = 'Stop'
 
@@ -565,6 +566,152 @@ function Register-Luchtar($Source, $Target, $Key) {
     }
 }
 
+# Bind a stable USB instance to the WSL operator. Never persist a BUSID.
+function Get-UsbIdentity($Device) {
+    if ($Device.InstanceId -notmatch '^USB\\VID_([0-9a-f]{4})&PID_([0-9a-f]{4})\\([a-z0-9._-]{6,128})$') {
+        return $null
+    }
+    $value = ($Matches[1] + ':' + $Matches[2] + ':' + $Matches[3]).ToLowerInvariant()
+    return Get-Sha256 ([Text.Encoding]::ASCII.GetBytes($value))
+}
+
+function Get-UsbInventory {
+    $json = & $script:Usbipd state 2>$null
+    if ($LASTEXITCODE) { throw 'usbipd state no disponible.' }
+    $state = ($json -join [Environment]::NewLine) | ConvertFrom-Json
+    if ($null -eq $state.Devices) { throw 'Inventario USB incompatible.' }
+    return $state.Devices
+}
+
+function Find-TrustedUsb($Devices, $Fingerprint) {
+    if ($Fingerprint -cnotmatch '^[a-f0-9]{64}$') { throw 'Identidad USB invalida.' }
+    $rows = @($Devices | Where-Object { $_.BusId -and (Get-UsbIdentity $_) -ceq $Fingerprint })
+    if ($rows.Count -ne 1) { return $null }
+    $device = $rows[0]
+    if ($device.BusId -notmatch '^[1-9][0-9]*-[1-9][0-9]*$' -or !$device.PersistedGuid -or
+        $device.IsForced -or @($Devices | Where-Object { $_.BusId -eq $device.BusId }).Count -ne 1) {
+        return $null
+    }
+    return $device
+}
+
+function Invoke-UsbEntry($Name, $Action, $Fingerprint) {
+    $arguments = @('--distribution', $Name, '--cd', '/')
+    if ($Action -ne 'usb-state') {
+        if ($Action -notin 'usb-enroll','usb-grant','usb-revoke') { throw 'Accion USB invalida.' }
+        $arguments += @('--user','root')
+    }
+    $arguments += @('--exec','/usr/bin/env','-i','/usr/local/sbin/luchtar',$Action)
+    if ($Action -eq 'usb-enroll') {
+        if ($Fingerprint -cnotmatch '^[0-9a-f]{64}$') { throw 'Identidad USB invalida.' }
+        $arguments += $Fingerprint
+    }
+    $result = & $script:Wsl @arguments
+    if ($LASTEXITCODE) { throw 'Entrada USB no disponible. Revisa la preparacion de la distribucion.' }
+    return ($result -join '').Replace([string][char]0, '').Trim()
+}
+
+function Connect-TrustedUsb($Name, $Fingerprint, $Device) {
+    # usbipd accepts a location. Resolve again immediately before attach,
+    # then let the Linux side verify identity independently before access.
+    $current = Find-TrustedUsb @(Get-UsbInventory) $Fingerprint
+    if (!$current -or $current.BusId -ne $Device.BusId -or
+        $current.PersistedGuid -ne $Device.PersistedGuid) { throw 'Cambio el destino USB.' }
+    if (!$current.ClientIPAddress) {
+        $null = & $script:Usbipd attach --wsl $Name --busid $current.BusId 2>$null
+        if ($LASTEXITCODE) { throw 'No se confirmo la conexion USB/IP.' }
+    }
+}
+
+function Sync-TrustedUsb($Name) {
+    $running = (Get-WslText @('--list','--running','--quiet')) -split '\r?\n'
+    if ($Name -notin $running) { return }
+    $fingerprint = Invoke-UsbEntry $Name 'usb-state'
+    if ($fingerprint -eq 'idle') { return }
+    $device = Find-TrustedUsb @(Get-UsbInventory) $fingerprint
+    if (!$device) { return }
+    if ((Invoke-UsbEntry $Name 'usb-state') -cne $fingerprint) { return }
+    Connect-TrustedUsb $Name $fingerprint $device
+    $null = Invoke-UsbEntry $Name 'usb-grant'
+}
+
+function Get-UsbMonitorArguments($Name, $Target) {
+    return '-NoProfile -NonInteractive -WindowStyle Hidden -File "' + $Target + '" -AndroidUsb Vigilar -Distribution "' + $Name + '"'
+}
+
+function Register-UsbMonitor($TaskName, $Name, $Target) {
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $arguments = Get-UsbMonitorArguments $Name $Target
+    $action = New-ScheduledTaskAction -Execute $shell -Argument $arguments
+    $null = Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings
+}
+
+function Invoke-AndroidUsb($Name, $Mode, $Bus, $Target) {
+    Assert-Name $Name
+    if ($Name -notmatch '^[a-zA-Z0-9_.-]+$') { throw 'Nombre incompatible con la tarea USB.' }
+    $script:Usbipd = Join-Path $env:ProgramFiles 'usbipd-win\usbipd.exe'
+    $task = 'Luchtar-Android-' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value + '-' + $Name
+    if ($Mode -eq 'Vigilar') {
+        $delay = 3
+        while (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) {
+            try {
+                Sync-TrustedUsb $Name
+                $delay = 3
+            } catch {
+                $delay = [Math]::Min(30, 2 * $delay)
+            }
+            Start-Sleep -Seconds $delay
+        }
+        return
+    }
+    Assert-Wsl2 $Name
+    $existing = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+    if ($existing) {
+        $expected = Get-UsbMonitorArguments $Name $Target
+        if (@($existing.Actions).Count -ne 1 -or $existing.Actions[0].Arguments -cne $expected) {
+            throw 'Tarea USB ajena. Se conserva.'
+        }
+    }
+    if ($Mode -eq 'Estado') {
+        $status = Invoke-UsbEntry $Name 'usb-state'
+        if ($status -eq 'idle') { Write-Host 'USB registrado, sin sesion.' }
+        elseif ($status -cmatch '^[a-f0-9]{64}$') { Write-Host 'Sesion USB solicitada. Verifica el transporte ADB.' }
+        Write-Host "Supervisor: $($existing.State)"
+        return
+    }
+    if ($Mode -eq 'Revocar') {
+        $null = Invoke-UsbEntry $Name 'usb-revoke'
+        if ($existing) { Unregister-ScheduledTask -TaskName $task -Confirm:$false }
+        return
+    }
+    if ($existing) { throw 'Ya existe un supervisor. Revisa Estado antes de cambiar de dispositivo.' }
+    if ($Bus -notmatch '^[1-9][0-9]*-[1-9][0-9]*$') { throw 'Indica el BusId de usbipd list.' }
+    $devices = @(Get-UsbInventory)
+    $rows = @($devices | Where-Object { $_.BusId -eq $Bus })
+    if ($rows.Count -ne 1) { throw 'No se encontro un destino unico.' }
+    $fingerprint = Get-UsbIdentity $rows[0]
+    $device = Find-TrustedUsb $devices $fingerprint
+    if (!$device) { throw 'Requiere un dispositivo unico, compartido y con serie estable.' }
+    if ((Read-Host "Confirma tu Android en $Bus para $Name. Conectar ahora y recuperar durante QA al iniciar sesion de Windows [s/N]") -ne 's') { return }
+    Connect-TrustedUsb $Name $fingerprint $device
+    $null = Invoke-UsbEntry $Name 'usb-enroll' $fingerprint
+    $created = $false
+    try {
+        Register-UsbMonitor $task $Name $Target
+        $created = $true
+        Start-ScheduledTask -TaskName $task
+    } catch {
+        $null = Invoke-UsbEntry $Name 'usb-revoke'
+        if ($created) { Unregister-ScheduledTask -TaskName $task -Confirm:$false }
+        throw 'No se pudo iniciar el supervisor USB.'
+    }
+    Write-Host 'Android registrado. La autorizacion RSA se comprueba en el dispositivo.'
+}
+
 function Start-Luchtar($Name, $Selection) {
     $script:Support = Initialize-Wsl
     $names = (Get-WslText @('--list','--all','--quiet')) -split '\r?\n'
@@ -820,6 +967,12 @@ if ($MyInvocation.InvocationName -ne '.') {
         $record = Read-AdministrativeRecord $target
         $script:AdministrativeDigest = $record.Digest
         $script:RegisteredRevision = $record.Revision
+        if ($AndroidUsb) {
+            if ($Reparar) { throw 'Separa la reparacion de las operaciones USB.' }
+            if (!$Distribution) { $Distribution = [IO.File]::ReadAllText((Join-Path $dir 'distribution.txt')) }
+            Invoke-AndroidUsb $Distribution $AndroidUsb $BusId $target
+            exit 0
+        }
         Start-Luchtar $Distribution (Join-Path $dir 'distribution.txt')
         exit 0
     } catch {
