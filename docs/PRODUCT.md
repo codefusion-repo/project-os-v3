@@ -208,6 +208,16 @@ La cuenta debe estar en gcloud. Si falta, la operación se detiene. La lectura u
 
 **Revocar acceso de esta cuenta** solicita confirmación. [La revocación de un usuario](https://docs.cloud.google.com/sdk/gcloud/reference/auth/revoke) invalida su token y puede interrumpir otras operaciones que lo utilicen. Para cambiar de cuenta basta elegir otra. Consulta la [prueba en TUI y Jobs](../local-bridge/WSL-VALIDATION.md#google-cloud-cli-y-jobs).
 
+### ADB
+
+En **Integraciones → ADB**, Configurar y Reconectar aceptan un destino TCP `host:puerto` o `[IPv6]:puerto` ya habilitado. Deja el campo vacío para verificar el transporte actual. Consultar el inventario puede iniciar el servidor ADB local. Verificar pide elegir cuando hay varios destinos y muestra su estado. Un transporte offline, sin autorización o sin permisos USB requiere atención aunque otro esté conectado. Los números de transporte son temporales.
+
+Desconectar ofrece solo destinos TCP explícitos. Tras confirmar, vuelve a comprobar el destino y su ID antes de solicitar la retirada. Mientras el Bridge no declare qué transporte usa cada Job, se aplaza la retirada si hay Jobs activos, en cola o sin verificar. La consulta sigue disponible. Si falla la operación, falta el ID o cambia el inventario de otros destinos, comprueba el estado antes de reintentar. Para recuperar el acceso, usa Reconectar con el mismo endpoint.
+
+**Prueba en emuladores descartables autorizados.** Con dos destinos TCP de prueba ya disponibles, verifica cada uno. Cancela la retirada del primero y comprueba que ambos siguen conectados. Repite con un Job de prueba activo y verifica que se conserva la conexión. Al finalizar el Job, retira solo el primero, verifica el segundo y reconecta el primero. Si cambia el ID entre selección y confirmación, debe conservarse la nueva conexión. No uses dispositivos personales ni abras puertos para esta comprobación.
+
+Esto verifica el transporte. El [QA de aplicaciones y vídeo en directo](https://github.com/codefusion-repo/project-os-v3/issues/17) queda pendiente, incluido el alta opcional de teléfonos de confianza y la sesión derivada del encargo en el chat sin aprobación adicional en la TUI.
+
 ### Google Play
 
 En **Integraciones → Google Cloud CLI** conecta la cuenta de origen. Google Play reutiliza esa sesión nativa de gcloud.

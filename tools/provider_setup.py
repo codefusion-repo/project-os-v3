@@ -28,6 +28,7 @@ import urllib.error
 from urllib.parse import urlsplit, urlencode
 import zipfile
 from pathlib import Path
+from typing import NamedTuple
 
 MODES = ("terminal", "chatgpt", "both")
 ORIGIN = "https://github.com/codefusion-repo/project-os-v3.git"
@@ -417,7 +418,7 @@ PROVIDER_GUIDANCE = {
     "ADB": (
         "Inicia únicamente el emulador o dispositivo autorizado y prepara el transporte nativo.",
         "Configurar admite host:puerto para TCP; vacío comprueba el transporte actual.",
-        "Verificar distingue dispositivos activos y pendientes; no habilita acceso adicional."),
+        "Verificar permite elegir un transporte. Desconectar solo retira el destino TCP confirmado."),
 }
 
 
@@ -4872,6 +4873,147 @@ def verify_cloud_cli(name, provider, ui, *, root, run, interactive, observe, dia
     return report("token_available", [context[0], "Token disponible en gcloud (puede estar en caché).", context[1]])
 
 
+ADB_STATES = {
+    "device": "conectado",
+    "offline": "offline",
+    "unauthorized": "sin autorización",
+    "no permissions": "sin permisos USB",
+}
+
+
+def adb_endpoint(value):
+    match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:]+\]):([0-9]{1,5})", value)
+    if not match or not 1 <= int(match[2]) <= 65535:
+        return None
+    if match[1].startswith("["):
+        try:
+            socket.inet_pton(socket.AF_INET6, match[1][1:-1])
+        except OSError:
+            return None
+    return f"{match[1]}:{int(match[2])}"
+
+
+class AdbTransport(NamedTuple):
+    serial: str
+    state: str
+    transport_id: str
+    usb: bool
+
+    @property
+    def endpoint(self):
+        if self.usb or adb_endpoint(self.serial) != self.serial:
+            return None
+        return self.serial
+
+    @property
+    def label(self):
+        if self.endpoint:
+            return "TCP · " + self.endpoint
+        if re.fullmatch(r"emulator-[0-9]+", self.serial):
+            return "Emulador · " + self.serial
+        return f"USB/local · transporte {self.transport_id or 'sin ID'}"
+
+    @property
+    def description(self):
+        return f"{self.label} · {ADB_STATES.get(self.state, 'estado desconocido')}"
+
+
+def adb_inventory(run):
+    code, output = run(["adb", "devices", "-l"])
+    lines = output.splitlines()
+    if code or not lines or lines[0].strip() != "List of devices attached":
+        return None
+    devices = {}
+    seen_ids = set()
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        fields = line.split()
+        if len(fields) < 2 or fields[0] in devices:
+            return None
+        serial, state, *details = fields
+        if fields[1:3] == ["no", "permissions"]:
+            state = "no permissions"
+        ids = [item.removeprefix("transport_id:") for item in details if item.startswith("transport_id:")]
+        if ids:
+            if len(ids) != 1 or not re.fullmatch(r"[0-9]+", ids[0]) or ids[0] in seen_ids:
+                return None
+            seen_ids.add(ids[0])
+        usb = state == "no permissions" or any(item.startswith("usb:") for item in details)
+        devices[serial] = AdbTransport(serial, state, ids[0] if ids else "", usb)
+    return devices
+
+
+def select_adb_transport(ui, run, *, endpoint=None, tcp_only=False):
+    devices = adb_inventory(run)
+    if devices is None:
+        ui.show("ADB", ["Inventario fallido o ambiguo. Comprueba el servidor y los transportes."])
+        return None
+    if endpoint:
+        device = devices.get(endpoint)
+        if not device or device.endpoint != endpoint:
+            ui.show("ADB", [f"TCP · {endpoint} · ausente"])
+            return None
+        return device
+    choices = [device for device in devices.values() if not tcp_only or device.endpoint]
+    if not choices:
+        ui.show("ADB", ["Sin transportes TCP para desconectar." if tcp_only else "Dispositivo ausente."])
+        return None
+    if len(choices) == 1:
+        return choices[0]
+    if len({device.label for device in choices}) != len(choices):
+        ui.show("ADB", ["Transportes ambiguos. No se pudo distinguir cada destino."])
+        return None
+    options = [(str(i), device.description) for i, device in enumerate(choices)]
+    choice = ui.menu("ADB · Selecciona un transporte", options + [("back", "Volver")], focus="back")
+    if choice in (None, "back"):
+        return None
+    selected = choices[int(choice)]
+    if not tcp_only:
+        current = adb_inventory(run)
+        if not current or current.get(selected.serial) != selected:
+            ui.show("ADB", ["El transporte cambió o no se pudo verificar. Actualiza la lista."])
+            return None
+    return selected
+
+
+def verify_adb(ui, run, endpoint):
+    device = select_adb_transport(ui, run, endpoint=endpoint)
+    if not device:
+        return False
+    ui.show("ADB", [device.description])
+    return device.state == "device"
+
+
+def remove_adb_endpoint(run, selected):
+    before = adb_inventory(run)
+    if not selected.endpoint or not selected.transport_id or not before or before.get(selected.serial) != selected:
+        return False, "El destino cambió o no se pudo verificar. No se solicitó la desconexión."
+    code, _ = run(["adb", "disconnect", selected.endpoint])
+    after = adb_inventory(run)
+    if code:
+        return False, "Falló la desconexión o se agotó el tiempo. Verifica antes de reintentar."
+    del before[selected.serial]
+    if after is None or selected.serial in after or not before.items() <= after.items():
+        return False, "Desconexión sin confirmar. Actualiza el inventario."
+    return True, "Desconexión TCP confirmada."
+
+
+def disconnect_adb(ui, run, guard):
+    if not ui.confirm("Consultar transportes TCP", ["adb devices puede iniciar el servidor ADB local."]):
+        return False
+    selected = select_adb_transport(ui, run, tcp_only=True)
+    if not selected or not ui.confirm("Desconectar ADB", [selected.description, "Retirar solo este destino TCP."]):
+        return False
+    with (guard() if guard else nullcontext(False)) as available:
+        if available:
+            ok, message = remove_adb_endpoint(run, selected)
+        else:
+            ok, message = False, "Hay Jobs activos o sin verificar. Se conserva la conexión."
+    ui.show("ADB", [selected.label, message])
+    return ok
+
+
 def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=None, observe=None,
                   interactive=False, diagnose=None, profile="DEFAULT", account=None):
     if name == "Vercel":
@@ -4924,23 +5066,7 @@ def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=
         if adb_serial is None and not ui.confirm("Consultar dispositivos ADB", [
                 "adb devices puede iniciar el servidor ADB local.", provider["help"]]):
             return False
-        rc, output = run(["adb", "devices"])
-        devices = {parts[0]: parts[1] for line in output.splitlines()[1:]
-                   if len(parts := line.split()) >= 2}
-        if adb_serial is not None:
-            state = devices.get(adb_serial)
-            ui.show(name, ["Consulta ADB fallida." if rc else {
-                "device": "Dispositivo TCP activo.",
-                "offline": "Dispositivo TCP offline.",
-                "unauthorized": "Dispositivo TCP sin autorización.",
-            }.get(state, "Dispositivo TCP sin estado confirmado.")])
-            return rc == 0 and state == "device"
-        states = list(devices.values())
-        ui.show(name, ["Dispositivos activos: " + str(states.count("device")),
-                       "Offline: " + str(states.count("offline")),
-                       "Sin autorización: " + str(states.count("unauthorized"))]
-                if not rc else ["Consulta ADB fallida."])
-        return rc == 0 and "device" in states
+        return verify_adb(ui, run, adb_serial)
     if name == "GitHub CLI" and not prepare_native_gh(ui, verify_only=True):
         ui.show(name, ["Configuración privada o sesión pendiente. Usa Configurar o Reconectar."])
         return False
@@ -4965,7 +5091,7 @@ def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=
     return ok
 
 
-def native_disconnect(name, provider, ui, *, root, run=None, launch=None, account=None):
+def native_disconnect(name, provider, ui, *, root, run=None, launch=None, account=None, adb_guard=None):
     if name in CLOUD_VERIFY_SCOPE:
         return disconnect_cloud_cli(name, ui, run, launch, root)
     run = run or (lambda args: probe(args, cwd=root))
@@ -5010,15 +5136,7 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None, accoun
                        "Retirada sin confirmar. Comprueba las sesiones de Firebase CLI antes de reintentar."])
         return removed
     if name == "ADB":
-        if not ui.confirm("Desconectar ADB", [
-                "Desconecta los transportes TCP del servidor ADB local.",
-                "No apaga emuladores, no desconecta USB y no revoca permisos de proyectos."]):
-            return False
-        if launch(["adb", "disconnect"]):
-            ui.show(name, ["Desconexión TCP no confirmada."])
-            return False
-        ui.show(name, ["ADB confirmó la desconexión TCP."])
-        return True
+        return disconnect_adb(ui, run, adb_guard)
     if name == "Infisical":
         if account is None and os.path.lexists(infisical_machine_path().parent):
             method = ui.menu("Desconectar Infisical", [
@@ -5659,16 +5777,18 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
             return edit_git_identity(ui, run, launch)
         return native_verify(name, provider, ui, root=root, run=run)
     if name == "ADB":
-        endpoint = ui.entry("Dispositivo TCP host:puerto (vacío para verificar USB o transporte actual)")
-        if endpoint:
-            match = re.fullmatch(r"([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\]):([0-9]{1,5})", endpoint)
-            if not match or not 1 <= int(match[2]) <= 65535:
-                ui.show(name, ["Dirección TCP inválida."])
-                return False
-            endpoint = f"{match[1]}:{int(match[2])}"
-            if launch(["adb", "connect", endpoint]):
-                return False
-        return native_verify(name, provider, ui, root=root, run=run, which=which, adb_serial=endpoint or None)
+        address = ui.entry("Destino TCP host:puerto (vacío para verificar el transporte actual)")
+        if not address:
+            return native_verify(name, provider, ui, root=root, run=run, which=which)
+        endpoint = adb_endpoint(address)
+        if not endpoint:
+            ui.show(name, ["Dirección TCP inválida."])
+            return False
+        code, _ = run(["adb", "connect", endpoint])
+        if code:
+            ui.show(name, [f"TCP · {endpoint} · conexión fallida o tiempo agotado."])
+            return False
+        return native_verify(name, provider, ui, root=root, run=run, which=which, adb_serial=endpoint)
     if name == "Firebase":
         accounts = firebase_accounts(run)
         if accounts is None or edit:

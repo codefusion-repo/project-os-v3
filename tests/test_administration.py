@@ -1736,6 +1736,42 @@ class CleanInstallRegressions(unittest.TestCase):
         for bad in ("http://example.com", "https://user:password@example.com", "https://example.com/api"):
             self.assertIsNone(setup.infisical_domain(bad))
 
+    def test_adb_disconnect_guards_job_admission_after_confirmation(self):
+        with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)):
+            ui = Mock()
+            admin = tui.Administration(selector, setup, ui=ui)
+            directory = admin.instance / "service" / "maintenance"
+            directory.mkdir(mode=0o700, parents=True)
+            idle = dict(jobs_unverified=False, active_jobs=0, unconfirmed_process_trees=0)
+            header = "List of devices attached\n"
+            row = "host:5555 device transport_id:1\n"
+
+            def observe(args, **kwargs):
+                if args[1] == "disconnect":
+                    with self.assertRaises(BlockingIOError), setup.private_lock(directory / "lock"):
+                        pass
+                    return 0, ""
+                self.assertEqual(args, ["adb", "devices", "-l"])
+                return 0, header + (row if probe.call_count < 4 else "")
+
+            for override in ({"active_jobs": 1}, {"unconfirmed_process_trees": 1},
+                             {"jobs_unverified": True}, {"unavailable": True}, {}):
+                ui.menu.side_effect = ["disconnect", "back"]
+                with (self.subTest(override=override),
+                      patch.object(setup, "native_detect", return_value="Instalado"),
+                      patch.object(setup, "probe", side_effect=observe) as probe,
+                      patch.object(admin, "status", return_value=idle | override) as status):
+                    admin.native("ADB")
+                    status.assert_called_once()
+                    if override:
+                        self.assertEqual(probe.call_count, 1)
+                        self.assertIn("Jobs activos", str(ui.show.call_args))
+                    else:
+                        self.assertEqual(probe.call_count, 4)
+                        self.assertIn("confirmada", str(ui.show.call_args))
+                    with setup.private_lock(directory / "lock"):
+                        pass
+
     def test_native_menu_separates_intents(self):
         ui = Mock()
         ui.menu.side_effect = ["configure", "repair", "verify", "disconnect", "back"]

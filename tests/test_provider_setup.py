@@ -1,4 +1,5 @@
 import os
+from contextlib import nullcontext
 import subprocess
 import importlib.util
 import tempfile
@@ -96,65 +97,143 @@ class GuidedActionsTests(unittest.TestCase):
         self.module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.module)
 
-    def test_adb_verification_and_setup_share_consent_and_device_states(self):
+    def test_adb_inventory_requires_consent_and_an_explicit_choice(self):
         provider = self.module.NATIVE["ADB"]
-        run = Mock(return_value=(0, "List of devices attached\none\tdevice\ntwo\toffline\nthree\tunauthorized\n"))
+        run = Mock(return_value=(0, "List of devices attached\none\tdevice transport_id:1\n"
+                                    "two\toffline transport_id:2\nthree\tunauthorized transport_id:3\n"))
         ui = Mock()
-        ui.confirm.return_value = False
         which = Mock(return_value=None)
-        with patch.object(self.module.shutil, "which", which):
-            self.assertFalse(self.module.native_verify("ADB", provider, ui, root=ROOT, run=run))
-        run.assert_not_called()
+        self.assertFalse(self.module.native_verify("ADB", provider, ui, root=ROOT, run=run, which=which))
         ui.confirm.assert_not_called()
-
         which.return_value = "/fixture/adb"
-        with patch.object(self.module.shutil, "which", which):
-            self.assertFalse(self.module.native_verify("ADB", provider, ui, root=ROOT, run=run))
-        ui.confirm.assert_called_once()
-        self.assertNotIn(["adb", "devices"], [call.args[0] for call in run.call_args_list])
+        ui.confirm.return_value = False
+        self.assertFalse(self.module.native_verify("ADB", provider, ui, root=ROOT, run=run, which=which))
+        run.assert_not_called()
 
-        # Simulate a stopped server: only the devices command starts it.
-        running = False
-
-        def adb(args):
-            nonlocal running
-            if args == ["adb", "devices"]:
-                running = True
-                return (0, "List of devices attached\none\tdevice\ntwo\toffline\nthree\tunauthorized\n")
-            return (0, "fixture version")
-
-        run.side_effect = adb
-        ui.reset_mock()
         ui.entry.return_value = ""
-        run.reset_mock()
-        ui.confirm.side_effect = lambda *_: self.assertFalse(running) or True
-        self.assertTrue(self.module.native_setup("ADB", provider, ui, root=ROOT, run=run, which=which))
-        self.assertTrue(running)
-        ui.confirm.assert_called_once()
-        self.assertEqual([call.args[0] for call in run.call_args_list].count(["adb", "devices"]), 1)
-        ui.show.assert_called_with("ADB", ["Dispositivos activos: 1", "Offline: 1", "Sin autorización: 1"])
+        ui.confirm.return_value = True
+        for choice, expected in (("0", True), ("1", False), ("2", False), ("back", False), (None, False)):
+            with self.subTest(choice=choice):
+                ui.menu.return_value = choice
+                result = self.module.native_setup("ADB", provider, ui, root=ROOT, run=run, which=which)
+                self.assertEqual(result, expected)
+        labels = [label for _, label in ui.menu.call_args.args[1]]
+        self.assertEqual(labels, ["USB/local · transporte 1 · conectado", "USB/local · transporte 2 · offline",
+                                  "USB/local · transporte 3 · sin autorización", "Volver"])
 
-    def test_adb_tcp_setup_uses_selected_serial_even_with_other_active_device(self):
+    def test_adb_verification_distinguishes_missing_permissions_and_ambiguous_results(self):
+        header = "List of devices attached\n"
+        for output, expected in (
+            (header, "ausente"),
+            (header + "???????????? no permissions (private details)", "sin permisos USB"),
+            (header + "other device\nother offline", "ambiguo"),
+            (header + "first device\nsecond device", "ambiguo"),
+            ("", "fallido"),
+            (header + "broken", "fallido"),
+        ):
+            with self.subTest(output=output):
+                ui = Mock()
+                self.assertFalse(self.module.verify_adb(ui, lambda _: (0, output), None))
+                self.assertIn(expected, str(ui.show.call_args))
+                self.assertNotIn("private details", str(ui.show.call_args))
+
+    def test_adb_tcp_setup_checks_only_requested_endpoint_and_bounds_connect(self):
         provider = self.module.NATIVE["ADB"]
         serial = "127.0.0.1:5555"
         ui = Mock()
         ui.entry.return_value = "127.0.0.1:05555"
-        ui.confirm.return_value = True
-        launch = Mock(return_value=0)
-        which = lambda _: "/fixture/adb"
-        for state, label in (("unauthorized", "sin autorización"), ("offline", "offline"), ("device", "activo")):
+        for state, label in (("unauthorized", "sin autorización"), ("offline", "offline"),
+                             ("device", "conectado"), (None, "ausente")):
             with self.subTest(state=state):
-                def run(args):
-                    if args == ["adb", "devices"]:
-                        return 0, f"List of devices attached\nother\tdevice\n{serial}\t{state}\n"
-                    return 0, "fixture version"
+                inventory = "List of devices attached\nother\tdevice\n"
+                if state:
+                    inventory += f"{serial}\t{state}\n"
+                answers = {("adb", "version"): (0, "fixture version"),
+                           ("adb", "connect", serial): (0, ""),
+                           ("adb", "devices", "-l"): (0, inventory)}
+                run = Mock(side_effect=lambda args: answers[tuple(args)])
+                result = self.module.native_setup("ADB", provider, ui, root=ROOT, run=run,
+                                                  which=lambda _: "/fixture/adb", edit=True)
+                self.assertEqual(result, state == "device")
+                run.assert_any_call(["adb", "connect", serial])
+                ui.show.assert_called_with("ADB", [f"TCP · {serial} · {label}"])
+                ui.menu.assert_not_called()
 
-                self.assertEqual(self.module.native_setup("ADB", provider, ui, root=ROOT,
-                                                          run=run, launch=launch, which=which), state == "device")
-                launch.assert_called_with(["adb", "connect", serial])
-                ui.show.assert_called_with("ADB", [f"Dispositivo TCP {label}."])
-                self.assertTrue(self.module.native_verify("ADB", provider, ui, root=ROOT, run=run, which=which))
-                self.assertIn("Dispositivos activos: " + ("2" if state == "device" else "1"), ui.show.call_args.args[1])
+    def test_adb_tcp_timeout_never_falls_back_to_another_device(self):
+        ui = Mock()
+        ui.entry.return_value = "host:5555"
+        version = subprocess.CompletedProcess([], 0, "fixture version")
+        with patch.object(subprocess, "run", side_effect=[version, subprocess.TimeoutExpired("adb", 10)]) as run:
+            self.assertFalse(self.module.native_setup("ADB", self.module.NATIVE["ADB"], ui, root=ROOT,
+                                                      which=lambda _: "/fixture/adb"))
+        self.assertEqual(run.call_args.args[0], ["adb", "connect", "host:5555"])
+        self.assertEqual(run.call_args.kwargs["timeout"], 10)
+        self.assertIn("tiempo agotado", str(ui.show.call_args))
+
+    def test_adb_disconnect_only_selected_tcp_and_rechecks_even_on_error(self):
+        header = "List of devices attached\n"
+        remaining = header + "local device usb:2 transport_id:1\nhost:5555 device transport_id:2\n"
+        endpoint = "[::1]:5555"
+        initial = remaining + endpoint + " offline transport_id:3\n"
+        for code, after, expected in ((0, remaining, True), (0, initial, False),
+                                      (0, "", False), (0, header, False), (1, remaining, False)):
+            with self.subTest(code=code, after=after):
+                ui = Mock()
+                ui.menu.return_value = "1"
+                run = Mock(side_effect=[(0, initial), (0, initial), (code, ""), (0, after)])
+                result = self.module.native_disconnect("ADB", self.module.NATIVE["ADB"], ui, root=ROOT,
+                                                       run=run, adb_guard=lambda: nullcontext(True))
+                self.assertEqual(result, expected)
+                inventory = ["adb", "devices", "-l"]
+                self.assertEqual([call.args[0] for call in run.call_args_list],
+                                 [inventory, inventory, ["adb", "disconnect", endpoint], inventory])
+                self.assertIn(endpoint, str(ui.confirm.call_args))
+                self.assertNotIn("USB/local", str(ui.menu.call_args))
+
+    def test_adb_disconnect_rejects_cancellation_usb_and_changed_destination(self):
+        header = "List of devices attached\n"
+        tcp = "host:5555 device transport_id:3\n"
+        for before, after, consent in (
+            (tcp, tcp, False), ("local device usb:1", "", True), ("host:5555 device usb:2", "", True),
+            (tcp, "", True), (tcp, tcp.replace(":3", ":4"), True), (tcp, tcp + tcp, True),
+            (tcp, "other:5555 device transport_id:3", True), ("host:5555 device", "host:5555 device", True),
+            ("-bad:5555 device", "", True), ("host:65536 device", "", True),
+            ("host:05555 device transport_id:3", "host:05555 device transport_id:3", True),
+            (tcp + "other device transport_id:3", "", True),
+        ):
+            with self.subTest(before=before, after=after, consent=consent):
+                ui = Mock()
+                ui.confirm.side_effect = [True, consent]
+                run = Mock(side_effect=[(0, header + before), (0, header + after)])
+                self.assertFalse(self.module.disconnect_adb(ui, run, lambda: nullcontext(True)))
+                for call in run.call_args_list:
+                    self.assertEqual(call.args[0], ["adb", "devices", "-l"])
+
+    def test_adb_changed_selection_and_cancelled_tcp_choice_are_never_retargeted(self):
+        initial = "List of devices attached\none:5555 device transport_id:1\ntwo:5555 device transport_id:2\n"
+        ui = Mock()
+        ui.menu.return_value = "0"
+        run = Mock(side_effect=[(0, initial), (0, initial.replace("one:", "three:"))])
+        self.assertFalse(self.module.verify_adb(ui, run, None))
+        self.assertIn("cambió", str(ui.show.call_args))
+        ui.menu.return_value = "back"
+        run = Mock(return_value=(0, initial))
+        guard = Mock()
+        self.assertFalse(self.module.disconnect_adb(ui, run, guard))
+        guard.assert_not_called()
+        run.assert_called_once_with(["adb", "devices", "-l"])
+
+    def test_adb_timeout_does_not_retry_or_confirm_disconnect(self):
+        ui = Mock()
+        inventory = subprocess.CompletedProcess([], 0, "List of devices attached\nhost:5555 device transport_id:2\n")
+        with patch.object(subprocess, "run", side_effect=[
+            inventory, inventory, subprocess.TimeoutExpired("adb", 10), subprocess.CompletedProcess([], 0, "")
+        ]) as run:
+            self.assertFalse(self.module.native_disconnect("ADB", self.module.NATIVE["ADB"], ui, root=ROOT,
+                                                           adb_guard=lambda: nullcontext(True)))
+        self.assertEqual(run.call_count, 4)
+        self.assertTrue(all(call.kwargs["timeout"] == 10 for call in run.call_args_list))
+        self.assertIn("tiempo", str(ui.show.call_args))
 
     def test_explicit_git_author_edit_preserves_gh_session_and_previous_values(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(
