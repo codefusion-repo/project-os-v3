@@ -54,7 +54,11 @@ def own(control, outcome, argv):
         publish(outcome, None, None)
         return
     try:
-        child = subprocess.Popen(argv, close_fds=True)
+        visual = os.environ.get("PROJECT_OS_VISUAL_FD")
+        inherited = () if visual is None else (int(visual),)
+        child = subprocess.Popen(argv, pass_fds=inherited)
+        if visual is not None:
+            os.close(int(visual))
     except OSError as exc:
         # Report the native errno without including paths or command arguments.
         publish(outcome, None, "EXEC_ERRNO_" + str(exc.errno))

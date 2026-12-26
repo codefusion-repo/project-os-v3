@@ -30,7 +30,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route, Router
 
 from .artifacts import Artifacts
-from .core import Jobs, SLOT_LIMIT
+from .core import Jobs, SLOT_LIMIT, digest
 from .diagnostics import Diagnostics, Section
 from .github_context import read_context
 from .maintenance import Maintenance, TERMINAL as MAINTENANCE_TERMINAL
@@ -53,6 +53,22 @@ IssueNumbers = Annotated[list[Annotated[StrictInt, Field(ge=1, le=2**31 - 1)]], 
 Command = Annotated[StrictStr, Field(min_length=1, max_length=32768)] | Annotated[
     list[Annotated[StrictStr, Field(max_length=32768)]], Field(min_length=1, max_length=128)]
 State = Literal["QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"]
+
+
+Coordinate = Annotated[StrictInt, Field(ge=0, le=1000)]
+
+
+class Point(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    x: Coordinate
+    y: Coordinate
+
+
+class Gesture(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    frame_id: Annotated[StrictStr, Field(pattern="^[0-9a-f]{32}$")]
+    start: Point
+    end: Point | None = None
 
 
 class Filters(BaseModel):
@@ -178,23 +194,60 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
     @mcp.tool(annotations=ExternalWrite)
     async def submit_terminal_job(command: Command, cwd: StrictStr, request_key: StrictStr,
                                   stdin: StrictStr | None = None, label: StrictStr | None = None,
-                                  create_cwd: StrictBool = False) -> dict:
+                                  create_cwd: StrictBool = False,
+                                  visual_ttl_ms: Annotated[StrictInt, Field(ge=100, le=30000)] | None = None) -> dict:
         """Queue native argv or an explicit POSIX shell script. Runs as the service user.
         Set create_cwd to create a missing directory under an existing parent when dispatched.
         Commands may affect local and remote state. Reuse the request key only for identical input.
+        Only set visual_ttl_ms for a cooperating QA producer. It limits gesture age.
         """
         actor = actor_for_request()
+
+        visual = None if visual_ttl_ms is None else {"ttl_ms": visual_ttl_ms, "binding": visual_binding()}
 
         def submit():
             if maintenance is None:
                 return jobs.submit(actor, command, cwd, request_key, stdin, label,
-                                   create_cwd=create_cwd, authorize=principal)
+                                   create_cwd=create_cwd, visual=visual, authorize=principal)
             with maintenance.locked():
                 if maintenance_pending(maintenance):
                     raise ValueError("MAINTENANCE_BUSY_OR_UNCONFIRMED")
                 return jobs.submit(actor, command, cwd, request_key, stdin, label,
-                                   create_cwd=create_cwd, authorize=principal)
+                                   create_cwd=create_cwd, visual=visual, authorize=principal)
         return await call(submit)
+
+    def visual_binding():
+        token = get_access_token()
+        if token is None or not token.claims.get("sid"):
+            raise ToolError("DENIED")
+        return digest([verifier.resource, token.claims["sid"], verifier.access_stamp()])
+
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True,
+                                          idempotent_hint=False, open_world_hint=True))
+    async def visual_exchange(job_id: StrictStr, gesture: Gesture | None = None,
+                              samples: Annotated[StrictInt, Field(ge=1, le=4)] = 1) -> dict:
+        """Sample an opted-in Job or apply one gesture then return fresh PNGs.
+        Use the latest frame_id once. Coordinates are 0..1000, top left origin.
+        Omit end for tap, include end for swipe. Never replay an uncertain action.
+        """
+        actor = actor_for_request()
+        binding = visual_binding()
+
+        def authorize():
+            principal()
+            status = jobs.get(actor, job_id)
+            if status["state"] != "RUNNING" or status["cancellation_requested"]:
+                raise ValueError("VISUAL_INACTIVE")
+
+        def exchange():
+            authorize()
+            channel = jobs.visual_channels.get(job_id)
+            if channel is None:
+                raise ValueError("VISUAL_UNAVAILABLE")
+            action = gesture.model_dump() if gesture is not None else None
+            return channel.exchange(binding, action, samples, authorize)
+
+        return await call(exchange)
 
     @mcp.tool(annotations=Read)
     async def list_jobs(filters: Filters | None = None, cursor: StrictInt | None = None,

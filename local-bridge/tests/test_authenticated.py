@@ -1,3 +1,4 @@
+import sys
 import asyncio
 import os
 import subprocess
@@ -715,6 +716,59 @@ class AuthTests(unittest.TestCase):
         self.assertEqual([e.get("auth_outcome") for e in events],
                          [None, "TOKEN_MALFORMED", None, "TOKEN_MALFORMED", None])
 
+    def test_visual_job_roundtrip(self):
+        from project_os_bridge.worker import run_pending
+
+        jobs = Jobs(self.root)
+        app = build_http_app(self.verifier, jobs)
+        with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+            def invoke(name, *, error=None, sid="consent_fixture", **args):
+                headers = {"Accept": "application/json, text/event-stream",
+                           "Authorization": "Bearer " + self.token({"sid": sid})}
+                response = client.post("/mcp", headers=headers, json={
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": name, "arguments": args}})
+                result = response.json()["result"]
+                message = result["content"][0]["text"]
+                if error:
+                    self.assertTrue(result.get("isError"))
+                    self.assertIn(error, message)
+                else:
+                    self.assertFalse(result.get("isError"))
+                    return json.loads(message)
+
+            command = [sys.executable, "-B", str(Path(__file__).with_name("visual_target.py").resolve())]
+            request = dict(command=command, cwd=str(self.root), request_key="visual-fixture")
+            invoke("submit_terminal_job", visual_ttl_ms=30001, error="INVALID", **request)
+            job = invoke("submit_terminal_job", visual_ttl_ms=10000, **request)["job_id"]
+            invoke("submit_terminal_job", error="REQUEST_KEY_CONFLICT", **request)
+            invoke("visual_exchange", job_id=job, error="VISUAL_INACTIVE")
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                worker = executor.submit(run_pending, jobs, enabled=self.verifier.enabled)
+                try:
+                    for _ in range(250):
+                        if job in jobs.visual_channels:
+                            break
+                        time.sleep(0.02)
+                    invoke("visual_exchange", job_id=job, sid="another", error="DENIED")
+                    reply = invoke("visual_exchange", job_id=job, samples=3)
+                    self.assertEqual(len(reply["frames"]), 3)
+                    self.assertGreater(reply["remaining_ms"], 0)
+                    gesture = {"frame_id": reply["frame_id"], "start": {"x": 400, "y": 500},
+                               "end": {"x": 800, "y": 500}}
+                    invoke("visual_exchange", job_id=job, error="INVALID",
+                           gesture={**gesture, "start": {"x": 1001, "y": 5}})
+                    feedback = invoke("visual_exchange", job_id=job, gesture=gesture)
+                    self.assertNotEqual(feedback["frame_id"], reply["frame_id"])
+                    invoke("visual_exchange", job_id=job, gesture=gesture, error="VISUAL_STALE_FRAME")
+                    self.assertEqual(invoke("get_job_evidence", job_id=job, stream="stdout")["log"]["bytes_retained"], 0)
+                finally:
+                    invoke("cancel_job", job_id=job)
+                    worker.result(timeout=10)
+            self.assertNotIn(job, jobs.visual_channels)
+            invoke("visual_exchange", job_id=job, error="VISUAL_INACTIVE")
+            self.assertEqual(jobs.get(SUBJECT, job)["cleanup"], "confirmed")
+
     def test_production_catalog_and_terminal_artifact_roundtrip(self):
         import hashlib
         from project_os_bridge.worker import run_pending
@@ -742,7 +796,7 @@ class AuthTests(unittest.TestCase):
                                       "clientInfo": {"name": "production-contract-fixture", "version": "1"}})
             headers["MCP-Protocol-Version"] = init["protocolVersion"]
             tools = {item["name"]: item for item in rpc("tools/list", {})["tools"]}
-            mutations = {"submit_terminal_job", "cancel_job", "reconcile_job",
+            mutations = {"visual_exchange", "submit_terminal_job", "cancel_job", "reconcile_job",
                          "register_artifact", "maintenance_update", "maintenance_rollback"}
             self.assertEqual(set(tools), mutations | {
                 "health", "operational_diagnostics", "list_jobs", "get_job_status", "get_job_evidence",
