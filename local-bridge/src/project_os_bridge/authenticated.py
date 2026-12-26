@@ -55,6 +55,7 @@ Command = Annotated[StrictStr, Field(min_length=1, max_length=32768)] | Annotate
 State = Literal["QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"]
 
 
+FrameId = Annotated[StrictStr, Field(pattern="^[0-9a-f]{32}$")]
 Coordinate = Annotated[StrictInt, Field(ge=0, le=1000)]
 
 
@@ -64,9 +65,16 @@ class Point(BaseModel):
     y: Coordinate
 
 
+class Playback(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    frame_id: FrameId
+    action: Literal["pause", "resume", "slow", "step"]
+    ticks: Annotated[StrictInt, Field(ge=1, le=60)] = 1
+
+
 class Gesture(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    frame_id: Annotated[StrictStr, Field(pattern="^[0-9a-f]{32}$")]
+    frame_id: FrameId
     start: Point
     end: Point | None = None
 
@@ -233,10 +241,15 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True,
                                           idempotent_hint=False, open_world_hint=True))
     async def visual_exchange(job_id: StrictStr, gesture: Gesture | None = None,
-                              samples: Annotated[StrictInt, Field(ge=1, le=4)] = 1) -> dict:
+                              samples: Annotated[StrictInt, Field(ge=1, le=4)] = 1,
+                              interval_ms: Annotated[StrictInt, Field(ge=0, le=250)] | None = None,
+                              playback: Playback | None = None) -> dict:
         """Sample an opted-in Job or apply one gesture then return fresh PNGs.
         Use the latest frame_id once. Coordinates are 0..1000, top left origin.
         Omit end for tap, include end for swipe. Never replay an uncertain action.
+        interval_ms=0 requests the next sample immediately. Only frames with clock
+        support playback: pause, resume, slow (1/4), step (1-60 ticks, then pause).
+        Only step may accompany a gesture. Use the same frame_id for both.
         """
         actor = actor_for_request()
         binding = visual_binding()
@@ -254,7 +267,9 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
             if channel is None:
                 raise ValueError("VISUAL_UNAVAILABLE")
             action = gesture.model_dump() if gesture is not None else None
-            return channel.exchange(binding, action, samples, authorize)
+            control = playback.model_dump() if playback is not None else None
+            return channel.exchange(binding, action, samples, authorize,
+                                    playback=control, interval_ms=interval_ms)
 
         return await call(exchange)
 

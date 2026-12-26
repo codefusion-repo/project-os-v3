@@ -11,7 +11,7 @@ El [servidor](src/project_os_bridge/authenticated.py) anuncia 16 operaciones con
 | `health()` | Lectura | Versión, receipt, observación local de ejecución, estado de mantenimiento y alcance de limpiezas pendientes. |
 | `operational_diagnostics(section)` | Lectura | `host\|security\|runtime\|service\|network\|jobs\|audit\|integrations`. Observaciones acotadas o `unavailable`. `integrations` inspecciona metadatos locales. Verifica acceso por separado mediante la ruta nativa o un Job autorizado. |
 | `submit_terminal_job(command,cwd,request_key,stdin*,label*,create_cwd*,visual_ttl_ms*)` | Escritura local y potencialmente remota | Una lista de hasta 128 cadenas pasa como argv. Una cadena se ejecuta explícitamente con `/bin/sh -c`. Comando hasta 32 KiB serializados, stdin UTF-8 hasta 16 KiB y cwd absoluto. La carpeta debe existir salvo con `create_cwd: true`. Una clave válida y la misma entrada recuperan el Job. Una entrada distinta devuelve `REQUEST_KEY_CONFLICT`. |
-| `visual_exchange(job_id,gesture*,samples*=1)` | Entrada y lectura | De 1 a 4 PNG recientes con un gesto opcional por petición para un productor [visual](#depuración-visual-por-pasos). Sin reintento de acciones. |
+| `visual_exchange(job_id,gesture*,samples*=1,interval_ms*,playback*)` | Entrada y lectura | De 1 a 4 PNG recientes con gesto o control de simulación opcionales para un productor [visual](#depuración-visual-por-pasos). Sin reintento de acciones. |
 | `list_jobs(filters*,cursor*,limit*=20)` | Lectura | Página inversa por admisión, hasta 50. Filtros por `state`, `since`/`before` con zona horaria, `label` y `type=terminal`. |
 | `get_job_status(job_id,wait_seconds*=0)` | Lectura | Estado, duración, exit code o señal, disponibilidad de evidencia. Espera máxima 30 segundos por llamada, con `wait_expired`. |
 | `get_job_evidence(job_id,stream*,cursor*=0,limit*=8192)` | Lectura | Digest de solicitud, modo y tamaño de stdin, tiempos, eventos, limpieza y artefactos. Página stdout o stderr de hasta 16 KiB, con cursor de bytes, texto y base64. Guarda los primeros 256 KiB por stream y señala truncación o captura interrumpida. Argumentos y stdin se retiran de SQLite en el despacho. |
@@ -34,9 +34,70 @@ Un Job terminal con `visual_ttl_ms` entre 100 y 30000 recibe un descriptor priva
 3. Envía el mismo `job_id`, `samples: 3` y un `gesture` con el `frame_id` recién recibido y puntos `start` y `end`. Por ejemplo, para deslizar a la derecha en la fila central usa `start: {"x":250,"y":500}` y `end: {"x":750,"y":500}`. El origen está arriba a la izquierda y ambos ejes van de 0 a 1000. Omitir `end` indica un toque. El ejemplo marca el resultado en verde o rojo y sortea otro objetivo.
 4. Solicita otra muestra cuando cambie la escena o venza el plazo. Finaliza el productor o usa `cancel_job` sobre ese Job y comprueba su limpieza. Para volver al modo ordinario omite `visual_ttl_ms` en un nuevo Job.
 
-El muestreo es bajo demanda. Entre peticiones de una ráfaga hay 150 ms más el tiempo del productor. No hay entrega continua ni garantía de FPS. `remaining_ms` es el margen local al preparar la respuesta. El contador corre desde el inicio de la última muestra. Ajusta el plazo a la estabilidad de la escena y pausa desde la app de prueba cuando lo permita. La red y la decisión del agente consumen ese margen.
+### Muestreo de baja latencia
 
-`VISUAL_BUSY` indica una operación concurrente. `VISUAL_STALE_FRAME` indica una referencia vencida, sustituida o anterior a la revocación del túnel. Si acompañaba a un gesto, el Bridge lo rechazó antes de enviarlo. Solicita otra muestra. Si la imagen posterior al envío vence, se devuelve `VISUAL_UNCONFIRMED`. Ante ese error, pérdida de respuesta o pérdida de acceso durante la operación, la acción pudo ejecutarse. No repitas el gesto. Reconcilia el estado del destino antes de decidir cómo continuar. El canal se cierra ante un fallo de transporte. Consulta [límites de confianza](SECURITY.md#canal-visual).
+La entrega al chat sigue siendo bajo demanda. Una llamada puede devolver hasta cuatro imágenes. `interval_ms` (0 a 250) fija la separación deseada entre inicios de muestra. El tiempo de captura cuenta para el intervalo. Usa 0 para pedir inmediatamente el siguiente cuadro. La opción predeterminada es 150 ms para un productor ordinario y 33 ms si anuncia reloj de juego. Ajusta la cadencia al ritmo de la escena. Con 0, dos lecturas consecutivas de una superficie estática pueden coincidir.
+
+Cada cuadro indica `sample_ms` y `elapsed_ms` local del intercambio con el productor. `remaining_ms` es el margen de la última referencia cuando el Bridge prepara la respuesta. La red y la decisión del agente consumen ese margen. Para medir la latencia hasta el agente, cronometra también la llamada completa. La frecuencia de renderizado del juego no garantiza esa frecuencia de entrega al chat.
+
+Si la aplicación ya ofrece un flujo de renderizado aislado, usa `LatestFrame` en el productor. El hilo del render publica PNG de la aplicación y el hilo de control llama a `serve_visual`. Ambos comparten el mismo objeto dentro del Job.
+
+```python
+from project_os_bridge.visual import LatestFrame, serve_visual
+
+feed = LatestFrame()
+
+# El productor marca cada captura con time.monotonic_ns() antes de leer los píxeles.
+def on_render(started_ns, png):
+    if active():
+        feed.publish(started_ns, png)
+
+# La suscripción del adaptador se libera también si el canal se corta.
+with game.subscribe(on_render):
+    serve_visual(feed.capture, game.apply_gesture, active)
+```
+
+`game` y `active` pertenecen al adaptador de QA. Usa el mismo reloj monotónico del productor para fechar los cuadros. La ranura solo acepta imágenes iniciadas después de la petición de captura. Dentro de esa espera conserva la más reciente y descarta el resto. No reutiliza una imagen anterior al gesto. Si en un segundo no llega una imagen nueva, la captura falla y el canal termina. Para fuentes lentas o que dejan de renderizar al pausar, usa la captura directa bajo demanda. Nunca uses el último cuadro conocido como confirmación de un toque.
+
+### Control del tiempo de simulación
+
+Un juego compatible entrega al productor de QA el control del avance de la simulación y una superficie de la aplicación. El reloj es propio de cada Job. La aplicación debe desactivar el avance automático de esa escena mientras el adaptador posee el reloj y restaurarlo al perder la sesión, incluso si el productor desaparece. No se pausa Android ni se modifica la hora del sistema. Un APK que solo ofrece captura y toques permanece en ese modo.
+
+```python
+from project_os_bridge.game_clock import GameClock
+from project_os_bridge.visual import serve_visual
+
+# El adaptador vincula un paso a 1/60 s de física, temporizadores y animación.
+with game.qa_session() as scene:
+    clock = GameClock(scene.advance_one_tick, hz=60, paused=True)
+    serve_visual(scene.render_png, scene.apply_gesture, scene.active, clock=clock)
+```
+
+El adaptador se ejecuta en el hilo de la simulación o sincroniza con ese hilo. Cada paso debe terminar antes de devolver el control. La captura debe representar el estado resultante. En ejecución normal o lenta se recuperan como máximo cuatro pasos por ciclo tras un atasco. Los pasos manuales se cuentan exactamente mientras siga activo el destino. Los límites de autorización, captura y cierre usan tiempo real. La pausa no los prolonga.
+
+Para probar sin hardware, añade `--game` a la orden de `visual_target.py`. Observa con `visual_exchange` y comprueba `frames[-1].clock`. Incluye el contador `tick`, la frecuencia base `hz` (10 a 240) y el modo. Si falta `clock`, no envíes controles de tiempo. El Bridge rechaza esa operación con `VISUAL_PLAYBACK_UNAVAILABLE`.
+
+| Acción de `playback` | Resultado esperado |
+|---|---|
+| `pause` | Mantiene el estado actual en `paused`. |
+| `step` | Avanza `ticks` pasos (1 a 60, por defecto 1) y queda en pausa. |
+| `slow` | Continúa a un cuarto de la frecuencia base. |
+| `resume` | Vuelve a la frecuencia normal, sin acumular el tiempo de pausa. |
+
+En cada petición sustituye `frame_id` por la última referencia recibida. Por ejemplo, para tocar, ejecutar tres pasos y leer el resultado en una sola llamada a `visual_exchange`, envía este objeto con el identificador del Job y la misma referencia en ambos campos.
+
+```json
+{
+  "job_id": "<job_id>",
+  "gesture": {"frame_id": "<frame_id>", "start": {"x": 480, "y": 620}},
+  "playback": {"frame_id": "<frame_id>", "action": "step", "ticks": 3},
+  "samples": 1
+}
+```
+
+Solo `step` admite un gesto simultáneo. La entrada se aplica antes de avanzar. El control se ejecuta una sola vez aunque pidas varias muestras. Para estudiar una secuencia, avanza a partir de cada nueva referencia y compara los contadores y los píxeles. Si caduca la referencia, solicita otra observación. Para terminar, vuelve a `resume` si procede, libera la sesión del juego y cierra solo el Job propio.
+
+`VISUAL_BUSY` indica una operación concurrente. `VISUAL_STALE_FRAME` indica una referencia vencida, sustituida o anterior a la revocación del túnel. Si acompañaba a un gesto o cambio de reloj, el Bridge lo rechazó antes de enviarlo. Solicita otra muestra. Si la imagen posterior al envío vence, se devuelve `VISUAL_UNCONFIRMED`. Ante ese error, pérdida de respuesta o pérdida de acceso durante la operación, la acción pudo ejecutarse. No repitas el gesto. Reconcilia el estado del destino antes de decidir cómo continuar. El canal se cierra ante un fallo de transporte. Consulta [límites de confianza](SECURITY.md#canal-visual).
 
 ## Admisión y limpieza
 

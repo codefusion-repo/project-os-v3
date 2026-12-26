@@ -717,6 +717,12 @@ class AuthTests(unittest.TestCase):
                          [None, "TOKEN_MALFORMED", None, "TOKEN_MALFORMED", None])
 
     def test_visual_job_roundtrip(self):
+        self._visual_job_roundtrip(game=False)
+
+    def test_game_job_roundtrip(self):
+        self._visual_job_roundtrip(game=True)
+
+    def _visual_job_roundtrip(self, *, game):
         from project_os_bridge import tunnels
         from project_os_bridge.worker import run_pending
 
@@ -751,6 +757,8 @@ class AuthTests(unittest.TestCase):
                     return json.loads(message)
 
             command = [sys.executable, "-B", str(Path(__file__).with_name("visual_target.py").resolve())]
+            if game:
+                command.append("--game")
             request = dict(command=command, cwd=str(self.root), request_key="visual-fixture")
             invoke("submit_terminal_job", visual_ttl_ms=30001, error="INVALID", **request)
             job = invoke("submit_terminal_job", visual_ttl_ms=10000, **request)["job_id"]
@@ -767,6 +775,8 @@ class AuthTests(unittest.TestCase):
                     reply = invoke("visual_exchange", job_id=job, samples=3)
                     self.assertEqual(len(reply["frames"]), 3)
                     self.assertGreater(reply["remaining_ms"], 0)
+                    if game:
+                        reply = self._exercise_playback(invoke, job, reply, reauthorize)
                     gesture = {"frame_id": reply["frame_id"], "start": {"x": 400, "y": 500},
                                "end": {"x": 800, "y": 500}}
                     invoke("visual_exchange", job_id=job, error="INVALID",
@@ -785,8 +795,8 @@ class AuthTests(unittest.TestCase):
                     channel = jobs.visual_channels[job]
                     sample = channel._sample
 
-                    def late_feedback(action):
-                        image = sample(action)
+                    def late_feedback(action, playback):
+                        image = sample(action, playback)
                         channel.deadline = 0
                         return image
 
@@ -800,6 +810,30 @@ class AuthTests(unittest.TestCase):
             self.assertNotIn(job, jobs.visual_channels)
             invoke("visual_exchange", job_id=job, error="VISUAL_INACTIVE")
             self.assertEqual(jobs.get(SUBJECT, job)["cleanup"], "confirmed")
+
+    def _exercise_playback(self, invoke, job, reply, reauthorize):
+        def control(action, **options):
+            return invoke("visual_exchange", job_id=job,
+                          playback={"frame_id": reply["frame_id"], "action": action, **options})
+
+        self.assertEqual(reply["frames"][-1]["clock"]["mode"], "paused")
+        step = {"frame_id": reply["frame_id"], "action": "step", "ticks": 3}
+        for invalid in ({"ticks": True}, {"ticks": 61}, {"action": "skip"}, {"extra": 1}):
+            invoke("visual_exchange", job_id=job, playback=step | invalid, error="INVALID")
+        invoke("visual_exchange", job_id=job, interval_ms=-1, error="INVALID")
+        invoke("visual_exchange", job_id=job, playback=step, sid="another", error="DENIED")
+        reauthorize(RESOURCE)
+        invoke("visual_exchange", job_id=job, playback=step, error="VISUAL_STALE_FRAME")
+        reply = invoke("visual_exchange", job_id=job)
+        reply = control("step", ticks=3)
+        self.assertEqual(reply["frames"][0]["clock"]["tick"], 3)
+        for action, expected in (("slow", "slow"), ("resume", "normal"), ("pause", "paused")):
+            reply = control(action)
+            self.assertEqual(reply["frames"][0]["clock"]["mode"], expected)
+        frozen = invoke("visual_exchange", job_id=job, samples=3, interval_ms=0)
+        self.assertEqual({frame["png_base64"] for frame in frozen["frames"]},
+                         {reply["frames"][0]["png_base64"]})
+        return frozen
 
     def test_production_catalog_and_terminal_artifact_roundtrip(self):
         import hashlib

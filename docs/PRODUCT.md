@@ -218,6 +218,8 @@ Desconectar ofrece solo destinos TCP explícitos. Tras confirmar, vuelve a compr
 
 Esto verifica el transporte. El [QA de aplicaciones y vídeo en directo](https://github.com/codefusion-repo/project-os-v3/issues/17) sigue en curso. El registro descrito a continuación habilita el transporte USB durante un encargo autorizado.
 
+Para depurar juegos desde un Job visual, consulta [muestreo de baja latencia](../local-bridge/README.md#muestreo-de-baja-latencia) y [control del tiempo de simulación](../local-bridge/README.md#control-del-tiempo-de-simulación). La pausa, la velocidad reducida y el avance por pasos requieren una integración de QA con el juego. La conexión ADB por sí sola no acredita estas capacidades.
+
 #### Recuperación USB/IP de Android físico
 
 El propietario de Windows puede registrar **un dispositivo por distribución**. La configuración persiste. La recuperación solo se solicita durante una sesión de QA. Es independiente del menú TCP y de los emuladores.
