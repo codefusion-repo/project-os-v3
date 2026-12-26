@@ -35,6 +35,12 @@ Desde la raíz del kit, `python3 -IB tools/qa.py "$PROYECTO"` devuelve la raíz 
 | [Flutter y Flame](../docs/FLUTTER.md) | El SDK lee el manifiesto y el lock. Usa `--entry main_qa.dart` si hay varias entradas. La dependencia directa resuelta distingue Flame. |
 | [Expo](../docs/EXPO.md) | App npm con lock y perfil `qa`. Para nombres personalizados usa `--policy "$POLITICA"`. La configuración dinámica y el APK se comprueban en el flujo de compilación. |
 
+### Recuperar la detección del teléfono
+
+Cuando el supervisor indique `USB_WAITING_DEVICE` tras cambiar de puerto, el productor puede llamar a [`qa_android.observe(usb_id, wait=30)`](../tools/qa_android.py) dentro de la reserva vigente. Obtén el VID:PID del inventario autorizado. Para diagnóstico desde el Job usa `python3 -IB tools/qa_android.py --usb-id "$VID_PID" --wait 30`. El plazo de reintento admite hasta 60 segundos. Cada consulta tiene su propio timeout.
+
+La consulta usa únicamente el servidor ADB existente en loopback, sin iniciarlo ni detenerlo. Contrasta la serie con la huella del registro, exige un único USB y comprueba dos veces el transporte. El emulador puede seguir conectado. Solo se imprime el estado. `USB_ADB_OBSERVED` confirma que ADB ve el mismo teléfono. USB/IP puede seguir esperando. La reserva es compartida por la identidad Linux y no acredita al Job. Mantén las entradas desarmadas hasta verificar de nuevo sesión, boot, usuario, aplicación y foco. Si cambia el transporte crea una vinculación nueva y reconcilia la última acción antes de continuar. Ante RSA pendiente, ambigüedad o cambio de identidad, detén la recuperación.
+
 ### Vincular una aplicación
 
 Ejecuta el escenario dentro de un Job terminal autorizado, con `tools` y `local-bridge/src` de la misma revisión en la ruta de importación. El proveedor de la aplicación entrega [destinos inmutables](src/project_os_bridge/qa.py) con el identificador de `current_job()`, sesión, dispositivo, raíz, app, plataforma, perfil, revisión, digest y capacidades externas permitidas. El identificador se deriva del directorio de evidencia del worker. Es una referencia de correlación. La autoridad sigue en el proveedor y el Bridge.
