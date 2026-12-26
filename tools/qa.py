@@ -19,7 +19,7 @@ SKIP = {".git", ".venv", ".gradle", ".dart_tool", ".expo", "node_modules", "buil
         "dist", "Library", "Temp", "Pods", "vendor"}
 
 
-def _candidates(directory):
+def _candidates(directory, exact):
     def fail(error):
         raise error
 
@@ -32,6 +32,8 @@ def _candidates(directory):
             yield root, "flutter"
         if expo_qa.is_app(root) and "expo" in expo_qa.read(root, "package.json").get("dependencies", {}):
             yield root, "expo"
+        if exact:
+            return
 
 
 def _expo_profile(root, policy):
@@ -48,14 +50,14 @@ def _expo_profile(root, policy):
     return target["profile"]
 
 
-def discover(directory, *, entry=None, policy=None):
+def discover(directory, *, entry=None, policy=None, exact=False):
     """Require an exact app path when a workspace contains several candidates."""
-    candidates = _candidates(directory.resolve(strict=True))
+    candidates = _candidates(directory.resolve(strict=True), exact)
     first = next(candidates, None)
     if not first:
         raise ValueError("No se encontró una aplicación compatible")
     if next(candidates, None):
-        raise ValueError("Varias aplicaciones o tecnologías. Indica la raíz exacta")
+        raise ValueError("Varias aplicaciones o tecnologías. Indica la raíz con --exact")
     root, adapter = first
     if (entry and adapter != "flutter") or (policy and adapter != "expo"):
         raise ValueError("La selección de variante no corresponde al proyecto")
@@ -75,11 +77,12 @@ def discover(directory, *, entry=None, policy=None):
 def main():
     parser = argparse.ArgumentParser(description="Detectar proyecto de QA sin compilar ni instalar")
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--exact", action="store_true", help="Inspeccionar solo la raíz indicada")
     parser.add_argument("--entry", help="Entrada Flutter o Flame")
     parser.add_argument("--policy", type=Path, help="Política de perfiles Expo")
     args = parser.parse_args()
     try:
-        project = discover(args.directory, entry=args.entry, policy=args.policy)
+        project = discover(args.directory, entry=args.entry, policy=args.policy, exact=args.exact)
     except (OSError, KeyError, TypeError, AttributeError, subprocess.SubprocessError, json.JSONDecodeError):
         parser.error("Revisa la raíz, las dependencias, la política y las herramientas del proyecto")
     except ValueError as error:

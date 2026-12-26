@@ -1,13 +1,12 @@
 """Job-scoped QA over an already authorized provider. No device discovery or I/O here."""
-from contextlib import contextmanager
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
-from threading import Lock
 
 from .flutter import serve_flutter
 from .qa_actions import check_state, execute
+from .qa_state import JobActions
 from .unity import serve_unity
 from .visual import serve_visual
 
@@ -18,12 +17,12 @@ EXTERNAL = frozenset({"capture", "inspect", "tap", "drag", "text"})
 @dataclass(frozen=True)
 class Project:
     root: Path
-    adapter: str
+    adapter: str | None
     profile: str
     entry: str | None = None
 
     def compatible(self, target):
-        return (target.profile == self.profile and target.platform in PLATFORMS[self.adapter]
+        return (target.profile == self.profile and target.platform in PLATFORMS.get(self.adapter, ())
                 and (self.adapter == "expo" or target.profile == "qa"))
 
 
@@ -95,12 +94,10 @@ class Session:
         self.target = target
         self._current = current
         self._closed = False
-        self._lock = Lock()
-        self._used = set()
-        self._pending = False
+        self._actions = JobActions(target)
         self.adapter = project.adapter if verified else None
         self.limit = None if verified else "QA_EXTERNAL_ONLY"
-        if not project.compatible(target):
+        if project.profile != target.profile or (project.adapter and not project.compatible(target)):
             self.limit = "QA_INCOMPATIBLE_PROFILE"
         self.require_active()
 
@@ -122,49 +119,31 @@ class Session:
     def close(self):
         self._closed = True
 
-    @contextmanager
-    def _exclusive(self, *, reconcile=False):
-        if not self._lock.acquire(blocking=False):
-            raise RuntimeError("QA_BUSY")
-        try:
-            self.require_active()
-            if self._pending != reconcile:
-                raise RuntimeError("QA_RECONCILE_REQUIRED" if self._pending else "QA_NOT_PENDING")
-            yield
-        finally:
-            self._lock.release()
-
     def _require(self, operation):
         if operation not in self.target.external:
             raise ValueError("QA_UNAVAILABLE")
 
     def run(self, key, rule, observe, perform):
         """Consume a scenario key even when the condition never arrives."""
-        with self._exclusive():
+        with self._actions.exclusive():
+            self.require_active()
             self._require("inspect")
             self._require(rule.action)
-            if not isinstance(key, str) or not key or key in self._used:
-                raise ValueError("QA_ALREADY_CONSUMED")
-            self._used.add(key)
-
-            def apply(value):
-                self._pending = True
-                perform(value)
-
-            result = execute(rule, observe, apply, self)
-            self._pending = False
-            return result
+            self._actions.consume(key)
+            return execute(rule, observe, perform, self, self._actions)
 
     def reconcile(self, observe, resolved, *, max_age_ms=250):
         """Require a fresh, operator-defined state check. Never replay the previous action."""
-        with self._exclusive(reconcile=True):
+        with self._actions.exclusive(reconcile=True):
+            self._require("inspect")
             if not check_state(self, observe, resolved, max_age_ms):
                 raise RuntimeError("QA_UNCONFIRMED")
-            self._pending = False
+            self._actions.confirm()
 
     def serve(self, capture, gesture, *, mailbox=None, flame=None):
         """Use the existing visual_exchange socket; never infer clock support from source files."""
-        with self._exclusive():
+        with self._actions.exclusive():
+            self.require_active()
             self._require("capture")
             if mailbox is not None and self.adapter != "unity":
                 raise ValueError("QA_CLOCK_UNAVAILABLE")
@@ -173,7 +152,6 @@ class Session:
 
             def dispatch(event):
                 self._require("drag" if event.get("end") is not None else "tap")
-                self.require_active()
                 gesture(event)
 
             try:

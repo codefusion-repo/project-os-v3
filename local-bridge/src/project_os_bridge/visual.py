@@ -170,11 +170,12 @@ def _apply(request, apply_gesture, active, clock):
         return False
     if request["gesture"] is None and playback is None:
         return True
-    if not active() or time.monotonic_ns() >= request["deadline_ns"]:
-        return False
     # A rejected command must not leave half of a combined action applied.
     can_control = getattr(clock, "can_control", None)
     if playback is not None and can_control is not None and not can_control(playback):
+        return False
+    # The last focus lookup can block. Only the transport owns the frame deadline.
+    if not active() or time.monotonic_ns() >= request["deadline_ns"]:
         return False
     if request["gesture"] is not None:
         apply_gesture(request["gesture"])

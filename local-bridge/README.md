@@ -27,7 +27,7 @@ El [servidor](src/project_os_bridge/authenticated.py) anuncia 16 operaciones con
 
 ## Sesiones de QA por Job
 
-Desde la raíz del kit, `python3 -IB tools/qa.py "$PROYECTO"` devuelve la raíz relativa, el adaptador, el perfil y la entrada. Recorre las aplicaciones anidadas sin seguir enlaces de directorio. Si hay varias, indica la carpeta exacta. Detectar el proyecto no ejecuta su JavaScript, compila, instala ni concede acceso.
+Desde la raíz del kit, `python3 -IB tools/qa.py "$PROYECTO"` devuelve la raíz relativa, el adaptador, el perfil y la entrada. Recorre las aplicaciones anidadas sin seguir enlaces de directorio. Si hay varias, usa `python3 -IB tools/qa.py "$APP" --exact` para evaluar solo la carpeta seleccionada. Si en esa misma carpeta coinciden dos tecnologías, se mantiene el rechazo. Detectar el proyecto no ejecuta su JavaScript, compila, instala ni concede acceso.
 
 | Proyecto | Selección |
 |---|---|
@@ -41,7 +41,7 @@ Ejecuta el escenario dentro de un Job terminal autorizado, con `tools` y `local-
 
 `bind` exige un destino inequívoco. Puedes acotar por `device` y `app`. El proveedor debe volver a consultar el destino antes de cada operación. `current()` devuelve la misma identidad completa únicamente mientras el encargo y el Job sigan vigentes, con foco, superficie desbloqueada y permiso válido. Devuelve `None` al cancelar, revocar, expirar o perder observación. Una pérdida observada invalida el vínculo definitivamente. Cada callback también debe proteger su propia operación, acotar los tiempos de espera y respetar la cancelación.
 
-Usa `verified` solo con la salida ya contrastada por el verificador del adaptador contra los bytes instalados. Un recibo cruzado bloquea la vinculación. Sin recibo, `session.limit` indica `QA_EXTERNAL_ONLY` o `QA_INCOMPATIBLE_PROFILE`. Solo quedan las capacidades ofrecidas en `session.target.external` entre `inspect`, `capture`, `tap`, `drag` y `text`. No se incorpora instrumentación a una aplicación instalada.
+Usa `verified` solo con la salida ya contrastada por el verificador del adaptador contra los bytes instalados. Un recibo cruzado bloquea la vinculación. Cuando solo se conoce una instalación sin fuentes, usa `Project(root, None, profile)` con la raíz de trabajo y el perfil autorizados. Esta vía no admite un recibo de adaptador. Sin recibo, `session.limit` indica `QA_EXTERNAL_ONLY` o `QA_INCOMPATIBLE_PROFILE`. Solo quedan las capacidades ofrecidas en `session.target.external` entre `inspect`, `capture`, `tap`, `drag` y `text`. No se incorpora instrumentación a una aplicación instalada.
 
 ### Acciones locales sincronizadas
 
@@ -68,9 +68,9 @@ finally:
     session.close()
 ```
 
-La clave se consume una vez por sesión. El proveedor inicia una lectura nueva por cada solicitud y devuelve su marca de inicio. El plazo incluye espera y comprobación del efecto. La antigüedad máxima también limita la decisión. Los callbacks son síncronos y deben tener sus propios límites. La sesión no puede interrumpir una llamada bloqueada. Si el envío queda incierto, conserva el vínculo solo para `session.reconcile(observe, resolved)` con una comprobación explícita del estado. Si se perdió el vínculo, recupera el destino y comprueba el estado con una sesión nueva antes de decidir otra acción. No repitas la entrada incierta.
+Una clave se consume una vez por Job, dispositivo y aplicación, incluso si se crea otra sesión. El productor Linux usa un bloqueo de archivo y marcadores privados dentro del directorio de evidencia. No borres esos marcadores para volver a intentar una entrada. El proveedor inicia una lectura nueva por cada solicitud y devuelve su marca de inicio. El plazo incluye espera y comprobación del efecto. La antigüedad máxima también limita la decisión. Los callbacks son síncronos y deben tener sus propios límites. La sesión no puede interrumpir una llamada bloqueada. Si el envío queda incierto, conserva el vínculo solo para `session.reconcile(observe, resolved)` con una comprobación explícita del estado. Si se perdió el vínculo, recupera el destino y reconcilia el estado pendiente con una sesión nueva antes de decidir otra acción. Si también terminó el Job, conserva su evidencia y comprueba el estado antes de autorizar una acción nueva. La exclusión entre productores de un Job no controla otros procesos del mismo usuario de Linux. No repitas la entrada incierta.
 
-Los tiempos en nanosegundos separan captura, decisión local, envío y primera observación del efecto. Mide aparte la recepción del agente. Para usar el canal de abajo llama a `session.serve(capture, gesture)` con capturas exclusivas de la aplicación. Un Player verificado puede aportar `mailbox` para Unity o `flame` para los pasos del motor. El reloj requiere la vinculación efectiva del adaptador. Al terminar el canal se cierra la sesión.
+Los tiempos en nanosegundos separan la captura que satisface la condición, su decisión local y el envío. `effect_ns` va desde el retorno del envío hasta recibir la observación que confirma el efecto, incluida la espera intermedia. El total incluye las consultas de vigencia. Mide aparte la recepción del agente. Para usar el canal de abajo llama a `session.serve(capture, gesture)` con capturas exclusivas de la aplicación. Un Player verificado puede aportar `mailbox` para Unity o `flame` para los pasos del motor. El reloj requiere la vinculación efectiva del adaptador. Al terminar el canal se cierra la sesión.
 
 ### Ejemplo descartable
 

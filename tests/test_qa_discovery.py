@@ -68,3 +68,14 @@ class DiscoveryTests(unittest.TestCase):
             for adapter in ("flutter", "flame"):
                 project = discover(self.root, entry="main_demo.dart")
                 self.assertEqual((project.adapter, project.entry), (adapter, "main_demo.dart"))
+
+    def test_exact_root_with_nested_app_and_two_adapters_at_same_root(self):
+        self.unity(self.root)
+        self.expo()
+        with self.assertRaisesRegex(ValueError, "exact"):
+            discover(self.root)
+        self.assertEqual(discover(self.root, exact=True).adapter, "unity")
+        self.assertEqual(discover(self.app, exact=True).adapter, "expo")
+        self.unity(self.app)
+        with self.assertRaisesRegex(ValueError, "Varias"):
+            discover(self.app, exact=True)

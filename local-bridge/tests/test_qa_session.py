@@ -1,16 +1,20 @@
 from dataclasses import replace
 from pathlib import Path
+import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
 
+from project_os_bridge import visual
 from project_os_bridge.qa import Project, Target, bind
 from project_os_bridge.qa_actions import Observation, Rule
 
 
 class SessionTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict("os.environ", PROJECT_OS_JOB_EVIDENCE="/example/jobs/job"))
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory())) / "job"
+        directory.mkdir()
+        self.enterContext(patch.dict("os.environ", PROJECT_OS_JOB_EVIDENCE=str(directory)))
         self.project = Project(Path("/example"), "expo", "preview")
         self.target = Target("job", "session", "mobile", self.project.root, "org.example.qa",
                              "android", "preview", "1" * 40, "2" * 64,
@@ -112,32 +116,32 @@ class SessionTests(unittest.TestCase):
                     return True
 
                 with self.assertRaisesRegex(RuntimeError, "SESSION_LOST"):
-                    session.run("save", replace(self.rule, ready=invalidate), self.observe, self.perform)
+                    session.run(cause, replace(self.rule, ready=invalidate), self.observe, self.perform)
                 self.current.return_value = self.target
                 self.assertFalse(session.active())
         self.perform.assert_not_called()
 
     def test_replayed_or_failed_observation_disarms(self):
-        for capture in (lambda: Observation(0, "ready"), Mock(side_effect=ConnectionError)):
+        for key, capture in [("stale", lambda: Observation(0, "ready")), ("lost", Mock(side_effect=ConnectionError))]:
             session = self.bind()
             with self.assertRaisesRegex(RuntimeError, "OBSERVATION_LOST"):
-                session.run("save", self.rule, capture, self.perform)
+                session.run(key, self.rule, capture, self.perform)
             self.assertFalse(session.active())
         self.perform.assert_not_called()
 
     def test_unknown_outcome_blocks_input_until_reconciliation(self):
-        for failure in (None, ConnectionError):
+        for key, failure in [("timeout", None), ("lost", ConnectionError)]:
             session = self.bind()
             send = Mock(side_effect=failure)
             with self.assertRaisesRegex(RuntimeError, "UNCONFIRMED"):
-                session.run("save", replace(self.rule, timeout_ms=10), self.observe, send)
+                session.run(key, replace(self.rule, timeout_ms=10), self.observe, send)
             with self.assertRaisesRegex(RuntimeError, "RECONCILE"):
                 session.run("other", self.rule, self.observe, send)
             with self.assertRaisesRegex(RuntimeError, "UNCONFIRMED"):
                 session.reconcile(self.observe, self.rule.effect)
             session.reconcile(lambda: self.observe("saved"), self.rule.effect)
             with self.assertRaisesRegex(ValueError, "CONSUMED"):
-                session.run("save", self.rule, self.observe, send)
+                session.run(key, self.rule, self.observe, send)
             send.assert_called_once()
 
     def test_unique_compatible_profile_but_no_guess_between_devices(self):
@@ -186,3 +190,96 @@ class SessionTests(unittest.TestCase):
         self.session.run("next", self.rule, lambda: self.observe(state[-1]), lambda _: state.append("saved"))
         self.assertEqual(state, ["ready", "saved"])
         self.perform.assert_not_called()
+
+    def test_rebinding_cannot_replay_uncertain_input(self):
+        second = self.bind()
+        sends = []
+
+        def disconnect(value):
+            sends.append(value)
+            with self.assertRaisesRegex(RuntimeError, "BUSY"):
+                second.run("other", self.rule, self.observe, self.perform)
+            raise ConnectionError
+
+        with self.assertRaisesRegex(RuntimeError, "UNCONFIRMED"):
+            self.session.run("once", self.rule, self.observe, disconnect)
+        self.session.close()
+        for binding in (second, self.bind()):
+            with self.assertRaisesRegex(RuntimeError, "RECONCILE"):
+                binding.run("once", self.rule, self.observe, self.perform)
+        second.reconcile(lambda: self.observe("saved"), self.rule.effect)
+        with self.assertRaisesRegex(ValueError, "CONSUMED"):
+            self.bind().run("once", self.rule, self.observe, self.perform)
+        self.assertEqual(sends, ["ready"])
+        self.perform.assert_not_called()
+
+    def test_visual_expires_during_final_focus_lookup(self):
+        request = {"gesture": {"start": {"x": 500, "y": 500}}, "deadline_ns": 100}
+
+        def exchange(capture, dispatch, active):
+            with patch("time.monotonic_ns", return_value=10) as now:
+                def slow_focus():
+                    now.return_value = 110
+                    return self.target
+
+                self.current.side_effect = slow_focus
+                self.assertFalse(visual._apply(request, dispatch, active, None))
+
+        with patch("project_os_bridge.qa.serve_visual", side_effect=exchange):
+            self.session.serve(Mock(), self.perform)
+        self.perform.assert_not_called()
+
+    def test_visual_never_dispatches_after_a_redundant_provider_check(self):
+        sent = []
+
+        def exchange(capture, dispatch, active):
+            request = {"gesture": {"start": {"x": 500, "y": 500}}, "deadline_ns": 100}
+            with patch("time.monotonic_ns", return_value=10) as now:
+                def focus():
+                    now.return_value += 50
+                    return self.target
+
+                self.current.side_effect = focus
+                visual._apply(request, dispatch, active, None)
+
+        with patch("project_os_bridge.qa.serve_visual", side_effect=exchange):
+            self.session.serve(Mock(), lambda event: sent.append(time.monotonic_ns()))
+        self.assertEqual(sent, [60])
+
+    def test_timing_excludes_provider_checks_from_capture_and_decision(self):
+        saved = False
+        with patch("time.monotonic_ns", return_value=1) as now:
+            def current():
+                now.return_value += 10_000_000
+                return self.target
+
+            def capture():
+                frame = self.observe(saved)
+                now.return_value += 1_000_000
+                return frame
+
+            def decide(value):
+                now.return_value += 2_000_000
+                return not value
+
+            def send(value):
+                nonlocal saved
+                now.return_value += 3_000_000
+                saved = True
+
+            self.current.side_effect = current
+            timings = self.session.run("measure", Rule("tap", decide, bool), capture, send)
+        self.assertEqual(timings["capture_ns"], 1_000_000)
+        self.assertEqual(timings["decision_ns"], 2_000_000)
+        self.assertEqual(timings["action_ns"], 3_000_000)
+        self.assertEqual(timings["effect_ns"], 11_000_000)
+        self.assertGreater(timings["elapsed_ns"], sum(v for k, v in timings.items() if k != "elapsed_ns"))
+
+    def test_installed_app_without_sources_cannot_acquire_a_clock(self):
+        self.project = Project(self.target.root, None, self.target.profile)
+        session = self.bind()
+        self.assertEqual(session.limit, "QA_EXTERNAL_ONLY")
+        with self.assertRaisesRegex(ValueError, "RECEIPT_MISMATCH"):
+            self.bind(verified=self.receipt)
+        with self.assertRaisesRegex(ValueError, "CLOCK_UNAVAILABLE"):
+            session.serve(Mock(), Mock(), mailbox=Mock())
