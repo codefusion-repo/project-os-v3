@@ -991,3 +991,172 @@ class Console(unittest.TestCase):
         self.assertEqual(request.exception.code, 42)
         self.assertIn("system-gh", dict(ui.menu.call_args.args[1]))
         login.assert_not_called()
+
+
+class TrustedUsb(unittest.TestCase):
+    fingerprint = "71659b124b995a1df39f6aca94a88703a2464d854a51c579da7e4954a103f645"
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.sys = self.root / "devices"
+        self.sys.mkdir()
+        self.policy = self.root / "profile"
+        self.enterContext(patch.object(wsl, "USB_SYS", self.sys))
+        self.enterContext(patch.object(wsl, "USB_POLICY", self.policy))
+        self.user = SimpleNamespace(pw_uid=1234, pw_gid=1234, pw_name="operator")
+
+    def attach(self, port, number, serial="TestPhone1", host="vhci_hcd.0"):
+        device = self.root / host / port
+        interface = device / (port + ":1.0")
+        interface.mkdir(parents=True)
+        for field, value in {"idVendor": "1234", "idProduct": "ABCD", "serial": serial,
+                             "busnum": "1", "devnum": str(number), "dev": f"189:{number-1}"}.items():
+            (device / field).write_text(value + "\n")
+        for field, value in zip(("bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol"),
+                                ("ff", "42", "01")):
+            (interface / field).write_text(value + "\n")
+        (self.sys / port).symlink_to(device)
+        return interface
+
+    def test_reconnect_changes_port_and_node_without_accepting_a_substitute(self):
+        self.attach("1-2", 3)
+        self.assertEqual(wsl.usb_device(self.fingerprint), (Path("/dev/bus/usb/001/003"), os.makedev(189, 2)))
+        (self.sys / "1-2").unlink()
+        self.attach("1-3", 5, serial="OtherPhone")
+        with self.assertRaises(SystemExit):
+            wsl.usb_device(self.fingerprint)
+        self.attach("1-8", 7)
+        self.assertEqual(wsl.usb_device(self.fingerprint), (Path("/dev/bus/usb/001/007"), os.makedev(189, 6)))
+        self.attach("1-9", 9)
+        with self.assertRaises(SystemExit):
+            wsl.usb_device(self.fingerprint)
+
+    def test_reject_non_usbip_and_non_adb(self):
+        self.attach("1-1", 2, host="physical")
+        interface = self.attach("1-2", 4)
+        (interface / "bInterfaceProtocol").write_text("02")
+        with self.assertRaisesRegex(SystemExit, "ADB"):
+            wsl.usb_device(self.fingerprint)
+        (self.sys / "1-2").unlink()
+        with self.assertRaisesRegex(SystemExit, "ausente"):
+            wsl.usb_device(self.fingerprint)
+
+    def test_lease_released_on_close_and_revoke(self):
+        self.policy.write_text(self.fingerprint + "\n")
+        self.policy.chmod(0o640)
+        with self.policy.open() as watcher:
+            for _ in range(2):
+                self.assertFalse(wsl.usb_requested(watcher))
+                with self.policy.open() as session:
+                    wsl.fcntl.flock(session, wsl.fcntl.LOCK_EX)
+                    self.assertTrue(wsl.usb_requested(watcher))
+                self.assertFalse(wsl.usb_requested(watcher))
+            with self.policy.open() as session:
+                wsl.fcntl.flock(session, wsl.fcntl.LOCK_EX)
+                self.policy.unlink()
+                self.assertFalse(wsl.usb_requested(watcher))
+
+    def test_grant_is_reversible_on_exception_and_checks_device_number(self):
+        info = SimpleNamespace(st_mode=stat.S_IFCHR | 0o664, st_uid=0, st_gid=0, st_rdev=88)
+        with (patch.object(os, "fstat", return_value=info), patch.object(os, "listxattr", return_value=[]),
+              patch.object(os, "fchown") as owner, patch.object(os, "fchmod") as mode):
+            with self.assertRaises(SystemExit), wsl.usb_access(12, 99, 1234):
+                self.fail("replaced node")
+            owner.assert_not_called()
+            with self.assertRaises(InterruptedError), wsl.usb_access(12, 88, 1234):
+                raise InterruptedError
+            self.assertEqual(owner.call_args_list, [call(12, -1, 1234), call(12, -1, 0)])
+            self.assertEqual(mode.call_args_list, [call(12, 0o660), call(12, 0o664)])
+
+    def test_no_grant_without_request_or_for_other_users(self):
+        with patch.object(wsl, "usb_requested", return_value=False), patch.object(os, "open") as opened:
+            with self.assertRaises(SystemExit):
+                wsl.grant_usb(None, self.fingerprint, self.user)
+            opened.assert_not_called()
+        with patch.object(os, "getuid", return_value=1234), patch.object(os, "geteuid", return_value=1234):
+            for action in ("usb-grant", "usb-enroll", "usb-revoke"):
+                with self.assertRaises(SystemExit):
+                    wsl.usb_action(self.user, action, [])
+        with patch.object(wsl.grp, "getgrgid", return_value=SimpleNamespace(gr_name="operator", gr_mem=["other"])):
+            with self.assertRaises(SystemExit):
+                wsl.check_usb_group(self.user)
+
+    def test_only_one_session_and_bounded_duration(self):
+        self.policy.write_text(self.fingerprint + "\n")
+        self.policy.chmod(0o640)
+        with self.policy.open() as first, self.policy.open() as other:
+            with self.assertRaisesRegex(SystemExit, "Duración"):
+                wsl.usb_session(first, self.fingerprint, 3601)
+            wsl.fcntl.flock(first, wsl.fcntl.LOCK_EX)
+            with self.assertRaisesRegex(SystemExit, "activa"):
+                wsl.usb_session(other, self.fingerprint, 5)
+
+    def test_new_enumeration_releases_old_node(self):
+        self.attach("1-2", 2)
+        fd = 12
+        info = SimpleNamespace(st_mode=stat.S_IFCHR | 0o664, st_uid=0, st_gid=0,
+                               st_rdev=os.makedev(189, 1), st_nlink=1)
+
+        def reconnect(_):
+            (self.sys / "1-2").unlink()
+            self.attach("1-8", 8)
+
+        with (patch.object(wsl, "usb_requested", return_value=True), patch.object(wsl, "trusted_parent"),
+              patch.object(os, "open", return_value=fd), patch.object(os, "close") as close,
+              patch.object(os, "fstat", return_value=info), patch.object(os, "listxattr", return_value=[]),
+              patch.object(os, "fchown") as owner, patch.object(os, "fchmod"),
+              patch.object(wsl.time, "sleep", side_effect=reconnect)):
+            wsl.grant_usb(None, self.fingerprint, self.user)
+            self.assertEqual(owner.call_args_list, [call(fd, -1, 1234), call(fd, -1, 0)])
+            close.assert_called_once_with(fd)
+
+    def revoke(self):
+        self.user.pw_gid = os.getgid()
+        with (patch.object(wsl, "trusted", side_effect=lambda path: path.lstat()),
+              patch.object(wsl, "os", Mock(wraps=os, environ={}, umask=Mock())) as system):
+            system.getuid.return_value = system.geteuid.return_value = 0
+            wsl.usb_action(self.user, "usb-revoke", [])
+
+    def test_revoke_waits_for_grant_cleanup_and_blocks_reenrollment(self):
+        self.policy.write_text(self.fingerprint + "\n")
+        self.policy.chmod(0o640)
+        with self.policy.open() as session:
+            wsl.fcntl.flock(session, wsl.fcntl.LOCK_EX)
+            # Record locks belong to processes. Hold the supervisor lock in a child.
+            script = """
+import fcntl, sys
+with open(sys.argv[1], 'r+') as policy:
+    fcntl.lockf(policy, fcntl.LOCK_EX)
+    print('grant', flush=True)
+    sys.stdin.read()
+"""
+            with subprocess.Popen([wsl.sys.executable, "-I", "-c", script, str(self.policy)],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as grant:
+                try:
+                    self.assertEqual(grant.stdout.readline().strip(), "grant")
+                    with patch.object(wsl.time, "sleep"), self.assertRaisesRegex(SystemExit, "pendiente"):
+                        self.revoke()
+                    self.assertTrue(self.policy.exists())
+                    with self.policy.open() as watcher:
+                        self.assertFalse(wsl.usb_requested(watcher))
+                    with patch.object(wsl, "trusted", return_value=self.policy.stat()), \
+                            self.assertRaisesRegex(SystemExit, "Revoca primero"):
+                        wsl.enroll_usb(self.user, self.fingerprint)
+                finally:
+                    grant.communicate(timeout=5)
+            self.assertEqual(grant.returncode, 0)
+            self.revoke()
+            self.assertFalse(self.policy.exists())
+            self.revoke()
+
+    def test_revoke_absent_registration_is_idempotent(self):
+        self.revoke()
+        self.assertFalse(self.policy.exists())
+
+    def test_revoke_preserves_invalid_registration(self):
+        self.policy.write_text("z" * 64 + "\n")
+        self.policy.chmod(0o640)
+        with self.assertRaisesRegex(SystemExit, "inválido"):
+            self.revoke()
+        self.assertEqual(stat.S_IMODE(self.policy.stat().st_mode), 0o640)
+        self.assertTrue(self.policy.exists())
