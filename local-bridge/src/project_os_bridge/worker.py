@@ -17,6 +17,7 @@ from .core import LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, SLOT_LIMIT, checkout
 from .lifecycle import UNIT
 from .private_paths import private_directory, private_file
 from .process_owner import identity
+from .visual import VISUAL_FD, attach_visual
 
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 
@@ -190,7 +191,7 @@ def dispatch(jobs, job, enabled):
             env = dict(os.environ)
             # Native clients can preserve structured evidence in the existing Job directory.
             env["PROJECT_OS_JOB_EVIDENCE"] = str(path)
-            for key in ("INVOCATION_ID", "CONTROL_PLANE_API_KEY", "CONTROL_PLANE_TUNNEL_ID"):
+            for key in (VISUAL_FD, "INVOCATION_ID", "CONTROL_PLANE_API_KEY", "CONTROL_PLANE_TUNNEL_ID"):
                 env.pop(key, None)
             directory = Path(job["cwd"])
             created = None
@@ -205,11 +206,19 @@ def dispatch(jobs, job, enabled):
                     jobs.finish(ident, "CANCELLED" if active else "INTERRUPTED", cleanup="not_started",
                                 error=None if active else "SERVICE_STOPPED_OR_REVOKED")
                     return
+            inherited = (control,)
+            producer = None
+            if "visual" in payload:
+                producer = resources.enter_context(attach_visual(jobs, ident, payload["visual"]))
+                env[VISUAL_FD] = str(producer.fileno())
+                inherited += (producer.fileno(),)
             owner = subprocess.Popen(
                 [sys.executable, "-I", str(Path(__file__).with_name("process_owner.py")),
                  str(control), str(result_path), *payload["argv"]],
                 cwd=job["cwd"], env=env, stdin=stdinput, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, pass_fds=(control,), start_new_session=True)
+                stderr=subprocess.PIPE, pass_fds=inherited, start_new_session=True)
+            if producer is not None:
+                producer.close()
             resources.enter_context(owner.stdout)
             resources.enter_context(owner.stderr)
             os.close(control)
