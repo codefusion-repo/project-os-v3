@@ -650,6 +650,11 @@ function Register-UsbMonitor($TaskName, $Name, $Target) {
     $null = Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings
 }
 
+function Revoke-TrustedUsb($Name, $TaskName) {
+    $null = Invoke-UsbEntry $Name 'usb-revoke'
+    if ($TaskName) { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false }
+}
+
 function Invoke-AndroidUsb($Name, $Mode, $Bus, $Target) {
     Assert-Name $Name
     if ($Name -notmatch '^[a-zA-Z0-9_.-]+$') { throw 'Nombre incompatible con la tarea USB.' }
@@ -684,8 +689,7 @@ function Invoke-AndroidUsb($Name, $Mode, $Bus, $Target) {
         return
     }
     if ($Mode -eq 'Revocar') {
-        $null = Invoke-UsbEntry $Name 'usb-revoke'
-        if ($existing) { Unregister-ScheduledTask -TaskName $task -Confirm:$false }
+        Revoke-TrustedUsb $Name $existing.TaskName
         return
     }
     if ($existing) { throw 'Ya existe un supervisor. Revisa Estado antes de cambiar de dispositivo.' }
@@ -705,8 +709,7 @@ function Invoke-AndroidUsb($Name, $Mode, $Bus, $Target) {
         $created = $true
         Start-ScheduledTask -TaskName $task
     } catch {
-        $null = Invoke-UsbEntry $Name 'usb-revoke'
-        if ($created) { Unregister-ScheduledTask -TaskName $task -Confirm:$false }
+        Revoke-TrustedUsb $Name $(if ($created) { $task })
         throw 'No se pudo iniciar el supervisor USB.'
     }
     Write-Host 'Android registrado. La autorizacion RSA se comprueba en el dispositivo.'

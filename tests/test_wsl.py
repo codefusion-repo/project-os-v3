@@ -1043,6 +1043,7 @@ class TrustedUsb(unittest.TestCase):
 
     def test_lease_released_on_close_and_revoke(self):
         self.policy.write_text(self.fingerprint + "\n")
+        self.policy.chmod(0o640)
         with self.policy.open() as watcher:
             for _ in range(2):
                 self.assertFalse(wsl.usb_requested(watcher))
@@ -1082,6 +1083,7 @@ class TrustedUsb(unittest.TestCase):
 
     def test_only_one_session_and_bounded_duration(self):
         self.policy.write_text(self.fingerprint + "\n")
+        self.policy.chmod(0o640)
         with self.policy.open() as first, self.policy.open() as other:
             with self.assertRaisesRegex(SystemExit, "Duración"):
                 wsl.usb_session(first, self.fingerprint, 3601)
@@ -1107,3 +1109,54 @@ class TrustedUsb(unittest.TestCase):
             wsl.grant_usb(None, self.fingerprint, self.user)
             self.assertEqual(owner.call_args_list, [call(fd, -1, 1234), call(fd, -1, 0)])
             close.assert_called_once_with(fd)
+
+    def revoke(self):
+        self.user.pw_gid = os.getgid()
+        with (patch.object(wsl, "trusted", side_effect=lambda path: path.lstat()),
+              patch.object(wsl, "os", Mock(wraps=os, environ={}, umask=Mock())) as system):
+            system.getuid.return_value = system.geteuid.return_value = 0
+            wsl.usb_action(self.user, "usb-revoke", [])
+
+    def test_revoke_waits_for_grant_cleanup_and_blocks_reenrollment(self):
+        self.policy.write_text(self.fingerprint + "\n")
+        self.policy.chmod(0o640)
+        with self.policy.open() as session:
+            wsl.fcntl.flock(session, wsl.fcntl.LOCK_EX)
+            # Record locks belong to processes. Hold the supervisor lock in a child.
+            script = """
+import fcntl, sys
+with open(sys.argv[1], 'r+') as policy:
+    fcntl.lockf(policy, fcntl.LOCK_EX)
+    print('grant', flush=True)
+    sys.stdin.read()
+"""
+            with subprocess.Popen([wsl.sys.executable, "-I", "-c", script, str(self.policy)],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as grant:
+                try:
+                    self.assertEqual(grant.stdout.readline().strip(), "grant")
+                    with patch.object(wsl.time, "sleep"), self.assertRaisesRegex(SystemExit, "pendiente"):
+                        self.revoke()
+                    self.assertTrue(self.policy.exists())
+                    with self.policy.open() as watcher:
+                        self.assertFalse(wsl.usb_requested(watcher))
+                    with patch.object(wsl, "trusted", return_value=self.policy.stat()), \
+                            self.assertRaisesRegex(SystemExit, "Revoca primero"):
+                        wsl.enroll_usb(self.user, self.fingerprint)
+                finally:
+                    grant.communicate(timeout=5)
+            self.assertEqual(grant.returncode, 0)
+            self.revoke()
+            self.assertFalse(self.policy.exists())
+            self.revoke()
+
+    def test_revoke_absent_registration_is_idempotent(self):
+        self.revoke()
+        self.assertFalse(self.policy.exists())
+
+    def test_revoke_preserves_invalid_registration(self):
+        self.policy.write_text("z" * 64 + "\n")
+        self.policy.chmod(0o640)
+        with self.assertRaisesRegex(SystemExit, "inválido"):
+            self.revoke()
+        self.assertEqual(stat.S_IMODE(self.policy.stat().st_mode), 0o640)
+        self.assertTrue(self.policy.exists())

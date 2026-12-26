@@ -774,8 +774,30 @@ def enroll_usb(user, fingerprint):
             raise
 
 
+def usb_registered(policy):
+    info = os.fstat(policy.fileno())
+    return info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o640
+
+
+def revoke_usb(policy):
+    # Withdraw access first. Keep this inode as the enrollment barrier until
+    # the supervisor releases its record lock after restoring the USB node.
+    os.fchmod(policy.fileno(), 0o600)
+    for attempt in range(21):
+        try:
+            fcntl.lockf(policy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if attempt == 20:
+                raise SystemExit("Restauración USB pendiente. Repite Revocar.") from None
+            time.sleep(0.1)
+        else:
+            if os.fstat(policy.fileno()).st_nlink:
+                USB_POLICY.unlink()
+            return
+
+
 def usb_requested(policy):
-    if not os.fstat(policy.fileno()).st_nlink:
+    if not usb_registered(policy):
         return False
     try:
         fcntl.flock(policy, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -828,7 +850,7 @@ def usb_session(policy, fingerprint, duration):
         raise SystemExit("Ya hay una sesión USB activa.") from None
     deadline = time.monotonic() + duration
     previous = None
-    while os.fstat(policy.fileno()).st_nlink and time.monotonic() < deadline:
+    while usb_registered(policy) and time.monotonic() < deadline:
         try:
             node, _ = usb_device(fingerprint)
             state = "USB_READY" if os.access(node, os.R_OK | os.W_OK) else "USB_WAITING_ACCESS"
@@ -857,14 +879,22 @@ def usb_action(user, action, args):
         effective(CONF.stat().st_mtime, [], quiet=True)
     if action == "usb-enroll":
         return enroll_usb(user, args[0])
-    info = trusted(USB_POLICY)
-    require(info.st_gid == user.pw_gid and stat.S_IMODE(info.st_mode) == 0o640
+    revoking = action == "usb-revoke"
+    try:
+        info = trusted(USB_POLICY)
+    except FileNotFoundError:
+        if revoking:
+            return  # Windows may still need to remove its scheduled task.
+        raise
+    allowed_modes = (0o640, 0o600) if revoking else (0o640,)
+    require(info.st_gid == user.pw_gid and stat.S_IMODE(info.st_mode) in allowed_modes
             and info.st_size == 65, "Registro USB inválido.")
-    with USB_POLICY.open("r+" if action == "usb-grant" else "r", encoding="ascii") as policy:
+    with USB_POLICY.open("r+" if admin else "r", encoding="ascii") as policy:
+        require(os.path.samestat(info, os.fstat(policy.fileno())), "Cambió el registro USB.")
         fingerprint = policy.read().strip()
         require(re.fullmatch("[0-9a-f]{64}", fingerprint), "Registro USB inválido.")
-        if action == "usb-revoke":
-            USB_POLICY.unlink()
+        if revoking:
+            revoke_usb(policy)
         elif action == "usb-state":
             print(fingerprint if usb_requested(policy) else "idle")
         elif action == "usb-grant":

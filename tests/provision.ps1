@@ -944,3 +944,25 @@ exit "$code"
         $script:Usbipd = $prior
     }
 }
+
+& {
+    $calls = [Collections.Generic.List[string]]::new()
+    function Invoke-UsbEntry($Name, $Action) {
+        Assert-True ($Name -eq 'Distro' -and $Action -eq 'usb-revoke') 'revocar la reserva correcta'
+        $calls.Add($Action)
+        if ($pending) { throw 'pendiente' }
+    }
+    function Unregister-ScheduledTask($TaskName, $Confirm) {
+        Assert-True ($TaskName -eq 'fixture' -and !$Confirm) 'retirar solo la tarea propia'
+        $calls.Add('remove')
+        if ($fail) { throw 'fallo temporal' }
+    }
+    $pending = $true
+    Assert-Blocked { Revoke-TrustedUsb 'Distro' 'fixture' } 'pendiente'
+    $pending = $false
+    $fail = $true
+    Assert-Blocked { Revoke-TrustedUsb 'Distro' 'fixture' } 'fallo temporal'
+    $fail = $false
+    Revoke-TrustedUsb 'Distro' 'fixture'
+    Assert-True (($calls -join ',') -ceq 'usb-revoke,usb-revoke,remove,usb-revoke,remove') 'reintentar retirada parcial'
+}
