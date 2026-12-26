@@ -2605,6 +2605,22 @@ class ProjectCanonicalEdit(unittest.TestCase):
 
 
 class ToolchainNavigation(unittest.TestCase):
+    def test_expo_diagnostic_uses_node_menu_without_installing(self):
+        ui = Mock()
+        ui.menu.side_effect = ["project", "back"]
+        ui.entry.return_value = "/tmp/Expo App"
+        module = setup.build_toolchains()
+        result = Mock(returncode=0, stdout="Expo 54")
+        with (patch.object(module, "receipt", return_value=None),
+              patch.object(module, "manage") as manage,
+              patch.object(tui.subprocess, "run", return_value=result) as probe):
+            tui.Administration(selector, setup, ui=ui).toolchain(module, "node")
+        self.assertIn("project", dict(ui.menu.call_args.args[1]))
+        self.assertEqual(Path(probe.call_args.args[0][-3]).name, "expo_qa.py")
+        self.assertEqual(probe.call_args.args[0][-2:], ["check", "/tmp/Expo App"])
+        ui.show.assert_called_once()
+        manage.assert_not_called()
+
     def test_flutter_project_diagnostic_preserves_external_sdk(self):
         ui = Mock()
         ui.menu.side_effect = ["project", "back"]
