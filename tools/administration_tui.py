@@ -860,6 +860,23 @@ class Administration:
                 account = next(iter(accounts))
             self.providers.sentry_session(self.ui, accounts, account, disconnect=choice == "disconnect")
 
+    @contextmanager
+    def adb_disconnect_guard(self):
+        if not os.path.lexists(self.instance):
+            yield True
+            return
+        # Job admission takes this same lock. Never hold it while prompting.
+        directory = self.instance / "service" / "maintenance"
+        if not self.providers.owned_directory(directory, private=True):
+            yield False
+            return
+        with self.providers.private_lock(directory / "lock"):
+            status = self.status()
+            # Terminal Jobs do not declare which ADB transport they use.
+            yield (not status.get("unavailable") and not status.get("mutation_reason")
+                   and status.get("jobs_unverified") is False and status.get("active_jobs") == 0
+                   and status.get("unconfirmed_process_trees") == 0)
+
     def vercel_available(self, action, account):
         status = self.status()
         if status.get("mutation_reason") or status.get("unavailable"):
@@ -961,7 +978,10 @@ class Administration:
             installed = self.providers.native_detect(provider)
             options = [("configure", "Configurar — Preparar herramienta y reutilizar sesión"),
                        ("repair", "Reconectar — Volver a autenticar la cuenta")]
-            if vercel:
+            if name == "ADB":
+                options = [("configure", "Configurar — Conectar por TCP o verificar transporte"),
+                           ("repair", "Reconectar — Indicar destino TCP")]
+            elif vercel:
                 options = [("configure", "Preparar herramienta y comprobar sesión")]
             elif name == "AWS CLI v2":
                 options = [("configure", "Conectar con SSO")]
@@ -1051,7 +1071,10 @@ class Administration:
                     info.append(state_row("Última verificación", last_verification))
                 else:
                     info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
-                if not (github or oci or gcloud or firebase or supabase or netlify or cloudflare or infisical) and name not in ("AWS CLI v2", "Vercel"):
+                if name == "ADB":
+                    options += [("verify", "Verificar — Elegir transporte"),
+                                ("disconnect", "Desconectar — Elegir destino TCP")]
+                elif not (github or oci or gcloud or firebase or supabase or netlify or cloudflare or infisical) and name not in ("AWS CLI v2", "Vercel"):
                     options += [("verify", "Verificar — Consultar estado y sesión"),
                                 ("disconnect", "Desconectar — Retirar sesión local")]
             if netlify and os.path.lexists(self.providers.netlify_reference_path()):
@@ -1146,6 +1169,8 @@ class Administration:
                         else:
                             self.providers.native_verify(native_name, provider, self.ui, root=cwd, **selected)
                     else:
+                        if name == "ADB":
+                            selected["adb_guard"] = self.adb_disconnect_guard
                         self.providers.native_disconnect(native_name, provider, self.ui, root=cwd, **selected)
             except (KeyboardInterrupt, EOFError):
                 self.ui.command_result(name, ["Operación cancelada."])
