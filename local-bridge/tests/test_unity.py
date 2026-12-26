@@ -1,3 +1,4 @@
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -57,6 +58,28 @@ class UnitySessionTests(unittest.TestCase):
         run_as.assert_called_once_with("cat", "files/luchtar/ready")
         mailbox.submit(b"a" * 32 + b" " + b"b" * 32 + b" step 1")
         self.assertEqual(run_as.call_args.args[:2], ("sh", "-c"))
+
+    def test_android_delivers_without_hard_links_and_preserves_pending_request(self):
+        inbox = self.directory / "files/luchtar"
+        inbox.mkdir(parents=True)
+
+        def run_as(shell, flag, script, *args):
+            # Some Android app directories deny hard links even for the app's own files.
+            subprocess.run([shell, flag, "ln() { return 1; }\n" + script, *args],
+                           cwd=self.directory, check=True, capture_output=True)
+
+        mailbox = AndroidMailbox(run_as)
+        session = b"a" * 32
+        first = session + b" " + b"b" * 32 + b" pause 1"
+        second = session + b" " + b"c" * 32 + b" resume 1"
+        mailbox.submit(first)
+        with self.assertRaises(subprocess.CalledProcessError):
+            mailbox.submit(second)
+        self.assertEqual(list(inbox.iterdir()), [inbox / "in"])
+        self.assertEqual((inbox / "in").read_bytes(), first)
+        (inbox / "in").unlink()
+        mailbox.submit(second)
+        self.assertEqual((inbox / "in").read_bytes(), second)
 
     def test_never_retry_or_overwrite_unconfirmed_action(self):
         (self.directory / "out").write_bytes(b"old ok normal 5")

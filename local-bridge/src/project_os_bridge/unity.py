@@ -44,9 +44,14 @@ class AndroidMailbox:
     def submit(self, request):
         if not re.fullmatch(rb"[0-9a-f]{32} [0-9a-f]{32} (capture|resume|pause|step|slow) [1-9][0-9]?", request):
             raise ValueError("UNITY_INVALID_COMMAND")
-        # Link only when the inbox is empty. Transport quotes arguments individually.
-        self.run_as("sh", "-c", 'cd files/luchtar && printf %s "$1" > "$2" && ln "$2" in && rm "$2"',
-                    "qa", request.decode("ascii"), secrets.token_hex(16))
+        # Android may deny hard links. Rename within the private directory, then
+        # check the source: mv -n can report success after skipping a busy inbox.
+        publish = """
+            cd files/luchtar || exit 1
+            trap 'rm -f "$2"' EXIT
+            printf %s "$1" > "$2" && mv -nT "$2" in && [ ! -e "$2" ]
+        """
+        self.run_as("sh", "-c", publish, "qa", request.decode("ascii"), secrets.token_hex(16))
 
 
 class UnityPlayer:
