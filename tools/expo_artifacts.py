@@ -57,13 +57,30 @@ def read_policy(path):
     return policy
 
 
-def check_content(name, data, forbidden):
+# expo-updates 29 ships this diagnostic even without the development client.
+_UPDATES_WARNING = b"launchAssetFile should not be called from expo-dev-client build, except for Detox testing"
+
+
+def _client_marker_data(name, data):
+    if not re.fullmatch(r"classes\d*\.dex", name) or not data.startswith(b"dex\n"):
+        return data
+    # Only the complete length-prefixed DEX string, never a substring or a class descriptor.
+    warning = bytes([len(_UPDATES_WARNING)]) + _UPDATES_WARNING + b"\0"
+    return data.replace(warning, b"\0", 1)
+
+
+def check_content(name, data, forbidden, *, apk=False):
     lower = data.lower()
     for marker in ("luchtarqa", "luchtar_qa", "expo.modules.devlauncher", "expo/modules/devlauncher",
-                   "expo-dev-client", *forbidden):
+                   "expo.modules.devclient", "expo/modules/devclient", *forbidden):
         token = marker.lower()
         require(token not in name.lower() and token.encode() not in lower and
                 token.encode("utf-16le") not in lower, "Componente de prueba en el contenido")
+    client = "expo-dev-client"
+    if apk and client.encode() in lower:
+        lower = _client_marker_data(name, data).lower()
+    require(client not in name.lower() and client.encode() not in lower and client.encode("utf-16le") not in lower,
+            "Cliente de desarrollo en el contenido")
 
 
 def tool_output(*args):
@@ -92,7 +109,7 @@ def inspect_apk(apk, target, tools, forbidden):
                 "resources.arsc", "assets/index.android.bundle"} <= set(names), "APK incompleto o ambiguo")
         for name in names:
             data = archive.read(name)
-            check_content(name, data, forbidden)
+            check_content(name, data, forbidden, apk=True)
             if name == "assets/index.android.bundle":
                 require(data, "Bundle vacío")
                 bundle = digest(data)

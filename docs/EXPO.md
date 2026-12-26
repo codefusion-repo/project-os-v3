@@ -73,7 +73,7 @@ python3 -IB "$CLI" verify "$JOB/release/app.apk" --stage release --revision "$SH
   --policy "$POLICY" --tools "$TOOLS" --evidence "$TRUSTED_RECEIPT"
 ```
 
-Se comprueban el certificado con `apksigner`, el paquete y el manifiesto compilado con `aapt`, el inventario y los marcadores conocidos en nombres, DEX, bibliotecas, recursos y JS o Hermes. Se exige el digest del APK y del bundle. La inspección de bytes no demuestra por sí sola la ausencia de funciones de prueba arbitrarias. Revisa también la composición nativa y prueba en el destino que los controles internos no sean accesibles. Este flujo no autoriza distribución.
+Se comprueban el certificado con `apksigner`, el paquete y el manifiesto compilado con `aapt`, el inventario y los marcadores conocidos en nombres, DEX, bibliotecas, recursos y JS o Hermes. Se exige el digest del APK y del bundle. El texto de diagnóstico exacto de `expo-updates` 29 sobre `launchAssetFile` en un DEX no indica por sí mismo que se haya incluido `expo-dev-client`. Las referencias adicionales al cliente y los marcadores definidos por el proyecto siguen bloqueando la entrega. La inspección de bytes no demuestra por sí sola la ausencia de funciones de prueba arbitrarias. Revisa también la composición nativa y prueba en el destino que los controles internos no sean accesibles. Este flujo no autoriza distribución.
 
 ## Actualizaciones remotas
 

@@ -157,6 +157,22 @@ class AndroidEvidenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 artifacts.check_update_client(entry + value, self.release)
 
+    def test_updates_diagnostic_does_not_hide_development_client(self):
+        warning = (b"launchAssetFile should not be called from expo-dev-client build, "
+                   b"except for Detox testing")
+        dex = b"dex\n039\0" + bytes([len(warning)]) + warning + b"\0"
+        artifacts.check_content("classes2.dex", dex, [], apk=True)
+        for extra in (b"expo-dev-client", b"Lexpo/modules/devclient/Main;",
+                      b"Lexpo/modules/devlauncher/Main;", "expo-dev-client".encode("utf-16le")):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                artifacts.check_content("classes2.dex", dex + extra, [], apk=True)
+        with self.assertRaises(ValueError):
+            artifacts.check_content("classes.dex", dex, [])
+        with self.assertRaises(ValueError):
+            artifacts.check_content("assets/index.android.bundle", dex, [], apk=True)
+        with self.assertRaises(ValueError):
+            artifacts.check_content("classes.dex", dex, ["expo-dev-client"], apk=True)
+
     def test_reserved_headers_cannot_override_native_route(self):
         for header in ("Expo-Runtime-Version", "expo-platform"):
             with self.assertRaisesRegex(ValueError, "reservada"):
