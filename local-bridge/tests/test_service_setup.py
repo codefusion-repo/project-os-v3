@@ -101,7 +101,7 @@ case "$*" in
 esac
 printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' "$body"
 ''')
-        for executable in ("jdk/bin/javac", "flutter/bin/flutter", "android/cmdline-tools/latest/bin/sdkmanager", "gradle/bin/gradle"):
+        for executable in ("jdk/bin/javac", "flutter/bin/flutter", "android/cmdline-tools/latest/bin/sdkmanager", "gradle/bin/gradle", "unity/bin/unity"):
             self.executable(managed / executable, "#!/bin/sh\nexit 0\n")
         with patch.dict(os.environ, {"HOME": str(home), "PATH": f".:{native}::{local}:{external}:relative:/usr/bin:/bin",
                                      "GH_CONFIG_DIR": str(config), "GH_TOKEN": "fixture", "GH_DEBUG": "api",
@@ -110,7 +110,7 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' "$body"
         paths = env["PATH"].split(os.pathsep)
         self.assertTrue(all(os.path.isabs(p) for p in paths))
         self.assertEqual(paths[-1], str(Path(sys.prefix) / "bin"))
-        for directory in ("aws/bin", "oci/cli-bin", "gcloud/bin", "flutter/bin", "jdk/bin", "android/cmdline-tools/latest/bin", "android/platform-tools", "gradle/bin"):
+        for directory in ("aws/bin", "oci/cli-bin", "gcloud/bin", "flutter/bin", "jdk/bin", "android/cmdline-tools/latest/bin", "android/platform-tools", "gradle/bin", "unity/bin"):
             self.assertIn(str(managed / directory), paths)
         self.assertEqual(env["JAVA_HOME"], str(managed / "jdk"))
         self.assertEqual(env["ANDROID_HOME"], str(managed / "android"))

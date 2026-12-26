@@ -11,7 +11,7 @@ project_os_native_path() {
         rest="${rest%:}"
         PATH="$2${rest:+:$rest}"
     fi
-    for directory in "$provider/aws/bin" "$provider/oci/cli-bin" "$provider/gcloud/bin" "$provider/gradle/bin" "$provider/android/platform-tools" "$provider/android/cmdline-tools/latest/bin" "$provider/jdk/bin" "$provider/flutter/bin" "$provider/supabase" "$provider/npm/bin" "$provider/node/bin"; do
+    for directory in "$provider/aws/bin" "$provider/oci/cli-bin" "$provider/gcloud/bin" "$provider/gradle/bin" "$provider/unity/bin" "$provider/android/platform-tools" "$provider/android/cmdline-tools/latest/bin" "$provider/jdk/bin" "$provider/flutter/bin" "$provider/supabase" "$provider/npm/bin" "$provider/node/bin"; do
         case ":${PATH:-}:" in *":$directory:"*) ;; *) PATH="$directory${PATH:+:$PATH}" ;; esac
     done
     for directory in "$2" "$HOME/.local/bin" "$1/local-bridge/.venv/bin"; do

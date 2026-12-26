@@ -3208,7 +3208,7 @@ def activate_native_paths(kit=None):
 
 
 MANAGED_TOOL_PATHS = ("aws/bin", "oci/cli-bin", "gcloud/bin", "node/bin", "npm/bin", "supabase", "flutter/bin", "jdk/bin",
-                      "android/cmdline-tools/latest/bin", "android/platform-tools", "gradle/bin")
+                      "android/cmdline-tools/latest/bin", "android/platform-tools", "gradle/bin", "unity/bin")
 TOOLCHAIN_ENV = (("JAVA_HOME", "jdk", "bin/javac"),
                  ("ANDROID_HOME", "android", "cmdline-tools/latest/bin/sdkmanager"),
                  ("ANDROID_SDK_ROOT", "android", "cmdline-tools/latest/bin/sdkmanager"))

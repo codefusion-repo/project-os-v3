@@ -15,6 +15,18 @@ sdk = setup.build_toolchains()
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_unity_cli_linux_manifest_and_binary_digest(self):
+        item = {"filename": "unity-linux-x64", "sha256": "a" * 64}
+        manifest = {"version": "1.4.0", "binaries": {"linux-x64": item}}
+        with patch.object(sdk, "metadata", side_effect=lambda url: json.dumps(manifest)):
+            version, url, digest, folder = sdk.release("unity", "x86_64")
+            self.assertEqual((version, digest, folder), ("1.4.0", item["sha256"], "unity"))
+            self.assertEqual(url, "https://public-cdn.cloud.unity3d.com/hub/prod/cli/1.4.0/unity-linux-x64")
+            for name, sha in (("unity-linux-x64", "bad"), ("../unity", "a" * 64)):
+                item.update(filename=name, sha256=sha)
+                with self.assertRaises(ValueError):
+                    sdk.release("unity", "x86_64")
+
     def test_android_defaults_use_numeric_stable_versions_independently(self):
         repo = sdk.ET.fromstring("""<repository>
             <remotePackage path="platforms;android-40.1"><channelRef ref="channel-0"/></remotePackage>
@@ -143,6 +155,22 @@ class LifecycleTests(unittest.TestCase):
             (source / "cmdline-tools/latest/version").write_text(version)
         sdk.write_receipt(source, tool, version, url, digest)
         return source
+
+    def test_unity_reuse_cancel_and_failed_download(self):
+        with patch.object(sdk, "observe", return_value=(True, [])), patch.object(sdk, "release") as release:
+            self.assertTrue(sdk.manage(setup, "unity", "configure", self.ui, quiescent=lambda: False))
+            release.assert_not_called()
+        candidate = ("1.4.0", "https://public-cdn.cloud.unity3d.com/fixture", "a" * 64, "unity")
+        with (patch.object(sdk, "observe", return_value=(False, [])),
+              patch.object(sdk, "release", return_value=candidate),
+              patch.object(sdk, "download", side_effect=ValueError("digest")) as download):
+            self.ui.confirm.return_value = False
+            self.assertFalse(sdk.manage(setup, "unity", "configure", self.ui, quiescent=lambda: True))
+            download.assert_not_called()
+            self.ui.confirm.return_value = True
+            self.assertFalse(sdk.manage(setup, "unity", "configure", self.ui, quiescent=lambda: True))
+            download.assert_called_once()
+            self.assertFalse((self.root / "unity").exists())
 
     def test_install_update_rollback_remove_and_preserve_external(self):
         with patch.object(sdk, "observe", side_effect=lambda provider, tool: (tool == "jdk", [])), \
