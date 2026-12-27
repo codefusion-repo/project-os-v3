@@ -103,7 +103,7 @@ Solo `step` admite un gesto simultáneo. La entrada se aplica antes de avanzar. 
 
 - `request_key` acepta hasta 128 caracteres alfanuméricos ASCII o `_.:-`, con inicio alfanumérico. Conserva la clave por identidad y solicitud. El digest identifica la entrada. La idempotencia termina en Bridge.
 - La cola SQLite privada admite hasta 32 Jobs activos o pendientes. El coordinador despacha hasta siete por orden de admisión entre elegibles. Un directorio canónico y sus padres, hijos y alias se excluyen mientras esté ocupado. Coordina también refs Git y recursos externos compartidos.
-- Usa el checkout existente como `cwd`. Para un directorio nuevo indica `create_cwd: true` fuera de un checkout, bajo un padre existente. Se reserva el destino canónico y solo se crea ese nivel al despachar. Un enlace, sustitución del padre o creación concurrente bloquea la ejecución. Cancelar en cola deja intacto el destino. Después del despacho pueden quedar efectos parciales.
+- Usa el checkout existente como `cwd`, también para pruebas y prototipos. Si está ocupado, espera. Aplica la [regla de checkout único](../PROJECT_OS.md#criterios-de-ingeniería) antes de crear un destino. Para un directorio nuevo autorizado indica `create_cwd: true` fuera de un checkout, bajo un padre existente. Se reserva el destino canónico y solo se crea ese nivel al despachar. Un enlace, sustitución del padre o creación concurrente bloquea la ejecución. Cancelar en cola deja intacto el destino. Después del despacho pueden quedar efectos parciales.
 
 ```json
 {"command":["git","init"],"cwd":"/home/usuario/proyectos/nuevo","request_key":"init-nuevo-1","create_cwd":true}
