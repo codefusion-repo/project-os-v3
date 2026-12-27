@@ -28,11 +28,14 @@ En Ubuntu, `luchtar integrations` devuelve metadatos locales. Un receipt con cam
 
 ### Infisical
 
-**Integraciones → Infisical** separa **Usuario** (navegador, SSO o CLI) de las cuentas de [Universal Auth](https://infisical.com/docs/documentation/platform/identities/universal-auth). **Agregar cuenta** guarda la instancia HTTPS y los datos de máquina en un archivo privado 0600 por nombre local. Elige un nombre no sensible de hasta 64 caracteres alfanuméricos ASCII con punto, guion o guion bajo, empezando por letra o número. `user` está reservado. La identidad original conserva su archivo y se llama `default`.
+En **Integraciones → Infisical → Agregar cuenta** escribe un **nombre local** y elige cómo iniciar sesión. Usa hasta 64 letras o números ASCII, puntos, guiones o guiones bajos. Empieza con una letra o un número. Evita datos sensibles. `user` está reservado. Para la máquina original usa `default` en minúsculas.
 
-Abre una fila para **Verificar conexión**, **Reconectar cuenta** (también permite rotar las credenciales) o **Desconectar cuenta**. La sustitución requiere confirmación y autenticación correcta. Retirar una máquina elimina solo sus datos locales. El PAT de Netlify depende de `default`. Al retirarla, el servicio queda sin acceso aunque haya otras máquinas.
+- **Iniciar con navegador** abre el acceso de Infisical, incluido SSO. La CLI guarda un perfil con ese nombre. El primero puede quedar como predeterminado. Las operaciones sobre una fila apuntan a su perfil explícito. Si la CLI no admite perfiles, actualízala desde el menú de versiones.
+- **Machine Identity · [Universal Auth](https://infisical.com/docs/documentation/platform/identities/universal-auth)** pide la instancia HTTPS, el Client ID y el Client Secret en la terminal local. Los dos campos privados se ocultan. Luchtar verifica la autenticación antes de guardar los datos de la cuenta en un archivo privado 0600.
 
-ChatGPT resuelve la cuenta y el destino para cada Job desde el encargo. Mantén la salida de `--accounts` en privado. Si hay una sola máquina puedes omitir `--account NOMBRE`. Si hay varias, elige una explícitamente y pide el dato que falte si hay ambigüedad. Fija el nombre en automatizaciones que deban conservar la misma identidad. La cuenta determina la instancia. El proyecto, entorno y ruta se indican por operación, sin guardar secretos en preferencias.
+Selecciona una cuenta para **Verificar conexión**, **Reconectar cuenta** con el mismo método o **Desconectar cuenta**. La desconexión retira solo la configuración local seleccionada. Una sesión de navegador eliminada localmente puede seguir vigente en el servidor. Para rotar las credenciales de una máquina usa **Reconectar cuenta**. Si falla la autenticación, se conservan las anteriores. El PAT de Netlify depende de la máquina `default`, incluso si hay otras cuentas.
+
+ChatGPT resuelve la cuenta y el destino para cada Job desde el encargo. El comando `--accounts` enumera solo las máquinas. Mantén la salida en privado. `--verify user` consulta la sesión predeterminada. Para comprobar otro perfil de navegador, elige su fila en el menú. Si hay una sola máquina puedes omitir `--account NOMBRE`. Si hay varias, elige una explícitamente y pide el dato que falte si hay ambigüedad. Fija el nombre en automatizaciones que deban conservar la misma identidad. La cuenta determina la instancia. El proyecto, entorno y ruta se indican por operación, sin guardar secretos en preferencias.
 
 ```sh
 luchtar infisical --accounts
