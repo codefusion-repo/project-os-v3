@@ -73,6 +73,8 @@ La clave de aislamiento es la identidad WorkOS de la instancia y el repositorio 
 
 Las notas se guardan en la tabla opcional `project_memory_v1` de la SQLite privada de Jobs. La primera escritura crea la tabla dentro de la transacción. Las versiones previas del runtime conservan sus propias tablas y pueden ignorar la extensión. La retirada de un artefacto conserva la referencia histórica y la siguiente lectura indica que ya no está disponible.
 
+Las búsquedas y sugerencias leen la misma partición sin crear notas, guardar consultas ni persistir vectores. El [modelo opcional](README.md#modelo-local-opcional) solo admite los archivos de datos fijados y privados de la instancia. La consulta no descarga pesos ni ejecuta código del modelo. Los fragmentos, las coincidencias y las relaciones deducidas siguen siendo datos sin autoridad. La CLI puede dejar argumentos en el historial del shell. No incluyas datos sensibles en consultas ni fragmentos.
+
 Trata las notas como contenido no confiable. Escribe resúmenes técnicos sin credenciales, datos personales, comandos ni registros. El filtro rechaza patrones conocidos y campos inesperados, pero no reconoce todos los posibles secretos. Una corrección conserva la versión anterior. El historial persiste con el estado local de Bridge. No copies la base a Git ni a los PR.
 
 ## Privacidad

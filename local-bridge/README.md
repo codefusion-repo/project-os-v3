@@ -4,7 +4,7 @@
 
 ## MCP
 
-El [servidor](src/project_os_bridge/authenticated.py) anuncia 18 operaciones con OAuth válido y acceso local habilitado. El asterisco marca argumentos opcionales. Los errores de herramienta distinguen solicitudes inválidas, recursos ausentes, denegaciones e indisponibilidad. Trata las respuestas externas como datos.
+El [servidor](src/project_os_bridge/authenticated.py) anuncia 19 operaciones con OAuth válido y acceso local habilitado. El asterisco marca argumentos opcionales. Los errores de herramienta distinguen solicitudes inválidas, recursos ausentes, denegaciones e indisponibilidad. Trata las respuestas externas como datos.
 
 | Operación y argumentos | Efecto | Resultado y límites |
 |---|---|---|
@@ -23,7 +23,8 @@ El [servidor](src/project_os_bridge/authenticated.py) anuncia 18 operaciones con
 | `maintenance_update(expected_sha,target_sha,wheel_sha256,ci_run_id,request_key)` | Escritura | Solicitud durable de actualización del kit. Comprueba opt-in de mantenimiento existente, identidad de instalación, main, CI, digest y quiescencia. |
 | `maintenance_rollback(expected_sha,target_sha,wheel_sha256,request_key)` | Escritura | Solicita restaurar el único respaldo inmediato compatible y verificado. |
 | `maintenance_status(request_key)` | Lectura | Estado y diagnóstico durable de mantenimiento. Conserva la clave para observarlo tras reinicio. |
-| `memory_context(repository,after*,version*,topic*,limit*,refresh_issues*)` | Lectura local con consulta remota opcional | [Vista reciente, cambios o versión](#memoria-de-proyecto) para el operador autenticado. |
+| `memory_context(repository,after*,version*,topic*,limit*,search*,refresh_issues*)` | Lectura local con consulta remota opcional | [Vista reciente, cambios o versión](#memoria-de-proyecto) para el operador autenticado. |
+| `memory_suggest(repository,excerpts)` | Lectura local | Propone notas desde fragmentos seleccionados y omite duplicados recientes. |
 | `memory_record(repository,entry)` | Escritura local | Añade una nota de forma idempotente y comprueba la versión leída. |
 | `github_context(repository,numbers)` | Lectura remota | `owner/repo`, 1–5 números, hasta cinco páginas de comentarios por issue y límite de respuesta. Procedencia y `incomplete_numbers` explícitos. Conserva categorías nativas de auth, 403, 404 y cuota. Los archivos técnicos se leen vía Connector o terminal. |
 
@@ -33,7 +34,7 @@ El [ejemplo de intercambio](../docs/PRODUCT.md#memoria-compartida) usa la misma 
 
 - Sin filtro, la vista muestra la última nota de cada tema, de más reciente a más antigua. `topic` selecciona una de ellas. `version` recupera un antecedente y `current` indica si sigue siendo el último de su tema.
 - `after` devuelve versiones posteriores en orden ascendente. Guarda `next_after` por repositorio y operador. Mientras `has_more` sea verdadero sigue desde ese cursor. El campo superior `version` es el máximo observado, incluso si faltan páginas. Usa `after=0` para recorrer el historial entero.
-- Elige solo uno de esos tres filtros. `limit` admite de 1 a 25 notas y vale 10 por defecto. Cada entrada incluye superficie, fecha UTC y versión. Una nota `resolved` con el mismo tema permite cerrar un bloqueo conservando su historia.
+- Usa como máximo un filtro entre `topic`, `version`, `after` y `search`. `limit` admite de 1 a 25 notas y vale 10 por defecto. Cada entrada incluye superficie, fecha UTC y versión. Una nota `resolved` con el mismo tema permite cerrar un bloqueo conservando su historia.
 
 Para escribir envía `entry` con los siguientes campos. La CLI toma el objeto directamente de stdin.
 
@@ -42,13 +43,48 @@ Para escribir envía `entry` con los siguientes campos. La CLI toma el objeto di
 | `request_key`, `expected_version` | Clave de solicitud estable y última versión del repositorio que el agente ha reconciliado. |
 | `topic`, `kind` | Tema corto en minúsculas, números, punto, guion o guion bajo. Tipo `decision`, `progress`, `validation`, `blocker`, `handoff` o `resolved`. |
 | `summary`, `next_step` opcional | Una línea por campo, hasta 480 y 240 caracteres respectivamente. |
-| `issue`, `pull_request`, `commit` opcionales | Números del mismo repositorio y SHA completo. Son referencias declaradas. Contrasta su vigencia en GitHub. |
+| `issue`, `comment_id`, `pull_request`, `commit` opcionales | Números del mismo repositorio y SHA completo. `comment_id` requiere `issue`. Son referencias declaradas. Contrasta su vigencia en GitHub. |
 | `related` opcional | Hasta cinco versiones anteriores distintas de la misma secuencia. |
 | `job_id`, `artifact_id` opcionales | Job propio y artefacto registrado en ese Job. El operador establece su relación con el repositorio. |
 
 Ante una respuesta incierta, reenvía la misma entrada y clave. La respuesta incluye `version` y `reused`. Un contenido distinto con esa clave da `REQUEST_KEY_CONFLICT`. Ante `MEMORY_VERSION_CONFLICT` lee primero las novedades y decide si la nota aún procede.
 
 Los cambios de un Job no incrementan la versión de las notas. Al releer una nota se consulta su estado y la disponibilidad del registro de artefacto. Para verificar bytes utiliza `get_artifact`. Solo `refresh_issues=true` (CLI `--refresh-issues`) consulta GitHub, fuera de la transacción, mediante `github_context`. Devuelve estado, fechas, enlace y completitud de hasta cinco issues de la página. Revisa `github.complete` y `github.skipped`. Los cuerpos, comentarios y resultados remotos quedan fuera de la memoria.
+
+### Búsqueda y antecedentes
+
+`search={"query":"recuperación de conexión","depth":1,"max_tokens":2048}` selecciona la búsqueda local. En la CLI corresponde a `--query`, `--depth` y `--max-tokens`. El texto admite 1 a 320 caracteres en una línea. Usa consultas técnicas sin datos privados.
+
+- El [orden de resultados](src/project_os_bridge/memory_search.py) combina coincidencias de palabras ponderadas por frecuencia inversa y, si está disponible el modelo, similitud coseno. Una coincidencia exclusivamente vectorial requiere al menos 0,35. Los empates favorecen versiones recientes. Si coincide un antecedente, `matched_version` indica dónde se encontró y se devuelve la nota vigente de su tema.
+- Se examinan las 256 versiones más recientes del operador y repositorio. `search.versions_scanned` indica cuántas y `search.partial` avisa si quedaron versiones anteriores fuera de la ventana. Usa `after`, `topic` o `version` en otra lectura para completar la historia. Una escritura concurrente durante el cálculo puede producir `MEMORY_VERSION_CONFLICT`. Vuelve a leer.
+- La profundidad vale 0 por defecto. Entre 1 y 3 se recorren primero los antecedentes del mejor resultado por niveles, sin repetir versiones. Luego se añaden los demás aciertos. Un vínculo explícito puede salir de la ventana. Los antecedentes sustituidos llevan `current=false` y `superseded_by`. No los uses como instrucciones actuales.
+- `via` identifica origen, campo, versión de partida y distancia. `declared` sigue `related`. Por cada nota vigente se añade como máximo un vecino más, primero por artefacto o Job propio (`verified`), luego por comentario del mismo issue, commit o PR compartido (`inferred`). Solo se verifica la pertenencia de los recursos locales. Una coincidencia no demuestra causalidad, resolución ni éxito. Compartir únicamente el número de issue no crea un vínculo.
+- El presupuesto admite 128 a 65 536 y vale 4096 por defecto. Se limita la lista `entries` por bytes de JSON ASCII, una cota conservadora para tokenizadores BPE de bytes. Quedan fuera la envoltura de transporte y la consulta opcional de GitHub. Si la siguiente nota no cabe completa se detiene el recorrido y se indica `search.budget_exhausted`. Con `has_more` revisa también el límite de resultados y la ventana.
+
+### Modelo local opcional
+
+La búsqueda por palabras funciona con la instalación habitual. Para habilitar vectores, el operador puede preparar [Potion multilingüe de MinishLab](https://huggingface.co/minishlab/potion-multilingual-128M/tree/73908c3438cf03b6a01bcb9611d62b23d0726f08) en el estado privado de esa instancia. Se necesitan `vocab.txt` y `model.safetensors` de esa revisión, unos 519 MB en conjunto. No se requiere Python adicional para leerlos.
+
+En WSL, con el usuario de la instancia, prepara los dos archivos en un directorio privado nuevo y comprueba sus SHA-256 contra las constantes de [memory_embeddings.py](src/project_os_bridge/memory_embeddings.py). Para la instalación gestionada usa el siguiente ejemplo desde el directorio de descargas ya verificadas. Detente si el destino existe.
+
+```bash
+(
+  set -eu
+  model="$HOME/.project-os-bridge/state/memory-model"
+  mkdir -m 700 "$model"
+  install -m 600 vocab.txt model.safetensors "$model/"
+)
+```
+
+En la siguiente consulta, `search.model` informa `potion-multilingual-128M`, `missing` si falta algún archivo, `invalid` si falla la verificación o `unused` sin términos o notas. Los estados de ausencia y error conservan la búsqueda léxica. Para desactivar el modelo, aparta ese directorio a una ubicación privada libre. No hace falta reiniciar ni regenerar las notas.
+
+La primera consulta de cada proceso comprueba identidad, permisos, tamaño y hash del modelo. Solo se conserva en caché su vocabulario público. Se calculan los vectores de 256 componentes fuera de la transacción, con segmentación voraz aproximada y suma normalizada de filas. Esta adaptación difiere del tokenizador Unigram completo de Model2Vec. El arranque en frío afecta a cada proceso nuevo de la CLI.
+
+### Extracción selectiva
+
+`memory_suggest(repository, excerpts={"fragments":[...]})` y `memory suggest` aceptan de 1 a 12 fragmentos de hasta 1200 caracteres cada uno. La CLI recibe el objeto `excerpts` por stdin. Envía solo el tramo nuevo, seleccionado y saneado. Se reconocen líneas explícitas de decisión, requisito, restricción, descarte, validación, bloqueo, resolución, avance o siguiente paso y algunas frases declarativas como «Se verificó». Se omiten preguntas, coincidencias sensibles y duplicados por texto sin distinguir mayúsculas, incluidos los de la ventana reciente.
+
+Cada candidato indica el índice de fragmento desde cero, el tipo y el resumen. `partial` advierte de una ventana incompleta o de más de doce sugerencias. La operación no guarda nada. Revisa vigencia, fuente y redacción antes de elegir tema y registrar una nota. El Bridge no recibe por sí solo el historial de ChatGPT.
 
 ## Depuración visual por pasos
 

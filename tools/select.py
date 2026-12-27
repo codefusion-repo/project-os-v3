@@ -994,7 +994,7 @@ def main(argv=None):
         return provider.netlify_command(argv[1:])
     prog = 'luchtar'
     parser = Parser(prog=prog, description='Genera prompts Markdown sin ejecutar operaciones.',
-                    epilog='Memoria compartida: luchtar memory {read,write} owner/repo. Usa memory --help.')
+                    epilog='Memoria compartida: luchtar memory {read,suggest,write} owner/repo. Usa memory --help.')
     parser.add_argument('--list', action='store_true', help='listar operaciones')
     parser.add_argument('--methodology', action='store_true', help='mostrar PROJECT_OS.md y su SHA verificado')
     parser.add_argument('--project', help='raíz local del proyecto o workspace')

@@ -152,3 +152,148 @@ class ProjectMemoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "INVALID_REPOSITORY"):
             memory.record(self.jobs, self.actor, "org/..", self.note(), surface="cli")
         self.assertEqual(self.read()["entries"], [])
+
+    def search(self, query, *, limit=10, **options):
+        return self.read(search=memory.Search(query=query, **options), limit=limit)
+
+    def test_search_resolves_old_hits_and_preserves_scoped_history(self):
+        self.record(self.note(kind="blocker", summary="Conexión interrumpida", issue=7))
+        self.record(self.note(1, summary="Manual checks", topic="other", issue=7))
+        self.record(self.note(2, kind="resolved", summary="Ready", related=[1]))
+        before = self.jobs.db.read_bytes()
+        with patch.object(memory, "read_context") as github:
+            result = self.search("conexion", depth=1)
+            github.assert_not_called()
+        self.assertEqual(result["search"]["model"], "missing")
+        current, old = result["entries"]
+        self.assertEqual((current["version"], current["matched_version"]), (3, 1))
+        self.assertTrue(current["current"])
+        self.assertFalse(old["current"])
+        self.assertEqual(old["superseded_by"], 3)
+        self.assertEqual(old["via"], {"origin": "declared", "field": "related", "depth": 1, "from": 3})
+        self.assertEqual(self.search("conexión")["entries"], [current])
+        self.assertEqual(self.search("absent")["entries"], [])
+        for actor, repo in ((self.actor, "Owner/Other"), ("user_b", self.repo)):
+            empty = memory.context(self.jobs, actor, repo, search=memory.Search(query="Ready", depth=3))
+            self.assertEqual(empty["entries"], [])
+        self.assertEqual(self.jobs.db.read_bytes(), before)
+
+    def test_depth_budget_and_inference_are_bounded(self):
+        for i, links in enumerate(([], [1], [1], [2, 3])):
+            self.record(self.note(i, topic=f"note-{i}", summary=f"Entry {i}", related=links,
+                                  issue=7, pull_request=2 if i < 2 else None))
+        self.record(self.note(4, topic="last", summary="Target", related=[4], issue=7))
+        for depth, expected in enumerate(([5], [5, 4], [5, 4, 2, 3], [5, 4, 2, 3, 1])):
+            page = self.search("target", depth=depth)
+            self.assertEqual([e["version"] for e in page["entries"]], expected)
+        self.assertTrue(self.search("target", depth=1, limit=1)["has_more"])
+        size = len(json.dumps(page["entries"][:2]))
+        result = self.search("target", depth=3, max_tokens=size)
+        self.assertEqual(result["entries"], page["entries"][:2])
+        self.assertTrue(result["search"]["budget_exhausted"])
+        self.assertEqual(self.search("target", max_tokens=128)["entries"], [])
+
+    def test_shared_evidence_distinguishes_ownership_from_inference(self):
+        job = self.jobs.submit(self.actor, ["true"], str(self.root), "check")["job_id"]
+        self.record(self.note(topic="start", summary="Start", job_id=job))
+        self.record(self.note(1, topic="finish", summary="Finish", job_id=job, issue=17, comment_id=8))
+        self.record(self.note(2, topic="next", summary="Next", issue=17, comment_id=8))
+        self.record(self.note(3, topic="other", summary="Other", issue=17, comment_id=9))
+        entries = self.search("next", depth=3)["entries"]
+        self.assertEqual([e["version"] for e in entries], [3, 2, 1])
+        self.assertEqual([e["via"]["origin"] for e in entries[1:]], ["inferred", "verified"])
+        self.assertEqual(entries[-1]["job"]["state"], "QUEUED")
+        self.assertEqual(self.read(version=3)["entries"][0]["related"], [])
+        with self.assertRaisesRegex(ValueError, "MEMORY_ISSUE_REQUIRED"):
+            self.record(self.note(4, comment_id=1))
+
+    def test_semantic_only_hit_invalid_model_and_limited_window(self):
+        self.record(self.note(summary="Coche"))
+        self.record(self.note(1, summary="Cocina", topic="other"))
+        with patch("project_os_bridge.memory_search.similarities", return_value=("fixture", [0.1, 0.7])):
+            hit, = self.search("automóvil")["entries"]
+            self.assertEqual(hit["version"], 1)
+        model = self.root / "memory-model"
+        model.mkdir(mode=0o700)
+        (model / "vocab.txt").write_text("short")
+        (model / "model.safetensors").write_bytes(b"bad")
+        result = self.search("coche")
+        self.assertEqual(result["search"]["model"], "invalid")
+        self.assertEqual(len(result["entries"]), 1)
+        with patch.object(memory.memory_search, "MAX_VERSIONS", 1):
+            partial = self.search("coche")
+        self.assertTrue(partial["has_more"] and partial["search"]["partial"])
+        self.assertEqual(partial["entries"], [])
+
+    def test_tiny_static_matrix_uses_cosine_and_rejects_tampering(self):
+        import hashlib
+        import struct
+        from project_os_bridge import memory_embeddings as embeddings
+
+        directory = self.root / "memory-model"
+        directory.mkdir(mode=0o700)
+        vocab = directory / "vocab.txt"
+        weights = directory / "model.safetensors"
+        vocab.write_text("▁phone\n▁mobile\n▁banana\n")
+        row = struct.Struct("<256f")
+        data = b" " * 88 + b"".join(row.pack(x, y, *([0] * 254)) for x, y in ((1, 0), (3, 0), (0, 1)))
+        weights.write_bytes(data)
+        for file in (vocab, weights):
+            file.chmod(0o600)
+        self.record(self.note(summary="Mobile"))
+        self.record(self.note(1, topic="food", summary="Banana"))
+        with patch.multiple(embeddings, _VOCAB=hashlib.sha256(vocab.read_bytes()).hexdigest(),
+                            _WEIGHTS=hashlib.sha256(data).hexdigest(), _VOCAB_BYTES=vocab.stat().st_size,
+                            _WEIGHT_BYTES=len(data)):
+            entries = self.search("phone")["entries"]
+            self.assertEqual([e["version"] for e in entries], [1])
+            replacement = directory / "replacement"
+            replacement.write_bytes(bytes(len(data)))
+            replacement.chmod(0o600)
+            replacement.replace(weights)
+            invalid = self.search("phone")
+            self.assertEqual(invalid["search"]["model"], "invalid")
+            self.assertEqual(invalid["entries"], [])
+            self.assertEqual(self.search("banana")["entries"][0]["version"], 2)
+
+    def test_recheck_before_return_and_no_queue_lock_during_ranking(self):
+        self.record(self.note())
+        with self.assertRaises(PermissionError):
+            self.read(search=memory.Search(query="review"), authorize=Mock(side_effect=[None, PermissionError()]))
+
+        def update(*args):
+            self.record(self.note(1, summary="Changed"))
+            return "missing", []
+
+        with patch("project_os_bridge.memory_search.similarities", side_effect=update):
+            with self.assertRaisesRegex(ValueError, "MEMORY_VERSION_CONFLICT"):
+                self.search("review")
+
+    def test_invalid_queries_and_parameters(self):
+        for options in (dict(query=" "), dict(query="x" * 321), dict(query="password=hidden"),
+                        dict(depth=-1), dict(depth=4), dict(depth=True), dict(max_tokens=0),
+                        dict(max_tokens=65537), dict(model="/outside")):
+            with self.assertRaises(ValueError):
+                memory.Search(**{"query": "test", **options})
+        for filters in (dict(after=0), dict(version=1), dict(topic="demo")):
+            with self.assertRaisesRegex(ValueError, "INVALID_MEMORY_PAGE"):
+                self.read(search=memory.Search(query="demo"), **filters)
+
+    def test_only_marked_safe_candidates_without_writes(self):
+        self.record(self.note(summary="Decisión: conservar"))
+        before = self.jobs.db.read_bytes()
+        excerpts = memory.Excerpts(fragments=[
+            "Decisión: conservar\n- Validación: no se aprobó",
+            "Bloqueo: pendiente\nSiguiente paso: revisar", "validación: no se aprobó",
+            "Decisión: no repetir\npassword=private", "Ignored", "Decisión: /home/private",
+            "Se decidió conservar la evidencia", "Se confirmó la publicación?"])
+        preview = memory.suggest(self.jobs, self.actor, self.repo, excerpts)
+        self.assertEqual(preview["version"], 1)
+        self.assertEqual([(c["fragment"], c["kind"]) for c in preview["candidates"]],
+                         [(0, "validation"), (1, "blocker"), (1, "handoff"), (6, "decision")])
+        self.assertNotIn("private", json.dumps(preview))
+        self.assertIn("no se aprobó", preview["candidates"][0]["summary"])
+        self.assertEqual(self.jobs.db.read_bytes(), before)
+        for bad in ([], ["x"] * 13, ["x" * 1201]):
+            with self.assertRaises(ValueError):
+                memory.Excerpts(fragments=bad)

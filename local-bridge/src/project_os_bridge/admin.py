@@ -323,12 +323,21 @@ def project_memory(args, verifier, maintenance):
 
     if args.operation == "read":
         jobs = Jobs(verifier.state_dir, read_only=True)
-        return memory.context(jobs, verifier.subject, args.repository, after=args.after,
+        search = None
+        options = {key: getattr(args, key) for key in ("query", "depth", "max_tokens")
+                   if getattr(args, key) is not None}
+        if options:
+            search = memory.Search(**options)
+        return memory.context(jobs, verifier.subject, args.repository, after=args.after, search=search,
                               version=args.version, topic=args.topic, limit=args.limit,
                               refresh_issues=args.refresh_issues)
-    data = sys.stdin.buffer.read(8193)
-    if len(data) > 8192:
+    size = 65536 if args.operation == "suggest" else 8192
+    data = sys.stdin.buffer.read(size + 1)
+    if len(data) > size:
         raise ValueError("MEMORY_INPUT_LIMIT")
+    if args.operation == "suggest":
+        excerpts = memory.Excerpts.model_validate_json(data)
+        return memory.suggest(Jobs(verifier.state_dir, read_only=True), verifier.subject, args.repository, excerpts)
     entry = memory.Entry.model_validate_json(data)
     with maintenance.locked():
         pending = maintenance.current()
@@ -399,6 +408,10 @@ def main():
     page.add_argument("--after", type=int)
     page.add_argument("--version", type=int)
     page.add_argument("--topic")
+    page.add_argument("--query", help="Rank current notes locally")
+    read.add_argument("--depth", type=int, help="Follow 0–3 levels from the best hit with --query")
+    read.add_argument("--max-tokens", type=int, help="Conservative entry budget with --query")
+    memory.add_parser("suggest", help="Preview labeled fragments from JSON stdin").add_argument("repository")
     read.add_argument("--limit", type=int, default=10)
     read.add_argument("--refresh-issues", action="store_true")
     memory.add_parser("write", help="Read a single JSON entry from stdin").add_argument("repository")
