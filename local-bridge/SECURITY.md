@@ -67,6 +67,14 @@ La autorización local admite una identidad WorkOS. Solo la revocación global c
 - Los bytes circulan en memoria y en la respuesta MCP. El canal no guarda imágenes en la cola, stdout, stderr ni artefactos. Clientes, scripts o servicios externos pueden retener lo recibido. Evita información personal y excluye notificaciones y superficies protegidas. El productor debe detenerse si falla una comprobación. Un PNG no acredita por sí mismo origen, identidad del dispositivo ni efecto del gesto.
 - El canal aporta transporte. El adaptador del proyecto sigue siendo responsable de aislar app, perfil y destino, verificar el foco al capturar y al ejecutar cada acción y respetar el consentimiento y los controles del sistema. El ejemplo distribuido solo admite una escena sintética. No se concede acceso ADB automático.
 
+## Memoria del operador
+
+La clave de aislamiento es la identidad WorkOS de la instancia y el repositorio normalizado. MCP toma la identidad de la sesión vigente y la CLI de la configuración privada. Las cuentas autorizadas con el mismo operador comparten esa memoria. Los permisos de GitHub se vuelven a comprobar al consultar el servicio. Cambiar esos permisos no borra notas locales.
+
+Las notas se guardan en la tabla opcional `project_memory_v1` de la SQLite privada de Jobs. La primera escritura crea la tabla dentro de la transacción. Las versiones previas del runtime conservan sus propias tablas y pueden ignorar la extensión. La retirada de un artefacto conserva la referencia histórica y la siguiente lectura indica que ya no está disponible.
+
+Trata las notas como contenido no confiable. Escribe resúmenes técnicos sin credenciales, datos personales, comandos ni registros. El filtro rechaza patrones conocidos y campos inesperados, pero no reconoce todos los posibles secretos. Una corrección conserva la versión anterior. El historial persiste con el estado local de Bridge. No copies la base a Git ni a los PR.
+
 ## Privacidad
 
 CodeFusion mantiene Luchtar como software de código abierto. La distribución se ejecuta en tu equipo; la instalación y actualización consultan GitHub, repositorios de paquetes y sus canales de distribución. El sitio oficial es estático y su código no incorpora formularios, cookies de seguimiento ni scripts de analítica. Los servicios de alojamiento y descarga pueden registrar solicitudes y datos de red según sus propias políticas. No se ofrece un servicio central de telemetría de Luchtar.

@@ -290,6 +290,27 @@ luchtar play --publish-internal --account "$CUENTA" --service-account "$SERVICIO
 
 Solo la relectura de la versión como `PUBLISHED` devuelve 0. Otro estado observado devuelve 3 y requiere seguimiento. Tras un error o interrupción, consulta el track con `--verify` y contrasta la edición, el código de versión y el bundle en Play Console antes de decidir si procede reintentar. Una edición sin commit puede seguir abierta hasta caducar. No hay reintento automático ni rollback de una versión distribuida.
 
+## Memoria compartida
+
+Browser Chat y Terminal Agent comparten las notas del mismo operador en una instancia de Local Bridge. La terminal usa la instalación gestionada y la identidad local configurada. Puede leer la memoria sin abrir el túnel. Para cambiar de conversación empieza por la vista reciente. Elige un tema estable para cada decisión o línea de trabajo.
+
+```sh
+luchtar memory read equipo/demo
+luchtar memory read equipo/demo --topic entrega
+```
+
+En un repositorio de prueba con versión inicial 0, registra un traspaso desde la terminal. La entrada JSON se lee por stdin con un máximo de 8192 bytes.
+
+```sh
+luchtar memory write equipo/demo <<'JSON'
+{"request_key":"entrega-1","expected_version":0,"topic":"entrega","kind":"handoff","summary":"El borrador está listo para revisar.","issue":12,"pull_request":14,"next_step":"Contrastar el diff con los criterios del issue."}
+JSON
+```
+
+En Browser Chat pide `memory_context(repository="equipo/demo", after=0)`. Comprueba el origen `cli` y contrasta el PR en GitHub. Si cambia la decisión, usa `memory_record` con una clave nueva, la versión observada y `related` para indicar antecedentes. Recupera el cambio en otra terminal con `luchtar memory read equipo/demo --after 1`. Consulta una referencia histórica con `--version 1`.
+
+Los filtros de lectura y sus límites se describen en el [contrato de memoria](../local-bridge/README.md#memoria-de-proyecto). Una instalación anterior puede carecer de estos comandos. Usa sus fuentes originales hasta que se actualicen la distribución, el runtime y el catálogo MCP.
+
 ## Selector opcional de Project OS
 
 Usa [el adaptador de Browser Chat](../adapters/browser-chat.md) en las instrucciones del proyecto de ChatGPT y [el de terminal](../adapters/terminal-agent.md) en `AGENTS.md`. En instalaciones anteriores sustituye los puntos de entrada durante la adopción autorizada y conserva las notas técnicas propias. No se modifican automáticamente los proyectos existentes.

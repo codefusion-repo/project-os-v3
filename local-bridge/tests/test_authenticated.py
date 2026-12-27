@@ -839,7 +839,9 @@ class AuthTests(unittest.TestCase):
         import hashlib
         from project_os_bridge.worker import run_pending
 
-        jobs = Jobs(self.root)
+        state = self.root / "state"
+        state.mkdir(mode=0o700)
+        jobs = Jobs(state)
         workspace = self.root / "folder-without-git"
         workspace.mkdir()
         app = build_http_app(self.verifier, jobs)
@@ -863,10 +865,10 @@ class AuthTests(unittest.TestCase):
             headers["MCP-Protocol-Version"] = init["protocolVersion"]
             tools = {item["name"]: item for item in rpc("tools/list", {})["tools"]}
             mutations = {"visual_exchange", "submit_terminal_job", "cancel_job", "reconcile_job",
-                         "register_artifact", "maintenance_update", "maintenance_rollback"}
+                         "register_artifact", "maintenance_update", "maintenance_rollback", "memory_record"}
             self.assertEqual(set(tools), mutations | {
                 "health", "operational_diagnostics", "list_jobs", "get_job_status", "get_job_evidence",
-                "get_artifact", "methodology_context", "maintenance_status", "github_context"})
+                "get_artifact", "methodology_context", "maintenance_status", "github_context", "memory_context"})
             for name, item in tools.items():
                 self.assertEqual(item["annotations"]["readOnlyHint"], name not in mutations)
             self.assertEqual(set(tools["github_context"]["inputSchema"]["properties"]), {"repository", "numbers"})
@@ -925,6 +927,7 @@ class AuthTests(unittest.TestCase):
             self.assertFalse(artifact_page["verified"])
             self.assertIn("INVALID_ARTIFACT_PAGE", tool("get_artifact", True, artifact_id=art["artifact_id"], cursor=999))
             self.assertEqual(tool("reconcile_job", job_id=ident)["state"], "SUCCEEDED")
+            self.check_shared_memory(tool, ident, art)
             second = tool("submit_terminal_job", command=["false"], cwd=str(workspace), request_key="another")
             self.assertEqual(tool("cancel_job", job_id=second["job_id"])["state"], "CANCELLED")
             self.assertIn("MAINTENANCE_UNAVAILABLE", tool("maintenance_status", True, request_key="missing"))
@@ -938,6 +941,51 @@ class AuthTests(unittest.TestCase):
             self.assertEqual((health["status"], health["execution_scope"], health["execution_ready"]),
                              ("limited", "overlapping_cwds", True))
             self.assertEqual(health["recovery"]["unconfirmed_process_trees"], 1)
+
+    def check_shared_memory(self, tool, job_id, artifact):
+        """Exercise a fresh CLI process in each direction using only the fixture's state."""
+        from project_os_bridge import admin
+
+        (self.root / "service").mkdir(mode=0o700, exist_ok=True)
+        config = self.root / "oauth.json"
+        config.write_text(json.dumps(dict(issuer=ISSUER, resource=RESOURCE, subject=SUBJECT)))
+        config.chmod(0o600)
+
+        def cli(verb, *args, entry=None):
+            program = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
+                       "from project_os_bridge.admin import main; main()")
+            reply = subprocess.run([sys.executable, "-I", "-B", "-c", program,
+                                    str(Path(admin.__file__).parents[1]), "--root", str(self.root),
+                                    "memory", verb, "owner/repo", *args],
+                                   input=json.dumps(entry), capture_output=True, text=True, timeout=20)
+            self.assertEqual(reply.returncode, 0, reply.stderr)
+            return json.loads(reply.stdout)
+
+        first = dict(request_key="mcp-1", expected_version=0, topic="handoff", kind="handoff",
+                     summary="Artifact registered", next_step="Verify the digest",
+                     job_id=job_id, artifact_id=artifact["artifact_id"])
+        self.assertEqual(tool("memory_record", repository="Owner/Repo", entry=first)["version"], 1)
+        note, = cli("read")["entries"]
+        self.assertEqual(note["surface"], "mcp")
+        self.assertEqual(note["artifact"]["sha256"], artifact["sha256"])
+        self.assertEqual(note["job"]["state"], "SUCCEEDED")
+        self.assertNotIn("binary-input", json.dumps(note))
+        self.assertNotIn("output.bin", json.dumps(note))
+        second = dict(request_key="cli-2", expected_version=1, topic="verification", kind="validation",
+                      summary="Digest verified", related=[1])
+        self.assertEqual(cli("write", entry=second)["version"], 2)
+        delta = tool("memory_context", repository="owner/repo", after=1)
+        self.assertEqual(delta["next_after"], 2)
+        update, = delta["entries"]
+        self.assertEqual((update["surface"], update["related"]), ("cli", [1]))
+        self.assertTrue(tool("memory_record", repository="owner/repo", entry=second)["reused"])
+        self.assertIn("MEMORY_VERSION_CONFLICT", tool("memory_record", True, repository="owner/repo",
+                                                   entry={**first, "request_key": "new"}))
+        tool("memory_context", True, repository="owner/repo", after=True)
+        hidden = "not-for-the-response"
+        error = tool("memory_record", True, repository="owner/repo",
+                     entry={**first, "summary": "password=" + hidden})
+        self.assertNotIn(hidden, error)
 
     def test_integration_inventory_uses_existing_mcp_authentication_and_opt_in(self):
         diagnostic = Mock()
