@@ -216,7 +216,7 @@ def attach_android(target, active, grant=None):
     instance = target.pop("instance", None)
     if bool(target.get("emulator")) != bool(instance) or bool(instance) == bool(target.get("usb_id")):
         raise OSError(errno.EINVAL, "Invalid Android destination")
-    if not isolated() or not _PHONE.acquire(blocking=False):
+    if not isolated() or not _ANDROID.acquire(blocking=False):
         raise OSError(errno.EBUSY, "Android unavailable")
     try:
         with _registration(instance) as registered:
@@ -235,4 +235,4 @@ def attach_android(target, active, grant=None):
                         bridge.shutdown(socket.SHUT_RDWR)
                     thread.join()
     finally:
-        _PHONE.release()
+        _ANDROID.release()

@@ -7,7 +7,7 @@ import struct
 import unittest
 from unittest.mock import Mock, patch
 
-from project_os_bridge.android import Observation, _dispatch, _foreground, observe
+from project_os_bridge.android import Observation, _dispatch, _foreground, attach_android, observe
 from project_os_bridge.android_input import inputs
 
 
@@ -127,3 +127,19 @@ class AndroidInputTests(unittest.TestCase):
                     {"action": "other", "pixels": []}):
             with patch.dict(self.target["actions"], {"bad": bad}), self.assertRaises(PermissionError):
                 self.grant()
+
+    def test_private_channel_stops_on_revocation(self):
+        target = {"emulator": "emulator-5554", "instance": "a"*64, "package": self.target["package"]}
+        active = Mock(return_value=True)
+        with patch("project_os_bridge.android.isolated", return_value=True), \
+                patch("project_os_bridge.android._observe", return_value=self.ready), \
+                patch("project_os_bridge.android._shell") as shell, \
+                attach_android(target, active, self.grant()) as channel:
+            channel.settimeout(2)
+            channel.sendall(b"?")
+            self.assertEqual(channel.recv(64), b"READY 1")
+            active.return_value = False
+            channel.sendall(f"!1 {time.monotonic_ns()+1000000000} hit".encode())
+            self.assertEqual(channel.recv(64), b"DENIED 1")
+            self.assertEqual(channel.recv(64), b"")
+            shell.assert_not_called()
