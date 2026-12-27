@@ -131,8 +131,7 @@ def _target_versions(query, notes):
     return {note["version"] for note in notes if any(note.get(key) == value for key, value in refs)}
 
 
-def _candidates(query, wanted, notes, terms, scores):
-    targets = _target_versions(query, notes)
+def _candidates(query, wanted, targets, notes, terms, scores):
     identifiers = _identifiers(query)
     counts = Counter(term for doc in terms for term in doc)
     weak = max(len(doc & wanted) for doc in terms) < 2
@@ -157,20 +156,92 @@ def _candidates(query, wanted, notes, terms, scores):
         yield overlap + cosine + 0.2 * identifier, note
 
 
-def rank(directory, query, notes):
+def _related_words(directory, query, document, use_model):
+    """Check independent words beyond the literal match, never the whole sentence twice."""
+    if not query or not document:
+        return False
+    # A second word with a shared stem also works without the optional model.
+    stems = {word[:5] for word in document if len(word) >= 5}
+    if any(word[:5] in stems for word in query if len(word) >= 5):
+        return True
+    if not use_model:
+        return False
+
+    # A strong pair, or two weaker pairs involving distinct words on both sides.
+    pairs = []
+    targets = [[word] for word in document[:48]]
+    for word in query[:8]:
+        _, cosines = similarities(directory, [word], targets)
+        for index, score in enumerate(cosines):
+            if score >= 0.45:
+                return True
+            if score >= 0.22:
+                if any(other != word and pos != index for other, pos in pairs):
+                    return True
+                pairs.append((word, index))
+    return False
+
+
+def _unmatched(words, shared):
+    distinct = {}
+    used = {_ALIASES.get(term, term) for term in shared}
+    for word in words:
+        term = _term(word)
+        key = _ALIASES.get(term, term)
+        if len(word) >= 3 and key not in used and term not in {"tiene", "tienen", "puede", "pueden", "hacer"}:
+            distinct.setdefault(key, word)
+    return list(distinct.values())
+
+
+def _broaden(directory, words, documents, terms, scores, notes, direct):
+    """One bounded, local pass over weak matches. Ownership and head selection stay unchanged."""
+    wanted = set(map(_term, words))
+    seen = {hit["topic"] for hit in direct}
+    stems = {word[:5] for word in wanted if len(word) >= 5}
+    candidates = []
+    for index, note in enumerate(notes):
+        shared = terms[index] & wanted
+        if not shared or note["topic"] in seen:
+            continue
+        # If there is already a direct answer, do not append unrelated prose merely
+        # sharing a word. The question must explicitly name the additional topic.
+        topic = set(map(_term, _words(note["topic"])))
+        named = bool(shared & topic)
+        if direct and not named:
+            continue
+        # Without vectors, two words in the prose can describe an unrelated domain.
+        if not scores and not named and not any(word[:5] in stems for word in topic):
+            continue
+        score = scores[index] if scores else 0
+        candidates.append((named, score, index, shared))
+    candidates.sort(key=lambda item: item[:2], reverse=True)
+    for _, score, index, shared in candidates[:6]:
+        query = _unmatched(words, shared)
+        document = _unmatched(documents[index], shared)
+        if _related_words(directory, query, document, bool(scores) and score >= 0.25):
+            yield score, notes[index]
+
+
+def rank(directory, query, notes, *, expand=False):
     words = _words(query)
     if not words or not notes:
         return "unused", []
     documents = [_words(note["summary"] + " " + note.get("next_step", "")) for note in notes]
     terms = [_terms(note, doc) for note, doc in zip(notes, documents)]
     model, scores = similarities(directory, words, documents)
-    candidates = _candidates(query, set(map(_term, words)), notes, terms, scores)
+    targets = _target_versions(query, notes)
+    candidates = _candidates(query, set(map(_term, words)), targets, notes, terms, scores)
     hits = sorted(candidates, key=lambda row: row[0], reverse=True)
     current = _current_hits(notes, hits)
     kinds = _preferred_kinds(query)
     best = current[:DEFAULT_HITS]
     best.sort(key=lambda row: row[0] + 0.25 * (row[1]["kind"] in kinds), reverse=True)
-    return model, [entry for _, entry in best + current[DEFAULT_HITS:]]
+    direct = [entry for _, entry in best + current[DEFAULT_HITS:]]
+    if expand and not targets:
+        extra = _broaden(directory, words, documents, terms, scores, notes, direct)
+        for _, head in _current_hits(notes, extra)[:DEFAULT_HITS]:
+            direct.append({**head, "expanded": True})
+    return model, direct
 
 
 def _current_hits(notes, hits):
@@ -218,6 +289,23 @@ def _needs_context(query, root):
 
 
 def walk(hits, heads, depth, lookup, *, query=""):
+    # Extra matches follow the entire ordinary result, including its antecedents.
+    if not hits or not hits[-1].get("expanded"):
+        yield from _walk(hits, heads, depth, lookup, query)
+        return
+    direct = [hit for hit in hits if not hit.get("expanded")]
+    if not direct:
+        # Do not expand a speculative result further unless depth was explicit.
+        yield from _walk(hits, heads, depth or 0, lookup, query)
+        return
+    seen = set()
+    for entry in _walk(direct, heads, depth, lookup, query):
+        seen.add(entry["version"])
+        yield entry
+    yield from (hit for hit in hits[len(direct):] if hit["version"] not in seen)
+
+
+def _walk(hits, heads, depth, lookup, query):
     if not hits:
         return
     root = hits[0]

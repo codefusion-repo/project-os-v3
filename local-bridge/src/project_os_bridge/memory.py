@@ -173,6 +173,7 @@ class Search(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     query: Annotated[StrictStr, Field(min_length=1, max_length=320)]
+    expand: bool = False
     depth: Annotated[int, Field(ge=0, le=3)] | None = None
     max_tokens: Annotated[int, Field(ge=128, le=65536)] = 4096
 
@@ -203,7 +204,7 @@ def _search(jobs, scope, search, limit, authorize):
     current, notes, partial = _snapshot(jobs, scope, authorize)
     heads = [note for note in notes if note["current"]]
     # Model I/O and ranking must not block the Jobs database.
-    model, hits = memory_search.rank(jobs.root / "memory-model", search.query, notes)
+    model, hits = memory_search.rank(jobs.root / "memory-model", search.query, notes, expand=search.expand)
     with jobs.transaction(write=False) as conn:
         authorize()
         if current and current != _version(conn, scope):

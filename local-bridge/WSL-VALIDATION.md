@@ -78,6 +78,19 @@ La primera orden contrasta ocho issues públicos y sus comentarios mediante `gh`
 - Cada consulta usa tres entradas como máximo, el presupuesto por defecto y la política de profundidad del wheel. `first` y `top3` cuentan preguntas con la versión principal en primer lugar y entre tres. `complete` exige todas las fuentes de un par. `rankings` conserva las versiones devueltas en orden. Un falso positivo es un control sin respuesta que recibe alguna nota. `false_positives` enumera sus índices desde uno.
 - Suma los tokens del JSON compacto de las preguntas con respuesta esperada y divide por su número. Para el ahorro calcula uno menos el cociente de totales entre candidata y referencia. Los controles se cuentan aparte. La mediana por serie excluye una consulta inicial de calentamiento. No mide generación, extracción automática ni consumo total del agente.
 
+#### Verificar la ampliación bajo demanda
+
+Desde los mismos entornos usa el evaluador de esta rama con `--all` para incluir las [consultas adicionales](scripts/expansion_cases.py). Compara el wheel 2.5 de `b17f570`, el inicial del PR de `78f5ff9` y el candidato. Usa la segunda orden solo con un wheel que admita la opción.
+
+```sh
+python -B local-bridge/scripts/evaluate_retrieval.py --model "$MODEL" --all
+python -B local-bridge/scripts/evaluate_retrieval.py --model "$MODEL" --all --expand
+```
+
+Compara por separado las series originales, `followup` (20 preguntas posteriores al primer commit), `fresh` (32 preguntas fijadas antes de implementar) y `confirmation` (16 añadidas tras fijar la lógica). Los controles negativos también llevan `expand=true` en la segunda ejecución. Comprueba que las versiones normales se conserven en el mismo orden al comienzo de cada respuesta ampliada y compara cada lista de `control_rankings`. Así se detecta también una nota adicional en un control que ya devolvía resultados.
+
+Para medir la petición ampliada directa compara la suma de `tokens_by_query` con la misma suma de 2.5. Para simular un reintento solo cuando faltan resultados, suma el coste normal de todas las preguntas y el coste ampliado únicamente en las posiciones con `rankings` vacío en la primera llamada. Repite la cuenta con `tokens_by_control` y `control_rankings` si incluyes los controles. Mantén los mismos límites en cada versión. Un ahorro por respuestas vacías puede ocultar una pérdida de cobertura.
+
 ## Mantenimiento y recuperación
 
 ### Distribución y TUI

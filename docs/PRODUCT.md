@@ -321,6 +321,8 @@ JSON
 
 En Browser Chat usa `memory_context(repository="equipo/demo", search={"query":"verificar la entrega"})`. Para proponer notas puedes pasar los mismos fragmentos en `excerpts` a `memory_suggest`. Revisa los candidatos y registra solo lo confirmado. La [configuración del modelo local](../local-bridge/README.md#modelo-local-opcional) es opcional.
 
+Si la búsqueda omite una referencia, repite la consulta con `--expand` o añade `"expand": true` al objeto `search` de Browser Chat. Verifica las entradas marcadas con `expanded` en su fuente. Ampliar busca otros temas y `--depth` sigue vínculos de un tema encontrado. El segundo intento tiene su propio coste de contexto.
+
 Los filtros de lectura y sus límites se describen en el [contrato de memoria](../local-bridge/README.md#memoria-de-proyecto). Una instalación anterior puede carecer de estos comandos. Usa sus fuentes originales hasta que se actualicen la distribución, el runtime y el catálogo MCP.
 
 ## Selector opcional de Project OS

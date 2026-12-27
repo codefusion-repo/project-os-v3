@@ -996,6 +996,13 @@ class AuthTests(unittest.TestCase):
         direct = tool("memory_context", repository="owner/repo", search={**adaptive, "depth": 0})
         self.assertEqual(direct, cli("read", "--query", adaptive["query"], "--depth", "0"))
         self.assertEqual(len(direct["entries"]), 1)
+        wide = {"query": "handoff registration pending"}
+        self.assertEqual(cli("read", "--query", wide["query"])["entries"], [])
+        extra = tool("memory_context", repository="owner/repo", search={**wide, "expand": True})
+        self.assertEqual(extra, cli("read", "--query", wide["query"], "--expand"))
+        self.assertTrue(extra["entries"][0]["expanded"])
+        self.assertEqual(extra["entries"][0]["version"], 1)
+        tool("memory_context", True, repository="owner/repo", search={**wide, "expand": 1})
         tool("memory_context", True, repository="owner/repo", search=search, after=0)
         tool("memory_context", True, repository="owner/repo", search={**search, "depth": True})
         excerpts = {"fragments": ["Decisión: preservar el original", "Unlabeled"]}

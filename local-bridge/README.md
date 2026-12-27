@@ -62,6 +62,14 @@ Los cambios de un Job no incrementan la versión de las notas. Al releer una not
 - `via` identifica origen, campo, versión de partida y distancia. `declared` sigue `related`. Por cada nota vigente se añade como máximo un vecino más, primero por artefacto o Job propio (`verified`), luego por comentario del mismo issue, commit o PR compartido (`inferred`). Solo se verifica la pertenencia de los recursos locales. Una coincidencia no demuestra causalidad, resolución ni éxito. Compartir únicamente el número de issue no crea un vínculo.
 - El presupuesto admite 128 a 65 536 y vale 4096 por defecto. Se limita la lista `entries` por bytes de JSON ASCII, una cota conservadora para tokenizadores BPE de bytes. Quedan fuera la envoltura de transporte y la consulta opcional de GitHub. Si la siguiente nota no cabe completa se detiene el recorrido y se indica `search.budget_exhausted`. Con `has_more` revisa también el límite de resultados y la ventana.
 
+#### Ampliación bajo demanda
+
+Usa `search={"query":"archivo experimental pendiente","expand":true}` en Browser Chat o `luchtar memory read equipo/demo --query "archivo experimental pendiente" --expand` en la terminal. La opción solo se admite con una consulta. Por defecto está desactivada.
+
+- Se conservan primero los resultados normales y sus antecedentes. La ampliación solo puede completar los huecos que dejen `limit` y `max_tokens`. Si la página está llena, pide un límite mayor. Una coincidencia estructurada de issue o PR conserva ese ámbito.
+- Se revisan como máximo seis versiones adicionales de la ventana local. Deben compartir una palabra normalizada con la consulta y aportar otra señal independiente. Si ya hay respuestas directas, también se exige una palabra del tema adicional. Se aceptan un prefijo común de cinco caracteres en otra palabra o coincidencias entre palabras distintas con el modelo local. La segunda comprobación vectorial se limita a ocho palabras de la consulta y 48 de la nota por candidato. Sin modelo se exige además que la consulta coincida con el tema o con el inicio de una palabra del tema.
+- Se añaden hasta tres temas con `expanded=true`. Son pistas para comprobar en la fuente. Se mantiene la versión vigente del tema y, si corresponde, `matched_version`. Cuando solo hay resultados ampliados no se siguen vínculos automáticamente. La profundidad explícita sigue disponible. No se guardan las consultas ni se llama a GitHub por ampliar.
+
 ### Modelo local opcional
 
 La búsqueda por palabras funciona con la instalación habitual. Para habilitar vectores, el operador puede preparar [Potion multilingüe de MinishLab](https://huggingface.co/minishlab/potion-multilingual-128M/tree/73908c3438cf03b6a01bcb9611d62b23d0726f08) en el estado privado de esa instancia. Se necesitan `vocab.txt` y `model.safetensors` de esa revisión, unos 519 MB en conjunto. No se requiere Python adicional para leerlos.

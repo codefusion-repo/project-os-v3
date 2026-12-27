@@ -10,6 +10,7 @@ from unittest.mock import patch
 import tiktoken
 
 from benchmark_memory import checked_source, compact, copy_model, seed
+from expansion_cases import evaluation_suites
 from retrieval_cases import SOURCES, SUITES
 from project_os_bridge import memory, memory_search
 from project_os_bridge.core import Jobs
@@ -30,14 +31,16 @@ def verify_sources():
                     raise ValueError(f"Unknown source in {repository}#{number}")
 
 
-def measure(jobs, suite, codec, expected_model):
+def measure(jobs, suite, codec, expected_model, *, expand=False):
     repository, notes, questions, negatives = suite
     # Stabilize the token count across runs without changing the stored response shape.
     with patch.object(memory, "now", return_value="2026-12-27T08:00:00.000000+00:00"):
         seed(jobs, repository, notes)
 
     def read(query):
-        page = memory.context(jobs, "fixture", repository, limit=3, search=memory.Search(query=query))
+        # Older reference wheels do not know about the extra field.
+        search = memory.Search(query=query, expand=True) if expand else memory.Search(query=query)
+        page = memory.context(jobs, "fixture", repository, limit=3, search=search)
         if page["search"]["model"] != expected_model or page["search"]["partial"]:
             raise ValueError("Incomplete search or unexpected model")
         return page
@@ -51,9 +54,12 @@ def measure(jobs, suite, codec, expected_model):
         tokens.append(len(codec.encode_ordinary(compact(page))))
         versions = [entry["version"] for entry in page["entries"]]
         results.append((targets, versions))
-    false_positives = [i for i, query in enumerate(negatives, 1) if read(query)["entries"]]
+    controls = [read(query) for query in negatives]
+    false_positives = [i for i, page in enumerate(controls, 1) if page["entries"]]
     pairs = [(targets, ids) for targets, ids in results if len(targets) > 1]
-    return dict(questions=len(questions), negatives=len(negatives),
+    return dict(questions=len(questions), negatives=len(negatives), tokens_by_query=tokens,
+                tokens_by_control=[len(codec.encode_ordinary(compact(page))) for page in controls],
+                control_rankings=[[entry["version"] for entry in page["entries"]] for page in controls],
                 first=sum(ids[:1] == [targets[0]] for targets, ids in results),
                 top3=sum(targets[0] in ids for targets, ids in results),
                 pairs=len(pairs), complete=sum(set(targets) <= set(ids) for targets, ids in pairs),
@@ -65,20 +71,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, help="Pinned Potion directory. Omit for lexical evaluation.")
     parser.add_argument("--verify-sources", action="store_true", help="Read public issue snapshots with gh.")
-    parser.add_argument("--suite", choices=SUITES, action="append")
+    suites = dict(evaluation_suites())
+    parser.add_argument("--suite", choices=suites, action="append")
+    parser.add_argument("--expand", action="store_true", help="Request expansion on all queries including controls.")
+    parser.add_argument("--all", action="store_true", help="Include the follow-up and fresh series.")
     args = parser.parse_args()
     if args.verify_sources:
         verify_sources()
     codec = tiktoken.get_encoding("o200k_base")
     report = {"ranking_sha256": hashlib.sha256(Path(memory_search.__file__).read_bytes()).hexdigest(),
-              "corpus_sha256": hashlib.sha256(compact(SUITES).encode()).hexdigest(),
+              "corpus_sha256": hashlib.sha256(compact(suites).encode()).hexdigest(), "expand": args.expand,
               "model": MODEL if args.model else "missing", "suites": {}}
     with tempfile.TemporaryDirectory() as folder:
         jobs = Jobs(Path(folder).resolve())
         if args.model:
             copy_model(jobs, args.model)
-        for name in args.suite or SUITES:
-            report["suites"][name] = measure(jobs, SUITES[name], codec, report["model"])
+        for name in args.suite or (suites if args.all else SUITES):
+            report["suites"][name] = measure(jobs, suites[name], codec, report["model"], expand=args.expand)
     print(compact(report))
 
 

@@ -344,6 +344,85 @@ class ProjectMemoryTests(unittest.TestCase):
         self.assertEqual(self.search("informe del issue 42")["entries"][0]["version"], 1)
         self.assertEqual(self.search("PR #42")["entries"][0]["version"], 2)
 
+    def test_expansion_without_model_needs_a_topic_signal(self):
+        self.record(self.note(topic="aforo", summary="Las reservas canceladas liberan capacidad"))
+        self.assertEqual(self.search("¿Cómo cancelo la reserva de un vuelo?", expand=True)["entries"], [])
+        self.assertEqual(self.search("¿Cómo cancelo el aforo solicitado?", expand=True)["entries"][0]["version"], 1)
+
+    def test_expansion_is_opt_in_and_preserves_the_current_head(self):
+        self.record(self.note(topic="archivo", summary="Archivo experimental"))
+        self.record(self.note(1, topic="archivo", summary="Revisión actual", related=[1]))
+        before = self.jobs.db.read_bytes()
+        query = "archivo experimentos históricos"
+        self.assertEqual(self.search(query)["entries"], [])
+        self.assertEqual(self.search(query, expand=False), self.search(query))
+        head, = self.search(query, expand=True)["entries"]
+        self.assertTrue(head["expanded"])
+        self.assertEqual((head["version"], head["matched_version"]), (2, 1))
+        self.assertNotIn("expanded", self.read(version=2)["entries"][0])
+        head, old = self.search(query, expand=True, depth=1)["entries"]
+        self.assertFalse(old["current"])
+        self.assertEqual(old["superseded_by"], 2)
+        self.assertEqual(old["via"]["origin"], "declared")
+        self.assertEqual(self.jobs.db.read_bytes(), before)
+        for actor, repo in ((self.actor, "Owner/Other"), ("user_b", self.repo)):
+            page = memory.context(self.jobs, actor, repo, search=memory.Search(query=query, expand=True))
+            self.assertEqual(page["entries"], [])
+
+    def test_expansion_does_not_displace_direct_results_or_antecedents(self):
+        self.record(self.note(topic="referencia", summary="Protocolo"))
+        self.record(self.note(1, topic="archivo", summary="Archivo experimental"))
+        self.record(self.note(2, topic="other", summary="Archivo experimental"))
+        self.record(self.note(3, topic="principal", summary="Registro histórico", related=[1]))
+        query = "registro histórico de archivo con experimentos"
+        direct = self.search(query, depth=1)["entries"]
+        self.assertEqual([n["version"] for n in direct], [4, 1])
+        expanded = self.search(query, depth=1, expand=True)
+        self.assertEqual(expanded["entries"][:2], direct)
+        self.assertEqual([n["version"] for n in expanded["entries"]], [4, 1, 2])
+        self.assertTrue(expanded["entries"][-1]["expanded"])
+        self.assertEqual(self.search(query, expand=True, limit=1)["entries"], direct[:1])
+        budget = len(json.dumps(direct))
+        clipped = self.search(query, depth=1, expand=True, max_tokens=budget)
+        self.assertEqual(clipped["entries"], direct)
+        self.assertTrue(clipped["search"]["budget_exhausted"])
+
+    def test_expansion_needs_independent_support_and_never_relaxes_an_explicit_reference(self):
+        self.record(self.note(topic="file", summary="Archivo experimental", issue=17))
+        self.record(self.note(1, topic="archivo", summary="Archivo experimental", pull_request=17))
+        hits = self.search("issue 17 archivo experimentos nuevos", expand=True)["entries"]
+        self.assertEqual([n["version"] for n in hits], [1])
+        self.assertEqual(self.search("archivo escolar perdido", expand=True)["entries"], [])
+        self.assertEqual(self.search("experimentos escolares recientes", expand=True)["entries"], [])
+        for invalid in (1, "true", None):
+            with self.assertRaises(ValueError):
+                memory.Search(query="archivo", expand=invalid)
+
+    def test_expanded_semantic_pairs_use_distinct_words_on_both_sides(self):
+        self.record(self.note(summary="Storage delta epsilon"))
+        query = "storage alpha bravo"
+
+        def search(pairs):
+            with patch.object(memory.memory_search, "similarities",
+                              side_effect=[("fixture", scores) for scores in [[0.31], *pairs]]):
+                return self.search(query, expand=True)["entries"]
+
+        self.assertEqual(search([[0.28, 0.1], [0.30, 0.1]]), [])
+        self.assertEqual(search([[0.28, 0.29], [0.10, 0.1]]), [])
+        self.assertTrue(search([[0.28, 0.1], [0.1, 0.30]])[0]["expanded"])
+        self.assertTrue(search([[0.50, 0.1]])[0]["expanded"])
+
+    def test_expansion_rechecks_the_snapshot_after_secondary_ranking(self):
+        self.record(self.note(topic="storage", summary="Storage delta epsilon"))
+
+        def concurrent_read(*args):
+            self.record(self.note(1, summary="New head"))
+            return True
+
+        with patch.object(memory.memory_search, "_related_words", side_effect=concurrent_read):
+            with self.assertRaisesRegex(ValueError, "MEMORY_VERSION_CONFLICT"):
+                self.search("storage alpha bravo", expand=True)
+
     def test_invalid_queries_and_parameters(self):
         for options in (dict(query=" "), dict(query="x" * 321), dict(query="password=hidden"),
                         dict(depth=-1), dict(depth=4), dict(depth=True), dict(max_tokens=0),
