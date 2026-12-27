@@ -31,8 +31,6 @@ def install(root):
     shutil.copy2(ROOT / relative, root / relative)
     (root / 'project').mkdir()
     shutil.copy2(ROOT / 'PROJECT_OS.md', root / 'PROJECT_OS.md')
-    for name in ('workflows', 'skills', 'templates'):
-        shutil.copytree(ROOT / name, root / name)
     return root
 
 
@@ -65,7 +63,7 @@ class CommandLine(unittest.TestCase):
             self.assertIn('continue', result.stdout)
             self.assertIn('review_for_close —', result.stdout)
             self.assertNotRegex(result.stdout, r'(?m)^(review|close) —')
-            self.assertIn('rapid-prototype', result.stdout)
+            self.assertNotIn('rapid-prototype', result.stdout)
             self.assertFalse(dest.exists())
             for legacy in ('review', 'close'):
                 old = run(dest, '--workflow', legacy)
@@ -78,10 +76,9 @@ class CommandLine(unittest.TestCase):
                     self.assertNotEqual(run(dest, *args).returncode, 0)
             self.assertFalse(dest.exists())
 
-    def test_prototype_composes_skills_and_preserves_context(self):
+    def test_prototype_preserves_intent_and_context(self):
         with tempfile.TemporaryDirectory() as temp:
-            result = run(temp, '--prototype', '--skill', 'testing', '--skill', 'security-review',
-                         '--skill', 'repo-context', '--skill', 'testing', '--repo', 'org/repo',
+            result = run(temp, '--prototype', '--repo', 'org/repo',
                          '--locator', 'https://github.com/org/repo/pull/12',
                          '--objective', 'Validar PR #12', '--feedback', 'Primera\nSegunda',
                          '--question', 'Qué falta')
@@ -90,27 +87,24 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(len(files), 1)
             text = files[0].read_text()
             self.assertIn('**Workflow:** implement', text)
-            self.assertIn('**Skills:** repo-context, github-traceability, rapid-prototype, testing, security-review', text)
+            self.assertIn('**Modalidad:** prototipo', text)
             self.assertIn('**Referencia:** https://github.com/org/repo/pull/12', text)
             self.assertIn('## Comentario del PM — PM_FEEDBACK_HUMANO\n\nPrimera\nSegunda\n\n##', text)
             self.assertIn('## Pregunta del PM — PM_QUESTION_HUMANO\n\nQué falta\n\n##', text)
             self.assertNotIn('**Advertencia:**', text)
-            documents = next(line for line in text.splitlines() if line.startswith('**Documentos:**'))
-            for name in ('repo-context', 'github-traceability', 'rapid-prototype', 'testing', 'security-review'):
-                self.assertEqual(documents.count('skills/' + name + '/SKILL.md'), 1)
+            self.assertNotIn('**Skills:**', text)
 
-    def test_all_operations_include_base_skills_and_contextual_heading(self):
+    def test_all_operations_use_the_same_central_document(self):
         with tempfile.TemporaryDirectory() as temp:
-            for operation in selector.ORDER:
+            for operation in selector.LABELS:
                 with self.subTest(operation=operation):
                     folder = Path(temp) / operation
-                    result = run(folder, '--workflow', operation, '--skill', 'github-traceability')
+                    result = run(folder, '--workflow', operation)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     text = outputs(folder)[0].read_text()
                     self.assertIn('## Entrada principal — ' + selector.LABELS[operation], text)
-                    documents = next(line for line in text.splitlines() if line.startswith('**Documentos:**'))
-                    for name in selector.BASE:
-                        self.assertEqual(documents.count('skills/' + name + '/SKILL.md'), 1)
+                    self.assertIn('`PROJECT_OS.md`', text)
+                    self.assertNotRegex(text, r'(workflows|skills|templates)/')
 
     def test_inconsistent_reference_is_warned_without_changing_pm_fields(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -140,11 +134,9 @@ class CommandLine(unittest.TestCase):
             self.assertNotIn(token, result.stdout + result.stderr)
 
     def test_sensitive_source_is_not_copied_into_prompt(self):
-        with patch.object(selector, 'SOURCE_VERSION', None), patch.object(selector, 'SOURCE_LOCAL_AVAILABLE', False):
-            operations, skills, templates = selector.discover()
         token = 'ghp_' + 'C' * 36
-        with patch.object(selector, 'SOURCE_VERSION', 'a' * 40), patch.object(selector, 'SOURCE_LOCAL_AVAILABLE', True), patch.object(selector, 'source', side_effect=lambda path: token if path == operations['review_for_close'] else '# Documento'):
-            text = selector.render('review_for_close', [], '', '', operations, skills, templates)
+        with patch.object(selector, 'methodology', return_value=token):
+            text = selector.render('review_for_close', '', '')
         self.assertNotIn(token, text)
 
     def test_path_traversal_and_directory_symlinks_rejected(self):
@@ -210,19 +202,16 @@ class Persistence(unittest.TestCase):
                         selector.project_local.save_config(root, {'version': 2, 'repositories': ['other/repo']})
                 self.assertEqual(path.read_bytes(), before)
 
-    def test_source_symlinks_outside_kit_are_not_discovered(self):
-        with tempfile.TemporaryDirectory() as temp, tempfile.TemporaryDirectory() as outside:
-            root = Path(temp)
-            (root / 'workflows').mkdir()
-            (root / 'skills').mkdir()
-            (root / 'templates').mkdir()
-            file = Path(outside) / 'x.md'
-            file.write_text('# External')
-            (root / 'workflows' / 'escape.md').symlink_to(file)
-            with patch.object(selector, 'ROOT', root), patch.object(selector, 'SOURCE_VERSION', None), \
-                    patch.object(selector, 'SOURCE_LOCAL_AVAILABLE', False):
-                operations, _, _ = selector.discover()
-                self.assertNotIn('escape', operations)
+    def test_unverified_checkout_cannot_export_methodology(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = install(Path(temp) / 'kit')
+            document = root / 'PROJECT_OS.md'
+            document.unlink()
+            document.symlink_to('tools/select.py')
+            result = subprocess.run([sys.executable, str(root / 'tools/select.py'), '--methodology'],
+                                    capture_output=True, text=True, cwd=root)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, '')
 
 
 class Wizard(unittest.TestCase):
@@ -231,7 +220,7 @@ class Wizard(unittest.TestCase):
             root = Path(temp)
             kit = install(root / 'kit')
             dest = root / 'out'
-            entries = ['Qué falta para terminar el proyecto', 'org/repo', '', '', '', '', '', 'g', 's']
+            entries = ['Qué falta para terminar el proyecto', 'org/repo', '', '', '', '', 'g', 's']
             result = run(dest, input_text=chr(10).join(entries) + chr(10), kit=kit)
             self.assertEqual(result.returncode, 0, result.stderr)
             text = outputs(dest)[0].read_text()
@@ -243,42 +232,40 @@ class Wizard(unittest.TestCase):
             root = Path(temp)
             kit = install(root / 'kit')
             dest = root / 'out'
-            entries = ['revisar', '1', 'org/repo', '', '', '', '', '', 'g', 's']
+            entries = ['revisar', '1', 'org/repo', '', '', '', '', 'g', 's']
             result = run(dest, input_text=chr(10).join(entries) + chr(10), kit=kit)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('**Workflow:** review_for_close', outputs(dest)[0].read_text())
 
-    def test_operation_first_relevant_skills_and_optional_reference(self):
+    def test_operation_leads_directly_to_task_fields(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             kit = install(root / 'kit')
             dest = root / 'out'
-            result = run(dest, input_text='review_for_close\norg/repo\ncode-review,testing\nReporte PR #1\n#1\nNota\nPregunta\ng\ns\n', kit=kit)
+            result = run(dest, input_text='review_for_close\norg/repo\nReporte PR #1\n#1\nNota\nPregunta\ng\ns\n', kit=kit)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertLess(result.stdout.index('1/3'), result.stdout.index('Repositorios owner/repo'))
-            menu = result.stdout.split('Skills sugeridas:', 1)[1].split('Skills [Enter', 1)[0]
-            self.assertIn('code-review', menu)
-            self.assertNotIn('implement-change', menu)
+            self.assertNotIn('Skills', result.stdout)
             text = outputs(dest)[0].read_text()
             self.assertIn('**Referencia:** #1', text)
             self.assertIn('Reporte PR #1', text)
             self.assertIn('Nota', text)
             self.assertIn('Pregunta', text)
 
-    def test_edit_preserves_fields_and_reasks_workflow_and_skills_not_repo(self):
+    def test_edit_preserves_fields_and_reasks_operation_not_repo(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             kit = install(root / 'kit')
             dest = root / 'out'
-            data = ('review_for_close\norg/repo\ncode-review\nReporte\n#1\nComentario\nPregunta\n'
-                    'e\nimplement\ndebug,testing\n\n\n\n\ng\ns\n')
+            data = ('review_for_close\norg/repo\nReporte\n#1\nComentario\nPregunta\n'
+                    'e\nimplement\n\n\n\n\ng\ns\n')
             result = run(dest, input_text=data, kit=kit)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.count('Repositorios owner/repo'), 1)
             self.assertEqual(result.stdout.count('1/3 — Buscar'), 2)
             text = outputs(dest)[0].read_text()
             self.assertIn('**Workflow:** implement', text)
-            self.assertIn('debug, testing', text)
+            self.assertNotIn('**Skills:**', text)
             self.assertIn('Reporte', text)
             self.assertIn('**Referencia:** #1', text)
             self.assertIn('Comentario', text)
@@ -289,8 +276,8 @@ class Wizard(unittest.TestCase):
             root = Path(temp)
             kit = install(root / 'kit')
             dest = root / 'out'
-            data = ('review_for_close\norg/repo\n\nPrimero\n#1\nComentario anterior\nPregunta anterior\ng\n'
-                    'm\n\nSegundo\n#2\n\n\ng\ns\n')
+            data = ('review_for_close\norg/repo\nPrimero\n#1\nComentario anterior\nPregunta anterior\ng\n'
+                    'm\nSegundo\n#2\n\n\ng\ns\n')
             result = run(dest, input_text=data, kit=kit)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.count('Repositorios owner/repo'), 1)
@@ -307,7 +294,7 @@ class Wizard(unittest.TestCase):
             dest = root / 'out'
             self.assertEqual(run(dest, '--prototype').returncode, 0)
             old = outputs(dest)[0]
-            result = run(dest, input_text='review_for_close\norg/repo\n\nReporte\n\n\n\nc\n', kit=kit)
+            result = run(dest, input_text='review_for_close\norg/repo\nReporte\n\n\n\nc\n', kit=kit)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(outputs(dest), [old])
 
@@ -316,7 +303,7 @@ class Wizard(unittest.TestCase):
             root = Path(temp)
             kit = install(root / 'kit')
             dest = root / 'other'
-            data = '/alcance\norg/other\n/carpeta\n' + str(dest) + '\ncontinue\norg/base\n\n\n\n\n\ng\ns\n'
+            data = '/alcance\norg/other\n/carpeta\n' + str(dest) + '\ncontinue\norg/base\n\n\n\n\ng\ns\n'
             result = run(root / 'unused', input_text=data, kit=kit)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('org/other', outputs(dest)[0].read_text())
@@ -329,10 +316,10 @@ class Wizard(unittest.TestCase):
             root = Path(temp)
             kit = install(root / 'kit')
             dest = root / 'out'
-            first = run(dest, input_text='review_for_close\norg/repo\n\nReporte\n#1\nNota privada\nPregunta\ng\ns\n', kit=kit)
+            first = run(dest, input_text='review_for_close\norg/repo\nReporte\n#1\nNota privada\nPregunta\ng\ns\n', kit=kit)
             self.assertEqual(first.returncode, 0, first.stderr)
             second = subprocess.run([sys.executable, str(kit / 'tools/select.py')],
-                                    input='continue\n\n\n\n\n\ng\ns\n', text=True,
+                                    input='continue\n\n\n\n\ng\ns\n', text=True,
                                     capture_output=True, cwd=kit / 'project')
             self.assertEqual(second.returncode, 0, second.stderr)
             self.assertIn(f'Repositorios: org/repo | Carpeta: {dest}', second.stdout)
@@ -347,8 +334,8 @@ class Wizard(unittest.TestCase):
             root = Path(temp)
             kit = install(root / 'kit')
             dest = root / 'out'
-            data = ('review_for_close\norg/repo\ncode-review\nReporte\n#1\nComentario\nPregunta\n'
-                    'e\n\n\n/limpiar\n\n/limpiar\n\ng\ns\n')
+            data = ('review_for_close\norg/repo\nReporte\n#1\nComentario\nPregunta\n'
+                    'e\n\n/limpiar\n\n/limpiar\n\ng\ns\n')
             result = run(dest, input_text=data, kit=kit)
             self.assertEqual(result.returncode, 0, result.stderr)
             text = outputs(dest)[0].read_text()
@@ -600,7 +587,7 @@ class AdministrationTerminal(unittest.TestCase):
             report = '# Reporte de ejecución\n\nPrimera línea\ng\ne\nc\nÚltima línea'
             feedback = 'Comentario uno\n\nComentario dos'
             result = run(temp, '--repo', 'org/repo', '--workflow', 'review_for_close',
-                         '--skill', 'code-review', '--objective', report,
+                         '--objective', report,
                          '--feedback', feedback, '--question', 'Pregunta?X', '--locator', '#1')
             self.assertEqual(result.returncode, 0, result.stderr)
             content = outputs(temp)[0].read_text()
@@ -612,14 +599,14 @@ class AdministrationTerminal(unittest.TestCase):
 
 @unittest.skipIf(selector.terminal_prompt is None, 'prompt_toolkit opcional no está instalado')
 class EnhancedCompletion(unittest.TestCase):
-    def test_live_completion_filters_and_supports_multiple_skills(self):
+    def test_live_completion_filters_operations(self):
         from prompt_toolkit.document import Document
-        selector.complete_from(['code-review', 'testing', 'security-review'])
+        selector.complete_from(list(selector.LABELS), selector.LABELS)
         try:
             completer = selector.LiveCompleter()
-            matches = list(completer.get_completions(Document('testing,rev'), None))
-            self.assertEqual([item.text for item in matches], ['code-review', 'security-review'])
-            self.assertTrue(all(item.start_position == -3 for item in matches))
+            matches = list(completer.get_completions(Document('rev'), None))
+            self.assertEqual([item.text for item in matches], ['review_for_close'])
+            self.assertEqual(matches[0].start_position, -3)
         finally:
             selector.clear_completion()
         self.assertEqual(selector.COMPLETIONS, ())

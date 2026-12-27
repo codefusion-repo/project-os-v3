@@ -106,21 +106,15 @@ def load_tool(name, *, relative=None):
     exec(compile(source, str(path), 'exec'), module.__dict__)
     return module
 SOURCE_VERSION = None
-SOURCE_LOCAL_AVAILABLE = False
 SOURCE_DESCRIPTION = 'contenido local no equivalente a un SHA canónico verificado'
-SOURCE_CHANGED = set()
-TRACK_SOURCE = False
-BASE = ('repo-context', 'github-traceability')
-ORDER = ('continue', 'create', 'implement', 'review_for_close', 'release')
 LABELS = {
     'continue': 'Fuente de continuación o último reporte',
     'create': 'Idea o requerimiento',
     'implement': 'Especificación, issue o reporte de corrección',
-    'review_for_close': 'PR a revisar y outcome; recupera autorización y política vigente',
+    'review_for_close': 'PR a revisar para cierre',
     'release': 'Evidencia de release-readiness',
 }
 UNIT_OPERATIONS = frozenset(('continue', 'implement', 'review_for_close', 'release'))
-NAME = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*\Z')
 OWNED_NAME = re.compile(r'project-os-prompt-[0-9a-f]{32}\.md\Z')
 PROJECT_OWNED_NAME = re.compile(r'project-os-prompt-([0-9a-f]{64})-([0-9a-f]{32})\.md\Z')
 MARKER = '<!-- project-os-v3-selector: generated-prompt v1 -->'
@@ -214,79 +208,27 @@ def locator_value(value):
     raise InputError('Usa número, #número o URL de issue/PR de github.com.')
 
 
-def source(path):
+def methodology():
+    """Read the one verified blob, never the working file or a project pin."""
+    if not SOURCE_VERSION:
+        raise InputError('No hay una revisión central verificada de PROJECT_OS.md.')
+    text = project_local.git_document(ROOT, SOURCE_VERSION, 'PROJECT_OS.md', isolated=True)
+    if not text.strip():
+        raise InputError('PROJECT_OS.md está vacío.')
+    return text
+
+
+def local_methodology_changed():
+    if not SOURCE_VERSION:
+        return False
+    expected = methodology().encode('utf-8')
     try:
-        relative = path.relative_to(ROOT).as_posix()
-        if SOURCE_VERSION and SOURCE_LOCAL_AVAILABLE:
-            document = project_local.git_document(ROOT, SOURCE_VERSION, relative, isolated=True)
-            if TRACK_SOURCE:
-                try:
-                    directory = project_local.open_directory(path.parent)
-                    try:
-                        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-                        with os.fdopen(fd, 'rb') as stream:
-                            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode) or stream.read() != document.encode('utf-8'):
-                                SOURCE_CHANGED.add(relative)
-                    finally:
-                        os.close(directory)
-                except (OSError, project_local.ProjectError):
-                    SOURCE_CHANGED.add(relative)
-            return document
-        path.resolve(strict=True).relative_to(ROOT.resolve(strict=True))
-        if path.is_file():
-            return path.read_text(encoding='utf-8')
-    except (OSError, ValueError, RuntimeError, project_local.ProjectError):
-        pass
-    raise InputError('No se pudo leer un documento del kit de forma segura.')
-
-
-def discover():
-    operations, skills, templates = {}, {}, {}
-    if SOURCE_VERSION and SOURCE_LOCAL_AVAILABLE:
-        tree = project_local.git(ROOT, 'ls-tree', '-r', '--name-only', SOURCE_VERSION, '--', 'workflows', 'skills', 'templates', isolated=True)
-        for entry in tree.stdout.decode('utf-8').splitlines():
-            parts = Path(entry).parts
-            if len(parts) == 2 and parts[0] == 'workflows' and entry.endswith('.md') and Path(entry).stem in ORDER:
-                operations[Path(entry).stem] = ROOT / entry
-            elif len(parts) == 3 and parts[0] == 'skills' and parts[2] == 'SKILL.md' and NAME.fullmatch(parts[1]):
-                skills[parts[1]] = ROOT / entry
-            elif len(parts) == 2 and parts[0] == 'templates' and entry.endswith('.md') and NAME.fullmatch(Path(entry).stem):
-                templates[Path(entry).stem] = ROOT / entry
-        return operations, skills, templates
-    for path in (ROOT / 'workflows').glob('*.md'):
-        if path.stem in ORDER:
-            try:
-                source(path)
-            except InputError:
-                continue
-            operations[path.stem] = path
-    for path in (ROOT / 'skills').glob('*/SKILL.md'):
-        if NAME.fullmatch(path.parent.name):
-            try:
-                source(path)
-            except InputError:
-                continue
-            skills[path.parent.name] = path
-    for path in (ROOT / 'templates').glob('*.md'):
-        if NAME.fullmatch(path.stem):
-            try:
-                source(path)
-            except InputError:
-                continue
-            templates[path.stem] = path
-    return operations, skills, templates
-
-
-def description(path):
-    for line in source(path).splitlines():
-        line = line.strip()
-        if line and not line.startswith(('#', '<!--')):
-            try:
-                check_sensitive(line)
-            except InputError:
-                return 'Descripción no disponible.'
-            return line
-    return 'Sin descripción.'
+        fd = os.open(ROOT / 'PROJECT_OS.md', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            return (not stat.S_ISREG(os.fstat(fd).st_mode)
+                    or stream.read(len(expected) + 1) != expected)
+    except OSError:
+        return True
 
 
 def project_preferences(project):
@@ -418,55 +360,38 @@ def reference_warning(repo, locator, *values):
     return ''
 
 
-def render(operation, selected, context, locator, operations, skills, templates, feedback='', question='', local_only=False,
-           repositories=None, scope=None, project_name=''):
-    global TRACK_SOURCE
+def render(operation, context, locator, *, feedback='', question='', local_only=False,
+           repositories=None, scope=None, project_name='', prototype=False):
     repositories = list(repositories or [])
     scope = list(scope or [])
     visible_repositories = [repo for repo in repositories if not scope or repo.casefold() in {entry.casefold() for entry in scope}]
     check_sensitive(repositories, scope, project_name, context, locator, feedback, question)
-    missing = [name for name in BASE if name not in skills]
-    if missing:
-        raise InputError('Falta una skill base o su ruta no es segura.')
-    selected = list(dict.fromkeys([*BASE, *selected]))
-    SOURCE_CHANGED.clear()
-    if SOURCE_VERSION and SOURCE_LOCAL_AVAILABLE:
-        TRACK_SOURCE = True
-        try:
-            source(ROOT / 'PROJECT_OS.md')
-            source(operations[operation])
-            for name in selected:
-                source(skills[name])
-        finally:
-            TRACK_SOURCE = False
     out = [MARKER, '# Prompt operativo Project OS', '',
            f'**Proyecto:** {project_name or "No indicado"}',
            f'**Repositorios conocidos (sin verificar):** {", ".join(visible_repositories) if visible_repositories else "No indicados dentro del alcance"}',
            f'**Alcance explícito:** {", ".join(scope) if scope else "No restringido; identifica los repositorios necesarios para la tarea."}',
            f'**Procedencia de instrucciones:** {SOURCE_DESCRIPTION}',
            f'**Versión de Project OS:** {SOURCE_VERSION or "No identificada; verificar antes de actuar."}',
-           f'**Workflow:** {operation}', f'**Skills:** {", ".join(selected)}', '',
+           f'**Workflow:** {operation}', '',
            f'## Entrada principal — {LABELS.get(operation, operation)}', '',
            context or 'No aportada; recupera el contexto de las fuentes vivas.', '',
            f'**Referencia:** {locator or "No proporcionada; recupérala si hace falta."}', '']
+    if prototype:
+        out.extend(['**Modalidad:** prototipo', ''])
     if local_only:
         out.extend(['**Alcance declarado:** experimento local y descartable, sin repositorio.', ''])
     warning = reference_warning(scope or repositories, locator, context, feedback, question)
     if warning:
         out.extend([f'**Advertencia:** {warning}', ''])
-    if SOURCE_CHANGED:
-        out.extend(['**Documentos locales distintos de la referencia:** ' + ', '.join(sorted(SOURCE_CHANGED)) + '. Comprueba las instrucciones de la versión central antes de actuar.', ''])
+    if local_methodology_changed():
+        out.extend(['**Documentos locales distintos de la referencia:** PROJECT_OS.md. Usa la revisión central.', ''])
     if feedback:
         out.extend(['## Comentario del PM — PM_FEEDBACK_HUMANO', '', feedback, ''])
     if question:
         out.extend(['## Pregunta del PM — PM_QUESTION_HUMANO', '', question, ''])
-    paths = ['PROJECT_OS.md', f'workflows/{operation}.md', *[f'skills/{name}/SKILL.md' for name in selected]]
     out.extend(['## Instrucciones para el agente', '',
-                'Lee AGENTS.md de los repositorios pertinentes. Recupera y verifica los documentos de la referencia central aplicable '
-                'de codefusion-repo/project-os-v3. No mezcles revisiones ni realices mutaciones sin metodología verificada. '
-                'Aplica PROJECT_OS.md, el workflow, las skills, los templates pertinentes y el adapter de tu superficie. '
-                'Conserva la solicitud, el alcance y las restricciones vigentes; no expongas secretos, rutas locales ni asociaciones privadas.', '',
-                '**Documentos:** ' + ', '.join(f'`{path}`' for path in paths), ''])
+                'Recupera y aplica únicamente `PROJECT_OS.md` de la revisión central verificada de '
+                'codefusion-repo/project-os-v3. Si no puedes verificarla, detén las mutaciones.', ''])
     text = '\n'.join(out) + '\n'
     check_sensitive(text)
     return text
@@ -497,9 +422,9 @@ def adoption_prompt(revision, repositories=None, scope=None, project_name=''):
 **Repositorio canónico a consultar:** https://github.com/codefusion-repo/project-os-v3
 **Verificación:** {evidence}
 
-Identifica los repositorios necesarios y comprueba de manera independiente visibilidad, permisos, rama, cambios y autorizaciones de cada uno. Recupera sus unidades GitHub pertinentes. Consulta las instrucciones del kit en el SHA indicado. No copies el kit al proyecto ni publiques asociaciones privadas o rutas locales sin autorización.
+Verifica el origen y la revisión central y aplica PROJECT_OS.md sin pin por proyecto. Copia íntegramente en AGENTS.md el contenido de adapters/terminal-agent.md del SHA verificado. Conserva notas propias imprescindibles bajo «Notas técnicas del proyecto» solo si existen. No copies PROJECT_OS.md al proyecto.
 
-Inspecciona AGENTS.md y las instrucciones secundarias en cada repositorio pertinente. Usa la metodología central verificada, no una versión del proyecto. Copia íntegramente en AGENTS.md el contenido de adapters/terminal-agent.md del SHA central verificado y añade, si existen, las reglas propias bajo una sección final «Notas técnicas del proyecto». Reemplaza el bootstrap anterior y las copias operativas obsoletas sin duplicar instrucciones; conserva reglas técnicas compatibles y especializadas. No copies PROJECT_OS.md, workflows, skills ni templates: recupéralos de la revisión central aplicable, sin pin por proyecto. El adapter de terminal ya incorporado no se recupera de nuevo durante el encargo. Retira marcadores históricos en esta adaptación autorizada; aplica seguridad, permisos y trazabilidad centrales. No insertes rutas locales. No elimines archivos desconocidos; haz inventario de los componentes obsoletos y no los retires si la operación solicitada no incluye ese borrado.
+Antes de sustituir entradas anteriores, haz inventario de los componentes obsoletos. Preserva las reglas técnicas compatibles. Retira los marcadores de versión históricos solo en la adopción autorizada. Respeta el alcance del borrado y los archivos desconocidos.
 
 Incorpora `.project-os/` a .gitignore; verifica si ya hay archivos privados versionados sin leerlos ni exponerlos y prepara una corrección revisable. No crees configuración privada del dispositivo del PM desde otro entorno. Documenta relaciones multirrepositorio solo si son verificadas, necesarias y su divulgación está autorizada. Preserva instrucciones y archivos ajenos.
 
@@ -563,8 +488,7 @@ def complete_from(candidates, descriptions=None):
 class LiveCompleter(Completer):
     """Live suggestions for the current input, without a parallel catalog."""
     def get_completions(self, document, complete_event):
-        text = document.text_before_cursor
-        prefix = text.rsplit(',', 1)[-1].lstrip()
+        prefix = document.text_before_cursor.lstrip()
         for name in COMPLETIONS:
             details = COMPLETION_DESCRIPTIONS.get(name, '')
             if prefix.casefold() in name.casefold() or prefix.casefold() in details.casefold():
@@ -579,8 +503,8 @@ def clear_completion():
         readline.set_completer(None)
 
 
-def choose_operation(operations, current='continue', session_controls=True):
-    names = sorted(operations, key=lambda name: (ORDER.index(name) if name in ORDER else len(ORDER), name))
+def choose_operation(current='continue', session_controls=True):
+    names = list(LABELS)
     visible = names
     print('\n1/3 — Buscar y seleccionar operación')
     print('Escribe nombre, número o texto para buscar. Enter conserva la operación; /cancelar sale.')
@@ -588,8 +512,8 @@ def choose_operation(operations, current='continue', session_controls=True):
         print('Usa /adoptar para adaptar proyecto, /alcance para limitar esta operación o /carpeta para cambiar destino.')
     while True:
         for index, name in enumerate(visible, 1):
-            print(f'  {index}. {name} — {description(operations[name])}')
-        complete_from(names, {name: description(operations[name]) for name in names})
+            print(f'  {index}. {name} — {LABELS[name]}')
+        complete_from(names, LABELS)
         try:
             query = ask(f'Operación [{current}]: ', current=current, strip=True)
         finally:
@@ -602,11 +526,11 @@ def choose_operation(operations, current='continue', session_controls=True):
         if query.isdecimal() and 1 <= int(query) <= len(visible):
             return visible[int(query) - 1]
         if query in ('review', 'close'):
-            print('Operación retirada: usa review_for_close. Si la instalación no la contiene, actualiza la instalación central.')
+            print('Operación retirada. Usa review_for_close.')
             continue
-        if query in operations:
+        if query in LABELS:
             return query
-        matches = [name for name in names if query.casefold() in name.casefold() or query.casefold() in description(operations[name]).casefold()]
+        matches = [name for name in names if query.casefold() in f'{name} {LABELS[name]}'.casefold()]
         if not matches:
             if session_controls:
                 print('Sin coincidencias: se usará continue y el texto como pregunta del PM.')
@@ -615,41 +539,6 @@ def choose_operation(operations, current='continue', session_controls=True):
             visible = names
         else:
             visible = matches
-
-
-def choose_skills(operation, operations, skills, current, edit=False):
-    selected = list(dict.fromkeys(name for name in current if name not in BASE))
-    suggested = list(dict.fromkeys(name for name in re.findall(r'\.\./skills/([a-z0-9-]+)/SKILL\.md', source(operations[operation]))
-                                   if name in skills and name not in BASE))
-    choices = suggested
-    print('\nSkills base: repo-context y github-traceability (automáticas).')
-    while True:
-        print('Skills sugeridas:')
-        for index, name in enumerate(choices, 1):
-            print(f'  {index}. {name} — {description(skills[name])}')
-        print('Actuales:', ', '.join(selected) if selected else '(ninguna)')
-        complete_from(choices, {name: description(skills[name]) for name in choices})
-        try:
-            raw = ask('Skills [Enter conserva; /todas; /limpiar; /volver]: ', current=','.join(selected), strip=True, editable=edit)
-        finally:
-            clear_completion()
-        if raw == '/todas':
-            choices = sorted(name for name in skills if name not in BASE)
-            continue
-        if not raw:
-            return []
-        values = []
-        for item in raw.split(','):
-            item = item.strip()
-            if item.isdecimal() and 1 <= int(item) <= len(choices):
-                item = choices[int(item) - 1]
-            if item not in skills or item in BASE:
-                print('Skill desconocida; usa nombre, número o /todas.')
-                break
-            if item not in values:
-                values.append(item)
-        else:
-            return values
 
 
 def repo_list(values):
@@ -707,10 +596,9 @@ def ask_locator(current, edit=False):
             print(str(exc))
 
 
-def fill_fields(operation, operations, skills, values, edit=False):
+def fill_fields(operation, values, edit=False):
     print('\n2/3 — Completar datos de la operación')
     print('Pega texto directamente; Enter confirma. /limpiar borra, /volver cambia operación, /cancelar sale.')
-    values['skills'] = choose_skills(operation, operations, skills, values['skills'], edit=edit)
     label = LABELS.get(operation, 'Contexto')
     for key, prompt in (('context', label), ('locator', 'Issue/PR'),
                         ('feedback', 'Comentario del PM'), ('question', 'Pregunta del PM')):
@@ -722,12 +610,6 @@ def fill_fields(operation, operations, skills, values, edit=False):
         print(f'\n{prompt} actual: {current if current else "(vacío)"}')
         values[key] = ask(f'{prompt} [Enter conserva/omite]: ', current=current, editable=edit)
     return values
-
-
-def operation_prompt(operation, operations, skills, templates, values):
-    return render(operation, values['skills'], values['context'], values['locator'], operations, skills, templates,
-                  repositories=values['repositories'], scope=values['scope'], project_name=values['project_name'],
-                  feedback=values['feedback'], question=values['question'], local_only=values['local_only'])
 
 
 def preview(operation, content, folder):
@@ -748,7 +630,7 @@ def preview(operation, content, folder):
         print('Elige guardar, editar, otra operación o cancelar.')
 
 
-def interactive(operations, skills, templates, folder, repositories, project=None, config=None):
+def interactive(folder, repositories, project=None, config=None):
     if terminal_prompt is None:
         print('Falta prompt_toolkit; repara la instalación antes de usar la interfaz interactiva.', file=sys.stderr)
         return 1
@@ -756,11 +638,11 @@ def interactive(operations, skills, templates, folder, repositories, project=Non
     anonymous = uuid.uuid4().bytes
     protection_checked = False
     values = {'repositories': list(repositories), 'scope': [], 'project_name': (config or {}).get('name', ''),
-              'local_only': False, 'skills': [], 'context': '', 'locator': '', 'feedback': '', 'question': ''}
+              'local_only': False, 'context': '', 'locator': '', 'feedback': '', 'question': ''}
     while True:
         print(f'\nRepositorios: {", ".join(values["repositories"]) or "(sin indicar)"} | Carpeta: {folder}')
         try:
-            selection = choose_operation(operations, current=operation)
+            selection = choose_operation(current=operation)
             if isinstance(selection, tuple):
                 operation, values['question'] = selection
             else:
@@ -805,19 +687,18 @@ def interactive(operations, skills, templates, folder, repositories, project=Non
                     config = {'_blocked': True}
                 protection_checked = True
             if not adopting:
-                values = fill_fields(operation, operations, skills, values)
+                values = fill_fields(operation, values)
             while True:
                 content = adoption_prompt(SOURCE_VERSION, repositories=values['repositories'],
-                                          scope=values['scope'], project_name=values['project_name']) if adopting else operation_prompt(operation, operations, skills, templates, values)
+                                          scope=values['scope'], project_name=values['project_name']) if adopting else render(operation, **values)
                 action = preview(operation, content, folder)
                 if action == 'operation':
-                    values.update(skills=[], context='', locator='', feedback='', question='', scope=[])
+                    values.update(context='', locator='', feedback='', question='', scope=[])
                     break
                 if action == 'edit':
-                    # Keep repo and all current fields; operation and skills remain editable.
-                    operation = choose_operation(operations, current=operation, session_controls=False)
+                    operation = choose_operation(current=operation, session_controls=False)
                     adopting = False
-                    values = fill_fields(operation, operations, skills, values, edit=True)
+                    values = fill_fields(operation, values, edit=True)
                     continue
                 if folder is None or (config or {}).get('_blocked'):
                     folder = safe_path(ask('Selecciona carpeta externa para guardar: ', strip=True))
@@ -841,20 +722,20 @@ def interactive(operations, skills, templates, folder, repositories, project=Non
                     if action in ('p', 'path'):
                         print(f'Prompt actual: {last_path}')
                     elif action in ('e', 'editar', 'edit'):
-                        operation = choose_operation(operations, current=operation, session_controls=False)
+                        operation = choose_operation(current=operation, session_controls=False)
                         adopting = False
-                        values = fill_fields(operation, operations, skills, values, edit=True)
+                        values = fill_fields(operation, values, edit=True)
                         break
                     elif action in ('n', 'nueva', 'new'):
                         adopting = False
                         operation = 'continue'
-                        values.update(skills=[], context='', locator='', feedback='', question='', scope=[])
+                        values.update(context='', locator='', feedback='', question='', scope=[])
                         break
                     elif action in ('m', 'misma', 'same'):
                         if adopting:
                             break
                         values.update(context='', locator='', feedback='', question='', scope=[])
-                        values = fill_fields(operation, operations, skills, values)
+                        values = fill_fields(operation, values)
                         break
                     elif action in ('s', 'salir', 'exit'):
                         return 0
@@ -957,9 +838,8 @@ def installed_source(venv):
 
 
 def choose_sources(kit_base=None):
-    global SOURCE_VERSION, SOURCE_DESCRIPTION, SOURCE_LOCAL_AVAILABLE
+    global SOURCE_VERSION, SOURCE_DESCRIPTION
     SOURCE_VERSION = None
-    SOURCE_LOCAL_AVAILABLE = False
     SOURCE_DESCRIPTION = 'contenido local no equivalente a un SHA canónico verificado'
     bridge = ROOT / 'local-bridge'
     installed = project_local.distribution_expected(ROOT)
@@ -976,7 +856,6 @@ def choose_sources(kit_base=None):
         if not project_local.integrated_base(ROOT, revision, ref):
             raise InputError('La base explícita debe estar integrada en main canónico verificado.')
         SOURCE_VERSION = revision
-        SOURCE_LOCAL_AVAILABLE = True
         SOURCE_DESCRIPTION = 'base integrada explícita del kit, comprobada contra evidencia local de main'
         return True
     if not installed:
@@ -1005,11 +884,10 @@ def choose_sources(kit_base=None):
         SOURCE_VERSION = installed_source(bridge / '.venv')
         if not project_local.integrated_base(ROOT, SOURCE_VERSION, project_local.INTEGRATED_REF):
             raise InputError('El receipt de Bridge no corresponde a una revisión integrada verificada.')
-        SOURCE_LOCAL_AVAILABLE = True
+
         SOURCE_DESCRIPTION = 'receipt Bridge y objetos Git verificados; local_reviewed_installation_git_objects'
         return True
     SOURCE_VERSION = revision
-    SOURCE_LOCAL_AVAILABLE = True
     SOURCE_DESCRIPTION = 'recibo de distribución y objetos Git verificados; local_reviewed_installation_git_objects'
     return True
 
@@ -1106,7 +984,8 @@ def main(argv=None):
         return provider.netlify_command(argv[1:])
     prog = 'luchtar'
     parser = Parser(prog=prog, description='Genera prompts Markdown sin ejecutar operaciones.')
-    parser.add_argument('--list', action='store_true', help='listar operaciones y skills')
+    parser.add_argument('--list', action='store_true', help='listar operaciones')
+    parser.add_argument('--methodology', action='store_true', help='mostrar PROJECT_OS.md y su SHA verificado')
     parser.add_argument('--project', help='raíz local del proyecto o workspace')
     parser.add_argument('--adopt', action='store_true', help='preparar encargo de adaptación')
     parser.add_argument('--target-version', help='Comprobación opcional del SHA de la instalación central (solo --adopt)')
@@ -1116,13 +995,12 @@ def main(argv=None):
     parser.add_argument('--checkout', action='append', help='checkout local owner/repo=/ruta (con --configure)')
     parser.add_argument('--repo', action='append', help='repositorio owner/repo; repetir para varios (alcance temporal, o agregar con --configure)')
     parser.add_argument('--workflow', help='operación (por defecto: continue)')
-    parser.add_argument('--skill', action='append', default=[])
     parser.add_argument('--locator', help='número o URL de issue/PR')
     parser.add_argument('--objective', help='entrada principal de la operación')
     parser.add_argument('--feedback', help='comentario del PM')
     parser.add_argument('--question', help='pregunta del PM')
     parser.add_argument('--output-dir', help='carpeta de salida explícita')
-    parser.add_argument('--prototype', action='store_true', help='implement + rapid-prototype')
+    parser.add_argument('--prototype', action='store_true', help='preparar un prototipo con implement')
     parser.add_argument('--providers', choices=('terminal', 'chatgpt', 'both'), help='guía de configuración y comprobación de proveedores con consentimiento')
     parser.epilog = (f'Inventario: {prog} integrations. '
                      f'AWS: {prog} aws --profile NOMBRE --verify. '
@@ -1135,6 +1013,14 @@ def main(argv=None):
                      f'PAT mediante Infisical: {prog} netlify --verify | <comando nativo>.')
     args = parser.parse_args(argv)
     try:
+        if args.methodology:
+            if argv != ['--methodology']:
+                parser.error('--methodology se ejecuta sin otras opciones')
+            choose_sources()
+            text = methodology()
+            print(f'PROJECT_OS.md @ {SOURCE_VERSION}')
+            print(text, end='')
+            return 0
         if args.providers:
             if any(value for key, value in vars(args).items() if key != 'providers'):
                 parser.error('--providers se ejecuta sin otras opciones')
@@ -1142,30 +1028,26 @@ def main(argv=None):
                 parser.error('Usa el launcher de la instalación gestionada.')
             provider_setup = load_tool('provider_setup')
             return provider_setup.guide(args.providers)
-        check_sensitive(args.project, args.repo, args.workflow, *args.skill, args.locator, args.objective, args.feedback, args.question, args.output_dir, args.name, args.checkout, args.target_version, args.kit_base)
+        check_sensitive(args.project, args.repo, args.workflow, args.locator, args.objective, args.feedback, args.question, args.output_dir, args.name, args.checkout, args.target_version, args.kit_base)
         if args.kit_base is not None and (args.workflow not in ('implement', 'review_for_close') or args.list
                 or args.configure or args.adopt or args.project or args.repo != ['codefusion-repo/project-os-v3']):
             parser.error('--kit-base requiere --workflow implement o review_for_close y --repo codefusion-repo/project-os-v3')
         if args.list:
             choose_sources()
-            operations, skills, templates = discover()
-            for name in ORDER:
-                if name in operations:
-                    print(f'{name} — {description(operations[name])}')
-            for name in sorted(skills):
-                print(f'{name} — {description(skills[name])}')
+            for name, label in LABELS.items():
+                print(f'{name} — {label}')
             return 0
         if args.prototype and args.workflow:
             parser.error('--prototype no se combina con --workflow')
-        if args.adopt and (args.workflow or args.prototype or args.skill or args.locator or args.objective or args.feedback or args.question):
+        if args.adopt and (args.workflow or args.prototype or args.locator or args.objective or args.feedback or args.question):
             parser.error('--adopt no se combina con opciones de operación')
         if args.target_version and not args.adopt:
             parser.error('--target-version requiere --adopt')
         if (args.name or args.checkout) and not args.configure:
             parser.error('--name y --checkout requieren --configure')
-        if args.configure and (args.adopt or args.workflow or args.skill or args.locator or args.objective or args.feedback or args.question or args.prototype):
+        if args.configure and (args.adopt or args.workflow or args.locator or args.objective or args.feedback or args.question or args.prototype):
             parser.error('--configure no se combina con generación de prompts')
-        cli = bool(args.repo or args.workflow or args.skill or args.locator or args.objective or args.feedback or args.question or args.prototype or args.adopt or args.configure)
+        cli = bool(args.repo or args.workflow or args.locator or args.objective or args.feedback or args.question or args.prototype or args.adopt or args.configure)
         if not cli and sys.stdin.isatty() and sys.stdout.isatty():
             if not project_local.managed_revision(ROOT, clean=True):
                 parser.error('Usa el launcher de la instalación gestionada.')
@@ -1181,17 +1063,11 @@ def main(argv=None):
         choose_sources(args.kit_base)
         if args.target_version and args.target_version != SOURCE_VERSION:
             parser.error('--target-version debe coincidir con la instalación central')
-        operations, skills, templates = discover()
-        if any(name not in skills for name in BASE):
-            parser.error('Faltan skills base o sus rutas no son seguras.')
         operation = 'implement' if args.prototype else (args.workflow or 'continue')
         if operation in ('review', 'close'):
-            parser.error('review y close fueron retiradas; usa review_for_close con una versión que lo contenga.')
-        if operation == 'review_for_close' and operation not in operations:
-            parser.error('review_for_close no está disponible en la versión aplicable; actualiza la instalación central.')
-        selected = list(dict.fromkeys((['rapid-prototype'] if args.prototype else []) + args.skill))
-        if operation not in operations or any(name not in skills for name in selected):
-            parser.error('Operación o skill desconocida.')
+            parser.error('Para revisar y cerrar, usa review_for_close.')
+        if operation not in LABELS:
+            parser.error('Operación desconocida.')
         if args.output_dir:
             folder = safe_path(args.output_dir)
         elif project is not None:
@@ -1208,11 +1084,11 @@ def main(argv=None):
         if not cli:
             if (ROOT / '.project-os/config.json').exists():
                 print('Hay configuración central antigua; no se utiliza automáticamente. Conserva sus archivos hasta migrar preferencias de forma explícita.')
-            return interactive(operations, skills, templates, folder, repositories, project, config)
+            return interactive(folder, repositories, project, config)
         locator = locator_value(args.locator or '')
         content = adoption_prompt(SOURCE_VERSION,
                                   repositories=repositories, scope=scope, project_name=(config or {}).get('name', '')) if args.adopt else render(
-            operation, selected, args.objective or '', locator, operations, skills, templates,
+            operation, args.objective or '', locator, prototype=args.prototype,
             repositories=repositories, scope=scope, project_name=(config or {}).get('name', ''),
             feedback=args.feedback or '', question=args.question or '', local_only=local_only)
         print('\n--- Vista previa ---\n' + content)

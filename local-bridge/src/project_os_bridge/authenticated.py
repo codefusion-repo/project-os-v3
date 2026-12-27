@@ -327,10 +327,9 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
                                                authorize=principal))
 
     @mcp.tool(annotations=Read)
-    async def methodology_context(workflow: StrictStr, skills: list[StrictStr], templates: list[StrictStr],
-                                  expected_revision: StrictStr | None = None) -> dict:
-        """Read selected central methodology blobs and the Browser adapter at the installed revision."""
-        return await call(lambda: installed_context(workflow, skills, templates, expected_revision))
+    async def methodology_context(expected_revision: StrictStr | None = None) -> dict:
+        """Read only PROJECT_OS.md at the verified installed revision. Optionally require an exact SHA."""
+        return await call(lambda: installed_context(expected_revision=expected_revision))
 
     def maintenance_authorized():
         principal()

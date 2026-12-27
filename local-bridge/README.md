@@ -19,7 +19,7 @@ El [servidor](src/project_os_bridge/authenticated.py) anuncia 16 operaciones con
 | `reconcile_job(job_id)` | Escritura | Usa la identidad durable, el resultado del owner, el cambio de boot o la quiescencia del cgroup registrada. Conserva `INTERRUPTED`, registra limpieza observada y señala efectos que requieren verificación. |
 | `register_artifact(job_id,path,label*)` | Escritura | Selecciona archivo regular del usuario, por ruta absoluta o relativa al cwd. Conserva una copia privada deduplicada por SHA-256. Devuelve identidad, tamaño, digest y forma de recuperación. |
 | `get_artifact(artifact_id,cursor*,limit*=16384)` | Lectura | Sin cursor verifica los bytes conservados y ofrece recuperación inline hasta 48 KiB. Con cursor devuelve una página base64 privada y la huella esperada; el receptor verifica la copia reconstruida. |
-| `methodology_context(workflow,skills,templates,expected_revision*)` | Lectura | Blobs centrales y adapter Browser, límite total y coincidencia exacta del receipt si se indica revisión. |
+| `methodology_context(expected_revision*)` | Lectura | Devuelve únicamente `PROJECT_OS.md` en `documents`, con la revisión instalada, el origen y el SHA del blob. El SHA opcional exige coincidencia exacta. |
 | `maintenance_update(expected_sha,target_sha,wheel_sha256,ci_run_id,request_key)` | Escritura | Solicitud durable de actualización del kit. Comprueba opt-in de mantenimiento existente, identidad de instalación, main, CI, digest y quiescencia. |
 | `maintenance_rollback(expected_sha,target_sha,wheel_sha256,request_key)` | Escritura | Solicita restaurar el único respaldo inmediato compatible y verificado. |
 | `maintenance_status(request_key)` | Lectura | Estado y diagnóstico durable de mantenimiento. Conserva la clave para observarlo tras reinicio. |
@@ -103,7 +103,7 @@ Solo `step` admite un gesto simultáneo. La entrada se aplica antes de avanzar. 
 
 - `request_key` acepta hasta 128 caracteres alfanuméricos ASCII o `_.:-`, con inicio alfanumérico. Conserva la clave por identidad y solicitud. El digest identifica la entrada. La idempotencia termina en Bridge.
 - La cola SQLite privada admite hasta 32 Jobs activos o pendientes. El coordinador despacha hasta siete por orden de admisión entre elegibles. Un directorio canónico y sus padres, hijos y alias se excluyen mientras esté ocupado. Coordina también refs Git y recursos externos compartidos.
-- Usa el checkout existente como `cwd`, también para pruebas y prototipos. Si está ocupado, espera. Aplica la [regla de checkout único](../PROJECT_OS.md#criterios-de-ingeniería) antes de crear un destino. Para un directorio nuevo autorizado indica `create_cwd: true` fuera de un checkout, bajo un padre existente. Se reserva el destino canónico y solo se crea ese nivel al despachar. Un enlace, sustitución del padre o creación concurrente bloquea la ejecución. Cancelar en cola deja intacto el destino. Después del despacho pueden quedar efectos parciales.
+- Usa el checkout existente como `cwd`, también para pruebas y prototipos. Si está ocupado, espera. Aplica la [regla de checkout único](../PROJECT_OS.md#un-checkout-por-repositorio-y-una-rama-por-tarea) antes de crear un destino. Para un directorio nuevo autorizado indica `create_cwd: true` fuera de un checkout, bajo un padre existente. Se reserva el destino canónico y solo se crea ese nivel al despachar. Un enlace, sustitución del padre o creación concurrente bloquea la ejecución. Cancelar en cola deja intacto el destino. Después del despacho pueden quedar efectos parciales.
 
 ```json
 {"command":["git","init"],"cwd":"/home/usuario/proyectos/nuevo","request_key":"init-nuevo-1","create_cwd":true}
@@ -137,4 +137,4 @@ Si el aviso devuelve HTTP 403 con `sender_domain_not_verified`, comprueba el dom
 
 ## Metodología común y continuidad de ejecución
 
-El [adapter Browser](../adapters/browser-chat.md#selección-adaptativa-de-ejecutores) coordina el trabajo según [Project OS](../PROJECT_OS.md#metodología-común-y-continuidad-de-ejecución). Git, builds y Codex comparten el terminal general. Antes de cambiar de ejecutor verifica la finalización, la limpieza y los efectos externos por sus canales nativos.
+El [punto de entrada de Browser Chat](../adapters/browser-chat.md) recupera [Project OS](../PROJECT_OS.md). Git, builds y Codex comparten el terminal general.
