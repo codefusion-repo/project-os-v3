@@ -63,6 +63,47 @@ Las 22 notas son resúmenes manuales con referencias. Las preguntas y las versio
 
 Los tokens se cuentan sobre el JSON compacto completo de cada respuesta, sin herramientas, transporte ni generación. El historial cuenta título, cuerpo, identificadores y textos de comentarios una sola vez. La latencia mide la llamada local de lectura tras sembrar las notas. Se separa la primera consulta de cada modalidad y se calcula mediana y p95 de tres pasadas por pregunta. Solo la primera consulta híbrida del proceso incluye la carga inicial del modelo.
 
+#### Comparar dos versiones de Bridge
+
+Usa el mismo [evaluador](scripts/evaluate_retrieval.py) con cada wheel en un entorno de desarrollo separado. El intérprete debe importar el wheel que se pretende medir. Quita cualquier `PYTHONPATH` que apunte al código en desarrollo. Desde el checkout ejecuta con Python 3.12 y `tiktoken==0.12.0` en cada entorno.
+
+```sh
+python -B local-bridge/scripts/evaluate_retrieval.py --model "$MODEL" --verify-sources
+python -B local-bridge/scripts/evaluate_retrieval.py
+```
+
+La primera orden contrasta ocho issues públicos y sus comentarios mediante `gh`. Sin `--verify-sources` utiliza las [anotaciones congeladas](scripts/retrieval_cases.py) sin consultar GitHub. La segunda mide el modo sin modelo. Los límites, la fecha de las notas y las preguntas son idénticos. Verifica que coincidan `corpus_sha256` y el modelo entre las dos ejecuciones comparadas. Se informa también la huella del módulo de clasificación.
+
+- `original` reproduce las 28 preguntas del #17. `challenge` conserva aparte las diez adicionales del PR #288. `cinema`, `site` y `commandary` miden otros repositorios del mismo propietario. Para seleccionar una serie usa `--suite` con su nombre.
+- Cada consulta usa tres entradas como máximo, el presupuesto por defecto y la política de profundidad del wheel. `first` y `top3` cuentan preguntas con la versión principal en primer lugar y entre tres. `complete` exige todas las fuentes de un par. `rankings` conserva las versiones devueltas en orden. Un falso positivo es un control sin respuesta que recibe alguna nota. `false_positives` enumera sus índices desde uno.
+- Suma los tokens del JSON compacto de las preguntas con respuesta esperada y divide por su número. Para el ahorro calcula uno menos el cociente de totales entre candidata y referencia. Los controles se cuentan aparte. La mediana por serie excluye una consulta inicial de calentamiento. No mide generación, extracción automática ni consumo total del agente.
+
+#### Verificar la ampliación bajo demanda
+
+Desde los mismos entornos usa el evaluador de esta rama con `--all` para incluir las [consultas adicionales](scripts/expansion_cases.py). Compara el wheel 2.5 de `b17f570`, el inicial del PR de `78f5ff9` y el candidato. Usa la segunda orden solo con un wheel que admita la opción.
+
+```sh
+python -B local-bridge/scripts/evaluate_retrieval.py --model "$MODEL" --all
+python -B local-bridge/scripts/evaluate_retrieval.py --model "$MODEL" --all --expand
+```
+
+Compara por separado las series originales, `followup` (20 preguntas posteriores al primer commit), `fresh` (32 preguntas fijadas antes de implementar) y `confirmation` (16 añadidas tras fijar la lógica). Los controles negativos también llevan `expand=true` en la segunda ejecución. Comprueba que las versiones normales se conserven en el mismo orden al comienzo de cada respuesta ampliada y compara cada lista de `control_rankings`. Así se detecta también una nota adicional en un control que ya devolvía resultados.
+
+Para medir la petición ampliada directa compara la suma de `tokens_by_query` con la misma suma de 2.5. Para simular un reintento solo cuando faltan resultados, suma el coste normal de todas las preguntas y el coste ampliado únicamente en las posiciones con `rankings` vacío en la primera llamada. Repite la cuenta con `tokens_by_control` y `control_rankings` si incluyes los controles. Mantén los mismos límites en cada versión. Un ahorro por respuestas vacías puede ocultar una pérdida de cobertura.
+
+### Precisión y continuidad
+
+Usa los mismos directorios privados verificados de [Potion](README.md#modelo-local-opcional) y [Horizon](README.md#reordenación-por-relevancia) en copias de datos temporales del evaluador. El comando comprueba que el reordenador solicitado se utilizó realmente. Las versiones 2.5 y 2.6 se evalúan con el mismo programa y sin `--reranker`. Omite `--expand` para 2.5. Ejecuta una vez con `--verify-sources` para validar las ocho fuentes.
+
+```sh
+python -B local-bridge/scripts/evaluate_retrieval.py --model "$MODEL" --reranker "$RERANKER" --all
+python -B local-bridge/scripts/evaluate_retrieval.py --model "$MODEL" --reranker "$RERANKER" --all --expand
+```
+
+Separa las [consultas de continuidad](scripts/continuity_cases.py) del conjunto anterior. Cuenta `first` y `top3` sobre las preguntas positivas. `wrong_only` mide respuestas no vacías sin la referencia principal. Una respuesta vacía cuenta en `empty`. `complete` requiere todas las versiones indicadas, incluido el antecedente, dentro de las tres primeras. Una consulta negativa con cualquier nota cuenta en `false_positives`. Para la precisión de la primera propuesta divide los aciertos en primera posición por todas las consultas con resultados, incluidos los controles. No interpretes el porcentaje de preguntas con algún acierto como precisión. Compara tokens de las respuestas después de comprobar estas medidas.
+
+En una instancia aislada verifica las dos vías con un bloqueo sustituido y una propuesta de signo contrario. Confirma que `memory_suggest` y `memory suggest` entreguen la misma comparación sin avanzar la versión. Comprueba un comentario real con permiso de lectura y una consulta a un issue sin notas. Repite sin el directorio del reordenador para comprobar la ruta de respaldo. Distingue latencia de proceso nuevo y proceso caliente.
+
 ## Mantenimiento y recuperación
 
 ### Distribución y TUI

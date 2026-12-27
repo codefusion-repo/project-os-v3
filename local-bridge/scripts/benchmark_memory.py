@@ -111,25 +111,38 @@ def compact(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def history():
-    unit = read_context(REPO, [17])["issues"][17]
+def checked_source(unit, expected):
     if not unit["complete"] or unit["content_filtered"]:
         raise ValueError("Incomplete issue or filtered comments")
     issue = unit["issue"]["data"]
     comments = [[c["id"], c["body"]] for c in unit["comments"]]
     source = compact([issue["title"], issue["body"], *comments])
-    if hashlib.sha256(source.encode()).hexdigest() != SNAPSHOT:
+    if hashlib.sha256(source.encode()).hexdigest() != expected:
         raise ValueError("Source changed. Recheck the labels before comparing history.")
-    if {comment for comment, _ in comments} != {note[0] for note in NOTES if note[0]}:
+    return source
+
+
+def history():
+    unit = read_context(REPO, [17])["issues"][17]
+    source = checked_source(unit, SNAPSHOT)
+    if {comment["id"] for comment in unit["comments"]} != {note[0] for note in NOTES if note[0]}:
         raise ValueError("Unrepresented comment")
     return source
 
 
-def seed(jobs):
-    for index, (comment, topic, kind, summary, related) in enumerate(NOTES):
+def seed(jobs, repository, notes):
+    for index, (issue, comment, topic, kind, summary, related) in enumerate(notes):
         entry = memory.Entry(request_key=f"sample-{index}", expected_version=index, topic=topic,
-                             kind=kind, summary=summary, issue=17, comment_id=comment, related=related)
-        memory.record(jobs, "fixture", REPO, entry, surface="cli")
+                             kind=kind, summary=summary, issue=issue, comment_id=comment, related=related)
+        memory.record(jobs, "fixture", repository, entry, surface="cli")
+
+
+def copy_model(jobs, model):
+    directory = jobs.root / "memory-model"
+    directory.mkdir(mode=0o700)
+    for name in ("model.safetensors", "vocab.txt"):
+        shutil.copyfile(model / name, directory / name)
+        (directory / name).chmod(0o600)
 
 
 def measure(jobs, codec, cases, *, recent=False, limit=3, depth=0):
@@ -185,15 +198,11 @@ def main():
           "linked", sum(len(e) > 1 for _, e in cases))
     with tempfile.TemporaryDirectory() as folder:
         jobs = Jobs(Path(folder).resolve())
-        seed(jobs)
+        seed(jobs, REPO, [(17, *note) for note in NOTES])
         print("recent10", compact(measure(jobs, codec, cases, recent=True, limit=10)))
         print("recent3", compact(measure(jobs, codec, cases, recent=True)))
         print("lexical", compact(measure(jobs, codec, cases)))
-        directory = jobs.root / "memory-model"
-        directory.mkdir(mode=0o700)
-        for name in ("model.safetensors", "vocab.txt"):
-            shutil.copyfile(args.model / name, directory / name)
-            (directory / name).chmod(0o600)
+        copy_model(jobs, args.model)
         for depth in (0, 1, 2):
             metrics = measure(jobs, codec, cases, depth=depth)
             if metrics["model"] != MODEL:

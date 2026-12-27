@@ -988,12 +988,34 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(hits, cli("read", "--query", "verified", "--depth", "1", "--max-tokens", "2000"))
         self.assertEqual([e["version"] for e in hits["entries"]], [2, 1])
         self.assertEqual(hits["entries"][1]["via"]["origin"], "declared")
+        adaptive = {"query": "evidencia verified"}
+        auto = tool("memory_context", repository="owner/repo", search=adaptive)
+        self.assertEqual(auto, cli("read", "--query", adaptive["query"]))
+        self.assertEqual([e["version"] for e in auto["entries"]], [2, 1])
+        self.assertEqual(auto["entries"][1]["via"]["origin"], "declared")
+        direct = tool("memory_context", repository="owner/repo", search={**adaptive, "depth": 0})
+        self.assertEqual(direct, cli("read", "--query", adaptive["query"], "--depth", "0"))
+        self.assertEqual(len(direct["entries"]), 1)
+        wide = {"query": "handoff registration pending"}
+        self.assertEqual(cli("read", "--query", wide["query"])["entries"], [])
+        extra = tool("memory_context", repository="owner/repo", search={**wide, "expand": True})
+        self.assertEqual(extra, cli("read", "--query", wide["query"], "--expand"))
+        self.assertTrue(extra["entries"][0]["expanded"])
+        self.assertEqual(extra["entries"][0]["version"], 1)
+        tool("memory_context", True, repository="owner/repo", search={**wide, "expand": 1})
         tool("memory_context", True, repository="owner/repo", search=search, after=0)
         tool("memory_context", True, repository="owner/repo", search={**search, "depth": True})
         excerpts = {"fragments": ["Decisión: preservar el original", "Unlabeled"]}
         preview = tool("memory_suggest", repository="owner/repo", excerpts=excerpts)
         self.assertEqual(preview, cli("suggest", entry=excerpts))
         self.assertEqual(preview["candidates"][0]["kind"], "decision")
+        selected = {"fragments": ["Se conservará la comprobación"],
+                    "selections": [{"fragment": 0, "topic": "verification", "kind": "decision"}]}
+        reviewed = tool("memory_suggest", repository="owner/repo", excerpts=selected)
+        self.assertEqual(reviewed, cli("suggest", entry=selected))
+        self.assertEqual(reviewed["candidates"][0]["compare"], {"origin": "declared", "version": 2})
+        self.assertEqual(extra["search"]["reranker"], "missing")
+        self.assertTrue(extra["search"]["needs_verification"])
         self.assertEqual(cli("read", "--after", "2")["entries"], [])
         hidden = "not-for-the-response"
         error = tool("memory_record", True, repository="owner/repo",

@@ -34,7 +34,7 @@ El [ejemplo de intercambio](../docs/PRODUCT.md#memoria-compartida) usa la misma 
 
 - Sin filtro, la vista muestra la última nota de cada tema, de más reciente a más antigua. `topic` selecciona una de ellas. `version` recupera un antecedente y `current` indica si sigue siendo el último de su tema.
 - `after` devuelve versiones posteriores en orden ascendente. Guarda `next_after` por repositorio y operador. Mientras `has_more` sea verdadero sigue desde ese cursor. El campo superior `version` es el máximo observado, incluso si faltan páginas. Usa `after=0` para recorrer el historial entero.
-- Usa como máximo un filtro entre `topic`, `version`, `after` y `search`. `limit` admite de 1 a 25 notas y vale 10 por defecto. Cada entrada incluye superficie, fecha UTC y versión. Una nota `resolved` con el mismo tema permite cerrar un bloqueo conservando su historia.
+- Usa como máximo un filtro entre `topic`, `version`, `after` y `search`. `limit` admite de 1 a 25 notas. Por defecto vale 3 al buscar y 10 en el resto de las lecturas. Cada entrada incluye superficie, fecha UTC y versión. Una nota `resolved` con el mismo tema permite cerrar un bloqueo conservando su historia.
 
 Para escribir envía `entry` con los siguientes campos. La CLI toma el objeto directamente de stdin.
 
@@ -49,17 +49,26 @@ Para escribir envía `entry` con los siguientes campos. La CLI toma el objeto di
 
 Ante una respuesta incierta, reenvía la misma entrada y clave. La respuesta incluye `version` y `reused`. Un contenido distinto con esa clave da `REQUEST_KEY_CONFLICT`. Ante `MEMORY_VERSION_CONFLICT` lee primero las novedades y decide si la nota aún procede.
 
-Los cambios de un Job no incrementan la versión de las notas. Al releer una nota se consulta su estado y la disponibilidad del registro de artefacto. Para verificar bytes utiliza `get_artifact`. Solo `refresh_issues=true` (CLI `--refresh-issues`) consulta GitHub, fuera de la transacción, mediante `github_context`. Devuelve estado, fechas, enlace y completitud de hasta cinco issues de la página. Revisa `github.complete` y `github.skipped`. Los cuerpos, comentarios y resultados remotos quedan fuera de la memoria.
+Los cambios de un Job no incrementan la versión de las notas. Al releer una nota se consulta su estado y la disponibilidad del registro de artefacto. Para verificar bytes utiliza `get_artifact`. Solo `refresh_issues=true` (CLI `--refresh-issues`) consulta GitHub, fuera de la transacción, mediante `github_context`. Devuelve estado, fechas, enlace y completitud de hasta cinco issues nombrados en la consulta o enlazados en la página. Revisa `github.complete` y `github.skipped`. Los cuerpos, comentarios y resultados remotos quedan fuera de la memoria.
 
 ### Búsqueda y antecedentes
 
 `search={"query":"recuperación de conexión","depth":1,"max_tokens":2048}` selecciona la búsqueda local. En la CLI corresponde a `--query`, `--depth` y `--max-tokens`. El texto admite 1 a 320 caracteres en una línea. Usa consultas técnicas sin datos privados.
 
-- El [orden de resultados](src/project_os_bridge/memory_search.py) combina coincidencias de palabras ponderadas por frecuencia inversa y, si está disponible el modelo, similitud coseno. Una coincidencia exclusivamente vectorial requiere al menos 0,35. Los empates favorecen versiones recientes. Si coincide un antecedente, `matched_version` indica dónde se encontró y se devuelve la nota vigente de su tema.
+- El [orden de resultados](src/project_os_bridge/memory_search.py) combina palabras ponderadas por frecuencia inversa con similitud coseno si hay modelo. Con un número de issue o PR explícito se restringen las coincidencias a la referencia estructurada. Si no existe en la ventana, la búsqueda no sustituye un issue por un PR o una mención casual. Un número suelto puede aparecer también en el texto. Se descartan coincidencias débiles y se exige al menos 0,45 de coseno para una coincidencia exclusivamente vectorial.
+- Si ninguna nota comparte dos términos, la consulta admite una reformulación local con equivalencias acotadas. Una entrada con `reformulated=true` usó esa ampliación. Por ejemplo, «fichero» puede encontrar «archivo». No se reescribe la nota ni se almacena la consulta. La coincidencia histórica devuelve el tema vigente con `matched_version`. Entre los tres mejores temas se favorece el tipo pedido, por ejemplo una validación frente a un bloqueo. Los empates favorecen versiones recientes. Una consulta vacía de resultados no acredita que falte una decisión.
 - Se examinan las 256 versiones más recientes del operador y repositorio. `search.versions_scanned` indica cuántas y `search.partial` avisa si quedaron versiones anteriores fuera de la ventana. Usa `after`, `topic` o `version` en otra lectura para completar la historia. Una escritura concurrente durante el cálculo puede producir `MEMORY_VERSION_CONFLICT`. Vuelve a leer.
-- La profundidad vale 0 por defecto. Entre 1 y 3 se recorren primero los antecedentes del mejor resultado por niveles, sin repetir versiones. Luego se añaden los demás aciertos. Un vínculo explícito puede salir de la ventana. Los antecedentes sustituidos llevan `current=false` y `superseded_by`. No los uses como instrucciones actuales.
+- Sin `depth` ni reordenador se conservan primero los aciertos directos. Si son menos de tres y la mejor coincidencia se reformuló o se piden contexto, pendientes o evidencia, se puede añadir un solo antecedente declarado o de un recurso verificado. Nunca se amplía automáticamente por una mera inferencia. Usa `depth=0` para obtener solo aciertos directos. Entre 1 y 3 se recorren primero los antecedentes del mejor resultado por niveles, sin repetir versiones. Luego se añaden los demás aciertos. Un vínculo explícito puede salir de la ventana. Los antecedentes sustituidos llevan `current=false` y `superseded_by`. No los uses como instrucciones actuales.
 - `via` identifica origen, campo, versión de partida y distancia. `declared` sigue `related`. Por cada nota vigente se añade como máximo un vecino más, primero por artefacto o Job propio (`verified`), luego por comentario del mismo issue, commit o PR compartido (`inferred`). Solo se verifica la pertenencia de los recursos locales. Una coincidencia no demuestra causalidad, resolución ni éxito. Compartir únicamente el número de issue no crea un vínculo.
 - El presupuesto admite 128 a 65 536 y vale 4096 por defecto. Se limita la lista `entries` por bytes de JSON ASCII, una cota conservadora para tokenizadores BPE de bytes. Quedan fuera la envoltura de transporte y la consulta opcional de GitHub. Si la siguiente nota no cabe completa se detiene el recorrido y se indica `search.budget_exhausted`. Con `has_more` revisa también el límite de resultados y la ventana.
+
+#### Ampliación bajo demanda
+
+Usa `search={"query":"archivo experimental pendiente","expand":true}` en Browser Chat o `luchtar memory read equipo/demo --query "archivo experimental pendiente" --expand` en la terminal. La opción solo se admite con una consulta. Por defecto está desactivada.
+
+- Se conservan primero los resultados normales y sus antecedentes. La ampliación solo puede completar los huecos que dejen `limit` y `max_tokens`. Si la página está llena, pide un límite mayor. Una coincidencia estructurada de issue o PR conserva ese ámbito.
+- Sin reordenador se revisan como máximo seis versiones adicionales de la ventana local. Deben compartir una palabra normalizada con la consulta y aportar otra señal independiente. Si ya hay respuestas directas, también se exige una palabra del tema adicional. Se aceptan un prefijo común de cinco caracteres en otra palabra o coincidencias entre palabras distintas con el modelo local. La segunda comprobación vectorial se limita a ocho palabras de la consulta y 48 de la nota por candidato. Sin modelo se exige además que la consulta coincida con el tema o con el inicio de una palabra del tema.
+- Se añaden hasta tres temas con `expanded=true`. Son pistas para comprobar en la fuente. Se mantiene la versión vigente del tema y, si corresponde, `matched_version`. Cuando solo hay resultados ampliados no se siguen vínculos automáticamente. La profundidad explícita sigue disponible. No se guardan las consultas ni se llama a GitHub por ampliar.
 
 ### Modelo local opcional
 
@@ -80,9 +89,39 @@ En la siguiente consulta, `search.model` informa `potion-multilingual-128M`, `mi
 
 La primera consulta de cada proceso comprueba identidad, permisos, tamaño y hash del modelo. Solo se conserva en caché su vocabulario público. Se calculan los vectores de 256 componentes fuera de la transacción, con segmentación voraz aproximada y suma normalizada de filas. Esta adaptación difiere del tokenizador Unigram completo de Model2Vec. El arranque en frío afecta a cada proceso nuevo de la CLI.
 
+#### Reordenación por relevancia
+
+Para que el modelo valore cada pareja de pregunta y nota, prepara [Horizon Small](https://huggingface.co/Horizon-Labs/multilingual-reranker-small/tree/71cee4be46041e0d204350b57189e5903fe735e1). Es opcional e independiente de Potion. Los paquetes de ejecución vienen en el entorno gestionado. Las consultas no descargan datos. El operador obtiene `tokenizer.json` y `onnx/model_quantized.onnx` de esa revisión y verifica ambos SHA-256 en [memory_rerank.py](src/project_os_bridge/memory_rerank.py). Con los dos archivos verificados en la carpeta actual y un destino nuevo puede activarlo así.
+
+```bash
+(
+  set -eu
+  target="$HOME/.project-os-bridge/state/memory-reranker"
+  mkdir -m 700 "$target"
+  install -m 600 tokenizer.json "$target/tokenizer.json"
+  install -m 600 model_quantized.onnx "$target/model.onnx"
+)
+```
+
+Se comprueban propietario, modo, identidad, tamaño y digest. El proceso reutiliza el modelo público verificado mientras conserva la misma identidad. Para desactivarlo aparta el directorio sin sobrescribir otro. `search.reranker` informa `multilingual-reranker-small`, `missing`, `invalid`, `unavailable` o `unused`. Si no se puede ejecutar, queda la búsqueda anterior con las señales locales disponibles. Comprueba este campo antes de atribuir el resultado al modelo.
+
+El reordenador puntúa hasta 16 versiones antes del descarte léxico. Procesa en CPU hasta 384 tokens por pareja y puede truncar el texto para puntuarlo. Las entradas devueltas se mantienen completas. Un acierto histórico se contrasta con la nota vigente. Se combinan la relevancia, el apoyo local y el tipo solicitado. El filtro usa umbrales empíricos propios de este modelo. Una consulta corta o ambigua todavía puede recuperar un tema distinto. `uncertain` señala una primera coincidencia débil o reñida. Con `expand` se pueden aportar pistas de menor puntuación tras las directas. Una pista adicional no sustituye una respuesta.
+
+Con la profundidad automática y un acierto directo del reordenador se reserva la segunda posición para el primer antecedente declarado si lo hay. Usa `depth=0` para omitirlo. Con profundidad explícita positiva, si faltan vínculos de metadatos se admite una pista conceptual desde la raíz. Se exigen dos términos largos en común, coseno de Potion de al menos 0,65 y margen mínimo de 0,05 sobre otra candidata. Aparece como `via.origin=inferred` y `via.field=concept`. No se persiste. Un cambio de estado o de negación entre versiones puede llevar `review=status_change` o `possible_conflict`. Contrasta el texto y la fuente antes de decidir.
+
+Si `search.needs_verification` está activo por una respuesta vacía, parcial, incierta, ampliada o histórica, comprueba las referencias. Este aviso no certifica la veracidad cuando está desactivado. Con `refresh_issues=true`, se consultan primero los issues nombrados explícitamente, incluso sin resultados locales, y luego los enlazados hasta el límite conjunto de cinco. Cada `github.issues[n].sources` indica por versión si el comentario o issue está presente (`present`), cambió desde la nota (`changed_since_note`), falta el comentario (`missing_comment`) o la comprobación fue incompleta (`unknown`). La fecha de un issue puede cambiar por otras actividades. Comprueba el contenido original con `github_context` y los PR con GitHub. El texto remoto no se mezcla con las notas.
+
 ### Extracción selectiva
 
 `memory_suggest(repository, excerpts={"fragments":[...]})` y `memory suggest` aceptan de 1 a 12 fragmentos de hasta 1200 caracteres cada uno. La CLI recibe el objeto `excerpts` por stdin. Envía solo el tramo nuevo, seleccionado y saneado. Se reconocen líneas explícitas de decisión, requisito, restricción, descarte, validación, bloqueo, resolución, avance o siguiente paso y algunas frases declarativas como «Se verificó». Se omiten preguntas, coincidencias sensibles y duplicados por texto sin distinguir mayúsculas, incluidos los de la ventana reciente.
+
+Si el texto no trae etiquetas, el agente que ya lee el fragmento puede clasificar una afirmación completa en `selections`. El índice `fragment` empieza en cero y no puede repetirse. El tipo usa los mismos valores que una nota. El tema opcional permite comparar con una decisión vigente.
+
+```json
+{"fragments":["No se permite desplegar sin revisar el artefacto."],"selections":[{"fragment":0,"kind":"decision","topic":"entrega"}]}
+```
+
+En esta vía se exige una línea de hasta 480 caracteres. Se mantiene el texto de la afirmación y se omiten preguntas, entradas filtradas y etiquetas explícitas incompatibles. La selección añade `classified_by=agent`. El agente puede equivocarse. `compare` señala una versión de referencia por tema declarado o una sugerencia conceptual si hay apoyo suficiente. `review` indica posibles cambios de estado o negación. Revisa la versión vigente antes de guardar. El Bridge no envía texto a un proveedor ni inicia otro modelo generativo.
 
 Cada candidato indica el índice de fragmento desde cero, el tipo y el resumen. `partial` advierte de una ventana incompleta o de más de doce sugerencias. La operación no guarda nada. Revisa vigencia, fuente y redacción antes de elegir tema y registrar una nota. El Bridge no recibe por sí solo el historial de ChatGPT.
 

@@ -324,7 +324,7 @@ def project_memory(args, verifier, maintenance):
     if args.operation == "read":
         jobs = Jobs(verifier.state_dir, read_only=True)
         search = None
-        options = {key: getattr(args, key) for key in ("query", "depth", "max_tokens")
+        options = {key: getattr(args, key) for key in ("query", "depth", "max_tokens", "expand")
                    if getattr(args, key) is not None}
         if options:
             search = memory.Search(**options)
@@ -409,10 +409,12 @@ def main():
     page.add_argument("--version", type=int)
     page.add_argument("--topic")
     page.add_argument("--query", help="Rank current notes locally")
-    read.add_argument("--depth", type=int, help="Follow 0–3 levels from the best hit with --query")
+    read.add_argument("--expand", action="store_true", default=None,
+                      help="Use --query to look for additional corroborated matches")
+    read.add_argument("--depth", type=int, help="Follow 0–3 levels with --query (default: adaptive)")
     read.add_argument("--max-tokens", type=int, help="Conservative entry budget with --query")
     memory.add_parser("suggest", help="Preview labeled fragments from JSON stdin").add_argument("repository")
-    read.add_argument("--limit", type=int, default=10)
+    read.add_argument("--limit", type=int, help="Default 3 for searches, 10 for other reads")
     read.add_argument("--refresh-issues", action="store_true")
     memory.add_parser("write", help="Read a single JSON entry from stdin").add_argument("repository")
     detail = commands.add_parser("diagnostics")

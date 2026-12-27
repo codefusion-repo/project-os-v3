@@ -312,17 +312,21 @@ JSON
 
 En Browser Chat pide `memory_context(repository="equipo/demo", after=0)`. Comprueba el origen `cli` y contrasta el PR en GitHub. Si cambia la decisión, usa `memory_record` con una clave nueva, la versión observada y `related` para indicar antecedentes. Recupera el cambio en otra terminal con `luchtar memory read equipo/demo --after 1`. Consulta una referencia histórica con `--version 1`.
 
-Para recuperar una decisión sin conocer el tema, empieza con tres resultados. Pide un grado adicional si necesitas la evidencia de la mejor coincidencia.
+Para recuperar una decisión sin conocer el tema, empieza con una consulta breve. Por defecto se devuelven hasta tres notas y, si hace falta, una de ellas puede ser un antecedente. Revisa la versión vigente y las fuentes. Usa `--depth 0` para ver solo coincidencias directas o un grado explícito para priorizar los antecedentes.
 
 ```sh
-luchtar memory read equipo/demo --query "verificar la entrega" --limit 3
+luchtar memory read equipo/demo --query "verificar la entrega"
 luchtar memory read equipo/demo --query "verificar la entrega" --depth 1 --max-tokens 2048
 luchtar memory suggest equipo/demo <<'JSON'
 {"fragments":["Se verificó la variante de prueba.","Siguiente paso: revisar el artefacto de producción."]}
 JSON
 ```
 
-En Browser Chat usa `memory_context(repository="equipo/demo", search={"query":"verificar la entrega"}, limit=3)`. Para proponer notas puedes pasar los mismos fragmentos en `excerpts` a `memory_suggest`. Revisa los candidatos y registra solo lo confirmado. La [configuración del modelo local](../local-bridge/README.md#modelo-local-opcional) es opcional.
+En Browser Chat usa `memory_context(repository="equipo/demo", search={"query":"verificar la entrega"})`. Para proponer notas puedes pasar los mismos fragmentos en `excerpts` a `memory_suggest`. Revisa los candidatos y registra solo lo confirmado. La [configuración del modelo local](../local-bridge/README.md#modelo-local-opcional) es opcional.
+
+Si la búsqueda omite una referencia, repite la consulta con `--expand` o añade `"expand": true` al objeto `search` de Browser Chat. Verifica las entradas marcadas con `expanded` en su fuente. Ampliar busca otros temas y `--depth` sigue vínculos de un tema encontrado. El segundo intento tiene su propio coste de contexto.
+
+Para retomar una decisión con su antecedente, consulta el [reordenador local opcional](../local-bridge/README.md#reordenación-por-relevancia). Si `search.needs_verification` lo recomienda, verifica la fuente. Por ejemplo, `luchtar memory read equipo/demo --query "issue 17" --refresh-issues` consulta GitHub incluso cuando no hay una nota para ese issue. En Browser Chat pide `refresh_issues=true`. Comprueba por separado si la referencia sigue presente y si respalda la decisión. El agente puede [clasificar un fragmento seleccionado](../local-bridge/README.md#extracción-selectiva) y revisar cambios propuestos sin registrarlos.
 
 Los filtros de lectura y sus límites se describen en el [contrato de memoria](../local-bridge/README.md#memoria-de-proyecto). Una instalación anterior puede carecer de estos comandos. Usa sus fuentes originales hasta que se actualicen la distribución, el runtime y el catálogo MCP.
 
