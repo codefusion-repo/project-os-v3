@@ -715,12 +715,15 @@ def read_netlify_reference():
     return validate_netlify_reference(json.loads(raw))
 
 
-def _https_json(domain, endpoint, *, payload=None, token=None, expect_ok=False, method=None, bundle=None):
+def _https_json(domain, endpoint, *, payload=None, token=None, expect_ok=False, method=None, bundle=None,
+                user_agent=None):
     # Use the configured HTTPS origin; do not follow redirects with credentials.
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
             return None
     headers = {"Accept": "application/json"}
+    if user_agent:
+        headers["User-Agent"] = user_agent
     if token:
         headers["Authorization"] = "Bearer " + token
     data = None
@@ -752,7 +755,9 @@ def _https_json(domain, endpoint, *, payload=None, token=None, expect_ok=False, 
 
 def infisical_json(domain, endpoint, *, payload=None, token=None):
     try:
-        return _https_json(domain, endpoint, payload=payload, token=token)
+        # Infisical Cloud may reject urllib's default client even on its public status route.
+        return _https_json(domain, endpoint, payload=payload, token=token,
+                           user_agent="Luchtar/0.1.0 (+https://github.com/codefusion-repo/project-os-v3)")
     except urllib.error.HTTPError as exc:
         # Do not propagate remote body, URLs, or credential-bearing exceptions.
         raise ValueError("INFISICAL_HTTP_" + str(exc.code)) from None
@@ -1464,7 +1469,9 @@ def configure_infisical_machine(ui, account, *, reuse=False, adding=False, run=N
     try:
         infisical_access(values)
     except (OSError, ValueError) as exc:
-        if str(exc) in {"INFISICAL_HTTP_400", "INFISICAL_HTTP_401", "INFISICAL_HTTP_403"}:
+        if str(exc) == "INFISICAL_HTTP_403":
+            detail = "Solicitud rechazada (HTTP 403). Revisa la instancia y las restricciones de Universal Auth."
+        elif str(exc) in {"INFISICAL_HTTP_400", "INFISICAL_HTTP_401"}:
             detail = "Infisical rechazó Universal Auth. Revisa la instancia, el Client ID y el Client Secret."
         else:
             detail = "Universal Auth sin confirmar. Revisa la URL HTTPS y la conectividad."

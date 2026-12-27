@@ -186,6 +186,8 @@ class Infisical(unittest.TestCase):
         self.ui.consented = True
         self.login.side_effect = ValueError("INFISICAL_HTTP_403")
         self.menu(["account:default", "repair", "https://eu.infisical.com"], ["rotated", "fixture-new"])
+        self.assertIn("HTTP 403", str(self.ui.shown))
+        self.assertNotIn("fixture-new", str(self.ui.shown))
         self.assertEqual(setup.read_infisical_machine(), credentials("one"))
         self.login.side_effect = None
         self.menu(["account:default", "repair", "https://eu.infisical.com"], ["rotated", "fixture-new"])

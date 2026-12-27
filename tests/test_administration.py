@@ -76,6 +76,7 @@ class Providers(unittest.TestCase):
             self.assertTrue(handler._context.check_hostname)
             self.assertTrue(handler._context.get_ca_certs())
             self.assertEqual(request.full_url, domain + endpoint)
+            self.assertTrue(request.get_header("User-agent", "").startswith("Luchtar/"))
             self.assertEqual(json.loads(request.data), payload)
             requests.append(request.full_url)
             headers = Message()
