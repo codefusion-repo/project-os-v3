@@ -1,4 +1,4 @@
-"""Request only this Job's QA status. A new generation requires a fresh binding."""
+"""Use only the status and named inputs granted to this Android QA Job."""
 import argparse
 from contextlib import suppress
 import os
@@ -6,30 +6,47 @@ import socket
 import time
 
 
-def current(wait=0):
-    if not 0 <= wait <= 60:
-        raise ValueError("Invalid wait")
+def _exchange(packet):
     fd = os.environ.get("PROJECT_OS_ANDROID_FD")
     if fd is None:
         return "INACTIVE", 0
-    deadline = time.monotonic() + wait
     with socket.socket(fileno=os.dup(int(fd))) as channel:
         channel.settimeout(10)
-        while True:
-            try:
-                channel.sendall(b"?")
-                reply = channel.recv(64)
-            except OSError:
-                with suppress(OSError):
-                    channel.shutdown(socket.SHUT_RDWR)
-                return "INACTIVE", 0
-            if not reply:
-                return "INACTIVE", 0
-            status, generation = reply.decode("ascii").split()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or status not in {"WAITING_DEVICE", "OFFLINE", "ADB_UNAVAILABLE", "UNSTABLE"}:
-                return status, int(generation)
-            time.sleep(min(1, remaining))
+        try:
+            channel.sendall(packet)
+            reply = channel.recv(64)
+        except OSError:
+            with suppress(OSError):
+                channel.shutdown(socket.SHUT_RDWR)
+            return "INACTIVE", 0
+        if not reply:
+            return "INACTIVE", 0
+        status, generation = reply.decode("ascii").split()
+        return status, int(generation)
+
+
+def current(wait=0):
+    if not 0 <= wait <= 60:
+        raise ValueError("Invalid wait")
+    deadline = time.monotonic() + wait
+    while True:
+        status, generation = _exchange(b"?")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or status not in {"WAITING_DEVICE", "OFFLINE", "ADB_UNAVAILABLE", "UNSTABLE"}:
+            return status, generation
+        time.sleep(min(1, remaining))
+
+
+def action(generation, select):
+    """Use as the perform argument of Session.run. Only the observed effect confirms success."""
+    from project_os_bridge.qa_actions import TimedAction
+
+    def send(frame, deadline):
+        packet = f"!{generation} {deadline} {select(frame)}".encode("ascii")
+        if _exchange(packet) != ("SENT", generation):
+            raise RuntimeError("ANDROID_INPUT_UNCONFIRMED")
+
+    return TimedAction(send)
 
 
 if __name__ == "__main__":

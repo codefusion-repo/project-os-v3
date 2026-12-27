@@ -14,6 +14,7 @@ import threading
 import time
 
 from .android import ANDROID_FD, attach_android
+from .android_input import inputs
 from .core import LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, SLOT_LIMIT, checkout_scope, now
 from .lifecycle import UNIT
 from .private_paths import private_directory, private_file
@@ -218,7 +219,10 @@ def dispatch(jobs, job, enabled):
                 def active():
                     return enabled() and not jobs.cancellation_requested(ident)
 
-                android = resources.enter_context(attach_android(payload["android_qa"], active))
+                target = payload["android_qa"]
+                grant = inputs(jobs, job, target)
+                selection = {k: v for k, v in target.items() if k not in ("receipt_id", "actions")}
+                android = resources.enter_context(attach_android(selection, active, grant))
                 env[ANDROID_FD] = str(android.fileno())
                 inherited += (android.fileno(),)
             owner = subprocess.Popen(

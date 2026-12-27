@@ -41,7 +41,14 @@ En un Bridge con [aislamiento de ADB](SECURITY.md#adb-de-windows-por-job), inclu
 
 El productor consulta [`qa_android.current(wait=30)`](../tools/qa_android.py). Para diagnóstico, `python3 -IB tools/qa_android.py` imprime solo el estado. La espera reintenta desconexión, transporte cambiado, servidor ausente y estado offline. Cada consulta tiene su propio timeout. Si faltan permisos RSA, hay ambigüedad o se pierde el foco, detén la entrada.
 
-El resultado incluye el estado y una generación local al Job. `READY` exige el USB registrado, arranque completo, usuario 0 y foco en el paquete solicitado. Al cambiar la generación descarta la vinculación anterior. Antes de vincular de nuevo comprueba el perfil, el artefacto, la pantalla desbloqueada y el estado pendiente. No reenvíes acciones. El canal solo observa y se cierra con el Job.
+El resultado incluye el estado y una generación local al Job. `READY` exige el destino identificado, arranque completo, usuario 0 y foco en el paquete solicitado. Al cambiar la generación descarta la vinculación anterior. Antes de vincular de nuevo comprueba el perfil, el artefacto, la pantalla desbloqueada y el estado pendiente. No reenvíes acciones. El canal se cierra con el Job. Para un emulador, sustituye `usb_id` por `emulator` (por ejemplo, `emulator-5554`) e `instance` (SHA-256 hexadecimal del nombre del AVD y el identificador de arranque separados por un salto de línea, sin salto final).
+
+Por defecto el canal solo observa. Para actuar añade ambos campos a `android_qa`.
+
+- `receipt_id` identifica un artefacto JSON privado de un Job exitoso del mismo principal y directorio. Incluye `stage` y `profile` iguales a `qa`, `package`, `revision` (SHA completo) y `sha256` del APK único verificado.
+- `actions` asigna nombres de un solo uso a entradas concretas, por ejemplo `{"hit":{"action":"tap","pixels":[150,320]}}`. Para `drag` indica cuatro coordenadas en píxeles. Para `text` usa `value` con texto sintético alfanumérico ASCII y espacios, sin secretos.
+
+En el Job, usa `status, generation = qa_android.current()`. Para `READY`, pasa `qa_android.action(generation, lambda frame: "hit")` a `Session.run` con la regla de la acción. El envío consume el nombre. Confirma el efecto mediante una observación posterior antes de continuar.
 
 ### Vincular una aplicación
 

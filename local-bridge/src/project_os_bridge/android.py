@@ -1,5 +1,5 @@
-"""Read-only Android QA channel. Only the dispatcher speaks to the ADB server."""
-from contextlib import contextmanager
+"""Protected Android QA channel. Only the dispatcher speaks to the ADB server."""
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 import errno
 import fcntl
@@ -10,11 +10,14 @@ import re
 import socket
 import stat
 import threading
+import time
+
+from .android_input import guarded_input, integrity_check
 
 
 ANDROID_FD = "PROJECT_OS_ANDROID_FD"
 POLICY = Path("/etc/luchtar-android-usb")
-_PHONE = threading.Lock()
+_ANDROID = threading.Lock()
 
 
 def isolated():
@@ -48,26 +51,37 @@ def _query(service):
             return data
 
 
-def _foreground(transport, package):
-    # tport returns the actual USB transport on this same connection.
+def _shell(transport, command, emulator=None, *, allowed=lambda: True):
+    service = b"host:tport:serial:" + emulator.encode("ascii") if emulator else b"host:tport:usb"
     with socket.create_connection(("127.0.0.1", 5037), timeout=2) as connection:
         with connection.makefile("rwb") as stream:
-            _request(stream, b"host:tport:usb")
+            _request(stream, service)
             if stream.read(8) != transport.to_bytes(8, "little"):
                 raise ConnectionAbortedError
-            _request(stream, b"shell:getprop sys.boot_completed; am get-current-user; "
-                     b"dumpsys window | grep -F 'mCurrentFocus='")
+            if not allowed():
+                raise PermissionError
+            _request(stream, b"shell:" + command)
             data = stream.read(4097)
-            lines = data.splitlines()
-            return (len(data) <= 4096 and len(lines) == 3 and lines[:2] == [b"1", b"0"]
-                    and b" u0 " + package.encode("ascii") + b"/" in lines[2])
+            if len(data) > 4096:
+                raise OSError
+            return data.strip()
 
 
-def _select(inventory, usb_id, expected):
-    prefix = usb_id.lower().encode("ascii") + b":"
+def _foreground(transport, package, emulator=None):
+    lines = _shell(transport, b"getprop sys.boot_completed; am get-current-user; "
+                   b"dumpsys window | grep -F 'mCurrentFocus='", emulator).splitlines()
+    return (len(lines) == 3 and lines[:2] == [b"1", b"0"]
+            and b" u0 " + package.encode("ascii") + b"/" in lines[2])
+
+
+def _select(inventory, usb_id, expected, emulator=None):
     rows = [line.split() for line in inventory.splitlines() if line.strip()]
-    matches = [row for row in rows
-               if hashlib.sha256(prefix + row[0].lower()).hexdigest().encode() == expected]
+    if emulator:
+        matches = [row for row in rows if row[0] == emulator.encode("ascii")]
+    else:
+        prefix = usb_id.lower().encode("ascii") + b":"
+        matches = [row for row in rows
+                   if hashlib.sha256(prefix + row[0].lower()).hexdigest().encode() == expected]
     if not matches:
         return Observation("WAITING_DEVICE"), None
     if len(matches) != 1:
@@ -87,27 +101,34 @@ def _select(inventory, usb_id, expected):
     return Observation("READY", transport), row[0]
 
 
-def _observe(usb_id, package, expected, query, foreground):
+def _observe(usb_id, package, expected, query, foreground, emulator):
     def current():
-        return _select(query(b"host:devices-l"), usb_id, expected)
+        return _select(query(b"host:devices-l"), usb_id, expected, emulator)
 
     candidate, serial = current()
     if serial is None:
         return candidate
-    if query(b"host-usb:get-serialno") != serial:
-        return Observation("UNSTABLE")
-    ready = foreground(candidate.transport, package)
+    if emulator:
+        identity = _shell(candidate.transport, b"getprop ro.boot.qemu.avd_name; "
+                          b"cat /proc/sys/kernel/random/boot_id", emulator)
+        if len(identity.splitlines()) != 2 or hashlib.sha256(identity).hexdigest() != expected:
+            return Observation("UNSTABLE")
+        ready = foreground(candidate.transport, package, emulator)
+    else:
+        if query(b"host-usb:get-serialno") != serial:
+            return Observation("UNSTABLE")
+        ready = foreground(candidate.transport, package)
     if current() != (candidate, serial):
         return Observation("UNSTABLE")
     return candidate if ready else Observation("APP_NOT_READY")
 
 
-def observe(usb_id, package, *, policy, query=_query, foreground=_foreground):
+def observe(usb_id=None, package=None, *, policy, query=_query, foreground=_foreground, emulator=None):
     expected = policy()
     if expected is None:
         return Observation("INACTIVE")
     try:
-        result = _observe(usb_id, package, expected, query, foreground)
+        result = _observe(usb_id, package, expected, query, foreground, emulator)
     except ConnectionAbortedError:
         result = Observation("UNSTABLE")
     except TimeoutError:
@@ -127,47 +148,91 @@ def _registered(file):
     return data[:-1] if re.fullmatch(rb"[0-9a-f]{64}\n", data) else None
 
 
-def _serve(channel, target, policy):
+def _dispatch(packet, state, generation, target, policy, grant):
+    # Only an approved name can cross the channel. Never retry a possibly sent input.
+    request = re.fullmatch(rb"!(\d{1,12}) (\d{1,20}) ([\w.-]{1,48})", packet)
+    if not request or grant is None or state.transport is None or int(request[1]) != generation:
+        return "DENIED"
+    digest, commands = grant
+    key = request[3].decode("ascii")
+    deadline = int(request[2])
+
+    def allowed():
+        return policy() is not None and time.monotonic_ns() < deadline
+
+    if key not in commands or deadline > time.monotonic_ns() + 30_000_000_000 or not allowed():
+        return "DENIED"
+    package = target["package"]
+    emulator = target.get("emulator")
+    actual = _shell(state.transport, integrity_check(package), emulator).split()
+    if not actual or actual[0] != digest.encode("ascii"):
+        return "DENIED"
+    command = guarded_input(package, commands.pop(key))
+    response = _shell(state.transport, command, emulator, allowed=allowed)
+    return "SENT" if response == b"SENT" else "UNCONFIRMED"
+
+
+def _serve(channel, target, policy, grant):
     generation = 0
     previous = None
     try:
-        while channel.recv(2) == b"?":
+        while packet := channel.recv(128):
             state = observe(**target, policy=policy)
-            if state.transport is not None and previous != state.transport:
+            changed = previous != state.transport
+            if state.transport is not None and changed:
                 generation += 1
             previous = state.transport
-            channel.sendall(f"{state.status} {generation}".encode("ascii"))
-            if state.status == "INACTIVE":
+            status = state.status
+            if packet != b"?":
+                status = "DENIED" if changed else _dispatch(packet, state, generation, target, policy, grant)
+            channel.sendall(f"{status} {generation}".encode("ascii"))
+            if state.status == "INACTIVE" or status == "UNCONFIRMED":
                 break
-        channel.shutdown(socket.SHUT_WR)
     except OSError:
         return
+    finally:
+        with suppress(OSError):
+            channel.shutdown(socket.SHUT_RDWR)
 
 
 @contextmanager
-def attach_android(target, active):
+def _registration(instance):
+    if instance:
+        yield lambda: instance
+        return
+    with POLICY.open("rb") as file:
+        # Exclude usb-session and any grant still restoring its node.
+        fcntl.flock(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.lockf(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        expected = _registered(file)
+        if expected is None:
+            raise OSError(errno.EACCES, "Registration unavailable")
+        yield lambda: expected if _registered(file) == expected else None
+
+
+@contextmanager
+def attach_android(target, active, grant=None):
+    target = dict(target)
+    instance = target.pop("instance", None)
+    if bool(target.get("emulator")) != bool(instance) or bool(instance) == bool(target.get("usb_id")):
+        raise OSError(errno.EINVAL, "Invalid Android destination")
     if not isolated() or not _PHONE.acquire(blocking=False):
         raise OSError(errno.EBUSY, "Android unavailable")
     try:
-        with POLICY.open("rb") as file:
-            # Exclude usb-session and any grant still restoring its node.
-            fcntl.flock(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            fcntl.lockf(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            expected = _registered(file)
-            if expected is None:
-                raise OSError(errno.EACCES, "Registration unavailable")
-
+        with _registration(instance) as registered:
             def policy():
-                return expected if active() and _registered(file) == expected else None
+                return registered() if active() else None
 
             bridge, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             with bridge, client:
-                thread = threading.Thread(target=_serve, args=(bridge, target, policy), daemon=True)
+                args = bridge, target, policy, grant
+                thread = threading.Thread(target=_serve, args=args, daemon=True)
                 thread.start()
                 try:
                     yield client
                 finally:
-                    bridge.shutdown(socket.SHUT_RDWR)
+                    with suppress(OSError):
+                        bridge.shutdown(socket.SHUT_RDWR)
                     thread.join()
     finally:
         _PHONE.release()
