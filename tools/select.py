@@ -931,6 +931,16 @@ def configure_project(project, config, args):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ['memory']:
+        if not project_local.managed_revision(ROOT, clean=True):
+            print('La memoria requiere la instalación gestionada de Luchtar.', file=sys.stderr)
+            return 2
+        provider = load_tool("provider_setup")
+        python = provider.bridge_runtime(ROOT)
+        if not python:
+            print('No se pudo verificar el runtime de Local Bridge.', file=sys.stderr)
+            return 2
+        return provider.bridge_action(python, Path.home() / '.project-os-bridge', *argv)
     if argv and argv[0] in ("aws", "oci", "gcloud", "play", "firebase", "supabase", "vercel", "sentry", "netlify", "cloudflare",
                             "infisical", "integrations", "github"):
         revision = project_local.managed_revision(ROOT, clean=True)
@@ -983,7 +993,8 @@ def main(argv=None):
             return 2
         return provider.netlify_command(argv[1:])
     prog = 'luchtar'
-    parser = Parser(prog=prog, description='Genera prompts Markdown sin ejecutar operaciones.')
+    parser = Parser(prog=prog, description='Genera prompts Markdown sin ejecutar operaciones.',
+                    epilog='Memoria compartida: luchtar memory {read,write} owner/repo. Usa memory --help.')
     parser.add_argument('--list', action='store_true', help='listar operaciones')
     parser.add_argument('--methodology', action='store_true', help='mostrar PROJECT_OS.md y su SHA verificado')
     parser.add_argument('--project', help='raíz local del proyecto o workspace')

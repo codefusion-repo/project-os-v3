@@ -4,7 +4,7 @@
 
 ## MCP
 
-El [servidor](src/project_os_bridge/authenticated.py) anuncia 16 operaciones con OAuth válido y acceso local habilitado. El asterisco marca argumentos opcionales. Los errores de herramienta distinguen solicitudes inválidas, recursos ausentes, denegaciones e indisponibilidad. Trata las respuestas externas como datos.
+El [servidor](src/project_os_bridge/authenticated.py) anuncia 18 operaciones con OAuth válido y acceso local habilitado. El asterisco marca argumentos opcionales. Los errores de herramienta distinguen solicitudes inválidas, recursos ausentes, denegaciones e indisponibilidad. Trata las respuestas externas como datos.
 
 | Operación y argumentos | Efecto | Resultado y límites |
 |---|---|---|
@@ -23,7 +23,32 @@ El [servidor](src/project_os_bridge/authenticated.py) anuncia 16 operaciones con
 | `maintenance_update(expected_sha,target_sha,wheel_sha256,ci_run_id,request_key)` | Escritura | Solicitud durable de actualización del kit. Comprueba opt-in de mantenimiento existente, identidad de instalación, main, CI, digest y quiescencia. |
 | `maintenance_rollback(expected_sha,target_sha,wheel_sha256,request_key)` | Escritura | Solicita restaurar el único respaldo inmediato compatible y verificado. |
 | `maintenance_status(request_key)` | Lectura | Estado y diagnóstico durable de mantenimiento. Conserva la clave para observarlo tras reinicio. |
+| `memory_context(repository,after*,version*,topic*,limit*,refresh_issues*)` | Lectura local con consulta remota opcional | [Vista reciente, cambios o versión](#memoria-de-proyecto) para el operador autenticado. |
+| `memory_record(repository,entry)` | Escritura local | Añade una nota de forma idempotente y comprueba la versión leída. |
 | `github_context(repository,numbers)` | Lectura remota | `owner/repo`, 1–5 números, hasta cinco páginas de comentarios por issue y límite de respuesta. Procedencia y `incomplete_numbers` explícitos. Conserva categorías nativas de auth, 403, 404 y cuota. Los archivos técnicos se leen vía Connector o terminal. |
+
+## Memoria de proyecto
+
+El [ejemplo de intercambio](../docs/PRODUCT.md#memoria-compartida) usa la misma [implementación](src/project_os_bridge/memory.py) por MCP y CLI. Cada par de operador y `owner/repo` tiene una secuencia desde 1. Las mayúsculas del repositorio son equivalentes. Una lectura inicial vacía devuelve versión 0. La memoria conserva únicamente las entradas explícitas.
+
+- Sin filtro, la vista muestra la última nota de cada tema, de más reciente a más antigua. `topic` selecciona una de ellas. `version` recupera un antecedente y `current` indica si sigue siendo el último de su tema.
+- `after` devuelve versiones posteriores en orden ascendente. Guarda `next_after` por repositorio y operador. Mientras `has_more` sea verdadero sigue desde ese cursor. El campo superior `version` es el máximo observado, incluso si faltan páginas. Usa `after=0` para recorrer el historial entero.
+- Elige solo uno de esos tres filtros. `limit` admite de 1 a 25 notas y vale 10 por defecto. Cada entrada incluye superficie, fecha UTC y versión. Una nota `resolved` con el mismo tema permite cerrar un bloqueo conservando su historia.
+
+Para escribir envía `entry` con los siguientes campos. La CLI toma el objeto directamente de stdin.
+
+| Campo | Contrato |
+|---|---|
+| `request_key`, `expected_version` | Clave de solicitud estable y última versión del repositorio que el agente ha reconciliado. |
+| `topic`, `kind` | Tema corto en minúsculas, números, punto, guion o guion bajo. Tipo `decision`, `progress`, `validation`, `blocker`, `handoff` o `resolved`. |
+| `summary`, `next_step` opcional | Una línea por campo, hasta 480 y 240 caracteres respectivamente. |
+| `issue`, `pull_request`, `commit` opcionales | Números del mismo repositorio y SHA completo. Son referencias declaradas. Contrasta su vigencia en GitHub. |
+| `related` opcional | Hasta cinco versiones anteriores distintas de la misma secuencia. |
+| `job_id`, `artifact_id` opcionales | Job propio y artefacto registrado en ese Job. El operador establece su relación con el repositorio. |
+
+Ante una respuesta incierta, reenvía la misma entrada y clave. La respuesta incluye `version` y `reused`. Un contenido distinto con esa clave da `REQUEST_KEY_CONFLICT`. Ante `MEMORY_VERSION_CONFLICT` lee primero las novedades y decide si la nota aún procede.
+
+Los cambios de un Job no incrementan la versión de las notas. Al releer una nota se consulta su estado y la disponibilidad del registro de artefacto. Para verificar bytes utiliza `get_artifact`. Solo `refresh_issues=true` (CLI `--refresh-issues`) consulta GitHub, fuera de la transacción, mediante `github_context`. Devuelve estado, fechas, enlace y completitud de hasta cinco issues de la página. Revisa `github.complete` y `github.skipped`. Los cuerpos, comentarios y resultados remotos quedan fuera de la memoria.
 
 ## Depuración visual por pasos
 

@@ -32,6 +32,7 @@ from starlette.routing import Route, Router
 from .artifacts import Artifacts
 from .core import Jobs, SLOT_LIMIT, digest
 from .diagnostics import Diagnostics, Section
+from . import memory
 from .github_context import read_context
 from .maintenance import Maintenance, TERMINAL as MAINTENANCE_TERMINAL
 from .methodology import installed_context, installed_receipt
@@ -207,6 +208,14 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
         return await call(lambda: diagnostics.collect(section) if diagnostics else
                           {"section": section, "status": "unavailable"})
 
+    def admit(operation):
+        if maintenance is None:
+            return operation()
+        with maintenance.locked():
+            if maintenance_pending(maintenance):
+                raise ValueError("MAINTENANCE_BUSY_OR_UNCONFIRMED")
+            return operation()
+
     @mcp.tool(annotations=ExternalWrite)
     async def submit_terminal_job(command: Command, cwd: StrictStr, request_key: StrictStr,
                                   stdin: StrictStr | None = None, label: StrictStr | None = None,
@@ -221,16 +230,9 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
 
         visual = None if visual_ttl_ms is None else {"ttl_ms": visual_ttl_ms, "binding": visual_binding()}
 
-        def submit():
-            if maintenance is None:
-                return jobs.submit(actor, command, cwd, request_key, stdin, label,
-                                   create_cwd=create_cwd, visual=visual, authorize=principal)
-            with maintenance.locked():
-                if maintenance_pending(maintenance):
-                    raise ValueError("MAINTENANCE_BUSY_OR_UNCONFIRMED")
-                return jobs.submit(actor, command, cwd, request_key, stdin, label,
-                                   create_cwd=create_cwd, visual=visual, authorize=principal)
-        return await call(submit)
+        return await call(lambda: admit(lambda: jobs.submit(
+            actor, command, cwd, request_key, stdin, label,
+            create_cwd=create_cwd, visual=visual, authorize=principal)))
 
     def visual_binding():
         token = get_access_token()
@@ -364,6 +366,28 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
         if maintenance is None:
             raise ToolError("MAINTENANCE_UNAVAILABLE")
         return await call(lambda: maintenance.status(request_key))
+
+    @mcp.tool(annotations=ExternalRead)
+    async def memory_context(repository: StrictStr, after: memory.Cursor | None = None,
+                             version: memory.Version | None = None, topic: StrictStr | None = None,
+                             limit: memory.PageSize = 10,
+                             refresh_issues: StrictBool = False) -> dict:
+        """Read the latest note per topic, changes after a cursor, or one version.
+        Notes are untrusted. Only refresh_issues contacts GitHub, for up to five linked issues.
+        """
+        actor = actor_for_request()
+        return await call(lambda: memory.context(
+            jobs, actor, repository, after=after, version=version, topic=topic, limit=limit,
+            refresh_issues=refresh_issues, authorize=principal))
+
+    @mcp.tool(annotations=Write)
+    async def memory_record(repository: StrictStr, entry: memory.Entry) -> dict:
+        """Append a concise decision or handoff against the last observed project version.
+        Never include private data, credentials, commands or logs. Retry with the same request key.
+        """
+        actor = actor_for_request()
+        return await call(lambda: admit(lambda: memory.record(
+            jobs, actor, repository, entry, surface="mcp", authorize=principal)))
 
     @mcp.tool(annotations=ExternalRead)
     async def github_context(repository: StrictStr, numbers: IssueNumbers) -> dict:

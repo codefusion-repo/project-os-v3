@@ -318,6 +318,26 @@ def monitor_snapshot(state, actor, maintenance, *, page=0, focus=None, kind=None
             "states": {"terminal": STATES, "maintenance": sorted(MAINTENANCE_STATES)}}
 
 
+def project_memory(args, verifier, maintenance):
+    from . import memory
+
+    if args.operation == "read":
+        jobs = Jobs(verifier.state_dir, read_only=True)
+        return memory.context(jobs, verifier.subject, args.repository, after=args.after,
+                              version=args.version, topic=args.topic, limit=args.limit,
+                              refresh_issues=args.refresh_issues)
+    data = sys.stdin.buffer.read(8193)
+    if len(data) > 8192:
+        raise ValueError("MEMORY_INPUT_LIMIT")
+    entry = memory.Entry.model_validate_json(data)
+    with maintenance.locked():
+        pending = maintenance.current()
+        if pending and pending["state"] not in TERMINAL:
+            raise ValueError("MAINTENANCE_BUSY_OR_UNCONFIRMED")
+        jobs = Jobs(verifier.state_dir, create=False)
+        return memory.record(jobs, verifier.subject, args.repository, entry, surface="cli")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
@@ -372,6 +392,16 @@ def main():
     artifact = commands.add_parser("remove-artifact")
     artifact.add_argument("artifact_id")
     commands.add_parser("remove-orphan-artifacts")
+    memory = commands.add_parser("memory").add_subparsers(dest="operation", required=True)
+    read = memory.add_parser("read")
+    read.add_argument("repository")
+    page = read.add_mutually_exclusive_group()
+    page.add_argument("--after", type=int)
+    page.add_argument("--version", type=int)
+    page.add_argument("--topic")
+    read.add_argument("--limit", type=int, default=10)
+    read.add_argument("--refresh-issues", action="store_true")
+    memory.add_parser("write", help="Read a single JSON entry from stdin").add_argument("repository")
     detail = commands.add_parser("diagnostics")
     detail.add_argument("section")
     args = parser.parse_args()
@@ -508,6 +538,14 @@ def main():
                                             tui_after=args.after)
             except DispatchSlotBusy:
                 result = {"state": "BUSY", "id": request_id(key)}
+        elif action == "memory":
+            try:
+                result = project_memory(args, verifier, maintenance)
+            except ValueError as exc:
+                code = str(exc)
+                if not (code.isupper() and len(code) <= 80 and code.replace("_", "").isalnum()):
+                    code = "INVALID_MEMORY_REQUEST"
+                parser.exit(2, code + "\n")
         elif action == "jobs":
             state = root / "state"
             if args.snapshot:

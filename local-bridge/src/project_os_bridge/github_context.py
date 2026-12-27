@@ -158,10 +158,15 @@ def _issue(repository, number, item):
         "source": "github.com", "untrusted_content": True,
     }
 
-def read_context(repository, numbers, *, authorize=lambda: None,
-                 request=partial(gh_request, use_native_path=True)):
+def validate_repository(repository):
     if not REPOSITORY.fullmatch(repository) or repository.split("/")[1] in {".", ".."}:
         raise ValueError("INVALID_REPOSITORY")
+    return repository
+
+
+def read_context(repository, numbers, *, authorize=lambda: None,
+                 request=partial(gh_request, use_native_path=True)):
+    validate_repository(repository)
     if not 1 <= len(numbers) <= 5 or any(type(n) is not int or not 1 <= n <= 2**31 - 1 for n in numbers):
         raise ValueError("INVALID_ISSUE_NUMBERS")
 

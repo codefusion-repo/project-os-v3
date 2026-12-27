@@ -44,6 +44,8 @@ Guarda el trabajo de todas las cargas WSL antes de cerrar la VM por un cambio gl
 3. Interrumpe el worker de prueba. Consulta `get_job_evidence` y `reconcile_job`. Verifica que el Job conserve `INTERRUPTED` sin reejecución. Una parada local puede vaciar el cgroup. Sin resultado durable, cambio de boot o quiescencia registrada conserva la incertidumbre. Comprueba por separado los efectos externos.
 4. Comprueba GitHub Connector sin Bridge y `github_context` fuera del registro de proyectos. Para GitHub, Infisical y Vercel documenta permisos efectivos o denegación. Según el cambio prueba Codex o la ejecución directa, builds Flutter y Expo/React Native, APK instalable, [artefactos y entrega](README.md#artefactos-y-entrega). Ante fallos conserva la referencia y verifica recuperación sin reconstruir. Usa dobles para avisos y cuentas salvo pruebas reales autorizadas.
 
+5. En una instancia de prueba realiza el [traspaso de memoria](../docs/PRODUCT.md#memoria-compartida). Cierra la terminal y abre otra conversación. Comprueba que ambas superficies ven el mismo tema y versión. Reintenta una escritura idéntica y después una desactualizada con otra clave. Comprueba que el cursor avanza una sola vez, que otro repositorio sigue vacío y que la cola conserva sus Jobs. Usa datos sintéticos.
+
 ## Mantenimiento y recuperación
 
 ### Distribución y TUI
