@@ -868,7 +868,8 @@ class AuthTests(unittest.TestCase):
                          "register_artifact", "maintenance_update", "maintenance_rollback", "memory_record"}
             self.assertEqual(set(tools), mutations | {
                 "health", "operational_diagnostics", "list_jobs", "get_job_status", "get_job_evidence",
-                "get_artifact", "methodology_context", "maintenance_status", "github_context", "memory_context"})
+                "get_artifact", "methodology_context", "maintenance_status", "github_context", "memory_context",
+                "memory_suggest"})
             for name, item in tools.items():
                 self.assertEqual(item["annotations"]["readOnlyHint"], name not in mutations)
             self.assertEqual(set(tools["github_context"]["inputSchema"]["properties"]), {"repository", "numbers"})
@@ -982,6 +983,18 @@ class AuthTests(unittest.TestCase):
         self.assertIn("MEMORY_VERSION_CONFLICT", tool("memory_record", True, repository="owner/repo",
                                                    entry={**first, "request_key": "new"}))
         tool("memory_context", True, repository="owner/repo", after=True)
+        search = {"query": "verified", "depth": 1, "max_tokens": 2000}
+        hits = tool("memory_context", repository="owner/repo", search=search)
+        self.assertEqual(hits, cli("read", "--query", "verified", "--depth", "1", "--max-tokens", "2000"))
+        self.assertEqual([e["version"] for e in hits["entries"]], [2, 1])
+        self.assertEqual(hits["entries"][1]["via"]["origin"], "declared")
+        tool("memory_context", True, repository="owner/repo", search=search, after=0)
+        tool("memory_context", True, repository="owner/repo", search={**search, "depth": True})
+        excerpts = {"fragments": ["Decisión: preservar el original", "Unlabeled"]}
+        preview = tool("memory_suggest", repository="owner/repo", excerpts=excerpts)
+        self.assertEqual(preview, cli("suggest", entry=excerpts))
+        self.assertEqual(preview["candidates"][0]["kind"], "decision")
+        self.assertEqual(cli("read", "--after", "2")["entries"], [])
         hidden = "not-for-the-response"
         error = tool("memory_record", True, repository="owner/repo",
                      entry={**first, "summary": "password=" + hidden})

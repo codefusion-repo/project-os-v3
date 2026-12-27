@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 
+from . import memory_search
 from .core import ID, KEY, Jobs, now
 from .github_context import SENSITIVE, read_context, validate_repository
 
@@ -45,6 +46,7 @@ class Entry(BaseModel):
     summary: Annotated[StrictStr, Field(min_length=1, max_length=480)]
     next_step: Annotated[StrictStr, Field(min_length=1, max_length=240)] | None = None
     issue: Number | None = None
+    comment_id: Version | None = None
     pull_request: Number | None = None
     commit: Annotated[StrictStr, Field(pattern=r"^[0-9a-f]{40}$")] | None = None
     job_id: Reference | None = None
@@ -92,6 +94,8 @@ def _evidence(conn, actor, note, *, writing=False):
 def record(jobs, actor, repository, entry, *, surface, authorize=lambda: None):
     if SENSITIVE.search(repository):
         raise ValueError("INVALID_REPOSITORY")
+    if entry.comment_id and not entry.issue:
+        raise ValueError("MEMORY_ISSUE_REQUIRED")
     scope = (actor, validate_repository(repository).lower())
     payload = entry.model_dump(exclude={"request_key"}, exclude_none=True)
     encoded = json.dumps(payload, sort_keys=True)
@@ -122,7 +126,7 @@ def record(jobs, actor, repository, entry, *, surface, authorize=lambda: None):
     return {"version": current + 1, "reused": False}
 
 
-def _page(conn, scope, after, version, topic, limit):
+def _page(conn, scope, after, version, topic, limit, *, recent=False):
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_memory_v1'").fetchone():
         return 0, []
     current = _version(conn, scope)
@@ -133,7 +137,9 @@ def _page(conn, scope, after, version, topic, limit):
                       WHERE {_SCOPE} AND topic=entry.topic) AS head
               FROM project_memory_v1 AS entry WHERE {_SCOPE}"""
     args = (*scope, *scope)
-    if version is not None:
+    if recent:
+        sql += " ORDER BY version DESC"
+    elif version is not None:
         sql += " AND version=?"
         args += (version,)
     elif after is not None:
@@ -163,31 +169,151 @@ def _issues(repository, entries, authorize):
             "issues": issues, "skipped": numbers[5:]}
 
 
-def context(jobs, actor, repository, *, after=None, version=None, topic=None, limit=10,
-            refresh_issues=False, authorize=lambda: None):
-    repository = validate_repository(repository).lower()
-    if (sum(v is not None for v in (after, version, topic)) > 1 or not 1 <= limit <= 25
-            or (after is not None and not 0 <= after < 2**63)
-            or (version is not None and not 1 <= version < 2**63)
-            or (topic is not None and not re.fullmatch(TOPIC, topic))):
-        raise ValueError("INVALID_MEMORY_PAGE")
+class Search(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    query: Annotated[StrictStr, Field(min_length=1, max_length=320)]
+    depth: Annotated[int, Field(ge=0, le=3)] = 0
+    max_tokens: Annotated[int, Field(ge=128, le=65536)] = 4096
+
+    @field_validator("query")
+    @classmethod
+    def safe_query(cls, value):
+        if not value.isprintable() or not value.strip() or SENSITIVE.search(value):
+            raise ValueError("INVALID_MEMORY_QUERY")
+        return value
+
+
+def _note(row):
+    note = json.loads(row["payload"])
+    note.pop("expected_version")
+    return {**note, "version": row["version"], "current": row["version"] == row["head"],
+            "surface": row["surface"], "recorded_at": row["recorded_at"]}
+
+
+def _snapshot(jobs, scope, authorize):
     with jobs.transaction(write=False) as conn:
         authorize()
-        current, rows = _page(conn, (actor, repository), after, version, topic, limit)
+        limit = memory_search.MAX_VERSIONS
+        version, rows = _page(conn, scope, None, None, None, limit, recent=True)
+    return version, [_note(row) for row in rows[:limit]], len(rows) > limit
+
+
+def _search(jobs, scope, search, limit, authorize):
+    current, notes, partial = _snapshot(jobs, scope, authorize)
+    heads = [note for note in notes if note["current"]]
+    # Model I/O and ranking must not block the Jobs database.
+    model, hits = memory_search.rank(jobs.root / "memory-model", search.query, notes)
+    with jobs.transaction(write=False) as conn:
+        authorize()
+        if current and current != _version(conn, scope):
+            raise ValueError("MEMORY_VERSION_CONFLICT")
+
+        def lookup(version):
+            _, rows = _page(conn, scope, None, version, None, 1)
+            note = _note(rows[0])
+            if not note["current"]:
+                note["superseded_by"] = rows[0]["head"]
+            return note
+
+        candidates = memory_search.walk(hits, heads, search.depth, lookup)
+        entries, more, clipped = memory_search.select(
+            candidates, limit, search.max_tokens, lambda note: _evidence(conn, scope[0], note))
+    return {"version": current, "entries": entries, "has_more": more or partial,
+            "search": {"model": model, "versions_scanned": len(notes), "partial": partial,
+                       "budget_exhausted": clipped}}
+
+
+def _read(jobs, scope, after, version, topic, limit, authorize):
+    with jobs.transaction(write=False) as conn:
+        authorize()
+        current, rows = _page(conn, scope, after, version, topic, limit)
         if (after is not None and after > current) or (version is not None and not rows):
             raise ValueError("UNKNOWN_MEMORY_VERSION")
         entries = []
         for row in rows[:limit]:
-            note = json.loads(row["payload"])
-            note.pop("expected_version")
-            entries.append({**note, "version": row["version"], "current": row["version"] == row["head"],
-                            "surface": row["surface"], "recorded_at": row["recorded_at"],
-                            **_evidence(conn, actor, note)})
-    # No GitHub I/O under the queue transaction.
-    result = {"repository": repository, "version": current, "entries": entries,
-              "untrusted_content": True, "has_more": len(rows) > limit}
+            note = _note(row)
+            entries.append({**note, **_evidence(conn, scope[0], note)})
+    result = {"version": current, "entries": entries, "has_more": len(rows) > limit}
     if after is not None:
         result["next_after"] = entries[-1]["version"] if entries else after
-    if refresh_issues:
-        result["github"] = _issues(repository, entries, authorize)
     return result
+
+
+def context(jobs, actor, repository, *, after=None, version=None, topic=None, limit=10,
+            search=None, refresh_issues=False, authorize=lambda: None):
+    repository = validate_repository(repository).lower()
+    if (sum(v is not None for v in (after, version, topic, search)) > 1 or not 1 <= limit <= 25
+            or (after is not None and not 0 <= after < 2**63)
+            or (version is not None and not 1 <= version < 2**63)
+            or (topic is not None and not re.fullmatch(TOPIC, topic))):
+        raise ValueError("INVALID_MEMORY_PAGE")
+    scope = (actor, repository)
+    if search is not None:
+        result = _search(jobs, scope, search, limit, authorize)
+    else:
+        result = _read(jobs, scope, after, version, topic, limit, authorize)
+    if refresh_issues:
+        result["github"] = _issues(repository, result["entries"], authorize)
+    return {"repository": repository, "untrusted_content": True, **result}
+
+
+class Excerpts(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    fragments: Annotated[list[Annotated[StrictStr, Field(min_length=1, max_length=1200)]],
+                         Field(min_length=1, max_length=12)]
+
+
+_MARKERS = {
+    "decision": "decision", "decisión": "decision", "se decidió": "decision",
+    "restricción": "decision", "requisito": "decision", "descartado": "decision",
+    "validación": "validation", "validation": "validation", "bloqueo": "blocker",
+    "blocker": "blocker", "resuelto": "resolved", "resolved": "resolved",
+    "siguiente paso": "handoff", "next step": "handoff", "avance": "progress",
+}
+
+
+_STATEMENTS = {
+    "se decidió ": "decision", "acordamos ": "decision", "descartamos ": "decision",
+    "se verificó ": "validation", "se confirmó ": "validation", "se resolvió ": "resolved",
+    "queda pendiente ": "handoff", "el siguiente paso es ": "handoff",
+}
+
+
+def _classify(summary):
+    marker, _, detail = summary.partition(":")
+    if detail.strip() and marker.strip() in _MARKERS:
+        return _MARKERS[marker.strip()]
+    for prefix, kind in _STATEMENTS.items():
+        if summary.startswith(prefix) and summary[len(prefix):].strip():
+            return kind
+    return None
+
+
+def _candidates(fragment):
+    if SENSITIVE.search(fragment) or _PRIVATE.search(fragment):
+        return
+    for line in fragment.splitlines():
+        # Keep qualifiers like "descartado" and negations intact.
+        summary = line.strip().removeprefix("- ").strip()
+        if len(summary) > 480 or not summary.isprintable() or "?" in summary:
+            continue
+        kind = _classify(summary.casefold())
+        if kind:
+            yield kind, summary
+
+
+def suggest(jobs, actor, repository, excerpts, *, authorize=lambda: None):
+    """Only selected snippets. Never persist a candidate or turn prose into an instruction."""
+    repository = validate_repository(repository).lower()
+    version, notes, partial = _snapshot(jobs, (actor, repository), authorize)
+    seen = {note["summary"].casefold() for note in notes}
+    candidates = []
+    for index, fragment in enumerate(excerpts.fragments):
+        for kind, summary in _candidates(fragment):
+            if summary.casefold() not in seen:
+                seen.add(summary.casefold())
+                candidates.append({"fragment": index, "kind": kind, "summary": summary})
+    return {"repository": repository, "version": version, "untrusted_content": True,
+            "partial": partial or len(candidates) > 12, "candidates": candidates[:12]}

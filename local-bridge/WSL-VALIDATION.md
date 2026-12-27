@@ -46,6 +46,23 @@ Guarda el trabajo de todas las cargas WSL antes de cerrar la VM por un cambio gl
 
 5. En una instancia de prueba realiza el [traspaso de memoria](../docs/PRODUCT.md#memoria-compartida). Cierra la terminal y abre otra conversación. Comprueba que ambas superficies ven el mismo tema y versión. Reintenta una escritura idéntica y después una desactualizada con otra clave. Comprueba que el cursor avanza una sola vez, que otro repositorio sigue vacío y que la cola conserva sus Jobs. Usa datos sintéticos.
 
+### Evaluación de recuperación
+
+En una instancia de prueba, consulta desde MCP un tema escrito por la CLI y viceversa. Comprueba una corrección del mismo tema, un vínculo a la versión anterior y una sugerencia sin cambios en el cursor. Con el modelo ausente o alterado se conserva la consulta por palabras. Con los [dos archivos verificados](README.md#modelo-local-opcional), comprueba el identificador de modelo y la recuperación por significado.
+
+Para reproducir el [experimento de memoria](scripts/benchmark_memory.py), usa un entorno de desarrollo Python 3.12 con el wheel candidato y `tiktoken==0.12.0`. El tokenizador se usa solo para medir. La primera carga de `o200k_base` puede descargar su vocabulario público. Define `MODEL` con el directorio privado de los dos archivos. El experimento prepara una SQLite temporal y una copia temporal del modelo. No necesita acceso a la base del operador.
+
+```sh
+python -I -B local-bridge/scripts/benchmark_memory.py "$MODEL" --history
+python -I -B local-bridge/scripts/benchmark_memory.py "$MODEL" --holdout
+```
+
+La primera orden verifica por `gh` el título, cuerpo y doce comentarios del [issue de evaluación](https://github.com/codefusion-repo/project-os-v3/issues/17). Si cambia la fuente, omite `--history` para repetir solo las consultas sobre las anotaciones congeladas. Revisa las etiquetas antes de medir otra revisión. La segunda usa ocho paráfrasis separadas de las veinte preguntas iniciales.
+
+Las 22 notas son resúmenes manuales con referencias. Las preguntas y las versiones esperadas quedan fuera de la memoria. Se compara la vista reciente con límites 10 y 3, la búsqueda léxica y la híbrida con profundidades 0, 1 y 2. Cada búsqueda admite hasta tres notas. Se mide el primer acierto, la presencia de la referencia principal entre las tres primeras, las decisiones y validaciones recuperadas, los casos con ambas referencias y las abstenciones en dos controles. Una validación encontrada es una oportunidad de comprobar evidencia existente. No mide repeticiones evitadas en el trabajo real.
+
+Los tokens se cuentan sobre el JSON compacto completo de cada respuesta, sin herramientas, transporte ni generación. El historial cuenta título, cuerpo, identificadores y textos de comentarios una sola vez. La latencia mide la llamada local de lectura tras sembrar las notas. Se separa la primera consulta de cada modalidad y se calcula mediana y p95 de tres pasadas por pregunta. Solo la primera consulta híbrida del proceso incluye la carga inicial del modelo.
+
 ## Mantenimiento y recuperación
 
 ### Distribución y TUI

@@ -309,6 +309,18 @@ JSON
 
 En Browser Chat pide `memory_context(repository="equipo/demo", after=0)`. Comprueba el origen `cli` y contrasta el PR en GitHub. Si cambia la decisión, usa `memory_record` con una clave nueva, la versión observada y `related` para indicar antecedentes. Recupera el cambio en otra terminal con `luchtar memory read equipo/demo --after 1`. Consulta una referencia histórica con `--version 1`.
 
+Para recuperar una decisión sin conocer el tema, empieza con tres resultados. Pide un grado adicional si necesitas la evidencia de la mejor coincidencia.
+
+```sh
+luchtar memory read equipo/demo --query "verificar la entrega" --limit 3
+luchtar memory read equipo/demo --query "verificar la entrega" --depth 1 --max-tokens 2048
+luchtar memory suggest equipo/demo <<'JSON'
+{"fragments":["Se verificó la variante de prueba.","Siguiente paso: revisar el artefacto de producción."]}
+JSON
+```
+
+En Browser Chat usa `memory_context(repository="equipo/demo", search={"query":"verificar la entrega"}, limit=3)`. Para proponer notas puedes pasar los mismos fragmentos en `excerpts` a `memory_suggest`. Revisa los candidatos y registra solo lo confirmado. La [configuración del modelo local](../local-bridge/README.md#modelo-local-opcional) es opcional.
+
 Los filtros de lectura y sus límites se describen en el [contrato de memoria](../local-bridge/README.md#memoria-de-proyecto). Una instalación anterior puede carecer de estos comandos. Usa sus fuentes originales hasta que se actualicen la distribución, el runtime y el catálogo MCP.
 
 ## Selector opcional de Project OS
