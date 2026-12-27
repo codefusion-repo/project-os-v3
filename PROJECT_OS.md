@@ -32,7 +32,11 @@ Elige la solución más directa que cumpla el objetivo y las garantías de segur
 
 Justifica la complejidad con un requisito explícito, un riesgo material o un límite observado. En scripts y prototipos prioriza legibilidad y ejecución directa. En sistemas evolutivos presta especial atención a los límites entre negocio e infraestructura en pagos, notificaciones, almacenamiento y repositorios. Evita capas, patrones o extracciones que solo anticipen variantes hipotéticas o fragmenten una operación cohesiva sin beneficio concreto.
 
-Reutiliza recursos instalados, caches y evidencia vigente. Trabaja mediante ramas Git en el checkout existente, sin copias, clones ni worktrees adicionales. Fetch y push ordinarios forman parte del trabajo con ramas. Conserva cambios ajenos, snapshots, artefactos y rollback disponibles. Evita descargas, dependencias e infraestructura innecesarias. Si falta un recurso indispensable informa la necesidad concreta antes de incorporarlo.
+**Un checkout por repositorio y una rama por tarea.** Localiza el checkout por su origen Git antes de crear un directorio. Si otro Job lo usa, espera a que termine. Trabaja mediante ramas Git en el checkout existente, sin copias, clones ni worktrees adicionales. Desarrolla, compila, prueba y corrige en la misma rama, incluidos prototipos y laboratorios. Para integrar, sigue el ciclo de commit, push, PR, revisión e integración según el alcance autorizado. Cambia de rama para la siguiente tarea con el trabajo preservado y el checkout libre.
+
+Conserva el código reutilizable en la rama. Usa los destinos privados del Job o del proyecto para artefactos y evidencia. Retira los temporales propios al terminar sin dejar carpetas sueltas junto a los proyectos.
+
+Reutiliza recursos instalados, caches y evidencia vigente. Fetch y push ordinarios forman parte del trabajo con ramas. Conserva cambios ajenos, snapshots, artefactos y rollback disponibles. Evita descargas, dependencias e infraestructura innecesarias. Si falta un recurso indispensable informa la necesidad concreta antes de incorporarlo.
 
 ### Clean Code
 
@@ -135,7 +139,7 @@ Configura las herramientas nativas una vez por instalación. Reutiliza las sesio
 
 La solicitud y el consentimiento habitual de la superficie delimitan los efectos. Respeta los permisos del sistema y del proveedor. Para leer basta autenticación vigente y permiso efectivo. Antes de escrituras sujetas a consentimiento describe efectos, destino y riesgos materiales. Agrupa acciones coherentes. Distingue la identificación idempotente de la solicitud de la comprobación de integridad.
 
-Guarda configuración, prompts, artefactos y evidencia sensibles en destinos privados. Comprueba exclusiones y archivos rastreados antes de escribir en un checkout. Conserva configuraciones existentes e instrucciones técnicas. Una entrega privada puede realizarse sin repositorio si el objetivo es un prototipo local. Comprueba bytes y digest del archivo conservado y el resultado efectivo del canal solicitado.
+Guarda configuración, prompts, artefactos y evidencia sensibles en destinos privados. Comprueba exclusiones y archivos rastreados antes de escribir en un checkout. Conserva configuraciones existentes e instrucciones técnicas. Un prototipo local independiente sin repositorio puede entregarse en privado. Comprueba bytes y digest del archivo conservado y el resultado efectivo del canal solicitado.
 
 Un workspace puede agrupar repositorios equivalentes, sin principal. Determina cuáles necesita la tarea respetando alcance explícito; cada repo conserva su AGENTS.md, permisos, rama, cambios, PR, checks e historial independientes. Verifica cada uno. Estar en una lista no concede acceso o escritura. Publica relaciones técnicas solo si son verificadas, necesarias y divulgables; nunca rutas locales ni asociaciones privadas sin autorización.
 
