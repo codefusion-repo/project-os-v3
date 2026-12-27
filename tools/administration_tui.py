@@ -429,7 +429,7 @@ class Administration:
         details = {"Git y GitHub": "Identidad Git y sesión GitHub CLI",
                    "Codex": "Agente CLI opcional",
                    "Local Bridge": "Servicio local, HTTPS y acceso Browser",
-                   "Infisical": "Sesión de usuario o Machine Identity",
+                   "Infisical": "Cuentas de navegador y Universal Auth",
                    "Resend": "Envío mediante la cuenta autorizada",
                    "Google Drive": "Entrega privada de archivos",
                    "Supabase": "Cuentas de Supabase CLI",
@@ -919,40 +919,40 @@ class Administration:
         return actions
 
     def infisical_options(self, info):
-        options = [("account:user", "Usuario · Navegador / SSO o CLI")]
+        profiles = self.providers.infisical_profiles()
+        if profiles is None:
+            info.append("Perfiles de navegador sin confirmar. Revisa la versión de Infisical CLI.")
+        options = [("browser:" + alias, alias + " · Navegador") for alias in profiles or []]
+        warnings = []
         try:
-            accounts = self.providers.infisical_accounts()
+            accounts = self.providers.infisical_accounts(warnings=warnings)
+            options.extend(("account:" + alias, alias + " · Universal Auth") for alias in accounts)
         except (OSError, ValueError):
-            info.append("Revisa la seguridad de los archivos locales de Universal Auth.")
-            return options
-        options.extend(("account:" + alias, alias + " · Universal Auth") for alias in accounts)
+            warnings.append("Revisa la seguridad de los archivos locales de Universal Auth.")
+        info.extend(warnings)
         return options + [("add", "Agregar cuenta")]
 
-    def infisical_action(self, choice, provider, cwd):
-        name = "Infisical"
+    def infisical_action(self, choice, provider):
+        # Ignore project-local CLI settings when administering accounts.
+        browser = choice.startswith("browser:")
         if choice == "add":
-            alias = self.ui.entry("Nombre local de Machine Identity (vacío cancela)",
-                                  default="default" if not self.providers.infisical_accounts() else "")
-            if alias:
-                self.providers.configure_infisical_machine(self.ui, alias, adding=True)
-            return
-        account = choice.removeprefix("account:")
-        actions = self.connection_actions()
-        if account != "user":
-            actions.insert(1, ("target", "Verificar acceso al destino"))
-        title = "Usuario" if account == "user" else account
-        action = self.ui.menu(name + " · " + title, actions + [("back", "Volver")])
-        if action == "verify":
-            self.providers.native_verify(name, provider, self.ui, root=cwd, account=account)
-        elif action == "target":
+            action, account = "add", None
+        else:
+            account = choice if browser else choice.removeprefix("account:")
+            actions = self.connection_actions()
+            if not browser:
+                actions.insert(1, ("target", "Verificar acceso al destino"))
+            title = choice.split(":", 1)[1]
+            action = self.ui.menu("Infisical · " + title, actions + [("back", "Volver")])
+        if action in ("add", "repair"):
+            self.providers.configure_infisical(self.ui, lambda args: self.providers.probe(args, cwd="/"),
+                                               lambda args: self.providers.execute(args, cwd="/"), account=account)
+        elif action == "verify":
+            self.providers.native_verify("Infisical", provider, self.ui, root="/", account=account)
+        elif action == "target" and not browser:
             self.infisical_target(account)
-        elif action == "repair":
-            if account == "user":
-                self.providers.native_setup(name, provider, self.ui, root=cwd, edit=True, account=account)
-            else:
-                self.providers.configure_infisical_machine(self.ui, account)
         elif action == "disconnect":
-            self.providers.native_disconnect(name, provider, self.ui, root=cwd, account=account)
+            self.providers.native_disconnect("Infisical", provider, self.ui, root="/", account=account)
 
     def infisical_target(self, account):
         project = self.ui.entry("ID del proyecto")
@@ -1152,7 +1152,7 @@ class Administration:
                         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                             self.ui.show(name, ["OAuth sin confirmar. Revisa la sesión y los archivos privados de la CLI."])
                     elif infisical and installed == "Instalado":
-                        self.infisical_action(choice, provider, cwd)
+                        self.infisical_action(choice, provider)
                     elif (netlify or infisical) and choice == "configure":
                         self.providers.prepare_native_tool(name, provider, self.ui, run=self.providers.probe,
                                                            launch=self.providers.execute, which=shutil.which)

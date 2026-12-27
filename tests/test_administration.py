@@ -120,15 +120,14 @@ class Providers(unittest.TestCase):
         for name in ("GitHub CLI", "Codex", "Infisical"):
             provider = setup.NATIVE[name]
             ui = RecordingUI()
-            if name == "Infisical":
-                ui.menu = Mock(return_value="browser")
+            account = "browser:personal" if name == "Infisical" else None
             with (self.subTest(name=name), patch.object(setup, "prepare_native_gh", return_value=True),
                   patch.object(setup, "prepare_codex", return_value=True),
                   patch.object(setup, "github_https_ready", return_value=True)):
-                setup.native_setup(name, provider, ui, root=ROOT, which=lambda _: "/usr/bin/tool",
-                    run=lambda args: (0, json.dumps({"sessions": [{"principalType": "user",
+                setup.native_setup(name, provider, ui, root=ROOT, which=lambda _: "/usr/bin/tool", account=account,
+                    run=lambda args: (0, json.dumps({"sessions": [{"principalType": "user", "profile": "personal",
                         "status": "authenticated", "verification": {"state": "verified"}}]})
-                        if args[-1] == "--json" else "sensitive vendor output"),
+                        if "--json" in args else "sensitive vendor output"),
                     launch=lambda _: self.fail("A working session must not be replaced."))
                 self.assertIn("Autenticación verificada", str(ui.shown))
                 self.assertNotIn("sensitive vendor output", str(ui.shown))
@@ -354,17 +353,15 @@ class Providers(unittest.TestCase):
                     subprocess.CompletedProcess([], 0, "", ""), subprocess.TimeoutExpired([], 10)]):
                 self.assertFalse(setup.native_disconnect("Codex", setup.NATIVE["Codex"], RecordingUI(),
                                                         root=ROOT, launch=lambda args: 0))
-            self.assertTrue(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], RecordingUI(),
-                root=ROOT, run=lambda args: (0, '{"sessions":[]}'), launch=lambda args: 0))
-            for principal in (42, "unknown"):
-                reply = json.dumps({"sessions": [{"principalType": principal}]})
-                self.assertFalse(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], RecordingUI(),
-                    root=ROOT, run=lambda args: (0, reply), launch=lambda args: 0))
+            # Infisical requires an explicitly selected account and never launches a global logout.
+            launch = Mock(return_value=0)
+            self.assertFalse(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], RecordingUI(),
+                                                    root=ROOT, launch=launch))
+            launch.assert_not_called()
 
     def test_provider_removals_do_not_confirm_failed_directory_sync(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
             ui = RecordingUI()
-            ui.menu = Mock(return_value="machine")
             for name, path in (("Cloudflare", setup.cloudflare_token_path()),
                                ("Infisical", setup.infisical_machine_path()),
                                ("Netlify", setup.netlify_reference_path())):
@@ -374,7 +371,8 @@ class Providers(unittest.TestCase):
                     if name == "Netlify":
                         self.assertFalse(setup.disconnect_netlify_reference(ui))
                     else:
-                        self.assertFalse(setup.native_disconnect(name, setup.NATIVE[name], ui, root=ROOT))
+                        self.assertFalse(setup.native_disconnect(name, setup.NATIVE[name], ui, root=ROOT,
+                                                                 account="default" if name == "Infisical" else None))
                     sync.assert_called_once()
                     self.assertFalse(path.exists())
             with patch.object(os, "fsync", wraps=os.fsync) as sync:
@@ -385,7 +383,7 @@ class Providers(unittest.TestCase):
                 sync.assert_called_once()
             with patch.object(os, "fsync", wraps=os.fsync) as sync:
                 self.assertTrue(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], ui,
-                    root=ROOT, run=Mock(side_effect=AssertionError("unexpected user logout"))))
+                    root=ROOT, account="default", run=Mock(side_effect=AssertionError("unexpected user logout"))))
                 sync.assert_called_once()
 
     def test_private_provider_publish_propagates_directory_sync_failure(self):
@@ -396,7 +394,7 @@ class Providers(unittest.TestCase):
             self.assertEqual(path.read_text(), "fixture")
 
     def test_native_disconnect_requires_consent_and_supported_command(self):
-        for name in ("GitHub CLI", "Codex", "Netlify", "Infisical"):
+        for name in ("GitHub CLI", "Codex", "Netlify"):
             provider = setup.NATIVE[name]
             launch = Mock(return_value=0)
             with (self.subTest(name=name), tempfile.TemporaryDirectory() as directory,
@@ -1694,13 +1692,13 @@ class CleanInstallRegressions(unittest.TestCase):
             values = dict(zip(setup.INFISICAL_MACHINE_KEYS, ("https://eu.infisical.com",
                           "fixture-id", "fixture-secret")))
             ui = RecordingUI()
-            ui.menu = Mock(side_effect=["machine", "https://eu.infisical.com"])
+            ui.menu = Mock(return_value="https://eu.infisical.com")
             ui.entry = Mock(side_effect=["fixture-id", "fixture-secret"])
             before = dict(os.environ)
             with (patch.object(setup.subprocess, "run") as run,
                   patch.object(setup, "infisical_json", return_value={"accessToken": "fixture-access"}) as https,
                   patch.dict(os.environ, {"PATH": folder})):
-                self.assertEqual(setup.configure_infisical(ui, ROOT, run), "machine")
+                self.assertEqual(setup.configure_infisical_machine(ui, "default"), "machine")
                 self.assertIn("Luchtar confirmará Universal Auth", str(ui.confirmations))
                 self.assertIn("Luchtar guardará únicamente los inputs nativos", str(ui.confirmations))
                 self.assertNotIn("Project OS", str(ui.confirmations))
@@ -1711,28 +1709,22 @@ class CleanInstallRegressions(unittest.TestCase):
             self.assertEqual(setup.read_infisical_machine(), values)
             self.assertEqual(setup.infisical_machine_path().stat().st_mode & 0o777, 0o600)
             self.assertNotIn("fixture-secret", str(ui.shown))
-            ui.menu = Mock(side_effect=["machine", "https://app.infisical.com"])
+            ui.menu = Mock(return_value="https://app.infisical.com")
             ui.entry = Mock(side_effect=["other", "other-secret"])
             with patch.object(setup, "infisical_json", return_value={}):
-                self.assertIsNone(setup.configure_infisical(ui, ROOT, Mock()))
+                self.assertIsNone(setup.configure_infisical_machine(ui, "default"))
             self.assertEqual(setup.read_infisical_machine(), values)
-            ui.menu = Mock(return_value="machine")
-            self.assertTrue(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT))
+            self.assertTrue(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], ui,
+                                                    root=ROOT, account="default"))
             self.assertIn("guardados por Luchtar", str(ui.confirmations))
             self.assertNotIn("Project OS", str(ui.confirmations))
             self.assertIsNone(setup.read_infisical_machine())
 
-    def test_infisical_browser_login_is_not_forced_interactive(self):
-        ui = RecordingUI()
-        ui.menu = Mock(return_value="browser")
-        launch = Mock(return_value=0)
-        self.assertEqual(setup.configure_infisical(ui, ROOT, launch), "user")
-        launch.assert_called_once_with(["infisical", "login"])
-        ui.menu.return_value = "interactive"
-        self.assertEqual(setup.configure_infisical(ui, ROOT, launch), "user")
-        launch.assert_called_with(["infisical", "login", "-i"])
-        self.assertFalse(setup.infisical_user_verified(lambda _: (0, json.dumps({"sessions": [
-            {"principalType": "user", "status": "authenticated", "verification": {"state": "unknown"}}]}))))
+    def test_infisical_rejects_unverified_browser_and_unsafe_domains(self):
+        for principal in (42, "unknown", "user"):
+            reply = {"principalType": principal, "status": "authenticated", "verification": {"state": "unknown"}}
+            self.assertEqual(setup.infisical_user_status(lambda _: (0, json.dumps({"sessions": [reply]}))),
+                             "unconfirmed")
         for bad in ("http://example.com", "https://user:password@example.com", "https://example.com/api"):
             self.assertIsNone(setup.infisical_domain(bad))
 
@@ -1839,9 +1831,9 @@ class CleanInstallRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
             ui = RecordingUI()
             ui.menu = Mock(side_effect=["machine", "https://eu.infisical.com"])
-            ui.entry = Mock(side_effect=["fixture-id", "fixture-secret"])
+            ui.entry = Mock(side_effect=["default", "fixture-id", "fixture-secret"])
             with patch.object(setup, "infisical_access", return_value=("https://eu.infisical.com", "fixture-access")), \
-                    patch.object(setup, "infisical_user_verified", return_value=True):
+                    patch.object(setup, "infisical_profiles", return_value=["personal"]):
                 self.assertTrue(setup.native_setup("Infisical", setup.NATIVE["Infisical"],
                     ui, root=ROOT, run=lambda _: (0, ""), which=lambda _: "/usr/bin/infisical",
                     launch=lambda _: self.fail("User session must not be replaced")))
@@ -1854,20 +1846,18 @@ class CleanInstallRegressions(unittest.TestCase):
             path.touch(mode=0o600)
             path.write_text("malformed\n")
             ui = RecordingUI()
-            ui.menu = Mock(side_effect=["machine", "user"])
             with patch.object(setup, "infisical_user_status", return_value="verified") as user:
-                self.assertFalse(setup.native_verify("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT))
+                self.assertFalse(setup.native_verify("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT, account="default"))
                 user.assert_not_called()
-                self.assertTrue(setup.native_verify("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT))
+                self.assertTrue(setup.native_verify("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT, account="browser:personal"))
             self.assertIn("Autenticación sin confirmar", str(ui.shown))
-            ui.menu = Mock(side_effect=["machine", "https://eu.infisical.com"])
+            ui.menu = Mock(return_value="https://eu.infisical.com")
             ui.entry = Mock(side_effect=["fixture-id", "fixture-secret"])
             with patch.object(setup, "infisical_access", return_value=("https://eu.infisical.com", "fixture-access")):
-                self.assertEqual(setup.configure_infisical(ui, ROOT, Mock(), reuse=True), "machine")
+                self.assertEqual(setup.configure_infisical_machine(ui, "default", reuse=True), "machine")
             self.assertEqual(setup.read_infisical_machine()["INFISICAL_DOMAIN"], "https://eu.infisical.com")
             path.chmod(0o644)
-            ui.menu = Mock(return_value="machine")
-            self.assertFalse(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT))
+            self.assertFalse(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT, account="default"))
             self.assertTrue(path.exists())
 
     def test_diagnostics_display_native_states_without_json_dump(self):
@@ -2496,11 +2486,12 @@ class ProviderGuidanceAndCleanup(unittest.TestCase):
         admin = tui.Administration(selector, setup, ui=ui)
         with patch.object(setup, "native_detect", return_value="Instalado"), \
                 patch.object(setup, "infisical_accounts", return_value=[]), \
+                patch.object(setup, "infisical_profiles", return_value=[]), \
                 patch.object(setup, "native_setup") as configure:
             admin.native("Infisical")
         configure.assert_not_called()
         self.assertEqual([key for key, _ in ui.menu.call_args.args[1]],
-                         ["account:user", "add", "versions", "back"])
+                         ["add", "versions", "back"])
         self.assertTrue(set(setup.PROVIDER_GUIDANCE["Infisical"]).issubset(ui.menu.call_args.kwargs["descriptions"]))
 
     def test_clear_only_visible_terminal_and_never_redirected_output(self):
@@ -2815,7 +2806,7 @@ class IntegrationDiscovery(unittest.TestCase):
         output.unlink()
         with (patch.object(setup, "credential_cli", return_value=(str(exe), "/usr/bin:/bin")),
               patch.object(setup, "infisical_json", side_effect=ValueError("private-error-sentinel")),
-              patch.object(setup, "infisical_user_verified", return_value=True) as user,
+              patch.object(setup, "infisical_user_status", return_value="verified") as user,
               contextlib.redirect_stderr(io.StringIO()) as stderr):
             self.assertEqual(setup.infisical_command(args), 1)
             self.assertEqual(setup.infisical_command([*args[:2], "--domain", "https://wrong.invalid", *args[2:]]), 2)
