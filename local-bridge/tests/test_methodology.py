@@ -23,12 +23,6 @@ class MethodologyTests(unittest.TestCase):
         self.init(self.kit, CANONICAL)
         self.init(self.project, "example/demo")
         documents = {"AGENTS.md": "kit agents\n", "PROJECT_OS.md": "base methodology\n",
-                     "workflows/continue.md": "continuation\n",
-                     "workflows/implement.md": "implementation\n",
-                     "skills/repo-context/SKILL.md": "context\n",
-                     "skills/github-traceability/SKILL.md": "traceability\n",
-                     "skills/testing/SKILL.md": "tests\n",
-                     "templates/comment.md": "comment\n",
                      "adapters/browser-chat.md": "browser\n",
                      "docs/PRODUCT.md": "product\n", "local-bridge/MVP.md": "contract\n"}
         for path, content in documents.items():
@@ -90,40 +84,42 @@ class MethodologyTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 installed_receipt()
 
-    def test_central_selection_ignores_dirty_and_deduplicates(self):
+    def test_only_canonical_document_even_when_local_files_change(self):
         (self.kit / "PROJECT_OS.md").write_text("uncommitted content\n")
-        result = build_context(self.kit, self.installed,
-                               "implement", ["testing", "repo-context", "testing"], ["comment", "comment"])
+        result = build_context(self.kit, self.installed)
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["provenance"], "local_reviewed_installation_git_objects")
         self.assertEqual(result["methodology_revision"], self.installed)
-        docs = {doc["path"]: doc for doc in result["documents"]}
-        self.assertEqual(len(docs), len(result["documents"]))
-        self.assertEqual(docs["PROJECT_OS.md"]["content"], "new methodology\n")
-        self.assertEqual(docs["PROJECT_OS.md"]["blob_sha"],
-                         self.git(self.kit, "rev-parse", self.installed + ":PROJECT_OS.md"))
-        self.assertIn("skills/github-traceability/SKILL.md", docs)
-        self.assertIn("skills/testing/SKILL.md", docs)
-        self.assertIn("templates/comment.md", docs)
-        self.assertIn("adapters/browser-chat.md", docs)
-        self.assertNotIn("AGENTS.md", docs)
-        self.assertNotIn("docs/PRODUCT.md", docs)
-        self.assertNotIn("local-bridge/MVP.md", docs)
-        self.assertTrue(all(doc["repository"] == CANONICAL and doc["revision"] == self.installed
-                            for doc in docs.values()))
+        self.assertEqual(result["installed_revision"], self.installed)
+        self.assertEqual(result["documents"], [{
+            "path": "PROJECT_OS.md", "content": "new methodology\n",
+            "blob_sha": self.git(self.kit, "rev-parse", self.installed + ":PROJECT_OS.md"),
+            "repository": CANONICAL, "revision": self.installed,
+        }])
 
-    def test_only_installed_revision_and_safe_selection(self):
-        result = build_context(self.kit, self.installed, "implement", [], [], expected_revision=self.installed)
+    def test_missing_empty_or_linked_methodology_cannot_report_complete(self):
+        path = self.kit / "PROJECT_OS.md"
+        path.unlink()
+        missing = self.commit(self.kit)
+        path.write_text("  \n")
+        blank = self.commit(self.kit)
+        path.unlink()
+        path.symlink_to("AGENTS.md")
+        linked = self.commit(self.kit)
+        for revision in (missing, blank, linked):
+            with self.subTest(revision=revision), self.assertRaises(ValueError):
+                build_context(self.kit, revision)
+
+    def test_only_installed_revision(self):
+        result = build_context(self.kit, self.installed, expected_revision=self.installed)
         self.assertEqual(result["methodology_revision"], self.installed)
         (self.kit / "PROJECT_OS.md").write_text("new candidate\n")
         newer = self.commit(self.kit)
         for revision in (self.base, newer, "0" * 40, "HEAD"):
             with self.assertRaises(ValueError):
-                build_context(self.kit, self.installed, "implement", [], [], expected_revision=revision)
-        for workflow, skills in [("../AGENTS", []), ("implement", ["../secret"]), ("missing", [])]:
-            with self.assertRaises(ValueError):
-                build_context(self.kit, self.installed, workflow, skills, [])
-        # A project locator is no longer part of the methodology contract.
+                build_context(self.kit, self.installed, expected_revision=revision)
         with self.assertRaises(TypeError):
-            build_context(self.kit, self.installed, "implement", [], [], project=self.project)
+            build_context(self.kit, self.installed, project=self.project)
 
     def test_selector_uses_restored_receipt_after_checkout_moves(self):
         tools = self.kit / "tools"
@@ -134,9 +130,7 @@ class MethodologyTests(unittest.TestCase):
         relative = Path("local-bridge/src/project_os_bridge/distribution.py")
         (self.kit / relative).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source.parent / relative, self.kit / relative)
-        (self.kit / "workflows/implement.md").write_text("changed workflow\n")
-        (self.kit / "skills/testing/SKILL.md").write_text("changed skill\n")
-        (self.kit / "templates/comment.md").write_text("changed template\n")
+        (self.kit / "PROJECT_OS.md").write_text("changed methodology\n")
         newer = self.commit(self.kit)
         self.git(self.kit, "update-ref", "refs/project-os/integrated-main-v1", newer)
         self.git(self.kit, "update-ref", "refs/project-os/installed-v1", newer)
@@ -148,7 +142,7 @@ class MethodologyTests(unittest.TestCase):
         marker.write_text("project-os-v3 isolated environment\n")
         marker.chmod(0o600)
         script = tools / "select.py"
-        common = ["--repo", CANONICAL, "--workflow", "implement", "--skill", "testing"]
+        common = ["--repo", CANONICAL, "--workflow", "implement"]
 
         def invoke(*args):
             # Disable the optional network check in adoption previews.
@@ -177,14 +171,13 @@ class MethodologyTests(unittest.TestCase):
             with self.subTest(receipt=revision):
                 receipt.write_text(json.dumps({"sha": revision, "wheel_sha256": "a" * 64}))
                 with patch.object(sys, "prefix", str(installed)):
-                    bridge = methodology.installed_context("implement", ["testing"], ["comment"])
+                    bridge = methodology.installed_context()
                 result = invoke(*common)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("Versión de Project OS:** " + bridge["methodology_revision"], result.stdout)
-                listed = invoke("--list")
-                self.assertEqual(listed.returncode, 0, listed.stderr)
-                self.assertEqual("implement — changed workflow" in listed.stdout, revision == newer)
-                self.assertEqual("testing — changed skill" in listed.stdout, revision == newer)
+                terminal = invoke("--methodology")
+                self.assertEqual(terminal.returncode, 0, terminal.stderr)
+                self.assertEqual(terminal.stdout, f"PROJECT_OS.md @ {revision}\n" + bridge["documents"][0]["content"])
                 adopt = invoke("--adopt", "--repo", "example/demo", "--target-version", revision)
                 self.assertEqual(adopt.returncode, 0, adopt.stderr)
                 self.assertNotEqual(invoke("--adopt", "--target-version", "0" * 40).returncode, 0)

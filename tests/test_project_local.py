@@ -115,7 +115,7 @@ class Privacy(unittest.TestCase):
             root = repo(base / 'repo')
             (root / '.gitignore').write_text('!.project-os/\n!.project-os/**\n')
             external = base / 'external'
-            entries = ['continue', 'org/a', '', '', '', '', '', 'g', str(external), 's']
+            entries = ['continue', 'org/a', '', '', '', '', 'g', str(external), 's']
             result = execute('--project', root, input_text='\n'.join(entries) + '\n')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('Vista previa', result.stdout)
@@ -214,7 +214,7 @@ class Projects(unittest.TestCase):
             result = execute('--workflow', 'continue', cwd=sub)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('anidadas en conflicto', result.stderr)
-            choices = ['1', 'continue', '', '', '', '', '', 'g', 's']
+            choices = ['1', 'continue', '', '', '', '', 'g', 's']
             interactive = execute(cwd=sub, input_text='\n'.join(choices) + '\n')
             self.assertEqual(interactive.returncode, 0, interactive.stderr)
             self.assertIn('Hay proyectos anidados con preferencias distintas', interactive.stdout)
@@ -240,7 +240,8 @@ class Projects(unittest.TestCase):
             text = next((root / '.project-os/prompts').glob('*.md')).read_text()
             self.assertNotIn(str(Path(temp) / 'back'), text)
             self.assertIn('org/back', text)
-            self.assertIn('no expongas secretos', text.lower())
+            self.assertNotIn(str(root), text)
+            self.assertNotIn(str(Path(temp) / 'back'), generated.stdout)
 
     def test_remote_without_checkout_only_previews(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -300,8 +301,7 @@ class Versions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp)
             kit = repo(home / '.local/share/luchtar')
-            for name in ('tools', 'workflows', 'skills', 'templates'):
-                shutil.copytree(ROOT / name, kit / name, ignore=shutil.ignore_patterns('__pycache__'))
+            shutil.copytree(ROOT / 'tools', kit / 'tools', ignore=shutil.ignore_patterns('__pycache__'))
             shutil.copy2(ROOT / 'PROJECT_OS.md', kit / 'PROJECT_OS.md')
             git(kit, 'add', '.')
             git(kit, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture')
@@ -323,8 +323,7 @@ class Versions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
             kit = repo(base / '.local/share/luchtar')
-            for name in ('tools', 'workflows', 'skills', 'templates'):
-                shutil.copytree(ROOT / name, kit / name, ignore=shutil.ignore_patterns('__pycache__'))
+            shutil.copytree(ROOT / 'tools', kit / 'tools', ignore=shutil.ignore_patterns('__pycache__'))
             shutil.copy2(ROOT / 'PROJECT_OS.md', kit / 'PROJECT_OS.md')
             (kit / 'unrelated.txt').write_text('base')
             git(kit, 'add', '.')
@@ -351,17 +350,16 @@ class Versions(unittest.TestCase):
             self.assertNotIn('Documentos locales distintos de la referencia', next((project / '.project-os/prompts').glob('*.md')).read_text())
             with (kit / 'PROJECT_OS.md').open('a') as stream:
                 stream.write('\nCAMBIO_LOCAL_NO_OFICIAL\n')
-            extra = kit / 'skills/untracked'
-            extra.mkdir()
-            (extra / 'SKILL.md').write_text('# Skill: untracked')
             result = subprocess.run(cmd, env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             text = next((project / '.project-os/prompts').glob('*.md')).read_text()
             self.assertIn(old, text)
             self.assertNotIn('CAMBIO_LOCAL_NO_OFICIAL', text)
             self.assertIn('Documentos locales distintos de la referencia:** PROJECT_OS.md', text)
-            self.assertNotEqual(subprocess.run(cmd + ['--skill', 'untracked'], env=env,
-                                               capture_output=True).returncode, 0)
+            central = subprocess.run([sys.executable, str(kit / 'tools/select.py'), '--methodology'],
+                                     env=env, text=True, capture_output=True)
+            self.assertEqual(central.returncode, 0, central.stderr)
+            self.assertEqual(central.stdout, f'PROJECT_OS.md @ {old}\n' + (ROOT / 'PROJECT_OS.md').read_text())
             git(kit, 'add', 'PROJECT_OS.md')
             git(kit, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'two')
             newer = git(kit, 'rev-parse', 'HEAD')
@@ -391,7 +389,7 @@ class Versions(unittest.TestCase):
             self.assertNotIn('Project-OS-Version:', text)
             self.assertIn('Copia íntegramente en AGENTS.md el contenido de adapters/terminal-agent.md', text)
             self.assertIn('Notas técnicas del proyecto', text)
-            self.assertIn('No copies PROJECT_OS.md, workflows, skills ni templates', text)
+            self.assertIn('No copies PROJECT_OS.md al proyecto', text)
             self.assertFalse((project / 'workflows').exists())
 
 

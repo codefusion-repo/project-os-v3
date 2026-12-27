@@ -870,6 +870,15 @@ class AuthTests(unittest.TestCase):
             for name, item in tools.items():
                 self.assertEqual(item["annotations"]["readOnlyHint"], name not in mutations)
             self.assertEqual(set(tools["github_context"]["inputSchema"]["properties"]), {"repository", "numbers"})
+            schema = tools["methodology_context"]["inputSchema"]
+            self.assertEqual(set(schema["properties"]), {"expected_revision"})
+            self.assertFalse(schema.get("required"))
+            response = {"complete": True, "documents": [{"path": "PROJECT_OS.md"}]}
+            with patch("project_os_bridge.authenticated.installed_context", return_value=response) as read:
+                self.assertEqual(tool("methodology_context"), response)
+                read.assert_called_once_with(expected_revision=None)
+                tool("methodology_context", expected_revision="a" * 40)
+                read.assert_called_with(expected_revision="a" * 40)
             self.assertEqual(tools["health"]["inputSchema"].get("properties", {}), {})
             submit_schema = tools["submit_terminal_job"]["inputSchema"]
             self.assertEqual(set(submit_schema["required"]), {"command", "cwd", "request_key"})

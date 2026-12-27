@@ -292,7 +292,11 @@ Solo la relectura de la versión como `PUBLISHED` devuelve 0. Otro estado observ
 
 ## Selector opcional de Project OS
 
-El selector prepara un prompt privado a partir de los objetos Git verificados de la metodología central. No ejecuta el encargo. Ejemplo desde la carpeta del proyecto con el repositorio y el número de issue correspondientes.
+Usa [el adaptador de Browser Chat](../adapters/browser-chat.md) en las instrucciones del proyecto de ChatGPT y [el de terminal](../adapters/terminal-agent.md) en `AGENTS.md`. En instalaciones anteriores sustituye los puntos de entrada durante la adopción autorizada y conserva las notas técnicas propias. No se modifican automáticamente los proyectos existentes.
+
+`luchtar --methodology` muestra el SHA y el contenido verificado de `PROJECT_OS.md` sin guardar un prompt. Browser Chat obtiene el mismo archivo con `methodology_context()`. Si migras desde la selección de documentos, quita los argumentos `workflow`, `skills` y `templates` de esa llamada y actualiza el esquema MCP del cliente.
+
+El selector prepara el encargo sin ejecutarlo. `--workflow` sigue identificando la operación. Elimina `--skill` de llamadas antiguas. Para un prototipo usa `--prototype` con el objetivo. Por ejemplo, desde la carpeta del proyecto sustituye el repositorio y el número de issue.
 
 ```sh
 luchtar --list

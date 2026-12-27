@@ -14,24 +14,23 @@ from test_select import outputs, selector
 
 
 class PromptContent(unittest.TestCase):
-    def test_missing_central_workflow_is_not_silently_mixed(self):
+    def test_missing_central_document_is_not_silently_replaced(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
             kit, project, _, _ = fixture(base)
-            subprocess.run(['git', '-C', str(kit), 'rm', '-q', 'workflows/review_for_close.md'], check=True)
-            (kit / 'workflows/review.md').write_text('# review\n\nLegacy.\n')
-            subprocess.run(['git', '-C', str(kit), 'add', 'workflows/review.md'], check=True)
+            subprocess.run(['git', '-C', str(kit), 'rm', '-q', 'PROJECT_OS.md'], check=True)
             subprocess.run(['git', '-C', str(kit), '-c', 'user.name=Test', '-c',
                             'user.email=test@example.invalid', 'commit', '-qm', 'legacy fixture'], check=True)
             sha = subprocess.check_output(['git', '-C', str(kit), 'rev-parse', 'HEAD'], text=True).strip()
             for ref in (selector.project_local.INSTALL_REF, selector.project_local.INTEGRATED_REF):
                 subprocess.run(['git', '-C', str(kit), 'update-ref', ref, sha], check=True)
-            (project / 'AGENTS.md').write_text('codefusion-repo/project-os-v3\nProject-OS-Version: ' + sha + '\n')
+            (kit / 'PROJECT_OS.md').write_text('This working file must not be used.\n')
+            (project / 'PROJECT_OS.md').write_text('This project file must not be used.\n')
             result = subprocess.run([sys.executable, str(kit / 'tools/select.py'), '--project', str(project),
                                      '--workflow', 'review_for_close', '--output-dir', str(base / 'out')],
                                     text=True, capture_output=True, env={**os.environ, 'HOME': temp})
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn('no está disponible en la versión aplicable', result.stderr)
+            self.assertNotIn('must not be used', result.stdout + result.stderr)
             self.assertFalse((base / 'out').exists())
 
     def test_cli_keeps_request_and_version_without_copying_the_kit(self):
@@ -40,7 +39,7 @@ class PromptContent(unittest.TestCase):
             kit, project, _, central = fixture(base)
             folder = base / 'out'
             args = [sys.executable, str(kit / 'tools/select.py'), '--project', str(project),
-                    '--workflow', 'review_for_close', '--skill', 'testing', '--skill', 'code-review',
+                     '--workflow', 'review_for_close',
                     '--locator', 'https://github.com/org/main/pull/42',
                     '--objective', 'Reporte uno\n\nReporte dos',
                     '--feedback', 'Comentario uno\n\nComentario dos', '--question', 'Pregunta uno\nPregunta dos',
@@ -50,7 +49,7 @@ class PromptContent(unittest.TestCase):
             text = outputs(folder)[0].read_text()
             self.assertIn('**Versión de Project OS:** ' + central, text)
             self.assertIn('**Workflow:** review_for_close', text)
-            self.assertIn('**Skills:** repo-context, github-traceability, testing, code-review', text)
+            self.assertNotIn('**Skills:**', text)
             self.assertIn('**Referencia:** https://github.com/org/main/pull/42', text)
             self.assertIn('Reporte uno\n\nReporte dos', text)
             self.assertIn('## Comentario del PM — PM_FEEDBACK_HUMANO\n\nComentario uno\n\nComentario dos\n\n##', text)
@@ -58,10 +57,8 @@ class PromptContent(unittest.TestCase):
             self.assertNotIn('# Skill: repo-context', text)
             self.assertNotIn('## Trazabilidad GitHub obligatoria', text)
             self.assertNotIn('# Comentario de ejecución', text)
-            documents = next(line for line in text.splitlines() if line.startswith('**Documentos:**'))
-            self.assertEqual(documents.removeprefix('**Documentos:** ').split(', '), [
-                '`PROJECT_OS.md`', '`workflows/review_for_close.md`', '`skills/repo-context/SKILL.md`',
-                '`skills/github-traceability/SKILL.md`', '`skills/testing/SKILL.md`', '`skills/code-review/SKILL.md`'])
+            self.assertIn('`PROJECT_OS.md`', text)
+            self.assertNotRegex(text, r'(workflows|skills|templates)/')
             self.assertNotIn('docs/PRODUCT.md', text)
             self.assertNotIn('Documentos locales distintos de la referencia:** PROJECT_OS.md', text)
             self.assertNotIn('Cambio local para prueba.', text)
@@ -89,7 +86,7 @@ class PromptContent(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             kit, project, _, central = fixture(Path(temp))
             dest = Path(temp) / 'out'
-            entries = ['review_for_close', 'testing', 'Solicitud', '#42', 'Nota', 'Pregunta', 'g', 's']
+            entries = ['review_for_close', 'Solicitud', '#42', 'Nota', 'Pregunta', 'g', 's']
             result = subprocess.run([sys.executable, str(kit / 'tools/select.py'), '--project', str(project),
                                      '--output-dir', str(dest)], input='\n'.join(entries) + '\n',
                                     text=True, capture_output=True, env={**os.environ, 'HOME': temp})

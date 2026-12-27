@@ -100,7 +100,7 @@ Elige **Conceder acceso Browser** solo si aceptas dar a esa identidad acceso a u
 ### 4. Autorizar el complemento y probarlo
 
 1. En [Plugins de ChatGPT](https://chatgpt.com/plugins) pulsa **+ → Add custom MCP server**. Ponle un nombre, selecciona **Connection → Tunnel** y el túnel asociado. Elige **OAuth** con **CIMD**. Si se pide emisor, introduce el dominio AuthKit. Revisa la advertencia, acepta si corresponde y pulsa **Create as a plugin**. Instálalo en el workspace autorizado y completa el inicio de sesión y el consentimiento de WorkOS con el usuario dedicado.
-2. Selecciónalo con `@` en una conversación. Pide consultar `health` y confirma la revisión y el estado. En Local Bridge pulsa **Actualizar estado** y comprueba la conexión de esa sesión. Pide `methodology_context` con el workflow, skills y templates pertinentes. Antes de modificar nada verifica `complete=true` y el SHA aplicable. Si el estado es limitado, resuelve el diagnóstico antes de enviar trabajo.
+2. Selecciónalo con `@` en una conversación. Pide consultar `health` y confirma la revisión y el estado. En Local Bridge pulsa **Actualizar estado** y comprueba la conexión de esa sesión. Pide `methodology_context()` sin argumentos. Comprueba que recibes solo `PROJECT_OS.md`, `complete=true` y el SHA de `health`. Si el estado es limitado, resuelve el diagnóstico antes de enviar trabajo.
 3. Prueba un Job sin efectos externos. En un alta nueva puedes pedir lo siguiente, ajustando primero la carpeta si tu usuario es otro.
 
    > Autorizo un único Job de prueba en `/home/projectos`. Usa `submit_terminal_job` con `command: ["pwd"]` y una `request_key` nueva. Consulta `get_job_status` y `get_job_evidence`. Indica el ID, la salida, el código de salida y la limpieza.
