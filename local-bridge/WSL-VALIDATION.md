@@ -91,6 +91,19 @@ Compara por separado las series originales, `followup` (20 preguntas posteriores
 
 Para medir la petición ampliada directa compara la suma de `tokens_by_query` con la misma suma de 2.5. Para simular un reintento solo cuando faltan resultados, suma el coste normal de todas las preguntas y el coste ampliado únicamente en las posiciones con `rankings` vacío en la primera llamada. Repite la cuenta con `tokens_by_control` y `control_rankings` si incluyes los controles. Mantén los mismos límites en cada versión. Un ahorro por respuestas vacías puede ocultar una pérdida de cobertura.
 
+### Precisión y continuidad
+
+Usa los mismos directorios privados verificados de [Potion](README.md#modelo-local-opcional) y [Horizon](README.md#reordenación-por-relevancia) en copias de datos temporales del evaluador. El comando comprueba que el reordenador solicitado se utilizó realmente. Las versiones 2.5 y 2.6 se evalúan con el mismo programa y sin `--reranker`. Omite `--expand` para 2.5. Ejecuta una vez con `--verify-sources` para validar las ocho fuentes.
+
+```sh
+python -B local-bridge/scripts/evaluate_retrieval.py --model "$MODEL" --reranker "$RERANKER" --all
+python -B local-bridge/scripts/evaluate_retrieval.py --model "$MODEL" --reranker "$RERANKER" --all --expand
+```
+
+Separa las [consultas de continuidad](scripts/continuity_cases.py) del conjunto anterior. Cuenta `first` y `top3` sobre las preguntas positivas. `wrong_only` mide respuestas no vacías sin la referencia principal. Una respuesta vacía cuenta en `empty`. `complete` requiere todas las versiones indicadas, incluido el antecedente, dentro de las tres primeras. Una consulta negativa con cualquier nota cuenta en `false_positives`. Para la precisión de la primera propuesta divide los aciertos en primera posición por todas las consultas con resultados, incluidos los controles. No interpretes el porcentaje de preguntas con algún acierto como precisión. Compara tokens de las respuestas después de comprobar estas medidas.
+
+En una instancia aislada verifica las dos vías con un bloqueo sustituido y una propuesta de signo contrario. Confirma que `memory_suggest` y `memory suggest` entreguen la misma comparación sin avanzar la versión. Comprueba un comentario real con permiso de lectura y una consulta a un issue sin notas. Repite sin el directorio del reordenador para comprobar la ruta de respaldo. Distingue latencia de proceso nuevo y proceso caliente.
+
 ## Mantenimiento y recuperación
 
 ### Distribución y TUI

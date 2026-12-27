@@ -1,11 +1,12 @@
 """Operator-curated continuity, separate from untrusted GitHub prose and Job logs."""
 import json
 import re
+from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator, model_validator
 
-from . import memory_search
+from . import memory_rerank, memory_search
 from .core import ID, KEY, Jobs, now
 from .github_context import SENSITIVE, read_context, validate_repository
 
@@ -36,13 +37,16 @@ _PRIVATE = re.compile(
 )
 
 
+Kind = Literal["decision", "progress", "validation", "blocker", "handoff", "resolved"]
+
+
 class Entry(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     request_key: Annotated[StrictStr, Field(min_length=1, max_length=128)]
     expected_version: Cursor
     topic: Annotated[StrictStr, Field(pattern=TOPIC)]
-    kind: Literal["decision", "progress", "validation", "blocker", "handoff", "resolved"]
+    kind: Kind
     summary: Annotated[StrictStr, Field(min_length=1, max_length=480)]
     next_step: Annotated[StrictStr, Field(min_length=1, max_length=240)] | None = None
     issue: Number | None = None
@@ -153,18 +157,40 @@ def _page(conn, scope, after, version, topic, limit, *, recent=False):
     return current, conn.execute(sql + " LIMIT ?", (*args, limit + 1)).fetchall()
 
 
-def _issues(repository, entries, authorize):
-    numbers = list(dict.fromkeys(e["issue"] for e in entries if e.get("issue")))
+def _source_status(unit, entry):
+    if not unit.get("complete"):
+        return "unknown"
+    ref = entry.get("comment_id")
+    if ref is None:
+        source = unit["issue"]["data"]
+    else:
+        source = next((c for c in unit["comments"] if c["id"] == ref), None)
+        if not source:
+            return "missing_comment"
+    try:
+        updated = datetime.fromisoformat(source["updated_at"])
+        recorded = datetime.fromisoformat(entry["recorded_at"])
+        return "changed_since_note" if updated > recorded else "present"
+    except (TypeError, KeyError, ValueError):
+        return "unknown"
+
+
+def _issues(repository, entries, authorize, search):
+    # With explicit network opt-in an absent local result can still resolve a named issue.
+    requested = [number for field, number in memory_search.references(search.query)
+                 if field == "issue" and 0 < number < 2**31] if search else []
+    numbers = list(dict.fromkeys(requested + [e["issue"] for e in entries if e.get("issue")]))
     if not numbers:
         return {"complete": True, "issues": {}, "skipped": []}
     result = read_context(repository, numbers[:5], authorize=authorize)
-    # A partial or filtered response must never become a durable decision.
+    # Source presence is not semantic validation. Never return raw GitHub text.
     issues = {}
     for key, unit in result["issues"].items():
         data = unit.get("issue", {}).get("data", {})
+        checks = {str(e["version"]): _source_status(unit, e) for e in entries if e.get("issue") == key}
         issues[key] = {"complete": unit["complete"], "state": data.get("state"),
                        "updated_at": data.get("updated_at"), "source_url": unit["source_url"],
-                       "retrieved_at": unit.get("retrieved_at")}
+                       "retrieved_at": unit.get("retrieved_at"), "sources": checks}
     return {"complete": result["complete"] and len(numbers) <= 5,
             "issues": issues, "skipped": numbers[5:]}
 
@@ -204,10 +230,15 @@ def _search(jobs, scope, search, limit, authorize):
     current, notes, partial = _snapshot(jobs, scope, authorize)
     heads = [note for note in notes if note["current"]]
     # Model I/O and ranking must not block the Jobs database.
-    model, hits = memory_search.rank(jobs.root / "memory-model", search.query, notes, expand=search.expand)
+    model, reranker, hits = memory_search.rank(jobs.root, search.query, notes, expand=search.expand)
+    concept = None
+    if search.depth and hits and not memory_search.references(search.query):
+        root = hits[0]
+        peers = [n for n in heads if n["topic"] != root["topic"] and n["version"] not in root["related"]]
+        concept = memory_search.conceptual_peer(jobs.root / "memory-model", root["summary"], peers)
     with jobs.transaction(write=False) as conn:
         authorize()
-        if current and current != _version(conn, scope):
+        if current and current != _version(conn, scope):  # Ranking ran outside this transaction.
             raise ValueError("MEMORY_VERSION_CONFLICT")
 
         def lookup(version):
@@ -217,12 +248,17 @@ def _search(jobs, scope, search, limit, authorize):
                 note["superseded_by"] = rows[0]["head"]
             return note
 
-        candidates = memory_search.walk(hits, heads, search.depth, lookup, query=search.query)
+        candidates = memory_search.walk(hits, heads, search.depth, lookup, query=search.query,
+                                        reranked=reranker == memory_rerank.MODEL, concept=concept)
         entries, more, clipped = memory_search.select(
             candidates, limit, search.max_tokens, lambda note: _evidence(conn, scope[0], note))
     return {"version": current, "entries": entries, "has_more": more or partial,
-            "search": {"model": model, "versions_scanned": len(notes), "partial": partial,
-                       "budget_exhausted": clipped}}
+            "search": {"model": model, "reranker": reranker, "versions_scanned": len(notes), "partial": partial,
+                       "budget_exhausted": clipped,
+                       "needs_verification": partial or clipped or not entries or any(
+                           entry.get("expanded") or entry.get("uncertain") or entry.get("review")
+                           or entry.get("matched_version") or entry.get("via", {}).get("origin") == "inferred"
+                           for entry in entries)}}
 
 
 def _read(jobs, scope, after, version, topic, limit, authorize):
@@ -257,8 +293,21 @@ def context(jobs, actor, repository, *, after=None, version=None, topic=None, li
     else:
         result = _read(jobs, scope, after, version, topic, limit, authorize)
     if refresh_issues:
-        result["github"] = _issues(repository, result["entries"], authorize)
+        github = _issues(repository, result["entries"], authorize, search)
+        result["github"] = github
+        if search and (not github["complete"] or any(
+                status != "present" for unit in github["issues"].values() for status in unit["sources"].values())):
+            result["search"]["needs_verification"] = True
     return {"repository": repository, "untrusted_content": True, **result}
+
+
+class Selection(BaseModel):
+    """The calling agent can classify a whole fragment, never replace or shorten its text."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    fragment: Annotated[int, Field(ge=0, le=11)]
+    kind: Kind
+    topic: Annotated[StrictStr, Field(pattern=TOPIC)] | None = None
 
 
 class Excerpts(BaseModel):
@@ -266,6 +315,14 @@ class Excerpts(BaseModel):
 
     fragments: Annotated[list[Annotated[StrictStr, Field(min_length=1, max_length=1200)]],
                          Field(min_length=1, max_length=12)]
+    selections: Annotated[list[Selection], Field(max_length=12)] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def distinct_fragments(self):
+        indexes = {item.fragment for item in self.selections}
+        if len(indexes) != len(self.selections) or any(i >= len(self.fragments) for i in indexes):
+            raise ValueError("INVALID_MEMORY_SELECTION")
+        return self
 
 
 _MARKERS = {
@@ -294,17 +351,36 @@ def _classify(summary):
     return None
 
 
-def _candidates(fragment):
+def _candidates(fragment, selection):
     if SENSITIVE.search(fragment) or _PRIVATE.search(fragment):
         return
+    if selection and not fragment.isprintable():
+        return
     for line in fragment.splitlines():
-        # Keep qualifiers like "descartado" and negations intact.
         summary = line.strip().removeprefix("- ").strip()
-        if len(summary) > 480 or not summary.isprintable() or "?" in summary:
+        if not summary or len(summary) > 480 or not summary.isprintable() or "?" in summary or "¿" in summary:
             continue
         kind = _classify(summary.casefold())
+        if selection:
+            if kind and kind != selection.kind:
+                continue
+            kind = selection.kind
         if kind:
             yield kind, summary
+
+
+def _review(directory, candidate, selection, heads):
+    # Never silently assign a topic, even on a strong semantic match.
+    previous = heads.get(selection.topic) if selection else None
+    origin = "declared"
+    if previous is None:
+        origin = "inferred"
+        previous = memory_search.conceptual_peer(directory, candidate["summary"], heads.values())
+    if previous:
+        candidate["compare"] = {"version": previous["version"], "origin": origin}
+        change = memory_search.change_hint(previous, candidate)
+        if change:
+            candidate["review"] = change
 
 
 def suggest(jobs, actor, repository, excerpts, *, authorize=lambda: None):
@@ -312,11 +388,23 @@ def suggest(jobs, actor, repository, excerpts, *, authorize=lambda: None):
     repository = validate_repository(repository).lower()
     version, notes, partial = _snapshot(jobs, (actor, repository), authorize)
     seen = {note["summary"].casefold() for note in notes}
+    heads = {note["topic"]: note for note in notes if note["current"]}
+    selections = {item.fragment: item for item in excerpts.selections}
     candidates = []
     for index, fragment in enumerate(excerpts.fragments):
-        for kind, summary in _candidates(fragment):
-            if summary.casefold() not in seen:
-                seen.add(summary.casefold())
-                candidates.append({"fragment": index, "kind": kind, "summary": summary})
+        selection = selections.get(index)
+        for kind, summary in _candidates(fragment, selection):
+            if summary.casefold() in seen:
+                continue
+            if len(candidates) == 12:
+                partial = True
+                break
+            seen.add(summary.casefold())
+            candidate = {"fragment": index, "kind": kind, "summary": summary}
+            if selection:
+                candidate["classified_by"] = "agent"
+            _review(jobs.root / "memory-model", candidate, selection, heads)
+            candidates.append(candidate)
+    authorize()
     return {"repository": repository, "version": version, "untrusted_content": True,
-            "partial": partial or len(candidates) > 12, "candidates": candidates[:12]}
+            "partial": partial, "candidates": candidates}

@@ -1009,6 +1009,13 @@ class AuthTests(unittest.TestCase):
         preview = tool("memory_suggest", repository="owner/repo", excerpts=excerpts)
         self.assertEqual(preview, cli("suggest", entry=excerpts))
         self.assertEqual(preview["candidates"][0]["kind"], "decision")
+        selected = {"fragments": ["Se conservará la comprobación"],
+                    "selections": [{"fragment": 0, "topic": "verification", "kind": "decision"}]}
+        reviewed = tool("memory_suggest", repository="owner/repo", excerpts=selected)
+        self.assertEqual(reviewed, cli("suggest", entry=selected))
+        self.assertEqual(reviewed["candidates"][0]["compare"], {"origin": "declared", "version": 2})
+        self.assertEqual(extra["search"]["reranker"], "missing")
+        self.assertTrue(extra["search"]["needs_verification"])
         self.assertEqual(cli("read", "--after", "2")["entries"], [])
         hidden = "not-for-the-response"
         error = tool("memory_record", True, repository="owner/repo",

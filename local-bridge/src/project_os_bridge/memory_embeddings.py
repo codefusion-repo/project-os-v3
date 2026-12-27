@@ -18,13 +18,13 @@ _ROW = struct.Struct("<256f")
 _LOAD = Lock()
 
 
-def _identity(info):
+def file_identity(info):
     return info.st_dev, info.st_ino, info.st_ctime_ns
 
 
-def _open(path, expected):
+def open_model_file(path, expected):
     stream = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
-    if _identity(os.fstat(stream.fileno())) != expected:
+    if file_identity(os.fstat(stream.fileno())) != expected:
         stream.close()
         raise ValueError("MODEL_CHANGED")
     return stream
@@ -32,10 +32,10 @@ def _open(path, expected):
 
 @lru_cache(maxsize=1)
 def _vocabulary(directory, identity):
-    with _open(directory / "model.safetensors", identity[1]) as weights:
+    with open_model_file(directory / "model.safetensors", identity[1]) as weights:
         if hashlib.file_digest(weights, "sha256").hexdigest() != _WEIGHTS:
             raise ValueError("INVALID_MODEL_WEIGHTS")
-    with _open(directory / "vocab.txt", identity[0]) as source:
+    with open_model_file(directory / "vocab.txt", identity[0]) as source:
         data = source.read(_VOCAB_BYTES + 1)
     if hashlib.sha256(data).hexdigest() != _VOCAB:
         raise ValueError("INVALID_MODEL_VOCABULARY")
@@ -48,7 +48,7 @@ def _identity_pair(directory):
     weights = private_file(directory / "model.safetensors")
     if vocab.st_size != _VOCAB_BYTES or weights.st_size != _WEIGHT_BYTES:
         raise ValueError("INVALID_MODEL_SIZE")
-    return _identity(vocab), _identity(weights)
+    return file_identity(vocab), file_identity(weights)
 
 
 def _pieces(words, offsets):
@@ -83,7 +83,7 @@ def similarities(directory, query, documents):
         # Concurrent cold reads must not each allocate a 500k-token vocabulary.
         with _LOAD:
             offsets = _vocabulary(directory, identity)
-        with _open(directory / "model.safetensors", identity[1]) as stream:
+        with open_model_file(directory / "model.safetensors", identity[1]) as stream:
             target = _embed(query, offsets, stream)
             scores = []
             for words in documents:

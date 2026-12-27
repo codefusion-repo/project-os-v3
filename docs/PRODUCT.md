@@ -323,6 +323,8 @@ En Browser Chat usa `memory_context(repository="equipo/demo", search={"query":"v
 
 Si la búsqueda omite una referencia, repite la consulta con `--expand` o añade `"expand": true` al objeto `search` de Browser Chat. Verifica las entradas marcadas con `expanded` en su fuente. Ampliar busca otros temas y `--depth` sigue vínculos de un tema encontrado. El segundo intento tiene su propio coste de contexto.
 
+Para retomar una decisión con su antecedente, consulta el [reordenador local opcional](../local-bridge/README.md#reordenación-por-relevancia). Si `search.needs_verification` lo recomienda, verifica la fuente. Por ejemplo, `luchtar memory read equipo/demo --query "issue 17" --refresh-issues` consulta GitHub incluso cuando no hay una nota para ese issue. En Browser Chat pide `refresh_issues=true`. Comprueba por separado si la referencia sigue presente y si respalda la decisión. El agente puede [clasificar un fragmento seleccionado](../local-bridge/README.md#extracción-selectiva) y revisar cambios propuestos sin registrarlos.
+
 Los filtros de lectura y sus límites se describen en el [contrato de memoria](../local-bridge/README.md#memoria-de-proyecto). Una instalación anterior puede carecer de estos comandos. Usa sus fuentes originales hasta que se actualicen la distribución, el runtime y el catálogo MCP.
 
 ## Selector opcional de Project OS

@@ -423,6 +423,143 @@ class ProjectMemoryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "MEMORY_VERSION_CONFLICT"):
                 self.search("storage alpha bravo", expand=True)
 
+    def test_reranker_can_recover_a_missed_note_and_preserve_one_premise(self):
+        self.record(self.note(summary="La muestra original", topic="original"))
+        self.record(self.note(1, summary="Conservamos el registro al caducar", related=[1]))
+        self.record(self.note(2, summary="Reserva de plaza", topic="other"))
+        query = "¿Se retuvo el historial de la reserva?"
+        backend = memory.memory_rerank
+        with patch.object(backend, "scores", return_value=(backend.MODEL, [-4, 1, -7])):
+            result = self.search(query)
+            self.assertEqual([n["version"] for n in result["entries"]], [2, 1])
+            self.assertEqual(result["entries"][1]["via"]["origin"], "declared")
+            self.assertEqual(self.search(query, depth=0)["entries"], result["entries"][:1])
+            self.assertTrue(self.search(query, max_tokens=128)["search"]["budget_exhausted"])
+            self.assertEqual(self.search(query, max_tokens=128)["entries"], [])
+        with patch.object(backend, "scores", return_value=(backend.MODEL, [-5, -6, -7])):
+            result = self.search(query, expand=True)
+            self.assertEqual(result["entries"], [])
+            self.assertTrue(result["search"]["needs_verification"])
+
+    def test_historical_reranking_preserves_resolution_and_labels_changes(self):
+        self.record(self.note(kind="blocker", summary="Falló el navegador"))
+        self.record(self.note(1, kind="resolved", summary="Aceptación visual del PM", related=[1]))
+        self.record(self.note(2, topic="graphics", summary="Nuevo diseño"))
+        backend = memory.memory_rerank
+        with patch.object(backend, "scores", return_value=(backend.MODEL, [-6, -5, -3.2])) as predict:
+            query = "diseño"
+            self.assertEqual(self.search(query)["entries"], [])
+            page = self.search(query, expand=True)
+            self.assertIn("Antes: Falló el navegador Ahora: Aceptación visual del PM", predict.call_args.args[2])
+            note, = page["entries"]
+            self.assertEqual((note["version"], note["matched_version"]), (2, 1))
+            self.assertEqual(note["review"], "status_change")
+            self.assertTrue(note["expanded"] and page["search"]["needs_verification"])
+            self.assertNotIn("review", self.read(version=2)["entries"][0])
+
+    def test_reranker_limit_and_concurrent_writes(self):
+        for i in range(18):
+            self.record(self.note(i, summary="Mensaje", topic=f"t{i}"))
+        backend = memory.memory_rerank
+
+        def update(directory, query, docs):
+            self.assertEqual(len(docs), backend.MAX_PAIRS)
+            self.record(self.note(18))
+            return backend.MODEL, [1.0] * len(docs)
+        with patch.object(backend, "scores", side_effect=update):
+            with self.assertRaisesRegex(ValueError, "MEMORY_VERSION_CONFLICT"):
+                self.search("mensaje")
+
+    def test_reranker_requires_private_unchanged_data_and_recovers_locally(self):
+        self.record(self.note(summary="Artefacto local"))
+        d = self.root / "memory-reranker"
+        d.mkdir(mode=0o700)
+        path = d / "tokenizer.json"
+        path.write_bytes(b"tiny")
+        path.chmod(0o600)
+        backend = memory.memory_rerank
+        with patch.object(backend, "_FILES", (("tokenizer.json", 4, "wrong"), ("tokenizer.json", 4, "wrong"))):
+            page = self.search("artefacto")
+            self.assertEqual(page["search"]["reranker"], "invalid")
+            self.assertEqual(page["entries"][0]["version"], 1)
+
+            def replace(*args):
+                path.write_bytes(b"test")
+                return [-5]
+
+            with patch.object(backend, "_predict", side_effect=replace):
+                self.assertEqual(self.search("artefacto")["search"]["reranker"], "invalid")
+            with patch.object(backend, "_predict", side_effect=RuntimeError("private details")):
+                page = self.search("artefacto")
+                self.assertEqual(page["search"]["reranker"], "unavailable")
+                self.assertNotIn("private details", json.dumps(page))
+            path.chmod(0o644)
+            self.assertEqual(self.search("artefacto")["search"]["reranker"], "invalid")
+
+    def test_inferred_concept_is_explicit_one_hop_only_and_not_persisted(self):
+        self.record(self.note(topic="help", summary="Manual del paquete experimental"))
+        self.record(self.note(1, topic="first", summary="Publicación del paquete experimental"))
+        with patch.object(memory.memory_search, "similarities", return_value=("fixture", [0.0, 0.0])):
+            self.assertEqual([e["version"] for e in self.search("publicación")["entries"]], [2])
+        with patch.object(memory.memory_search, "similarities",
+                          side_effect=[("fixture", [0.8, 0.0]), ("fixture", [0.84])]):
+            page = self.search("publicación", depth=3)
+        root, peer = page["entries"]
+        self.assertEqual(peer["via"], {"origin": "inferred", "field": "concept", "from": 2, "depth": 1})
+        self.assertTrue(page["search"]["needs_verification"])
+        self.assertEqual(self.read(version=root["version"])["entries"][0]["related"], [])
+        with patch.object(memory.memory_search, "similarities", return_value=("fixture", [0.8, 0.79])):
+            self.assertIsNone(memory.memory_search.conceptual_peer(
+                self.root, "Estado del paquete experimental", [root, peer]))
+
+    def test_agent_selection_cannot_rewrite_or_auto_save_a_statement(self):
+        self.record(self.note(kind="decision", summary="Se permite desplegar"))
+        before = self.jobs.db.read_bytes()
+        fragments = ["No se permite desplegar", "¿Podemos continuar?", "Bloqueo: sin respuesta",
+                     "Estado\nOmitir condición", "password=private"]
+        selection = {"fragment": 0, "kind": "decision", "topic": "release"}
+        excerpts = memory.Excerpts(fragments=fragments, selections=[
+            {**selection, "fragment": index} for index in range(len(fragments))])
+        preview = memory.suggest(self.jobs, self.actor, self.repo, excerpts)
+        note, = preview["candidates"]
+        self.assertEqual(note["summary"], fragments[0])
+        self.assertEqual(note["classified_by"], "agent")
+        self.assertEqual(note["compare"], {"version": 1, "origin": "declared"})
+        self.assertEqual(note["review"], "possible_conflict")
+        self.assertEqual(self.jobs.db.read_bytes(), before)
+        for selections in ([selection, selection], [{**selection, "fragment": True}],
+                           [{**selection, "fragment": 5}], [{**selection, "summary": "other"}]):
+            with self.assertRaises(ValueError):
+                memory.Excerpts(fragments=fragments, selections=selections)
+        elsewhere = memory.suggest(self.jobs, "user_b", self.repo, excerpts)
+        self.assertNotIn("compare", elsewhere["candidates"][0])
+
+    def test_remote_source_check_distinguishes_missing_edited_and_incomplete(self):
+        for index in range(3):
+            self.record(self.note(index, issue=17, comment_id=11 + index, topic=f"sample-{index}"))
+        unit = {"complete": True, "source_url": "https://github.com/owner/repo/issues/17",
+                "issue": {"data": {"state": "open"}}, "comments": [
+                    {"id": 11, "body": "hidden", "updated_at": "2022-01-01T00:00:00Z"},
+                    {"id": 12, "body": "changed", "updated_at": "2090-01-01T00:00:00Z"}]}
+        with patch.object(memory, "read_context") as github:
+            github.return_value = {"complete": True, "issues": {17: unit}}
+            self.assertEqual(self.search("issue 18 draft", expand=True)["entries"], [])
+            self.assertEqual(self.search("PR 17 draft")["entries"], [])
+            github.assert_not_called()
+            github.return_value = {"complete": True, "issues": {18: {**unit, "comments": []}}}
+            result = self.read(search=memory.Search(query="issue 18 draft"), refresh_issues=True)
+            self.assertEqual(result["github"]["issues"][18]["sources"], {})
+            github.return_value = {"complete": True, "issues": {17: unit}}
+            self.assertEqual(github.call_args.args, ("owner/repo", [18]))
+            checks = self.read(refresh_issues=True)["github"]["issues"][17]
+            self.assertEqual(checks["sources"], {"1": "present", "2": "changed_since_note", "3": "missing_comment"})
+            self.assertNotIn("hidden", json.dumps(checks))
+            result = self.read(search=memory.Search(query="issue 17 draft"), refresh_issues=True)
+            self.assertTrue(result["search"]["needs_verification"])
+            unit["complete"] = False
+            self.assertEqual(set(self.read(refresh_issues=True)["github"]["issues"][17]["sources"].values()),
+                             {"unknown"})
+
     def test_invalid_queries_and_parameters(self):
         for options in (dict(query=" "), dict(query="x" * 321), dict(query="password=hidden"),
                         dict(depth=-1), dict(depth=4), dict(depth=True), dict(max_tokens=0),
