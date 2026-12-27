@@ -269,6 +269,81 @@ class ProjectMemoryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "MEMORY_VERSION_CONFLICT"):
                 self.search("review")
 
+    def test_intent_reranks_only_three_current_topics(self):
+        for i, kind in enumerate(("resolved", "validation", "decision", "blocker")):
+            self.record(self.note(i, topic=f"change-{i}", summary="Paquete local", kind=kind))
+
+        def versions(query):
+            return [n["version"] for n in self.read(search=memory.Search(query=query))["entries"]]
+
+        self.assertEqual(versions("paquete local"), [4, 3, 2])
+        self.assertEqual(versions("¿Qué se decidió del paquete local?"), [3, 4, 2])
+        self.assertEqual(versions("¿Qué se comprobó del paquete local?"), [2, 4, 3])
+        self.assertEqual(versions("¿Qué queda pendiente del paquete local?"), [4, 3, 2])
+        self.assertNotIn(1, versions("¿Cómo se resolvió el paquete local?"))
+        self.assertEqual(len(self.read()["entries"]), 4)
+        self.assertEqual(len(self.search("paquete local", limit=4)["entries"]), 4)
+
+    def test_reformulation_resolves_the_current_revision_without_writing(self):
+        self.record(self.note(summary="Archivo local"))
+        self.record(self.note(1, summary="Omitido", related=[1]))
+        before = self.jobs.db.read_bytes()
+        current, old = self.search("fichero")["entries"]
+        self.assertEqual((current["version"], current["matched_version"]), (2, 1))
+        self.assertTrue(current["reformulated"])
+        self.assertFalse(old["current"])
+        self.assertEqual(old["superseded_by"], 2)
+        self.assertNotIn("reformulated", self.read(version=2)["entries"][0])
+        self.assertEqual(self.search("fichero", depth=0)["entries"], [current])
+        self.assertEqual(self.jobs.db.read_bytes(), before)
+
+    def test_sparse_overlap_and_repeated_aliases_do_not_create_evidence(self):
+        self.record(self.note(summary="Teléfono de prueba"))
+        for query in ("tienda de celulares baratos", "móvil smartphone perdido", "contrato de prueba escolar"):
+            self.assertEqual(self.search(query)["entries"], [])
+        self.assertEqual(self.search("celular")["entries"][0]["version"], 1)
+        with patch.object(memory.memory_search, "similarities", return_value=("fixture", [0.39])):
+            self.assertEqual(self.search("contrato de prueba escolar")["entries"], [])
+            self.assertEqual(self.search("moneda")["entries"], [])
+
+    def test_compound_reformulation_requires_application_context(self):
+        self.record(self.note(summary="Pérdida de foco"))
+        self.assertEqual(self.search("película en primer plano")["entries"], [])
+        hit, = self.search("ventana en segundo plano")["entries"]
+        self.assertTrue(hit["reformulated"])
+
+    def test_adaptive_evidence_preserves_direct_hits_and_budget(self):
+        self.record(self.note(summary="Original", topic="source"))
+        self.record(self.note(1, summary="Muestra", topic="sample", related=[1]))
+        self.record(self.note(2, summary="Paquete publicado", topic="other"))
+        self.record(self.note(3, summary="Paquete publicado", topic="release", kind="validation", related=[1, 2]))
+        query = "evidencia del paquete publicado"
+        page = self.search(query)
+        self.assertEqual([entry["version"] for entry in page["entries"]], [4, 3, 1])
+        self.assertEqual(page["entries"][-1]["via"]["origin"], "declared")
+        self.assertEqual(self.search(query, depth=0)["entries"], page["entries"][:2])
+        self.assertEqual(self.search("paquete publicado")["entries"], page["entries"][:2])
+        self.assertEqual([e["version"] for e in self.search(query, depth=1)["entries"]], [4, 1, 2, 3])
+        clipped = self.search(query, max_tokens=len(json.dumps(page["entries"][:2])))
+        self.assertTrue(clipped["search"]["budget_exhausted"])
+        self.assertEqual(clipped["entries"], page["entries"][:2])
+
+    def test_auto_skips_inferred_edges_but_accepts_owned_evidence(self):
+        self.record(self.note(topic="source", summary="Registro", pull_request=30))
+        self.record(self.note(1, topic="main", summary="Entrega final", pull_request=30))
+        self.assertEqual(len(self.search("fuente entrega final")["entries"]), 1)
+        job = self.jobs.submit(self.actor, ["true"], str(self.root), "shared")["job_id"]
+        self.record(self.note(2, topic="log", summary="Compilación", job_id=job))
+        self.record(self.note(3, topic="main", summary="Entrega final", job_id=job))
+        head, log = self.search("fuente entrega final")["entries"]
+        self.assertEqual((head["version"], log["via"]["origin"]), (4, "verified"))
+
+    def test_requested_issue_beats_an_incidental_number_and_a_different_pr(self):
+        self.record(self.note(summary="Publicación revisada", topic="target", issue=42))
+        self.record(self.note(1, summary="Informe del issue 42", topic="decoy", pull_request=42))
+        self.assertEqual(self.search("informe del issue 42")["entries"][0]["version"], 1)
+        self.assertEqual(self.search("PR #42")["entries"][0]["version"], 2)
+
     def test_invalid_queries_and_parameters(self):
         for options in (dict(query=" "), dict(query="x" * 321), dict(query="password=hidden"),
                         dict(depth=-1), dict(depth=4), dict(depth=True), dict(max_tokens=0),

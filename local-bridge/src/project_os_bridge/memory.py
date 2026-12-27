@@ -173,7 +173,7 @@ class Search(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     query: Annotated[StrictStr, Field(min_length=1, max_length=320)]
-    depth: Annotated[int, Field(ge=0, le=3)] = 0
+    depth: Annotated[int, Field(ge=0, le=3)] | None = None
     max_tokens: Annotated[int, Field(ge=128, le=65536)] = 4096
 
     @field_validator("query")
@@ -216,7 +216,7 @@ def _search(jobs, scope, search, limit, authorize):
                 note["superseded_by"] = rows[0]["head"]
             return note
 
-        candidates = memory_search.walk(hits, heads, search.depth, lookup)
+        candidates = memory_search.walk(hits, heads, search.depth, lookup, query=search.query)
         entries, more, clipped = memory_search.select(
             candidates, limit, search.max_tokens, lambda note: _evidence(conn, scope[0], note))
     return {"version": current, "entries": entries, "has_more": more or partial,
@@ -240,9 +240,11 @@ def _read(jobs, scope, after, version, topic, limit, authorize):
     return result
 
 
-def context(jobs, actor, repository, *, after=None, version=None, topic=None, limit=10,
+def context(jobs, actor, repository, *, after=None, version=None, topic=None, limit=None,
             search=None, refresh_issues=False, authorize=lambda: None):
     repository = validate_repository(repository).lower()
+    if limit is None:
+        limit = memory_search.DEFAULT_HITS if search is not None else 10
     if (sum(v is not None for v in (after, version, topic, search)) > 1 or not 1 <= limit <= 25
             or (after is not None and not 0 <= after < 2**63)
             or (version is not None and not 1 <= version < 2**63)

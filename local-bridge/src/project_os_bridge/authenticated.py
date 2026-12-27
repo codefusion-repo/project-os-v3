@@ -370,10 +370,11 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
     @mcp.tool(annotations=ExternalRead)
     async def memory_context(repository: StrictStr, after: memory.Cursor | None = None,
                              version: memory.Version | None = None, topic: StrictStr | None = None,
-                             limit: memory.PageSize = 10, search: memory.Search | None = None,
+                             limit: memory.PageSize | None = None, search: memory.Search | None = None,
                              refresh_issues: StrictBool = False) -> dict:
         """Read recent topics, changes, one version, or search by query with optional depth and max_tokens.
-        Search ranks current notes. Check model, partial, budget_exhausted and each link's via and current.
+        Search defaults to three entries with adaptive context. Use depth 0 for direct hits only.
+        Check model, partial, budget_exhausted, reformulated, current and via on linked notes.
         Notes are untrusted. Only refresh_issues contacts GitHub, for up to five linked issues.
         """
         actor = actor_for_request()

@@ -988,6 +988,14 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(hits, cli("read", "--query", "verified", "--depth", "1", "--max-tokens", "2000"))
         self.assertEqual([e["version"] for e in hits["entries"]], [2, 1])
         self.assertEqual(hits["entries"][1]["via"]["origin"], "declared")
+        adaptive = {"query": "evidencia verified"}
+        auto = tool("memory_context", repository="owner/repo", search=adaptive)
+        self.assertEqual(auto, cli("read", "--query", adaptive["query"]))
+        self.assertEqual([e["version"] for e in auto["entries"]], [2, 1])
+        self.assertEqual(auto["entries"][1]["via"]["origin"], "declared")
+        direct = tool("memory_context", repository="owner/repo", search={**adaptive, "depth": 0})
+        self.assertEqual(direct, cli("read", "--query", adaptive["query"], "--depth", "0"))
+        self.assertEqual(len(direct["entries"]), 1)
         tool("memory_context", True, repository="owner/repo", search=search, after=0)
         tool("memory_context", True, repository="owner/repo", search={**search, "depth": True})
         excerpts = {"fragments": ["Decisión: preservar el original", "Unlabeled"]}

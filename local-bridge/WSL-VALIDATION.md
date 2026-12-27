@@ -63,6 +63,21 @@ Las 22 notas son resúmenes manuales con referencias. Las preguntas y las versio
 
 Los tokens se cuentan sobre el JSON compacto completo de cada respuesta, sin herramientas, transporte ni generación. El historial cuenta título, cuerpo, identificadores y textos de comentarios una sola vez. La latencia mide la llamada local de lectura tras sembrar las notas. Se separa la primera consulta de cada modalidad y se calcula mediana y p95 de tres pasadas por pregunta. Solo la primera consulta híbrida del proceso incluye la carga inicial del modelo.
 
+#### Comparar dos versiones de Bridge
+
+Usa el mismo [evaluador](scripts/evaluate_retrieval.py) con cada wheel en un entorno de desarrollo separado. El intérprete debe importar el wheel que se pretende medir. Quita cualquier `PYTHONPATH` que apunte al código en desarrollo. Desde el checkout ejecuta con Python 3.12 y `tiktoken==0.12.0` en cada entorno.
+
+```sh
+python -B local-bridge/scripts/evaluate_retrieval.py --model "$MODEL" --verify-sources
+python -B local-bridge/scripts/evaluate_retrieval.py
+```
+
+La primera orden contrasta ocho issues públicos y sus comentarios mediante `gh`. Sin `--verify-sources` utiliza las [anotaciones congeladas](scripts/retrieval_cases.py) sin consultar GitHub. La segunda mide el modo sin modelo. Los límites, la fecha de las notas y las preguntas son idénticos. Verifica que coincidan `corpus_sha256` y el modelo entre las dos ejecuciones comparadas. Se informa también la huella del módulo de clasificación.
+
+- `original` reproduce las 28 preguntas del #17. `challenge` conserva aparte las diez adicionales del PR #288. `cinema`, `site` y `commandary` miden otros repositorios del mismo propietario. Para seleccionar una serie usa `--suite` con su nombre.
+- Cada consulta usa tres entradas como máximo, el presupuesto por defecto y la política de profundidad del wheel. `first` y `top3` cuentan preguntas con la versión principal en primer lugar y entre tres. `complete` exige todas las fuentes de un par. `rankings` conserva las versiones devueltas en orden. Un falso positivo es un control sin respuesta que recibe alguna nota. `false_positives` enumera sus índices desde uno.
+- Suma los tokens del JSON compacto de las preguntas con respuesta esperada y divide por su número. Para el ahorro calcula uno menos el cociente de totales entre candidata y referencia. Los controles se cuentan aparte. La mediana por serie excluye una consulta inicial de calentamiento. No mide generación, extracción automática ni consumo total del agente.
+
 ## Mantenimiento y recuperación
 
 ### Distribución y TUI
