@@ -1,7 +1,6 @@
 """Administration of the reviewed local installation and its private evidence."""
 import argparse
 from collections import Counter
-from functools import lru_cache
 from heapq import merge
 from contextlib import ExitStack, closing, nullcontext
 import json
@@ -258,10 +257,52 @@ def status(root, verifier, maintenance):
     return result
 
 
+def _monitor_projects(queue, actor, filtered):
+    from .memory_scope import project_list
+
+    if queue is None:
+        return {}, {}, []
+    with queue.transaction(write=False) as conn:
+        projects = {item["project"]: item["repositories"]
+                    for item in project_list(conn, actor) if item["active"]}
+        # Resolve Git identities outside the read transaction. Unfiltered pages
+        # only need the visible rows, even with a long history of Jobs.
+        paths = [row[0] for row in conn.execute(
+            "SELECT DISTINCT cwd FROM jobs WHERE principal=?", (actor,))] if projects and filtered else []
+    owners = {}
+    for name, repositories in projects.items():
+        for repository in repositories:
+            owners[repository] = name if repository not in owners else ""
+    return {name: len(repos) for name, repos in projects.items()}, owners, paths
+
+
+def _job_projects(paths, owners):
+    from .memory_scope import checkout_repository
+
+    if not owners:
+        return {}
+    roots = {}
+    result = {}
+    for path in paths:
+        if not path or path in result:
+            continue
+        root = checkout_scope(Path(path))
+        if root not in roots:
+            try:
+                verified = (root / ".git").is_dir() and root.resolve(strict=True) == root
+                roots[root] = owners.get(checkout_repository(root), "") if verified else ""
+            except (OSError, RuntimeError, ValueError):
+                roots[root] = ""
+        result[path] = roots[root]
+    return result
+
+
 def monitor_snapshot(state, actor, maintenance, *, page=0, focus=None, kind=None, status=None,
-                     activity=False, project=None, roots=()):
+                     activity=False, project=None, include_projects=True):
     size = 10
-    roots = set(roots)
+    queue = Jobs(state, read_only=True) if os.path.lexists(state / "jobs.sqlite3") else None
+    projects, owners, paths = _monitor_projects(queue if include_projects else None, actor, project is not None)
+    associations = _job_projects(paths, owners)
     history = []
     for record in maintenance_records(maintenance.store):
         req = record["request"]
@@ -272,24 +313,16 @@ def monitor_snapshot(state, actor, maintenance, *, page=0, focus=None, kind=None
     def order(row):
         return row["created_at"], row["type"], row["job_id"]
 
-    @lru_cache(maxsize=128)
-    def association(path):
-        if not path:
-            return ""
-        cwd = Path(path)
-        return next((str(folder) for folder in (cwd, *cwd.parents) if str(folder) in roots), "")
-
     def matches(row):
         if kind and kind != row["type"] or status and status != row["state"]:
             return False
         if activity and row["state"] not in {"QUEUED", "RUNNING", "ACCEPTED"}:
             return False
-        return project is None or project == association(row["cwd"])
+        return project is None or project == associations.get(row["cwd"], "")
 
     history.sort(key=order, reverse=True)
     counts = {"terminal": Counter(), "maintenance": Counter()}
-    source = (Jobs(state, read_only=True).monitor(actor) if os.path.lexists(state / "jobs.sqlite3")
-              else nullcontext(((), 0, 0, set())))
+    source = queue.monitor(actor) if queue else nullcontext(((), 0, 0, set()))
     # Keep the requested page and current page only. A newly admitted Job
     # may move the focused ID to a different page during a refresh.
     total, current, selected = 0, [], []
@@ -310,10 +343,14 @@ def monitor_snapshot(state, actor, maintenance, *, page=0, focus=None, kind=None
     if not selected:
         selected, page = current, max(0, (total - 1) // size)
     jobs = [dict(row) for row in selected]
+    if project is None:
+        associations = _job_projects((job["cwd"] for job in jobs), owners)
     for job in jobs:
+        job["project"] = associations.get(job["cwd"], "")
         if job["state"] == "QUEUED" and overlaps(checkout_scope(Path(job["cwd"])), scopes):
             job["cwd_overlap"] = True
-    return {"jobs": jobs, "page": page, "total": total, "counts": counts, "more": (page + 1) * size < total,
+    return {"jobs": jobs, "projects": projects, "page": page, "total": total, "counts": counts,
+            "more": (page + 1) * size < total,
             "running": running, "unconfirmed": unconfirmed, "slots": SLOT_LIMIT,
             "states": {"terminal": STATES, "maintenance": sorted(MAINTENANCE_STATES)}}
 
@@ -630,6 +667,8 @@ def main():
             state = root / "state"
             if args.snapshot:
                 filters = json.loads(sys.stdin.read(1048576)) if args.page else {}
+                # A Job may inspect the queue, but cannot enumerate the operator's projects.
+                filters["include_projects"] = "PROJECT_OS_JOB_EVIDENCE" not in os.environ
                 result = monitor_snapshot(state, verifier.subject, maintenance, **filters)
             elif args.maintenance:
                 if len(args.maintenance) != 64 or any(ch not in "0123456789abcdef" for ch in args.maintenance):

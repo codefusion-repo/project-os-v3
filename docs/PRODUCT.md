@@ -7,7 +7,7 @@
 | Superficie | Responsabilidad |
 |---|---|
 | Windows | `luchtar` selecciona una Ubuntu dedicada, coordina la preparación y abre la TUI. Solo la autoridad Windows puede confirmar las propuestas administrativas. |
-| Ubuntu | El usuario operativo conserva herramientas, sesiones y proyectos en Linux. La TUI administra una distribución por ruta gestionada. La lista de proyectos es una preferencia privada. |
+| Ubuntu | El usuario operativo conserva herramientas, sesiones y proyectos en Linux. La TUI administra una distribución por ruta gestionada. **Proyectos** gestiona la memoria privada del operador. Las cuentas de proveedores se administran en **Integraciones**. |
 | ChatGPT | GitHub Connector opera sobre GitHub con permisos propios. [Local Bridge](../local-bridge/README.md) ejecuta Jobs en Ubuntu. Codex es una CLI opcional que comparte el mismo terminal y usuario. |
 
 En el WSL dedicado selecciona el destino por su identificador nativo. AWS admite varios perfiles de IAM Identity Center, OCI varios perfiles de firma API y Google Cloud y Firebase varias cuentas nativas con selección de proyecto por operación. Supabase, Vercel y Netlify admiten sesiones de CLI aisladas por cuenta. Cloudflare separa los API tokens de Workers por ID de cuenta. Las credenciales de servicio permanecen separadas de las sesiones del operador.
@@ -299,9 +299,13 @@ Cada operador tiene un historial por proyecto. Frontend, backend y otros reposit
 
 ### Alta inicial de un proyecto
 
-1. En **Proyectos → Memoria de proyectos → Crear proyecto** escribe el nombre. Marca todos los checkouts o introduce sus rutas. Las preferencias de carpetas del menú Proyectos sirven como sugerencias. Solo cuentan los orígenes Git verificados.
+1. En **Proyectos → Crear proyecto** escribe el nombre. Luchtar busca checkouts en tu directorio personal y muestra el origen GitHub y la ruta local. Marca uno o varios con Espacio. Si falta uno, usa **Ingresar ruta de repositorio**. Una subcarpeta se resuelve a la raíz del checkout.
 2. Comprueba los repositorios marcados y elige **Guardar proyecto**. Compartirán el historial completo, incluidos los recuerdos disponibles de la 2.8. Para cancelar antes de guardar, pulsa Esc o selecciona **Volver**.
 3. En las instrucciones privadas del proyecto de ChatGPT usa la [entrada de Browser Chat](../adapters/browser-chat.md). Sustituye el JSON vacío por la salida de Luchtar, que contiene únicamente `project_ref`. Nunca lo pegues en el chat, en un informe ni en un archivo del repositorio. Al actualizar desde la 2.8 refresca el catálogo del complemento para que `memory_context` acepte la referencia y deje de pedir un repositorio.
+
+La búsqueda local es acotada. Excluye la instalación central y admite el checkout de desarrollo de Luchtar. Las rutas privadas de la lista anterior sirven para localizar repositorios, incluso si quedaron fuera de la búsqueda. Luchtar conserva esa lista sin modificarla. Detectar un repositorio no activa la memoria ni concede acceso.
+
+En **Proyectos** selecciona un proyecto para consultar su estado y sus miembros. **Editar repositorios** parte de la selección actual. Si falta un checkout, ingresa su ruta o desmárcalo para retirarlo. **Mostrar referencia de Browser Chat** recupera la referencia vigente. En **Job Monitor → Filtrar por proyecto** puedes consultar [todos los Jobs de sus repositorios](../local-bridge/README.md#admisión-y-limpieza).
 
 En una terminal interactiva, `luchtar memory bind` también guarda el proyecto en un paso. Ejecuta este ejemplo en la carpeta que contiene ambos checkouts.
 
@@ -312,7 +316,7 @@ luchtar memory projects
 
 Para un proyecto nuevo sin rutas se toma el checkout actual. Para uno existente, `luchtar memory bind "Tienda"` recupera la referencia o reactiva el proyecto. Si especificas rutas reemplazas la lista completa, igual que con **Editar repositorios**. Mantener el proyecto activo conserva su referencia. Un cambio de miembros invalida los permisos anteriores de chats y Jobs. El siguiente acceso de Browser Chat requiere otra lectura con la misma referencia.
 
-Al elegir **Desactivar** o ejecutar `luchtar memory unbind "Tienda"`, confirma el nombre para revocar el acceso sin borrar notas. Al reactivar se genera otra referencia. Reemplaza el bloque privado. Un chat asociado nunca puede pasar a otro proyecto.
+Al elegir **Desactivar memoria** o ejecutar `luchtar memory unbind "Tienda"`, confirma el nombre para revocar el acceso sin borrar notas. Para cambiar los miembros antes de devolverles acceso, usa **Editar repositorios y reactivar**. Al reactivar se genera otra referencia. Reemplaza el bloque privado. Un chat asociado nunca puede pasar a otro proyecto.
 
 ### Primer acceso y continuidad
 

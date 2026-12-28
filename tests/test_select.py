@@ -517,7 +517,7 @@ class AdministrationTerminal(unittest.TestCase):
                 wait_for("Esc volver".encode())
                 for fragment in ("LUCHTAR", "Menú principal", "Local Bridge",
                                  "Conexión Browser comprobada", "última verificación:",
-                                 "Carpetas vinculadas y memoria de los agentes",
+                                 "Gestionar la memoria de los agentes",
                                  "Instalar y conectar proveedores", "Consultar ejecuciones y resultados",
                                  "Cerrar la interfaz. Revisa antes los Jobs activos"):
                     self.assertIn(fragment.encode(), data)
@@ -538,10 +538,10 @@ class AdministrationTerminal(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             kit = install(Path(temp) / "kit")
             script = ("import runpy; T=runpy.run_path(" + repr(str(kit / "tools/administration_tui.py")) +
-                      ")['Terminal']; print('RESULT:', T().menu('Agregar carpeta', "
-                      "[('a','Repo A'),('b','Repo B'),('add','Agregar seleccionados'),"
-                      "('manual','Ingresar ruta manualmente'),('back','Volver')], "
-                      "multiple=True,actions=('add','manual','back')))")
+                      ")['Terminal']; print('RESULT:', T().menu('Repositorios del proyecto', "
+                      "[('a','Repo A'),('b','Repo B'),('save','Guardar proyecto'),"
+                      "('manual','Ingresar ruta de repositorio'),('back','Volver')], "
+                      "multiple=True,actions=('save','manual','back')))")
             master, slave = pty.openpty()
             termios.tcsetwinsize(slave, (24, 100))
             proc = subprocess.Popen([sys.executable, "-c", script], stdin=slave,
@@ -556,11 +556,11 @@ class AdministrationTerminal(unittest.TestCase):
                         self.fail(f"Missing {marker!r}: {data[-2048:]!r}")
                     data.extend(os.read(master, 65536))
             try:
-                wait_for(b"Agregar seleccionados")
+                wait_for(b"Guardar proyecto")
                 self.assertIn(b"[ ] Repo A", data)
-                self.assertNotIn(b"[ ] Agregar seleccionados", data)
+                self.assertNotIn(b"[ ] Guardar proyecto", data)
                 os.write(master, b" \x0e \x0e\r")
-                wait_for(b"RESULT: ('add', ['a', 'b'])")
+                wait_for(b"RESULT: ('save', ['a', 'b'])")
                 self.assertEqual(proc.wait(timeout=8), 0)
             finally:
                 if proc.poll() is None:

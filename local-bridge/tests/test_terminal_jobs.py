@@ -18,6 +18,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from project_os_bridge import memory_scope
 from project_os_bridge.artifacts import Artifacts
 from project_os_bridge.core import Jobs, LOG_LIMIT
 from project_os_bridge.maintenance import Maintenance
@@ -41,6 +42,11 @@ class TerminalJobs(unittest.TestCase):
     def status(self, ident):
         return self.jobs.get(self.actor, ident)
 
+    def checkout(self, folder, repo):
+        subprocess.run(["git", "init", "-q", str(folder)], check=True)
+        subprocess.run(["git", "remote", "add", "origin", f"https://github.com/{repo}.git"], cwd=folder, check=True)
+        return folder
+
     def test_monitor_pages_preserve_focus_filters_counts_and_owner(self):
         from project_os_bridge.admin import monitor_snapshot
         service = Maintenance(self.root, self.cwd)
@@ -63,14 +69,90 @@ class TerminalJobs(unittest.TestCase):
         second = read(focus=ordered[-1])
         self.assertEqual((second["page"], second["more"]), (1, False))
         self.assertEqual([row["job_id"] for row in second["jobs"]], [ordered[-1], "f"*64])
-        roots = [str(self.cwd), str(nested)]
-        page = read(project=str(self.cwd), roots=roots, page=3, status="QUEUED")
+        self.assertEqual(first["projects"], {})
+        self.checkout(self.cwd, "test/outer")
+        self.checkout(nested, "test/inner")
+        with self.jobs.transaction() as conn:
+            memory_scope.configure_project(conn, self.actor, "Outer", ["test/outer"])
+            memory_scope.configure_project(conn, self.actor, "Inner", ["test/inner"])
+        page = read(project="Outer", page=3, status="QUEUED")
         self.assertEqual((page["page"], page["total"], page["jobs"][0]["job_id"]), (0, 1, ids[0]))
         self.assertEqual(page["counts"], {"terminal": {"QUEUED": 11}, "maintenance": {"ACCEPTED": 1}})
-        self.assertEqual(read(project="", roots=roots)["total"], 1)
+        self.assertEqual(read(project="")["total"], 1)
+        self.assertEqual(read(project="Inner")["total"], 10)
         self.jobs.cancel_queued()
         self.assertEqual(read(activity=True, kind="terminal")["total"], 0)
         self.assertEqual(read(activity=True)["jobs"][0]["job_id"], "f"*64)
+
+    def test_monitor_one_project_across_checkouts_before_paging_without_mutating_jobs(self):
+        from project_os_bridge.admin import monitor_snapshot
+        service = Maintenance(self.root, self.cwd)
+        def read(**filters):
+            return monitor_snapshot(self.root, self.actor, service, **filters)
+
+        web = self.checkout(self.cwd / "front", "Team/Web")
+        api = self.checkout(self.root / "elsewhere" / "api", "team/api")
+        sub = api / "src"
+        sub.mkdir()
+        other = self.checkout(self.cwd / "other", "team/other")
+        with self.jobs.transaction() as conn:
+            memory_scope.configure_project(conn, self.actor, "Store", ["team/web", "team/api"])
+            memory_scope.configure_project(conn, self.actor, "Lab", ["team/other"])
+            memory_scope.configure_project(conn, "other", "Foreign", ["team/web"])
+        paths = (web, sub, api)
+        ids = [self.jobs.submit(self.actor, "true", str(paths[i % 3]), str(i))["job_id"] for i in range(12)]
+        self.jobs.submit("other", "true", str(web), "private")
+        self.jobs.submit(self.actor, "true", str(other), "lab")
+        self.jobs.submit(self.actor, "true", str(self.cwd), "plain")
+        before = self.jobs.db.read_bytes()
+        with patch.object(memory_scope, "checkout_repository", wraps=memory_scope.checkout_repository) as lookup:
+            page = read(project="Store", activity=True, kind="terminal", status="QUEUED")
+        self.assertEqual(sum(call.args == (api,) for call in lookup.call_args_list), 1)
+        self.assertEqual(page["projects"], {"Lab": 1, "Store": 2})
+        self.assertEqual((page["total"], page["more"], len(page["jobs"])), (12, True, 10))
+        self.assertEqual(page["counts"]["terminal"], {"QUEUED": 14})
+        following = read(project="Store", page=1)
+        rows = page["jobs"] + following["jobs"]
+        self.assertCountEqual([row["job_id"] for row in rows], ids)
+        self.assertEqual({row["project"] for row in rows}, {"Store"})
+        self.assertEqual(read(project="Store", focus=following["jobs"][0]["job_id"])["page"], 1)
+        self.assertEqual(read(project="")["total"], 1)
+        self.assertEqual(read(project="Lab")["total"], 1)
+        self.assertEqual(read(project="Foreign")["total"], 0)
+        self.assertEqual({job["project"] for job in read()["jobs"]}, {"Lab", "Store", ""})
+        private = read(include_projects=False)
+        self.assertEqual((private["projects"], private["total"]), ({}, 14))
+        self.assertFalse(any(job["project"] for job in private["jobs"]))
+        self.assertEqual(self.jobs.db.read_bytes(), before)
+
+    def test_monitor_ambiguous_missing_changed_and_inactive_members_stay_unassigned(self):
+        from project_os_bridge.admin import monitor_snapshot
+        service = Maintenance(self.root, self.cwd)
+        def unassigned():
+            page = monitor_snapshot(self.root, self.actor, service, project="")
+            return {row["job_id"] for row in page["jobs"]}
+
+        web = self.checkout(self.cwd / "web", "team/web")
+        api = self.checkout(self.cwd / "api", "team/api")
+        front = self.jobs.submit(self.actor, "true", str(web), "web")["job_id"]
+        back = self.jobs.submit(self.actor, "true", str(api), "api")["job_id"]
+        with self.jobs.transaction() as conn:
+            memory_scope.configure_project(conn, self.actor, "Store", ["team/web", "team/api"])
+            memory_scope.configure_project(conn, self.actor, "Lab", ["team/web"])
+        self.assertEqual(unassigned(), {front})
+        with self.jobs.transaction() as conn:
+            memory_scope.configure_project(conn, self.actor, "Lab", None)
+        self.assertEqual(unassigned(), set())
+        subprocess.run(["git", "remote", "set-url", "origin", "https://github.com/team/other"], cwd=api, check=True)
+        self.assertEqual(unassigned(), {back})
+        moved = web.rename(self.cwd / "moved")
+        self.assertEqual(unassigned(), {front, back})
+        web.symlink_to(moved)
+        self.assertEqual(unassigned(), {front, back})
+        with self.jobs.transaction() as conn:
+            memory_scope.configure_project(conn, self.actor, "Store", None)
+        page = monitor_snapshot(self.root, self.actor, service)
+        self.assertEqual((page["projects"], page["total"]), ({}, 2))
 
     def test_log_removal_commits_after_both_unlinks_and_is_retryable(self):
         ident = self.submit("false", "remove")
