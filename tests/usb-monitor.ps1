@@ -255,6 +255,7 @@ Write-Host 'Legacy action migration passed'
     $gateOpen = $true
     $blocked = $false
     $taskFailure = $false
+    $replaceClient = $false
     function Get-CimInstance { return $inputs }
     function Get-PnpDeviceProperty { return @{Data=$mobile.InstanceId} }
     function Get-UsbInventory { return $list }
@@ -291,6 +292,7 @@ Write-Host 'Legacy action migration passed'
         $trace.Add($Action)
         if ($Action -eq 'usb-enroll') {
             Check ($Fingerprint -ceq (Get-UsbIdentity $mobile)) 'pinned phone'
+            if ($replaceClient) { $mobile.ClientIPAddress = 'other' }
         } elseif ($Action -eq 'usb-state') {
             if ($blocked) { return 'busy' }
             return 'idle'
@@ -341,6 +343,12 @@ Write-Host 'Legacy action migration passed'
     Expect-Failure { Add-Fixture } 'monitor failure'
     Check (($trace -join ',') -ceq 'lock-add,attach,usb-enroll,detach,monitor,usb-revoke,unregister') 'rollback shared enrollment'
     $trace.Clear()
+    $replaceClient = $true
+    Expect-Failure { Add-Fixture } 'Cambio el cliente USB'
+    Check (($trace -join ',') -ceq 'lock-add,attach,usb-enroll,usb-revoke') 'never detach a replacement client'
+    Check ($mobile.ClientIPAddress -ceq 'other') 'other client still connected'
+    $trace.Clear()
+    $mobile.ClientIPAddress = $null
     $prior = $mobile.Clone()
     $mobile.BusId = '2-6'
     Expect-Failure { Enable-AndroidSharing $prior } 'Cambio el telefono'

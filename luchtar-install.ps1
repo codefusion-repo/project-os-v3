@@ -878,6 +878,10 @@ function Enable-AndroidSharing($Selected) {
 function Register-AndroidPhone($Name, $Device, $TaskName, $Target, [switch]$FromMenu) {
     $fingerprint = Get-UsbIdentity $Device
     $null = Connect-TrustedUsb $Name $fingerprint $Device -Enroll -Exclusive:$FromMenu
+    if ($FromMenu) {
+        $client = Get-EnrollmentClient $Device $fingerprint
+        if (!$client) { throw 'No se confirmo la conexion USB temporal.' }
+    }
     $enrolled = $false
     $created = $false
     try {
@@ -886,7 +890,7 @@ function Register-AndroidPhone($Name, $Device, $TaskName, $Target, [switch]$From
             $enrolled = $true
         } finally {
             # The menu borrows the device only for Linux to attest its ADB interface.
-            if ($FromMenu) { Restore-AndroidPhone $Device $fingerprint }
+            if ($FromMenu) { Restore-AndroidPhone $Device $fingerprint $client }
         }
         Register-UsbMonitor $TaskName $Name $Target
         $created = $true
@@ -897,15 +901,21 @@ function Register-AndroidPhone($Name, $Device, $TaskName, $Target, [switch]$From
     }
 }
 
-function Restore-AndroidPhone($Selected, $Fingerprint) {
+function Get-EnrollmentClient($Selected, $Fingerprint) {
     $attached = Find-TrustedUsb @(Get-UsbInventory) $Fingerprint
     if (!$attached -or $attached.BusId -ne $Selected.BusId -or
         $attached.PersistedGuid -ne $Selected.PersistedGuid) { throw 'Cambio el telefono durante el registro.' }
-    if (!$attached.ClientIPAddress) { return }
-    $null = Invoke-Usbipd "detach --busid $($attached.BusId)"
+    return $attached.ClientIPAddress
 }
 
-function Invoke-AndroidMenu($Name, $Mode, $Existing, $TaskName, $Target) {
+function Restore-AndroidPhone($Selected, $Fingerprint, $Client) {
+    $current = Get-EnrollmentClient $Selected $Fingerprint
+    if (!$current) { return }
+    if (!$Client -or $Client -cne $current) { throw 'Cambio el cliente USB. Se conserva su conexion.' }
+    $null = Invoke-Usbipd "detach --busid $($Selected.BusId)"
+}
+
+function Invoke-AndroidMenu($Name, [ValidateSet('Registrar','Revocar')]$Mode, $Existing, $TaskName, $Target) {
     if ($Mode -eq 'Registrar') {
         if ($Existing) { throw 'Ya existe un supervisor. Revisa el estado USB.' }
         $selected = Get-AndroidCandidate
@@ -1179,7 +1189,7 @@ function Open-Luchtar([string]$Name, $Selection, $Saved, $Prepared, $Retry) {
                 try { Invoke-AndroidUsb $Name $mode $null $PSCommandPath -FromMenu }
                 catch {
                     $reason = $_.Exception.Message
-                    if ($reason -notmatch '^(Conecta un solo|Cambio el telefono|No hay un telefono|Ya existe un supervisor|Registro ocupado|Espera a que termine|Tarea USB ajena)') {
+                    if ($reason -notmatch '^(Conecta un solo|Cambio el telefono|Cambio el cliente USB|No hay un telefono|Ya existe un supervisor|Registro ocupado|Espera a que termine|Tarea USB ajena)') {
                         $reason = 'Operacion USB sin confirmar. Revisa usbipd, los permisos de Windows y el estado del telefono.'
                     }
                     Write-Warning $reason

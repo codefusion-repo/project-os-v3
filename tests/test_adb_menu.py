@@ -86,6 +86,7 @@ class AdbMenu(unittest.TestCase):
         self.devices.query.side_effect = OSError()
         info, options = self.menu()
         self.assertIn("no disponible", info[0])
+        self.assertIn("servidor ADB", tui.verify_device(self.devices, self.usb, "phone"))
         self.assertTrue({"phone", "usb-remove", "configure", "verify", "disconnect"} <= dict(options).keys())
         self.devices.query.side_effect = None
         self.devices.query.return_value = EMULATORS

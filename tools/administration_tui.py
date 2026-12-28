@@ -331,7 +331,10 @@ def emulator_key(name, observation):
 
 
 def verify_device(devices, usb, key):
-    inventory = devices.query(b"host:devices-l")
+    try:
+        inventory = devices.query(b"host:devices-l")
+    except OSError:
+        return "No se pudo consultar el servidor ADB. Comprueba ADB en Windows."
     if key == "phone":
         status = phone_status(devices, usb, inventory, verify=True)
         return "Teléfono USB · " + (status or "Sin registro")
@@ -968,13 +971,11 @@ class Administration:
         provider = self.providers.NATIVE["ADB"]
         while True:
             installed = self.providers.native_detect(provider)
-            def snapshot():
-                return adb_menu(devices, usb, installed)
 
             async def refresh(_focus):
-                return await asyncio.to_thread(snapshot)
+                return await asyncio.to_thread(adb_menu, devices, usb, installed)
 
-            info, options = snapshot()
+            info, options = adb_menu(devices, usb, installed)
             choice = self.ui.menu("ADB", options, descriptions=info, live=refresh)
             if choice in (None, "back"):
                 return
