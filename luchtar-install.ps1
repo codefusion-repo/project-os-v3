@@ -567,11 +567,13 @@ function Register-Luchtar($Source, $Target, $Key) {
 }
 
 # Bind a stable USB instance to the WSL operator. Never persist a BUSID.
-function Get-UsbIdentity($Device) {
+function Get-UsbIdentity($Device, [switch]$UsbId) {
     if ($Device.InstanceId -notmatch '^USB\\VID_([0-9a-f]{4})&PID_([0-9a-f]{4})\\([a-z0-9._-]{6,128})$') {
         return $null
     }
-    $value = ($Matches[1] + ':' + $Matches[2] + ':' + $Matches[3]).ToLowerInvariant()
+    $pair = ($Matches[1] + ':' + $Matches[2]).ToLowerInvariant()
+    if ($UsbId) { return $pair }
+    $value = $pair + ':' + $Matches[3].ToLowerInvariant()
     return Get-Sha256 ([Text.Encoding]::ASCII.GetBytes($value))
 }
 
@@ -659,13 +661,49 @@ function Connect-TrustedUsb($Name, $Fingerprint, $Device, [switch]$Enroll) {
     return $true
 }
 
+# Only the enrolled fingerprint and VID:PID cross into WSL, as the normal user.
+function Invoke-UsbInventoryHint($Name, $Fingerprint, $UsbId) {
+    $arguments = @('--distribution', $Name, '--cd', '~', '--exec', '/usr/bin/python3', '-IB',
+        '.local/share/luchtar/local-bridge/src/project_os_bridge/android_usb.py')
+    if ($Fingerprint -or $UsbId) {
+        if ($Fingerprint -cnotmatch '\A[0-9a-f]{64}\z' -or $UsbId -cnotmatch '\A[0-9a-f]{4}:[0-9a-f]{4}\z') {
+            throw 'Inventario USB incompatible.'
+        }
+        $arguments += @($Fingerprint, $UsbId)
+    }
+    $result = & $script:Wsl @arguments 2>$null
+    if (!$LASTEXITCODE) { return ($result -join '').Replace([string][char]0, '').Trim() }
+}
+
+function Sync-UsbInventory($Name, $Progress) {
+    if ($Progress.NextInventory -gt [DateTime]::UtcNow) { return }
+    $Progress.Stage = 'INVENTARIO'
+    $fingerprint = Invoke-UsbInventoryHint $Name
+    if ($fingerprint -cmatch '\A[0-9a-f]{64}\z') {
+        $device = Find-TrustedUsb @(Get-UsbInventory) $fingerprint
+        if (!$device) { return }
+        $null = Invoke-UsbInventoryHint $Name $fingerprint (Get-UsbIdentity $device -UsbId)
+    }
+    # Recheck even after a fast restart of WSL or an update of the kit.
+    $Progress.NextInventory = [DateTime]::UtcNow.AddSeconds(30)
+}
+
+function Test-UsbDistributionRunning($Name) {
+    return $Name -in ((Get-WslText @('--list','--running','--quiet')) -split '\r?\n')
+}
+
 function Sync-TrustedUsb($Name, $Progress = @{}) {
     $Progress.Stage = 'WSL'
-    $running = (Get-WslText @('--list','--running','--quiet')) -split '\r?\n'
-    if ($Name -notin $running) { return }
+    if (!(Test-UsbDistributionRunning $Name)) {
+        $Progress.Remove('NextInventory')
+        return
+    }
     $Progress.Stage = 'RESERVA'
     $fingerprint = Invoke-UsbEntry $Name 'usb-state'
-    if ($fingerprint -eq 'idle') { return }
+    if ($fingerprint -eq 'idle') {
+        Sync-UsbInventory $Name $Progress
+        return
+    }
     $Progress.Stage = 'INVENTARIO'
     $device = Find-TrustedUsb @(Get-UsbInventory) $fingerprint
     if (!$device) { return }
@@ -765,12 +803,19 @@ function Update-UsbMonitor($Name, $Task, $Target) {
     if ($Task.Principal.RunLevel -ne 'Limited' -or $Task.Principal.LogonType -ne 'Interactive') {
         throw 'Tarea USB ajena. Se conserva.'
     }
-    if (!(Test-LegacyUsbTask $Task $Name $Target)) { return }
+    $legacy = Test-LegacyUsbTask $Task $Name $Target
+    if (!(Test-UsbDistributionRunning $Name)) { throw 'Abre Luchtar antes de actualizar el supervisor USB.' }
     if ((Invoke-UsbEntry $Name 'usb-state') -cne 'idle') { throw 'Espera el fin de la sesion USB.' }
-    $params = Get-UsbAction $Name $Target
-    $action = New-ScheduledTaskAction @params
-    $null = Set-ScheduledTask -TaskPath '\' -TaskName $Task.TaskName -Action $action
-    Write-Host 'Accion actualizada para el proximo inicio de sesion. No se detuvo el supervisor actual.'
+    if ($legacy) {
+        $params = Get-UsbAction $Name $Target
+        $action = New-ScheduledTaskAction @params
+        $null = Set-ScheduledTask -TaskPath '\' -TaskName $Task.TaskName -Action $action
+        Write-Host 'Accion actualizada para el proximo inicio de sesion. No se detuvo el supervisor actual.'
+    }
+    # The running task still has the previous script in memory until next logon.
+    Sync-UsbInventory $Name @{}
+    if ((Invoke-UsbInventoryHint $Name) -ceq 'ready') { Write-Host 'Inventario USB disponible.' }
+    else { Write-Host 'Inventario pendiente. Revisa el Bridge actualizado y la conexion del telefono registrado.' }
 }
 
 function Register-UsbMonitor($TaskName, $Name, $Target) {

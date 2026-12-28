@@ -32,7 +32,7 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
 from starlette.routing import Route, Router
 
-from .android import isolated
+from .android import pin_target
 from .artifacts import Artifacts
 from .core import Jobs, SLOT_LIMIT, digest
 from .diagnostics import Diagnostics, Section
@@ -87,8 +87,8 @@ class TypeText(BaseModel):
 
 class AndroidQA(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    usb_id: Annotated[StrictStr, Field(pattern=r"^[a-fA-F0-9]{4}:[a-fA-F0-9]{4}$")] | None = None
-    emulator: Annotated[StrictStr, Field(pattern=r"^emulator-[0-9]{4,5}$")] | None = None
+    usb_id: Annotated[StrictStr, Field(pattern=r"^(auto|[a-fA-F0-9]{4}:[a-fA-F0-9]{4})$")] | None = None
+    emulator: Annotated[StrictStr, Field(pattern=r"^(auto|emulator-[0-9]{4,5})$")] | None = None
     instance: Annotated[StrictStr, Field(pattern=r"^[a-f0-9]{64}$")] | None = None
     receipt_id: FrameId | None = None
     apk_id: FrameId | None = None
@@ -274,22 +274,22 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
         """Queue native argv or an explicit POSIX shell script. Runs as the service user.
         Set create_cwd to create a missing directory under an existing parent when dispatched.
         Commands may affect local and remote state. Reuse the request key only for identical input.
-        Set android_qa only for the registered USB phone or a pinned emulator.
+        For authorized Android QA choose exactly one destination. Use emulator="auto"
+        for the only Windows emulator, or usb_id="auto" for the enrolled USB phone.
+        Never ask for hardware identifiers. The Bridge pins the device and protects ADB.
         Inputs require an approved QA receipt and fixed one-shot names.
         Only supply apk_id with explicit permission to install, launch and remove a disposable QA APK.
         Only set visual_ttl_ms for a cooperating QA producer. It limits gesture age.
         """
         actor = actor_for_request()
 
-        if android_qa is not None and not isolated():
-            raise ToolError("ANDROID_ISOLATION_REQUIRED")
         target = android_qa.model_dump(exclude_none=True) if android_qa is not None else None
         chat = conversation(ctx, actor)
         visual = None if visual_ttl_ms is None else {"ttl_ms": visual_ttl_ms, "binding": visual_binding()}
 
         return await call(lambda: admit(lambda: jobs.submit(
             actor, command, cwd, request_key, stdin, label,
-            create_cwd=create_cwd, visual=visual, android_qa=target,
+            create_cwd=create_cwd, visual=visual, android_qa=target, resolve_android=pin_target,
             memory_binding=chat.current(jobs) if chat else "",
             authorize=principal)))
 

@@ -947,6 +947,21 @@ class AuthTests(unittest.TestCase):
             self.assertEqual({option["type"] for option in stdin_schema["anyOf"]}, {"string", "null"})
             self.assertIn("INVALID_TOOL_ARGUMENT", tool("submit_terminal_job", True, command=["true"],
                           cwd=str(workspace), request_key="object-stdin", stdin={"fragments": []}))
+            android = {"command": ["true"], "cwd": str(workspace), "request_key": "auto"}
+            for invalid in ({}, {"usb_id": "auto", "emulator": "auto"}):
+                self.assertIn("ANDROID_SELECT_ONE_TARGET", tool("submit_terminal_job", True,
+                              android_qa=dict(invalid, package="org.example.qa"), **android))
+            target = {"package": "org.example.qa", "emulator": "auto"}
+            pin = dict(target, emulator="emulator-5554", instance="a" * 64)
+            with patch("project_os_bridge.authenticated.pin_target", return_value=pin) as resolve:
+                queued = tool("submit_terminal_job", android_qa=target, **android)
+                tool("cancel_job", job_id=queued["job_id"])
+                replay = tool("submit_terminal_job", android_qa=target, **android)
+                self.assertEqual(queued["job_id"], replay["job_id"])
+                self.assertTrue(replay["reused"])
+                resolve.assert_called_once_with(target)
+                self.assertIn("REQUEST_KEY_CONFLICT", tool("submit_terminal_job", True,
+                              android_qa={"package": "org.example.qa", "usb_id": "auto"}, **android))
             flag = submit_schema["properties"]["create_cwd"]
             self.assertEqual(flag["type"], "boolean")
             self.assertIs(flag["default"], False)

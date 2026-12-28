@@ -36,42 +36,42 @@ def publish(path, code, error):
         os.close(fd)
 
 
-def isolate_adb():
-    """Deny direct TCP connections to the ADB server in this process tree."""
+CONNECT_TCP = 1 << 1
+
+
+def checked(result):
+    if result < 0:
+        raise OSError(ctypes.get_errno(), "ADB isolation unavailable")
+    return result
+
+
+def network_ruleset():
+    """Create a TCP connect ruleset without restricting the calling process."""
     if os.uname().machine not in ("x86_64", "aarch64"):
         raise OSError(errno.ENOSYS, "Landlock unsupported")
     libc = ctypes.CDLL(None, use_errno=True)
 
-    def checked(result):
-        if result < 0:
-            raise OSError(ctypes.get_errno(), "ADB isolation unavailable")
-        return result
-
     # Linux landlock_create_ruleset, landlock_add_rule, landlock_restrict_self.
-    connect_tcp = 1 << 1
-    pair = ctypes.c_uint64 * 2
-    rules = pair(0, connect_tcp)
-    fd = checked(libc.syscall(444, rules, ctypes.sizeof(rules), 0))
+    rules = (ctypes.c_uint64 * 2)(0, CONNECT_TCP)
+    return checked(libc.syscall(444, rules, ctypes.sizeof(rules), 0))
+
+
+def isolate_adb(*, android):
+    """An Android scenario uses inherited sockets only. Other protected Jobs
+    can connect everywhere except the shared ADB port."""
+    fd = network_ruleset()
+    libc = ctypes.CDLL(None, use_errno=True)
     try:
-        # Landlock has port allowlists only. Leave other services unchanged.
-        rule = pair(connect_tcp, 0)
-        for port in range(65536):
-            if port != 5037:
-                rule[1] = port
-                checked(libc.syscall(445, fd, 2, rule, 0))
+        if not android:
+            rule = (ctypes.c_uint64 * 2)(CONNECT_TCP, 0)
+            for port in range(65536):
+                if port != 5037:
+                    rule[1] = port
+                    checked(libc.syscall(445, fd, 2, rule, 0))
         checked(libc.prctl(38, 1, 0, 0, 0))  # PR_SET_NO_NEW_PRIVS
         checked(libc.syscall(446, fd, 0))
     finally:
         os.close(fd)
-
-    # Stack a deny-all TCP connect rule on top of the original 5037 restriction.
-    # An Android child only needs its inherited private Unix sockets.
-    if "PROJECT_OS_ANDROID_FD" in os.environ:
-        restricted = checked(libc.syscall(444, rules, ctypes.sizeof(rules), 0))
-        try:
-            checked(libc.syscall(446, restricted, 0))
-        finally:
-            os.close(restricted)
 
 
 def own(control, outcome, argv):
@@ -93,8 +93,9 @@ def own(control, outcome, argv):
         publish(outcome, None, None)
         return
     try:
-        if os.environ.pop("LUCHTAR_ADB_ISOLATION", None) == "1":
-            isolate_adb()
+        android = "PROJECT_OS_ANDROID_FD" in os.environ
+        if os.environ.pop("LUCHTAR_ADB_ISOLATION", None) == "1" or android:
+            isolate_adb(android=android)
         inherited = tuple(int(os.environ[key]) for key in ("PROJECT_OS_VISUAL_FD", "PROJECT_OS_ANDROID_FD")
                           if key in os.environ)
         child = subprocess.Popen(argv, pass_fds=inherited)

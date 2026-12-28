@@ -48,6 +48,49 @@ function New-UsbFixture {
 
 & {
     $phone = New-UsbFixture
+    $expected = Get-UsbIdentity $phone
+    $events = [Collections.Generic.List[string]]::new()
+    $script:Wsl = 'Test-WslHint'
+    function Test-WslHint {
+        $script:LASTEXITCODE = 0
+        Check (($args[0..7] -join ' ') -ceq '--distribution Distro --cd ~ --exec /usr/bin/python3 -IB .local/share/luchtar/local-bridge/src/project_os_bridge/android_usb.py') 'unprivileged helper'
+        if ($args.Count -eq 8) { return $answer }
+        Check ($args.Count -eq 10 -and $args[8] -ceq $expected -and $args[9] -ceq '1234:abcd') 'no raw serial or busid'
+        $events.Add('hint')
+        return 'ready'
+    }
+    function Get-WslText { $running }
+    function Invoke-UsbEntry($Name, $Action) {
+        Check ($Action -eq 'usb-state') 'no grant during inventory'
+        return 'idle'
+    }
+    function Get-UsbInventory { $events.Add('state'); return $devices }
+    function Invoke-Usbipd { throw 'no attach during inventory' }
+    $running = 'Distro'
+    $answer = $expected
+    $progress = @{}
+    $devices = @($phone, $phone)
+    Sync-TrustedUsb 'Distro' $progress
+    $devices = @($phone)
+    $phone.IsForced = $true
+    Sync-TrustedUsb 'Distro' $progress
+    $phone.IsForced = $false
+    Sync-TrustedUsb 'Distro' $progress
+    Sync-TrustedUsb 'Distro' $progress
+    Check (($events -join ',') -ceq 'state,state,state,hint') 'unique enrolled phone and cache'
+    $running = ''
+    Sync-TrustedUsb 'Distro' $progress
+    Check (!$progress.ContainsKey('NextInventory')) 'forget cache after shutdown'
+    $running = 'Distro'
+    $answer = 'ready'
+    Sync-TrustedUsb 'Distro' $progress
+    Check ($events.Count -eq 4) 'no device enumeration for a valid cache'
+    Expect-Failure { Invoke-UsbInventoryHint 'Distro' $expected 'invalid' } '^Inventario USB incompatible'
+}
+Write-Host 'Automatic USB inventory passed'
+
+& {
+    $phone = New-UsbFixture
     $fingerprint = Get-UsbIdentity $phone
     $trace = [Collections.Generic.List[string]]::new()
     function Get-WslText { 'Distro' }
@@ -160,6 +203,12 @@ Write-Host 'USB retry, permissions and status passed'
     $action = @{Execute=$legacy.Execute; Arguments=$legacy.Argument}
     $task = @{TaskName='fixture'; Actions=@($action); Principal=@{RunLevel='Limited'; LogonType='Interactive'}}
     $updates = [Collections.Generic.List[object]]::new()
+    $inventory = [Collections.Generic.List[string]]::new()
+    $running = ''
+    function Get-WslText { $running }
+    function Sync-UsbInventory($Name) { $inventory.Add($Name) }
+    function Invoke-UsbInventoryHint { 'ready' }
+    function Invoke-Usbipd { throw 'no attach during update' }
     function Invoke-UsbEntry($Name, $Action) {
         Check ($Name -eq 'Distro' -and $Action -eq 'usb-state') 'read-only migration'
         return $requested
@@ -170,6 +219,8 @@ Write-Host 'USB retry, permissions and status passed'
         $updates.Add($Action)
     }
     $requested = 'active'
+    Expect-Failure { Update-UsbMonitor 'Distro' $task $target } 'Abre Luchtar'
+    $running = 'Distro'
     Expect-Failure { Update-UsbMonitor 'Distro' $task $target } 'fin de la sesion'
     $requested = 'idle'
     $task.Principal.RunLevel = 'Highest'
@@ -182,9 +233,14 @@ Write-Host 'USB retry, permissions and status passed'
     $task.Actions = @($action,$action)
     Expect-Failure { Update-UsbMonitor 'Distro' $task $target } 'ajena'
     $task.Actions = @($action)
+    Check (!$inventory.Count) 'no inventory for inactive WSL, busy session or foreign task'
     Update-UsbMonitor 'Distro' $task $target
     $task.Actions = @($updates[0])
+    $requested = 'active'
+    Expect-Failure { Update-UsbMonitor 'Distro' $task $target } 'fin de la sesion'
+    $requested = 'idle'
     Update-UsbMonitor 'Distro' $task $target
+    Check (($inventory -join ',') -ceq 'Distro,Distro') 'sync now on legacy and current actions'
     Check ($updates.Count -eq 1 -and $updates[0].Execute -match 'conhost\.exe$' -and
         $updates[0].Arguments -ceq ('--headless "' + $legacy.Execute + '" ' + $legacy.Argument)) 'single headless action'
 }

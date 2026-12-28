@@ -40,11 +40,16 @@ Desde la raíz del kit, `python3 -IB tools/qa.py "$PROYECTO"` devuelve la raíz 
 
 ### Recuperar la detección del teléfono
 
-En un Bridge con [aislamiento de ADB](SECURITY.md#adb-de-windows-por-job), incluye `android_qa` en `submit_terminal_job` con `usb_id` (VID:PID del inventario autorizado) y `package` (paquete de la variante QA). La raíz del Job identifica el proyecto. Usa el servidor ADB de Windows ya conectado y el registro de confianza existente. Evita abrir `usb-session` en paralelo.
+Para un encargo autorizado, incluye `android_qa` en `submit_terminal_job` con el `package` de QA y **un solo destino**. El Bridge [protege el acceso a ADB](SECURITY.md#adb-de-windows-por-job) automáticamente. En el modo predeterminado espera a que terminen los Jobs activos y reserva el despachador hasta la limpieza. Prepara dependencias y artefactos antes de enviar el escenario.
+
+- Con un único emulador de Windows usa `{"package":"org.example.qa","emulator":"auto"}`. Si hay varios, indica el emulador autorizado por nombre. El Bridge fija el AVD y el arranque al admitir la solicitud.
+- Para el teléfono [registrado en Windows](../docs/PRODUCT.md#recuperación-usbip-de-android-físico) usa `{"package":"org.example.qa","usb_id":"auto"}`. El supervisor obtiene el VID:PID. No pidas identificadores al operador ni abras `usb-session` en paralelo. Si aparece `ANDROID_USB_INVENTORY_PENDING`, comprueba que se ejecuta la versión actual del supervisor, espera al siguiente ciclo y vuelve a consultar antes de actuar. El servidor ADB de Windows debe ver el equipo.
+
+El Bridge conserva los destinos explícitos de clientes anteriores. Un reintento con la misma clave y los mismos parámetros recupera el Job original. Nunca cambies de teléfono a emulador ni a la inversa para resolver un error.
 
 El productor consulta [`qa_android.current(wait=30)`](../tools/qa_android.py). Para diagnóstico, `python3 -IB tools/qa_android.py` imprime solo el estado. La espera reintenta desconexión, transporte cambiado, servidor ausente y estado offline. Cada consulta tiene su propio timeout. Si faltan permisos RSA, hay ambigüedad o se pierde el foco, detén la entrada.
 
-El resultado incluye el estado y una generación local al Job. `READY` exige el destino identificado, arranque completo, usuario 0 y foco en el paquete solicitado. Al cambiar la generación descarta la vinculación anterior. Antes de vincular de nuevo comprueba el perfil, el artefacto, la pantalla desbloqueada y el estado pendiente. No reenvíes acciones. El canal se cierra con el Job. Para un emulador, sustituye `usb_id` por `emulator` (por ejemplo, `emulator-5554`) e `instance` (SHA-256 hexadecimal del nombre del AVD y el identificador de arranque separados por un salto de línea, sin salto final).
+El resultado incluye el estado y una generación local al Job. `READY` exige el destino identificado, arranque completo, usuario 0 y foco en el paquete solicitado. Al cambiar la generación descarta la vinculación anterior. Antes de vincular de nuevo comprueba el perfil, el artefacto, la pantalla desbloqueada y el estado pendiente. No reenvíes acciones. El canal se cierra con el Job. Si el cliente ya conoce el arranque del emulador, puede incluir `instance` (SHA-256 hexadecimal del nombre del AVD y el identificador de arranque separados por un salto de línea, sin salto final).
 
 Por defecto el canal solo observa. Para actuar añade ambos campos a `android_qa`.
 

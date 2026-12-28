@@ -239,7 +239,7 @@ class Jobs:
         return result
 
     def submit(self, actor, command, cwd, request_key, stdin=None, label=None, *, create_cwd=False,
-               visual=None, android_qa=None, memory_binding=None, authorize=lambda: None):
+               visual=None, android_qa=None, resolve_android=None, memory_binding=None, authorize=lambda: None):
         payload = terminal_input(command, cwd, stdin)
         if type(create_cwd) is not bool:
             raise ValueError("INVALID_CREATE_CWD")
@@ -257,7 +257,8 @@ class Jobs:
         # Keep the original conversation grant on replay, outside the client input fingerprint.
         if memory_binding is not None:
             payload["memory_binding"] = memory_binding
-        with self.transaction() as conn:
+
+        def replay(conn):
             authorize()
             existing = conn.execute("SELECT * FROM jobs WHERE principal COLLATE BINARY=? "
                                     "AND request_key COLLATE BINARY=?", (actor, request_key)).fetchone()
@@ -265,6 +266,17 @@ class Jobs:
                 if existing["input_digest"] != fingerprint:
                     raise ValueError("REQUEST_KEY_CONFLICT")
                 return {**self.status(existing), "reused": True}
+
+        if android_qa is not None and resolve_android is not None:
+            # Never reselect hardware on replay or hold a write lock over ADB.
+            with self.transaction(write=False) as conn:
+                if result := replay(conn):
+                    return result
+            payload["android_qa"] = resolve_android(android_qa)
+
+        with self.transaction() as conn:
+            if result := replay(conn):
+                return result
             if conn.execute("SELECT count(*) FROM jobs WHERE state IN ('QUEUED','RUNNING')").fetchone()[0] >= QUEUE_LIMIT:
                 raise ValueError("QUEUE_FULL")
             try:
@@ -454,7 +466,7 @@ class Jobs:
     def reservation_scopes(rows):
         return {checkout_scope(Path(row["cwd"])) for row in rows}
 
-    def claim(self, *, enabled=lambda: True):
+    def claim(self, *, enabled=lambda: True, reserve_android=False):
         with self.transaction() as conn:
             if not enabled():
                 return None
@@ -463,6 +475,12 @@ class Jobs:
                 return None
             reserved = self.reservation_scopes(rows)
             for job in conn.execute("SELECT * FROM jobs WHERE state='QUEUED' ORDER BY sequence"):
+                if reserve_android and rows and "android_qa" in json.loads(job["input"]):
+                    # Never start ADB while an unrestricted process tree can still
+                    # use it. Drain running Jobs without letting new ones overtake.
+                    if any(row["cleanup"] == "unconfirmed" for row in rows):
+                        continue
+                    return None
                 directory = checkout_scope(Path(job["cwd"]))
                 if overlaps(directory, reserved):
                     continue

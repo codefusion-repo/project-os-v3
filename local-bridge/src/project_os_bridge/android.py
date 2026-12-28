@@ -5,21 +5,20 @@ import errno
 import fcntl
 import hashlib
 import os
-from pathlib import Path
 import re
 import shlex
 import socket
-import stat
 import struct
 import threading
 import time
 
 from .android_input import guarded_input, integrity_check, unlocked
+from .android_usb import POLICY, read_hint, registered
+from .process_owner import network_ruleset
 from .visual import MAX_IMAGE, PNG
 
 
 ANDROID_FD = "PROJECT_OS_ANDROID_FD"
-POLICY = Path("/etc/luchtar-android-usb")
 _ANDROID = threading.Lock()
 
 
@@ -118,9 +117,7 @@ def _observe(usb_id, package, expected, query, foreground, emulator):
     if serial is None:
         return candidate
     if emulator:
-        identity = _shell(candidate.transport, b"getprop ro.boot.qemu.avd_name; "
-                          b"cat /proc/sys/kernel/random/boot_id", emulator)
-        if len(identity.splitlines()) != 2 or hashlib.sha256(identity).hexdigest() != expected:
+        if _emulator_boot(candidate.transport, emulator) != expected:
             return Observation("UNSTABLE")
         ready = foreground(candidate.transport, package, emulator)
     else:
@@ -148,13 +145,56 @@ def observe(usb_id=None, package=None, *, policy, query=_query, foreground=_fore
 
 
 def _registered(file):
-    info = os.fstat(file.fileno())
-    if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o640
-            or info.st_uid != 0 or info.st_gid != os.getgid() or info.st_nlink != 1
-            or not os.path.samestat(info, POLICY.lstat())):
-        return None
-    data = os.pread(file.fileno(), 66, 0)
-    return data[:-1] if re.fullmatch(rb"[0-9a-f]{64}\n", data) else None
+    return registered(file, POLICY)
+
+
+def _emulator_boot(transport, emulator):
+    data = _shell(transport, b"getprop ro.boot.qemu.avd_name; cat /proc/sys/kernel/random/boot_id", emulator)
+    if not re.fullmatch(rb"[^\r\n]+\r?\n[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", data):
+        raise ConnectionAbortedError
+    return hashlib.sha256(data).hexdigest()
+
+
+def _emulator_candidate(selection):
+    inventory = _query(b"host:devices-l")
+    name = selection
+    if selection == "auto":
+        names = [row[0] for row in map(bytes.split, inventory.splitlines())
+                 if row and re.fullmatch(rb"emulator-[0-9]{4,5}", row[0])]
+        if len(names) != 1:
+            raise ValueError("ANDROID_EMULATOR_NOT_UNIQUE")
+        name = names[0].decode("ascii")
+    candidate, serial = _select(inventory, None, None, name)
+    if serial is None:
+        raise ValueError("ANDROID_" + candidate.status)
+    return name, candidate
+
+
+def pin_target(target):
+    """Resolve once at admission. Never switch between USB and emulator."""
+    emulator = target.get("emulator")
+    usb = target.get("usb_id")
+    if bool(emulator) == bool(usb) or (usb and "instance" in target):
+        raise ValueError("ANDROID_SELECT_ONE_TARGET")
+    if usb:
+        with _registration(None) as policy:
+            expected = policy()
+            if expected is None:
+                raise PermissionError
+            if usb == "auto":
+                usb = read_hint(expected)
+                if usb is None:
+                    raise ValueError("ANDROID_USB_INVENTORY_PENDING")
+            return dict(target, usb_id=usb, registration=expected.decode("ascii"))
+
+    if emulator != "auto" and "instance" in target:
+        return target
+    name, candidate = _emulator_candidate(emulator)
+    instance = _emulator_boot(candidate.transport, name)
+    if (target.get("instance", instance) != instance
+            or _emulator_candidate(emulator) != (name, candidate)):
+        raise ValueError("ANDROID_UNSTABLE")
+    return dict(target, emulator=name, instance=instance)
 
 
 def _verified(state, target, grant, *, screen=False):
@@ -359,12 +399,19 @@ def _prepared(target, grant, registered, policy):
 def attach_android(target, active, grant=None):
     target = dict(target)
     instance = target.pop("instance", None)
+    fingerprint = target.pop("registration", None)
     if bool(target.get("emulator")) != bool(instance) or bool(instance) == bool(target.get("usb_id")):
         raise OSError(errno.EINVAL, "Invalid Android destination")
-    if not isolated() or not _ANDROID.acquire(blocking=False):
+    # Check support before opening a device or installing an APK. The owner
+    # applies its own deny-all TCP rule before executing the scenario.
+    os.close(network_ruleset())
+    if not _ANDROID.acquire(blocking=False):
         raise OSError(errno.EBUSY, "Android unavailable")
     try:
         with _registration(instance) as registered:
+            if fingerprint is not None and registered() != fingerprint.encode("ascii"):
+                raise PermissionError(errno.EACCES, "Android registration changed")
+
             def policy():
                 return registered() if active() else None
 
