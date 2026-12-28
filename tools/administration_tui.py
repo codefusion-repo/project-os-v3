@@ -409,7 +409,7 @@ class Administration:
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, EOFError, KeyboardInterrupt):
                     self.ui.show("Actualización", ["Consulta el estado local antes de reintentar."])
             choice = self.ui.menu("Menú principal", [
-                ("projects", "Proyectos — Agregar y administrar carpetas vinculadas (opcional)"),
+                ("projects", "Proyectos — Carpetas vinculadas y memoria de los agentes"),
                 ("integrations", "Integraciones — Instalar y conectar proveedores"),
                 ("diagnostics", "Entorno y diagnóstico — Comprobar herramientas, seguridad y servicios"),
                 ("jobs", "Job Monitor — Consultar ejecuciones y resultados"),
@@ -2007,15 +2007,88 @@ class Administration:
             choice = self.ui.menu("Proyectos", [
                 ("add", "Agregar carpeta — Agregar proyectos existentes"),
                 ("manage", "Administrar proyectos — Consultar y editar proyectos vinculados"),
+                ("memory", "Memoria de proyectos — Agrupar repositorios y configurar Browser Chat"),
                 ("back", "Volver")],
                 descriptions=["Carpetas vinculadas: " + str(len(entries)),
                               "La lista es opcional; no limita el acceso nativo."])
             if choice in (None, "back"):
                 return
-            if choice == "add":
+            if choice == "memory":
+                self.memory_projects(entries)
+            elif choice == "add":
                 self.add_projects(path, entries)
             elif choice == "manage":
                 self.manage_projects(path)
+
+    def memory_projects(self, entries):
+        title = "Memoria de proyectos"
+        while True:
+            data = self.query("memory", "projects")
+            if not data:
+                self.ui.show(title, ["Comprueba la instalación y la configuración local del Bridge."])
+                return
+            projects = data["projects"]
+            options = [(i, item["project"] + (" · Activo" if item["active"] else " · Inactivo"))
+                       for i, item in enumerate(projects)]
+            choice = self.ui.menu(title, [("new", "Crear proyecto"), *options, ("back", "Volver")],
+                                  descriptions=["Un único historial para todos los repositorios del proyecto."])
+            if choice in (None, "back"):
+                return
+            if choice == "new":
+                name = self.ui.entry("Nombre del proyecto")
+                if not name:
+                    continue
+                if any(p["project"].casefold() == name.casefold() for p in projects):
+                    self.ui.show(title, ["El proyecto ya existe. Selecciónalo para administrarlo."])
+                    continue
+                action = "edit"
+            else:
+                item = projects[choice]
+                name = item["project"]
+                actions = [("bind", "Mostrar referencia de Browser Chat" if item["active"] else "Reactivar"),
+                           ("edit", "Editar repositorios — Reemplazar la lista completa")]
+                if item["active"]:
+                    actions.append(("unbind", "Desactivar — Conservar la memoria"))
+                action = self.ui.menu(name, [*actions, ("back", "Volver")], descriptions=item["repositories"])
+                if action in (None, "back"):
+                    continue
+            paths = self.memory_checkouts(entries) if action == "edit" else []
+            if paths is None:
+                continue
+            python = self.python()
+            if not python:
+                self.ui.show(title, ["No se pudo verificar el runtime del Bridge."])
+                return
+            verb = "unbind" if action == "unbind" else "bind"
+            rc = self.providers.bridge_action(python, self.instance, "memory", verb, "--", name, *paths)
+            message = ("Copia el JSON en las instrucciones privadas de este proyecto en ChatGPT." if verb == "bind"
+                       else "Proyecto desactivado. Se conserva el historial.")
+            self.ui.command_result(title, [message if not rc else "Cambio sin confirmar. Revisa el mensaje anterior."])
+
+    def memory_checkouts(self, entries):
+        # Folder preferences are suggestions only. The local Bridge verifies each Git origin.
+        choices = {item["path"]: item["name"] for item in entries}
+        selected = []
+        while True:
+            options = [(path, f"{name} · {path}") for path, name in choices.items()]
+            result = self.ui.menu("Repositorios del proyecto", options + [
+                ("manual", "Ingresar ruta de repositorio"), ("save", "Revisar selección"), ("back", "Volver")],
+                descriptions=["Marca todos los repositorios que compartirán el historial completo."],
+                multiple=True, selected=selected, actions=("manual", "save", "back"))
+            if not result or result[0] == "back":
+                return None
+            action, selected = result
+            if action == "save":
+                if selected:
+                    return selected
+                self.ui.show("Memoria", ["Elige al menos un repositorio."])
+            elif action == "manual":
+                value = self.ui.entry("Ruta del repositorio", paths=True)
+                if value:
+                    path = self.local.path(value)
+                    choices[str(path)] = path.name
+                    if str(path) not in selected:
+                        selected.append(str(path))
 
     def project_candidate(self, folder, entries, *, previous=None):
         folder = self.local.path(folder)

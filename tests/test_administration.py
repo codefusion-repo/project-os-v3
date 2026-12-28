@@ -1498,6 +1498,30 @@ class ProductionAdministration(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(calls, [["codex", "--version"], ["codex", "login", "status"]])
 
+    def test_memory_projects_send_only_confirmed_checkout_paths_to_local_admin(self):
+        ui = Mock()
+        admin = tui.Administration(selector, setup, ui=ui)
+        admin.query = Mock(return_value={"projects": []})
+        admin.python = Mock(return_value="runtime")
+        ui.entry.side_effect = ["Store", "/test/backend"]
+        ui.menu.side_effect = ["new", ("manual", ["/test/web"]), ("save", ["/test/web", "/test/backend"]), "back"]
+        with patch.object(setup, "bridge_action", return_value=0) as command:
+            admin.memory_projects([{"name": "Web", "path": "/test/web", "repositories": ["old/name"]}])
+        command.assert_called_once_with("runtime", admin.instance, "memory", "bind", "--", "Store",
+                                        "/test/web", "/test/backend")
+        ui.command_result.assert_called_once()
+        admin.query.assert_called_with("memory", "projects")
+
+    def test_memory_projects_cancellation_never_replaces_members_or_starts_a_tunnel(self):
+        ui = Mock()
+        admin = tui.Administration(selector, setup, ui=ui)
+        admin.query = Mock(return_value={"projects": [{"project": "Store", "active": True,
+                                                       "repositories": ["team/web"]}]})
+        ui.menu.side_effect = [0, "edit", ("save", []), ("back", []), "back"]
+        with patch.object(setup, "bridge_action") as command:
+            admin.memory_projects([])
+        command.assert_not_called()
+
     def test_project_list_add_edit_remove_changes_only_private_preferences(self):
         ui = RecordingUI()
         with tempfile.TemporaryDirectory() as folder:
@@ -2408,7 +2432,18 @@ class ProjectDiscoveryMenu(unittest.TestCase):
         admin = tui.Administration(selector, setup, ui=ui)
         with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
             admin.projects()
-        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["add", "manage", "back"])
+        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["add", "manage", "memory", "back"])
+
+    def test_memory_menu_uses_folder_suggestions_without_editing_preferences(self):
+        ui = Mock()
+        ui.menu.side_effect = ["memory", "back"]
+        admin = tui.Administration(selector, setup, ui=ui)
+        entries = [{"name": "Web", "path": "/test/web", "repositories": ["org/web"]}]
+        with patch.object(admin, "projects_path"), patch.object(admin, "project_entries", return_value=entries), \
+                patch.object(admin, "memory_projects") as open_memory, patch.object(admin, "save_projects") as save:
+            admin.projects()
+        open_memory.assert_called_once_with(entries)
+        save.assert_not_called()
 
     def test_select_multiple_real_checkouts_and_manual_folder(self):
         ui = RecordingUI()

@@ -238,7 +238,7 @@ class Jobs:
         return result
 
     def submit(self, actor, command, cwd, request_key, stdin=None, label=None, *, create_cwd=False,
-               visual=None, memory_chat=None, authorize=lambda: None):
+               visual=None, memory_binding=None, authorize=lambda: None):
         payload = terminal_input(command, cwd, stdin)
         if type(create_cwd) is not bool:
             raise ValueError("INVALID_CREATE_CWD")
@@ -251,9 +251,9 @@ class Jobs:
         if visual is not None:
             payload["visual"] = visual
         fingerprint = digest([payload, label])
-        # Server-only dispatch context. A replay must never move a Job to a different chat.
-        if memory_chat is not None:
-            payload["memory_chat"] = memory_chat
+        # Keep the original conversation grant on replay, outside the client input fingerprint.
+        if memory_binding is not None:
+            payload["memory_binding"] = memory_binding
         with self.transaction() as conn:
             authorize()
             existing = conn.execute("SELECT * FROM jobs WHERE principal COLLATE BINARY=? "

@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from project_os_bridge import memory
+from project_os_bridge import memory, memory_scope
 from project_os_bridge.core import Jobs, check_idle_jobs, verify_jobs_integrity
 
 
@@ -17,7 +17,14 @@ class ProjectMemoryTests(unittest.TestCase):
         self.jobs = Jobs(self.root)
         self.actor = "user_a"
         self.repo = "Owner/Repo"
-        self.scope = memory.Scope(self.actor, self.repo)
+        with self.jobs.transaction() as conn:
+            for actor, repo in ((self.actor, self.repo), (self.actor, "owner/other"), ("user_b", self.repo)):
+                memory_scope.configure_project(conn, actor, repo, [repo])
+        self.scope = self.access(self.actor, self.repo)
+
+    def access(self, actor, repository):
+        with self.jobs.transaction(write=False) as conn:
+            return memory.Scope.resolve(conn, actor, repository=repository)
 
     def note(self, offset=0, **fields):
         return memory.Entry(**dict({"expected_version": offset, "request_key": f"entry-{offset}",
@@ -44,11 +51,11 @@ class ProjectMemoryTests(unittest.TestCase):
             verify_jobs_integrity(conn)
         check_idle_jobs(self.root)
         ro = Jobs(self.root, read_only=True)
-        self.assertEqual(memory.context(ro, memory.Scope(self.actor, "owner/repo"))["entries"][0]["issue"], 7)
+        self.assertEqual(memory.context(ro, self.access(self.actor, "owner/repo"))["entries"][0]["issue"], 7)
         for actor, repo in ((self.actor, "Owner/Other"), ("user_b", self.repo)):
-            self.assertEqual(memory.context(ro, memory.Scope(actor, repo))["entries"], [])
+            self.assertEqual(memory.context(ro, self.access(actor, repo))["entries"], [])
             with self.assertRaisesRegex(ValueError, "UNKNOWN_MEMORY_VERSION"):
-                memory.context(ro, memory.Scope(actor, repo), version=1)
+                memory.context(ro, self.access(actor, repo), version=1)
         with self.assertRaises(PermissionError):
             memory.record(ro, self.scope, note, surface="cli")
 
@@ -131,7 +138,7 @@ class ProjectMemoryTests(unittest.TestCase):
             with self.subTest(fields=list(data)), self.assertRaises(ValueError):
                 self.note(**data)
         with self.assertRaisesRegex(ValueError, "INVALID_REPOSITORY"):
-            memory.record(self.jobs, memory.Scope(self.actor, "org/.."), self.note(), surface="cli")
+            memory.record(self.jobs, self.access(self.actor, "org/.."), self.note(), surface="cli")
         self.assertEqual(self.read()["entries"], [])
 
     def search(self, query, *, limit=10, **options):
@@ -155,7 +162,7 @@ class ProjectMemoryTests(unittest.TestCase):
         self.assertEqual(self.search("conexión")["entries"], [current])
         self.assertEqual(self.search("absent")["entries"], [])
         for actor, repo in ((self.actor, "Owner/Other"), ("user_b", self.repo)):
-            empty = memory.context(self.jobs, memory.Scope(actor, repo), search=memory.Search(query="Ready", depth=3))
+            empty = memory.context(self.jobs, self.access(actor, repo), search=memory.Search(query="Ready", depth=3))
             self.assertEqual(empty["entries"], [])
         self.assertEqual(self.jobs.db.read_bytes(), before)
 
@@ -337,7 +344,7 @@ class ProjectMemoryTests(unittest.TestCase):
         self.assertEqual(old["via"]["origin"], "declared")
         self.assertEqual(self.jobs.db.read_bytes(), before)
         for actor, repo in ((self.actor, "Owner/Other"), ("user_b", self.repo)):
-            page = memory.context(self.jobs, memory.Scope(actor, repo), search=memory.Search(query=query, expand=True))
+            page = memory.context(self.jobs, self.access(actor, repo), search=memory.Search(query=query, expand=True))
             self.assertEqual(page["entries"], [])
 
     def test_expansion_does_not_displace_direct_results_or_antecedents(self):
@@ -502,7 +509,7 @@ class ProjectMemoryTests(unittest.TestCase):
                            [{**selection, "fragment": 5}], [{**selection, "summary": "other"}]):
             with self.assertRaises(ValueError):
                 memory.Excerpts(fragments=fragments, selections=selections)
-        elsewhere = memory.suggest(self.jobs, memory.Scope("user_b", self.repo), excerpts)
+        elsewhere = memory.suggest(self.jobs, self.access("user_b", self.repo), excerpts)
         self.assertNotIn("compare", elsewhere["candidates"][0])
 
     def test_named_reference_is_only_a_local_filter(self):
