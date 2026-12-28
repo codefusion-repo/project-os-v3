@@ -688,10 +688,13 @@ function Sync-UsbInventory($Name, $Progress) {
     $Progress.NextInventory = [DateTime]::UtcNow.AddSeconds(30)
 }
 
+function Test-UsbDistributionRunning($Name) {
+    return $Name -in ((Get-WslText @('--list','--running','--quiet')) -split '\r?\n')
+}
+
 function Sync-TrustedUsb($Name, $Progress = @{}) {
     $Progress.Stage = 'WSL'
-    $running = (Get-WslText @('--list','--running','--quiet')) -split '\r?\n'
-    if ($Name -notin $running) {
+    if (!(Test-UsbDistributionRunning $Name)) {
         $Progress.Remove('NextInventory')
         return
     }
@@ -800,12 +803,19 @@ function Update-UsbMonitor($Name, $Task, $Target) {
     if ($Task.Principal.RunLevel -ne 'Limited' -or $Task.Principal.LogonType -ne 'Interactive') {
         throw 'Tarea USB ajena. Se conserva.'
     }
-    if (!(Test-LegacyUsbTask $Task $Name $Target)) { return }
+    $legacy = Test-LegacyUsbTask $Task $Name $Target
+    if (!(Test-UsbDistributionRunning $Name)) { throw 'Abre Luchtar antes de actualizar el supervisor USB.' }
     if ((Invoke-UsbEntry $Name 'usb-state') -cne 'idle') { throw 'Espera el fin de la sesion USB.' }
-    $params = Get-UsbAction $Name $Target
-    $action = New-ScheduledTaskAction @params
-    $null = Set-ScheduledTask -TaskPath '\' -TaskName $Task.TaskName -Action $action
-    Write-Host 'Accion actualizada para el proximo inicio de sesion. No se detuvo el supervisor actual.'
+    if ($legacy) {
+        $params = Get-UsbAction $Name $Target
+        $action = New-ScheduledTaskAction @params
+        $null = Set-ScheduledTask -TaskPath '\' -TaskName $Task.TaskName -Action $action
+        Write-Host 'Accion actualizada para el proximo inicio de sesion. No se detuvo el supervisor actual.'
+    }
+    # The running task still has the previous script in memory until next logon.
+    Sync-UsbInventory $Name @{}
+    if ((Invoke-UsbInventoryHint $Name) -ceq 'ready') { Write-Host 'Inventario USB disponible.' }
+    else { Write-Host 'Inventario pendiente. Revisa el Bridge actualizado y la conexion del telefono registrado.' }
 }
 
 function Register-UsbMonitor($TaskName, $Name, $Target) {

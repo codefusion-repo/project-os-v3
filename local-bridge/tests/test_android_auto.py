@@ -35,6 +35,15 @@ class AndroidAdmission(unittest.TestCase):
             inventory.side_effect = [EMULATOR, EMULATOR.replace(b":1", b":2")]
             with self.assertRaisesRegex(ValueError, "UNSTABLE"):
                 android.pin_target(target)
+            second = EMULATOR.replace(b"5554", b"5556").replace(b":1", b":2")
+            inventory.side_effect = [EMULATOR, EMULATOR + second]
+            with self.assertRaisesRegex(ValueError, "NOT_UNIQUE"):
+                android.pin_target(target)
+            inventory.side_effect = [EMULATOR, second.replace(b":2", b":1")]
+            with self.assertRaisesRegex(ValueError, "UNSTABLE"):
+                android.pin_target(target)
+            inventory.side_effect = [EMULATOR, EMULATOR + second]
+            self.assertEqual(android.pin_target(dict(target, emulator="emulator-5554")), pinned)
             inventory.side_effect = None
             inventory.return_value = EMULATOR
             shell.return_value = b"Test_AVD\nerror"

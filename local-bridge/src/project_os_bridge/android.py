@@ -155,6 +155,21 @@ def _emulator_boot(transport, emulator):
     return hashlib.sha256(data).hexdigest()
 
 
+def _emulator_candidate(selection):
+    inventory = _query(b"host:devices-l")
+    name = selection
+    if selection == "auto":
+        names = [row[0] for row in map(bytes.split, inventory.splitlines())
+                 if row and re.fullmatch(rb"emulator-[0-9]{4,5}", row[0])]
+        if len(names) != 1:
+            raise ValueError("ANDROID_EMULATOR_NOT_UNIQUE")
+        name = names[0].decode("ascii")
+    candidate, serial = _select(inventory, None, None, name)
+    if serial is None:
+        raise ValueError("ANDROID_" + candidate.status)
+    return name, candidate
+
+
 def pin_target(target):
     """Resolve once at admission. Never switch between USB and emulator."""
     emulator = target.get("emulator")
@@ -174,21 +189,12 @@ def pin_target(target):
 
     if emulator != "auto" and "instance" in target:
         return target
-    inventory = _query(b"host:devices-l")
-    if emulator == "auto":
-        names = [row.split()[0] for row in inventory.splitlines()
-                 if row.strip() and re.fullmatch(rb"emulator-[0-9]{4,5}", row.split()[0])]
-        if len(names) != 1:
-            raise ValueError("ANDROID_EMULATOR_NOT_UNIQUE")
-        emulator = names[0].decode("ascii")
-    candidate, serial = _select(inventory, None, None, emulator)
-    if serial is None:
-        raise ValueError("ANDROID_" + candidate.status)
-    instance = _emulator_boot(candidate.transport, emulator)
+    name, candidate = _emulator_candidate(emulator)
+    instance = _emulator_boot(candidate.transport, name)
     if (target.get("instance", instance) != instance
-            or _select(_query(b"host:devices-l"), None, None, emulator) != (candidate, serial)):
+            or _emulator_candidate(emulator) != (name, candidate)):
         raise ValueError("ANDROID_UNSTABLE")
-    return dict(target, emulator=emulator, instance=instance)
+    return dict(target, emulator=name, instance=instance)
 
 
 def _verified(state, target, grant, *, screen=False):

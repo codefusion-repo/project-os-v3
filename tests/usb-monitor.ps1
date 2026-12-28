@@ -203,6 +203,12 @@ Write-Host 'USB retry, permissions and status passed'
     $action = @{Execute=$legacy.Execute; Arguments=$legacy.Argument}
     $task = @{TaskName='fixture'; Actions=@($action); Principal=@{RunLevel='Limited'; LogonType='Interactive'}}
     $updates = [Collections.Generic.List[object]]::new()
+    $inventory = [Collections.Generic.List[string]]::new()
+    $running = ''
+    function Get-WslText { $running }
+    function Sync-UsbInventory($Name) { $inventory.Add($Name) }
+    function Invoke-UsbInventoryHint { 'ready' }
+    function Invoke-Usbipd { throw 'no attach during update' }
     function Invoke-UsbEntry($Name, $Action) {
         Check ($Name -eq 'Distro' -and $Action -eq 'usb-state') 'read-only migration'
         return $requested
@@ -213,6 +219,8 @@ Write-Host 'USB retry, permissions and status passed'
         $updates.Add($Action)
     }
     $requested = 'active'
+    Expect-Failure { Update-UsbMonitor 'Distro' $task $target } 'Abre Luchtar'
+    $running = 'Distro'
     Expect-Failure { Update-UsbMonitor 'Distro' $task $target } 'fin de la sesion'
     $requested = 'idle'
     $task.Principal.RunLevel = 'Highest'
@@ -225,9 +233,14 @@ Write-Host 'USB retry, permissions and status passed'
     $task.Actions = @($action,$action)
     Expect-Failure { Update-UsbMonitor 'Distro' $task $target } 'ajena'
     $task.Actions = @($action)
+    Check (!$inventory.Count) 'no inventory for inactive WSL, busy session or foreign task'
     Update-UsbMonitor 'Distro' $task $target
     $task.Actions = @($updates[0])
+    $requested = 'active'
+    Expect-Failure { Update-UsbMonitor 'Distro' $task $target } 'fin de la sesion'
+    $requested = 'idle'
     Update-UsbMonitor 'Distro' $task $target
+    Check (($inventory -join ',') -ceq 'Distro,Distro') 'sync now on legacy and current actions'
     Check ($updates.Count -eq 1 -and $updates[0].Execute -match 'conhost\.exe$' -and
         $updates[0].Arguments -ceq ('--headless "' + $legacy.Execute + '" ' + $legacy.Argument)) 'single headless action'
 }
