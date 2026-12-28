@@ -40,6 +40,8 @@ Si delegas, entrega objetivo, revisión central, base, restricciones, criterios 
 
 Con Local Bridge usa `submit_terminal_job`, observa el estado y pagina la evidencia. Un timeout no acredita que el Job terminó. Reconcilia antes de reintentar. No interrumpas Jobs ajenos ni reinicies servicios ocupados. Si cancelas un Job autorizado, comprueba su limpieza. Antes de cambiar de ejecutor verifica que el anterior terminó y reconcilia archivos, referencias y efectos externos.
 
+Para QA Android autorizada, configura un solo destino en `android_qa`. Usa `usb_id="auto"` para el teléfono registrado o `emulator="auto"` si hay un único emulador. Si falla la detección, consulta primero los diagnósticos de Luchtar sin cambiar de destino. No pidas al operador el VID:PID ni otros identificadores de hardware.
+
 ## Criterios de ingeniería
 
 Aplica estos criterios al código, las pruebas, la documentación y la propia metodología.
