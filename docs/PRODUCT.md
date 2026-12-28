@@ -253,6 +253,10 @@ En algunos dispositivos Xiaomi, [el control mediante ADB](https://github.com/Gen
 
 En **Integraciones → Google Cloud CLI** conecta la cuenta de origen. Google Play reutiliza esa sesión nativa de gcloud.
 
+Al agregar una cuenta, la pantalla de éxito ofrece un mensaje opcional para pedir ayuda al agente conectado a Luchtar. Si usas varias cuentas, indica cuál corresponde al proyecto. El mensaje no se envía automáticamente.
+
+El agente puede ayudarte a preparar el acceso sin claves permanentes. Reutiliza la cuenta de publicación autorizada o solicita permiso para crearla si hace falta. Un administrador concede acceso en Play Console. Para comprobarlo, pide al agente que consulte el paquete y el canal de una aplicación existente sin publicar nada.
+
 Antes del primer Job, en **Google Cloud → APIs y servicios → Biblioteca**, selecciona el proyecto de Google Cloud que usará la integración. Comprueba estas dos APIs y solicita su habilitación al administrador si falta alguna.
 
 - [IAM Service Account Credentials API](https://console.cloud.google.com/apis/library/iamcredentials.googleapis.com) (`iamcredentials.googleapis.com`) permite solicitar un token temporal para la cuenta de servicio.

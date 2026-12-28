@@ -3148,7 +3148,18 @@ def connect_gcloud(ui, *, account=None, cwd=None, run=None, launch=None):
     if updated is None or updated != {**accounts, account: accounts.get(account, False)}:
         ui.show(name, ["No se confirmó la lista de cuentas esperada. Revisa gcloud auth list."])
         return False
-    ui.show(name, ["Cuenta disponible en gcloud. Usa Verificar proyecto para comprobar el acceso."])
+    lines = ["Cuenta de Google Cloud conectada. Usa «Verificar proyecto» para comprobar el acceso."]
+    if not reconnect:
+        lines.extend([
+            "",
+            "¿Quieres usar Google Play? Envía este mensaje a tu agente conectado a Luchtar.",
+            "«Configura Google Play con mi cuenta de Google Cloud. Reutiliza mi cuenta de publicación. "
+            "Si no tengo una, pídeme permiso para crearla sin claves permanentes. "
+            "Guíame para dar acceso en Play Console y consulta una app sin publicar nada.»",
+        ])
+        if accounts:
+            lines.append("Indica también qué cuenta de Google Cloud quieres usar.")
+    ui.show(name, lines)
     return True
 
 
