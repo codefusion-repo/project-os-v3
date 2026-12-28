@@ -23,7 +23,9 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, ValidationError
+from pydantic import (
+    BaseModel, ConfigDict, Field, PlainValidator, StrictBool, StrictInt, StrictStr, TypeAdapter, ValidationError,
+)
 from starlette.middleware import Middleware
 from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.middleware.cors import CORSMiddleware
@@ -50,6 +52,10 @@ ExternalRead = ToolAnnotations(read_only_hint=True, open_world_hint=True)
 Write = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 ExternalWrite = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=True)
 DestructiveWrite = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False)
+# MCP pre-parses JSON for union annotations. Pass literal stdin through, including
+# memory entries and excerpts, while preserving the nullable strict-string schema.
+OptionalText = StrictStr | None
+JobStdin = Annotated[str, PlainValidator(TypeAdapter(OptionalText).validate_python, json_schema_input_type=OptionalText)]
 WaitSeconds = Annotated[StrictInt, Field(ge=0, le=WAIT_LIMIT)]
 PageLimit = Annotated[StrictInt, Field(ge=1, le=50)]
 IssueNumbers = Annotated[list[Annotated[StrictInt, Field(ge=1, le=2**31 - 1)]], Field(min_length=1, max_length=5)]
@@ -233,7 +239,7 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
 
     @mcp.tool(annotations=ExternalWrite)
     async def submit_terminal_job(ctx: Context, command: Command, cwd: StrictStr, request_key: StrictStr,
-                                  stdin: StrictStr | None = None, label: StrictStr | None = None,
+                                  stdin: JobStdin = None, label: StrictStr | None = None,
                                   create_cwd: StrictBool = False,
                                   visual_ttl_ms: Annotated[StrictInt, Field(ge=100, le=30000)] | None = None) -> dict:
         """Queue native argv or an explicit POSIX shell script. Runs as the service user.

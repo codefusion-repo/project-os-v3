@@ -957,6 +957,10 @@ class AuthTests(unittest.TestCase):
             self.assertEqual(tools["health"]["inputSchema"].get("properties", {}), {})
             submit_schema = tools["submit_terminal_job"]["inputSchema"]
             self.assertEqual(set(submit_schema["required"]), {"command", "cwd", "request_key"})
+            stdin_schema = submit_schema["properties"]["stdin"]
+            self.assertEqual({option["type"] for option in stdin_schema["anyOf"]}, {"string", "null"})
+            self.assertIn("INVALID_TOOL_ARGUMENT", tool("submit_terminal_job", True, command=["true"],
+                          cwd=str(workspace), request_key="object-stdin", stdin={"fragments": []}))
             flag = submit_schema["properties"]["create_cwd"]
             self.assertEqual(flag["type"], "boolean")
             self.assertIs(flag["default"], False)
@@ -964,7 +968,7 @@ class AuthTests(unittest.TestCase):
             tool("submit_terminal_job", True, command=["true"], cwd=str(new),
                  request_key="bad-flag", create_cwd="true")
             created = tool("submit_terminal_job", command=["pwd"], cwd=str(new),
-                           request_key="new-cwd", create_cwd=True)
+                           request_key="new-cwd", create_cwd=True, stdin=None)
             self.assertFalse(new.exists())
             run_pending(jobs, enabled=self.verifier.enabled)
             self.assertEqual(tool("get_job_status", job_id=created["job_id"])["exit_code"], 0)
@@ -1160,9 +1164,10 @@ class AuthTests(unittest.TestCase):
                        cwd=other, check=True)
         program = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
                    "from project_os_bridge.admin import main; main()")
+        cli_memory = [sys.executable, "-I", "-B", "-c", program, str(Path(admin.__file__).parents[1]),
+                      "--root", str(self.root), "memory"]
         for path, repo, expected in ((checkout, "owner/repo", 0), (other, "owner/api", 2)):
-            command = [sys.executable, "-I", "-B", "-c", program, str(Path(admin.__file__).parents[1]),
-                       "--root", str(self.root), "memory", "read", repo]
+            command = cli_memory + ["read", repo]
             reply = tool("submit_terminal_job", command=command, cwd=str(path), request_key="scope-" + path.name)
             run_pending(jobs, enabled=self.verifier.enabled)
             self.assertEqual(tool("get_job_status", job_id=reply["job_id"])["exit_code"], expected)
@@ -1170,12 +1175,21 @@ class AuthTests(unittest.TestCase):
                 failure = tool("get_job_evidence", job_id=reply["job_id"], stream="stderr")["log"]["text"]
                 self.assertIn("MEMORY_REPOSITORY_MISMATCH", failure)
 
+        # A Job must be able to pass a JSON excerpt to the CLI as literal UTF-8 stdin.
+        preview = cli_memory + ["suggest", "owner/repo", *args]
+        job = tool("submit_terminal_job", command=preview, cwd=str(checkout), request_key="pair-suggest",
+                   stdin=json.dumps(selected, ensure_ascii=False))["job_id"]
+        run_pending(jobs, enabled=self.verifier.enabled)
+        self.assertEqual(tool("get_job_status", job_id=job)["exit_code"], 0)
+        result = tool("get_job_evidence", job_id=job, stream="stdout")["log"]["text"]
+        self.assertEqual(json.loads(result), tool("memory_suggest", **shared, excerpts=selected))
+
         with jobs.transaction() as conn:
             memory_scope.configure(conn, SUBJECT, "unlink", "owner/api", "owner/repo")
         self.assertIn("PAIR_NOT_LINKED", tool("memory_context", True, **shared))
 
         # The queued command keeps its original grant even after a fresh assignment to the same checkout.
-        command[-1] = "owner/repo"
+        command = cli_memory + ["read", "owner/repo"]
         pending = tool("submit_terminal_job", command=command, cwd=str(checkout), request_key="old-grant")
         assign("unbind")
         self.assertIn("MEMORY_PROJECT_REQUIRED", tool("memory_context", True, repository="owner/repo"))
