@@ -646,7 +646,7 @@ function Invoke-UsbEntry($Name, $Action, $Fingerprint) {
     return ($result -join '').Replace([string][char]0, '').Trim()
 }
 
-function Connect-TrustedUsb($Name, $Fingerprint, $Device, [switch]$Enroll) {
+function Connect-TrustedUsb($Name, $Fingerprint, $Device, [switch]$Enroll, [switch]$Exclusive) {
     # usbipd accepts a location. Resolve again immediately before attach,
     # then let the Linux side verify identity independently before access.
     $current = Find-TrustedUsb @(Get-UsbInventory) $Fingerprint
@@ -655,6 +655,7 @@ function Connect-TrustedUsb($Name, $Fingerprint, $Device, [switch]$Enroll) {
     # The last inventory may outlive the reservation. Only explicit enrollment
     # precedes the first session. A retry always observes the current attachment.
     if (!$Enroll -and (Invoke-UsbEntry $Name 'usb-state') -cne $Fingerprint) { return $false }
+    if ($Exclusive -and $current.ClientIPAddress) { throw 'El telefono ya esta conectado a otro cliente.' }
     if (!$current.ClientIPAddress) {
         $null = Invoke-Usbipd "attach --wsl $Name --busid $($current.BusId)"
     }
@@ -833,7 +834,116 @@ function Revoke-TrustedUsb($Name, $TaskName) {
     if ($TaskName) { Unregister-ScheduledTask -TaskPath '\' -TaskName $TaskName -Confirm:$false }
 }
 
-function Invoke-AndroidUsb($Name, $Mode, $Bus, $Target) {
+function Get-AndroidInstance {
+    # Match the ADB interface, including phones presented as composite USB devices.
+    $interfaces = @(Get-CimInstance -ClassName Win32_PnPEntity -Filter "PNPDeviceID LIKE 'USB%'" |
+        Where-Object { $_.Present -and $_.CompatibleID -contains 'USB\Class_FF&SubClass_42&Prot_01' })
+    if ($interfaces.Count -ne 1) { throw 'Conecta un solo telefono con la depuracion USB activa.' }
+    $id = $interfaces[0].PNPDeviceID
+    if ($id -match '&MI_[0-9A-F]{2}\\') {
+        $id = (Get-PnpDeviceProperty -InstanceId $id -KeyName 'DEVPKEY_Device_Parent').Data
+    }
+    return $id
+}
+
+function Get-AndroidCandidate {
+    $instance = Get-AndroidInstance
+    $devices = @(Get-UsbInventory)
+    $rows = @($devices | Where-Object { $_.InstanceId -eq $instance })
+    if ($rows.Count -ne 1 -or !(Get-UsbIdentity $rows[0]) -or
+        $rows[0].BusId -notmatch '\A[1-9][0-9]*-[1-9][0-9]*\z' -or
+        $rows[0].ClientIPAddress -or $rows[0].IsForced -or
+        @($devices | Where-Object { $_.BusId -eq $rows[0].BusId }).Count -ne 1) {
+        throw 'No hay un telefono USB disponible con identidad estable.'
+    }
+    return $rows[0]
+}
+
+function Enable-AndroidSharing($Selected) {
+    $current = Get-AndroidCandidate
+    if ($Selected.InstanceId -ne $current.InstanceId -or $Selected.BusId -ne $current.BusId -or
+        $Selected.PersistedGuid -ne $current.PersistedGuid) { throw 'Cambio el telefono. Vuelve a seleccionarlo.' }
+    if (!$current.PersistedGuid) {
+        # Only the installed usbipd command and a validated port go to UAC.
+        $bind = Start-Process -FilePath $script:Usbipd -Verb RunAs -ArgumentList "bind --busid $($current.BusId)" -PassThru -Wait
+        if ($bind.ExitCode) { throw 'Windows no pudo compartir el telefono.' }
+    }
+    $device = Find-TrustedUsb @(Get-UsbInventory) (Get-UsbIdentity $Selected)
+    if (!$device -or $device.BusId -ne $Selected.BusId -or $device.ClientIPAddress) {
+        throw 'No se confirmo el telefono compartido.'
+    }
+    return $device
+}
+
+function Register-AndroidPhone($Name, $Device, $TaskName, $Target, [switch]$FromMenu) {
+    $fingerprint = Get-UsbIdentity $Device
+    $null = Connect-TrustedUsb $Name $fingerprint $Device -Enroll -Exclusive:$FromMenu
+    $enrolled = $false
+    $created = $false
+    try {
+        try {
+            $null = Invoke-UsbEntry $Name 'usb-enroll' $fingerprint
+            $enrolled = $true
+        } finally {
+            # The menu borrows the device only for Linux to attest its ADB interface.
+            if ($FromMenu) { Restore-AndroidPhone $Device $fingerprint }
+        }
+        Register-UsbMonitor $TaskName $Name $Target
+        $created = $true
+        Start-ScheduledTask -TaskPath '\' -TaskName $TaskName
+    } catch {
+        if ($enrolled) { Revoke-TrustedUsb $Name $(if ($created) { $TaskName }) }
+        throw
+    }
+}
+
+function Restore-AndroidPhone($Selected, $Fingerprint) {
+    $attached = Find-TrustedUsb @(Get-UsbInventory) $Fingerprint
+    if (!$attached -or $attached.BusId -ne $Selected.BusId -or
+        $attached.PersistedGuid -ne $Selected.PersistedGuid) { throw 'Cambio el telefono durante el registro.' }
+    if (!$attached.ClientIPAddress) { return }
+    $null = Invoke-Usbipd "detach --busid $($attached.BusId)"
+}
+
+function Invoke-AndroidMenu($Name, $Mode, $Existing, $TaskName, $Target) {
+    if ($Mode -eq 'Registrar') {
+        if ($Existing) { throw 'Ya existe un supervisor. Revisa el estado USB.' }
+        $selected = Get-AndroidCandidate
+        $notice = 'Registrar el unico telefono con depuracion USB y activar su supervisor'
+        if (!$selected.PersistedGuid) { $notice += '. Windows solicitara permiso para compartirlo con WSL' }
+        $change = 'add'
+    } else {
+        if ($Existing -and ($Existing.Principal.RunLevel -ne 'Limited' -or $Existing.Principal.LogonType -ne 'Interactive')) {
+            throw 'Tarea USB ajena. Se conserva.'
+        }
+        $notice = 'Retirar el registro del telefono y su supervisor. Se conserva el uso compartido de Windows'
+        $change = 'remove'
+    }
+    if ((Read-Host "$notice en $Name [s/N]") -ne 's') { return }
+    $guard = Start-IsolatedWsl $Name -AdbChange $change
+    try {
+        if ($guard.StandardOutput.BaseStream.ReadByte() -ne 46 -or $guard.HasExited) {
+            throw 'Registro ocupado o sin verificar. Espera a que terminen los Jobs y la reserva USB.'
+        }
+        if ($change -eq 'add') {
+            $device = Enable-AndroidSharing $selected
+            if ($guard.HasExited) { throw 'Se perdio la reserva de Jobs.' }
+            Register-AndroidPhone $Name $device $TaskName $Target -FromMenu
+            Sync-UsbInventory $Name @{}
+        } else {
+            if ((Invoke-UsbEntry $Name 'usb-state') -cne 'idle' -or $guard.HasExited) {
+                throw 'Espera a que termine la sesion USB.'
+            }
+            Revoke-TrustedUsb $Name $Existing.TaskName
+            Set-UsbFailure $Name ''
+        }
+    } finally {
+        $guard.StandardInput.Close()
+        $guard.Dispose()
+    }
+}
+
+function Invoke-AndroidUsb($Name, $Mode, $Bus, $Target, [switch]$FromMenu) {
     Assert-Name $Name
     if ($Name -notmatch '^[a-zA-Z0-9_.-]+$') { throw 'Nombre incompatible con la tarea USB.' }
     $script:Usbipd = Join-Path $env:ProgramFiles 'usbipd-win\usbipd.exe'
@@ -849,6 +959,10 @@ function Invoke-AndroidUsb($Name, $Mode, $Bus, $Target) {
         return
     }
     $legacy = $existing -and (Test-LegacyUsbTask $existing $Name $Target)
+    if ($FromMenu) {
+        Invoke-AndroidMenu $Name $Mode $existing $task $Target
+        return
+    }
     if ($Mode -eq 'Estado') {
         Show-UsbStatus $Name $existing $legacy
         return
@@ -867,17 +981,7 @@ function Invoke-AndroidUsb($Name, $Mode, $Bus, $Target) {
     $device = Find-TrustedUsb $devices $fingerprint
     if (!$device) { throw 'Requiere un dispositivo unico, compartido y con serie estable.' }
     if ((Read-Host "Confirma tu Android en $Bus para $Name. Conectar ahora y recuperar durante QA al iniciar sesion de Windows [s/N]") -ne 's') { return }
-    $null = Connect-TrustedUsb $Name $fingerprint $device -Enroll
-    $null = Invoke-UsbEntry $Name 'usb-enroll' $fingerprint
-    $created = $false
-    try {
-        Register-UsbMonitor $task $Name $Target
-        $created = $true
-        Start-ScheduledTask -TaskPath '\' -TaskName $task
-    } catch {
-        Revoke-TrustedUsb $Name $(if ($created) { $task })
-        throw 'No se pudo iniciar el supervisor USB.'
-    }
+    Register-AndroidPhone $Name $device $task $Target
     Write-Host 'Android registrado. La autorizacion RSA se comprueba en el dispositivo.'
 }
 
@@ -992,7 +1096,7 @@ function Confirm-Packages($Name, $Packages, $Version) {
     } finally { $form.Dispose() }
 }
 
-function Start-IsolatedWsl($Name, $Packages) {
+function Start-IsolatedWsl($Name, $Packages, [ValidateSet('add','remove')]$AdbChange) {
     # Fixed actions/packages and, for versioned APT, the validated candidate read
     # by Windows from system metadata. Never pass a TUI-provided string.
     $info = [Diagnostics.ProcessStartInfo]::new()
@@ -1002,7 +1106,12 @@ function Start-IsolatedWsl($Name, $Packages) {
     # WSL can reject unnecessary literal quotes in ProcessStartInfo.Arguments.
     $argument = if ($Name -match '\s') { '"' + $Name + '"' } else { $Name }
     $info.Arguments = '--distribution ' + $argument + ' --cd / '
-    if ($Packages) {
+    if ($AdbChange) {
+        # This process only holds the same Job admission lock as the menu.
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $true
+        $info.Arguments = '--distribution ' + $argument + ' --cd ~ --exec /usr/bin/python3 -IB .local/bin/luchtar --adb-guard ' + $AdbChange
+    } elseif ($Packages) {
         $info.Arguments += '--user root --exec /usr/bin/env -i /usr/local/sbin/luchtar apt ' + $Packages
     } else {
         # This process can outlive the terminal. The interactive menu runs separately.
@@ -1064,6 +1173,20 @@ function Open-Luchtar([string]$Name, $Selection, $Saved, $Prepared, $Retry) {
             & $script:Wsl --distribution $Name --cd '~' --exec /usr/local/sbin/luchtar open $menu
             $code = $LASTEXITCODE
             if (!$code) { return }
+            if ($code -in 71,72 -and !$session.HasExited) {
+                $menu = 'ADB'
+                $mode = if ($code -eq 71) { 'Registrar' } else { 'Revocar' }
+                try { Invoke-AndroidUsb $Name $mode $null $PSCommandPath -FromMenu }
+                catch {
+                    $reason = $_.Exception.Message
+                    if ($reason -notmatch '^(Conecta un solo|Cambio el telefono|No hay un telefono|Ya existe un supervisor|Registro ocupado|Espera a que termine|Tarea USB ajena)') {
+                        $reason = 'Operacion USB sin confirmar. Revisa usbipd, los permisos de Windows y el estado del telefono.'
+                    }
+                    Write-Warning $reason
+                    $null = Read-Host 'Pulsa Intro para volver a ADB'
+                }
+                continue
+            }
             if (!$requests.ContainsKey($code)) { throw 'No se pudo abrir Luchtar. Revisa la instalacion y usa luchtar -Reparar si corresponde.' }
             if ($session.HasExited) { break }
             $packages = $requests[$code]

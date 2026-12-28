@@ -931,6 +931,15 @@ def configure_project(project, config, args):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv in (["--adb-guard", "add"], ["--adb-guard", "remove"]):
+        if (sys.stdin.isatty() or sys.stdout.isatty()
+                or not project_local.managed_revision(ROOT, clean=True)):
+            return 1
+        admin = load_tool("administration_tui").Administration(sys.modules[__name__], load_tool("provider_setup"))
+        try:
+            return admin.hold_adb_change(argv[1])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return 1
     if argv[:1] == ['memory']:
         if not project_local.managed_revision(ROOT, clean=True):
             print('La memoria requiere la instalación gestionada de Luchtar.', file=sys.stderr)

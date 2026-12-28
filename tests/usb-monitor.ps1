@@ -246,6 +246,109 @@ Write-Host 'USB retry, permissions and status passed'
 }
 Write-Host 'Legacy action migration passed'
 
+& {
+    $mobile = New-UsbFixture
+    $list = @($mobile)
+    $inputs = @(@{Present=$true; PNPDeviceID='USB\VID_1234&PID_ABCD&MI_02\child'; CompatibleID=@('USB\Class_FF&SubClass_42&Prot_01')})
+    $trace = [Collections.Generic.List[string]]::new()
+    $consent = 's'
+    $gateOpen = $true
+    $blocked = $false
+    $taskFailure = $false
+    function Get-CimInstance { return $inputs }
+    function Get-PnpDeviceProperty { return @{Data=$mobile.InstanceId} }
+    function Get-UsbInventory { return $list }
+    function Read-Host { return $consent }
+    function Start-IsolatedWsl($Name, $AdbChange) {
+        $trace.Add("lock-$AdbChange")
+        $bytes = [IO.MemoryStream]::new()
+        if ($gateOpen) { $bytes.WriteByte(46); $bytes.Position = 0 }
+        $g = [pscustomobject]@{ StandardInput = [IO.MemoryStream]::new()
+            StandardOutput = @{ BaseStream = $bytes }; HasExited = $false }
+        $g | Add-Member -MemberType ScriptMethod -Name Dispose -Value {
+            if ($this.StandardInput.CanWrite) { throw 'lock not released' }
+            $this.StandardOutput.BaseStream.Dispose()
+        }
+        return $g
+    }
+    function Start-Process($FilePath, $ArgumentList, $Verb, [switch]$PassThru, [switch]$Wait) {
+        Check ($FilePath -eq $script:Usbipd -and $Verb -eq 'RunAs' -and $Wait -and $PassThru) 'fixed usbipd elevation'
+        Check ($ArgumentList -ceq 'bind --busid 2-5') 'only the approved port'
+        $trace.Add('bind')
+        $mobile.PersistedGuid = 'shared'
+        return @{ExitCode=0}
+    }
+    function Invoke-Usbipd($Arguments) {
+        if ($Arguments -ceq 'attach --wsl Distro --busid 2-5') {
+            $mobile.ClientIPAddress = '127.0.0.1'
+            $trace.Add('attach')
+        } elseif ($Arguments -ceq 'detach --busid 2-5') {
+            $mobile.ClientIPAddress = $null
+            $trace.Add('detach')
+        } else { throw 'Unexpected USB operation' }
+    }
+    function Invoke-UsbEntry($Name, $Action, $Fingerprint) {
+        $trace.Add($Action)
+        if ($Action -eq 'usb-enroll') {
+            Check ($Fingerprint -ceq (Get-UsbIdentity $mobile)) 'pinned phone'
+        } elseif ($Action -eq 'usb-state') {
+            if ($blocked) { return 'busy' }
+            return 'idle'
+        } elseif ($Action -ne 'usb-revoke') { throw 'Unexpected WSL action' }
+    }
+    function Register-UsbMonitor { $trace.Add('monitor') }
+    function Start-ScheduledTask { if ($taskFailure) { throw 'monitor failure' }; $trace.Add('start') }
+    function Sync-UsbInventory { $trace.Add('sync') }
+    function Set-UsbFailure { }
+    function Unregister-ScheduledTask { $trace.Add('unregister') }
+    function Add-Fixture { Invoke-AndroidMenu Distro Registrar $null fixture 'program.ps1' }
+    $known = @{TaskName='fixture'; Principal=@{RunLevel='Limited'; LogonType='Interactive'}}
+    function Remove-Fixture { Invoke-AndroidMenu Distro Revocar $known fixture 'program.ps1' }
+
+    $inputs += $inputs
+    Expect-Failure { Add-Fixture } 'un solo telefono'
+    $inputs = @($inputs[0])
+    $list += $list
+    Expect-Failure { Add-Fixture } 'No hay un telefono'
+    $list = @($mobile)
+    $mobile.ClientIPAddress = 'other'
+    Expect-Failure { Add-Fixture } 'No hay un telefono'
+    $mobile.ClientIPAddress = $null
+    $consent = 'n'
+    Add-Fixture
+    Remove-Fixture
+    Check (!$trace.Count) 'no USB change on cancel or ambiguity'
+    $consent = 's'
+    $gateOpen = $false
+    Expect-Failure { Add-Fixture } 'ocupado'
+    Expect-Failure { Remove-Fixture } 'ocupado'
+    Check (($trace -join ',') -ceq 'lock-add,lock-remove') 'pending jobs block both changes'
+    $gateOpen = $true
+    $mobile.PersistedGuid = $null
+    $trace.Clear()
+    Add-Fixture
+    Check (($trace -join ',') -ceq 'lock-add,bind,attach,usb-enroll,detach,monitor,start,sync') 'return phone to Windows before monitor starts'
+    $trace.Clear()
+    $blocked = $true
+    Expect-Failure { Remove-Fixture } 'sesion USB'
+    Check (($trace -join ',') -ceq 'lock-remove,usb-state') 'preserve reservation'
+    $blocked = $false
+    $trace.Clear()
+    Remove-Fixture
+    Check (($trace -join ',') -ceq 'lock-remove,usb-state,usb-revoke,unregister') 'no detach, unbind or adb disconnect'
+    $trace.Clear()
+    $taskFailure = $true
+    Expect-Failure { Add-Fixture } 'monitor failure'
+    Check (($trace -join ',') -ceq 'lock-add,attach,usb-enroll,detach,monitor,usb-revoke,unregister') 'rollback shared enrollment'
+    $trace.Clear()
+    $prior = $mobile.Clone()
+    $mobile.BusId = '2-6'
+    Expect-Failure { Enable-AndroidSharing $prior } 'Cambio el telefono'
+    Expect-Failure { Restore-AndroidPhone $prior (Get-UsbIdentity $prior) } 'Cambio el telefono'
+    Check (!$trace.Count) 'no switch to different port'
+}
+Write-Host 'Single-phone menu and Job guard passed'
+
 if ($windowsHost) {
     # Run only a disposable child, using the actual scheduled command line.
     $dir = Join-Path ([IO.Path]::GetTempPath()) ("USB fixture " + [guid]::NewGuid())
