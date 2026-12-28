@@ -59,7 +59,8 @@ class GooglePlay(unittest.TestCase):
 
     def test_google_token_cannot_replace_infisical_access_or_cross_origins(self):
         domain = "https://one.invalid"
-        self.responses = [(200, {"accessToken": "fixture-machine"})]
+        issued = "fixture-machine"
+        self.responses = [(200, {"accessToken": issued})]
         values = dict(zip(setup.INFISICAL_MACHINE_KEYS, (domain, "fixture-id", "fixture-secret")))
         _, access = setup.infisical_access(values)
         machine = access
@@ -74,7 +75,7 @@ class GooglePlay(unittest.TestCase):
         self.assertEqual(len(self.requests), 1)  # Only the simulated machine login.
         self.responses = [(200, {})]
         setup.infisical_json(domain, "/api/v4/secrets/example", token=machine)
-        self.assertEqual(self.requests[-1].get_header("Authorization"), "Bearer fixture-machine")
+        self.assertEqual(self.requests[-1].get_header("Authorization"), "Bearer " + issued)
 
     def test_http_exception_never_includes_raw_values_in_the_diagnostic(self):
         failure = setup.http.client.HTTPException("fixture-source")

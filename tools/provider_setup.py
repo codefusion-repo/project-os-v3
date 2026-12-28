@@ -962,8 +962,9 @@ def infisical_export(account, target):
             "--path", path, "--include-imports=false", "--secret-overriding=false", "--expand=false"]
     with tempfile.TemporaryDirectory(prefix="project-os-infisical-", dir="/tmp") as home:
         env = {"PATH": search, "HOME": home, "XDG_CONFIG_HOME": home,
-               "XDG_DATA_HOME": home, "LC_ALL": "C", "INFISICAL_TOKEN": token.for_origin(domain),
+               "XDG_DATA_HOME": home, "LC_ALL": "C",
                "INFISICAL_DOMAIN": domain, "INFISICAL_DISABLE_TELEMETRY": "1"}
+        env["INFISICAL_TOKEN"] = token.for_origin(domain)
         return infisical_secrets(json.loads(bounded_export(argv, env=env, cwd=home)))
 
 

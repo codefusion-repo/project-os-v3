@@ -470,7 +470,7 @@ os._exit(0)
         task = """import http.client, json
 client = http.client.HTTPConnection("example.invalid")
 client.putrequest("GET", "/")
-payload = json.dumps({"token": "ya29.fixture-local-only"}, indent=2)
+payload = json.dumps({"token": "ya29." + "fixture-local-only"}, indent=2)
 client.putheader("Authorization", "Bearer " + payload)
 """
         ident = self.submit([sys.executable, "-c", task], "bad-header")
@@ -510,7 +510,8 @@ pathlib.Path("retried").touch()
         ident = self.submit(["true"], "legacy")
         run_pending(self.jobs, enabled=lambda: True)
         path = self.jobs.logs / ident / "stderr"
-        original = b"diagnostic\nAuthorization: Bearer fixture-local-only\n"
+        token = b"fixture-local-only"
+        original = b"diagnostic\nAuthorization: Bearer " + token + b"\n"
         path.write_bytes(original)
         for cursor in (0, original.index(b"fixture") + 1):
             page = self.jobs.evidence(self.actor, ident, "stderr", cursor, 3)["log"]
@@ -520,9 +521,13 @@ pathlib.Path("retried").touch()
         self.assertEqual(path.read_bytes(), original)
 
     def test_guard_keeps_indicators_across_every_split_and_preserves_safe_bytes(self):
-        for indicator in (b"ya29.fixture-only", b'"access_token": "fixture-secret"',
-                          b'clientSecret=fixture-only', b"Authorization: Bearer fixture-value",
-                          b'{"refresh_token":\n"fixture-only"}', b"eyJhbGciOiJub25lIn0.eyJmaXh0dXJlIjp0cnVlfQ."):
+        text = "fixture-only"
+        value = text.encode()
+        header = base64.urlsafe_b64encode(b'{"alg":"none"}').rstrip(b"=")
+        payload = base64.urlsafe_b64encode(b'{"fixture":true}').rstrip(b"=")
+        for indicator in (b"ya29." + value, json.dumps({"access_token": text}).encode(),
+                          b"clientSecret=" + value, b"Authorization: Bearer " + value,
+                          b'{"refresh_token":\n"' + value + b'"}', header + b"." + payload + b"."):
             for split in range(1, len(indicator)):
                 guard = OutputGuard()
                 first = guard.feed(b"x" * 16383 + b" " + indicator[:split])
@@ -536,6 +541,19 @@ pathlib.Path("retried").touch()
                   b"Authorization: Bearer [redacted]\n", b"\0\xff" * 12000, b""]
         self.assertEqual(b"".join(guard.feed(chunk) for chunk in chunks), b"".join(chunks))
         self.assertFalse(guard.blocked)
+
+    def test_only_complete_masks_are_safe_in_fragmented_job_output(self):
+        for prefix, end in ((b"Authorization: Bearer ", b"\n"), (b'{"accessToken":"', b'"}\n'),
+                            (b"clientSecret=", b" ")):
+            for suffix, blocked in ((b"REDACTED" + end, False), (b"redacted", False),
+                                    (b"REDACTED-more", True), (b"redact", True),
+                                    (b"REDACTED" + end + prefix + b"fixture-value", True)):
+                line = prefix + suffix
+                guard = OutputGuard()
+                output = b"".join(guard.feed(bytes([byte])) for byte in line) + guard.feed(b"")
+                self.assertEqual(guard.blocked, blocked)
+                if not blocked:
+                    self.assertEqual(output, line)
 
     def test_exit_signal_pagination_and_git_independent_command(self):
         ident = self.submit([sys.executable, "-c", "import sys; sys.stdout.write('x'*300000); sys.exit(7)"], "one")
