@@ -32,6 +32,7 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
 from starlette.routing import Route, Router
 
+from .android import isolated
 from .artifacts import Artifacts
 from .core import Jobs, SLOT_LIMIT, digest
 from .diagnostics import Diagnostics, Section
@@ -66,6 +67,33 @@ State = Literal["QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED", "INTERR
 
 FrameId = Annotated[StrictStr, Field(pattern="^[0-9a-f]{32}$")]
 Coordinate = Annotated[StrictInt, Field(ge=0, le=1000)]
+
+
+Pixel = Annotated[StrictInt, Field(ge=0, le=16383)]
+InputName = Annotated[StrictStr, Field(pattern=r"^[a-zA-Z0-9_.-]{1,48}$")]
+
+
+class Touch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["tap", "drag"]
+    pixels: Annotated[list[Pixel], Field(min_length=2, max_length=4)]
+
+
+class TypeText(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["text"]
+    value: Annotated[StrictStr, Field(pattern=r"^[a-zA-Z0-9 ]{1,120}$")]
+
+
+class AndroidQA(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    usb_id: Annotated[StrictStr, Field(pattern=r"^[a-fA-F0-9]{4}:[a-fA-F0-9]{4}$")] | None = None
+    emulator: Annotated[StrictStr, Field(pattern=r"^emulator-[0-9]{4,5}$")] | None = None
+    instance: Annotated[StrictStr, Field(pattern=r"^[a-f0-9]{64}$")] | None = None
+    receipt_id: FrameId | None = None
+    apk_id: FrameId | None = None
+    actions: Annotated[dict[InputName, Touch | TypeText], Field(min_length=1, max_length=32)] | None = None
+    package: Annotated[StrictStr, Field(max_length=255, pattern=r"^[a-zA-Z][A-Za-z0-9_]*(\.[a-zA-Z][A-Za-z0-9_]*)+$")]
 
 
 class Point(BaseModel):
@@ -241,19 +269,28 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
     async def submit_terminal_job(ctx: Context, command: Command, cwd: StrictStr, request_key: StrictStr,
                                   stdin: JobStdin = None, label: StrictStr | None = None,
                                   create_cwd: StrictBool = False,
+                                  android_qa: AndroidQA | None = None,
                                   visual_ttl_ms: Annotated[StrictInt, Field(ge=100, le=30000)] | None = None) -> dict:
         """Queue native argv or an explicit POSIX shell script. Runs as the service user.
         Set create_cwd to create a missing directory under an existing parent when dispatched.
         Commands may affect local and remote state. Reuse the request key only for identical input.
+        Set android_qa only for the registered USB phone or a pinned emulator.
+        Inputs require an approved QA receipt and fixed one-shot names.
+        Only supply apk_id with explicit permission to install, launch and remove a disposable QA APK.
         Only set visual_ttl_ms for a cooperating QA producer. It limits gesture age.
         """
         actor = actor_for_request()
+
+        if android_qa is not None and not isolated():
+            raise ToolError("ANDROID_ISOLATION_REQUIRED")
+        target = android_qa.model_dump(exclude_none=True) if android_qa is not None else None
         chat = conversation(ctx, actor)
         visual = None if visual_ttl_ms is None else {"ttl_ms": visual_ttl_ms, "binding": visual_binding()}
 
         return await call(lambda: admit(lambda: jobs.submit(
             actor, command, cwd, request_key, stdin, label,
-            create_cwd=create_cwd, visual=visual, memory_binding=chat.current(jobs) if chat else "",
+            create_cwd=create_cwd, visual=visual, android_qa=target,
+            memory_binding=chat.current(jobs) if chat else "",
             authorize=principal)))
 
     def visual_binding():

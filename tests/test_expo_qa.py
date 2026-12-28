@@ -207,7 +207,7 @@ class AndroidEvidenceTests(unittest.TestCase):
 
     def test_wrong_signature_debug_and_native_update_configuration(self):
         signer = "Signer #1 certificate SHA-256 digest: " + self.release["signer"]
-        badge = "package: name='org.example.release'"
+        badge = "package: name='org.example.release' versionCode='4'"
         for replies in ([""], [signer, badge + "\napplication-debuggable"],
                         [signer, badge, "expo.modules.updates.EXPO_UPDATE_URL"]):
             with patch.object(artifacts, "tool_output", side_effect=replies), self.assertRaises(ValueError):

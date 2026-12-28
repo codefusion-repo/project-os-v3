@@ -28,6 +28,104 @@ El [servidor](src/project_os_bridge/authenticated.py) anuncia 19 operaciones con
 | `memory_record(entry)` | Escritura local | Añade una nota de forma idempotente y comprueba la versión leída. |
 | `github_context(repository,numbers)` | Lectura remota | `owner/repo`, 1–5 números, hasta cinco páginas de comentarios por issue y límite de respuesta. Procedencia y `incomplete_numbers` explícitos. Conserva categorías nativas de auth, 403, 404 y cuota. Los archivos técnicos se leen vía Connector o terminal. |
 
+## Sesiones de QA por Job
+
+Desde la raíz del kit, `python3 -IB tools/qa.py "$PROYECTO"` devuelve la raíz relativa, el adaptador, el perfil y la entrada. Recorre las aplicaciones anidadas sin seguir enlaces de directorio. Si hay varias, usa `python3 -IB tools/qa.py "$APP" --exact` para evaluar solo la carpeta seleccionada. Si en esa misma carpeta coinciden dos tecnologías, se mantiene el rechazo. Detectar el proyecto no ejecuta su JavaScript, compila, instala ni concede acceso.
+
+| Proyecto | Selección |
+|---|---|
+| [Unity](../docs/UNITY.md) | Estructura del proyecto y versión exacta del Editor. |
+| [Flutter y Flame](../docs/FLUTTER.md) | El SDK lee el manifiesto y el lock. Usa `--entry main_qa.dart` si hay varias entradas. La dependencia directa resuelta distingue Flame. |
+| [Expo](../docs/EXPO.md) | App npm con lock y perfil `qa`. Para nombres personalizados usa `--policy "$POLITICA"`. La configuración dinámica y el APK se comprueban en el flujo de compilación. |
+
+### Recuperar la detección del teléfono
+
+En un Bridge con [aislamiento de ADB](SECURITY.md#adb-de-windows-por-job), incluye `android_qa` en `submit_terminal_job` con `usb_id` (VID:PID del inventario autorizado) y `package` (paquete de la variante QA). La raíz del Job identifica el proyecto. Usa el servidor ADB de Windows ya conectado y el registro de confianza existente. Evita abrir `usb-session` en paralelo.
+
+El productor consulta [`qa_android.current(wait=30)`](../tools/qa_android.py). Para diagnóstico, `python3 -IB tools/qa_android.py` imprime solo el estado. La espera reintenta desconexión, transporte cambiado, servidor ausente y estado offline. Cada consulta tiene su propio timeout. Si faltan permisos RSA, hay ambigüedad o se pierde el foco, detén la entrada.
+
+El resultado incluye el estado y una generación local al Job. `READY` exige el destino identificado, arranque completo, usuario 0 y foco en el paquete solicitado. Al cambiar la generación descarta la vinculación anterior. Antes de vincular de nuevo comprueba el perfil, el artefacto, la pantalla desbloqueada y el estado pendiente. No reenvíes acciones. El canal se cierra con el Job. Para un emulador, sustituye `usb_id` por `emulator` (por ejemplo, `emulator-5554`) e `instance` (SHA-256 hexadecimal del nombre del AVD y el identificador de arranque separados por un salto de línea, sin salto final).
+
+Por defecto el canal solo observa. Para actuar añade ambos campos a `android_qa`.
+
+- `receipt_id` identifica un artefacto JSON privado de un Job exitoso del mismo principal y directorio. Incluye `stage` igual a `qa`, `profile`, `package`, `revision` (SHA completo) y `sha256` del APK único verificado. Unity usa el perfil `qa`. Expo puede usar el nombre de su perfil de QA, por ejemplo `preview`, con `platform=android` y `kind=apk`. Reserva `release` y `production` para producción.
+- `actions` asigna nombres de un solo uso a entradas concretas, por ejemplo `{"hit":{"action":"tap","pixels":[150,320]}}`. Para `drag` indica cuatro coordenadas en píxeles. Para `text` usa `value` con texto sintético alfanumérico ASCII y espacios, sin secretos.
+
+En el Job, usa `status, generation = qa_android.current()`. Para `READY`, pasa `qa_android.action(generation, lambda frame: "hit")` a `Session.run` con la regla de la acción. El envío consume el nombre. Confirma el efecto mediante una observación posterior antes de continuar.
+
+Para observar una variante que emite su propia escena, el recibo verificado puede incluir `frame_channel`, un identificador aleatorio privado de 32 dígitos hexadecimales en minúsculas generado por el preparador para esa ejecución. Vincúlalo a la misma instancia de la app al iniciarla. Pasa `lambda: qa_android.frame(generation)` como observación de `Session.run`. Define la condición y el efecto sobre los bytes PNG de la app. Ajusta el plazo para incluir la validación del APK y la consulta del foco. La respuesta de Android al envío solo acredita el intento.
+
+El protocolo de la escena de QA usa el socket abstracto Android `lab` seguido del identificador. La app acepta únicamente al proveedor del sistema, vacía su cola al conectar y deja de emitir al perder foco o bloquearse. Cada render incluye secuencia creciente, duración de codificación en ns y tamaño del PNG en bytes (`!iqi`), seguidos de la imagen. El worker descarta el primer render en vuelo, limita cada imagen a 128 KiB y 300 ms de codificación y comprueba identidad, pantalla y artefacto antes y después de la observación. Una interrupción cierra el canal. Mantén un único lector por descriptor y serializa sus llamadas con las acciones y las consultas de estado. No hay captura de la pantalla completa ni puerto reenviado.
+
+Tras un reinicio natural de WSL, comprueba el resultado del Job previo. `INTERRUPTED` con `boot_changed` libera la reserva y exige verificar efectos. Si el encargo sigue vigente, comprueba el registro y el destino con un Job nuevo. Reconcilia la aplicación antes de autorizar otra entrada. Nunca reinicies WSL con Jobs activos para ensayar esta recuperación.
+
+### Instalar y retirar una variante QA
+
+Usa `apk_id` solo con autorización para instalar, abrir y retirar una variante descartable en un destino limpio. Sin este campo el worker conserva la instalación existente. El Bridge necesita `ANDROID_HOME` con `aapt` y `apksigner`.
+
+1. Comprueba la procedencia y la política de QA de la revisión. Usa el verificador de [Expo](../docs/EXPO.md) o [Unity](../docs/UNITY.md). En el mismo Job exitoso registra por separado el APK y su recibo con `register_artifact`. Conserva los dos identificadores privados. Comprueba el tamaño y el SHA-256 contra los bytes aprobados.
+2. En un Job del mismo principal y raíz incluye el destino de `android_qa`, el `package` exacto, `receipt_id` del JSON y `apk_id` del binario. El recibo incluye además `platform=android`, `kind=apk`, `version_code` en texto decimal y `signer` en SHA-256 hexadecimal. Omite `actions` para probar únicamente el arranque. Si la escena requiere `frame_channel`, el worker pasa el extra `channel` con el prefijo `lab`.
+3. El worker coteja los bytes con el recibo, el arranque, el usuario 0, el desbloqueo y la ausencia previa del paquete. Instala sin permitir reemplazos, verifica de nuevo el digest, abre la actividad de inicio y exige foco en la app. El escenario puede consultar `qa_android.current()` desde su canal privado.
+4. Al terminar, incluso con fallo o cancelación, se retira la variante propia y se comprueba su ausencia. Si cambió el transporte, el registro o el APK, o se perdió la respuesta, puede quedar una instalación pendiente. Ante `ANDROID_PACKAGE_UNCONFIRMED` o una interrupción del worker revisa el mismo destino y los bytes antes de continuar. No repitas la instalación ni retires una aplicación de procedencia incierta. El campo `cleanup` describe el árbol de procesos.
+
+### Vincular una aplicación
+
+Ejecuta el escenario dentro de un Job terminal autorizado, con `tools` y `local-bridge/src` de la misma revisión en la ruta de importación. El proveedor de la aplicación entrega [destinos inmutables](src/project_os_bridge/qa.py) con el identificador de `current_job()`, sesión, dispositivo, raíz, app, plataforma, perfil, revisión, digest y capacidades externas permitidas. El identificador se deriva del directorio de evidencia del worker. Es una referencia de correlación. La autoridad sigue en el proveedor y el Bridge.
+
+`bind` exige un destino inequívoco. Puedes acotar por `device` y `app`. El proveedor debe volver a consultar el destino antes de cada operación. `current()` devuelve la misma identidad completa únicamente mientras el encargo y el Job sigan vigentes, con foco, superficie desbloqueada y permiso válido. Devuelve `None` al cancelar, revocar, expirar o perder observación. Una pérdida observada invalida el vínculo definitivamente. Cada callback también debe proteger su propia operación, acotar los tiempos de espera y respetar la cancelación.
+
+Usa `verified` solo con la salida ya contrastada por el verificador del adaptador contra los bytes instalados. Un recibo cruzado bloquea la vinculación. Cuando solo se conoce una instalación sin fuentes, usa `Project(root, None, profile)` con la raíz de trabajo y el perfil autorizados. Esta vía no admite un recibo de adaptador. Sin recibo, `session.limit` indica `QA_EXTERNAL_ONLY` o `QA_INCOMPATIBLE_PROFILE`. Solo quedan las capacidades ofrecidas en `session.target.external` entre `inspect`, `capture`, `tap`, `drag` y `text`. No se incorpora instrumentación a una aplicación instalada.
+
+### Acciones locales sincronizadas
+
+El escenario aporta las condiciones y las entradas. Este fragmento presupone un proveedor autorizado y métodos de la app que leen su estado y pulsan en la misma vista.
+
+```python
+import time
+from qa import discover
+from project_os_bridge.qa import bind
+from project_os_bridge.qa_actions import Observation, Rule
+
+project = discover(project_dir)
+session = bind(project, provider.targets(), current=provider.current)
+
+def observe():
+    started = time.monotonic_ns()
+    return Observation(started, provider.read_screen())
+
+save = Rule("tap", lambda screen: screen.can_save, lambda screen: screen.saved,
+            timeout_ms=3000, max_age_ms=200)
+try:
+    timings = session.run("guardar-1", save, observe, provider.tap_save)
+finally:
+    session.close()
+```
+
+Una clave se consume una vez por Job, dispositivo y aplicación, incluso si se crea otra sesión. El productor Linux usa un bloqueo de archivo y marcadores privados dentro del directorio de evidencia. No borres esos marcadores para volver a intentar una entrada. El proveedor inicia una lectura nueva por cada solicitud y devuelve su marca de inicio. El plazo incluye espera y comprobación del efecto. La antigüedad máxima también limita la decisión. Los callbacks son síncronos y deben tener sus propios límites. La sesión no puede interrumpir una llamada bloqueada. Si el envío queda incierto, conserva el vínculo solo para `session.reconcile(observe, resolved)` con una comprobación explícita del estado. Si se perdió el vínculo, recupera el destino y reconcilia el estado pendiente con una sesión nueva antes de decidir otra acción. Si también terminó el Job, conserva su evidencia y comprueba el estado antes de autorizar una acción nueva. La exclusión entre productores de un Job no controla otros procesos del mismo usuario de Linux. No repitas la entrada incierta.
+
+Los tiempos en nanosegundos separan la captura que satisface la condición, su decisión local y el envío. `effect_ns` va desde el retorno del envío hasta recibir la observación que confirma el efecto, incluida la espera intermedia. El total incluye las consultas de vigencia. Mide aparte la recepción del agente. Para usar el canal de abajo llama a `session.serve(capture, gesture)` con capturas exclusivas de la aplicación. Un Player verificado puede aportar `mailbox` para Unity o `flame` para los pasos del motor. El reloj requiere la vinculación efectiva del adaptador. Al terminar el canal se cierra la sesión. Cada gesto de `session.serve` reserva la misma marca pendiente que `run`. El Bridge confirma la recepción tras validar todas las muestras, el permiso y la vigencia. Si falta esa confirmación, reconcilia el estado antes de usar cualquiera de las dos vías. La recepción de la imagen deja al escenario la comprobación del efecto funcional.
+
+### Ejemplo descartable
+
+Desde la raíz del checkout, envía un Job con `visual_ttl_ms=30000` y el comando `env PYTHONPATH=local-bridge/src python3 -B -u local-bridge/tests/qa_target.py`. El ejemplo usa metadatos sintéticos de Unity y dos escenarios locales, sin ejecutar un Player. Solicita tres cuadros con `visual_exchange`, desliza en la fila y dirección del objetivo y observa la franja verde o roja. El productor termina tras la respuesta o a los 120 segundos. El canal entrega muestras bajo demanda. No acredita vídeo continuo ni aislamiento del acceso directo a ADB. Para retirar el ejemplo cancela solo ese Job y confirma la limpieza. Los productores anteriores pueden seguir usando `serve_visual`.
+
+### Secuencia incremental en Browser Chat
+
+El [productor descartable](tests/qa_live_target.py) anima la escena aunque el cliente tarde en responder. En otro Job con el mismo TTL usa `env PYTHONPATH=local-bridge/src python3 -B -u local-bridge/tests/qa_live_target.py`. El [lector](../tools/qa_video.mjs) consume varias páginas durante una sola observación. Entrega cada imagen al consumidor antes de pedir la página siguiente. El transporte sigue usando `visual_exchange` con un máximo de cuatro PNG por llamada. Cada página llega en bloque. El ritmo efectivo depende del viaje de ida y vuelta y puede ser insuficiente para juego rápido.
+
+```js
+import {follow} from "./tools/qa_video.mjs"
+
+const last = await follow(exchange, jobId, 12, display)
+if (Date.now() < last.expires) {
+    await follow(exchange, jobId, 5, display, {frame_id: last.frame_id, start, end})
+}
+```
+
+El cliente aporta `exchange` con el resultado estructurado de la herramienta y `display(frame, timing)` para mostrar `frame.png_base64` en la conversación. El agente elige `start` y `end` según la fila y dirección observadas. El primer intercambio con gesto pide un solo cuadro de respuesta. Ante error o vencimiento detén la secuencia y reconcilia el efecto sin reenviar la entrada.
+
+El adaptador publica exclusivamente imágenes de la app activa mediante `FrameStream.publish` con el inicio de captura en el reloj monotónico local. Usa `session.serve(stream.capture, stream.apply)` y detén el productor al salir. Los cuatro cuadros más recientes se consumen en orden. La cola descarta el exceso y purga las capturas iniciadas antes de terminar el gesto. `max_age_ms` limita la edad en el productor junto con el TTL del Bridge. Si la fuente se detiene, la lectura espera hasta dos segundos. El ejemplo separa el ritmo de la escena de la publicación cada 1,5 segundos. Mide por separado renders, cuadros publicados, recibidos y descartados por el gesto. `roundTripMs` mide la solicitud completa en el cliente. La edad del cuadro incluye también la espera previa en la cola. Para condiciones locales con plazos cortos usa `Session.run` con observaciones nuevas.
+
 ## Memoria de proyecto
 
 El [ejemplo de intercambio](../docs/PRODUCT.md#memoria-compartida) explica el alta y las dos vías de acceso a [las notas](src/project_os_bridge/memory.py). El [ámbito](src/project_os_bridge/memory_scope.py) se comprueba antes de cada operación. El primer `memory_context` de cada chat requiere el único `project_ref` de las instrucciones privadas. El servidor comprueba el operador y devuelve el proyecto y los repositorios. La CLI resuelve el origen Git y, en un Job, comprueba también el permiso de la conversación en la admisión. No hay herramienta de memoria MCP para enumerar proyectos o elegir otro destino. Si no hay coincidencia, detén el acceso.

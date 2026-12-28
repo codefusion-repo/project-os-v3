@@ -13,6 +13,8 @@ import tempfile
 import threading
 import time
 
+from .android import ANDROID_FD, AndroidUnconfirmed, attach_android
+from .android_input import inputs
 from .core import LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, LOG_WITHHELD, SLOT_LIMIT, checkout_scope, now
 from .credential_output import OutputGuard
 from .lifecycle import UNIT
@@ -194,7 +196,7 @@ def dispatch(jobs, job, enabled):
             # Native clients can preserve structured evidence in the existing Job directory.
             env["PROJECT_OS_JOB_EVIDENCE"] = str(path)
             env["LUCHTAR_MEMORY_BINDING"] = payload.get("memory_binding", "")
-            for key in (VISUAL_FD, "INVOCATION_ID", "CONTROL_PLANE_API_KEY", "CONTROL_PLANE_TUNNEL_ID"):
+            for key in (ANDROID_FD, VISUAL_FD, "INVOCATION_ID", "CONTROL_PLANE_API_KEY", "CONTROL_PLANE_TUNNEL_ID"):
                 env.pop(key, None)
             directory = Path(job["cwd"])
             created = None
@@ -215,13 +217,25 @@ def dispatch(jobs, job, enabled):
                 producer = resources.enter_context(attach_visual(jobs, ident, payload["visual"]))
                 env[VISUAL_FD] = str(producer.fileno())
                 inherited += (producer.fileno(),)
+            android = None
+            if "android_qa" in payload:
+                def active():
+                    return enabled() and not jobs.cancellation_requested(ident)
+
+                target = payload["android_qa"]
+                grant = inputs(jobs, job, target)
+                selection = {k: v for k, v in target.items() if k not in ("receipt_id", "apk_id", "actions")}
+                android = resources.enter_context(attach_android(selection, active, grant))
+                env[ANDROID_FD] = str(android.fileno())
+                inherited += (android.fileno(),)
             owner = subprocess.Popen(
                 [sys.executable, "-I", str(Path(__file__).with_name("process_owner.py")),
                  str(control), str(result_path), *payload["argv"]],
                 cwd=job["cwd"], env=env, stdin=stdinput, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, pass_fds=inherited, start_new_session=True)
-            if producer is not None:
-                producer.close()
+            for client in (producer, android):
+                if client is not None:
+                    client.close()
             resources.enter_context(owner.stdout)
             resources.enter_context(owner.stderr)
             os.close(control)
@@ -306,12 +320,16 @@ def dispatch(jobs, job, enabled):
             for handle in logs.values():
                 os.fsync(handle.fileno())
     except OSError as exc:
+        uncertain = isinstance(exc, AndroidUnconfirmed)
         if owner is None:
-            jobs.finish(ident, "FAILED", cleanup="not_started", error="START_ERRNO_" + str(exc.errno))
+            if uncertain:
+                jobs.finish(ident, "INTERRUPTED", cleanup="not_started", error="ANDROID_PACKAGE_UNCONFIRMED")
+            else:
+                jobs.finish(ident, "FAILED", cleanup="not_started", error="START_ERRNO_" + str(exc.errno))
             return
         # Closing control below requests cleanup even when capture failed.
         stop_requested = "INTERRUPTED"
-        capture_error = "CAPTURE_ERRNO_" + str(exc.errno)
+        capture_error = "ANDROID_PACKAGE_UNCONFIRMED" if uncertain else "CAPTURE_ERRNO_" + str(exc.errno)
         capture = {name: flags | LOG_INCOMPLETE for name, flags in capture.items()}
     finally:
         if control is not None:

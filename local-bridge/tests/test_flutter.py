@@ -36,7 +36,7 @@ class FlutterTests(unittest.TestCase):
     def test_plain_app_does_not_install_a_clock(self, visual):
         capture, tap, active = Mock(), Mock(), Mock()
         serve_flutter(capture, tap, active)
-        visual.assert_called_once_with(capture, tap, active)
+        visual.assert_called_once_with(capture, tap, active, actions=None)
 
     def test_no_authority_or_external_pause(self):
         send = Mock(return_value="external")

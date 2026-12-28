@@ -116,10 +116,10 @@ class UnityPlayer:
             self._request("resume")
 
 
-def serve_unity(mailbox, apply_gesture, active):
+def serve_unity(mailbox, apply_gesture, active, *, actions=None):
     """The scenario supplies target/focus checks and input scoped to its Player."""
     player = UnityPlayer(mailbox, active)
     try:
-        serve_visual(player.capture, apply_gesture, active, clock=player)
+        serve_visual(player.capture, apply_gesture, active, clock=player, actions=actions)
     finally:
         player.close()
