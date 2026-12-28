@@ -9,10 +9,12 @@ from pathlib import Path
 import re
 import socket
 import stat
+import struct
 import threading
 import time
 
-from .android_input import guarded_input, integrity_check
+from .android_input import guarded_input, integrity_check, unlocked
+from .visual import MAX_IMAGE, PNG
 
 
 ANDROID_FD = "PROJECT_OS_ANDROID_FD"
@@ -51,7 +53,8 @@ def _query(service):
             return data
 
 
-def _shell(transport, command, emulator=None, *, allowed=lambda: True):
+@contextmanager
+def _transport(transport, emulator, allowed):
     service = b"host:tport:serial:" + emulator.encode("ascii") if emulator else b"host:tport:usb"
     with socket.create_connection(("127.0.0.1", 5037), timeout=2) as connection:
         with connection.makefile("rwb") as stream:
@@ -60,11 +63,16 @@ def _shell(transport, command, emulator=None, *, allowed=lambda: True):
                 raise ConnectionAbortedError
             if not allowed():
                 raise PermissionError
-            _request(stream, b"shell:" + command)
-            data = stream.read(4097)
-            if len(data) > 4096:
-                raise OSError
-            return data.strip()
+            yield stream
+
+
+def _shell(transport, command, emulator=None, *, allowed=lambda: True):
+    with _transport(transport, emulator, allowed) as stream:
+        _request(stream, b"shell:" + command)
+        data = stream.read(4097)
+        if len(data) > 4096:
+            raise OSError
+        return data.strip()
 
 
 def _foreground(transport, package, emulator=None):
@@ -148,12 +156,52 @@ def _registered(file):
     return data[:-1] if re.fullmatch(rb"[0-9a-f]{64}\n", data) else None
 
 
+def _verified(state, target, grant, *, screen=False):
+    package = target["package"]
+    check = integrity_check(package)
+    if screen:
+        check = unlocked(package) + b" && " + check
+    result = _shell(state.transport, check, target.get("emulator")).split()
+    return bool(result and result[0] == grant.digest.encode("ascii"))
+
+
+_FRAME = struct.Struct("!iqi")  # App render number, encoding duration (ns), PNG length.
+
+
+def _read_frame(stream, previous):
+    header = stream.read(_FRAME.size)
+    if len(header) != _FRAME.size:
+        raise OSError
+    number, elapsed, size = _FRAME.unpack(header)
+    if number <= previous or not 0 <= elapsed <= 300_000_000 or not 0 < size <= MAX_IMAGE:
+        raise OSError
+    data = stream.read(size)
+    if len(data) != size or not data.startswith(PNG):
+        raise OSError
+    return number, data
+
+
+def _frame(state, target, policy, grant, previous):
+    """One app-only frame. The producer drops its backlog on each connection."""
+    if not _verified(state, target, grant, screen=True):
+        raise OSError
+    with _transport(state.transport, target.get("emulator"), lambda: policy() is not None) as stream:
+        _request(stream, b"localabstract:lab" + grant.frame_channel.encode("ascii"))
+        # A render could already have started when the app accepted the connection.
+        number, _ = _read_frame(stream, previous)
+        number, png = _read_frame(stream, number)
+    if (observe(**target, policy=policy) != state or not _verified(state, target, grant, screen=True)
+            or policy() is None):
+        raise OSError
+    return number, png
+
+
 def _dispatch(packet, state, generation, target, policy, grant):
     # Only an approved name can cross the channel. Never retry a possibly sent input.
     request = re.fullmatch(rb"!(\d{1,12}) (\d{1,20}) ([\w.-]{1,48})", packet)
     if not request or grant is None or state.transport is None or int(request[1]) != generation:
         return "DENIED"
-    digest, commands = grant
+    commands = grant.commands
     key = request[3].decode("ascii")
     deadline = int(request[2])
 
@@ -164,25 +212,32 @@ def _dispatch(packet, state, generation, target, policy, grant):
         return "DENIED"
     package = target["package"]
     emulator = target.get("emulator")
-    actual = _shell(state.transport, integrity_check(package), emulator).split()
-    if not actual or actual[0] != digest.encode("ascii"):
+    if not _verified(state, target, grant):
         return "DENIED"
     command = guarded_input(package, commands.pop(key))
     response = _shell(state.transport, command, emulator, allowed=allowed)
-    return "SENT" if response == b"SENT" else "UNCONFIRMED"
+    return "SENT" if response == b"SENT" and policy() is not None else "UNCONFIRMED"
 
 
 def _serve(channel, target, policy, grant):
     generation = 0
     previous = None
+    last_frame = 0
     try:
-        while packet := channel.recv(128):
+        while packet := channel.recv(129):
             state = observe(**target, policy=policy)
             changed = previous != state.transport
             if state.transport is not None and changed:
                 generation += 1
             previous = state.transport
             status = state.status
+            if packet.startswith(b"@"):
+                if (changed or state.transport is None or not grant or not grant.frame_channel
+                        or packet != f"@{generation}".encode("ascii")):
+                    return
+                last_frame, png = _frame(state, target, policy, grant, last_frame)
+                channel.sendall(png)
+                continue
             if packet != b"?":
                 status = "DENIED" if changed else _dispatch(packet, state, generation, target, policy, grant)
             channel.sendall(f"{status} {generation}".encode("ascii"))

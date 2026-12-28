@@ -1,4 +1,4 @@
-"""Use only the status and named inputs granted to this Android QA Job."""
+"""Use only the status, app frames and named inputs granted to this Android QA Job."""
 import argparse
 from contextlib import suppress
 import os
@@ -6,23 +6,39 @@ import socket
 import time
 
 
-def _exchange(packet):
+def _request(packet, size):
     fd = os.environ.get("PROJECT_OS_ANDROID_FD")
     if fd is None:
-        return "INACTIVE", 0
+        return b""
     with socket.socket(fileno=os.dup(int(fd))) as channel:
         channel.settimeout(10)
         try:
             channel.sendall(packet)
-            reply = channel.recv(64)
+            return channel.recv(size)
         except OSError:
             with suppress(OSError):
                 channel.shutdown(socket.SHUT_RDWR)
-            return "INACTIVE", 0
-        if not reply:
-            return "INACTIVE", 0
-        status, generation = reply.decode("ascii").split()
-        return status, int(generation)
+            return b""
+
+
+def _exchange(packet):
+    reply = _request(packet, 64)
+    if not reply:
+        return "INACTIVE", 0
+    status, generation = reply.decode("ascii").split()
+    return status, int(generation)
+
+
+def frame(generation):
+    """Use as an observation in Session.run. No fallback to the device screen."""
+    from project_os_bridge.qa_actions import Observation
+    from project_os_bridge.visual import MAX_IMAGE, PNG
+
+    started = time.monotonic_ns()
+    data = _request(f"@{generation}".encode("ascii"), MAX_IMAGE + 1)
+    if not data.startswith(PNG) or len(data) > MAX_IMAGE:
+        raise RuntimeError("ANDROID_FRAME_UNAVAILABLE")
+    return Observation(started, data)
 
 
 def current(wait=0):
@@ -32,7 +48,7 @@ def current(wait=0):
     while True:
         status, generation = _exchange(b"?")
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or status not in {"WAITING_DEVICE", "OFFLINE", "ADB_UNAVAILABLE", "UNSTABLE"}:
+        if remaining <= 0 or status not in {"WAITING_DEVICE", "OFFLINE", "ADB_UNAVAILABLE", "UNSTABLE", "TIMEOUT"}:
             return status, generation
         time.sleep(min(1, remaining))
 

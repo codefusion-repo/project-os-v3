@@ -64,6 +64,15 @@ def isolate_adb():
     finally:
         os.close(fd)
 
+    # Stack a deny-all TCP connect rule on top of the original 5037 restriction.
+    # An Android child only needs its inherited private Unix sockets.
+    if "PROJECT_OS_ANDROID_FD" in os.environ:
+        restricted = checked(libc.syscall(444, rules, ctypes.sizeof(rules), 0))
+        try:
+            checked(libc.syscall(446, restricted, 0))
+        finally:
+            os.close(restricted)
+
 
 def own(control, outcome, argv):
     libc = ctypes.CDLL(None, use_errno=True)

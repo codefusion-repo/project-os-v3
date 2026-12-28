@@ -1,5 +1,6 @@
 """Demand-driven frames and single-use gestures on a private Job socket."""
 import base64
+from collections import deque
 from contextlib import contextmanager
 import json
 import os
@@ -64,6 +65,50 @@ class LatestFrame:
                 return self._image
             finally:
                 self._since = self._image = None
+
+
+class FrameStream:
+    """One live producer, one reader. Bound both backlog and age at the source."""
+
+    def __init__(self, gesture, *, max_age_ms):
+        if type(max_age_ms) is not int or not 1 <= max_age_ms <= 30_000:
+            raise ValueError("Invalid live frame age")
+        self._gesture = gesture
+        self._age = max_age_ms * 1_000_000
+        self._ready = threading.Condition()
+        self._frames = deque(maxlen=4)
+        self._after = self._displayed = 0
+
+    def publish(self, started_ns, png):
+        if not isinstance(png, bytes) or len(png) > MAX_IMAGE or not png.startswith(PNG):
+            raise ValueError("Invalid live frame")
+        with self._ready:
+            if self._after < started_ns <= time.monotonic_ns():
+                self._after = started_ns
+                self._frames.append((started_ns, png))
+                self._ready.notify()
+
+    def capture(self):
+        with self._ready:
+            if not self._ready.wait_for(lambda: self._frames, timeout=2):
+                raise TimeoutError("No live frame")
+            self._displayed, png = self._frames.popleft()
+            if time.monotonic_ns() - self._displayed >= self._age:
+                raise TimeoutError("Stale live frame")
+            return png
+
+    def apply(self, event):
+        # The Bridge also checks its own request TTL. A queued frame can be older.
+        with self._ready:
+            if not self._displayed or time.monotonic_ns() - self._displayed >= self._age:
+                raise TimeoutError("Stale gesture")
+            self._displayed = 0
+        try:
+            self._gesture(event)
+        finally:
+            with self._ready:
+                self._frames.clear()
+                self._after = time.monotonic_ns()
 
 
 class VisualChannel:

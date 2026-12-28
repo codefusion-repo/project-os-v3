@@ -4,8 +4,15 @@ import errno
 import json
 import re
 import shlex
+from typing import NamedTuple
 
 from .artifacts import Artifacts
+
+
+class Grant(NamedTuple):
+    digest: str
+    commands: dict[str, str]
+    frame_channel: str | None
 
 
 def _input(spec):
@@ -39,7 +46,10 @@ def inputs(jobs, job, target):
         commands = {key: _input(spec) for key, spec in target["actions"].items()}
         if not commands or not all(re.fullmatch(r"[\w.-]{1,48}", k, re.ASCII) for k in commands):
             raise ValueError
-        return receipt["sha256"], commands
+        channel = receipt.get("frame_channel")
+        if channel is not None and not re.fullmatch("[0-9a-f]{32}", channel):
+            raise ValueError
+        return Grant(receipt["sha256"], commands, channel)
     except (KeyError, ValueError, TypeError, AttributeError):
         raise OSError(errno.EACCES, "Invalid Android QA grant") from None
 
@@ -50,11 +60,16 @@ def integrity_check(package):
             'sha256sum "${p#package:}"').encode("ascii")
 
 
-def guarded_input(package, command):
-    # Recheck on the device immediately before input. No command comes from the socket.
+def unlocked(package):
+    # Drain dumpsys fully. An early grep exit can mix broken-pipe diagnostics
+    # into the ADB reply ahead of the digest or the input acknowledgement.
     focus = shlex.quote(" u0 " + package + "/")
     return ("test \"$(am get-current-user)\" = 0 && "
-            "dumpsys power | grep -qF 'mWakefulness=Awake' && "
-            "dumpsys window policy | grep -m1 'showing=' | grep -qF 'showing=false' && "
-            "dumpsys window | grep -F 'mCurrentFocus=' | grep -qF " + focus + " && "
-            "input " + command + " && echo SENT").encode("ascii")
+            "dumpsys power | grep -F 'mWakefulness=Awake' >/dev/null && "
+            "dumpsys window policy | grep 'showing=' | sed -n '1p' | grep -F 'showing=false' >/dev/null && "
+            "dumpsys window | grep -F 'mCurrentFocus=' | grep -F " + focus + " >/dev/null").encode("ascii")
+
+
+def guarded_input(package, command):
+    # Recheck on the device immediately before input. No command comes from the socket.
+    return unlocked(package) + b" && input " + command.encode("ascii") + b" && echo SENT"

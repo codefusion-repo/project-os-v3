@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from project_os_bridge.game_clock import GameClock
-from project_os_bridge.visual import CLOCK, MAX_IMAGE, PNG, LatestFrame, VisualChannel, serve_visual
+from project_os_bridge.visual import CLOCK, MAX_IMAGE, PNG, FrameStream, LatestFrame, VisualChannel, serve_visual
 
 
 class ChannelTests(unittest.TestCase):
@@ -220,6 +220,31 @@ class GameTests(unittest.TestCase):
         clock = GameClock(Mock(), paused=True)
         self.assertFalse(clock.control({"action": "step", "ticks": 5}, Mock(side_effect=[True, False])))
         self.assertEqual(clock.tick, 1)
+
+    def test_stream_keeps_order_bounds_backlog_and_drops_inflight_pre_gesture(self):
+        moved = []
+        feed = FrameStream(moved.append, max_age_ms=500)
+        with patch("project_os_bridge.visual.time.monotonic_ns", return_value=100) as now:
+            for stamp in range(1, 7):
+                feed.publish(stamp, PNG + bytes([stamp]))
+            self.assertEqual(feed.capture(), PNG + bytes([3]))
+            self.assertEqual(feed.capture(), PNG + bytes([4]))
+            feed.apply("gesture")
+            feed.publish(99, PNG + b"late")
+            now.return_value = 101
+            feed.publish(101, PNG + b"feedback")
+            self.assertEqual(feed.capture(), PNG + b"feedback")
+            now.return_value = 600_000_000
+            with self.assertRaises(TimeoutError):
+                feed.apply("stale")
+            self.assertEqual(moved, ["gesture"])
+
+    def test_stream_rejects_stalled_source(self):
+        feed = FrameStream(lambda _: None, max_age_ms=5)
+        with patch("project_os_bridge.visual.time.monotonic_ns", return_value=10_000_000):
+            feed.publish(1, PNG)
+            with self.assertRaises(TimeoutError):
+                feed.capture()
 
     def test_live_feed_drops_pre_input_frames_and_keeps_latest_only(self):
         feed = LatestFrame()

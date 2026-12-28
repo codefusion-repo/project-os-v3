@@ -53,6 +53,12 @@ Por defecto el canal solo observa. Para actuar añade ambos campos a `android_qa
 
 En el Job, usa `status, generation = qa_android.current()`. Para `READY`, pasa `qa_android.action(generation, lambda frame: "hit")` a `Session.run` con la regla de la acción. El envío consume el nombre. Confirma el efecto mediante una observación posterior antes de continuar.
 
+Para observar una variante que emite su propia escena, el recibo verificado puede incluir `frame_channel`, un identificador aleatorio privado de 32 dígitos hexadecimales en minúsculas generado por el preparador para esa ejecución. Vincúlalo a la misma instancia de la app al iniciarla. Pasa `lambda: qa_android.frame(generation)` como observación de `Session.run`. Define la condición y el efecto sobre los bytes PNG de la app. Ajusta el plazo para incluir la validación del APK y la consulta del foco. La respuesta de Android al envío solo acredita el intento.
+
+El protocolo de la escena de QA usa el socket abstracto Android `lab` seguido del identificador. La app acepta únicamente al proveedor del sistema, vacía su cola al conectar y deja de emitir al perder foco o bloquearse. Cada render incluye secuencia creciente, duración de codificación en ns y tamaño del PNG en bytes (`!iqi`), seguidos de la imagen. El worker descarta el primer render en vuelo, limita cada imagen a 128 KiB y 300 ms de codificación y comprueba identidad, pantalla y artefacto antes y después de la observación. Una interrupción cierra el canal. Mantén un único lector por descriptor y serializa sus llamadas con las acciones y las consultas de estado. No hay captura de la pantalla completa ni puerto reenviado.
+
+Tras un reinicio natural de WSL, comprueba el resultado del Job previo. `INTERRUPTED` con `boot_changed` libera la reserva y exige verificar efectos. Si el encargo sigue vigente, comprueba el registro y el destino con un Job nuevo. Reconcilia la aplicación antes de autorizar otra entrada. Nunca reinicies WSL con Jobs activos para ensayar esta recuperación.
+
 ### Vincular una aplicación
 
 Ejecuta el escenario dentro de un Job terminal autorizado, con `tools` y `local-bridge/src` de la misma revisión en la ruta de importación. El proveedor de la aplicación entrega [destinos inmutables](src/project_os_bridge/qa.py) con el identificador de `current_job()`, sesión, dispositivo, raíz, app, plataforma, perfil, revisión, digest y capacidades externas permitidas. El identificador se deriva del directorio de evidencia del worker. Es una referencia de correlación. La autoridad sigue en el proveedor y el Bridge.
@@ -93,6 +99,23 @@ Los tiempos en nanosegundos separan la captura que satisface la condición, su d
 ### Ejemplo descartable
 
 Desde la raíz del checkout, envía un Job con `visual_ttl_ms=30000` y el comando `env PYTHONPATH=local-bridge/src python3 -B -u local-bridge/tests/qa_target.py`. El ejemplo usa metadatos sintéticos de Unity y dos escenarios locales, sin ejecutar un Player. Solicita tres cuadros con `visual_exchange`, desliza en la fila y dirección del objetivo y observa la franja verde o roja. El productor termina tras la respuesta o a los 120 segundos. El canal entrega muestras bajo demanda. No acredita vídeo continuo ni aislamiento del acceso directo a ADB. Para retirar el ejemplo cancela solo ese Job y confirma la limpieza. Los productores anteriores pueden seguir usando `serve_visual`.
+
+### Secuencia incremental en Browser Chat
+
+El [productor descartable](tests/qa_live_target.py) anima la escena aunque el cliente tarde en responder. En otro Job con el mismo TTL usa `env PYTHONPATH=local-bridge/src python3 -B -u local-bridge/tests/qa_live_target.py`. El [lector](../tools/qa_video.mjs) consume varias páginas durante una sola observación. Entrega cada imagen al consumidor antes de pedir la página siguiente. El transporte sigue usando `visual_exchange` con un máximo de cuatro PNG por llamada. Cada página llega en bloque. El ritmo efectivo depende del viaje de ida y vuelta y puede ser insuficiente para juego rápido.
+
+```js
+import {follow} from "./tools/qa_video.mjs"
+
+const last = await follow(exchange, jobId, 12, display)
+if (Date.now() < last.expires) {
+    await follow(exchange, jobId, 5, display, {frame_id: last.frame_id, start, end})
+}
+```
+
+El cliente aporta `exchange` con el resultado estructurado de la herramienta y `display(frame, timing)` para mostrar `frame.png_base64` en la conversación. El agente elige `start` y `end` según la fila y dirección observadas. El primer intercambio con gesto pide un solo cuadro de respuesta. Ante error o vencimiento detén la secuencia y reconcilia el efecto sin reenviar la entrada.
+
+El adaptador publica exclusivamente imágenes de la app activa mediante `FrameStream.publish` con el inicio de captura en el reloj monotónico local. Usa `session.serve(stream.capture, stream.apply)` y detén el productor al salir. Los cuatro cuadros más recientes se consumen en orden. La cola descarta el exceso y purga las capturas iniciadas antes de terminar el gesto. `max_age_ms` limita la edad en el productor junto con el TTL del Bridge. Si la fuente se detiene, la lectura espera hasta dos segundos. El ejemplo separa el ritmo de la escena de la publicación cada 1,5 segundos. Mide por separado renders, cuadros publicados, recibidos y descartados por el gesto. `roundTripMs` mide la solicitud completa en el cliente. La edad del cuadro incluye también la espera previa en la cola. Para condiciones locales con plazos cortos usa `Session.run` con observaciones nuevas.
 
 ## Memoria de proyecto
 
