@@ -1,11 +1,11 @@
 """One operator-owned project per history, regardless of checkout count."""
 import os
 import re
-import subprocess
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from .checkout_identity import checkout_origin
 from .core import checkout_scope
 from .github_context import SENSITIVE, validate_repository
 
@@ -17,33 +17,11 @@ def repository_name(value):
 
 
 def checkout_repository(directory):
-    """Read a single local origin without inheriting Git overrides or invoking a network client."""
     try:
         root = checkout_scope(Path(directory).resolve(strict=True))
-        if not (root / ".git").is_dir() or (root / ".git").is_symlink():
-            raise ValueError("MEMORY_CHECKOUT_REQUIRED")
-
-        def git(*args):
-            return subprocess.run(
-                ["/usr/bin/git", *args], cwd=root, stdin=subprocess.DEVNULL, capture_output=True,
-                env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-                     "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}, timeout=5, check=True,
-            ).stdout
-
-        if git("rev-parse", "--show-toplevel") != os.fsencode(root) + b"\n":
-            raise ValueError("MEMORY_CHECKOUT_REQUIRED")
-        keys = git("config", "--local", "--no-includes", "--name-only", "-z", "--list").lower().split(b"\0")
-        if any(key.startswith((b"include.", b"includeif.", b"url.")) for key in keys):
-            raise ValueError("MEMORY_AMBIGUOUS_ORIGIN")
-        origin = git("config", "--local", "--no-includes", "-z", "--get-all", "remote.origin.url")
-        match = re.fullmatch(
-            rb"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
-            rb"([a-z0-9-]+/[a-z0-9_.-]+?)(?:\.git)?/?\x00", origin, re.I)
-        if not match or git("remote", "get-url", "--push", "--all", "origin") != origin[:-1] + b"\n":
-            raise ValueError("MEMORY_AMBIGUOUS_ORIGIN")
-        return repository_name(match[1].decode("ascii"))
-    except (OSError, RuntimeError, subprocess.SubprocessError):
+    except (OSError, RuntimeError):
         raise ValueError("MEMORY_CHECKOUT_REQUIRED") from None
+    return repository_name(checkout_origin(root))
 
 
 def _exists(conn, table):
@@ -78,9 +56,9 @@ def members(conn, actor, project_id):
 def project_list(conn, actor):
     if not _exists(conn, "memory_projects"):
         return []
-    rows = conn.execute("""SELECT project_id, name, reference IS NOT NULL AS active
+    rows = conn.execute("""SELECT project_id, name, revision, reference IS NOT NULL AS active
                            FROM memory_projects WHERE principal=? ORDER BY name""", (actor,))
-    return [{"project": r["name"], "active": bool(r["active"]),
+    return [{"project": r["name"], "active": bool(r["active"]), "revision": r["revision"],
              "repositories": list(members(conn, actor, r["project_id"]))} for r in rows]
 
 

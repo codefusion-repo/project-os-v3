@@ -50,6 +50,11 @@ class Structure(unittest.TestCase):
         self.assertLessEqual(len(adapter), 8000,
                              f'Complete adapter: {len(adapter)} Unicode code points')
 
+    def test_browser_memory_block_only_contains_an_empty_reference(self):
+        adapter = (ROOT / 'adapters/browser-chat.md').read_text(encoding='utf-8')
+        memory = adapter.partition('## Memoria de este proyecto')[2]
+        self.assertEqual(memory.strip(), '```json\n{"project_ref": ""}\n```')
+
     def test_relative_markdown_links(self):
         for path in ROOT.rglob('*.md'):
             if '.git' in path.parts or '.project-os' in path.parts:
