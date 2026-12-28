@@ -21,6 +21,7 @@ from unittest.mock import patch
 from project_os_bridge import memory_scope
 from project_os_bridge.artifacts import Artifacts
 from project_os_bridge.core import Jobs, LOG_LIMIT
+from project_os_bridge.credential_output import OutputGuard
 from project_os_bridge.maintenance import Maintenance
 from project_os_bridge.process_owner import identity
 from project_os_bridge import worker as dispatcher
@@ -463,6 +464,78 @@ os._exit(0)
         self.assertEqual(self.jobs.claim()["id"], ids[2])
         self.assertIsNone(self.jobs.claim())
         self.assertEqual(self.status(ids[1])["state"], "QUEUED")
+
+    def test_json_in_google_header_is_withheld_even_on_traceback(self):
+        # putheader fails locally, before endheaders could open a connection.
+        task = """import http.client, json
+client = http.client.HTTPConnection("example.invalid")
+client.putrequest("GET", "/")
+payload = json.dumps({"token": "ya29.fixture-local-only"}, indent=2)
+client.putheader("Authorization", "Bearer " + payload)
+"""
+        ident = self.submit([sys.executable, "-c", task], "bad-header")
+        run_pending(self.jobs, enabled=lambda: True)
+        result = self.jobs.evidence(self.actor, ident, "stderr", 0, 64)
+        self.assertEqual((result["state"], result["error"]), ("FAILED", "CREDENTIAL_OUTPUT_BLOCKED"))
+        self.assertEqual((self.jobs.logs / ident / "stderr").read_bytes(), b"")
+        self.assertTrue(result["log"]["withheld"])
+        self.assertFalse(result["log"]["capture_complete"])
+        self.assertEqual((result["log"]["text"], result["log"]["bytes_base64"]), ("", ""))
+
+    def test_fragmented_credential_stops_only_its_job_and_never_replays(self):
+        task = """import os, time, pathlib
+os.write(1, b'{"accessTo')
+time.sleep(0.1)
+os.write(1, b'ken":"fixture-ephemeral"}')
+time.sleep(3)
+pathlib.Path("retried").touch()
+"""
+        argv = [sys.executable, "-c", task]
+        ident = self.submit(argv, "fragmented")
+        other = self.root / "other"
+        other.mkdir()
+        healthy = self.jobs.submit(self.actor, ["sh", "-c", "sleep 0.3; echo done"],
+                                   str(other), "ordinary")["job_id"]
+        run_pending(self.jobs, enabled=lambda: True)
+        self.assertEqual(self.status(ident)["error"], "CREDENTIAL_OUTPUT_BLOCKED")
+        self.assertEqual(self.status(ident)["cleanup"], "confirmed")
+        self.assertFalse((self.cwd / "retried").exists())
+        self.assertEqual(self.submit(argv, "fragmented"), ident)
+        self.assertFalse(self.jobs.running())
+        self.assertEqual((self.jobs.logs / ident / "stdout").read_bytes(), b"")
+        self.assertEqual(self.status(healthy)["state"], "SUCCEEDED")
+        self.assertEqual(self.jobs.evidence(self.actor, healthy, "stdout", 0, 10)["log"]["text"], "done\n")
+
+    def test_legacy_log_is_checked_before_pagination_without_rewriting_it(self):
+        ident = self.submit(["true"], "legacy")
+        run_pending(self.jobs, enabled=lambda: True)
+        path = self.jobs.logs / ident / "stderr"
+        original = b"diagnostic\nAuthorization: Bearer fixture-local-only\n"
+        path.write_bytes(original)
+        for cursor in (0, original.index(b"fixture") + 1):
+            page = self.jobs.evidence(self.actor, ident, "stderr", cursor, 3)["log"]
+            self.assertTrue(page["withheld"])
+            self.assertFalse(page["capture_complete"] or page["has_more"])
+            self.assertEqual((page["text"], page["bytes_base64"]), ("", ""))
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_guard_keeps_indicators_across_every_split_and_preserves_safe_bytes(self):
+        for indicator in (b"ya29.fixture-only", b'"access_token": "fixture-secret"',
+                          b'clientSecret=fixture-only', b"Authorization: Bearer fixture-value",
+                          b'{"refresh_token":\n"fixture-only"}', b"eyJhbGciOiJub25lIn0.eyJmaXh0dXJlIjp0cnVlfQ."):
+            for split in range(1, len(indicator)):
+                guard = OutputGuard()
+                first = guard.feed(b"x" * 16383 + b" " + indicator[:split])
+                second = guard.feed(indicator[split:])
+                self.assertTrue(guard.blocked)
+                self.assertFalse((first + second).strip(b"x "))
+                self.assertEqual(guard.feed(b""), b"")
+        guard = OutputGuard()
+        chunks = [b"access_token: null\n", b"gcloud auth print-access-token\n",
+                  b"Bearer authentication failed\n", b"client_secret = os.getenv(name)\n",
+                  b"Authorization: Bearer [redacted]\n", b"\0\xff" * 12000, b""]
+        self.assertEqual(b"".join(guard.feed(chunk) for chunk in chunks), b"".join(chunks))
+        self.assertFalse(guard.blocked)
 
     def test_exit_signal_pagination_and_git_independent_command(self):
         ident = self.submit([sys.executable, "-c", "import sys; sys.stdout.write('x'*300000); sys.exit(7)"], "one")

@@ -593,12 +593,12 @@ def infisical_selection(account):
     return accounts[0] if accounts else "default"
 
 
-def infisical_domain(value):
+def https_origin(value):
     try:
         parts = urlsplit(value)
-        if (parts.scheme != "https" or not parts.hostname or parts.username
-                or parts.password or parts.query or parts.fragment
-                or parts.path not in ("", "/") or any(c.isspace() for c in value)):
+        if (parts.scheme != "https" or not parts.hostname or "@" in parts.netloc or "\\" in parts.netloc
+                or parts.query or parts.fragment or parts.path not in ("", "/")
+                or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value)):
             return None
         if parts.port is not None and not 0 < parts.port <= 65535:
             return None
@@ -648,7 +648,7 @@ def read_infisical_machine(account="default"):
             raise ValueError("Invalid Infisical configuration")
         values[key] = value
     if (set(values) != set(INFISICAL_MACHINE_KEYS)
-            or infisical_domain(values["INFISICAL_DOMAIN"]) != values["INFISICAL_DOMAIN"]
+            or https_origin(values["INFISICAL_DOMAIN"]) != values["INFISICAL_DOMAIN"]
             or not all(infisical_credential(values[key]) for key in INFISICAL_MACHINE_KEYS[1:])):
         raise ValueError("Invalid Infisical configuration")
     return values
@@ -715,6 +715,26 @@ def read_netlify_reference():
     return validate_netlify_reference(json.loads(raw))
 
 
+IAM_ORIGIN = "https://iamcredentials.googleapis.com"
+PLAY_ORIGIN = "https://androidpublisher.googleapis.com"
+
+
+class _Bearer:
+    """Keep the issuer's destination with the credential, even across local variable reuse."""
+    __slots__ = ("_origin", "_value")
+
+    def __init__(self, origin, value):
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", value):
+            raise ValueError("INVALID_BEARER")
+        self._origin = origin
+        self._value = value
+
+    def for_origin(self, origin):
+        if self._origin != origin:
+            raise ValueError("CREDENTIAL_DESTINATION_MISMATCH")
+        return self._value
+
+
 def _https_json(domain, endpoint, *, payload=None, token=None, expect_ok=False, method=None, bundle=None,
                 user_agent=None):
     # Use the configured HTTPS origin; do not follow redirects with credentials.
@@ -724,8 +744,12 @@ def _https_json(domain, endpoint, *, payload=None, token=None, expect_ok=False, 
     headers = {"Accept": "application/json"}
     if user_agent:
         headers["User-Agent"] = user_agent
-    if token:
-        headers["Authorization"] = "Bearer " + token
+    if not endpoint.startswith("/") or endpoint.startswith("//") or https_origin(domain) != domain:
+        raise ValueError("INVALID_SERVICE_DESTINATION")
+    if token is not None:
+        if not isinstance(token, _Bearer):
+            raise ValueError("UNBOUND_CREDENTIAL")
+        headers["Authorization"] = "Bearer " + token.for_origin(domain)
     data = None
     if bundle is not None:
         headers["Content-Type"] = "application/octet-stream"
@@ -747,7 +771,7 @@ def _https_json(domain, endpoint, *, payload=None, token=None, expect_ok=False, 
         raw = response.read(65537)
     if len(raw) > 65536:
         raise ValueError
-    data = json.loads(raw)
+    data = strict_json(raw)
     if not isinstance(data, dict):
         raise ValueError
     return data
@@ -760,8 +784,9 @@ def infisical_json(domain, endpoint, *, payload=None, token=None):
                            user_agent="Luchtar/0.1.0 (+https://github.com/codefusion-repo/project-os-v3)")
     except urllib.error.HTTPError as exc:
         # Do not propagate remote body, URLs, or credential-bearing exceptions.
+        exc.close()
         raise ValueError("INFISICAL_HTTP_" + str(exc.code)) from None
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError, http.client.HTTPException):
         raise ValueError("INFISICAL_REQUEST_FAILED") from None
 
 
@@ -776,7 +801,7 @@ def infisical_access(values=None, *, account="default"):
     access = auth.get("accessToken")
     if not isinstance(access, str) or not infisical_credential(access):
         raise ValueError("INFISICAL_AUTH_UNCONFIRMED")
-    return domain, access
+    return domain, _Bearer(domain, access)
 
 
 def infisical_machine_access_status(account="default", target=None):
@@ -937,7 +962,7 @@ def infisical_export(account, target):
             "--path", path, "--include-imports=false", "--secret-overriding=false", "--expand=false"]
     with tempfile.TemporaryDirectory(prefix="project-os-infisical-", dir="/tmp") as home:
         env = {"PATH": search, "HOME": home, "XDG_CONFIG_HOME": home,
-               "XDG_DATA_HOME": home, "LC_ALL": "C", "INFISICAL_TOKEN": token,
+               "XDG_DATA_HOME": home, "LC_ALL": "C", "INFISICAL_TOKEN": token.for_origin(domain),
                "INFISICAL_DOMAIN": domain, "INFISICAL_DISABLE_TELEMETRY": "1"}
         return infisical_secrets(json.loads(bounded_export(argv, env=env, cwd=home)))
 
@@ -1501,7 +1526,7 @@ def infisical_inputs(ui):
                       "Universal Auth debe estar habilitado; prepara Client ID y Client Secret."])
     if region in (None, "back"):
         return None
-    domain = infisical_domain(ui.entry("URL HTTPS de la instancia") if region == "custom" else region)
+    domain = https_origin(ui.entry("URL HTTPS de la instancia") if region == "custom" else region)
     if not domain:
         ui.show("Infisical", ["URL HTTPS inválida; no se enviaron credenciales."])
         return None
@@ -2965,7 +2990,6 @@ def gcloud_command(args):
 
 
 PLAY_IDENTITY = "play --account CORREO --service-account CUENTA_IAM"
-PLAY_TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]+")
 PLAY_STATES = {"UNSPECIFIED", "DRAFT", "NOT_SENT_FOR_REVIEW", "IN_REVIEW",
                "APPROVED_NOT_PUBLISHED", "NOT_APPROVED", "PUBLISHED"}
 
@@ -2995,6 +3019,18 @@ def play_releases(data, track):
     return result
 
 
+def _gcloud_token(account, *, run=None, cwd="/"):
+    args = ["gcloud", "auth", "print-access-token", "--account", account, "--quiet"]
+    _, output, reason = cloud_probe(args, run=run, cwd=cwd, timeout=30)
+    if reason:
+        return None, reason
+    # This CLI invocation requests plain output. Never build a header from a JSON envelope.
+    try:
+        return _Bearer(IAM_ORIGIN, output.removesuffix("\n").removesuffix("\r")), None
+    except ValueError:
+        return None, "respuesta sin token válido"
+
+
 def play_token(account, service, package=None, track=None):
     if not GCLOUD_EMAIL.fullmatch(account) or not re.fullmatch(
             rf"{GCLOUD_PROJECT.pattern}@{GCLOUD_PROJECT.pattern}\.iam\.gserviceaccount\.com", service):
@@ -3011,24 +3047,16 @@ def play_token(account, service, package=None, track=None):
     error = gcloud_config_error(cwd="/")
     if error:
         return None, error
-    _, source, reason = cloud_probe(["gcloud", "auth", "print-access-token", "--account", account, "--quiet"],
-                                    cwd="/", timeout=30)
+    source, reason = _gcloud_token(account)
     if reason:
         return None, reason
-    stage = "gcloud"
+    stage = "IAM Credentials"
     try:
-        source = source.strip()
-        if not PLAY_TOKEN.fullmatch(source):
-            raise ValueError
-        stage = "IAM Credentials"
-        auth = _https_json("https://iamcredentials.googleapis.com",
+        auth = _https_json(IAM_ORIGIN,
                            f"/v1/projects/-/serviceAccounts/{service}:generateAccessToken",
                            payload={"scope": ["https://www.googleapis.com/auth/androidpublisher"],
                                     "lifetime": "300s"}, token=source, expect_ok=True)
-        token = auth.get("accessToken")
-        if not isinstance(token, str) or not PLAY_TOKEN.fullmatch(token):
-            raise ValueError
-        return token, None
+        return _Bearer(PLAY_ORIGIN, auth.get("accessToken")), None
     except (OSError, http.client.HTTPException, ValueError, RecursionError) as exc:
         return None, play_error(stage, exc)
 
@@ -3039,7 +3067,7 @@ def play_verify(account, service, package=None, track=None):
         return None, error  # No Play resource was queried.
     stage = "Google Play"
     try:
-        data = _https_json("https://androidpublisher.googleapis.com",
+        data = _https_json(PLAY_ORIGIN,
                            f"/androidpublisher/v3/applications/{package}/tracks/{track}/releases",
                            token=token, expect_ok=True)
         result = [state + " · versionCode " + (", ".join(map(str, codes)) or "—")
@@ -4978,9 +5006,9 @@ def verify_cloud_cli(name, provider, ui, *, root, run, interactive, observe, dia
     error = gcloud_config_error(run=run, cwd=root)
     if error:
         return fail("Configuración de gcloud", error, "Revisa la configuración de la cuenta.", context=context)
-    _, token, reason = cloud_probe(["gcloud", "auth", "print-access-token", "--account", account], run=run, cwd=root)
-    if reason or not token.strip():
-        return fail("Token de gcloud", reason or "respuesta sin token", "Usa Reconectar si la cuenta necesita login.", context=context)
+    _, reason = _gcloud_token(account, run=run, cwd=root)
+    if reason:
+        return fail("Token de gcloud", reason, "Usa Reconectar si la cuenta necesita login.", context=context)
     return report("token_available", [context[0], "Token disponible en gcloud (puede estar en caché).", context[1]])
 
 

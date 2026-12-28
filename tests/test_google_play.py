@@ -50,6 +50,39 @@ class GooglePlay(unittest.TestCase):
         self.assertNotRegex(out.getvalue(), r"fixture-|private|@|org\.example")
         return out.getvalue()
 
+    def test_json_envelope_is_rejected_before_building_an_http_header(self):
+        for output in (json.dumps({"token": "fixture-source"}, indent=2), "fixture-source\ninjected"):
+            with self.subTest(output=output):
+                self.probe.side_effect = [*self.session[:2], (0, output)]
+                self.assertIn("sin token válido", self.invoke([], 1))
+                self.assertFalse(self.requests)
+
+    def test_google_token_cannot_replace_infisical_access_or_cross_origins(self):
+        domain = "https://one.invalid"
+        self.responses = [(200, {"accessToken": "fixture-machine"})]
+        values = dict(zip(setup.INFISICAL_MACHINE_KEYS, (domain, "fixture-id", "fixture-secret")))
+        _, access = setup.infisical_access(values)
+        machine = access
+        self.probe.side_effect = [(0, "fixture-source")]
+        access, error = setup._gcloud_token(self.account)
+        self.assertIsNone(error)
+        self.assertNotIn("fixture-", repr((machine, access)))
+        for target, credential in ((domain, access), (domain, "fixture-source"),
+                                   ("https://two.invalid", machine)):
+            with self.assertRaisesRegex(ValueError, "^INFISICAL_REQUEST_FAILED$"):
+                setup.infisical_json(target, "/api/v4/secrets/example", token=credential)
+        self.assertEqual(len(self.requests), 1)  # Only the simulated machine login.
+        self.responses = [(200, {})]
+        setup.infisical_json(domain, "/api/v4/secrets/example", token=machine)
+        self.assertEqual(self.requests[-1].get_header("Authorization"), "Bearer fixture-machine")
+
+    def test_http_exception_never_includes_raw_values_in_the_diagnostic(self):
+        failure = setup.http.client.HTTPException("fixture-source")
+        with patch.object(setup, "_https_json", side_effect=failure) as send:
+            with self.assertRaisesRegex(ValueError, "^INFISICAL_REQUEST_FAILED$"):
+                setup.infisical_json("https://one.invalid", "/api/v1/example")
+            send.assert_called_once()
+
     def test_identity_only_uses_explicit_source_and_scoped_iam_without_app(self):
         self.assertEqual(self.invoke([]), "PLAY_TOKEN_ISSUED ACCESS_NOT_CHECKED\n")
         self.assertEqual([call.args[0] for call in self.probe.call_args_list], [

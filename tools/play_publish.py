@@ -62,7 +62,7 @@ def publish(args, provider, bundle, token):
     committing = False
 
     def request(path, **kwargs):
-        return provider._https_json("https://androidpublisher.googleapis.com", path,
+        return provider._https_json(provider.PLAY_ORIGIN, path,
                                     token=token, expect_ok=True, **kwargs)
 
     def read():
