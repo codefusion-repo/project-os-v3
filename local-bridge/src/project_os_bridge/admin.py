@@ -369,6 +369,10 @@ def _memory_project(args, verifier, change):
         if not sys.stdin.isatty() or not sys.stderr.isatty():
             raise ValueError("MEMORY_LOCAL_CONFIRMATION_REQUIRED")
         saved = memory_scope.project(conn, actor, args.name)
+        # The TUI may have been open before a concurrent edit or revocation.
+        expected = getattr(args, "expect_revision", None)
+        if expected is not None and expected != (saved["revision"] if saved else 0):
+            raise ValueError("MEMORY_PROJECT_CHANGED")
         previous = memory_scope.members(conn, actor, saved["project_id"]) if saved else ()
     removing = args.operation == "unbind"
     if removing and not saved:
@@ -379,6 +383,8 @@ def _memory_project(args, verifier, change):
         return tuple(sorted(memory_scope.checkout_repository(path) for path in paths)) or previous
 
     selected = resolve_paths()
+    if expected is not None and paths and selected != tuple(sorted(args.expect_origin)):
+        raise ValueError("MEMORY_CHECKOUT_CHANGED")
     with jobs.transaction(write=False) as conn:
         sources = memory.legacy_sources(conn, actor, selected) if not saved else {}
     print(f"Proyecto · {args.name}", file=sys.stderr)
@@ -508,7 +514,11 @@ def main():
     bind = memory.add_parser("bind", help="Set verified checkouts or recover a project's Browser Chat reference")
     bind.add_argument("name")
     bind.add_argument("paths", nargs="*", type=Path, metavar="CHECKOUT")
-    memory.add_parser("unbind", help="Disable project access without deleting notes").add_argument("name")
+    unbind = memory.add_parser("unbind", help="Disable project access without deleting notes")
+    unbind.add_argument("name")
+    for action in (bind, unbind):
+        action.add_argument("--expect-revision", type=int, help=argparse.SUPPRESS)
+    bind.add_argument("--expect-origin", action="append", default=[], help=argparse.SUPPRESS)
     page = read.add_mutually_exclusive_group()
     page.add_argument("--after", type=int)
     page.add_argument("--version", type=int)

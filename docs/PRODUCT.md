@@ -305,7 +305,7 @@ Cada operador tiene un historial por proyecto. Frontend, backend y otros reposit
 
 La búsqueda local es acotada. Excluye la instalación central y admite el checkout de desarrollo de Luchtar. Las rutas privadas de la lista anterior sirven para localizar repositorios, incluso si quedaron fuera de la búsqueda. Luchtar conserva esa lista sin modificarla. Detectar un repositorio no activa la memoria ni concede acceso.
 
-En **Proyectos** selecciona un proyecto para consultar su estado y sus miembros. **Editar repositorios** parte de la selección actual. Si falta un checkout, ingresa su ruta o desmárcalo para retirarlo. **Mostrar referencia de Browser Chat** recupera la referencia vigente. En **Job Monitor → Filtrar por proyecto** puedes consultar [todos los Jobs de sus repositorios](../local-bridge/README.md#admisión-y-limpieza).
+En **Proyectos** selecciona un proyecto para consultar su estado y sus miembros. **Editar repositorios** parte de la selección actual. Si falta un checkout, ingresa su ruta o desmárcalo para retirarlo. Si el proyecto o los orígenes cambiaron mientras elegías, Luchtar rechaza la operación. Vuelve a abrir el proyecto para revisar la selección actual. **Mostrar referencia de Browser Chat** recupera la referencia vigente. En **Job Monitor → Filtrar por proyecto** puedes consultar [todos los Jobs de sus repositorios](../local-bridge/README.md#admisión-y-limpieza).
 
 En una terminal interactiva, `luchtar memory bind` también guarda el proyecto en un paso. Ejecuta este ejemplo en la carpeta que contiene ambos checkouts.
 

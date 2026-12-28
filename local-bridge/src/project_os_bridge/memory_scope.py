@@ -56,9 +56,9 @@ def members(conn, actor, project_id):
 def project_list(conn, actor):
     if not _exists(conn, "memory_projects"):
         return []
-    rows = conn.execute("""SELECT project_id, name, reference IS NOT NULL AS active
+    rows = conn.execute("""SELECT project_id, name, revision, reference IS NOT NULL AS active
                            FROM memory_projects WHERE principal=? ORDER BY name""", (actor,))
-    return [{"project": r["name"], "active": bool(r["active"]),
+    return [{"project": r["name"], "active": bool(r["active"]), "revision": r["revision"],
              "repositories": list(members(conn, actor, r["project_id"]))} for r in rows]
 
 

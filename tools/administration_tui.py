@@ -2020,6 +2020,9 @@ class Administration:
                 self.ui.show(title, ["Comprueba la instalación y la configuración local del Bridge."])
                 return
             projects = data["projects"]
+            if any("revision" not in item for item in projects):
+                self.ui.show(title, ["Actualiza el Bridge para gestionar proyectos desde esta versión."])
+                return
             options = [(i, self.project_label(item["project"], len(item["repositories"])) +
                         (" · Memoria activa" if item["active"] else " · Memoria inactiva"))
                        for i, item in enumerate(projects)]
@@ -2035,11 +2038,13 @@ class Administration:
                     self.ui.show(title, ["El proyecto ya existe. Selecciónalo para administrarlo."])
                     continue
                 members = []
+                revision = 0
                 action = "edit"
             else:
                 item = projects[choice]
                 name = item["project"]
                 members = item["repositories"]
+                revision = item["revision"]
                 actions = [("bind", "Mostrar referencia de Browser Chat" if item["active"] else "Reactivar memoria"),
                            ("edit", "Editar repositorios" if item["active"] else "Editar repositorios y reactivar")]
                 if item["active"]:
@@ -2047,7 +2052,7 @@ class Administration:
                 action = self.ui.menu(name, [*actions, ("back", "Volver")], descriptions=members)
                 if action in (None, "back"):
                     continue
-            paths = []
+            paths = {}
             if action == "edit":
                 paths = self.memory_checkouts(name, members)
                 if paths is None:
@@ -2057,7 +2062,10 @@ class Administration:
                 self.ui.show(title, ["No se pudo verificar el runtime del Bridge."])
                 return
             verb = "unbind" if action == "unbind" else "bind"
-            rc = self.providers.bridge_action(python, self.instance, "memory", verb, "--", name, *paths)
+            expected = ["--expect-revision", str(revision)]
+            for repository in paths:
+                expected.extend(["--expect-origin", repository])
+            rc = self.providers.bridge_action(python, self.instance, "memory", verb, *expected, "--", name, *paths.values())
             message = ("Copia el JSON en las instrucciones privadas de este proyecto en ChatGPT." if verb == "bind"
                        else "Proyecto desactivado. Se conserva el historial.")
             self.ui.command_result(title, [message if not rc else "Cambio sin confirmar. Revisa el mensaje anterior."])
@@ -2133,7 +2141,7 @@ class Administration:
             else:
                 try:
                     if all(self.project_checkout(choices[repo]) == (repo, choices[repo]) for repo in selected):
-                        return [choices[repo] for repo in selected]
+                        return {repo: choices[repo] for repo in selected}
                 except (OSError, ValueError, RuntimeError):
                     pass
                 self.ui.show("Proyectos", ["La selección cambió o ya no es verificable. Vuelve a abrir el proyecto."])

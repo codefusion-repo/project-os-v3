@@ -3,12 +3,13 @@ from contextlib import chdir
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from project_os_bridge import memory, memory_scope
+from project_os_bridge import admin, memory, memory_scope
 from project_os_bridge.core import Jobs, check_idle_jobs
 
 WEB = "team/frontend"
@@ -65,6 +66,35 @@ class MemoryScopeTests(unittest.TestCase):
         subprocess.run(["git", "init", "-q", str(path)], check=True)
         subprocess.run(["git", "remote", "add", "origin", url], cwd=path, check=True)
         return path
+
+    def test_stale_selection_cannot_reactivate_overwrite_or_revoke_a_project(self):
+        with self.jobs.transaction(write=False) as conn:
+            seen, = memory_scope.project_list(conn, "alice")
+        self.register(None)
+        before = self.jobs.db.read_bytes()
+        verifier = SimpleNamespace(subject="alice", state_dir=self.root)
+        change = Mock()
+        with patch("sys.stdin") as terminal, patch("sys.stderr"):
+            for operation, revision in (("bind", seen["revision"]), ("unbind", seen["revision"]), ("bind", 0)):
+                args = SimpleNamespace(operation=operation, name="Store", paths=[], expect_revision=revision)
+                with self.assertRaisesRegex(ValueError, "MEMORY_PROJECT_CHANGED"):
+                    admin._memory_project(args, verifier, change)
+            terminal.readline.assert_not_called()
+        change.assert_not_called()
+        self.assertEqual(before, self.jobs.db.read_bytes())
+
+    def test_different_origin_after_selection_cannot_import_an_unselected_history(self):
+        web = self.checkout("web", "https://github.com/" + WEB)
+        seen = memory_scope.checkout_repository(web)
+        subprocess.run(["git", "remote", "set-url", "origin", "https://github.com/" + OTHER], cwd=web, check=True)
+        args = SimpleNamespace(operation="bind", name="New", paths=[web], expect_revision=0, expect_origin=[seen])
+        before = self.jobs.db.read_bytes()
+        verifier = SimpleNamespace(subject="alice", state_dir=self.root)
+        change = Mock()
+        with patch("sys.stdin"), patch("sys.stderr"), self.assertRaisesRegex(ValueError, "MEMORY_CHECKOUT_CHANGED"):
+            admin._memory_project(args, verifier, change)
+        change.assert_not_called()
+        self.assertEqual(before, self.jobs.db.read_bytes())
 
     def test_checkout_overrides_neither_repository_nor_git_environment(self):
         web = self.checkout("web", "git@github.com:Team/Frontend.git")

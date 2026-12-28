@@ -2433,8 +2433,8 @@ class ProjectDiscoveryMenu(unittest.TestCase):
 
     def test_projects_list_memory_directly_and_never_auto_enroll(self):
         self.admin.query.return_value = {"projects": [
-            {"project": "Store", "active": True, "repositories": ["team/web", "team/api"]},
-            {"project": "Lab", "active": False, "repositories": ["team/research"]}]}
+            {"project": "Store", "revision": 3, "active": True, "repositories": ["team/web", "team/api"]},
+            {"project": "Lab", "revision": 4, "active": False, "repositories": ["team/research"]}]}
         self.ui.menu.side_effect = [0, "back", 1, "back", "back"]
         with patch.object(local, "discover_checkouts") as discover:
             self.admin.projects()
@@ -2448,6 +2448,20 @@ class ProjectDiscoveryMenu(unittest.TestCase):
         self.assertEqual(dict(self.ui.menu.call_args_list[3].args[1]),
                          {"bind": "Reactivar memoria", "edit": "Editar repositorios y reactivar", "back": "Volver"})
 
+    def test_reference_and_deactivation_use_the_revision_seen_by_the_operator(self):
+        self.admin.query.return_value = {"projects": [{"project": "Store", "revision": 7, "active": True,
+                                                       "repositories": ["team/web"]}]}
+        for action in ("bind", "unbind"):
+            self.ui.menu.side_effect = [0, action, "back"]
+            self.admin.projects()
+            self.command.assert_called_once_with(
+                "runtime", self.admin.instance, "memory", action, "--expect-revision", "7", "--", "Store")
+            self.command.reset_mock()
+        del self.admin.query.return_value["projects"][0]["revision"]
+        self.admin.projects()
+        self.ui.show.assert_called_once()
+        self.command.assert_not_called()
+
     def test_memory_projects_save_selected_checkouts_once(self):
         web = git_repo(self.home, "work/web", "Team/Web")
         backend = git_repo(self.home, ".other/api", "team/api")
@@ -2456,8 +2470,10 @@ class ProjectDiscoveryMenu(unittest.TestCase):
         self.ui.entry.side_effect = ["Store", str(sub)]
         self.ui.menu.side_effect = ["new", ("manual", ["team/web"]), ("save", ["team/web", "team/api"]), "back"]
         self.admin.projects()
-        self.command.assert_called_once_with("runtime", self.admin.instance, "memory", "bind", "--", "Store",
-                                             str(web), str(backend))
+        self.command.assert_called_once_with(
+            "runtime", self.admin.instance, "memory", "bind", "--expect-revision", "0",
+            "--expect-origin", "team/web", "--expect-origin", "team/api",
+            "--", "Store", str(web), str(backend))
         before, after = self.ui.menu.call_args_list[1:3]
         self.assertEqual(list(dict(before.args[1])), ["team/web", "manual", "save", "back"])
         self.assertEqual(before.kwargs["selected"], [])
@@ -2473,7 +2489,7 @@ class ProjectDiscoveryMenu(unittest.TestCase):
     def test_edit_keeps_missing_members_until_located_or_explicitly_removed(self):
         web = git_repo(self.home, "web")
         api = git_repo(self.home, ".hidden/api")
-        self.admin.query.return_value = {"projects": [{"project": "Store", "active": True,
+        self.admin.query.return_value = {"projects": [{"project": "Store", "revision": 3, "active": True,
                                                       "repositories": ["test/api", "test/web"]}]}
         members = ["test/web", "test/api"]
         self.ui.entry.return_value = str(api)
@@ -2483,24 +2499,32 @@ class ProjectDiscoveryMenu(unittest.TestCase):
         self.assertCountEqual(picker.kwargs["selected"], members)
         self.assertIn("Sin ruta local", dict(picker.args[1])["test/api"])
         self.ui.show.assert_called_once()
-        self.command.assert_called_once_with("runtime", self.admin.instance, "memory", "bind", "--", "Store",
-                                             str(web), str(api))
+        self.command.assert_called_once_with(
+            "runtime", self.admin.instance, "memory", "bind", "--expect-revision", "3",
+            "--expect-origin", "test/web", "--expect-origin", "test/api",
+            "--", "Store", str(web), str(api))
         self.command.reset_mock()
         self.ui.menu.side_effect = [0, "edit", ("save", ["test/web"]), "back"]
         self.admin.projects()
-        self.command.assert_called_once_with("runtime", self.admin.instance, "memory", "bind", "--", "Store", str(web))
+        self.command.assert_called_once_with(
+            "runtime", self.admin.instance, "memory", "bind", "--expect-revision", "3",
+            "--expect-origin", "test/web",
+            "--", "Store", str(web))
 
     def test_replace_inactive_members_without_first_restoring_the_old_access(self):
         new = git_repo(self.home, "new")
-        self.admin.query.return_value = {"projects": [{"project": "Store", "active": False,
+        self.admin.query.return_value = {"projects": [{"project": "Store", "revision": 4, "active": False,
                                                        "repositories": ["test/previous"]}]}
         self.ui.menu.side_effect = [0, "edit", ("save", ["test/new"]), "back"]
         self.admin.projects()
-        self.command.assert_called_once_with("runtime", self.admin.instance, "memory", "bind", "--", "Store", str(new))
+        self.command.assert_called_once_with(
+            "runtime", self.admin.instance, "memory", "bind", "--expect-revision", "4",
+            "--expect-origin", "test/new",
+            "--", "Store", str(new))
         self.ui.entry.assert_not_called()
 
     def test_cancellation_or_empty_selection_never_binds_or_starts_a_tunnel(self):
-        self.admin.query.return_value = {"projects": [{"project": "Store", "active": True,
+        self.admin.query.return_value = {"projects": [{"project": "Store", "revision": 3, "active": True,
                                                       "repositories": ["team/web"]}]}
         self.ui.menu.side_effect = [0, "edit", ("save", []), ("back", []), "new", None, "back"]
         self.ui.entry.return_value = "New"
