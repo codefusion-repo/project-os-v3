@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import os
 import time
 import socket
 from pathlib import Path
@@ -141,7 +142,7 @@ class AndroidInputTests(unittest.TestCase):
     def test_private_channel_stops_on_revocation(self):
         target = {"emulator": "emulator-5554", "instance": "a"*64, "package": self.target["package"]}
         active = Mock(return_value=True)
-        with patch("project_os_bridge.android.isolated", return_value=True), \
+        with patch("project_os_bridge.android.network_ruleset", side_effect=lambda: os.open(os.devnull, os.O_RDONLY)), \
                 patch("project_os_bridge.android._observe", return_value=self.ready), \
                 patch("project_os_bridge.android._shell") as shell, \
                 attach_android(target, active, self.grant()) as channel:

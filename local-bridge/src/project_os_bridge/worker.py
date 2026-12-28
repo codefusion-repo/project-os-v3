@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 
-from .android import ANDROID_FD, AndroidUnconfirmed, attach_android
+from .android import ANDROID_FD, AndroidUnconfirmed, attach_android, isolated
 from .android_input import inputs
 from .core import LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, LOG_WITHHELD, SLOT_LIMIT, checkout_scope, now
 from .credential_output import OutputGuard
@@ -369,6 +369,8 @@ def run_pending(jobs, *, enabled):
     def active():
         return not stopped.is_set() and enabled()
 
+    # Sites already protecting every Job can retain concurrent dispatch.
+    reserve_android = not isolated()
     with exclusive_worker(jobs):
         recover(jobs)
         with ThreadPoolExecutor(max_workers=SLOT_LIMIT) as owners:
@@ -379,10 +381,15 @@ def run_pending(jobs, *, enabled):
                         for actor, ident in jobs.unconfirmed_jobs():
                             reconcile(jobs, actor, ident, automatic=True)
                     while len(pending) < SLOT_LIMIT and active():
-                        job = jobs.claim(enabled=active)
+                        job = jobs.claim(enabled=active, reserve_android=reserve_android)
                         if job is None:
                             break
-                        pending.add(owners.submit(dispatch, jobs, job, active))
+                        if reserve_android and "android_qa" in json.loads(job["input"]):
+                            # claim() drained older Jobs. Keep the only dispatcher
+                            # reserved through package cleanup, including on failure.
+                            dispatch(jobs, job, active)
+                        else:
+                            pending.add(owners.submit(dispatch, jobs, job, active))
                     if not pending:
                         return
                     done, pending = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)

@@ -127,7 +127,7 @@ class ProtectedSessionTests(unittest.TestCase):
         executable = [sys.executable, "-B", str(Path(__file__).resolve()),
                       hashlib.sha256(after).hexdigest(), str(private.getsockname()[1])]
         new = jobs.submit(actor, executable, str(cwd), "fresh", android_qa=target)["job_id"]
-        with (patch.dict(os.environ, LUCHTAR_ADB_ISOLATION="1"),
+        with (patch.dict(os.environ, LUCHTAR_ADB_ISOLATION="0"),
               patch.object(android, "POLICY", registration),
               patch.object(android, "_registered", return_value=b"a" * 64),
               patch.object(android, "_observe", return_value=READY),

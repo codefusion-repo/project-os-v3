@@ -919,6 +919,7 @@ exit "$code"
         if ($Action -eq 'usb-state') { return $requested }
         $calls.Add($Action)
     }
+    function Invoke-UsbInventoryHint { 'ready' }
     $requested = 'idle'
     Sync-TrustedUsb 'Distro'
     Assert-True (!$calls.Count) 'ningun attach fuera de sesion'

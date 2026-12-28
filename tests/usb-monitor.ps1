@@ -48,6 +48,49 @@ function New-UsbFixture {
 
 & {
     $phone = New-UsbFixture
+    $expected = Get-UsbIdentity $phone
+    $events = [Collections.Generic.List[string]]::new()
+    $script:Wsl = 'Test-WslHint'
+    function Test-WslHint {
+        $script:LASTEXITCODE = 0
+        Check (($args[0..7] -join ' ') -ceq '--distribution Distro --cd ~ --exec /usr/bin/python3 -IB .local/share/luchtar/local-bridge/src/project_os_bridge/android_usb.py') 'unprivileged helper'
+        if ($args.Count -eq 8) { return $answer }
+        Check ($args.Count -eq 10 -and $args[8] -ceq $expected -and $args[9] -ceq '1234:abcd') 'no raw serial or busid'
+        $events.Add('hint')
+        return 'ready'
+    }
+    function Get-WslText { $running }
+    function Invoke-UsbEntry($Name, $Action) {
+        Check ($Action -eq 'usb-state') 'no grant during inventory'
+        return 'idle'
+    }
+    function Get-UsbInventory { $events.Add('state'); return $devices }
+    function Invoke-Usbipd { throw 'no attach during inventory' }
+    $running = 'Distro'
+    $answer = $expected
+    $progress = @{}
+    $devices = @($phone, $phone)
+    Sync-TrustedUsb 'Distro' $progress
+    $devices = @($phone)
+    $phone.IsForced = $true
+    Sync-TrustedUsb 'Distro' $progress
+    $phone.IsForced = $false
+    Sync-TrustedUsb 'Distro' $progress
+    Sync-TrustedUsb 'Distro' $progress
+    Check (($events -join ',') -ceq 'state,state,state,hint') 'unique enrolled phone and cache'
+    $running = ''
+    Sync-TrustedUsb 'Distro' $progress
+    Check (!$progress.ContainsKey('NextInventory')) 'forget cache after shutdown'
+    $running = 'Distro'
+    $answer = 'ready'
+    Sync-TrustedUsb 'Distro' $progress
+    Check ($events.Count -eq 4) 'no device enumeration for a valid cache'
+    Expect-Failure { Invoke-UsbInventoryHint 'Distro' $expected 'invalid' } '^Inventario USB incompatible'
+}
+Write-Host 'Automatic USB inventory passed'
+
+& {
+    $phone = New-UsbFixture
     $fingerprint = Get-UsbIdentity $phone
     $trace = [Collections.Generic.List[string]]::new()
     function Get-WslText { 'Distro' }
