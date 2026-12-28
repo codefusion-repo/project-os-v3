@@ -1743,8 +1743,9 @@ class CleanInstallRegressions(unittest.TestCase):
             reply = {"principalType": principal, "status": "authenticated", "verification": {"state": "unknown"}}
             self.assertEqual(setup.infisical_user_status(lambda _: (0, json.dumps({"sessions": [reply]}))),
                              "unconfirmed")
-        for bad in ("http://example.com", "https://user:password@example.com", "https://example.com/api"):
-            self.assertIsNone(setup.infisical_domain(bad))
+        for bad in ("http://example.com", "https://user:password@example.com", "https://example.com/api",
+                    "https://@example.invalid", "https://a\u00a0b.invalid", "https://a\\b.invalid"):
+            self.assertIsNone(setup.https_origin(bad))
 
     def test_adb_disconnect_guards_job_admission_after_confirmation(self):
         with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)):

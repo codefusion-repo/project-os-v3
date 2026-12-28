@@ -13,7 +13,8 @@ import tempfile
 import threading
 import time
 
-from .core import LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, SLOT_LIMIT, checkout_scope, now
+from .core import LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, LOG_WITHHELD, SLOT_LIMIT, checkout_scope, now
+from .credential_output import OutputGuard
 from .lifecycle import UNIT
 from .private_paths import private_directory, private_file
 from .process_owner import identity
@@ -165,6 +166,7 @@ def dispatch(jobs, job, enabled):
     payload = json.loads(job["input"])
     retained = {"stdout": 0, "stderr": 0}
     capture = dict.fromkeys(retained, 0)
+    guards = {name: OutputGuard() for name in retained}
     input_value = payload["stdin"]
     result_path = path / "outcome.json"
     control = start = None
@@ -273,11 +275,24 @@ def dispatch(jobs, job, enabled):
                     if cleanup_deadline is not None and time.monotonic() >= cleanup_deadline:
                         break
                     for key, _ in selector.select(0.1):
-                        raw = os.read(key.fd, 16384)
-                        if not raw:
+                        chunk = os.read(key.fd, 16384)
+                        if not chunk:
                             selector.unregister(key.fileobj)
-                            continue
                         name = key.data
+                        guard = guards[name]
+                        if guard.blocked:
+                            continue
+                        raw = guard.feed(chunk)
+                        if guard.blocked:
+                            capture[name] |= LOG_WITHHELD
+                            logs[name].truncate(0)
+                            if start is not None:
+                                # Only this owner's control pipe requests cleanup of its process tree.
+                                os.close(start)
+                                start = None
+                                stop_requested = "FAILED"
+                                cleanup_deadline = time.monotonic() + 8
+                            continue
                         data = raw[:LOG_LIMIT - retained[name]]
                         if data:
                             written = logs[name].write(data)
@@ -322,6 +337,8 @@ def dispatch(jobs, job, enabled):
     error = result["error"]
     if final == "INTERRUPTED":
         error = capture_error or "SERVICE_STOPPED_OR_REVOKED"
+    elif final == "FAILED" and any(guard.blocked for guard in guards.values()):
+        error = "CREDENTIAL_OUTPUT_BLOCKED"
     elif final == "FAILED" and not started:
         error = "OWNER_OR_CWD_CHANGED_BEFORE_START"
     jobs.finish(ident, final, cleanup="confirmed" if started else "not_started", error=error,

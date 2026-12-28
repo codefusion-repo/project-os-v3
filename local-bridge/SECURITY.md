@@ -44,6 +44,14 @@ Las [versiones de proveedores](WSL-VALIDATION.md#versiones-de-proveedores) se co
 
 La configuración autónoma de Codex afecta a todos los proyectos que usan su hogar. Requiere consentimiento en WSL dedicado. Conserva opciones incompatibles y verifica las [políticas efectivas](https://developers.openai.com/codex/config-basic/) y el encabezado del Job antes de delegar.
 
+Las integraciones de Google e Infisical asocian cada token al origen HTTPS previsto al obtenerlo. Una respuesta de gcloud con un objeto JSON en lugar del valor esperado, un token sin origen o un destino distinto detienen la operación antes de enviar la cabecera. El transporte no sigue redirecciones. Usa las [operaciones de la CLI](../docs/PRODUCT.md) para que la autenticación permanezca dentro del cliente.
+
+### Salida de Jobs
+
+El worker examina stdout y stderr por separado antes de escribirlos. Mantiene en memoria hasta 128 bytes al final de una línea incompleta para reconocer valores divididos entre lecturas. Ante un indicio de credencial, oculta el stream afectado y solicita la terminación del árbol de ese Job. Los demás Jobs siguen su curso. Un proceso puede haber realizado acciones antes de que se detecte el problema. El control de reintentos del cliente sigue siendo necesario.
+
+Al consultar evidencia se examina el registro acotado antes de paginar o codificar. Esto protege también lecturas de Jobs antiguos sin cambiar los archivos originales. El detector reconoce formatos concretos de tokens, cabeceras y campos de autenticación. Puede detener un ejemplo que contenga valores ficticios de aspecto real. No cubre todos los formatos, transformaciones ni valores opacos, ni inspecciona artefactos. Los scripts propios conservan la autoridad del usuario y deben evitar exponer credenciales en argumentos, excepciones o solicitudes.
+
 ## Transporte y revocación
 
 El servidor escucha en loopback por TLS. El supervisor reserva el puerto 8765 para el túnel principal y un puerto efímero por cada [túnel adicional](../README.md#conectar-otras-cuentas-al-mismo-bridge). Cada cliente verifica la CA dedicada y recibe su propia clave fuera del entorno de los Jobs. El puerto local del socket determina el recurso anunciado y la audiencia exigida, independientemente de las cabeceras HTTP. La auditoría y los límites de admisión son comunes. Los permisos privados de instancia, cola y archivos protegen frente a otras cuentas. Los procesos con el mismo UID comparten la frontera de confianza.

@@ -1781,7 +1781,7 @@ else:
         accounts = json.dumps([{"account": account, "status": "ACTIVE"}, {"account": "other@example.invalid"}])
         run = Mock(side_effect=[(0, accounts), (0, "{}"), (0, "synthetic-token")])
         self.assertTrue(setup.native_verify("Google Cloud CLI", provider, self.ui, root=ROOT, run=run))
-        self.assertEqual(run.call_args.args[0], ["gcloud", "auth", "print-access-token", "--account", account])
+        self.assertEqual(run.call_args.args[0], ["gcloud", "auth", "print-access-token", "--account", account, "--quiet"])
         self.assertNotIn("synthetic-token", str(self.ui.show.call_args))
         self.assertIn("sin evaluar", str(self.ui.show.call_args))
         run = Mock(side_effect=[(0, accounts), (0, "{}"), (0, " \n")])

@@ -31,7 +31,8 @@ class PublishInternal(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"HOME": str(root)}))
         self.enterContext(patch.object(setup, "provider_directory", return_value=root))
         self.enterContext(patch.object(setup, "owned_directory", return_value=True))
-        self.auth = self.enterContext(patch.object(setup, "play_token", return_value=("private-token", None)))
+        token = setup._Bearer(setup.PLAY_ORIGIN, "private-token")
+        self.auth = self.enterContext(patch.object(setup, "play_token", return_value=(token, None)))
         self.enterContext(patch.object(setup, "probe", side_effect=AssertionError("native credentials")))
         self.source = root / "test.aab"
         self.source.write_bytes(b"approved")
