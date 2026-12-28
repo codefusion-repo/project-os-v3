@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import tiktoken
 
-from benchmark_memory import checked_source, compact, copy_model, seed
+from benchmark_memory import checked_source, compact, copy_model, fixture_scope, seed
 from continuity_cases import continuity_suites
 from expansion_cases import evaluation_suites
 from retrieval_cases import SOURCES, SUITES
@@ -42,7 +42,7 @@ def measure(jobs, suite, codec, expected_model, *, expand=False, reranker=None):
     def read(query):
         # Older reference wheels do not know about the extra field.
         search = memory.Search(query=query, expand=True) if expand else memory.Search(query=query)
-        page = memory.context(jobs, "fixture", repository, limit=3, search=search)
+        page = memory.context(jobs, *fixture_scope(repository), limit=3, search=search)
         if page["search"]["model"] != expected_model or page["search"]["partial"]:
             raise ValueError("Incomplete search or unexpected model")
         if reranker and page["search"].get("reranker") != reranker:

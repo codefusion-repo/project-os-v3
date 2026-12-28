@@ -1,14 +1,14 @@
 """Operator-curated continuity, separate from untrusted GitHub prose and Job logs."""
 import json
 import re
-from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator, model_validator
 
 from . import memory_rerank, memory_search
-from .core import ID, KEY, Jobs, now
-from .github_context import SENSITIVE, read_context, validate_repository
+from .core import KEY, now
+from .github_context import SENSITIVE
+from .memory_scope import Scope
 
 # Optional, additive table. Old runtimes can still open the unchanged queue.
 _SCHEMA = """
@@ -26,7 +26,6 @@ Number = Annotated[int, Field(strict=True, ge=1, le=2**31 - 1)]
 Version = Annotated[int, Field(strict=True, ge=1, lt=2**63)]
 Cursor = Annotated[int, Field(strict=True, ge=0, lt=2**63)]
 PageSize = Annotated[int, Field(strict=True, ge=1, le=25)]
-Reference = Annotated[StrictStr, Field(pattern=f"^{ID.pattern}$")]
 
 # Reject, rather than save or echo, common credentials and pasted private data.
 _PRIVATE = re.compile(
@@ -52,9 +51,6 @@ class Entry(BaseModel):
     issue: Number | None = None
     comment_id: Version | None = None
     pull_request: Number | None = None
-    commit: Annotated[StrictStr, Field(pattern=r"^[0-9a-f]{40}$")] | None = None
-    job_id: Reference | None = None
-    artifact_id: Reference | None = None
     related: Annotated[list[Version], Field(max_length=5)] = Field(default_factory=list)
 
     @field_validator("summary", "next_step", "topic", "request_key")
@@ -78,33 +74,18 @@ def _version(conn, scope):
     return row.fetchone()[0] or 0
 
 
-def _evidence(conn, actor, note, *, writing=False):
-    """Use the existing ownership boundary, never return cwd, labels, input or bytes."""
-    if not note.get("job_id"):
-        if note.get("artifact_id"):
-            raise ValueError("MEMORY_JOB_REQUIRED")
-        return {}
-    job = Jobs.owned(conn, actor, note["job_id"])
-    result = {"job": {key: job[key] for key in ("state", "exit_code", "cleanup", "ended_at")}}
-    if note.get("artifact_id"):
-        artifact = conn.execute("SELECT sha256,size FROM artifacts WHERE id=? AND job_id=?",
-                                (note["artifact_id"], job["id"])).fetchone()
-        if writing and not artifact:
-            raise ValueError("ARTIFACT_NOT_FOUND")
-        result["artifact"] = dict(artifact) if artifact else {"available": False}
-    return result
-
-
-def record(jobs, actor, repository, entry, *, surface, authorize=lambda: None):
-    if SENSITIVE.search(repository):
-        raise ValueError("INVALID_REPOSITORY")
+def record(jobs, access: Scope, entry, *, surface, authorize=lambda: None):
     if entry.comment_id and not entry.issue:
         raise ValueError("MEMORY_ISSUE_REQUIRED")
-    scope = (actor, validate_repository(repository).lower())
+    if entry.issue and entry.pull_request:
+        raise ValueError("MEMORY_ONE_SOURCE_ONLY")
+    if access.shared_with and (entry.issue or entry.pull_request):
+        raise ValueError("MEMORY_SHARED_SOURCE_AMBIGUOUS")
     payload = entry.model_dump(exclude={"request_key"}, exclude_none=True)
     encoded = json.dumps(payload, sort_keys=True)
     with jobs.transaction() as conn:
         authorize()
+        scope = access.partition(conn)
         conn.execute(_SCHEMA)
         conn.execute("CREATE INDEX IF NOT EXISTS memory_topics_v1 "
                      "ON project_memory_v1(principal,repository,topic,version)")
@@ -118,10 +99,9 @@ def record(jobs, actor, repository, entry, *, surface, authorize=lambda: None):
         current = _version(conn, scope)
         if current != entry.expected_version:
             raise ValueError("MEMORY_VERSION_CONFLICT")
-        # Revisions are contiguous within a single operator/repository, never global.
+        # Each private or joint history has its own sequence.
         if len(set(entry.related)) != len(entry.related) or any(v > current for v in entry.related):
             raise ValueError("INVALID_MEMORY_LINK")
-        _evidence(conn, actor, payload, writing=True)
         conn.execute("""INSERT INTO project_memory_v1
                         (principal,repository,version,topic,request_key,surface,recorded_at,payload)
                         VALUES (?,?,?,?,?,?,?,?)""",
@@ -157,44 +137,6 @@ def _page(conn, scope, after, version, topic, limit, *, recent=False):
     return current, conn.execute(sql + " LIMIT ?", (*args, limit + 1)).fetchall()
 
 
-def _source_status(unit, entry):
-    if not unit.get("complete"):
-        return "unknown"
-    ref = entry.get("comment_id")
-    if ref is None:
-        source = unit["issue"]["data"]
-    else:
-        source = next((c for c in unit["comments"] if c["id"] == ref), None)
-        if not source:
-            return "missing_comment"
-    try:
-        updated = datetime.fromisoformat(source["updated_at"])
-        recorded = datetime.fromisoformat(entry["recorded_at"])
-        return "changed_since_note" if updated > recorded else "present"
-    except (TypeError, KeyError, ValueError):
-        return "unknown"
-
-
-def _issues(repository, entries, authorize, search):
-    # With explicit network opt-in an absent local result can still resolve a named issue.
-    requested = [number for field, number in memory_search.references(search.query)
-                 if field == "issue" and 0 < number < 2**31] if search else []
-    numbers = list(dict.fromkeys(requested + [e["issue"] for e in entries if e.get("issue")]))
-    if not numbers:
-        return {"complete": True, "issues": {}, "skipped": []}
-    result = read_context(repository, numbers[:5], authorize=authorize)
-    # Source presence is not semantic validation. Never return raw GitHub text.
-    issues = {}
-    for key, unit in result["issues"].items():
-        data = unit.get("issue", {}).get("data", {})
-        checks = {str(e["version"]): _source_status(unit, e) for e in entries if e.get("issue") == key}
-        issues[key] = {"complete": unit["complete"], "state": data.get("state"),
-                       "updated_at": data.get("updated_at"), "source_url": unit["source_url"],
-                       "retrieved_at": unit.get("retrieved_at"), "sources": checks}
-    return {"complete": result["complete"] and len(numbers) <= 5,
-            "issues": issues, "skipped": numbers[5:]}
-
-
 class Search(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -213,21 +155,24 @@ class Search(BaseModel):
 
 def _note(row):
     note = json.loads(row["payload"])
-    note.pop("expected_version")
+    # Existing rows stay byte-for-byte intact. Execution metadata is not agent context.
+    for key in ("expected_version", "job_id", "artifact_id", "commit"):
+        note.pop(key, None)
     return {**note, "version": row["version"], "current": row["version"] == row["head"],
             "surface": row["surface"], "recorded_at": row["recorded_at"]}
 
 
-def _snapshot(jobs, scope, authorize):
+def _snapshot(jobs, access, authorize):
     with jobs.transaction(write=False) as conn:
         authorize()
+        scope = access.partition(conn)
         limit = memory_search.MAX_VERSIONS
         version, rows = _page(conn, scope, None, None, None, limit, recent=True)
     return version, [_note(row) for row in rows[:limit]], len(rows) > limit
 
 
-def _search(jobs, scope, search, limit, authorize):
-    current, notes, partial = _snapshot(jobs, scope, authorize)
+def _search(jobs, access, search, limit, authorize):
+    current, notes, partial = _snapshot(jobs, access, authorize)
     heads = [note for note in notes if note["current"]]
     # Model I/O and ranking must not block the Jobs database.
     model, reranker, hits = memory_search.rank(jobs.root, search.query, notes, expand=search.expand)
@@ -238,6 +183,7 @@ def _search(jobs, scope, search, limit, authorize):
         concept = memory_search.conceptual_peer(jobs.root / "memory-model", root["summary"], peers)
     with jobs.transaction(write=False) as conn:
         authorize()
+        scope = access.partition(conn)
         if current and current != _version(conn, scope):  # Ranking ran outside this transaction.
             raise ValueError("MEMORY_VERSION_CONFLICT")
 
@@ -248,10 +194,9 @@ def _search(jobs, scope, search, limit, authorize):
                 note["superseded_by"] = rows[0]["head"]
             return note
 
-        candidates = memory_search.walk(hits, heads, search.depth, lookup, query=search.query,
+        candidates = memory_search.walk(hits, search.depth, lookup, query=search.query,
                                         reranked=reranker == memory_rerank.MODEL, concept=concept)
-        entries, more, clipped = memory_search.select(
-            candidates, limit, search.max_tokens, lambda note: _evidence(conn, scope[0], note))
+        entries, more, clipped = memory_search.select(candidates, limit, search.max_tokens)
     return {"version": current, "entries": entries, "has_more": more or partial,
             "search": {"model": model, "reranker": reranker, "versions_scanned": len(notes), "partial": partial,
                        "budget_exhausted": clipped,
@@ -261,25 +206,25 @@ def _search(jobs, scope, search, limit, authorize):
                            for entry in entries)}}
 
 
-def _read(jobs, scope, after, version, topic, limit, authorize):
+def _read(jobs, access, after, version, topic, limit, authorize):
     with jobs.transaction(write=False) as conn:
         authorize()
+        scope = access.partition(conn)
         current, rows = _page(conn, scope, after, version, topic, limit)
         if (after is not None and after > current) or (version is not None and not rows):
             raise ValueError("UNKNOWN_MEMORY_VERSION")
-        entries = []
-        for row in rows[:limit]:
-            note = _note(row)
-            entries.append({**note, **_evidence(conn, scope[0], note)})
+        entries = [_note(row) for row in rows[:limit]]
+        peers = access.peers(conn)
     result = {"version": current, "entries": entries, "has_more": len(rows) > limit}
+    if peers:
+        result["linked_repositories"] = peers
     if after is not None:
         result["next_after"] = entries[-1]["version"] if entries else after
     return result
 
 
-def context(jobs, actor, repository, *, after=None, version=None, topic=None, limit=None,
-            search=None, refresh_issues=False, authorize=lambda: None):
-    repository = validate_repository(repository).lower()
+def context(jobs, access: Scope, *, after=None, version=None, topic=None, limit=None,
+            search=None, authorize=lambda: None):
     if limit is None:
         limit = memory_search.DEFAULT_HITS if search is not None else 10
     if (sum(v is not None for v in (after, version, topic, search)) > 1 or not 1 <= limit <= 25
@@ -287,18 +232,11 @@ def context(jobs, actor, repository, *, after=None, version=None, topic=None, li
             or (version is not None and not 1 <= version < 2**63)
             or (topic is not None and not re.fullmatch(TOPIC, topic))):
         raise ValueError("INVALID_MEMORY_PAGE")
-    scope = (actor, repository)
     if search is not None:
-        result = _search(jobs, scope, search, limit, authorize)
+        result = _search(jobs, access, search, limit, authorize)
     else:
-        result = _read(jobs, scope, after, version, topic, limit, authorize)
-    if refresh_issues:
-        github = _issues(repository, result["entries"], authorize, search)
-        result["github"] = github
-        if search and (not github["complete"] or any(
-                status != "present" for unit in github["issues"].values() for status in unit["sources"].values())):
-            result["search"]["needs_verification"] = True
-    return {"repository": repository, "untrusted_content": True, **result}
+        result = _read(jobs, access, after, version, topic, limit, authorize)
+    return {**access.describe(), **result}
 
 
 class Selection(BaseModel):
@@ -383,10 +321,9 @@ def _review(directory, candidate, selection, heads):
             candidate["review"] = change
 
 
-def suggest(jobs, actor, repository, excerpts, *, authorize=lambda: None):
+def suggest(jobs, access: Scope, excerpts, *, authorize=lambda: None):
     """Only selected snippets. Never persist a candidate or turn prose into an instruction."""
-    repository = validate_repository(repository).lower()
-    version, notes, partial = _snapshot(jobs, (actor, repository), authorize)
+    version, notes, partial = _snapshot(jobs, access, authorize)
     seen = {note["summary"].casefold() for note in notes}
     heads = {note["topic"]: note for note in notes if note["current"]}
     selections = {item.fragment: item for item in excerpts.selections}
@@ -405,6 +342,8 @@ def suggest(jobs, actor, repository, excerpts, *, authorize=lambda: None):
                 candidate["classified_by"] = "agent"
             _review(jobs.root / "memory-model", candidate, selection, heads)
             candidates.append(candidate)
-    authorize()
-    return {"repository": repository, "version": version, "untrusted_content": True,
+    with jobs.transaction(write=False) as conn:
+        authorize()
+        access.partition(conn)
+    return {**access.describe(), "version": version,
             "partial": partial, "candidates": candidates}

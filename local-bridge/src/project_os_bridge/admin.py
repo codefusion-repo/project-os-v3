@@ -319,32 +319,41 @@ def monitor_snapshot(state, actor, maintenance, *, page=0, focus=None, kind=None
 
 
 def project_memory(args, verifier, maintenance):
-    from . import memory
+    from . import memory, memory_scope
 
+    def change(operation):
+        with maintenance.locked():
+            pending = maintenance.current()
+            if pending and pending["state"] not in TERMINAL:
+                raise ValueError("MAINTENANCE_BUSY_OR_UNCONFIRMED")
+            return operation(Jobs(verifier.state_dir, create=False))
+
+    if args.operation in ("bind", "unbind", "link", "unlink"):
+        repository, target = memory_scope.confirm(args.operation, args.target)
+
+        def configure(jobs):
+            with jobs.transaction() as conn:
+                return memory_scope.configure(conn, verifier.subject, args.operation, repository, target)
+
+        return change(configure)
+
+    access = memory.Scope.terminal(verifier.subject, args.repository, args.shared_with)
     if args.operation == "read":
         jobs = Jobs(verifier.state_dir, read_only=True)
-        search = None
         options = {key: getattr(args, key) for key in ("query", "depth", "max_tokens", "expand")
                    if getattr(args, key) is not None}
-        if options:
-            search = memory.Search(**options)
-        return memory.context(jobs, verifier.subject, args.repository, after=args.after, search=search,
-                              version=args.version, topic=args.topic, limit=args.limit,
-                              refresh_issues=args.refresh_issues)
+        search = memory.Search(**options) if options else None
+        return memory.context(jobs, access, after=args.after, search=search,
+                              version=args.version, topic=args.topic, limit=args.limit)
     size = 65536 if args.operation == "suggest" else 8192
     data = sys.stdin.buffer.read(size + 1)
     if len(data) > size:
         raise ValueError("MEMORY_INPUT_LIMIT")
     if args.operation == "suggest":
         excerpts = memory.Excerpts.model_validate_json(data)
-        return memory.suggest(Jobs(verifier.state_dir, read_only=True), verifier.subject, args.repository, excerpts)
+        return memory.suggest(Jobs(verifier.state_dir, read_only=True), access, excerpts)
     entry = memory.Entry.model_validate_json(data)
-    with maintenance.locked():
-        pending = maintenance.current()
-        if pending and pending["state"] not in TERMINAL:
-            raise ValueError("MAINTENANCE_BUSY_OR_UNCONFIRMED")
-        jobs = Jobs(verifier.state_dir, create=False)
-        return memory.record(jobs, verifier.subject, args.repository, entry, surface="cli")
+    return change(lambda jobs: memory.record(jobs, access, entry, surface="cli"))
 
 
 def main():
@@ -403,7 +412,16 @@ def main():
     commands.add_parser("remove-orphan-artifacts")
     memory = commands.add_parser("memory").add_subparsers(dest="operation", required=True)
     read = memory.add_parser("read")
-    read.add_argument("repository")
+    suggest = memory.add_parser("suggest", help="Preview selected fragments from JSON stdin")
+    write = memory.add_parser("write", help="Read one decision or handoff from JSON stdin")
+    for operation in (read, suggest, write):
+        operation.add_argument("repository", help="Must match this checkout's GitHub origin")
+        operation.add_argument("--shared-with", metavar="OWNER/REPO", help="Use the linked pair's separate history")
+    for name in ("bind", "unbind"):
+        memory.add_parser(name, help="Pair or unpair this checkout and a Browser Chat conversation").add_argument(
+            "target", metavar="CODE")
+    memory.add_parser("link", help="Enable a separate joint history").add_argument("target", metavar="PEER_PATH")
+    memory.add_parser("unlink", help="Disable a joint history").add_argument("target", metavar="OWNER/REPO")
     page = read.add_mutually_exclusive_group()
     page.add_argument("--after", type=int)
     page.add_argument("--version", type=int)
@@ -413,10 +431,7 @@ def main():
                       help="Use --query to look for additional corroborated matches")
     read.add_argument("--depth", type=int, help="Follow 0–3 levels with --query (default: adaptive)")
     read.add_argument("--max-tokens", type=int, help="Conservative entry budget with --query")
-    memory.add_parser("suggest", help="Preview labeled fragments from JSON stdin").add_argument("repository")
     read.add_argument("--limit", type=int, help="Default 3 for searches, 10 for other reads")
-    read.add_argument("--refresh-issues", action="store_true")
-    memory.add_parser("write", help="Read a single JSON entry from stdin").add_argument("repository")
     detail = commands.add_parser("diagnostics")
     detail.add_argument("section")
     args = parser.parse_args()
