@@ -300,10 +300,10 @@ Cada operador tiene un historial por proyecto. Frontend, backend y otros reposit
 ### Alta inicial de un proyecto
 
 1. En **Proyectos → Memoria de proyectos → Crear proyecto** escribe el nombre. Marca todos los checkouts o introduce sus rutas. Las preferencias de carpetas del menú Proyectos sirven como sugerencias. Solo cuentan los orígenes Git verificados.
-2. Revisa la lista de repositorios y los historiales que se incorporarán. Todos los miembros tendrán acceso al historial completo. Confirma escribiendo el nombre del proyecto. Puedes cancelar con Intro.
+2. Comprueba los repositorios marcados y elige **Guardar proyecto**. Compartirán el historial completo, incluidos los recuerdos disponibles de la 2.8. Para cancelar antes de guardar, pulsa Esc o selecciona **Volver**.
 3. En las instrucciones privadas del proyecto de ChatGPT usa la [entrada de Browser Chat](../adapters/browser-chat.md). Sustituye el JSON vacío por la salida de Luchtar, que contiene únicamente `project_ref`. Nunca lo pegues en el chat, en un informe ni en un archivo del repositorio. Al actualizar desde la 2.8 refresca el catálogo del complemento para que `memory_context` acepte la referencia y deje de pedir un repositorio.
 
-También puedes dar de alta el proyecto desde una terminal interactiva. Este ejemplo se ejecuta en la carpeta que contiene ambos checkouts.
+En una terminal interactiva, `luchtar memory bind` también guarda el proyecto en un paso. Ejecuta este ejemplo en la carpeta que contiene ambos checkouts.
 
 ```sh
 luchtar memory bind "Tienda" ./frontend ./backend
@@ -312,7 +312,7 @@ luchtar memory projects
 
 Para un proyecto nuevo sin rutas se toma el checkout actual. Para uno existente, `luchtar memory bind "Tienda"` recupera la referencia o reactiva el proyecto. Si especificas rutas reemplazas la lista completa, igual que con **Editar repositorios**. Mantener el proyecto activo conserva su referencia. Un cambio de miembros invalida los permisos anteriores de chats y Jobs. El siguiente acceso de Browser Chat requiere otra lectura con la misma referencia.
 
-**Desactivar** o `luchtar memory unbind "Tienda"` revoca el acceso sin borrar notas. Al reactivar se genera otra referencia. Reemplaza el bloque privado. Un chat asociado nunca puede pasar a otro proyecto.
+Al elegir **Desactivar** o ejecutar `luchtar memory unbind "Tienda"`, confirma el nombre para revocar el acceso sin borrar notas. Al reactivar se genera otra referencia. Reemplaza el bloque privado. Un chat asociado nunca puede pasar a otro proyecto.
 
 ### Primer acceso y continuidad
 
@@ -333,7 +333,7 @@ Desde el backend verifica la misma decisión con `luchtar memory read --after 0`
 
 ### Migración desde la 2.8
 
-Al crear un proyecto se muestran los historiales originales de sus repositorios y de las parejas que siguen enlazadas dentro del conjunto. Confirma la incorporación solo si todos los miembros deben leerlos. Se copian una vez, se ordenan por fecha y se ajustan las referencias entre versiones. Si varios recuerdos usan el mismo tema, el último queda vigente y los anteriores siguen accesibles. Los originales permanecen intactos. Las altas posteriores y la edición de miembros no duplican esos datos. Las asociaciones por conversación de la 2.8 no conceden permisos en la 2.8.1.
+Al guardar un proyecto nuevo se incorporan los historiales disponibles de sus repositorios y de las parejas que siguen enlazadas dentro del conjunto. El resultado muestra cuántas versiones se incorporaron de cada origen. Las notas se copian una vez, se ordenan por fecha y se ajustan las referencias entre versiones. Si varios recuerdos usan el mismo tema, el último queda vigente y los anteriores siguen accesibles. Los originales permanecen intactos. Las altas posteriores y la edición de miembros no duplican esos datos. Las asociaciones por conversación de la 2.8 no conceden permisos en la 2.8.1.
 
 ### Consultar y proponer
 

@@ -1045,13 +1045,17 @@ class AuthTests(unittest.TestCase):
         def assign(operation):
             terminal = Mock()
             terminal.isatty.return_value = True
-            terminal.readline.return_value = "Store\n"
+            if operation == "unbind":
+                terminal.readline.return_value = "Store\n"
+            else:
+                terminal.readline.side_effect = AssertionError("Saving must not prompt for the name again")
             maintenance = Mock()
             maintenance.locked.return_value = nullcontext()
             maintenance.current.return_value = None
             with chdir(checkout), patch("sys.stdin", terminal), patch("sys.stderr", terminal), patch.dict(os.environ):
                 os.environ.pop("PROJECT_OS_JOB_EVIDENCE", None)
-                return admin.project_memory(SimpleNamespace(operation=operation, name="Store", paths=[checkout, backend]), self.verifier, maintenance)
+                args = SimpleNamespace(operation=operation, name="Store", paths=[checkout, backend])
+                return admin.project_memory(args, self.verifier, maintenance)
 
         config = assign("bind")
         self.assertEqual(set(config), {"project_ref"})

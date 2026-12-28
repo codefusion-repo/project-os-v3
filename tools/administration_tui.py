@@ -2052,9 +2052,11 @@ class Administration:
                 action = self.ui.menu(name, [*actions, ("back", "Volver")], descriptions=item["repositories"])
                 if action in (None, "back"):
                     continue
-            paths = self.memory_checkouts(entries) if action == "edit" else []
-            if paths is None:
-                continue
+            paths = []
+            if action == "edit":
+                paths = self.memory_checkouts(entries, name, creating=(choice == "new"))
+                if paths is None:
+                    continue
             python = self.python()
             if not python:
                 self.ui.show(title, ["No se pudo verificar el runtime del Bridge."])
@@ -2065,15 +2067,17 @@ class Administration:
                        else "Proyecto desactivado. Se conserva el historial.")
             self.ui.command_result(title, [message if not rc else "Cambio sin confirmar. Revisa el mensaje anterior."])
 
-    def memory_checkouts(self, entries):
+    def memory_checkouts(self, entries, project_name, *, creating):
         # Folder preferences are suggestions only. The local Bridge verifies each Git origin.
         choices = {item["path"]: item["name"] for item in entries}
+        scope = ("Se incorporarán los historiales disponibles de la 2.8. Se conservan los originales."
+                 if creating else "La selección reemplazará la lista completa de repositorios.")
         selected = []
         while True:
             options = [(path, f"{name} · {path}") for path, name in choices.items()]
-            result = self.ui.menu("Repositorios del proyecto", options + [
-                ("manual", "Ingresar ruta de repositorio"), ("save", "Revisar selección"), ("back", "Volver")],
-                descriptions=["Marca todos los repositorios que compartirán el historial completo."],
+            result = self.ui.menu(f"Repositorios del proyecto · {project_name}", options + [
+                ("manual", "Ingresar ruta de repositorio"), ("save", "Guardar proyecto"), ("back", "Volver")],
+                descriptions=["Los repositorios marcados compartirán el historial completo.", scope],
                 multiple=True, selected=selected, actions=("manual", "save", "back"))
             if not result or result[0] == "back":
                 return None

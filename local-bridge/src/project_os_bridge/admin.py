@@ -319,7 +319,7 @@ def monitor_snapshot(state, actor, maintenance, *, page=0, focus=None, kind=None
 
 
 def _memory_project(args, verifier, change):
-    """Collect local confirmation outside database and maintenance locks."""
+    """Save the local selection directly. Only revocation prompts for the project name."""
     from . import memory, memory_scope
 
     if "PROJECT_OS_JOB_EVIDENCE" in os.environ:
@@ -350,15 +350,9 @@ def _memory_project(args, verifier, change):
     print("Repositorios · " + ", ".join(selected), file=sys.stderr)
     if removing:
         print("Se revocará el acceso de los agentes y Jobs. Se conserva el historial.", file=sys.stderr)
-    else:
-        print("Todos los miembros accederán al historial completo del proyecto.", file=sys.stderr)
-    if sources:
-        print("Se incorporarán los historiales de 2.8 conservando los originales.", file=sys.stderr)
-        for source, count in sources.items():
-            print(f"  {source} · {count} versiones", file=sys.stderr)
-    print(f"Escribe {args.name} para confirmar o pulsa Intro para cancelar.", file=sys.stderr, flush=True)
-    if sys.stdin.readline().strip() != args.name:
-        raise ValueError("MEMORY_CANCELLED")
+        print(f"Escribe {args.name} para desactivar o pulsa Intro para cancelar.", file=sys.stderr, flush=True)
+        if sys.stdin.readline().strip() != args.name:
+            raise ValueError("MEMORY_CANCELLED")
 
     def apply(jobs):
         if resolve_paths() != selected:
@@ -373,7 +367,12 @@ def _memory_project(args, verifier, change):
                 memory.import_legacy(conn, actor, identity, sources)
             return result
 
-    return change(apply)
+    result = change(apply)
+    if sources:
+        print("Historiales de la 2.8 incorporados. Se conservan los originales.", file=sys.stderr)
+        for source, count in sources.items():
+            print(f"  {source} · {count} versiones", file=sys.stderr)
+    return result
 
 
 def project_memory(args, verifier, maintenance):

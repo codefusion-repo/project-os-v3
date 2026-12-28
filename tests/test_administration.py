@@ -1498,7 +1498,7 @@ class ProductionAdministration(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(calls, [["codex", "--version"], ["codex", "login", "status"]])
 
-    def test_memory_projects_send_only_confirmed_checkout_paths_to_local_admin(self):
+    def test_memory_projects_save_selected_checkouts_once(self):
         ui = Mock()
         admin = tui.Administration(selector, setup, ui=ui)
         admin.query = Mock(return_value={"projects": []})
@@ -1509,6 +1509,10 @@ class ProductionAdministration(unittest.TestCase):
             admin.memory_projects([{"name": "Web", "path": "/test/web", "repositories": ["old/name"]}])
         command.assert_called_once_with("runtime", admin.instance, "memory", "bind", "--", "Store",
                                         "/test/web", "/test/backend")
+        choices = dict(ui.menu.call_args_list[2].args[1])
+        self.assertEqual(choices["save"], "Guardar proyecto")
+        self.assertEqual(ui.entry.call_count, 2)  # Project name and manual path.
+        ui.confirm.assert_not_called()
         ui.command_result.assert_called_once()
         admin.query.assert_called_with("memory", "projects")
 

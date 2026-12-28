@@ -8,8 +8,6 @@ Si no puedes verificar la procedencia y la revisión, detén las mutaciones e in
 
 ## Memoria de este proyecto
 
-En las instrucciones privadas de ChatGPT sustituye el JSON vacío por la referencia generada por Luchtar. Usa exclusivamente este bloque para la primera lectura de la conversación. Si falta la referencia, sigue sin memoria según `PROJECT_OS.md`. El repositorio de la metodología puede ser distinto del proyecto de trabajo.
-
 ```json
 {"project_ref": ""}
 ```
