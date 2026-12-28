@@ -35,11 +35,7 @@ def _term(word):
 
 
 def _terms(note, words):
-    terms = set(map(_term, words + _words(note["topic"])))
-    for key in ("issue", "comment_id", "pull_request", "commit"):
-        if key in note:
-            terms.add(str(note[key]))
-    return terms
+    return set(map(_term, words + _words(note["topic"])))
 
 
 # The fallback reranks only the best three current topics by intent.
@@ -359,24 +355,10 @@ def change_hint(previous, current):
     return None
 
 
-def _neighbors(parent, heads, seen, lookup, concept=None):
+def _neighbors(parent, seen, lookup, concept=None):
     for version in parent["related"]:
         if version not in seen:
             yield lookup(version), "declared", "related"
-    if not parent["current"]:
-        return
-    # Ownership is checked on read. A common GitHub reference is only a hint.
-    for field in ("artifact_id", "job_id", "comment_id", "commit", "pull_request"):
-        if field not in parent:
-            continue
-        for peer in heads:
-            if peer["version"] in seen or peer.get(field) != parent[field]:
-                continue
-            if field == "comment_id" and peer["issue"] != parent["issue"]:
-                continue
-            origin = "verified" if field in ("artifact_id", "job_id") else "inferred"
-            yield peer, origin, field
-            return
     if concept and concept["version"] not in seen:
         yield concept, "inferred", "concept"
 
@@ -389,7 +371,7 @@ def _needs_context(query, root):
                           _fold(query.casefold())))
 
 
-def walk(hits, heads, depth, lookup, *, query="", reranked=False, concept=None):
+def walk(hits, depth, lookup, *, query="", reranked=False, concept=None):
     if depth is None and reranked and hits and not hits[0].get("expanded") and hits[0]["related"]:
         # Keep one attributed premise next to the current decision. Never follow a
         # speculative link here. Explicit depth=0 still asks for direct evidence only.
@@ -402,21 +384,21 @@ def walk(hits, heads, depth, lookup, *, query="", reranked=False, concept=None):
         return
     # Extra matches follow the entire ordinary result, including its antecedents.
     if not hits or not hits[-1].get("expanded"):
-        yield from _walk(hits, heads, depth, lookup, query, concept)
+        yield from _walk(hits, depth, lookup, query, concept)
         return
     direct = [hit for hit in hits if not hit.get("expanded")]
     if not direct:
         # Do not expand a speculative result further unless depth was explicit.
-        yield from _walk(hits, heads, depth or 0, lookup, query, concept)
+        yield from _walk(hits, depth or 0, lookup, query, concept)
         return
     seen = set()
-    for entry in _walk(direct, heads, depth, lookup, query, concept):
+    for entry in _walk(direct, depth, lookup, query, concept):
         seen.add(entry["version"])
         yield entry
     yield from (hit for hit in hits[len(direct):] if hit["version"] not in seen)
 
 
-def _walk(hits, heads, depth, lookup, query, concept):
+def _walk(hits, depth, lookup, query, concept):
     if not hits:
         return
     root = hits[0]
@@ -426,11 +408,11 @@ def _walk(hits, heads, depth, lookup, query, concept):
         yield from hits
         if len(hits) < DEFAULT_HITS and _needs_context(query, root):
             seen.update(note["version"] for note in hits)
-            for note, origin, field in _neighbors(root, heads, seen, lookup):
-                if origin != "inferred":
-                    edge = {"from": root["version"], "depth": 1, "origin": origin, "field": field}
-                    yield {**note, "via": edge}
-                return
+            for version in root["related"]:
+                if version not in seen:
+                    yield {**lookup(version), "via": {"from": root["version"], "depth": 1,
+                                                    "origin": "declared", "field": "related"}}
+                    return
         return
     yield root
     queue = deque([(root, 0)])
@@ -438,7 +420,7 @@ def _walk(hits, heads, depth, lookup, query, concept):
         parent, distance = queue.popleft()
         if distance == depth:
             continue
-        for note, origin, field in _neighbors(parent, heads, seen, lookup, concept if not distance else None):
+        for note, origin, field in _neighbors(parent, seen, lookup, concept if not distance else None):
             seen.add(note["version"])
             edge = {"from": parent["version"], "depth": distance + 1, "origin": origin, "field": field}
             yield {**note, "via": edge}
@@ -446,14 +428,13 @@ def _walk(hits, heads, depth, lookup, query, concept):
     yield from (note for note in hits if note["version"] not in seen)
 
 
-def select(candidates, limit, max_tokens, evidence):
+def select(candidates, limit, max_tokens):
     """Keep whole notes and a connected prefix. ASCII JSON bytes upper-bound byte BPE tokens."""
     entries = []
     size = 2
-    for note in candidates:
+    for entry in candidates:
         if len(entries) == limit:
             return entries, True, False
-        entry = {**note, **evidence(note)}
         size += len(json.dumps(entry, ensure_ascii=True)) + (2 if entries else 0)
         if size > max_tokens:
             return entries, True, True

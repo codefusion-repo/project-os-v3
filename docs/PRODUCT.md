@@ -295,40 +295,55 @@ Solo la relectura de la versión como `PUBLISHED` devuelve 0. Otro estado observ
 
 ## Memoria compartida
 
-Browser Chat y Terminal Agent comparten las notas del mismo operador en una instancia de Local Bridge. La terminal usa la instalación gestionada y la identidad local configurada. Puede leer la memoria sin abrir el túnel. Para cambiar de conversación empieza por la vista reciente. Elige un tema estable para cada decisión o línea de trabajo.
+Cada operador conserva una memoria privada por repositorio. Browser Chat y Terminal Agent pueden leer la misma decisión en la misma instalación. Las ramas del repositorio comparten el historial. Los reportes de ejecución se publican en GitHub. Guarda en Luchtar aquello que cambie el trabajo del siguiente agente.
+
+### Conectar una conversación
+
+En la terminal abre el checkout de la tarea. Luchtar compara el nombre indicado con su único origen GitHub local. Desde otra carpeta, con dos orígenes ambiguos o con un nombre distinto se detiene. Puedes leer en terminal sin abrir el túnel.
 
 ```sh
-luchtar memory read equipo/demo
-luchtar memory read equipo/demo --topic entrega
+luchtar memory read equipo/frontend
+luchtar memory read equipo/frontend --query "renovación de sesión"
 ```
 
-En un repositorio de prueba con versión inicial 0, registra un traspaso desde la terminal. La entrada JSON se lee por stdin con un máximo de 8192 bytes.
+En Browser Chat pide `memory_context(repository="equipo/frontend")`. La primera vez aparecerá `MEMORY_BIND_REQUIRED_` seguido de un código. Desde una terminal interactiva de WSL en el checkout correcto, ejecuta `luchtar memory bind CÓDIGO` con el sufijo de 24 caracteres. Comprueba el destino y confirma escribiendo su nombre. Vuelve a pedir la lectura. Cada conversación requiere su propio vínculo. Para retirarlo ejecuta `luchtar memory unbind CÓDIGO` en ese checkout. Una conversación vinculada al frontend no puede elegir la memoria privada del backend.
+
+Si aparece `MEMORY_CHAT_REQUIRED`, el cliente no ha proporcionado la identidad de conversación necesaria. Continúa con las fuentes originales. Ante `MEMORY_REPOSITORY_MISMATCH` revisa el proyecto y el origen. Evita probar otros nombres o cambiar de carpeta automáticamente. La vinculación y los enlaces se administran fuera de los Jobs.
+
+### Compartir un contrato entre dos repositorios
+
+Desde el checkout del frontend, el operador puede vincular el checkout local del backend. Revisa ambos nombres antes de confirmar. La primera vinculación crea un historial común vacío. Una lectura privada sin búsqueda muestra los repositorios vinculados en `linked_repositories`. Los acuerdos entre ambos se escriben una sola vez en ese historial. Las memorias privadas permanecen intactas.
 
 ```sh
-luchtar memory write equipo/demo <<'JSON'
-{"request_key":"entrega-1","expected_version":0,"topic":"entrega","kind":"handoff","summary":"El borrador está listo para revisar.","issue":12,"pull_request":14,"next_step":"Contrastar el diff con los criterios del issue."}
+luchtar memory link ../backend
+luchtar memory read equipo/frontend --shared-with equipo/backend
+```
+
+Ejemplo para una pareja de prueba que acaba de devolver versión 0. Para otra versión utiliza la última leída de ese mismo historial. La entrada por stdin admite hasta 8192 bytes.
+
+```sh
+luchtar memory write equipo/frontend --shared-with equipo/backend <<'JSON'
+{"request_key":"sesion-1","expected_version":0,"topic":"sesion","kind":"decision","summary":"La renovación usa una cookie HttpOnly para que el frontend no almacene credenciales en JavaScript."}
 JSON
 ```
 
-En Browser Chat pide `memory_context(repository="equipo/demo", after=0)`. Comprueba el origen `cli` y contrasta el PR en GitHub. Si cambia la decisión, usa `memory_record` con una clave nueva, la versión observada y `related` para indicar antecedentes. Recupera el cambio en otra terminal con `luchtar memory read equipo/demo --after 1`. Consulta una referencia histórica con `--version 1`.
+Desde el checkout del backend usa `luchtar memory read equipo/backend --shared-with equipo/frontend --after 0`. En una conversación vinculada al backend pide `memory_context(repository="equipo/backend", shared_with="equipo/frontend", after=0)`. Comprueba el origen `cli`. Para guardar o proponer en este mismo historial indica también `shared_with` en `memory_record` o `memory_suggest`. Sin esa opción se trabaja con el historial privado. Usa versiones y referencias `related` del historial elegido.
 
-Para recuperar una decisión sin conocer el tema, empieza con una consulta breve. Por defecto se devuelven hasta tres notas y, si hace falta, una de ellas puede ser un antecedente. Revisa la versión vigente y las fuentes. Usa `--depth 0` para ver solo coincidencias directas o un grado explícito para priorizar los antecedentes.
+Desde el frontend, `luchtar memory unlink equipo/backend` retira el acceso de ambos sin borrar sus notas. Volver a vincular la misma pareja restaura su historial anterior. Enlazar A con B y B con C no enlaza A con C.
+
+### Consultar y proponer
+
+Empieza con los temas vigentes. Usa `--after` al retomar, `--topic` para un tema o `--version` para un antecedente. Al buscar, comprueba `current`, los límites y `needs_verification`. Amplía solo si falta información. Una coincidencia ampliada es una pista que requiere comprobación.
 
 ```sh
-luchtar memory read equipo/demo --query "verificar la entrega"
-luchtar memory read equipo/demo --query "verificar la entrega" --depth 1 --max-tokens 2048
-luchtar memory suggest equipo/demo <<'JSON'
-{"fragments":["Se verificó la variante de prueba.","Siguiente paso: revisar el artefacto de producción."]}
+luchtar memory read equipo/frontend --query "renovación de sesión" --expand
+luchtar memory read equipo/frontend --query "renovación de sesión" --depth 1 --max-tokens 2048
+luchtar memory suggest equipo/frontend <<'JSON'
+{"fragments":["Decisión: la vista conserva el formulario durante la renovación de sesión."]}
 JSON
 ```
 
-En Browser Chat usa `memory_context(repository="equipo/demo", search={"query":"verificar la entrega"})`. Para proponer notas puedes pasar los mismos fragmentos en `excerpts` a `memory_suggest`. Revisa los candidatos y registra solo lo confirmado. La [configuración del modelo local](../local-bridge/README.md#modelo-local-opcional) es opcional.
-
-Si la búsqueda omite una referencia, repite la consulta con `--expand` o añade `"expand": true` al objeto `search` de Browser Chat. Verifica las entradas marcadas con `expanded` en su fuente. Ampliar busca otros temas y `--depth` sigue vínculos de un tema encontrado. El segundo intento tiene su propio coste de contexto.
-
-Para retomar una decisión con su antecedente, consulta el [reordenador local opcional](../local-bridge/README.md#reordenación-por-relevancia). Si `search.needs_verification` lo recomienda, verifica la fuente. Por ejemplo, `luchtar memory read equipo/demo --query "issue 17" --refresh-issues` consulta GitHub incluso cuando no hay una nota para ese issue. En Browser Chat pide `refresh_issues=true`. Comprueba por separado si la referencia sigue presente y si respalda la decisión. El agente puede [clasificar un fragmento seleccionado](../local-bridge/README.md#extracción-selectiva) y revisar cambios propuestos sin registrarlos.
-
-Los filtros de lectura y sus límites se describen en el [contrato de memoria](../local-bridge/README.md#memoria-de-proyecto). Una instalación anterior puede carecer de estos comandos. Usa sus fuentes originales hasta que se actualicen la distribución, el runtime y el catálogo MCP.
+En Browser Chat usa `search.query`, `search.expand` y `search.depth`. Las [sugerencias](../local-bridge/README.md#extracción-selectiva) requieren revisión y escritura explícita. Comprueba fuentes y permisos aparte con `github_context` para issues y con GitHub para PR. Consulta el [contrato de memoria](../local-bridge/README.md#memoria-de-proyecto), el [modelo local opcional](../local-bridge/README.md#modelo-local-opcional) y el [reordenador](../local-bridge/README.md#reordenación-por-relevancia). Para usar la 2.8 actualiza la distribución, el runtime y el catálogo MCP.
 
 ## Selector opcional de Project OS
 

@@ -191,6 +191,7 @@ def dispatch(jobs, job, enabled):
             env = dict(os.environ)
             # Native clients can preserve structured evidence in the existing Job directory.
             env["PROJECT_OS_JOB_EVIDENCE"] = str(path)
+            env["LUCHTAR_MEMORY_CHAT"] = payload.get("memory_chat", "")
             for key in (VISUAL_FD, "INVOCATION_ID", "CONTROL_PLANE_API_KEY", "CONTROL_PLANE_TUNNEL_ID"):
                 env.pop(key, None)
             directory = Path(job["cwd"])

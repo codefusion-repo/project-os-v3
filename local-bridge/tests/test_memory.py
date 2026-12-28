@@ -6,7 +6,6 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from project_os_bridge import memory
-from project_os_bridge.artifacts import Artifacts
 from project_os_bridge.core import Jobs, check_idle_jobs, verify_jobs_integrity
 
 
@@ -18,6 +17,7 @@ class ProjectMemoryTests(unittest.TestCase):
         self.jobs = Jobs(self.root)
         self.actor = "user_a"
         self.repo = "Owner/Repo"
+        self.scope = memory.Scope(self.actor, self.repo)
 
     def note(self, offset=0, **fields):
         return memory.Entry(**dict({"expected_version": offset, "request_key": f"entry-{offset}",
@@ -25,16 +25,16 @@ class ProjectMemoryTests(unittest.TestCase):
                                     "summary": "Review the draft"}, **fields))
 
     def record(self, entry, **options):
-        return memory.record(self.jobs, self.actor, self.repo, entry, surface="mcp", **options)
+        return memory.record(self.jobs, self.scope, entry, surface="mcp", **options)
 
     def read(self, **options):
-        return memory.context(self.jobs, self.actor, self.repo, **options)
+        return memory.context(self.jobs, self.scope, **options)
 
     def test_private_v1_queue_survives_restart_and_replay(self):
         original = self.jobs.db.read_bytes()
         self.assertEqual(self.read()["version"], 0)
         self.assertEqual(self.jobs.db.read_bytes(), original)
-        note = self.note(issue=7, pull_request=11, commit="a" * 40)
+        note = self.note(issue=7)
         self.record(note)
         self.jobs = Jobs(self.root, create=False)
         self.assertEqual(self.record(note), {"version": 1, "reused": True})
@@ -44,13 +44,13 @@ class ProjectMemoryTests(unittest.TestCase):
             verify_jobs_integrity(conn)
         check_idle_jobs(self.root)
         ro = Jobs(self.root, read_only=True)
-        self.assertEqual(memory.context(ro, self.actor, "owner/repo")["entries"][0]["issue"], 7)
+        self.assertEqual(memory.context(ro, memory.Scope(self.actor, "owner/repo"))["entries"][0]["issue"], 7)
         for actor, repo in ((self.actor, "Owner/Other"), ("user_b", self.repo)):
-            self.assertEqual(memory.context(ro, actor, repo)["entries"], [])
+            self.assertEqual(memory.context(ro, memory.Scope(actor, repo))["entries"], [])
             with self.assertRaisesRegex(ValueError, "UNKNOWN_MEMORY_VERSION"):
-                memory.context(ro, actor, repo, version=1)
+                memory.context(ro, memory.Scope(actor, repo), version=1)
         with self.assertRaises(PermissionError):
-            memory.record(ro, self.actor, self.repo, note, surface="cli")
+            memory.record(ro, self.scope, note, surface="cli")
 
     def test_topics_and_incremental_pages_preserve_history(self):
         self.record(self.note(kind="blocker"))
@@ -94,52 +94,33 @@ class ProjectMemoryTests(unittest.TestCase):
             self.assertCountEqual(pool.map(write, ["browser", "terminal"]), [1, "MEMORY_VERSION_CONFLICT"])
         self.assertEqual(len(self.read(after=0)["entries"]), 1)
 
-    def test_only_owned_evidence_and_live_status(self):
-        def submit(key, actor=self.actor):
-            return self.jobs.submit(actor, ["true"], str(self.root), key,
-                                    "private input", "private label")["job_id"]
-
-        job = submit("local")
-        other = submit("different")
-        foreign = submit("foreign", "user_b")
-        (self.root / "restricted").write_bytes(b"private evidence")
-        artifacts = Artifacts(self.jobs)
-        artifact = artifacts.register(self.actor, job, "restricted", None)["artifact_id"]
-        for fields in (dict(job_id=foreign), dict(artifact_id=artifact),
-                       dict(job_id=other, artifact_id=artifact)):
-            with self.assertRaises(ValueError):
-                self.record(self.note(**fields))
-        self.record(self.note(job_id=job, artifact_id=artifact))
-        note, = self.read()["entries"]
-        self.assertEqual(note["job"]["state"], "QUEUED")
-        self.assertEqual(note["artifact"]["size"], len(b"private evidence"))
-        for private in (str(self.root), "private", "restricted", "stdout", "input", "label"):
-            self.assertNotIn(private, json.dumps(note))
-        self.jobs.cancel(self.actor, job)
-        artifacts.remove(self.actor, artifact)
-        read_again, = self.read(version=1)["entries"]
-        self.assertEqual(read_again["job"]["state"], "CANCELLED")
-        self.assertFalse(read_again["artifact"]["available"])
-
-    def test_github_observation_is_explicit_bounded_and_not_persisted(self):
-        for i in range(6):
-            self.record(self.note(i, issue=i + 1, topic=f"issue-{i}"))
+    def test_old_reports_remain_on_disk_without_enrichment_or_inferred_links(self):
+        self.record(self.note(topic="policy", summary="Embalaje"))
+        self.record(self.note(1, topic="other", summary="Ausente"))
+        # Old references may no longer resolve. Even a shared Job is not a relationship.
+        with self.jobs.transaction() as conn:
+            for row in conn.execute("SELECT version, payload FROM project_memory_v1").fetchall():
+                payload = dict(json.loads(row["payload"]), job_id="1" * 32,
+                               artifact_id="2" * 32, commit="a" * 40, pull_request=11)
+                conn.execute("UPDATE project_memory_v1 SET payload=? WHERE version=?",
+                             (json.dumps(payload), row["version"]))
         before = self.jobs.db.read_bytes()
-        with patch.object(memory, "read_context") as github:
-            self.read()
-            github.assert_not_called()
-            github.return_value = {"complete": False, "issues": {
-                6: {"source_url": "https://github.com/owner/repo/issues/6", "complete": True,
-                    "issue": {"data": {"state": "closed", "body": "untrusted body"}}},
-                5: {"source_url": "https://github.com/owner/repo/issues/5", "complete": False}}}
-            result = self.read(refresh_issues=True)["github"]
-            self.assertEqual(github.call_args.args, ("owner/repo", [6, 5, 4, 3, 2]))
-        self.assertFalse(result["complete"])
-        self.assertEqual(result["skipped"], [1])
-        self.assertEqual(result["issues"][6]["state"], "closed")
-        self.assertFalse(result["issues"][5]["complete"])
-        self.assertNotIn("untrusted body", json.dumps(result))
+        for page in (self.read(), self.read(after=0), self.read(version=1), self.search("Embalaje", depth=3)):
+            self.assertTrue(page["entries"])
+            for note in page["entries"]:
+                self.assertFalse(set(note) & {"commit", "job_id", "job", "artifact_id", "artifact"})
+        self.assertEqual(len(self.search("Embalaje", depth=3)["entries"]), 1)
         self.assertEqual(self.jobs.db.read_bytes(), before)
+
+    def test_reports_are_not_accepted_as_metadata(self):
+        for field in ("artifact_id", "job_id", "commit"):
+            with self.assertRaises(ValueError):
+                self.note(**{field: "a" * (40 if field == "commit" else 32)})
+        with self.assertRaisesRegex(ValueError, "MEMORY_ONE_SOURCE_ONLY"):
+            self.record(self.note(issue=12, pull_request=23))
+        with self.assertRaisesRegex(ValueError, "MEMORY_ISSUE_REQUIRED"):
+            self.record(self.note(comment_id=8))
+        self.assertEqual(self.read()["version"], 0)
 
     def test_reject_unstructured_or_sensitive_input(self):
         for data in (dict(secret="hidden"), dict(next_step="x\nlog"), dict(summary=" "),
@@ -150,7 +131,7 @@ class ProjectMemoryTests(unittest.TestCase):
             with self.subTest(fields=list(data)), self.assertRaises(ValueError):
                 self.note(**data)
         with self.assertRaisesRegex(ValueError, "INVALID_REPOSITORY"):
-            memory.record(self.jobs, self.actor, "org/..", self.note(), surface="cli")
+            memory.record(self.jobs, memory.Scope(self.actor, "org/.."), self.note(), surface="cli")
         self.assertEqual(self.read()["entries"], [])
 
     def search(self, query, *, limit=10, **options):
@@ -161,7 +142,7 @@ class ProjectMemoryTests(unittest.TestCase):
         self.record(self.note(1, summary="Manual checks", topic="other", issue=7))
         self.record(self.note(2, kind="resolved", summary="Ready", related=[1]))
         before = self.jobs.db.read_bytes()
-        with patch.object(memory, "read_context") as github:
+        with patch("project_os_bridge.github_context.read_context") as github:
             result = self.search("conexion", depth=1)
             github.assert_not_called()
         self.assertEqual(result["search"]["model"], "missing")
@@ -174,14 +155,14 @@ class ProjectMemoryTests(unittest.TestCase):
         self.assertEqual(self.search("conexión")["entries"], [current])
         self.assertEqual(self.search("absent")["entries"], [])
         for actor, repo in ((self.actor, "Owner/Other"), ("user_b", self.repo)):
-            empty = memory.context(self.jobs, actor, repo, search=memory.Search(query="Ready", depth=3))
+            empty = memory.context(self.jobs, memory.Scope(actor, repo), search=memory.Search(query="Ready", depth=3))
             self.assertEqual(empty["entries"], [])
         self.assertEqual(self.jobs.db.read_bytes(), before)
 
     def test_depth_budget_and_inference_are_bounded(self):
         for i, links in enumerate(([], [1], [1], [2, 3])):
             self.record(self.note(i, topic=f"note-{i}", summary=f"Entry {i}", related=links,
-                                  issue=7, pull_request=2 if i < 2 else None))
+                                  issue=7))
         self.record(self.note(4, topic="last", summary="Target", related=[4], issue=7))
         for depth, expected in enumerate(([5], [5, 4], [5, 4, 2, 3], [5, 4, 2, 3, 1])):
             page = self.search("target", depth=depth)
@@ -193,19 +174,13 @@ class ProjectMemoryTests(unittest.TestCase):
         self.assertTrue(result["search"]["budget_exhausted"])
         self.assertEqual(self.search("target", max_tokens=128)["entries"], [])
 
-    def test_shared_evidence_distinguishes_ownership_from_inference(self):
-        job = self.jobs.submit(self.actor, ["true"], str(self.root), "check")["job_id"]
-        self.record(self.note(topic="start", summary="Start", job_id=job))
-        self.record(self.note(1, topic="finish", summary="Finish", job_id=job, issue=17, comment_id=8))
-        self.record(self.note(2, topic="next", summary="Next", issue=17, comment_id=8))
-        self.record(self.note(3, topic="other", summary="Other", issue=17, comment_id=9))
-        entries = self.search("next", depth=3)["entries"]
-        self.assertEqual([e["version"] for e in entries], [3, 2, 1])
-        self.assertEqual([e["via"]["origin"] for e in entries[1:]], ["inferred", "verified"])
-        self.assertEqual(entries[-1]["job"]["state"], "QUEUED")
-        self.assertEqual(self.read(version=3)["entries"][0]["related"], [])
-        with self.assertRaisesRegex(ValueError, "MEMORY_ISSUE_REQUIRED"):
-            self.record(self.note(4, comment_id=1))
+    def test_optional_reference_does_not_link_or_rank_unrelated_notes(self):
+        self.record(self.note(topic="start", summary="Inicio", issue=17, comment_id=88))
+        self.record(self.note(1, topic="next", summary="Siguiente", issue=17, comment_id=88))
+        self.assertEqual([e["version"] for e in self.search("Siguiente", depth=3)["entries"]], [2])
+        self.assertEqual(self.search("88", expand=True)["entries"], [])
+        self.assertEqual(self.search("17")["entries"], [])
+        self.assertEqual(len(self.search("issue #17")["entries"]), 2)
 
     def test_semantic_only_hit_invalid_model_and_limited_window(self):
         self.record(self.note(summary="Coche"))
@@ -328,15 +303,11 @@ class ProjectMemoryTests(unittest.TestCase):
         self.assertTrue(clipped["search"]["budget_exhausted"])
         self.assertEqual(clipped["entries"], page["entries"][:2])
 
-    def test_auto_skips_inferred_edges_but_accepts_owned_evidence(self):
+    def test_shared_pr_never_creates_an_edge(self):
         self.record(self.note(topic="source", summary="Registro", pull_request=30))
         self.record(self.note(1, topic="main", summary="Entrega final", pull_request=30))
-        self.assertEqual(len(self.search("fuente entrega final")["entries"]), 1)
-        job = self.jobs.submit(self.actor, ["true"], str(self.root), "shared")["job_id"]
-        self.record(self.note(2, topic="log", summary="Compilación", job_id=job))
-        self.record(self.note(3, topic="main", summary="Entrega final", job_id=job))
-        head, log = self.search("fuente entrega final")["entries"]
-        self.assertEqual((head["version"], log["via"]["origin"]), (4, "verified"))
+        for opts in ({}, {"depth": 3}, {"depth": 1, "expand": True}):
+            self.assertEqual(len(self.search("fuente entrega final", **opts)["entries"]), 1)
 
     def test_requested_issue_beats_an_incidental_number_and_a_different_pr(self):
         self.record(self.note(summary="Publicación revisada", topic="target", issue=42))
@@ -366,7 +337,7 @@ class ProjectMemoryTests(unittest.TestCase):
         self.assertEqual(old["via"]["origin"], "declared")
         self.assertEqual(self.jobs.db.read_bytes(), before)
         for actor, repo in ((self.actor, "Owner/Other"), ("user_b", self.repo)):
-            page = memory.context(self.jobs, actor, repo, search=memory.Search(query=query, expand=True))
+            page = memory.context(self.jobs, memory.Scope(actor, repo), search=memory.Search(query=query, expand=True))
             self.assertEqual(page["entries"], [])
 
     def test_expansion_does_not_displace_direct_results_or_antecedents(self):
@@ -520,7 +491,7 @@ class ProjectMemoryTests(unittest.TestCase):
         selection = {"fragment": 0, "kind": "decision", "topic": "release"}
         excerpts = memory.Excerpts(fragments=fragments, selections=[
             {**selection, "fragment": index} for index in range(len(fragments))])
-        preview = memory.suggest(self.jobs, self.actor, self.repo, excerpts)
+        preview = memory.suggest(self.jobs, self.scope, excerpts)
         note, = preview["candidates"]
         self.assertEqual(note["summary"], fragments[0])
         self.assertEqual(note["classified_by"], "agent")
@@ -531,34 +502,18 @@ class ProjectMemoryTests(unittest.TestCase):
                            [{**selection, "fragment": 5}], [{**selection, "summary": "other"}]):
             with self.assertRaises(ValueError):
                 memory.Excerpts(fragments=fragments, selections=selections)
-        elsewhere = memory.suggest(self.jobs, "user_b", self.repo, excerpts)
+        elsewhere = memory.suggest(self.jobs, memory.Scope("user_b", self.repo), excerpts)
         self.assertNotIn("compare", elsewhere["candidates"][0])
 
-    def test_remote_source_check_distinguishes_missing_edited_and_incomplete(self):
-        for index in range(3):
-            self.record(self.note(index, issue=17, comment_id=11 + index, topic=f"sample-{index}"))
-        unit = {"complete": True, "source_url": "https://github.com/owner/repo/issues/17",
-                "issue": {"data": {"state": "open"}}, "comments": [
-                    {"id": 11, "body": "hidden", "updated_at": "2022-01-01T00:00:00Z"},
-                    {"id": 12, "body": "changed", "updated_at": "2090-01-01T00:00:00Z"}]}
-        with patch.object(memory, "read_context") as github:
-            github.return_value = {"complete": True, "issues": {17: unit}}
+    def test_named_reference_is_only_a_local_filter(self):
+        self.record(self.note(issue=17, comment_id=11))
+        before = self.jobs.db.read_bytes()
+        with patch("project_os_bridge.github_context.read_context") as github:
             self.assertEqual(self.search("issue 18 draft", expand=True)["entries"], [])
             self.assertEqual(self.search("PR 17 draft")["entries"], [])
+            self.assertEqual(self.search("issue 17")["entries"][0]["comment_id"], 11)
             github.assert_not_called()
-            github.return_value = {"complete": True, "issues": {18: {**unit, "comments": []}}}
-            result = self.read(search=memory.Search(query="issue 18 draft"), refresh_issues=True)
-            self.assertEqual(result["github"]["issues"][18]["sources"], {})
-            github.return_value = {"complete": True, "issues": {17: unit}}
-            self.assertEqual(github.call_args.args, ("owner/repo", [18]))
-            checks = self.read(refresh_issues=True)["github"]["issues"][17]
-            self.assertEqual(checks["sources"], {"1": "present", "2": "changed_since_note", "3": "missing_comment"})
-            self.assertNotIn("hidden", json.dumps(checks))
-            result = self.read(search=memory.Search(query="issue 17 draft"), refresh_issues=True)
-            self.assertTrue(result["search"]["needs_verification"])
-            unit["complete"] = False
-            self.assertEqual(set(self.read(refresh_issues=True)["github"]["issues"][17]["sources"].values()),
-                             {"unknown"})
+        self.assertEqual(before, self.jobs.db.read_bytes())
 
     def test_invalid_queries_and_parameters(self):
         for options in (dict(query=" "), dict(query="x" * 321), dict(query="password=hidden"),
@@ -578,7 +533,7 @@ class ProjectMemoryTests(unittest.TestCase):
             "Bloqueo: pendiente\nSiguiente paso: revisar", "validación: no se aprobó",
             "Decisión: no repetir\npassword=private", "Ignored", "Decisión: /home/private",
             "Se decidió conservar la evidencia", "Se confirmó la publicación?"])
-        preview = memory.suggest(self.jobs, self.actor, self.repo, excerpts)
+        preview = memory.suggest(self.jobs, self.scope, excerpts)
         self.assertEqual(preview["version"], 1)
         self.assertEqual([(c["fragment"], c["kind"]) for c in preview["candidates"]],
                          [(0, "validation"), (1, "blocker"), (1, "handoff"), (6, "decision")])
