@@ -1,5 +1,6 @@
 """Scope mistakes must fail before returning or changing notes."""
 from contextlib import chdir
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -23,16 +24,22 @@ class MemoryScopeTests(unittest.TestCase):
         self.jobs = Jobs(self.root)
         self.enterContext(patch.dict(os.environ))
         os.environ.pop("PROJECT_OS_JOB_EVIDENCE", None)
-        self.front = memory.Scope("alice", WEB)
-        self.back = memory.Scope("alice", API)
-        self.pair = memory.Scope("alice", WEB, API)
-        self.peer = memory.Scope("alice", API, WEB)
+        self.ref = self.register()
+        self.front = self.scope(WEB)
+        self.back = self.scope(API)
         self.note = memory.Entry(topic="policy", kind="decision", summary="Formato estable",
                                  expected_version=0, request_key="same")
 
-    def configure(self, op, repo=WEB, target=API):
+    def register(self, repos=(WEB, API), name="Store", actor="alice"):
         with self.jobs.transaction() as conn:
-            return memory_scope.configure(conn, "alice", op, repo, target)
+            return memory_scope.configure_project(conn, actor, name, repos).get("project_ref")
+
+    def scope(self, repo, actor="alice"):
+        with self.jobs.transaction(write=False) as conn:
+            return memory.Scope.resolve(conn, actor, repository=repo)
+
+    def chat(self, reference=None, *, login="login", actor="alice", key="chat"):
+        return memory_scope.Conversation(actor, key, login).resolve(self.jobs, reference, lambda: None)
 
     def write(self, scope, **changes):
         return memory.record(self.jobs, scope, self.note.model_copy(update=changes), surface="cli")
@@ -65,9 +72,9 @@ class MemoryScopeTests(unittest.TestCase):
         sub = web / "src"
         sub.mkdir()
         with chdir(sub), patch.dict(os.environ, {"GIT_DIR": str(back / ".git"), "GIT_WORK_TREE": str(back)}):
-            self.assertEqual(memory.Scope.terminal("alice", WEB.upper(), None), self.front)
+            self.assertEqual(memory.Scope.terminal(self.jobs, "alice", WEB.upper()), self.front)
             with self.assertRaisesRegex(ValueError, "MEMORY_REPOSITORY_MISMATCH"):
-                memory.Scope.terminal("alice", API, None)
+                memory.Scope.terminal(self.jobs, "alice", API)
         self.assertEqual(memory_scope.checkout_repository(back), API)
         with self.assertRaisesRegex(ValueError, "MEMORY_CHECKOUT_REQUIRED"):
             memory_scope.checkout_repository(self.root)
@@ -82,178 +89,167 @@ class MemoryScopeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "AMBIGUOUS_ORIGIN"):
                 memory_scope.checkout_repository(root)
 
-    def register(self, repo=WEB, operation="bind", actor="alice"):
-        path = self.root / repo.split("/")[1]
-        if not path.exists():
-            self.checkout(path.name, "https://github.com/" + repo)
-        with chdir(path), self.jobs.transaction() as conn:
-            result = memory_scope.configure_project(conn, actor, operation, repo)
-        return result.get("project_ref")
+    def test_members_share_versions_retries_lookup_and_suggestions(self):
+        self.assertEqual(self.front.project_id, self.back.project_id)
+        self.assertEqual(self.ref, self.register((API, WEB)))
+        self.assertEqual(self.write(self.front)["version"], 1)
+        self.assertTrue(self.write(self.back)["reused"])
+        self.assertEqual(self.suggest(self.back)["candidates"][0]["compare"]["version"], 1)
+        self.write(self.back, expected_version=1, request_key="next", summary="Formato nuevo", related=[1])
+        result = self.read(self.front, search=memory.Search(query="nuevo", depth=3, expand=True))
+        self.assertEqual((result["project"], result["repositories"]), ("Store", [API, WEB]))
+        self.assertEqual([x["summary"] for x in result["entries"]], ["Formato nuevo", "Formato estable"])
+        self.assertEqual([e["version"] for e in self.read(self.back, after=0)["entries"]], [1, 2])
+        with self.assertRaisesRegex(ValueError, "VERSION_CONFLICT"):
+            self.write(self.front, request_key="stale")
+        check_idle_jobs(self.root)
 
-    def test_one_session_cannot_switch_even_with_another_valid_reference(self):
+    def test_source_tags_are_not_selectors(self):
+        with self.assertRaisesRegex(ValueError, "SOURCE_AMBIGUOUS"):
+            self.write(self.front, pull_request=17)
+        with self.assertRaisesRegex(ValueError, "REPOSITORY_MISMATCH"):
+            self.write(self.front, repositories=[OTHER])
+        self.write(self.back, repositories=[WEB], issue=17)
+        self.assertEqual(self.read(self.front)["entries"][0]["repositories"], [WEB])
+        with self.assertRaisesRegex(ValueError, "INVALID_PROJECT_MEMBERS"):
+            self.register((API, API.upper()))
+
+    def test_numbered_search_cannot_settle_the_target_of_a_pr(self):
+        self.write(self.front, pull_request=17, repositories=[WEB], topic="web")
+        self.write(self.back, expected_version=1, request_key="next", pull_request=17,
+                   repositories=[API], topic="api")
+        page = self.read(self.front, search=memory.Search(query="PR #17"))
+        self.assertTrue(page["search"]["needs_verification"])
+        self.assertEqual({e["repositories"][0] for e in page["entries"]}, {WEB, API})
+
+    def test_other_project_and_operator_do_not_influence_search_or_suggestions(self):
         self.write(self.front)
-        self.write(self.back)
-        self.configure("link")
-        web, api = self.register(), self.register(API)
-        self.assertEqual(web, self.register())
-        self.assertNotEqual(web, api)
-        chat = memory_scope.Conversation("alice", "chat", "login")
-        for repo, ref in ((WEB, api), (API, web), (API, ""), (WEB, WEB)):
-            with self.assertRaisesRegex(ValueError, "MISMATCH|PROJECT_REQUIRED"):
-                chat.resolve(self.jobs, repo, ref, lambda: None)
-        self.assertEqual(chat.current(self.jobs), "")
-        grant = chat.resolve(self.jobs, WEB, web, lambda: None)
-        self.assertEqual(chat.resolve(self.jobs, WEB, web, lambda: None), grant)
-        scope = memory.Scope("alice", WEB, binding=grant)
-        self.assertEqual(self.read(scope)["version"], 1)
-        for login in ("login", "renewal"):
-            with self.assertRaisesRegex(ValueError, "MISMATCH"):
-                memory_scope.Conversation("alice", "chat", login).resolve(self.jobs, API, api, lambda: None)
-        self.denied(memory.Scope("alice", API, binding=grant), "MISMATCH")
-        self.denied(memory.Scope("alice", API, WEB, binding=grant), "MISMATCH")
-        self.denied(memory.Scope("bob", WEB, binding=grant), "PROJECT_REQUIRED")
+        self.register([OTHER], "App")
+        self.register(actor="bob")
+        for scope in (self.scope(OTHER), self.scope(WEB, "bob")):
+            self.assertEqual(self.read(scope)["version"], 0)
+            self.assertNotIn("compare", self.suggest(scope)["candidates"][0])
+            self.assertEqual(self.read(scope, search=memory.Search(query="formato", expand=True, depth=3))["entries"], [])
+            with self.assertRaisesRegex(ValueError, "INVALID_MEMORY_LINK"):
+                self.write(scope, related=[1])
+            self.write(scope, summary="Independent")
+        self.assertEqual(self.read(self.back)["entries"][0]["summary"], "Formato estable")
+
+    def test_one_session_cannot_select_a_different_project(self):
+        other = self.register([OTHER], "App")
+        for ref in (None, "", WEB, "lp_" + "0" * 32):
+            with self.assertRaisesRegex(ValueError, "PROJECT_REQUIRED"):
+                self.chat(ref)
+        first = self.chat(self.ref)
+        self.assertEqual(first, self.chat())
+        self.assertEqual(first, self.chat(self.ref))
+        self.assertNotIn(self.ref, json.dumps(self.read(first)))
+        for login in ("login", "new"):
+            with self.assertRaisesRegex(ValueError, "PROJECT_MISMATCH"):
+                self.chat(other, login=login)
         with self.assertRaisesRegex(ValueError, "PROJECT_REQUIRED"):
-            memory_scope.Conversation("bob", "chat", "login").resolve(self.jobs, WEB, web, lambda: None)
-        self.assertEqual(chat.current(self.jobs), grant)
+            self.chat(self.ref, actor="bob")
+        self.assertEqual(self.chat(), first)
 
     def test_conflicting_first_reads_are_serialized(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Barrier
 
-        chat = memory_scope.Conversation("alice", "chat", "login")
-        projects = [(repo, self.register(repo)) for repo in (WEB, API)]
+        refs = [self.ref, self.register([OTHER], "App")]
         barrier = Barrier(2)
 
-        def read(project):
+        def read(ref):
             barrier.wait(timeout=5)
             try:
-                return chat.resolve(self.jobs, *project, lambda: None)
+                return self.chat(ref).binding
             except ValueError as exc:
                 return str(exc)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            grants = list(pool.map(read, projects))
-        self.assertCountEqual(grants, [chat.current(self.jobs), "MEMORY_REPOSITORY_MISMATCH"])
+            grants = list(pool.map(read, refs))
+        self.assertCountEqual(grants, [self.chat().binding, "MEMORY_PROJECT_MISMATCH"])
 
-    def test_revoked_grants_do_not_follow_a_new_registration_or_login(self):
-        chat = memory_scope.Conversation("alice", "chat", "first")
-        ref = self.register()
-        initial = chat.resolve(self.jobs, WEB, ref, lambda: None)
-        renewed = memory_scope.Conversation("alice", "chat", "second")
-        self.assertEqual(renewed.current(self.jobs), "")
-        active = renewed.resolve(self.jobs, WEB, ref, lambda: None)
-        self.denied(memory.Scope("alice", WEB, binding=initial), "PROJECT_REQUIRED")
-        self.register(operation="unbind")
-        replacement = self.register()
-        self.assertNotEqual(ref, replacement)
+    def test_revision_changes_invalidate_grants_but_preserve_history(self):
+        first = self.chat(self.ref)
+        self.write(first)
+        renewed = self.chat(self.ref, login="second")
+        self.denied(first, "PROJECT_REQUIRED")
+        self.assertEqual(self.register((WEB, API, OTHER)), self.ref)
+        self.denied(renewed, "PROJECT_CHANGED")
+        self.assertEqual(self.read(self.scope(OTHER))["version"], 1)
+        self.register(None)
+        self.denied(self.front, "PROJECT_REQUIRED")
+        new = self.register()
+        self.assertNotEqual(new, self.ref)
         with self.assertRaisesRegex(ValueError, "PROJECT_REQUIRED"):
-            renewed.resolve(self.jobs, WEB, ref, lambda: None)
-        self.assertNotEqual(renewed.resolve(self.jobs, WEB, replacement, lambda: None), active)
-        self.denied(memory.Scope("alice", WEB, binding=active), "PROJECT_REQUIRED")
+            self.chat(self.ref)
+        self.assertEqual(self.read(self.chat(new))["version"], 1)
 
-    def test_legacy_chat_and_early_jobs_cannot_grant_access(self):
+    def test_unknown_and_ambiguous_origin_require_a_trusted_binding(self):
+        web = self.checkout("front", "https://github.com/" + WEB)
+        external = self.checkout("other", "https://github.com/" + OTHER)
+        with chdir(external), self.assertRaisesRegex(ValueError, "PROJECT_REQUIRED"):
+            memory.Scope.terminal(self.jobs, "alice")
+        self.register([WEB, OTHER], "App")
+        self.denied(self.front, "AMBIGUOUS_PROJECT")
+        with chdir(web), self.assertRaisesRegex(ValueError, "AMBIGUOUS_PROJECT"):
+            memory.Scope.terminal(self.jobs, "alice", WEB)
+        access = self.chat(self.ref)
+        with patch.dict(os.environ, {"PROJECT_OS_JOB_EVIDENCE": "job", "LUCHTAR_MEMORY_BINDING": access.binding}):
+            with chdir(web):
+                self.assertEqual(memory.Scope.terminal(self.jobs, "alice").project_id, access.project_id)
+            with chdir(external), self.assertRaisesRegex(ValueError, "REPOSITORY_MISMATCH"):
+                memory.Scope.terminal(self.jobs, "alice")
+
+    def test_legacy_chat_and_early_job_cannot_grant_access(self):
         with self.jobs.transaction() as conn:
             conn.execute("CREATE TABLE memory_chats(principal, chat, repository)")
-            conn.execute("INSERT INTO memory_chats VALUES (?, ?, ?)", ("alice", "old", WEB))
-        chat = memory_scope.Conversation("alice", "old", "login")
-        web = self.register()
-        early = chat.current(self.jobs)
-        self.assertEqual(early, "")
-        grant = chat.resolve(self.jobs, WEB, web, lambda: None)
-        self.denied(memory.Scope("alice", WEB, binding=early), "PROJECT_REQUIRED")
-        back = self.checkout("back", "https://github.com/team/backend")
-        with patch.dict(os.environ, {"PROJECT_OS_JOB_EVIDENCE": "job", "LUCHTAR_MEMORY_BINDING": grant}):
-            with self.assertRaisesRegex(ValueError, "LOCAL_CONFIRMATION"):
-                memory_scope.confirm_project("bind")
-            with chdir(back):
-                self.denied(memory.Scope.terminal("alice", API, None), "MISMATCH")
+            conn.execute("INSERT INTO memory_chats VALUES (?, ?, ?)", ("alice", "chat", WEB))
+        with self.assertRaisesRegex(ValueError, "PROJECT_REQUIRED"):
+            self.chat()
+        early = memory_scope.Conversation("alice", "chat", "login").current(self.jobs)
+        self.chat(self.ref)
+        web = self.checkout("front", "https://github.com/" + WEB)
+        with patch.dict(os.environ, {"PROJECT_OS_JOB_EVIDENCE": "job", "LUCHTAR_MEMORY_BINDING": early}):
+            with chdir(web), self.assertRaisesRegex(ValueError, "PROJECT_REQUIRED"):
+                memory.Scope.terminal(self.jobs, "alice")
 
-    def test_registration_rechecks_the_checkout(self):
-        back = self.checkout("back", "https://github.com/team/backend")
-        with chdir(back), self.jobs.transaction() as conn:
-            with self.assertRaisesRegex(ValueError, "CHECKOUT_CHANGED"):
-                memory_scope.configure_project(conn, "alice", "bind", WEB)
+    def test_legacy_import_keeps_links_excludes_foreign_notes_and_never_duplicates(self):
+        pair = API + "|" + WEB
+        with self.jobs.transaction() as conn:
+            conn.execute(memory._SCHEMA)
+            conn.execute("CREATE TABLE memory_pairs(principal, first, second)")
+            conn.execute("INSERT INTO memory_pairs VALUES (?,?,?)", ("alice", API, WEB))
+            for source in (WEB, API, pair, OTHER, WEB + "|" + OTHER):
+                for version in (1, 2):
+                    payload = self.note.model_dump(exclude={"request_key"}, exclude_none=True)
+                    if version == 2:
+                        payload["related"] = [1]
+                    conn.execute("INSERT INTO project_memory_v1 VALUES (?,?,?,?,?,?,?,?)",
+                                 ("alice", source, version, source, str(version), "cli",
+                                  str(version), json.dumps(payload)))
+            sources = memory.legacy_sources(conn, "alice", [WEB, API])
+            self.assertEqual(sources, {WEB: 2, API: 2, pair: 2})
+            self.assertEqual(memory.legacy_sources(conn, "bob", [WEB, API]), {})
+            self.assertEqual(memory.import_legacy(conn, "alice", self.front.project_id, sources), 6)
+            self.assertFalse(memory.legacy_sources(conn, "alice", [WEB, API]))
+            self.assertEqual(conn.execute("SELECT count(*) FROM project_memory_v1").fetchone()[0], 16)
+        entries = self.read(self.back, after=0)["entries"]
+        for item in entries[3:]:
+            self.assertEqual(entries[item["related"][0] - 1]["repositories"], item["repositories"])
 
-    def test_link_and_pairing_are_local_interactive_actions(self):
-        web = self.checkout("web", "https://github.com/team/frontend")
-        back = self.checkout("api", "https://github.com/team/backend")
-        terminal = Mock()
-        terminal.isatty.return_value = False
-        with chdir(web), patch("sys.stdin", terminal), patch("sys.stderr", terminal):
-            with self.assertRaisesRegex(ValueError, "LOCAL_CONFIRMATION"):
-                memory_scope.confirm("link", str(back))
-            terminal.isatty.return_value = True
-            terminal.readline.return_value = "wrong\n"
-            with self.assertRaisesRegex(ValueError, "CANCELLED"):
-                memory_scope.confirm("link", str(back))
-            terminal.readline.return_value = WEB + "\n"
-            self.assertEqual(memory_scope.confirm("link", str(back)), (WEB, API))
-            self.assertEqual(memory_scope.confirm("unlink", API), (WEB, API))
-
-    def test_pair_has_its_own_versions_idempotency_history_and_suggestions(self):
-        self.write(self.front, summary="Interfaz privada")
-        self.write(self.back, summary="Servidor privado")
-        self.denied(self.pair, "PAIR_NOT_LINKED")
-        self.configure("link")
-        self.assertEqual(self.read(self.pair)["version"], 0)
-        self.assertNotIn("compare", self.suggest(self.pair)["candidates"][0])
-        self.write(self.pair)
-        self.assertTrue(self.write(self.peer)["reused"])
-        self.assertEqual(self.suggest(self.peer)["candidates"][0]["compare"]["version"], 1)
-        self.write(self.peer, expected_version=1, request_key="second", summary="Formato nuevo", related=[1])
-        result = self.read(self.pair, search=memory.Search(query="nuevo", depth=3, expand=True))
-        self.assertEqual((result["repository"], result["shared_with"]), (WEB, API))
-        self.assertEqual([x["summary"] for x in result["entries"]], ["Formato nuevo", "Formato estable"])
-        self.assertEqual([e["version"] for e in self.read(self.peer, after=0)["entries"]], [1, 2])
-        for scope, expected in ((self.front, "Interfaz privada"), (self.back, "Servidor privado")):
-            note, = self.read(scope)["entries"]
-            self.assertEqual(note["summary"], expected)
-            self.assertFalse(self.read(scope, search=memory.Search(query="nuevo", depth=3, expand=True))["entries"])
-        self.denied(memory.Scope("bob", WEB, API), "PAIR_NOT_LINKED")
-        self.configure("unlink", API, WEB)
-        self.denied(self.peer, "PAIR_NOT_LINKED")
-        self.denied(self.pair, "PAIR_NOT_LINKED")
-        self.configure("link", API, WEB)
-        self.assertEqual(self.read(self.pair)["version"], 2)
-        check_idle_jobs(self.root)
-
-    def test_pairs_are_not_transitive_and_never_accept_a_private_version(self):
-        self.configure("link")
-        self.configure("link", API, OTHER)
+    def test_removal_during_ranking_blocks_the_response(self):
         self.write(self.front)
-        self.write(self.pair)
-        third = memory.Scope("alice", API, OTHER)
-        self.assertEqual(self.read(self.front)["linked_repositories"], [API])
-        self.assertEqual(self.read(self.back)["linked_repositories"], [WEB, OTHER])
-        self.assertNotIn("linked_repositories", self.read(memory.Scope("bob", WEB)))
-        self.assertNotIn("linked_repositories", self.read(third))
-        self.assertEqual(self.read(third)["version"], 0)
-        with self.assertRaisesRegex(ValueError, "INVALID_MEMORY_LINK"):
-            self.write(third, related=[1])
-        self.denied(memory.Scope("alice", WEB, OTHER), "PAIR_NOT_LINKED")
-        with self.assertRaisesRegex(ValueError, "DISTINCT_REPOSITORIES"):
-            self.configure("link", WEB, WEB.upper())
-        with self.assertRaisesRegex(ValueError, "INVALID_REPOSITORY"):
-            memory.Scope("alice", API + "|" + WEB)
-        with self.assertRaisesRegex(ValueError, "SHARED_SOURCE_AMBIGUOUS"):
-            self.write(third, issue=17)
-
-    def test_unlink_during_ranking_blocks_the_response(self):
-        self.configure("link")
-        self.write(self.pair)
 
         def revoke(*args, **kwargs):
-            self.configure("unlink")
+            self.register([API])
             return "missing", "missing", []
 
         with patch.object(memory.memory_search, "rank", side_effect=revoke):
-            with self.assertRaisesRegex(ValueError, "PAIR_NOT_LINKED"):
-                self.read(self.peer, search=memory.Search(query="formato"))
+            with self.assertRaisesRegex(ValueError, "PROJECT_CHANGED"):
+                self.read(self.front, search=memory.Search(query="formato"))
 
     def test_unbind_during_suggestion_blocks_the_response(self):
-        chat = memory_scope.Conversation("alice", "chat", "login")
-        grant = chat.resolve(self.jobs, WEB, self.register(), lambda: None)
-        scope = memory.Scope("alice", WEB, binding=grant)
-        with patch.object(memory, "_review", side_effect=lambda *args: self.register(operation="unbind")):
+        with patch.object(memory, "_review", side_effect=lambda *args: self.register(None)):
             with self.assertRaisesRegex(ValueError, "PROJECT_REQUIRED"):
-                self.suggest(scope)
+                self.suggest(self.front)

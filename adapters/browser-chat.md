@@ -6,6 +6,10 @@ Usa `methodology_context()`. Comprueba `complete`, la procedencia y que el únic
 
 Si no puedes verificar la procedencia y la revisión, detén las mutaciones e informa el motivo.
 
-Referencia fija de memoria de este proyecto (opcional, solo en las instrucciones privadas de ChatGPT)
+## Memoria de este proyecto
 
-`project_ref` = `<sin configurar>`
+En las instrucciones privadas de ChatGPT sustituye el JSON vacío por la referencia generada por Luchtar. Usa exclusivamente este bloque para la primera lectura de la conversación. Si falta la referencia, sigue sin memoria según `PROJECT_OS.md`. El repositorio de la metodología puede ser distinto del proyecto de trabajo.
+
+```json
+{"project_ref": ""}
+```

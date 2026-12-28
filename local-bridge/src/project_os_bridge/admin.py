@@ -318,8 +318,66 @@ def monitor_snapshot(state, actor, maintenance, *, page=0, focus=None, kind=None
             "states": {"terminal": STATES, "maintenance": sorted(MAINTENANCE_STATES)}}
 
 
-def project_memory(args, verifier, maintenance):
+def _memory_project(args, verifier, change):
+    """Collect local confirmation outside database and maintenance locks."""
     from . import memory, memory_scope
+
+    if "PROJECT_OS_JOB_EVIDENCE" in os.environ:
+        raise ValueError("MEMORY_LOCAL_CONFIRMATION_REQUIRED")
+    actor = verifier.subject
+    jobs = Jobs(verifier.state_dir, read_only=True)
+    with jobs.transaction(write=False) as conn:
+        if args.operation == "projects":
+            return {"projects": memory_scope.project_list(conn, actor)}
+        if not sys.stdin.isatty() or not sys.stderr.isatty():
+            raise ValueError("MEMORY_LOCAL_CONFIRMATION_REQUIRED")
+        saved = memory_scope.project(conn, actor, args.name)
+        previous = memory_scope.members(conn, actor, saved["project_id"]) if saved else ()
+    removing = args.operation == "unbind"
+    if removing and not saved:
+        raise ValueError("MEMORY_PROJECT_REQUIRED")
+    paths = [] if removing else args.paths or ([] if saved else [Path.cwd()])
+
+    def resolve_paths():
+        return tuple(sorted(memory_scope.checkout_repository(path) for path in paths)) or previous
+
+    selected = resolve_paths()
+    with jobs.transaction(write=False) as conn:
+        sources = memory.legacy_sources(conn, actor, selected) if not saved else {}
+    print(f"Proyecto · {args.name}", file=sys.stderr)
+    if previous and selected != previous:
+        print("Miembros anteriores · " + ", ".join(previous), file=sys.stderr)
+    print("Repositorios · " + ", ".join(selected), file=sys.stderr)
+    if removing:
+        print("Se revocará el acceso de los agentes y Jobs. Se conserva el historial.", file=sys.stderr)
+    else:
+        print("Todos los miembros accederán al historial completo del proyecto.", file=sys.stderr)
+    if sources:
+        print("Se incorporarán los historiales de 2.8 conservando los originales.", file=sys.stderr)
+        for source, count in sources.items():
+            print(f"  {source} · {count} versiones", file=sys.stderr)
+    print(f"Escribe {args.name} para confirmar o pulsa Intro para cancelar.", file=sys.stderr, flush=True)
+    if sys.stdin.readline().strip() != args.name:
+        raise ValueError("MEMORY_CANCELLED")
+
+    def apply(jobs):
+        if resolve_paths() != selected:
+            raise ValueError("MEMORY_CHECKOUT_CHANGED")
+        with jobs.transaction() as conn:
+            current = memory_scope.project(conn, actor, args.name)
+            if current != saved or (not saved and sources != memory.legacy_sources(conn, actor, selected)):
+                raise ValueError("MEMORY_PROJECT_CHANGED")
+            result = memory_scope.configure_project(conn, actor, args.name, None if removing else selected)
+            if sources:
+                identity = memory_scope.project(conn, actor, args.name)["project_id"]
+                memory.import_legacy(conn, actor, identity, sources)
+            return result
+
+    return change(apply)
+
+
+def project_memory(args, verifier, maintenance):
+    from . import memory
 
     def change(operation):
         with maintenance.locked():
@@ -328,27 +386,12 @@ def project_memory(args, verifier, maintenance):
                 raise ValueError("MAINTENANCE_BUSY_OR_UNCONFIRMED")
             return operation(Jobs(verifier.state_dir, create=False))
 
-    if args.operation in ("bind", "unbind"):
-        repository = memory_scope.confirm_project(args.operation)
+    if args.operation in ("projects", "bind", "unbind"):
+        return _memory_project(args, verifier, change)
 
-        def change_project(jobs):
-            with jobs.transaction() as conn:
-                return memory_scope.configure_project(conn, verifier.subject, args.operation, repository)
-
-        return change(change_project)
-
-    if args.operation in ("link", "unlink"):
-        repository, target = memory_scope.confirm(args.operation, args.target)
-
-        def configure(jobs):
-            with jobs.transaction() as conn:
-                return memory_scope.configure(conn, verifier.subject, args.operation, repository, target)
-
-        return change(configure)
-
-    access = memory.Scope.terminal(verifier.subject, args.repository, args.shared_with)
+    jobs = Jobs(verifier.state_dir, read_only=True)
+    access = memory.Scope.terminal(jobs, verifier.subject, args.repository)
     if args.operation == "read":
-        jobs = Jobs(verifier.state_dir, read_only=True)
         options = {key: getattr(args, key) for key in ("query", "depth", "max_tokens", "expand")
                    if getattr(args, key) is not None}
         search = memory.Search(**options) if options else None
@@ -360,7 +403,7 @@ def project_memory(args, verifier, maintenance):
         raise ValueError("MEMORY_INPUT_LIMIT")
     if args.operation == "suggest":
         excerpts = memory.Excerpts.model_validate_json(data)
-        return memory.suggest(Jobs(verifier.state_dir, read_only=True), access, excerpts)
+        return memory.suggest(jobs, access, excerpts)
     entry = memory.Entry.model_validate_json(data)
     return change(lambda jobs: memory.record(jobs, access, entry, surface="cli"))
 
@@ -424,12 +467,12 @@ def main():
     suggest = memory.add_parser("suggest", help="Preview selected fragments from JSON stdin")
     write = memory.add_parser("write", help="Read one decision or handoff from JSON stdin")
     for operation in (read, suggest, write):
-        operation.add_argument("repository", help="Must match this checkout's GitHub origin")
-        operation.add_argument("--shared-with", metavar="OWNER/REPO", help="Use the linked pair's separate history")
-    for name in ("bind", "unbind"):
-        memory.add_parser(name, help="Get or revoke this checkout’s Browser Chat project reference")
-    memory.add_parser("link", help="Enable a separate joint history").add_argument("target", metavar="PEER_PATH")
-    memory.add_parser("unlink", help="Disable a joint history").add_argument("target", metavar="OWNER/REPO")
+        operation.add_argument("repository", nargs="?", help="Optional assertion against the checkout origin")
+    memory.add_parser("projects", help="List local projects without their private references")
+    bind = memory.add_parser("bind", help="Set verified checkouts or recover a project's Browser Chat reference")
+    bind.add_argument("name")
+    bind.add_argument("paths", nargs="*", type=Path, metavar="CHECKOUT")
+    memory.add_parser("unbind", help="Disable project access without deleting notes").add_argument("name")
     page = read.add_mutually_exclusive_group()
     page.add_argument("--after", type=int)
     page.add_argument("--version", type=int)

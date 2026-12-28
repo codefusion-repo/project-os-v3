@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator, m
 from . import memory_rerank, memory_search
 from .core import KEY, now
 from .github_context import SENSITIVE
-from .memory_scope import Scope
+from .memory_scope import Scope, history_key, repository_name
 
 # Optional, additive table. Old runtimes can still open the unchanged queue.
 _SCHEMA = """
@@ -48,10 +48,21 @@ class Entry(BaseModel):
     kind: Kind
     summary: Annotated[StrictStr, Field(min_length=1, max_length=480)]
     next_step: Annotated[StrictStr, Field(min_length=1, max_length=240)] | None = None
+    repositories: list[StrictStr] | None = None
     issue: Number | None = None
     comment_id: Version | None = None
     pull_request: Number | None = None
     related: Annotated[list[Version], Field(max_length=5)] = Field(default_factory=list)
+
+    @field_validator("repositories")
+    @classmethod
+    def affected_repositories(cls, values):
+        if values is None:
+            return None
+        result = sorted({repository_name(value) for value in values})
+        if not result or len(result) != len(values):
+            raise ValueError("INVALID_PROJECT_MEMBERS")
+        return result
 
     @field_validator("summary", "next_step", "topic", "request_key")
     @classmethod
@@ -79,8 +90,14 @@ def record(jobs, access: Scope, entry, *, surface, authorize=lambda: None):
         raise ValueError("MEMORY_ISSUE_REQUIRED")
     if entry.issue and entry.pull_request:
         raise ValueError("MEMORY_ONE_SOURCE_ONLY")
-    if access.shared_with and (entry.issue or entry.pull_request):
-        raise ValueError("MEMORY_SHARED_SOURCE_AMBIGUOUS")
+    # These tags qualify a decision or PR number. They never select a history.
+    if entry.repositories and not set(entry.repositories).issubset(access.repositories):
+        raise ValueError("MEMORY_REPOSITORY_MISMATCH")
+    if entry.issue or entry.pull_request:
+        affected = entry.repositories or list(access.repositories)
+        if len(affected) != 1:
+            raise ValueError("MEMORY_SOURCE_AMBIGUOUS")
+        entry = entry.model_copy(update={"repositories": affected})
     payload = entry.model_dump(exclude={"request_key"}, exclude_none=True)
     encoded = json.dumps(payload, sort_keys=True)
     with jobs.transaction() as conn:
@@ -99,7 +116,7 @@ def record(jobs, access: Scope, entry, *, surface, authorize=lambda: None):
         current = _version(conn, scope)
         if current != entry.expected_version:
             raise ValueError("MEMORY_VERSION_CONFLICT")
-        # Each private or joint history has its own sequence.
+        # All members share the same version sequence.
         if len(set(entry.related)) != len(entry.related) or any(v > current for v in entry.related):
             raise ValueError("INVALID_MEMORY_LINK")
         conn.execute("""INSERT INTO project_memory_v1
@@ -108,6 +125,55 @@ def record(jobs, access: Scope, entry, *, surface, authorize=lambda: None):
                      (*scope, current + 1, entry.topic, entry.request_key, surface, now(), encoded))
         authorize()
     return {"version": current + 1, "reused": False}
+
+
+def legacy_sources(conn, actor, repositories):
+    """Only registered members and their still-linked pairs can contribute 2.8 notes."""
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "project_memory_v1" not in tables:
+        return {}
+    eligible = set(repositories)
+    if "memory_pairs" in tables:
+        for first, second in conn.execute("SELECT first, second FROM memory_pairs WHERE principal=?", (actor,)):
+            if first in eligible and second in eligible:
+                eligible.add(first + "|" + second)
+    if "memory_imports" in tables:
+        eligible.difference_update(r[0] for r in conn.execute(
+            "SELECT source FROM memory_imports WHERE principal=?", (actor,)))
+    return {source: last for source in sorted(eligible) if (last := _version(conn, (actor, source)))}
+
+
+def import_legacy(conn, actor, project_id, sources):
+    """Copy confirmed histories once. Keep originals intact for a rollback."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS memory_imports (
+        principal TEXT NOT NULL, source TEXT NOT NULL, project_id TEXT NOT NULL,
+        PRIMARY KEY(principal, source)) WITHOUT ROWID""")
+    target = history_key(actor, project_id)
+    if _version(conn, target):
+        raise ValueError("MEMORY_IMPORT_REQUIRES_EMPTY_PROJECT")
+    conn.executemany("INSERT INTO memory_imports VALUES (?,?,?)",
+                     ((actor, source, project_id) for source in sources))
+    # Resolve ties deterministically without letting a later topic hide a newer decision.
+    rows = conn.execute("""SELECT repository, version, topic, surface, recorded_at, payload
+                           FROM project_memory_v1 WHERE principal=? AND repository IN
+                           (SELECT source FROM memory_imports WHERE principal=? AND project_id=?)
+                           ORDER BY recorded_at, repository, version""", (actor, actor, project_id))
+    versions = {}
+    for index, row in enumerate(rows, 1):
+        source = row["repository"]
+        note = json.loads(row["payload"])
+        try:
+            note["related"] = [versions[source, v] for v in note.get("related", [])]
+        except KeyError:
+            raise ValueError("INVALID_MEMORY_LINK") from None
+        note.update(expected_version=index - 1, repositories=source.split("|"))
+        versions[source, row["version"]] = index
+        conn.execute("""INSERT INTO project_memory_v1
+                        (principal,repository,version,topic,request_key,surface,recorded_at,payload)
+                        VALUES (?,?,?,?,?,?,?,?)""",
+                     (*target, index, row["topic"], f"legacy|{index}", row["surface"], row["recorded_at"],
+                      json.dumps(note, sort_keys=True)))
+    return len(versions)
 
 
 def _page(conn, scope, after, version, topic, limit, *, recent=False):
@@ -177,7 +243,8 @@ def _search(jobs, access, search, limit, authorize):
     # Model I/O and ranking must not block the Jobs database.
     model, reranker, hits = memory_search.rank(jobs.root, search.query, notes, expand=search.expand)
     concept = None
-    if search.depth and hits and not memory_search.references(search.query):
+    numbered = bool(memory_search.references(search.query))
+    if search.depth and hits and not numbered:
         root = hits[0]
         peers = [n for n in heads if n["topic"] != root["topic"] and n["version"] not in root["related"]]
         concept = memory_search.conceptual_peer(jobs.root / "memory-model", root["summary"], peers)
@@ -197,10 +264,12 @@ def _search(jobs, access, search, limit, authorize):
         candidates = memory_search.walk(hits, search.depth, lookup, query=search.query,
                                         reranked=reranker == memory_rerank.MODEL, concept=concept)
         entries, more, clipped = memory_search.select(candidates, limit, search.max_tokens)
+    # A number may exist in several repositories of the same project.
+    check_source = numbered and len(access.repositories) > 1
     return {"version": current, "entries": entries, "has_more": more or partial,
             "search": {"model": model, "reranker": reranker, "versions_scanned": len(notes), "partial": partial,
                        "budget_exhausted": clipped,
-                       "needs_verification": partial or clipped or not entries or any(
+                       "needs_verification": check_source or partial or clipped or not entries or any(
                            entry.get("expanded") or entry.get("uncertain") or entry.get("review")
                            or entry.get("matched_version") or entry.get("via", {}).get("origin") == "inferred"
                            for entry in entries)}}
@@ -214,10 +283,7 @@ def _read(jobs, access, after, version, topic, limit, authorize):
         if (after is not None and after > current) or (version is not None and not rows):
             raise ValueError("UNKNOWN_MEMORY_VERSION")
         entries = [_note(row) for row in rows[:limit]]
-        peers = access.peers(conn)
     result = {"version": current, "entries": entries, "has_more": len(rows) > limit}
-    if peers:
-        result["linked_repositories"] = peers
     if after is not None:
         result["next_after"] = entries[-1]["version"] if entries else after
     return result

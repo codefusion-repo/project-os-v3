@@ -295,65 +295,59 @@ Solo la relectura de la versión como `PUBLISHED` devuelve 0. Otro estado observ
 
 ## Memoria compartida
 
-Cada operador conserva una memoria privada por repositorio. Browser Chat y Terminal Agent pueden leer la misma decisión en la misma instalación. Las ramas del repositorio comparten el historial. Los reportes de ejecución se publican en GitHub. Guarda en Luchtar aquello que cambie el trabajo del siguiente agente.
-
-### Configurar el repositorio de Browser Chat
-
-En la terminal abre el checkout de la tarea. Luchtar compara el nombre indicado con su único origen GitHub local. Desde otra carpeta, con dos orígenes ambiguos o con un nombre distinto se detiene. Puedes leer en terminal sin abrir el túnel.
-
-```sh
-luchtar memory read equipo/frontend
-luchtar memory read equipo/frontend --query "renovación de sesión"
-```
-
-**Un Bridge y un túnel para todos los proyectos.** La conexión transporta las solicitudes de todos los repositorios. La referencia del proyecto identifica el destino dentro de la cuenta del operador. Cada proyecto de ChatGPT tiene un único repositorio privado. Para compartir acuerdos entre dos repositorios usa el enlace del apartado siguiente.
+Cada operador tiene un historial por proyecto. Frontend, backend y otros repositorios del mismo proyecto comparten decisiones, versiones, sugerencias y búsquedas. Los reportes de ejecución quedan en GitHub. Un solo Bridge, túnel y complemento sirven para todos los proyectos.
 
 ### Alta inicial de un proyecto
 
-1. En una terminal interactiva de WSL, dentro del checkout correcto, ejecuta `luchtar memory bind`. Comprueba el origen y confirma escribiendo el repositorio que muestra Luchtar. Obtendrás `project_ref`. Repetir el alta conserva la misma referencia.
-2. En las instrucciones privadas de ese proyecto de ChatGPT usa la [entrada de Browser Chat](../adapters/browser-chat.md). Sustituye `<sin configurar>` por el valor de `project_ref`. Si ya usas la entrada anterior, basta añadir la línea de referencia. No la publiques en el repositorio, en informes ni en mensajes del chat.
-3. Usa el mismo complemento para todos los proyectos. Al actualizar desde la 2.8, comprueba una vez que el catálogo de `memory_context` incluya `project_ref`. Los códigos antiguos por conversación no se reutilizan ni amplían su alcance.
+1. En **Proyectos → Memoria de proyectos → Crear proyecto** escribe el nombre. Marca todos los checkouts o introduce sus rutas. Las preferencias de carpetas del menú Proyectos sirven como sugerencias. Solo cuentan los orígenes Git verificados.
+2. Revisa la lista de repositorios y los historiales que se incorporarán. Todos los miembros tendrán acceso al historial completo. Confirma escribiendo el nombre del proyecto. Puedes cancelar con Intro.
+3. En las instrucciones privadas del proyecto de ChatGPT usa la [entrada de Browser Chat](../adapters/browser-chat.md). Sustituye el JSON vacío por la salida de Luchtar, que contiene únicamente `project_ref`. Nunca lo pegues en el chat, en un informe ni en un archivo del repositorio. Al actualizar desde la 2.8 refresca el catálogo del complemento para que `memory_context` acepte la referencia y deje de pedir un repositorio.
 
-Al abrir otro chat, el agente hace la primera lectura privada con el nombre del repositorio del encargo y la referencia de las instrucciones del proyecto. No necesitas copiar códigos, iniciar otro túnel ni confirmar cada conversación. La referencia debe coincidir con el repositorio registrado. En esa conversación, las lecturas posteriores, las sugerencias, las escrituras y los Jobs usan el destino comprobado. La primera solicitud equivocada se rechaza sin fijar un nombre por defecto. Si cambia la sesión OAuth, el agente repite la lectura privada con la misma referencia.
-
-Para retirar la referencia y el acceso de las conversaciones y Jobs asociados usa `luchtar memory unbind` desde el checkout. No borra las notas ni los enlaces de la pareja. Una nueva alta crea otra referencia. Actualiza la línea privada del proyecto. Una conversación ya vinculada no puede cambiar a otro repositorio.
-
-Ante `MEMORY_PROJECT_REQUIRED` falta una referencia vigente o la lectura privada inicial. `MEMORY_CHAT_REQUIRED` indica que el cliente no presenta el identificador de conversación. Ante `MEMORY_REPOSITORY_MISMATCH` el destino solicitado difiere del registrado. Continúa con las fuentes originales y avisa al operador. Nunca pruebes otros nombres ni referencias.
-
-### Compartir un contrato entre dos repositorios
-
-Desde el checkout del frontend, el operador puede vincular el checkout local del backend. Revisa ambos nombres antes de confirmar. La primera vinculación crea un historial común vacío. Una lectura privada sin búsqueda muestra los repositorios vinculados en `linked_repositories`. Los acuerdos entre ambos se escriben una sola vez en ese historial. Las memorias privadas permanecen intactas.
+También puedes dar de alta el proyecto desde una terminal interactiva. Este ejemplo se ejecuta en la carpeta que contiene ambos checkouts.
 
 ```sh
-luchtar memory link ../backend
-luchtar memory read equipo/frontend --shared-with equipo/backend
+luchtar memory bind "Tienda" ./frontend ./backend
+luchtar memory projects
 ```
 
-Ejemplo para una pareja de prueba que acaba de devolver versión 0. Para otra versión utiliza la última leída de ese mismo historial. La entrada por stdin admite hasta 8192 bytes.
+Para un proyecto nuevo sin rutas se toma el checkout actual. Para uno existente, `luchtar memory bind "Tienda"` recupera la referencia o reactiva el proyecto. Si especificas rutas reemplazas la lista completa, igual que con **Editar repositorios**. Mantener el proyecto activo conserva su referencia. Un cambio de miembros invalida los permisos anteriores de chats y Jobs. El siguiente acceso de Browser Chat requiere otra lectura con la misma referencia.
+
+**Desactivar** o `luchtar memory unbind "Tienda"` revoca el acceso sin borrar notas. Al reactivar se genera otra referencia. Reemplaza el bloque privado. Un chat asociado nunca puede pasar a otro proyecto.
+
+### Primer acceso y continuidad
+
+Al abrir una conversación el agente envía el bloque privado a `memory_context`. Recibe `project`, `repositories` y la memoria. En el mismo chat puede omitir la referencia. Si el operador tiene dos repositorios con el PR #17 y el encargo no los distingue, confirma cuál debe modificarse. Ambos comparten la misma memoria.
+
+En terminal, abre cualquiera de los checkouts registrados. La CLI exige un origen GitHub local verificable. Un Job requiere también el permiso de la conversación en el momento de enviarlo. Desde un checkout ajeno no podrá abrir la memoria. El nombre opcional después de `read`, `suggest` o `write` solo verifica el origen. Si un repositorio pertenece a varios proyectos activos, la terminal independiente rechaza la ambigüedad con `MEMORY_AMBIGUOUS_PROJECT`. Un Job con asociación válida puede distinguirlos. Ante un desacuerdo detén el acceso y revisa la configuración del proyecto.
+
+Ejemplo para un proyecto de ensayo vacío. Desde el frontend comprueba la versión y utiliza la última observada.
 
 ```sh
-luchtar memory write equipo/frontend --shared-with equipo/backend <<'JSON'
-{"request_key":"sesion-1","expected_version":0,"topic":"sesion","kind":"decision","summary":"La renovación usa una cookie HttpOnly para que el frontend no almacene credenciales en JavaScript."}
+luchtar memory read
+luchtar memory write <<'JSON'
+{"request_key":"fechas-1","expected_version":0,"topic":"api.fechas","kind":"decision","summary":"La API entrega fechas UTC en formato ISO 8601.","repositories":["equipo/frontend","equipo/backend"]}
 JSON
 ```
 
-Desde el checkout del backend usa `luchtar memory read equipo/backend --shared-with equipo/frontend --after 0`. En un chat del backend que ya haya realizado su lectura privada, pide `memory_context(repository="equipo/backend", shared_with="equipo/frontend", after=0)`. Comprueba el origen `cli`. Para guardar o proponer en este mismo historial indica también `shared_with` en `memory_record` o `memory_suggest`. Sin esa opción se trabaja con el historial privado. Usa versiones y referencias `related` del historial elegido.
+Desde el backend verifica la misma decisión con `luchtar memory read --after 0`. En Browser Chat pide los cambios desde la versión 0. La etiqueta de repositorios aporta contexto y nunca crea un segundo historial.
 
-Desde el frontend, `luchtar memory unlink equipo/backend` retira el acceso de ambos sin borrar sus notas. Volver a vincular la misma pareja restaura su historial anterior. Enlazar A con B y B con C no enlaza A con C.
+### Migración desde la 2.8
+
+Al crear un proyecto se muestran los historiales originales de sus repositorios y de las parejas que siguen enlazadas dentro del conjunto. Confirma la incorporación solo si todos los miembros deben leerlos. Se copian una vez, se ordenan por fecha y se ajustan las referencias entre versiones. Si varios recuerdos usan el mismo tema, el último queda vigente y los anteriores siguen accesibles. Los originales permanecen intactos. Las altas posteriores y la edición de miembros no duplican esos datos. Las asociaciones por conversación de la 2.8 no conceden permisos en la 2.8.1.
 
 ### Consultar y proponer
 
 Empieza con los temas vigentes. Usa `--after` al retomar, `--topic` para un tema o `--version` para un antecedente. Al buscar, comprueba `current`, los límites y `needs_verification`. Amplía solo si falta información. Una coincidencia ampliada es una pista que requiere comprobación.
 
 ```sh
-luchtar memory read equipo/frontend --query "renovación de sesión" --expand
-luchtar memory read equipo/frontend --query "renovación de sesión" --depth 1 --max-tokens 2048
-luchtar memory suggest equipo/frontend <<'JSON'
+luchtar memory read --query "renovación de sesión" --expand
+luchtar memory read --query "renovación de sesión" --depth 1 --max-tokens 2048
+luchtar memory suggest <<'JSON'
 {"fragments":["Decisión: la vista conserva el formulario durante la renovación de sesión."]}
 JSON
 ```
 
-En Browser Chat usa `search.query`, `search.expand` y `search.depth`. Las [sugerencias](../local-bridge/README.md#extracción-selectiva) requieren revisión y escritura explícita. Comprueba fuentes y permisos aparte con `github_context` para issues y con GitHub para PR. Consulta el [contrato de memoria](../local-bridge/README.md#memoria-de-proyecto), el [modelo local opcional](../local-bridge/README.md#modelo-local-opcional) y el [reordenador](../local-bridge/README.md#reordenación-por-relevancia). Para usar la 2.8 actualiza la distribución, el runtime y el catálogo MCP.
+En Browser Chat usa `search.query`, `search.expand` y `search.depth`. Las [sugerencias](../local-bridge/README.md#extracción-selectiva) requieren revisión y escritura explícita. Comprueba fuentes y permisos aparte con `github_context` para issues y con GitHub para PR. Consulta el [contrato de memoria](../local-bridge/README.md#memoria-de-proyecto), el [modelo local opcional](../local-bridge/README.md#modelo-local-opcional) y el [reordenador](../local-bridge/README.md#reordenación-por-relevancia). Para usar la 2.8.1 actualiza la distribución, el runtime y el catálogo MCP.
 
 ## Selector opcional de Project OS
 

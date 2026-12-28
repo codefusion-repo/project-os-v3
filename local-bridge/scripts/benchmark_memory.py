@@ -130,16 +130,23 @@ def history():
     return source
 
 
-def fixture_scope(repository):
-    # One script compares historical wheels with the same synthetic operator and labels.
+def fixture_scope(jobs, repository, *, create=False):
+    # Compare historical wheels with the same synthetic operator and labels.
+    if hasattr(getattr(memory, "Scope", None), "resolve"):
+        from project_os_bridge import memory_scope
+        with jobs.transaction(write=create) as conn:
+            if create:
+                memory_scope.configure_project(conn, "fixture", "Benchmark", [repository])
+            return (memory.Scope.resolve(conn, "fixture", repository=repository),)
     return (memory.Scope("fixture", repository),) if hasattr(memory, "Scope") else ("fixture", repository)
 
 
 def seed(jobs, repository, notes):
+    access = fixture_scope(jobs, repository, create=True)
     for index, (issue, comment, topic, kind, summary, related) in enumerate(notes):
         entry = memory.Entry(request_key=f"sample-{index}", expected_version=index, topic=topic,
                              kind=kind, summary=summary, issue=issue, comment_id=comment, related=related)
-        memory.record(jobs, *fixture_scope(repository), entry, surface="cli")
+        memory.record(jobs, *access, entry, surface="cli")
 
 
 def copy_model(jobs, model):
@@ -153,7 +160,7 @@ def copy_model(jobs, model):
 def measure(jobs, codec, cases, *, recent=False, limit=3, depth=0):
     def read(question):
         search = None if recent else memory.Search(query=question, depth=depth)
-        return memory.context(jobs, *fixture_scope(REPO), search=search, limit=limit)
+        return memory.context(jobs, *fixture_scope(jobs, REPO), search=search, limit=limit)
 
     start = time.perf_counter()
     first = read(cases[0][0])
