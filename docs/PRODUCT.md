@@ -297,7 +297,7 @@ Solo la relectura de la versión como `PUBLISHED` devuelve 0. Otro estado observ
 
 Cada operador conserva una memoria privada por repositorio. Browser Chat y Terminal Agent pueden leer la misma decisión en la misma instalación. Las ramas del repositorio comparten el historial. Los reportes de ejecución se publican en GitHub. Guarda en Luchtar aquello que cambie el trabajo del siguiente agente.
 
-### Conectar una conversación
+### Configurar el repositorio de Browser Chat
 
 En la terminal abre el checkout de la tarea. Luchtar compara el nombre indicado con su único origen GitHub local. Desde otra carpeta, con dos orígenes ambiguos o con un nombre distinto se detiene. Puedes leer en terminal sin abrir el túnel.
 
@@ -306,9 +306,16 @@ luchtar memory read equipo/frontend
 luchtar memory read equipo/frontend --query "renovación de sesión"
 ```
 
-En Browser Chat pide `memory_context(repository="equipo/frontend")`. La primera vez aparecerá `MEMORY_BIND_REQUIRED_` seguido de un código. Desde una terminal interactiva de WSL en el checkout correcto, ejecuta `luchtar memory bind CÓDIGO` con el sufijo de 24 caracteres. Comprueba el destino y confirma escribiendo su nombre. Vuelve a pedir la lectura. Cada conversación requiere su propio vínculo. Para retirarlo ejecuta `luchtar memory unbind CÓDIGO` en ese checkout. Una conversación vinculada al frontend no puede elegir la memoria privada del backend.
+**Configuración inicial del operador.** Usa una conexión de Local Bridge dedicada al repositorio. En una terminal interactiva de WSL, dentro de ese checkout, ejecuta `luchtar memory bind` una vez. Si hay varios túneles, elige el número de la conexión habilitada para Browser. Comprueba el destino y confirma escribiendo el nombre del repositorio que muestra Luchtar. El nombre procede del origen Git.
 
-Si aparece `MEMORY_CHAT_REQUIRED`, el cliente no ha proporcionado la identidad de conversación necesaria. Continúa con las fuentes originales. Ante `MEMORY_REPOSITORY_MISMATCH` revisa el proyecto y el origen. Evita probar otros nombres o cambiar de carpeta automáticamente. La vinculación y los enlaces se administran fuera de los Jobs.
+Las conversaciones de esa conexión ya pueden pedir `memory_context(repository="equipo/frontend")`. No hay códigos por chat. El Bridge comprueba el nombre en cada lectura, sugerencia o escritura. Una conexión asignada al frontend rechaza la memoria privada del backend incluso si ambos están enlazados. El primer Job, la última carpeta abierta y el texto del chat nunca determinan el destino.
+
+**Alcance de la conexión.** Todas las conversaciones que usen ese túnel con el operador autorizado tienen el mismo destino. Un túnel de uso general no distingue los proyectos de ChatGPT. Déjalo sin asignar si se usa indistintamente para varios proyectos. Para acceder a dos memorias privadas desde Browser Chat hacen falta dos conexiones dedicadas. La terminal independiente puede trabajar con ambos checkouts sin esta configuración.
+
+**Cambio y recuperación.** Para retirar la asignación usa `luchtar memory unbind` en el mismo checkout. Se conservan las notas. Retirar el acceso Browser de ese túnel o renovar su clave también retira la asignación. Un Job anterior no adquiere un permiso posterior, aunque se vuelva a asignar el mismo repositorio. Las vinculaciones por chat de la 2.8 no se amplían automáticamente a todo el túnel. Al actualizar, configura solo conexiones dedicadas.
+
+Ante `MEMORY_CONNECTION_REQUIRED` falta una asignación vigente. Ante `MEMORY_REPOSITORY_MISMATCH` el destino solicitado difiere del autorizado. En ambos casos continúa con las fuentes originales e informa al operador. Los agentes no cambian vínculos ni prueban otros destinos.
+
 
 ### Compartir un contrato entre dos repositorios
 
@@ -327,7 +334,7 @@ luchtar memory write equipo/frontend --shared-with equipo/backend <<'JSON'
 JSON
 ```
 
-Desde el checkout del backend usa `luchtar memory read equipo/backend --shared-with equipo/frontend --after 0`. En una conversación vinculada al backend pide `memory_context(repository="equipo/backend", shared_with="equipo/frontend", after=0)`. Comprueba el origen `cli`. Para guardar o proponer en este mismo historial indica también `shared_with` en `memory_record` o `memory_suggest`. Sin esa opción se trabaja con el historial privado. Usa versiones y referencias `related` del historial elegido.
+Desde el checkout del backend usa `luchtar memory read equipo/backend --shared-with equipo/frontend --after 0`. En la conexión asignada al backend pide `memory_context(repository="equipo/backend", shared_with="equipo/frontend", after=0)`. Comprueba el origen `cli`. Para guardar o proponer en este mismo historial indica también `shared_with` en `memory_record` o `memory_suggest`. Sin esa opción se trabaja con el historial privado. Usa versiones y referencias `related` del historial elegido.
 
 Desde el frontend, `luchtar memory unlink equipo/backend` retira el acceso de ambos sin borrar sus notas. Volver a vincular la misma pareja restaura su historial anterior. Enlazar A con B y B con C no enlaza A con C.
 

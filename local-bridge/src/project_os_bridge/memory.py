@@ -85,7 +85,7 @@ def record(jobs, access: Scope, entry, *, surface, authorize=lambda: None):
     encoded = json.dumps(payload, sort_keys=True)
     with jobs.transaction() as conn:
         authorize()
-        scope = access.partition(conn)
+        scope = access.partition(conn, jobs.root)
         conn.execute(_SCHEMA)
         conn.execute("CREATE INDEX IF NOT EXISTS memory_topics_v1 "
                      "ON project_memory_v1(principal,repository,topic,version)")
@@ -165,7 +165,7 @@ def _note(row):
 def _snapshot(jobs, access, authorize):
     with jobs.transaction(write=False) as conn:
         authorize()
-        scope = access.partition(conn)
+        scope = access.partition(conn, jobs.root)
         limit = memory_search.MAX_VERSIONS
         version, rows = _page(conn, scope, None, None, None, limit, recent=True)
     return version, [_note(row) for row in rows[:limit]], len(rows) > limit
@@ -183,7 +183,7 @@ def _search(jobs, access, search, limit, authorize):
         concept = memory_search.conceptual_peer(jobs.root / "memory-model", root["summary"], peers)
     with jobs.transaction(write=False) as conn:
         authorize()
-        scope = access.partition(conn)
+        scope = access.partition(conn, jobs.root)
         if current and current != _version(conn, scope):  # Ranking ran outside this transaction.
             raise ValueError("MEMORY_VERSION_CONFLICT")
 
@@ -209,7 +209,7 @@ def _search(jobs, access, search, limit, authorize):
 def _read(jobs, access, after, version, topic, limit, authorize):
     with jobs.transaction(write=False) as conn:
         authorize()
-        scope = access.partition(conn)
+        scope = access.partition(conn, jobs.root)
         current, rows = _page(conn, scope, after, version, topic, limit)
         if (after is not None and after > current) or (version is not None and not rows):
             raise ValueError("UNKNOWN_MEMORY_VERSION")
@@ -344,6 +344,6 @@ def suggest(jobs, access: Scope, excerpts, *, authorize=lambda: None):
             candidates.append(candidate)
     with jobs.transaction(write=False) as conn:
         authorize()
-        access.partition(conn)
+        access.partition(conn, jobs.root)
     return {**access.describe(), "version": version,
             "partial": partial, "candidates": candidates}

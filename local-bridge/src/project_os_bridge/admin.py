@@ -328,7 +328,17 @@ def project_memory(args, verifier, maintenance):
                 raise ValueError("MAINTENANCE_BUSY_OR_UNCONFIRMED")
             return operation(Jobs(verifier.state_dir, create=False))
 
-    if args.operation in ("bind", "unbind", "link", "unlink"):
+    if args.operation in ("bind", "unbind"):
+        confirmed = memory_scope.confirm_connection(verifier, args.operation)
+
+        def change_connection(jobs):
+            # Serialize the grant switch with memory writers, never with an interactive prompt.
+            with jobs.transaction():
+                return memory_scope.configure_connection(verifier, args.operation, *confirmed)
+
+        return change(change_connection)
+
+    if args.operation in ("link", "unlink"):
         repository, target = memory_scope.confirm(args.operation, args.target)
 
         def configure(jobs):
@@ -418,8 +428,7 @@ def main():
         operation.add_argument("repository", help="Must match this checkout's GitHub origin")
         operation.add_argument("--shared-with", metavar="OWNER/REPO", help="Use the linked pair's separate history")
     for name in ("bind", "unbind"):
-        memory.add_parser(name, help="Pair or unpair this checkout and a Browser Chat conversation").add_argument(
-            "target", metavar="CODE")
+        memory.add_parser(name, help="Assign or release a dedicated Browser connection for this checkout")
     memory.add_parser("link", help="Enable a separate joint history").add_argument("target", metavar="PEER_PATH")
     memory.add_parser("unlink", help="Disable a joint history").add_argument("target", metavar="OWNER/REPO")
     page = read.add_mutually_exclusive_group()

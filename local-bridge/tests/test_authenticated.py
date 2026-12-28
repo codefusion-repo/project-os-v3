@@ -661,6 +661,62 @@ class AuthTests(unittest.TestCase):
                     json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
                 self.assertEqual(response.status_code, expected)
 
+    def test_memory_is_bound_to_the_authenticated_listener_across_chats(self):
+        from contextlib import chdir
+        from project_os_bridge import memory_scope, tunnels
+
+        jobs = Jobs(self.root)
+        other = RESOURCE + "_other"
+        app = build_http_app(self.verifier, jobs, listeners={19443: other})
+        front, back = "owner/front", "owner/back"
+        for resource, repo in ((RESOURCE, front), (other, back)):
+            path = self.root / repo.split("/")[1]
+            subprocess.run(["git", "init", "-q", str(path)], check=True)
+            with chdir(path):
+                subprocess.run(["git", "remote", "add", "origin", f"https://github.com/{repo}"], check=True)
+                memory_scope.configure_connection(self.verifier, "bind", repo, resource,
+                                                  tunnels.controls(self.root)[resource])
+        with jobs.transaction() as conn:
+            memory_scope.configure(conn, SUBJECT, "link", front, back)
+
+        with TestClient(app) as client:
+            def request(port, method, repo, *, failure=False, session="initial", **extra):
+                resource = {8765: RESOURCE, 19443: other}[port]
+                headers = {"Accept": "application/json, text/event-stream",
+                           "Authorization": "Bearer " + self.token({"aud": resource, "sid": session})}
+                params = {"name": "memory_" + method, "arguments": dict(repository=repo, **extra),
+                          "_meta": {"openai/session": session}}
+                reply = client.post(f"https://127.0.0.1:{port}/mcp", headers=headers,
+                                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+                self.assertEqual(reply.status_code, 200)
+                result = reply.json()["result"]
+                self.assertEqual(bool(result.get("isError")), failure, result)
+                text = result["content"][0]["text"]
+                if failure:
+                    self.assertIn("MEMORY_REPOSITORY_MISMATCH", text)
+                    return
+                return json.loads(text)
+
+            entry = dict(topic="format", kind="decision", request_key="same", expected_version=0)
+            for port, repo, peer, summary in ((8765, front, back, "UI private"), (19443, back, front, "API private")):
+                note = dict(entry, summary=summary)
+                request(port, "record", peer, entry=note, failure=True)
+                request(port, "context", peer, shared_with=repo, failure=True)
+                request(port, "suggest", peer, excerpts={"fragments": ["Decisión: formato"]}, failure=True)
+                self.assertEqual(request(port, "record", repo, entry=note)["version"], 1)
+                private = request(port, "context", repo, session="next")
+                self.assertEqual([n["summary"] for n in private["entries"]], [summary])
+                self.assertEqual(request(port, "context", repo, shared_with=peer)["version"], 0)
+            request(8765, "record", front, entry=dict(entry, summary="ISO dates"), shared_with=back)
+            shared = request(19443, "context", back, session="another", shared_with=front)
+            self.assertEqual([n["summary"] for n in shared["entries"]], ["ISO dates"])
+            request(19443, "record", back, entry=dict(entry, summary="UTC dates", expected_version=1,
+                                                      request_key="next"), shared_with=front)
+            delta = request(8765, "context", front, shared_with=back, after=1)
+            self.assertEqual([n["summary"] for n in delta["entries"]], ["UTC dates"])
+            for port, repo in ((8765, front), (19443, back)):
+                self.assertEqual(request(port, "context", repo)["version"], 1)
+
     def test_concurrent_listeners_share_jobs_but_not_token_audiences(self):
         jobs = Jobs(self.root)
         other = RESOURCE + "_other"
@@ -841,6 +897,10 @@ class AuthTests(unittest.TestCase):
 
         state = self.root / "state"
         state.mkdir(mode=0o700)
+        from project_os_bridge.tunnels import CONTROLS
+        self.flag.rename(state / self.flag.name)
+        (self.root / CONTROLS).rename(state / CONTROLS)
+        self.verifier = Verifier(ISSUER, RESOURCE, SUBJECT, state, jwks=self.jwks)
         jobs = Jobs(state)
         workspace = self.root / "folder-without-git"
         workspace.mkdir()
@@ -976,14 +1036,28 @@ class AuthTests(unittest.TestCase):
 
         first = dict(request_key="mcp-1", expected_version=0, topic="handoff", kind="handoff",
                      summary="Artifact registered", next_step="Verify the digest")
-        self.assertIn("MEMORY_CHAT_REQUIRED", tool("memory_context", True, repository="owner/repo", session=None))
-        tag = tool("memory_context", True, repository="owner/repo")
-        self.assertRegex(tag, r"MEMORY_BIND_REQUIRED_[A-F0-9]{24}$")
-        self.assertNotIn("chat-a", tag)
-        with jobs.transaction() as conn:
-            memory_scope.configure(conn, SUBJECT, "bind", "owner/repo", tag.rsplit("_", 1)[1])
-        self.assertIn("BIND_REQUIRED", tool("memory_context", True, repository="owner/repo", session="chat-b"))
-        tool("memory_context", True, repository="owner/repo", chat=tag)
+        from contextlib import chdir, nullcontext
+        from types import SimpleNamespace
+
+        def assign(operation):
+            terminal = Mock()
+            terminal.isatty.return_value = True
+            terminal.readline.side_effect = ["1\n", "owner/repo\n"]
+            maintenance = Mock()
+            maintenance.locked.return_value = nullcontext()
+            maintenance.current.return_value = None
+            with chdir(checkout), patch("sys.stdin", terminal), patch("sys.stderr", terminal), patch.dict(os.environ):
+                os.environ.pop("PROJECT_OS_JOB_EVIDENCE", None)
+                admin.project_memory(SimpleNamespace(operation=operation), self.verifier, maintenance)
+
+        for session in ("chat-a", "chat-b", None):
+            error = tool("memory_context", True, repository="owner/repo", session=session)
+            self.assertIn("MEMORY_CONNECTION_REQUIRED", error)
+            self.assertNotIn(RESOURCE, error)
+        assign("bind")
+        # The first requested target can be wrong. It never selects or pins a repository.
+        for field in ("chat", "binding", "resource"):
+            tool("memory_context", True, repository="owner/repo", **{field: "other"})
         tool("memory_context", True, repository="owner/repo", refresh_issues=True)
         for method, fields in (("context", {}), ("record", {"entry": first}),
                                ("suggest", {"excerpts": {"fragments": ["Decisión: una"]}})):
@@ -993,6 +1067,9 @@ class AuthTests(unittest.TestCase):
             self.assertIn("MEMORY_REPOSITORY_MISMATCH", cli(verb, repo="owner/other", fail=True))
         self.assertIn("LOCAL_CONFIRMATION", cli("link", fail=True))
         self.assertEqual(tool("memory_record", repository="Owner/Repo", entry=first)["version"], 1)
+        for session in ("chat-b", None):
+            private = tool("memory_context", session=session, repository="owner/repo")
+            self.assertEqual(private["entries"][0]["summary"], first["summary"])
         note, = cli("read")["entries"]
         self.assertEqual(note["surface"], "mcp")
         self.assertEqual(note["summary"], first["summary"])
@@ -1002,7 +1079,7 @@ class AuthTests(unittest.TestCase):
         second = dict(request_key="cli-2", expected_version=1, topic="verification", kind="validation",
                       summary="Digest verified", related=[1])
         self.assertEqual(cli("write", entry=second)["version"], 2)
-        delta = tool("memory_context", repository="owner/repo", after=1)
+        delta = tool("memory_context", session="chat-c", repository="owner/repo", after=1)
         self.assertEqual(delta["next_after"], 2)
         update, = delta["entries"]
         self.assertEqual((update["surface"], update["related"]), ("cli", [1]))
@@ -1083,6 +1160,18 @@ class AuthTests(unittest.TestCase):
         with jobs.transaction() as conn:
             memory_scope.configure(conn, SUBJECT, "unlink", "owner/api", "owner/repo")
         self.assertIn("PAIR_NOT_LINKED", tool("memory_context", True, **shared))
+
+        # The queued command keeps its original grant even after a fresh assignment to the same checkout.
+        command[-1] = "owner/repo"
+        pending = tool("submit_terminal_job", command=command, cwd=str(checkout), request_key="old-grant")
+        assign("unbind")
+        self.assertIn("MEMORY_CONNECTION_REQUIRED", tool("memory_context", True, repository="owner/repo"))
+        assign("bind")
+        run_pending(jobs, enabled=self.verifier.enabled)
+        self.assertEqual(tool("get_job_status", job_id=pending["job_id"])["exit_code"], 2)
+        error = tool("get_job_evidence", job_id=pending["job_id"], stream="stderr")["log"]["text"]
+        self.assertIn("MEMORY_CONNECTION_REQUIRED", error)
+        self.assertEqual(tool("memory_context", repository="owner/repo")["version"], 2)
 
     def test_integration_inventory_uses_existing_mcp_authentication_and_opt_in(self):
         diagnostic = Mock()

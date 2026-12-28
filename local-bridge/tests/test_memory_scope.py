@@ -9,8 +9,11 @@ from unittest.mock import Mock, patch
 
 from project_os_bridge import memory, memory_scope
 from project_os_bridge.core import Jobs, check_idle_jobs
+from project_os_bridge.maintenance import save
+from project_os_bridge.tunnels import CONTROLS, controls, select
 
-CHAT = "A1" * 12
+RESOURCE = "https://api.openai.com/v1/mcp/tunnel_front"
+OTHER_RESOURCE = RESOURCE + "_other"
 WEB = "team/frontend"
 API = "team/backend"
 OTHER = "team/other"
@@ -83,33 +86,115 @@ class MemoryScopeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "AMBIGUOUS_ORIGIN"):
                 memory_scope.checkout_repository(root)
 
-    def test_chat_cannot_select_a_different_private_or_linked_repository(self):
+    def browser(self):
+        self.web = self.checkout("web", "git@github.com:team/frontend.git")
+        self.state = self.root / "state"
+        self.state.mkdir(mode=0o700)
+        self.jobs = Jobs(self.state)
+        (self.state / "allow-browser").touch(mode=0o600)
+        save(self.state / CONTROLS, {url: {"name": "", "enabled": True, "browser": True}
+                                     for url in (RESOURCE, OTHER_RESOURCE)})
+        self.verifier = Mock(state_dir=self.state, subject="alice", resource=RESOURCE)
+        self.verifier.enabled.return_value = True
+
+    def assign(self, operation="bind", path=None):
+        path = path or self.web
+        with chdir(path):
+            memory_scope.configure_connection(self.verifier, operation, memory_scope.checkout_repository(path),
+                                              RESOURCE, controls(self.state)[RESOURCE])
+        return memory_scope.connection_binding(self.verifier)
+
+    def test_browser_cannot_select_a_different_private_or_linked_repository(self):
+        self.browser()
         self.write(self.front)
         self.write(self.back)
-        chat = memory.Scope("alice", WEB, chat=CHAT)
-        self.denied(chat, "BIND_REQUIRED")
-        self.configure("bind", target=CHAT)
+        self.denied(memory.Scope("alice", WEB, binding=""), "CONNECTION_REQUIRED")
+        grant = self.assign()
+        self.assertEqual(grant, self.assign())
+        browser = memory.Scope("alice", WEB, binding=grant)
         self.configure("link")
-        self.assertEqual(self.read(chat)["version"], 1)
-        self.denied(memory.Scope("alice", API, chat=CHAT), "MISMATCH")
-        self.denied(memory.Scope("alice", API, WEB, chat=CHAT), "MISMATCH")
-        self.denied(memory.Scope("bob", WEB, chat=CHAT), "BIND_REQUIRED")
-        with self.assertRaisesRegex(ValueError, "MISMATCH"):
-            self.configure("bind", API, CHAT)
-        self.assertEqual(self.read(chat)["version"], 1)
-        self.configure("unbind", target=CHAT)
-        self.denied(chat, "BIND_REQUIRED")
-
-    def test_job_in_another_checkout_still_requires_its_chat(self):
-        self.configure("bind", target=CHAT)
+        self.assertEqual(self.read(browser)["version"], 1)
+        self.denied(memory.Scope("alice", API, binding=grant), "MISMATCH")
+        self.denied(memory.Scope("alice", API, WEB, binding=grant), "MISMATCH")
+        self.denied(memory.Scope("bob", WEB, binding=grant), "CONNECTION_REQUIRED")
         back = self.checkout("back", "https://github.com/team/backend")
-        with chdir(back), patch.dict(os.environ, {"PROJECT_OS_JOB_EVIDENCE": "job", "LUCHTAR_MEMORY_CHAT": ""}):
-            with self.assertRaisesRegex(ValueError, "CHAT_REQUIRED"):
-                memory.Scope.terminal("alice", API, None)
-            os.environ["LUCHTAR_MEMORY_CHAT"] = CHAT
-            self.denied(memory.Scope.terminal("alice", API, None), "MISMATCH")
-            with self.assertRaisesRegex(ValueError, "LOCAL_CONFIRMATION"):
-                memory_scope.confirm("bind", CHAT)
+        for operation in ("bind", "unbind"):
+            with self.assertRaisesRegex(ValueError, "MISMATCH"):
+                self.assign(operation, back)
+        self.assertEqual(self.read(browser)["version"], 1)
+        self.assign("unbind")
+        self.denied(browser, "CONNECTION_REQUIRED")
+        self.assertNotEqual(self.assign(), grant)
+        self.denied(browser, "CONNECTION_REQUIRED")
+
+    def test_legacy_and_incomplete_grants_fail_closed(self):
+        self.browser()
+        with self.jobs.transaction() as conn:
+            conn.execute("CREATE TABLE memory_chats(principal, chat, repository)")
+            conn.execute("INSERT INTO memory_chats VALUES (?, ?, ?)", ("alice", "old", WEB))
+        self.denied(memory.Scope("alice", WEB, binding="old"), "CONNECTION_REQUIRED")
+        grant = self.assign()
+        rows = controls(self.state)
+        rows[RESOURCE]["memory"]["repository"] = API
+        save(self.state / CONTROLS, rows)
+        self.assertEqual(memory_scope.connection_binding(self.verifier), "")
+        self.denied(memory.Scope("alice", API, binding=grant), "CONNECTION_REQUIRED")
+        self.assertEqual(self.read(self.front)["version"], 0)
+
+    def test_job_cannot_change_checkout_or_gain_later_permission(self):
+        self.browser()
+        back = self.checkout("back", "https://github.com/team/backend")
+        with patch.dict(os.environ, {"PROJECT_OS_JOB_EVIDENCE": "job", "LUCHTAR_MEMORY_BINDING": ""}):
+            with chdir(self.web):
+                early = memory.Scope.terminal("alice", WEB, None)
+                with self.assertRaisesRegex(ValueError, "LOCAL_CONFIRMATION"):
+                    memory_scope.confirm_connection(self.verifier, "bind")
+            os.environ["LUCHTAR_MEMORY_BINDING"] = self.assign()
+            self.denied(early, "CONNECTION_REQUIRED")
+            with chdir(back):
+                self.denied(memory.Scope.terminal("alice", API, None), "MISMATCH")
+
+    def test_tunnel_lifecycle_does_not_reassign_or_restore_memory(self):
+        self.browser()
+        scope = memory.Scope("alice", WEB, binding=self.assign())
+        self.verifier.resource = OTHER_RESOURCE
+        self.assertEqual(memory_scope.connection_binding(self.verifier), "")
+        self.verifier.resource = RESOURCE
+        with patch("project_os_bridge.tunnels.resources", return_value=[RESOURCE, OTHER_RESOURCE]):
+            def change(**options):
+                select(self.root, RESOURCE, RESOURCE, **options)
+
+            change(name="Renamed")
+            self.assertEqual(self.read(scope)["version"], 0)
+            change(enable=False)
+            self.denied(scope, "CONNECTION_REQUIRED")
+            change(enable=True)
+            self.assertEqual(self.read(scope)["version"], 0)
+            change(browser=False)
+            change(browser=True)
+            self.denied(scope, "CONNECTION_REQUIRED")
+            self.assertEqual(memory_scope.connection_binding(self.verifier), "")
+
+    def test_approval_rechecks_the_tunnel_and_checkout(self):
+        self.browser()
+        terminal = Mock()
+        terminal.isatty.return_value = True
+        with chdir(self.web), patch("sys.stdin", terminal), patch("sys.stderr", terminal):
+            terminal.readline.return_value = ""
+            with self.assertRaisesRegex(ValueError, "CANCELLED"):
+                memory_scope.confirm_connection(self.verifier, "bind")
+            terminal.readline.side_effect = ["1\n", WEB + "\n"]
+            confirmed = memory_scope.confirm_connection(self.verifier, "bind")
+            self.assertEqual(confirmed[:2], (WEB, RESOURCE))
+            with chdir(self.checkout("changed", "git@github.com:team/backend.git")):
+                with self.assertRaisesRegex(ValueError, "CONFIGURATION_CHANGED"):
+                    memory_scope.configure_connection(self.verifier, "bind", *confirmed)
+            changed = controls(self.state)
+            changed[RESOURCE]["name"] = "changed"
+            save(self.state / CONTROLS, changed)
+            with self.assertRaisesRegex(ValueError, "CONFIGURATION_CHANGED"):
+                memory_scope.configure_connection(self.verifier, "bind", *confirmed)
+            self.assertEqual(memory_scope.connection_binding(self.verifier), "")
 
     def test_link_and_pairing_are_local_interactive_actions(self):
         web = self.checkout("web", "https://github.com/team/frontend")
@@ -122,10 +207,10 @@ class MemoryScopeTests(unittest.TestCase):
             terminal.isatty.return_value = True
             terminal.readline.return_value = "wrong\n"
             with self.assertRaisesRegex(ValueError, "CANCELLED"):
-                memory_scope.confirm("bind", CHAT)
+                memory_scope.confirm("link", str(back))
             terminal.readline.return_value = WEB + "\n"
             self.assertEqual(memory_scope.confirm("link", str(back)), (WEB, API))
-            self.assertEqual(memory_scope.confirm("bind", CHAT.lower()), (WEB, CHAT))
+            self.assertEqual(memory_scope.confirm("unlink", API), (WEB, API))
 
     def test_pair_has_its_own_versions_idempotency_history_and_suggestions(self):
         self.write(self.front, summary="Interfaz privada")
@@ -188,8 +273,8 @@ class MemoryScopeTests(unittest.TestCase):
                 self.read(self.peer, search=memory.Search(query="formato"))
 
     def test_unbind_during_suggestion_blocks_the_response(self):
-        self.configure("bind", target=CHAT)
-        scope = memory.Scope("alice", WEB, chat=CHAT)
-        with patch.object(memory, "_review", side_effect=lambda *args: self.configure("unbind", target=CHAT)):
-            with self.assertRaisesRegex(ValueError, "BIND_REQUIRED"):
+        self.browser()
+        scope = memory.Scope("alice", WEB, binding=self.assign())
+        with patch.object(memory, "_review", side_effect=lambda *args: self.assign("unbind")):
+            with self.assertRaisesRegex(ValueError, "CONNECTION_REQUIRED"):
                 self.suggest(scope)

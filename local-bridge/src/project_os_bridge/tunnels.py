@@ -84,6 +84,8 @@ def registered(root, primary):
                        "browser": opted_in and entry.get("browser", entry.get("enabled", False))}
         if "browser_revision" in entry:
             result[url]["browser_revision"] = entry["browser_revision"]
+        if result[url]["browser"] and "memory" in entry:
+            result[url]["memory"] = entry["memory"]
     return result
 
 
@@ -116,6 +118,8 @@ def select(root, primary, target, *, enable=None, cold=False, name=None, browser
         if entry["browser"] and not browser:
             # A revoke and regrant may both occur between two visual requests.
             entry["browser_revision"] = entry.get("browser_revision", 0) + 1
+        if not browser:
+            entry.pop("memory", None)
         entry["browser"] = browser
     elif name is not None:
         if not re.fullmatch(r"[\w .-]{0,64}", name):
@@ -148,6 +152,9 @@ def change(maintenance, primary, resource, key=None, *, renew=False):
         if key is not None and not renew:
             reconcile(state, settings)
             settings[resource] = {"enabled": False, "browser": False, "name": ""}
+            save_bounded(state / CONTROLS, settings)
+        if renew and settings[resource].pop("memory", None) is not None:
+            # Never leave a replacement credential with the previous memory grant.
             save_bounded(state / CONTROLS, settings)
         service = root / "service"
         if resource == primary:
