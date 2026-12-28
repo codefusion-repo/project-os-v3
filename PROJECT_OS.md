@@ -42,7 +42,9 @@ Con Local Bridge usa `submit_terminal_job`, observa el estado y pagina la eviden
 
 Para QA Android autorizada, configura un solo destino en `android_qa`. Usa `usb_id="auto"` para el teléfono registrado o `emulator="auto"` si hay un único emulador. Si falla la detección, consulta primero los diagnósticos de Luchtar sin cambiar de destino. No pidas al operador el VID:PID ni otros identificadores de hardware.
 
-Para consultar, gestionar o publicar versiones, reutiliza la identidad de publicación que el operador haya designado para los proyectos autorizados. Verifica la identidad y el destino exactos. Si hay ambigüedad o falta acceso, informa del bloqueo sin crear cuentas, cambiar de identidad ni ampliar permisos. Mantén las credenciales de publicación fuera de los servicios de la aplicación. Crea una cuenta de servicio adicional solo con autorización explícita si el servicio necesita acceso autónomo y carece de una identidad adecuada. Limita sus permisos a los recursos y operaciones imprescindibles.
+Para consultar, gestionar o publicar versiones, reutiliza la identidad de publicación que el operador haya designado para los proyectos autorizados. Verifica la cuenta de origen, la identidad completa y el destino exacto. Si hay ambigüedad o falta acceso, informa del bloqueo sin crear cuentas, cambiar de identidad ni ampliar permisos. Durante la configuración inicial, crea una identidad de publicación solo si no existe una adecuada y el operador lo autoriza expresamente.
+
+Mantén las credenciales de publicación fuera de los servicios de la aplicación. Crea una cuenta de servicio adicional solo con autorización explícita si el servicio necesita acceso autónomo y carece de una identidad adecuada. Limita los permisos de cada identidad a los recursos y operaciones imprescindibles.
 
 ## Criterios de ingeniería
 

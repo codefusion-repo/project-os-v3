@@ -1818,6 +1818,31 @@ else:
                                                launch=launch))
         self.assertEqual(adc.read_text(), "synthetic ADC")
 
+    def test_gcloud_suggests_play_only_after_adding_an_account(self):
+        account = "new@example.invalid"
+        existing = {"first@example.invalid": True}
+        single = {account: False}
+        self.ui.entry.return_value = account
+        for before, after, reconnect in (({}, single, False), (existing, existing | single, False),
+                                         (single, single, True), ({}, {}, False)):
+            with self.subTest(before=before, after=after, reconnect=reconnect):
+                self.ui.reset_mock()
+                with (patch.object(setup, "gcloud_accounts", side_effect=[before, after]),
+                      patch.object(setup, "gcloud_config_error", return_value=None)):
+                    success = setup.connect_gcloud(self.ui, account=account if reconnect else None, launch=lambda args: 0)
+                self.assertEqual(success, account in after)
+                self.ui.confirm.assert_called_once()
+                self.ui.show.assert_called_once()
+                text = " ".join(self.ui.show.call_args.args[1])
+                self.assertNotIn(account, text)
+                if success and not reconnect:
+                    for phrase in ("Verificar proyecto", "Google Play", "Luchtar", "sin claves permanentes",
+                                   "Play Console", "sin publicar nada"):
+                        self.assertIn(phrase, text)
+                    self.assertEqual("qué cuenta" in text, bool(before))
+                else:
+                    self.assertNotIn("Google Play", text)
+
     def test_gcloud_tui_selects_only_when_needed_and_probes_chosen_project(self):
         first, other = "first@example.invalid", "other@example.invalid"
         admin = tui.Administration(selector, setup, ui=self.ui)
