@@ -18,8 +18,10 @@ import time
 import unittest
 from unittest.mock import patch
 
+from project_os_bridge import memory_scope
 from project_os_bridge.artifacts import Artifacts
 from project_os_bridge.core import Jobs, LOG_LIMIT
+from project_os_bridge.credential_output import OutputGuard
 from project_os_bridge.maintenance import Maintenance
 from project_os_bridge.process_owner import identity
 from project_os_bridge import worker as dispatcher
@@ -40,7 +42,6 @@ class TerminalJobs(unittest.TestCase):
 
     def status(self, ident):
         return self.jobs.get(self.actor, ident)
-
 
     def test_android_reconnect_and_direct_access_from_sibling_job(self):
         from project_os_bridge import android
@@ -85,6 +86,11 @@ with socket.socket() as s:
             self.assertEqual(self.status(job)["state"], "SUCCEEDED",
                              self.jobs.evidence(self.actor, job, "stderr", 0, 1024)["log"]["text"])
 
+    def checkout(self, folder, repo):
+        subprocess.run(["git", "init", "-q", str(folder)], check=True)
+        subprocess.run(["git", "remote", "add", "origin", f"https://github.com/{repo}.git"], cwd=folder, check=True)
+        return folder
+
     def test_monitor_pages_preserve_focus_filters_counts_and_owner(self):
         from project_os_bridge.admin import monitor_snapshot
         service = Maintenance(self.root, self.cwd)
@@ -107,14 +113,90 @@ with socket.socket() as s:
         second = read(focus=ordered[-1])
         self.assertEqual((second["page"], second["more"]), (1, False))
         self.assertEqual([row["job_id"] for row in second["jobs"]], [ordered[-1], "f"*64])
-        roots = [str(self.cwd), str(nested)]
-        page = read(project=str(self.cwd), roots=roots, page=3, status="QUEUED")
+        self.assertEqual(first["projects"], {})
+        self.checkout(self.cwd, "test/outer")
+        self.checkout(nested, "test/inner")
+        with self.jobs.transaction() as conn:
+            memory_scope.configure_project(conn, self.actor, "Outer", ["test/outer"])
+            memory_scope.configure_project(conn, self.actor, "Inner", ["test/inner"])
+        page = read(project="Outer", page=3, status="QUEUED")
         self.assertEqual((page["page"], page["total"], page["jobs"][0]["job_id"]), (0, 1, ids[0]))
         self.assertEqual(page["counts"], {"terminal": {"QUEUED": 11}, "maintenance": {"ACCEPTED": 1}})
-        self.assertEqual(read(project="", roots=roots)["total"], 1)
+        self.assertEqual(read(project="")["total"], 1)
+        self.assertEqual(read(project="Inner")["total"], 10)
         self.jobs.cancel_queued()
         self.assertEqual(read(activity=True, kind="terminal")["total"], 0)
         self.assertEqual(read(activity=True)["jobs"][0]["job_id"], "f"*64)
+
+    def test_monitor_one_project_across_checkouts_before_paging_without_mutating_jobs(self):
+        from project_os_bridge.admin import monitor_snapshot
+        service = Maintenance(self.root, self.cwd)
+        def read(**filters):
+            return monitor_snapshot(self.root, self.actor, service, **filters)
+
+        web = self.checkout(self.cwd / "front", "Team/Web")
+        api = self.checkout(self.root / "elsewhere" / "api", "team/api")
+        sub = api / "src"
+        sub.mkdir()
+        other = self.checkout(self.cwd / "other", "team/other")
+        with self.jobs.transaction() as conn:
+            memory_scope.configure_project(conn, self.actor, "Store", ["team/web", "team/api"])
+            memory_scope.configure_project(conn, self.actor, "Lab", ["team/other"])
+            memory_scope.configure_project(conn, "other", "Foreign", ["team/web"])
+        paths = (web, sub, api)
+        ids = [self.jobs.submit(self.actor, "true", str(paths[i % 3]), str(i))["job_id"] for i in range(12)]
+        self.jobs.submit("other", "true", str(web), "private")
+        self.jobs.submit(self.actor, "true", str(other), "lab")
+        self.jobs.submit(self.actor, "true", str(self.cwd), "plain")
+        before = self.jobs.db.read_bytes()
+        with patch.object(memory_scope, "checkout_repository", wraps=memory_scope.checkout_repository) as lookup:
+            page = read(project="Store", activity=True, kind="terminal", status="QUEUED")
+        self.assertEqual(sum(call.args == (api,) for call in lookup.call_args_list), 1)
+        self.assertEqual(page["projects"], {"Lab": 1, "Store": 2})
+        self.assertEqual((page["total"], page["more"], len(page["jobs"])), (12, True, 10))
+        self.assertEqual(page["counts"]["terminal"], {"QUEUED": 14})
+        following = read(project="Store", page=1)
+        rows = page["jobs"] + following["jobs"]
+        self.assertCountEqual([row["job_id"] for row in rows], ids)
+        self.assertEqual({row["project"] for row in rows}, {"Store"})
+        self.assertEqual(read(project="Store", focus=following["jobs"][0]["job_id"])["page"], 1)
+        self.assertEqual(read(project="")["total"], 1)
+        self.assertEqual(read(project="Lab")["total"], 1)
+        self.assertEqual(read(project="Foreign")["total"], 0)
+        self.assertEqual({job["project"] for job in read()["jobs"]}, {"Lab", "Store", ""})
+        private = read(include_projects=False)
+        self.assertEqual((private["projects"], private["total"]), ({}, 14))
+        self.assertFalse(any(job["project"] for job in private["jobs"]))
+        self.assertEqual(self.jobs.db.read_bytes(), before)
+
+    def test_monitor_ambiguous_missing_changed_and_inactive_members_stay_unassigned(self):
+        from project_os_bridge.admin import monitor_snapshot
+        service = Maintenance(self.root, self.cwd)
+        def unassigned():
+            page = monitor_snapshot(self.root, self.actor, service, project="")
+            return {row["job_id"] for row in page["jobs"]}
+
+        web = self.checkout(self.cwd / "web", "team/web")
+        api = self.checkout(self.cwd / "api", "team/api")
+        front = self.jobs.submit(self.actor, "true", str(web), "web")["job_id"]
+        back = self.jobs.submit(self.actor, "true", str(api), "api")["job_id"]
+        with self.jobs.transaction() as conn:
+            memory_scope.configure_project(conn, self.actor, "Store", ["team/web", "team/api"])
+            memory_scope.configure_project(conn, self.actor, "Lab", ["team/web"])
+        self.assertEqual(unassigned(), {front})
+        with self.jobs.transaction() as conn:
+            memory_scope.configure_project(conn, self.actor, "Lab", None)
+        self.assertEqual(unassigned(), set())
+        subprocess.run(["git", "remote", "set-url", "origin", "https://github.com/team/other"], cwd=api, check=True)
+        self.assertEqual(unassigned(), {back})
+        moved = web.rename(self.cwd / "moved")
+        self.assertEqual(unassigned(), {front, back})
+        web.symlink_to(moved)
+        self.assertEqual(unassigned(), {front, back})
+        with self.jobs.transaction() as conn:
+            memory_scope.configure_project(conn, self.actor, "Store", None)
+        page = monitor_snapshot(self.root, self.actor, service)
+        self.assertEqual((page["projects"], page["total"]), ({}, 2))
 
     def test_log_removal_commits_after_both_unlinks_and_is_retryable(self):
         ident = self.submit("false", "remove")
@@ -425,6 +507,96 @@ os._exit(0)
         self.assertEqual(self.jobs.claim()["id"], ids[2])
         self.assertIsNone(self.jobs.claim())
         self.assertEqual(self.status(ids[1])["state"], "QUEUED")
+
+    def test_json_in_google_header_is_withheld_even_on_traceback(self):
+        # putheader fails locally, before endheaders could open a connection.
+        task = """import http.client, json
+client = http.client.HTTPConnection("example.invalid")
+client.putrequest("GET", "/")
+payload = json.dumps({"token": "ya29." + "fixture-local-only"}, indent=2)
+client.putheader("Authorization", "Bearer " + payload)
+"""
+        ident = self.submit([sys.executable, "-c", task], "bad-header")
+        run_pending(self.jobs, enabled=lambda: True)
+        result = self.jobs.evidence(self.actor, ident, "stderr", 0, 64)
+        self.assertEqual((result["state"], result["error"]), ("FAILED", "CREDENTIAL_OUTPUT_BLOCKED"))
+        self.assertEqual((self.jobs.logs / ident / "stderr").read_bytes(), b"")
+        self.assertTrue(result["log"]["withheld"])
+        self.assertFalse(result["log"]["capture_complete"])
+        self.assertEqual((result["log"]["text"], result["log"]["bytes_base64"]), ("", ""))
+
+    def test_fragmented_credential_stops_only_its_job_and_never_replays(self):
+        task = """import os, time, pathlib
+os.write(1, b'{"accessTo')
+time.sleep(0.1)
+os.write(1, b'ken":"fixture-ephemeral"}')
+time.sleep(3)
+pathlib.Path("retried").touch()
+"""
+        argv = [sys.executable, "-c", task]
+        ident = self.submit(argv, "fragmented")
+        other = self.root / "other"
+        other.mkdir()
+        healthy = self.jobs.submit(self.actor, ["sh", "-c", "sleep 0.3; echo done"],
+                                   str(other), "ordinary")["job_id"]
+        run_pending(self.jobs, enabled=lambda: True)
+        self.assertEqual(self.status(ident)["error"], "CREDENTIAL_OUTPUT_BLOCKED")
+        self.assertEqual(self.status(ident)["cleanup"], "confirmed")
+        self.assertFalse((self.cwd / "retried").exists())
+        self.assertEqual(self.submit(argv, "fragmented"), ident)
+        self.assertFalse(self.jobs.running())
+        self.assertEqual((self.jobs.logs / ident / "stdout").read_bytes(), b"")
+        self.assertEqual(self.status(healthy)["state"], "SUCCEEDED")
+        self.assertEqual(self.jobs.evidence(self.actor, healthy, "stdout", 0, 10)["log"]["text"], "done\n")
+
+    def test_legacy_log_is_checked_before_pagination_without_rewriting_it(self):
+        ident = self.submit(["true"], "legacy")
+        run_pending(self.jobs, enabled=lambda: True)
+        path = self.jobs.logs / ident / "stderr"
+        token = b"fixture-local-only"
+        original = b"diagnostic\nAuthorization: Bearer " + token + b"\n"
+        path.write_bytes(original)
+        for cursor in (0, original.index(b"fixture") + 1):
+            page = self.jobs.evidence(self.actor, ident, "stderr", cursor, 3)["log"]
+            self.assertTrue(page["withheld"])
+            self.assertFalse(page["capture_complete"] or page["has_more"])
+            self.assertEqual((page["text"], page["bytes_base64"]), ("", ""))
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_guard_keeps_indicators_across_every_split_and_preserves_safe_bytes(self):
+        text = "fixture-only"
+        value = text.encode()
+        header = base64.urlsafe_b64encode(b'{"alg":"none"}').rstrip(b"=")
+        payload = base64.urlsafe_b64encode(b'{"fixture":true}').rstrip(b"=")
+        for indicator in (b"ya29." + value, json.dumps({"access_token": text}).encode(),
+                          b"clientSecret=" + value, b"Authorization: Bearer " + value,
+                          b'{"refresh_token":\n"' + value + b'"}', header + b"." + payload + b"."):
+            for split in range(1, len(indicator)):
+                guard = OutputGuard()
+                first = guard.feed(b"x" * 16383 + b" " + indicator[:split])
+                second = guard.feed(indicator[split:])
+                self.assertTrue(guard.blocked)
+                self.assertFalse((first + second).strip(b"x "))
+                self.assertEqual(guard.feed(b""), b"")
+        guard = OutputGuard()
+        chunks = [b"access_token: null\n", b"gcloud auth print-access-token\n",
+                  b"Bearer authentication failed\n", b"client_secret = os.getenv(name)\n",
+                  b"Authorization: Bearer [redacted]\n", b"\0\xff" * 12000, b""]
+        self.assertEqual(b"".join(guard.feed(chunk) for chunk in chunks), b"".join(chunks))
+        self.assertFalse(guard.blocked)
+
+    def test_only_complete_masks_are_safe_in_fragmented_job_output(self):
+        for prefix, end in ((b"Authorization: Bearer ", b"\n"), (b'{"accessToken":"', b'"}\n'),
+                            (b"clientSecret=", b" ")):
+            for suffix, blocked in ((b"REDACTED" + end, False), (b"redacted", False),
+                                    (b"REDACTED-more", True), (b"redact", True),
+                                    (b"REDACTED" + end + prefix + b"fixture-value", True)):
+                line = prefix + suffix
+                guard = OutputGuard()
+                output = b"".join(guard.feed(bytes([byte])) for byte in line) + guard.feed(b"")
+                self.assertEqual(guard.blocked, blocked)
+                if not blocked:
+                    self.assertEqual(output, line)
 
     def test_exit_signal_pagination_and_git_independent_command(self):
         ident = self.submit([sys.executable, "-c", "import sys; sys.stdout.write('x'*300000); sys.exit(7)"], "one")

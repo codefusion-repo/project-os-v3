@@ -176,7 +176,7 @@ class WizardReviewFixes(unittest.TestCase):
                 project = kit / 'project'
                 selector.project_local.save_config(project, {'version': 2, 'name': 'fixture', 'repositories': ['org/main', 'org/api', 'org/mobile'],
                                                               'prompt_dir': '.project-os/prompts'})
-                entries = ['/repo', selection, 'review_for_close', '', '', '', '', '', 'g', 's']
+                entries = ['/repo', selection, 'review_for_close', '', '', '', '', 'g', 's']
                 result = run(root / 'out', input_text='\n'.join(entries) + '\n', kit=kit)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('Repositorios del proyecto:', result.stdout)

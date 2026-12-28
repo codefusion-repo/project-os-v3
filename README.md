@@ -76,7 +76,7 @@ Este paso es opcional. Necesitas ChatGPT web con permiso para añadir y usar ser
 
 ### 1. Crear el túnel
 
-1. En [Platform → Tunnels](https://platform.openai.com/settings/organization/tunnels), crea o elige un túnel dedicado y asócialo al workspace de ChatGPT. Para crear o editar necesitas **Tunnels Read + Manage**. Guarda su ID y la URL MCP exacta `https://api.openai.com/v1/mcp/ID_DEL_TUNEL`, sin barra final.
+1. En [Platform → Tunnels](https://platform.openai.com/settings/organization/tunnels), crea o elige un túnel para Luchtar y asócialo al workspace de ChatGPT. Reutiliza ese mismo túnel para todos los proyectos. Para crear o editar necesitas **Tunnels Read + Manage**. Guarda su ID y la URL MCP exacta `https://api.openai.com/v1/mcp/ID_DEL_TUNEL`, sin barra final.
 2. En [API keys](https://platform.openai.com/settings/organization/api-keys) crea una clave de ejecución **Restricted** con **Tunnels Read + Use**. El titular y quien selecciona el túnel al crear el complemento necesitan ese permiso de uso. Reserva la clave para el campo oculto de la TUI. Nunca la envíes al chat.
 
 ### 2. Preparar WorkOS
@@ -100,7 +100,7 @@ Elige **Conceder acceso Browser** solo si aceptas dar a esa identidad acceso a u
 ### 4. Autorizar el complemento y probarlo
 
 1. En [Plugins de ChatGPT](https://chatgpt.com/plugins) pulsa **+ → Add custom MCP server**. Ponle un nombre, selecciona **Connection → Tunnel** y el túnel asociado. Elige **OAuth** con **CIMD**. Si se pide emisor, introduce el dominio AuthKit. Revisa la advertencia, acepta si corresponde y pulsa **Create as a plugin**. Instálalo en el workspace autorizado y completa el inicio de sesión y el consentimiento de WorkOS con el usuario dedicado.
-2. Selecciónalo con `@` en una conversación. Pide consultar `health` y confirma la revisión y el estado. En Local Bridge pulsa **Actualizar estado** y comprueba la conexión de esa sesión. Pide `methodology_context` con el workflow, skills y templates pertinentes. Antes de modificar nada verifica `complete=true` y el SHA aplicable. Si el estado es limitado, resuelve el diagnóstico antes de enviar trabajo.
+2. Selecciónalo con `@` en una conversación. Pide consultar `health` y confirma la revisión y el estado. En Local Bridge pulsa **Actualizar estado** y comprueba la conexión de esa sesión. Pide `methodology_context()` sin argumentos. Comprueba que recibes solo `PROJECT_OS.md`, `complete=true` y el SHA de `health`. Si el estado es limitado, resuelve el diagnóstico antes de enviar trabajo.
 3. Prueba un Job sin efectos externos. En un alta nueva puedes pedir lo siguiente, ajustando primero la carpeta si tu usuario es otro.
 
    > Autorizo un único Job de prueba en `/home/projectos`. Usa `submit_terminal_job` con `command: ["pwd"]` y una `request_key` nueva. Consulta `get_job_status` y `get_job_evidence`. Indica el ID, la salida, el código de salida y la limpieza.
@@ -128,9 +128,10 @@ Con un túnel tienes las acciones a la vista. Con varios, selecciona su nombre o
 
 ## Trabajo cotidiano
 
-Guarda el código en el sistema de archivos Linux. **Proyectos** permite recordar carpetas sin conceder acceso. Indica al agente el resultado, la carpeta o repositorio y los efectos autorizados. Puedes pedir un prototipo local, compilar y probar un proyecto o preparar un PR con evidencia. [Project OS](PROJECT_OS.md) organiza el trabajo desde las reglas de cada repositorio hasta la revisión.
+Guarda el código en el sistema de archivos Linux. En **Proyectos** administras la memoria de los agentes. Puedes trabajar en cualquier carpeta sin darla de alta. Indica al agente el resultado, la carpeta o repositorio y los efectos autorizados. Puedes pedir un prototipo local, compilar y probar un proyecto o preparar un PR con evidencia. [Project OS](PROJECT_OS.md) organiza el trabajo desde las reglas de cada repositorio hasta la revisión.
 
-- Sigue hasta siete Jobs compatibles en **Job Monitor**. La misma clave y entrada recuperan el Job original. Para cancelar usa `cancel_job`. Ante una interrupción pide `reconcile_job` y comprueba la limpieza y los efectos remotos antes de reintentar.
+- Para retomar una decisión, consulta la [memoria del proyecto](docs/PRODUCT.md#memoria-compartida). En **Proyectos → Crear proyecto** marca uno o varios repositorios detectados o ingresa una ruta. **Guardar proyecto** activa una sola memoria para todos los miembros. Configura la referencia una sola vez en las instrucciones privadas del proyecto de ChatGPT. Todos tus proyectos pueden usar el mismo Bridge y túnel.
+- Sigue hasta siete Jobs simultáneos en **Job Monitor**. Usa **Filtrar por proyecto** para ver juntos los Jobs de todos sus repositorios. La misma clave y entrada recuperan el Job original. Para cancelar usa `cancel_job`. Ante una interrupción pide `reconcile_job` y comprueba la limpieza y los efectos remotos antes de reintentar.
 - Para conservar un archivo pide registrarlo como artefacto. Verifica el tamaño y SHA-256 de la descarga. Un Job exitoso por sí solo no acredita entrega.
 - Al salir de la TUI abierta desde Windows con `luchtar`, la sesión de WSL sigue abierta mientras se ejecuta Local Bridge o su mantenimiento. Puedes cerrar PowerShell y volver a abrir la TUI con `luchtar`. Cerrar la interfaz **mantiene el acceso autorizado**. Terminar la distribución, apagar WSL o reiniciar Windows interrumpe la sesión. Luchtar no activa el inicio automático.
 - Antes de desconectar o reemplazar herramientas revisa los Jobs. En una emergencia, **Detener servicio y retirar acceso** revoca todos los permisos locales de Browser y detiene Bridge. Puede interrumpir tareas y conserva el historial. Revoca por separado las autorizaciones de WorkOS y los proveedores cuando corresponda.

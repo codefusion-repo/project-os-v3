@@ -36,6 +36,35 @@ class Infisical(unittest.TestCase):
         setup.save_infisical_machine(credentials("one"))
         self.ui = RecordingUI()
         self.admin = tui.Administration(selector, setup, ui=self.ui)
+        self.profiles = ["personal"]
+        self.probe = self.enterContext(patch.object(setup, "probe", side_effect=self.browser_probe))
+        self.launch = self.enterContext(patch.object(setup, "execute", side_effect=self.browser_launch))
+
+    def browser_probe(self, argv, *, cwd):
+        self.assertEqual(cwd, "/")
+        if argv == ["infisical", "profile", "list", "--silent"]:
+            if not self.profiles:
+                return 0, ""
+            header = "CURRENT  NAME  EMAIL  ORGANIZATION  SESSION  DOMAIN  DIRECTORY SCOPES"
+            return 0, "\n".join([header, *[("* " if i == 0 else "  ") + name +
+                                         "  hidden@example.invalid  Org  active  example.invalid  -"
+                                         for i, name in enumerate(self.profiles)]])
+        self.assertEqual(argv[:-1], ["infisical", "login", "status", "--json", "--profile"])
+        self.assertIn(argv[-1], self.profiles)
+        return 0, json.dumps({"sessions": [{"principalType": "user", "status": "authenticated",
+                                            "verification": {"state": "verified"}, "profile": argv[-1]}]})
+
+    def browser_launch(self, argv, *, cwd):
+        self.assertEqual(cwd, "/")
+        if argv[:3] == ["infisical", "login", "--save-as"]:
+            self.assertNotIn(argv[3], self.profiles)
+            self.profiles.append(argv[3])
+        elif argv[:3] == ["infisical", "login", "--profile"]:
+            self.assertIn(argv[3], self.profiles)
+        else:
+            self.assertEqual(argv, ["infisical", "profile", "delete", argv[3], "--local-only"])
+            self.profiles.remove(argv[3])
+        return 0
 
     def menu(self, choices, entries=()):
         self.ui.menu = Mock(side_effect=[*choices, "back"])
@@ -43,16 +72,98 @@ class Infisical(unittest.TestCase):
         with patch.object(setup, "native_detect", return_value="Instalado"):
             self.admin.native("Infisical")
 
+    def test_browser_add_verify_reconnect_and_disconnect_are_scoped(self):
+        self.menu(["add", "browser"], ["team"])
+        self.launch.assert_called_once_with(["infisical", "login", "--save-as", "team"], cwd="/")
+        self.assertEqual(self.profiles, ["personal", "team"])
+        self.assertIn("Sesión de navegador verificada", str(self.ui.shown))
+        self.assertNotIn("hidden@", str(self.ui.menu.call_args_list))
+        self.menu(["browser:team", "verify", "browser:team", "repair"])
+        self.launch.assert_called_with(["infisical", "login", "--profile", "team"], cwd="/")
+        checks = [call.args[0] for call in self.probe.call_args_list if "status" in call.args[0]]
+        self.assertEqual(checks, [["infisical", "login", "status", "--json", "--profile", "team"]] * 3)
+        self.menu(["browser:team", "disconnect"])
+        self.assertEqual(self.profiles, ["personal"])
+        self.assertEqual(setup.read_infisical_machine(), credentials("one"))
+        self.login.assert_not_called()
+
+    def test_declining_or_cancelling_never_opens_login_or_saves(self):
+        for choices, entries in [(["add"], [""]), (["add", "back"], ["team"]),
+                                 (["add", "machine", "back"], ["team"]),
+                                 (["add", "machine", "https://eu.infisical.com"], ["team", "id", ""])]:
+            self.menu(choices, entries)
+        self.ui.consented = False
+        self.menu(["add", "browser"], ["team"])
+        self.menu(["browser:personal", "disconnect"])
+        self.menu(["add", "machine", "https://eu.infisical.com"], ["team", "id", "fixture"])
+        self.assertEqual(setup.infisical_accounts(), ["default"])
+        self.launch.assert_not_called()
+        self.login.assert_not_called()
+
+    def test_native_discovery_ignores_ambient_login_and_telemetry(self):
+        with patch.dict(os.environ, {"INFISICAL_PROFILE": "other", "DO_NOT_TRACK": "0"}):
+            env = setup.native_environment(["infisical", "profile", "list"])
+        self.assertEqual(env["DO_NOT_TRACK"], "1")
+        self.assertNotIn("INFISICAL_PROFILE", env)
+        self.assertNotIn("INFISICAL_TOKEN", env)
+        self.profiles = ["existing@example.invalid", "team"]
+        self.assertEqual(setup.infisical_profiles(), self.profiles)
+
+    def test_failed_browser_login_and_uncertain_removal_are_not_success(self):
+        self.launch.side_effect = None
+        self.launch.return_value = 1
+        self.menu(["add", "browser"], ["new"])
+        self.assertIn("interrumpido o fallido", str(self.ui.shown))
+        self.assertFalse(any("status" in call.args[0] for call in self.probe.call_args_list))
+        self.launch.return_value = 0
+        self.menu(["browser:personal", "disconnect"])
+        self.assertIn("Retirada sin confirmar", str(self.ui.shown))
+        self.assertEqual(self.profiles, ["personal"])
+        self.login.assert_not_called()
+
+    def test_human_profile_must_match_and_listing_failure_never_replaces(self):
+        for profile in ("personal", None):
+            row = {"principalType": "user", "status": "authenticated", "profile": profile,
+                   "verification": {"state": "verified"}}
+            run = Mock(return_value=(0, json.dumps({"sessions": [row]})))
+            self.assertEqual(setup.infisical_user_status(run, "team"), "unconfirmed")
+        for response in ((0, "unexpected output"), (1, "")):
+            with patch.object(setup, "probe", return_value=response):
+                self.menu(["add", "browser"], ["team"])
+        self.menu(["add"], ["personal"])
+        with patch.object(setup, "infisical_profiles", side_effect=[[], [], ["team"], ["team"]]):
+            self.menu(["add", "browser"], ["team"])
+        self.launch.assert_not_called()
+        self.login.assert_not_called()
+
+    def test_unsafe_neighbor_and_unavailable_profiles_do_not_disable_machine_add(self):
+        setup.infisical_machine_path("bad").symlink_to(setup.infisical_machine_path())
+        with patch.object(setup, "probe", return_value=(1, "")):
+            self.menu(["add", "machine", "https://eu.infisical.com"], ["team", "id", "fixture"])
+        rows = self.ui.menu.call_args_list[-1]
+        self.assertEqual([name for name, _ in rows.args[1]],
+                         ["account:default", "account:team", "add", "versions", "back"])
+        self.assertIn("inseguros", str(rows.kwargs))
+        with self.assertRaises(OSError):
+            setup.infisical_selection(None)
+        self.assertEqual(setup.read_infisical_machine("team")["INFISICAL_DOMAIN"], "https://eu.infisical.com")
+        self.launch.assert_not_called()
+
     def test_menu_selects_one_method_and_one_destination(self):
-        self.menu(["add", "https://eu.infisical.com"], ["team", "id-two", "fixture-two"])
+        self.menu(["add", "machine", "https://eu.infisical.com"], ["team", "id-two", "fixture-two"])
+        self.assertIn("Nombre local", self.ui.entry.call_args_list[0].args[0])
+        self.assertEqual(self.ui.menu.call_args_list[1].args, ("Infisical · team", [
+            ("browser", "Iniciar con navegador"), ("machine", "Machine Identity · Universal Auth"),
+            ("back", "Volver")]))
+        self.launch.assert_not_called()
         self.assertEqual(setup.infisical_machine_path("team").stat().st_mode & 0o777, 0o600)
         self.assertTrue(all(call.kwargs["secret"] for call in self.ui.entry.call_args_list[1:]))
         with (patch.object(setup, "infisical_user_status", return_value="verified") as user,
               patch.object(setup, "bounded_export", return_value=json.dumps([export_row("private")])) as export):
-            self.menu(["account:user", "verify", "account:team", "target"], ["project", "stage", "/api"])
+            self.menu(["browser:personal", "verify", "account:team", "target"], ["project", "stage", "/api"])
             user.assert_called_once()
             rows, human, _, machine = [call.args[1] for call in self.ui.menu.call_args_list[:4]]
-            self.assertEqual([key for key, _ in rows], ["account:user", "account:default", "account:team",
+            self.assertEqual([key for key, _ in rows], ["browser:personal", "account:default", "account:team",
                                                         "add", "versions", "back"])
             self.assertNotIn("target", dict(human))
             self.assertIn("target", dict(machine))
@@ -75,6 +186,8 @@ class Infisical(unittest.TestCase):
         self.ui.consented = True
         self.login.side_effect = ValueError("INFISICAL_HTTP_403")
         self.menu(["account:default", "repair", "https://eu.infisical.com"], ["rotated", "fixture-new"])
+        self.assertIn("HTTP 403", str(self.ui.shown))
+        self.assertNotIn("fixture-new", str(self.ui.shown))
         self.assertEqual(setup.read_infisical_machine(), credentials("one"))
         self.login.side_effect = None
         self.menu(["account:default", "repair", "https://eu.infisical.com"], ["rotated", "fixture-new"])

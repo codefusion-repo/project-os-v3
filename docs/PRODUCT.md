@@ -7,7 +7,7 @@
 | Superficie | Responsabilidad |
 |---|---|
 | Windows | `luchtar` selecciona una Ubuntu dedicada, coordina la preparación y abre la TUI. Solo la autoridad Windows puede confirmar las propuestas administrativas. |
-| Ubuntu | El usuario operativo conserva herramientas, sesiones y proyectos en Linux. La TUI administra una distribución por ruta gestionada. La lista de proyectos es una preferencia privada. |
+| Ubuntu | El usuario operativo conserva herramientas, sesiones y proyectos en Linux. La TUI administra una distribución por ruta gestionada. **Proyectos** gestiona la memoria privada del operador. Las cuentas de proveedores se administran en **Integraciones**. |
 | ChatGPT | GitHub Connector opera sobre GitHub con permisos propios. [Local Bridge](../local-bridge/README.md) ejecuta Jobs en Ubuntu. Codex es una CLI opcional que comparte el mismo terminal y usuario. |
 
 En el WSL dedicado selecciona el destino por su identificador nativo. AWS admite varios perfiles de IAM Identity Center, OCI varios perfiles de firma API y Google Cloud y Firebase varias cuentas nativas con selección de proyecto por operación. Supabase, Vercel y Netlify admiten sesiones de CLI aisladas por cuenta. Cloudflare separa los API tokens de Workers por ID de cuenta. Las credenciales de servicio permanecen separadas de las sesiones del operador.
@@ -28,11 +28,14 @@ En Ubuntu, `luchtar integrations` devuelve metadatos locales. Un receipt con cam
 
 ### Infisical
 
-**Integraciones → Infisical** separa **Usuario** (navegador, SSO o CLI) de las cuentas de [Universal Auth](https://infisical.com/docs/documentation/platform/identities/universal-auth). **Agregar cuenta** guarda la instancia HTTPS y los datos de máquina en un archivo privado 0600 por nombre local. Elige un nombre no sensible de hasta 64 caracteres alfanuméricos ASCII con punto, guion o guion bajo, empezando por letra o número. `user` está reservado. La identidad original conserva su archivo y se llama `default`.
+En **Integraciones → Infisical → Agregar cuenta** escribe un **nombre local** y elige cómo iniciar sesión. Usa hasta 64 letras o números ASCII, puntos, guiones o guiones bajos. Empieza con una letra o un número. Evita datos sensibles. `user` está reservado. Para la máquina original usa `default` en minúsculas.
 
-Abre una fila para **Verificar conexión**, **Reconectar cuenta** (también permite rotar las credenciales) o **Desconectar cuenta**. La sustitución requiere confirmación y autenticación correcta. Retirar una máquina elimina solo sus datos locales. El PAT de Netlify depende de `default`. Al retirarla, el servicio queda sin acceso aunque haya otras máquinas.
+- **Iniciar con navegador** abre el acceso de Infisical, incluido SSO. La CLI guarda un perfil con ese nombre. El primero puede quedar como predeterminado. Las operaciones sobre una fila apuntan a su perfil explícito. Si la CLI no admite perfiles, actualízala desde el menú de versiones.
+- **Machine Identity · [Universal Auth](https://infisical.com/docs/documentation/platform/identities/universal-auth)** pide la instancia HTTPS, el Client ID y el Client Secret en la terminal local. Los dos campos privados se ocultan. Luchtar verifica la autenticación antes de guardar los datos de la cuenta en un archivo privado 0600.
 
-ChatGPT resuelve la cuenta y el destino para cada Job desde el encargo. Mantén la salida de `--accounts` en privado. Si hay una sola máquina puedes omitir `--account NOMBRE`. Si hay varias, elige una explícitamente y pide el dato que falte si hay ambigüedad. Fija el nombre en automatizaciones que deban conservar la misma identidad. La cuenta determina la instancia. El proyecto, entorno y ruta se indican por operación, sin guardar secretos en preferencias.
+Selecciona una cuenta para **Verificar conexión**, **Reconectar cuenta** con el mismo método o **Desconectar cuenta**. La desconexión retira solo la configuración local seleccionada. Una sesión de navegador eliminada localmente puede seguir vigente en el servidor. Para rotar las credenciales de una máquina usa **Reconectar cuenta**. Si falla la autenticación, se conservan las anteriores. El PAT de Netlify depende de la máquina `default`, incluso si hay otras cuentas.
+
+ChatGPT resuelve la cuenta y el destino para cada Job desde el encargo. El comando `--accounts` enumera solo las máquinas. Mantén la salida en privado. `--verify user` consulta la sesión predeterminada. Para comprobar otro perfil de navegador, elige su fila en el menú. Si hay una sola máquina puedes omitir `--account NOMBRE`. Si hay varias, elige una explícitamente y pide el dato que falte si hay ambigüedad. Fija el nombre en automatizaciones que deban conservar la misma identidad. La cuenta determina la instancia. El proyecto, entorno y ruta se indican por operación, sin guardar secretos en preferencias.
 
 ```sh
 luchtar infisical --accounts
@@ -290,9 +293,73 @@ luchtar play --publish-internal --account "$CUENTA" --service-account "$SERVICIO
 
 Solo la relectura de la versión como `PUBLISHED` devuelve 0. Otro estado observado devuelve 3 y requiere seguimiento. Tras un error o interrupción, consulta el track con `--verify` y contrasta la edición, el código de versión y el bundle en Play Console antes de decidir si procede reintentar. Una edición sin commit puede seguir abierta hasta caducar. No hay reintento automático ni rollback de una versión distribuida.
 
+## Memoria compartida
+
+Cada operador tiene un historial por proyecto. Frontend, backend y otros repositorios del mismo proyecto comparten decisiones, versiones, sugerencias y búsquedas. Los reportes de ejecución quedan en GitHub. Un solo Bridge, túnel y complemento sirven para todos los proyectos.
+
+### Alta inicial de un proyecto
+
+1. En **Proyectos → Crear proyecto** escribe el nombre. Luchtar busca checkouts en tu directorio personal y muestra el origen GitHub y la ruta local. Marca uno o varios con Espacio. Si falta uno, usa **Ingresar ruta de repositorio**. Una subcarpeta se resuelve a la raíz del checkout.
+2. Comprueba los repositorios marcados y elige **Guardar proyecto**. Compartirán el historial completo, incluidos los recuerdos disponibles de la 2.8. Para cancelar antes de guardar, pulsa Esc o selecciona **Volver**.
+3. En las instrucciones privadas del proyecto de ChatGPT usa la [entrada de Browser Chat](../adapters/browser-chat.md). Sustituye el JSON vacío por la salida de Luchtar, que contiene únicamente `project_ref`. Nunca lo pegues en el chat, en un informe ni en un archivo del repositorio. Al actualizar desde la 2.8 refresca el catálogo del complemento para que `memory_context` acepte la referencia y deje de pedir un repositorio.
+
+La búsqueda local es acotada. Excluye la instalación central y admite el checkout de desarrollo de Luchtar. Las rutas privadas de la lista anterior sirven para localizar repositorios, incluso si quedaron fuera de la búsqueda. Luchtar conserva esa lista sin modificarla. Detectar un repositorio no activa la memoria ni concede acceso.
+
+En **Proyectos** selecciona un proyecto para consultar su estado y sus miembros. **Editar repositorios** parte de la selección actual. Si falta un checkout, ingresa su ruta o desmárcalo para retirarlo. Si el proyecto o los orígenes cambiaron mientras elegías, Luchtar rechaza la operación. Vuelve a abrir el proyecto para revisar la selección actual. **Mostrar referencia de Browser Chat** recupera la referencia vigente. En **Job Monitor → Filtrar por proyecto** puedes consultar [todos los Jobs de sus repositorios](../local-bridge/README.md#admisión-y-limpieza).
+
+En una terminal interactiva, `luchtar memory bind` también guarda el proyecto en un paso. Ejecuta este ejemplo en la carpeta que contiene ambos checkouts.
+
+```sh
+luchtar memory bind "Tienda" ./frontend ./backend
+luchtar memory projects
+```
+
+Para un proyecto nuevo sin rutas se toma el checkout actual. Para uno existente, `luchtar memory bind "Tienda"` recupera la referencia o reactiva el proyecto. Si especificas rutas reemplazas la lista completa, igual que con **Editar repositorios**. Mantener el proyecto activo conserva su referencia. Un cambio de miembros invalida los permisos anteriores de chats y Jobs. El siguiente acceso de Browser Chat requiere otra lectura con la misma referencia.
+
+Al elegir **Desactivar memoria** o ejecutar `luchtar memory unbind "Tienda"`, confirma el nombre para revocar el acceso sin borrar notas. Para cambiar los miembros antes de devolverles acceso, usa **Editar repositorios y reactivar**. Al reactivar se genera otra referencia. Reemplaza el bloque privado. Un chat asociado nunca puede pasar a otro proyecto.
+
+### Primer acceso y continuidad
+
+Al abrir una conversación el agente envía el bloque privado a `memory_context`. Recibe `project`, `repositories` y la memoria. En el mismo chat puede omitir la referencia. Si el operador tiene dos repositorios con el PR #17 y el encargo no los distingue, confirma cuál debe modificarse. Ambos comparten la misma memoria.
+
+En terminal, abre cualquiera de los checkouts registrados. La CLI exige un origen GitHub local verificable. Un Job requiere también el permiso de la conversación en el momento de enviarlo. Desde un checkout ajeno no podrá abrir la memoria. El nombre opcional después de `read`, `suggest` o `write` solo verifica el origen. Si un repositorio pertenece a varios proyectos activos, la terminal independiente rechaza la ambigüedad con `MEMORY_AMBIGUOUS_PROJECT`. Un Job con asociación válida puede distinguirlos. Ante un desacuerdo detén el acceso y revisa la configuración del proyecto.
+
+Ejemplo para un proyecto de ensayo vacío. Desde el frontend comprueba la versión y utiliza la última observada.
+
+```sh
+luchtar memory read
+luchtar memory write <<'JSON'
+{"request_key":"fechas-1","expected_version":0,"topic":"api.fechas","kind":"decision","summary":"La API entrega fechas UTC en formato ISO 8601.","repositories":["equipo/frontend","equipo/backend"]}
+JSON
+```
+
+Desde el backend verifica la misma decisión con `luchtar memory read --after 0`. En Browser Chat pide los cambios desde la versión 0. La etiqueta de repositorios aporta contexto y nunca crea un segundo historial.
+
+### Migración desde la 2.8
+
+Al guardar un proyecto nuevo se incorporan los historiales disponibles de sus repositorios y de las parejas que siguen enlazadas dentro del conjunto. El resultado muestra cuántas versiones se incorporaron de cada origen. Las notas se copian una vez, se ordenan por fecha y se ajustan las referencias entre versiones. Si varios recuerdos usan el mismo tema, el último queda vigente y los anteriores siguen accesibles. Los originales permanecen intactos. Las altas posteriores y la edición de miembros no duplican esos datos. Las asociaciones por conversación de la 2.8 no conceden permisos en la 2.8.1.
+
+### Consultar y proponer
+
+Empieza con los temas vigentes. Usa `--after` al retomar, `--topic` para un tema o `--version` para un antecedente. Al buscar, comprueba `current`, los límites y `needs_verification`. Amplía solo si falta información. Una coincidencia ampliada es una pista que requiere comprobación.
+
+```sh
+luchtar memory read --query "renovación de sesión" --expand
+luchtar memory read --query "renovación de sesión" --depth 1 --max-tokens 2048
+luchtar memory suggest <<'JSON'
+{"fragments":["Decisión: la vista conserva el formulario durante la renovación de sesión."]}
+JSON
+```
+
+En Browser Chat usa `search.query`, `search.expand` y `search.depth`. Las [sugerencias](../local-bridge/README.md#extracción-selectiva) requieren revisión y escritura explícita. Comprueba fuentes y permisos aparte con `github_context` para issues y con GitHub para PR. Consulta el [contrato de memoria](../local-bridge/README.md#memoria-de-proyecto), el [modelo local opcional](../local-bridge/README.md#modelo-local-opcional) y el [reordenador](../local-bridge/README.md#reordenación-por-relevancia). Para usar la 2.8.1 actualiza la distribución, el runtime y el catálogo MCP.
+
 ## Selector opcional de Project OS
 
-El selector prepara un prompt privado a partir de los objetos Git verificados de la metodología central. No ejecuta el encargo. Ejemplo desde la carpeta del proyecto con el repositorio y el número de issue correspondientes.
+Usa [el adaptador de Browser Chat](../adapters/browser-chat.md) en las instrucciones del proyecto de ChatGPT y [el de terminal](../adapters/terminal-agent.md) en `AGENTS.md`. En instalaciones anteriores sustituye los puntos de entrada durante la adopción autorizada y conserva las notas técnicas propias. No se modifican automáticamente los proyectos existentes.
+
+`luchtar --methodology` muestra el SHA y el contenido verificado de `PROJECT_OS.md` sin guardar un prompt. Browser Chat obtiene el mismo archivo con `methodology_context()`. Si migras desde la selección de documentos, quita los argumentos `workflow`, `skills` y `templates` de esa llamada y actualiza el esquema MCP del cliente.
+
+El selector prepara el encargo sin ejecutarlo. `--workflow` sigue identificando la operación. Elimina `--skill` de llamadas antiguas. Para un prototipo usa `--prototype` con el objetivo. Por ejemplo, desde la carpeta del proyecto sustituye el repositorio y el número de issue.
 
 ```sh
 luchtar --list

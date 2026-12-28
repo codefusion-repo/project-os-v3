@@ -1,7 +1,6 @@
 """Administration of the reviewed local installation and its private evidence."""
 import argparse
 from collections import Counter
-from functools import lru_cache
 from heapq import merge
 from contextlib import ExitStack, closing, nullcontext
 import json
@@ -258,10 +257,52 @@ def status(root, verifier, maintenance):
     return result
 
 
+def _monitor_projects(queue, actor, filtered):
+    from .memory_scope import project_list
+
+    if queue is None:
+        return {}, {}, []
+    with queue.transaction(write=False) as conn:
+        projects = {item["project"]: item["repositories"]
+                    for item in project_list(conn, actor) if item["active"]}
+        # Resolve Git identities outside the read transaction. Unfiltered pages
+        # only need the visible rows, even with a long history of Jobs.
+        paths = [row[0] for row in conn.execute(
+            "SELECT DISTINCT cwd FROM jobs WHERE principal=?", (actor,))] if projects and filtered else []
+    owners = {}
+    for name, repositories in projects.items():
+        for repository in repositories:
+            owners[repository] = name if repository not in owners else ""
+    return {name: len(repos) for name, repos in projects.items()}, owners, paths
+
+
+def _job_projects(paths, owners):
+    from .memory_scope import checkout_repository
+
+    if not owners:
+        return {}
+    roots = {}
+    result = {}
+    for path in paths:
+        if not path or path in result:
+            continue
+        root = checkout_scope(Path(path))
+        if root not in roots:
+            try:
+                verified = (root / ".git").is_dir() and root.resolve(strict=True) == root
+                roots[root] = owners.get(checkout_repository(root), "") if verified else ""
+            except (OSError, RuntimeError, ValueError):
+                roots[root] = ""
+        result[path] = roots[root]
+    return result
+
+
 def monitor_snapshot(state, actor, maintenance, *, page=0, focus=None, kind=None, status=None,
-                     activity=False, project=None, roots=()):
+                     activity=False, project=None, include_projects=True):
     size = 10
-    roots = set(roots)
+    queue = Jobs(state, read_only=True) if os.path.lexists(state / "jobs.sqlite3") else None
+    projects, owners, paths = _monitor_projects(queue if include_projects else None, actor, project is not None)
+    associations = _job_projects(paths, owners)
     history = []
     for record in maintenance_records(maintenance.store):
         req = record["request"]
@@ -272,24 +313,16 @@ def monitor_snapshot(state, actor, maintenance, *, page=0, focus=None, kind=None
     def order(row):
         return row["created_at"], row["type"], row["job_id"]
 
-    @lru_cache(maxsize=128)
-    def association(path):
-        if not path:
-            return ""
-        cwd = Path(path)
-        return next((str(folder) for folder in (cwd, *cwd.parents) if str(folder) in roots), "")
-
     def matches(row):
         if kind and kind != row["type"] or status and status != row["state"]:
             return False
         if activity and row["state"] not in {"QUEUED", "RUNNING", "ACCEPTED"}:
             return False
-        return project is None or project == association(row["cwd"])
+        return project is None or project == associations.get(row["cwd"], "")
 
     history.sort(key=order, reverse=True)
     counts = {"terminal": Counter(), "maintenance": Counter()}
-    source = (Jobs(state, read_only=True).monitor(actor) if os.path.lexists(state / "jobs.sqlite3")
-              else nullcontext(((), 0, 0, set())))
+    source = queue.monitor(actor) if queue else nullcontext(((), 0, 0, set()))
     # Keep the requested page and current page only. A newly admitted Job
     # may move the focused ID to a different page during a refresh.
     total, current, selected = 0, [], []
@@ -310,12 +343,111 @@ def monitor_snapshot(state, actor, maintenance, *, page=0, focus=None, kind=None
     if not selected:
         selected, page = current, max(0, (total - 1) // size)
     jobs = [dict(row) for row in selected]
+    if project is None:
+        associations = _job_projects((job["cwd"] for job in jobs), owners)
     for job in jobs:
+        job["project"] = associations.get(job["cwd"], "")
         if job["state"] == "QUEUED" and overlaps(checkout_scope(Path(job["cwd"])), scopes):
             job["cwd_overlap"] = True
-    return {"jobs": jobs, "page": page, "total": total, "counts": counts, "more": (page + 1) * size < total,
+    return {"jobs": jobs, "projects": projects, "page": page, "total": total, "counts": counts,
+            "more": (page + 1) * size < total,
             "running": running, "unconfirmed": unconfirmed, "slots": SLOT_LIMIT,
             "states": {"terminal": STATES, "maintenance": sorted(MAINTENANCE_STATES)}}
+
+
+def _memory_project(args, verifier, change):
+    """Save the local selection directly. Only revocation prompts for the project name."""
+    from . import memory, memory_scope
+
+    if "PROJECT_OS_JOB_EVIDENCE" in os.environ:
+        raise ValueError("MEMORY_LOCAL_CONFIRMATION_REQUIRED")
+    actor = verifier.subject
+    jobs = Jobs(verifier.state_dir, read_only=True)
+    with jobs.transaction(write=False) as conn:
+        if args.operation == "projects":
+            return {"projects": memory_scope.project_list(conn, actor)}
+        if not sys.stdin.isatty() or not sys.stderr.isatty():
+            raise ValueError("MEMORY_LOCAL_CONFIRMATION_REQUIRED")
+        saved = memory_scope.project(conn, actor, args.name)
+        # The TUI may have been open before a concurrent edit or revocation.
+        expected = getattr(args, "expect_revision", None)
+        if expected is not None and expected != (saved["revision"] if saved else 0):
+            raise ValueError("MEMORY_PROJECT_CHANGED")
+        previous = memory_scope.members(conn, actor, saved["project_id"]) if saved else ()
+    removing = args.operation == "unbind"
+    if removing and not saved:
+        raise ValueError("MEMORY_PROJECT_REQUIRED")
+    paths = [] if removing else args.paths or ([] if saved else [Path.cwd()])
+
+    def resolve_paths():
+        return tuple(sorted(memory_scope.checkout_repository(path) for path in paths)) or previous
+
+    selected = resolve_paths()
+    if expected is not None and paths and selected != tuple(sorted(args.expect_origin)):
+        raise ValueError("MEMORY_CHECKOUT_CHANGED")
+    with jobs.transaction(write=False) as conn:
+        sources = memory.legacy_sources(conn, actor, selected) if not saved else {}
+    print(f"Proyecto · {args.name}", file=sys.stderr)
+    if previous and selected != previous:
+        print("Miembros anteriores · " + ", ".join(previous), file=sys.stderr)
+    print("Repositorios · " + ", ".join(selected), file=sys.stderr)
+    if removing:
+        print("Se revocará el acceso de los agentes y Jobs. Se conserva el historial.", file=sys.stderr)
+        print(f"Escribe {args.name} para desactivar o pulsa Intro para cancelar.", file=sys.stderr, flush=True)
+        if sys.stdin.readline().strip() != args.name:
+            raise ValueError("MEMORY_CANCELLED")
+
+    def apply(jobs):
+        if resolve_paths() != selected:
+            raise ValueError("MEMORY_CHECKOUT_CHANGED")
+        with jobs.transaction() as conn:
+            current = memory_scope.project(conn, actor, args.name)
+            if current != saved or (not saved and sources != memory.legacy_sources(conn, actor, selected)):
+                raise ValueError("MEMORY_PROJECT_CHANGED")
+            result = memory_scope.configure_project(conn, actor, args.name, None if removing else selected)
+            if sources:
+                identity = memory_scope.project(conn, actor, args.name)["project_id"]
+                memory.import_legacy(conn, actor, identity, sources)
+            return result
+
+    result = change(apply)
+    if sources:
+        print("Historiales de la 2.8 incorporados. Se conservan los originales.", file=sys.stderr)
+        for source, count in sources.items():
+            print(f"  {source} · {count} versiones", file=sys.stderr)
+    return result
+
+
+def project_memory(args, verifier, maintenance):
+    from . import memory
+
+    def change(operation):
+        with maintenance.locked():
+            pending = maintenance.current()
+            if pending and pending["state"] not in TERMINAL:
+                raise ValueError("MAINTENANCE_BUSY_OR_UNCONFIRMED")
+            return operation(Jobs(verifier.state_dir, create=False))
+
+    if args.operation in ("projects", "bind", "unbind"):
+        return _memory_project(args, verifier, change)
+
+    jobs = Jobs(verifier.state_dir, read_only=True)
+    access = memory.Scope.terminal(jobs, verifier.subject, args.repository)
+    if args.operation == "read":
+        options = {key: getattr(args, key) for key in ("query", "depth", "max_tokens", "expand")
+                   if getattr(args, key) is not None}
+        search = memory.Search(**options) if options else None
+        return memory.context(jobs, access, after=args.after, search=search,
+                              version=args.version, topic=args.topic, limit=args.limit)
+    size = 65536 if args.operation == "suggest" else 8192
+    data = sys.stdin.buffer.read(size + 1)
+    if len(data) > size:
+        raise ValueError("MEMORY_INPUT_LIMIT")
+    if args.operation == "suggest":
+        excerpts = memory.Excerpts.model_validate_json(data)
+        return memory.suggest(jobs, access, excerpts)
+    entry = memory.Entry.model_validate_json(data)
+    return change(lambda jobs: memory.record(jobs, access, entry, surface="cli"))
 
 
 def main():
@@ -372,6 +504,31 @@ def main():
     artifact = commands.add_parser("remove-artifact")
     artifact.add_argument("artifact_id")
     commands.add_parser("remove-orphan-artifacts")
+    memory = commands.add_parser("memory").add_subparsers(dest="operation", required=True)
+    read = memory.add_parser("read")
+    suggest = memory.add_parser("suggest", help="Preview selected fragments from JSON stdin")
+    write = memory.add_parser("write", help="Read one decision or handoff from JSON stdin")
+    for operation in (read, suggest, write):
+        operation.add_argument("repository", nargs="?", help="Optional assertion against the checkout origin")
+    memory.add_parser("projects", help="List local projects without their private references")
+    bind = memory.add_parser("bind", help="Set verified checkouts or recover a project's Browser Chat reference")
+    bind.add_argument("name")
+    bind.add_argument("paths", nargs="*", type=Path, metavar="CHECKOUT")
+    unbind = memory.add_parser("unbind", help="Disable project access without deleting notes")
+    unbind.add_argument("name")
+    for action in (bind, unbind):
+        action.add_argument("--expect-revision", type=int, help=argparse.SUPPRESS)
+    bind.add_argument("--expect-origin", action="append", default=[], help=argparse.SUPPRESS)
+    page = read.add_mutually_exclusive_group()
+    page.add_argument("--after", type=int)
+    page.add_argument("--version", type=int)
+    page.add_argument("--topic")
+    page.add_argument("--query", help="Rank current notes locally")
+    read.add_argument("--expand", action="store_true", default=None,
+                      help="Use --query to look for additional corroborated matches")
+    read.add_argument("--depth", type=int, help="Follow 0–3 levels with --query (default: adaptive)")
+    read.add_argument("--max-tokens", type=int, help="Conservative entry budget with --query")
+    read.add_argument("--limit", type=int, help="Default 3 for searches, 10 for other reads")
     detail = commands.add_parser("diagnostics")
     detail.add_argument("section")
     args = parser.parse_args()
@@ -508,10 +665,20 @@ def main():
                                             tui_after=args.after)
             except DispatchSlotBusy:
                 result = {"state": "BUSY", "id": request_id(key)}
+        elif action == "memory":
+            try:
+                result = project_memory(args, verifier, maintenance)
+            except ValueError as exc:
+                code = str(exc)
+                if not (code.isupper() and len(code) <= 80 and code.replace("_", "").isalnum()):
+                    code = "INVALID_MEMORY_REQUEST"
+                parser.exit(2, code + "\n")
         elif action == "jobs":
             state = root / "state"
             if args.snapshot:
                 filters = json.loads(sys.stdin.read(1048576)) if args.page else {}
+                # A Job may inspect the queue, but cannot enumerate the operator's projects.
+                filters["include_projects"] = "PROJECT_OS_JOB_EVIDENCE" not in os.environ
                 result = monitor_snapshot(state, verifier.subject, maintenance, **filters)
             elif args.maintenance:
                 if len(args.maintenance) != 64 or any(ch not in "0123456789abcdef" for ch in args.maintenance):

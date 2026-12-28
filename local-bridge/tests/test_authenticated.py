@@ -661,6 +661,53 @@ class AuthTests(unittest.TestCase):
                     json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
                 self.assertEqual(response.status_code, expected)
 
+    def test_multiple_projects_on_one_tunnel_across_chats(self):
+        from project_os_bridge import memory_scope, tunnels
+
+        jobs = Jobs(self.root)
+        app = build_http_app(self.verifier, jobs)
+        before = (self.root / tunnels.CONTROLS).read_bytes()
+        with jobs.transaction() as conn:
+            projects = [memory_scope.configure_project(conn, SUBJECT, f"Site {i}",
+                        [f"team/front-{i}", f"team/api-{i}"]) for i in range(2)]
+        headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + self.token()}
+        with TestClient(app, base_url="https://127.0.0.1:8765") as client:
+            def request(session, method, *, error=None, **args):
+                params = {"name": "memory_" + method, "arguments": args, "_meta": {"openai/session": session}}
+                reply = client.post("/mcp", headers=headers,
+                                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+                self.assertEqual(reply.status_code, 200)
+                result = reply.json()["result"]
+                self.assertEqual(bool(result.get("isError")), bool(error), result)
+                text = result["content"][0]["text"]
+                for config in projects:
+                    self.assertNotIn(config["project_ref"], text)
+                if error:
+                    self.assertIn(error, text)
+                    return
+                return json.loads(text)
+
+            for i, config in enumerate(projects):
+                session = f"chat-{i}"
+                entry = dict(topic="format", kind="decision", request_key="same", expected_version=0,
+                             summary=f"Format {i}", repositories=[f"team/api-{i}"])
+                request(session, "record", entry=entry, error="MEMORY_PROJECT_REQUIRED")
+                request(session, "context", repository=f"team/front-{i}", error="UNKNOWN_TOOL_ARGUMENT")
+                result = request(session, "context", **config)
+                self.assertEqual(result["project"], f"Site {i}")
+                self.assertEqual(result["repositories"], [f"team/api-{i}", f"team/front-{i}"])
+                self.assertEqual(result["version"], 0)
+                request(session, "context", error="MEMORY_PROJECT_MISMATCH", **projects[1-i])
+                request(session, "record", error="MEMORY_REPOSITORY_MISMATCH",
+                        entry=dict(entry, repositories=[f"team/api-{1-i}"]))
+                self.assertEqual(request(session, "record", entry=entry)["version"], 1)
+                fresh = request(session + "-new", "context", **config)
+                self.assertEqual([n["summary"] for n in fresh["entries"]], [entry["summary"]])
+                request(session, "suggest", error="UNKNOWN_TOOL_ARGUMENT", **projects[1-i],
+                        excerpts={"fragments": ["Decisión: formato"]})
+                self.assertEqual(request(session, "context")["version"], 1)
+        self.assertEqual(before, (self.root / tunnels.CONTROLS).read_bytes())
+
     def test_concurrent_listeners_share_jobs_but_not_token_audiences(self):
         jobs = Jobs(self.root)
         other = RESOURCE + "_other"
@@ -839,7 +886,13 @@ class AuthTests(unittest.TestCase):
         import hashlib
         from project_os_bridge.worker import run_pending
 
-        jobs = Jobs(self.root)
+        state = self.root / "state"
+        state.mkdir(mode=0o700)
+        from project_os_bridge.tunnels import CONTROLS
+        self.flag.rename(state / self.flag.name)
+        (self.root / CONTROLS).rename(state / CONTROLS)
+        self.verifier = Verifier(ISSUER, RESOURCE, SUBJECT, state, jwks=self.jwks)
+        jobs = Jobs(state)
         workspace = self.root / "folder-without-git"
         workspace.mkdir()
         app = build_http_app(self.verifier, jobs)
@@ -853,8 +906,11 @@ class AuthTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 return response.json()["result"]
 
-            def tool(name, fail=False, **args):
-                result = rpc("tools/call", {"name": name, "arguments": args})
+            def tool(name, fail=False, *, session="chat-a", **args):
+                params = {"name": name, "arguments": args}
+                if session is not None:
+                    params["_meta"] = {"openai/session": session}
+                result = rpc("tools/call", params)
                 self.assertEqual(bool(result.get("isError")), fail, result)
                 return result["content"][0]["text"] if fail else json.loads(result["content"][0]["text"])
 
@@ -863,16 +919,34 @@ class AuthTests(unittest.TestCase):
             headers["MCP-Protocol-Version"] = init["protocolVersion"]
             tools = {item["name"]: item for item in rpc("tools/list", {})["tools"]}
             mutations = {"visual_exchange", "submit_terminal_job", "cancel_job", "reconcile_job",
-                         "register_artifact", "maintenance_update", "maintenance_rollback"}
+                         "register_artifact", "maintenance_update", "maintenance_rollback", "memory_record"}
             self.assertEqual(set(tools), mutations | {
                 "health", "operational_diagnostics", "list_jobs", "get_job_status", "get_job_evidence",
-                "get_artifact", "methodology_context", "maintenance_status", "github_context"})
+                "get_artifact", "methodology_context", "maintenance_status", "github_context", "memory_context",
+                "memory_suggest"})
             for name, item in tools.items():
                 self.assertEqual(item["annotations"]["readOnlyHint"], name not in mutations)
             self.assertEqual(set(tools["github_context"]["inputSchema"]["properties"]), {"repository", "numbers"})
+            schema = tools["methodology_context"]["inputSchema"]
+            self.assertEqual(set(schema["properties"]), {"expected_revision"})
+            self.assertFalse(schema.get("required"))
+            response = {"complete": True, "documents": [{"path": "PROJECT_OS.md"}]}
+            with patch("project_os_bridge.authenticated.installed_context", return_value=response) as read:
+                self.assertEqual(tool("methodology_context"), response)
+                read.assert_called_once_with(expected_revision=None)
+                tool("methodology_context", expected_revision="a" * 40)
+                read.assert_called_with(expected_revision="a" * 40)
             self.assertEqual(tools["health"]["inputSchema"].get("properties", {}), {})
+            for tool_name in ("memory_context", "memory_record", "memory_suggest"):
+                fields = tools[tool_name]["inputSchema"]["properties"]
+                self.assertFalse(set(fields) & {"repository", "shared_with"})
+                self.assertEqual("project_ref" in fields, tool_name == "memory_context")
             submit_schema = tools["submit_terminal_job"]["inputSchema"]
             self.assertEqual(set(submit_schema["required"]), {"command", "cwd", "request_key"})
+            stdin_schema = submit_schema["properties"]["stdin"]
+            self.assertEqual({option["type"] for option in stdin_schema["anyOf"]}, {"string", "null"})
+            self.assertIn("INVALID_TOOL_ARGUMENT", tool("submit_terminal_job", True, command=["true"],
+                          cwd=str(workspace), request_key="object-stdin", stdin={"fragments": []}))
             flag = submit_schema["properties"]["create_cwd"]
             self.assertEqual(flag["type"], "boolean")
             self.assertIs(flag["default"], False)
@@ -880,7 +954,7 @@ class AuthTests(unittest.TestCase):
             tool("submit_terminal_job", True, command=["true"], cwd=str(new),
                  request_key="bad-flag", create_cwd="true")
             created = tool("submit_terminal_job", command=["pwd"], cwd=str(new),
-                           request_key="new-cwd", create_cwd=True)
+                           request_key="new-cwd", create_cwd=True, stdin=None)
             self.assertFalse(new.exists())
             run_pending(jobs, enabled=self.verifier.enabled)
             self.assertEqual(tool("get_job_status", job_id=created["job_id"])["exit_code"], 0)
@@ -916,6 +990,7 @@ class AuthTests(unittest.TestCase):
             self.assertFalse(artifact_page["verified"])
             self.assertIn("INVALID_ARTIFACT_PAGE", tool("get_artifact", True, artifact_id=art["artifact_id"], cursor=999))
             self.assertEqual(tool("reconcile_job", job_id=ident)["state"], "SUCCEEDED")
+            self.check_shared_memory(tool, jobs)
             second = tool("submit_terminal_job", command=["false"], cwd=str(workspace), request_key="another")
             self.assertEqual(tool("cancel_job", job_id=second["job_id"])["state"], "CANCELLED")
             self.assertIn("MAINTENANCE_UNAVAILABLE", tool("maintenance_status", True, request_key="missing"))
@@ -929,6 +1004,181 @@ class AuthTests(unittest.TestCase):
             self.assertEqual((health["status"], health["execution_scope"], health["execution_ready"]),
                              ("limited", "overlapping_cwds", True))
             self.assertEqual(health["recovery"]["unconfirmed_process_trees"], 1)
+
+    def check_shared_memory(self, tool, jobs):
+        """Exercise a fresh CLI process in each direction using only the fixture's state."""
+        from project_os_bridge import admin
+
+        (self.root / "service").mkdir(mode=0o700, exist_ok=True)
+        config = self.root / "oauth.json"
+        config.write_text(json.dumps(dict(issuer=ISSUER, resource=RESOURCE, subject=SUBJECT)))
+        config.chmod(0o600)
+        checkout = self.root / "checkout"
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        subprocess.run(["git", "remote", "add", "origin", "https://github.com/owner/repo.git"],
+                       cwd=checkout, check=True)
+
+        backend = self.root / "backend"
+        subprocess.run(["git", "init", "-q", str(backend)], check=True)
+        subprocess.run(["git", "remote", "add", "origin", "https://github.com/owner/api"], cwd=backend, check=True)
+
+        def cli(verb, *args, entry=None, repo=None, fail=False, folder=checkout):
+            program = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
+                       "from project_os_bridge.admin import main; main()")
+            reply = subprocess.run([sys.executable, "-I", "-B", "-c", program,
+                                    str(Path(admin.__file__).parents[1]), "--root", str(self.root),
+                                    "memory", verb, *([repo] if repo else []), *args], cwd=folder,
+                                   env={k: v for k, v in os.environ.items() if k != "PROJECT_OS_JOB_EVIDENCE"},
+                                   input=json.dumps(entry), capture_output=True, text=True, timeout=20)
+            if fail:
+                self.assertNotEqual(reply.returncode, 0)
+                self.assertEqual(reply.stdout, "")
+                return reply.stderr
+            self.assertEqual(reply.returncode, 0, reply.stderr)
+            return json.loads(reply.stdout)
+
+        first = dict(request_key="mcp-1", expected_version=0, topic="handoff", kind="handoff",
+                     summary="Artifact registered", next_step="Verify the digest")
+        from contextlib import chdir, nullcontext
+        from types import SimpleNamespace
+
+        def assign(operation):
+            terminal = Mock()
+            terminal.isatty.return_value = True
+            if operation == "unbind":
+                terminal.readline.return_value = "Store\n"
+            else:
+                terminal.readline.side_effect = AssertionError("Saving must not prompt for the name again")
+            maintenance = Mock()
+            maintenance.locked.return_value = nullcontext()
+            maintenance.current.return_value = None
+            with chdir(checkout), patch("sys.stdin", terminal), patch("sys.stderr", terminal), patch.dict(os.environ):
+                os.environ.pop("PROJECT_OS_JOB_EVIDENCE", None)
+                args = SimpleNamespace(operation=operation, name="Store", paths=[checkout, backend])
+                return admin.project_memory(args, self.verifier, maintenance)
+
+        config = assign("bind")
+        self.assertEqual(set(config), {"project_ref"})
+        ref = config["project_ref"]
+        self.assertIn("MEMORY_CHAT_REQUIRED", tool("memory_context", True, session=None, **config))
+        for session in ("chat-a", "chat-b"):
+            error = tool("memory_context", True, session=session)
+            self.assertIn("MEMORY_PROJECT_REQUIRED", error)
+            self.assertNotIn(RESOURCE, error)
+        self.assertEqual(tool("memory_context", **config)["version"], 0)
+        for field in ("chat", "binding", "resource", "repository", "shared_with"):
+            tool("memory_context", True, **{field: "other"})
+        tool("memory_context", True, refresh_issues=True)
+        for method, fields in (("record", {"entry": first}),
+                               ("suggest", {"excerpts": {"fragments": ["Decisión: una"]}})):
+            self.assertIn("UNKNOWN_TOOL_ARGUMENT", tool("memory_" + method, True, repository="owner/api", **fields))
+        for verb in ("read", "write", "suggest"):
+            self.assertIn("MEMORY_REPOSITORY_MISMATCH", cli(verb, repo="owner/other", fail=True))
+        self.assertIn("LOCAL_CONFIRMATION", cli("bind", "Store", fail=True))
+        self.assertEqual(tool("memory_record", entry=first)["version"], 1)
+        fresh = tool("memory_context", session="chat-b", **config)
+        self.assertEqual(fresh["entries"][0]["summary"], first["summary"])
+        note, = cli("read")["entries"]
+        self.assertEqual(note["surface"], "mcp")
+        self.assertEqual(note["summary"], first["summary"])
+        self.assertNotIn("job", note)
+        self.assertNotIn("binary-input", json.dumps(note))
+        self.assertNotIn("output.bin", json.dumps(note))
+        second = dict(request_key="cli-2", expected_version=1, topic="verification", kind="validation",
+                      summary="Digest verified", related=[1])
+        self.assertEqual(cli("write", entry=second, folder=backend)["version"], 2)
+        delta = tool("memory_context", session="chat-c", project_ref=ref, after=1)
+        self.assertEqual(delta["next_after"], 2)
+        update, = delta["entries"]
+        self.assertEqual((update["surface"], update["related"]), ("cli", [1]))
+        self.assertTrue(tool("memory_record", entry=second)["reused"])
+        self.assertIn("MEMORY_VERSION_CONFLICT", tool("memory_record", True,
+                                                   entry={**first, "request_key": "new"}))
+        tool("memory_context", True, after=True)
+        search = {"query": "verified", "depth": 1, "max_tokens": 2000}
+        hits = tool("memory_context", search=search)
+        self.assertEqual(hits, cli("read", "--query", "verified", "--depth", "1", "--max-tokens", "2000"))
+        self.assertEqual([e["version"] for e in hits["entries"]], [2, 1])
+        self.assertEqual(hits["entries"][1]["via"]["origin"], "declared")
+        adaptive = {"query": "evidencia verified"}
+        auto = tool("memory_context", search=adaptive)
+        self.assertEqual(auto, cli("read", "--query", adaptive["query"]))
+        self.assertEqual([e["version"] for e in auto["entries"]], [2, 1])
+        self.assertEqual(auto["entries"][1]["via"]["origin"], "declared")
+        direct = tool("memory_context", search={**adaptive, "depth": 0})
+        self.assertEqual(direct, cli("read", "--query", adaptive["query"], "--depth", "0"))
+        self.assertEqual(len(direct["entries"]), 1)
+        wide = {"query": "handoff registration pending"}
+        self.assertEqual(cli("read", "--query", wide["query"])["entries"], [])
+        extra = tool("memory_context", search={**wide, "expand": True})
+        self.assertEqual(extra, cli("read", "--query", wide["query"], "--expand"))
+        self.assertTrue(extra["entries"][0]["expanded"])
+        self.assertEqual(extra["entries"][0]["version"], 1)
+        tool("memory_context", True, search={**wide, "expand": 1})
+        tool("memory_context", True, search=search, after=0)
+        tool("memory_context", True, search={**search, "depth": True})
+        excerpts = {"fragments": ["Decisión: preservar el original", "Unlabeled"]}
+        preview = tool("memory_suggest", excerpts=excerpts)
+        self.assertEqual(preview, cli("suggest", entry=excerpts))
+        self.assertEqual(preview["candidates"][0]["kind"], "decision")
+        selected = {"fragments": ["Se conservará la comprobación"],
+                    "selections": [{"fragment": 0, "topic": "verification", "kind": "decision"}]}
+        reviewed = tool("memory_suggest", excerpts=selected)
+        self.assertEqual(reviewed, cli("suggest", entry=selected))
+        self.assertEqual(reviewed["candidates"][0]["compare"], {"origin": "declared", "version": 2})
+        self.assertEqual(extra["search"]["reranker"], "missing")
+        self.assertTrue(extra["search"]["needs_verification"])
+        self.assertEqual(cli("read", "--after", "2")["entries"], [])
+        hidden = "not-for-the-response"
+        error = tool("memory_record", True,
+                     entry={**first, "summary": "password=" + hidden})
+        self.assertNotIn(hidden, error)
+
+        self.assertEqual(cli("read", "--after", "0"), cli("read", "--after", "0", folder=backend))
+        self.assertEqual(cli("read")["version"], 2)
+
+        # A nested CLI cannot switch to a different repository just by changing its cwd.
+        from project_os_bridge.worker import run_pending
+        other = self.root / "other"
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        subprocess.run(["git", "remote", "add", "origin", "https://github.com/owner/other.git"],
+                       cwd=other, check=True)
+        program = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
+                   "from project_os_bridge.admin import main; main()")
+        cli_memory = [sys.executable, "-I", "-B", "-c", program, str(Path(admin.__file__).parents[1]),
+                      "--root", str(self.root), "memory"]
+        for path, repo, expected in ((checkout, "owner/repo", 0), (backend, "owner/api", 0), (other, "owner/other", 2)):
+            command = cli_memory + ["read", repo]
+            reply = tool("submit_terminal_job", command=command, cwd=str(path), request_key="scope-" + path.name)
+            run_pending(jobs, enabled=self.verifier.enabled)
+            self.assertEqual(tool("get_job_status", job_id=reply["job_id"])["exit_code"], expected)
+            if expected:
+                failure = tool("get_job_evidence", job_id=reply["job_id"], stream="stderr")["log"]["text"]
+                self.assertIn("MEMORY_REPOSITORY_MISMATCH", failure)
+
+        # A Job must be able to pass a JSON excerpt to the CLI as literal UTF-8 stdin.
+        preview = cli_memory + ["suggest"]
+        job = tool("submit_terminal_job", command=preview, cwd=str(checkout), request_key="project-suggest",
+                   stdin=json.dumps(selected, ensure_ascii=False))["job_id"]
+        run_pending(jobs, enabled=self.verifier.enabled)
+        self.assertEqual(tool("get_job_status", job_id=job)["exit_code"], 0)
+        result = tool("get_job_evidence", job_id=job, stream="stdout")["log"]["text"]
+        self.assertEqual(json.loads(result), tool("memory_suggest", excerpts=selected))
+
+        # The queued command keeps its original grant even after a fresh assignment to the same checkout.
+        command = cli_memory + ["read", "owner/repo"]
+        pending = tool("submit_terminal_job", command=command, cwd=str(checkout), request_key="old-grant")
+        assign("unbind")
+        self.assertIn("MEMORY_PROJECT_REQUIRED", tool("memory_context", True))
+        replacement = assign("bind")["project_ref"]
+        self.assertIn("MEMORY_PROJECT_REQUIRED",
+                      tool("memory_context", True, project_ref=ref))
+        self.assertEqual(tool("memory_context", project_ref=replacement)["version"], 2)
+        run_pending(jobs, enabled=self.verifier.enabled)
+        self.assertEqual(tool("get_job_status", job_id=pending["job_id"])["exit_code"], 2)
+        error = tool("get_job_evidence", job_id=pending["job_id"], stream="stderr")["log"]["text"]
+        self.assertIn("MEMORY_PROJECT_REQUIRED", error)
+        self.assertEqual(tool("memory_context")["version"], 2)
 
     def test_integration_inventory_uses_existing_mcp_authentication_and_opt_in(self):
         diagnostic = Mock()

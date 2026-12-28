@@ -1,4 +1,4 @@
-"""Read selected versioned documents from the installed canonical kit."""
+"""Read the installed PROJECT_OS.md from the canonical Git object store."""
 import hashlib
 import json
 import re
@@ -10,8 +10,6 @@ from .maintenance import receipt
 
 CANONICAL = "codefusion-repo/project-os-v3"
 SHA = re.compile(r"[0-9a-f]{40}")
-NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
-WORKFLOW = re.compile(r"[a-z0-9]+(?:[_-][a-z0-9]+)*")
 MAX_DOCUMENT = 64 * 1024
 MAX_RESPONSE = 384 * 1024
 
@@ -58,38 +56,26 @@ def document(root, repository, revision, path):
         raise ValueError("METHODOLOGY_DOCUMENT_UNAVAILABLE")
     blob = match.group(1).decode()
     size = int(git(root, "cat-file", "-s", blob))
-    if not 0 <= size <= MAX_DOCUMENT:
+    if not 0 < size <= MAX_DOCUMENT:
         raise ValueError("METHODOLOGY_LIMIT")
     raw = git(root, "cat-file", "blob", blob)
     if len(raw) != size or hashlib.sha1(b"blob " + str(size).encode() + b"\0" + raw).hexdigest() != blob:
         raise ValueError("METHODOLOGY_INTEGRITY")
+    content = raw.decode("utf-8")
+    if not content.strip():
+        raise ValueError("METHODOLOGY_DOCUMENT_UNAVAILABLE")
     return {"repository": repository, "revision": revision, "path": path,
-            "blob_sha": blob, "content": raw.decode("utf-8")}
+            "blob_sha": blob, "content": content}
 
 
-def selection(workflow, skills, templates):
-    if (not isinstance(workflow, str) or len(workflow) > 80 or not WORKFLOW.fullmatch(workflow)
-            or type(skills) is not list or type(templates) is not list
-            or len(skills) > 12 or len(templates) > 14
-            or any(not isinstance(n, str) or len(n) > 80 or not NAME.fullmatch(n)
-                   for n in skills + templates)):
-        raise ValueError("INVALID_METHODOLOGY_SELECTION")
-    return ["PROJECT_OS.md", "workflows/" + workflow + ".md",
-            *["skills/" + name + "/SKILL.md"
-              for name in dict.fromkeys(["repo-context", "github-traceability", *skills])],
-            *["templates/" + name + ".md" for name in dict.fromkeys(templates)],
-            "adapters/browser-chat.md"]
-
-
-def build_context(kit, installed, workflow, skills, templates, *, expected_revision=None):
-    paths = selection(workflow, skills, templates)
+def build_context(kit, installed, *, expected_revision=None):
     checkout(kit, CANONICAL)
     installed = commit(kit, installed)
     if expected_revision is not None and expected_revision != installed:
         raise ValueError("METHODOLOGY_VERSION_MISMATCH")
     result = {"complete": True, "methodology_revision": installed,
               "installed_revision": installed,
-              "documents": [document(kit, CANONICAL, installed, path) for path in paths],
+              "documents": [document(kit, CANONICAL, installed, "PROJECT_OS.md")],
               "provenance": "local_reviewed_installation_git_objects"}
     if len(json.dumps(result, ensure_ascii=True).encode("ascii")) > MAX_RESPONSE:
         raise ValueError("METHODOLOGY_LIMIT")
@@ -104,7 +90,6 @@ def installed_receipt():
     return receipt(venv)
 
 
-def installed_context(workflow, skills, templates, expected_revision=None):
-    receipt = installed_receipt()
-    return build_context(Path(sys.prefix).parents[1], receipt["sha"],
-                         workflow, skills, templates, expected_revision=expected_revision)
+def installed_context(*, expected_revision=None):
+    revision = installed_receipt()["sha"]
+    return build_context(Path(sys.prefix).parents[1], revision, expected_revision=expected_revision)

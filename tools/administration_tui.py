@@ -6,7 +6,6 @@ import json
 import os
 import tempfile
 import stat
-import fcntl
 import platform
 import shutil
 import subprocess
@@ -314,6 +313,9 @@ class Administration:
         self.installation_pending = selector.load_tool(
             "maintenance_guard", relative="local-bridge/src/project_os_bridge/maintenance_guard.py"
         ).installation_pending
+        self.checkout_origin = selector.load_tool(
+            "checkout_identity", relative="local-bridge/src/project_os_bridge/checkout_identity.py"
+        ).checkout_origin
         self.providers = providers
         self.ui = ui or Terminal()
         self.instance = Path.home() / ".project-os-bridge"
@@ -409,7 +411,7 @@ class Administration:
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, EOFError, KeyboardInterrupt):
                     self.ui.show("Actualización", ["Consulta el estado local antes de reintentar."])
             choice = self.ui.menu("Menú principal", [
-                ("projects", "Proyectos — Agregar y administrar carpetas vinculadas (opcional)"),
+                ("projects", "Proyectos — Gestionar la memoria de los agentes"),
                 ("integrations", "Integraciones — Instalar y conectar proveedores"),
                 ("diagnostics", "Entorno y diagnóstico — Comprobar herramientas, seguridad y servicios"),
                 ("jobs", "Job Monitor — Consultar ejecuciones y resultados"),
@@ -429,7 +431,7 @@ class Administration:
         details = {"Git y GitHub": "Identidad Git y sesión GitHub CLI",
                    "Codex": "Agente CLI opcional",
                    "Local Bridge": "Servicio local, HTTPS y acceso Browser",
-                   "Infisical": "Sesión de usuario o Machine Identity",
+                   "Infisical": "Cuentas de navegador y Universal Auth",
                    "Resend": "Envío mediante la cuenta autorizada",
                    "Google Drive": "Entrega privada de archivos",
                    "Supabase": "Cuentas de Supabase CLI",
@@ -919,40 +921,40 @@ class Administration:
         return actions
 
     def infisical_options(self, info):
-        options = [("account:user", "Usuario · Navegador / SSO o CLI")]
+        profiles = self.providers.infisical_profiles()
+        if profiles is None:
+            info.append("Perfiles de navegador sin confirmar. Revisa la versión de Infisical CLI.")
+        options = [("browser:" + alias, alias + " · Navegador") for alias in profiles or []]
+        warnings = []
         try:
-            accounts = self.providers.infisical_accounts()
+            accounts = self.providers.infisical_accounts(warnings=warnings)
+            options.extend(("account:" + alias, alias + " · Universal Auth") for alias in accounts)
         except (OSError, ValueError):
-            info.append("Revisa la seguridad de los archivos locales de Universal Auth.")
-            return options
-        options.extend(("account:" + alias, alias + " · Universal Auth") for alias in accounts)
+            warnings.append("Revisa la seguridad de los archivos locales de Universal Auth.")
+        info.extend(warnings)
         return options + [("add", "Agregar cuenta")]
 
-    def infisical_action(self, choice, provider, cwd):
-        name = "Infisical"
+    def infisical_action(self, choice, provider):
+        # Ignore project-local CLI settings when administering accounts.
+        browser = choice.startswith("browser:")
         if choice == "add":
-            alias = self.ui.entry("Nombre local de Machine Identity (vacío cancela)",
-                                  default="default" if not self.providers.infisical_accounts() else "")
-            if alias:
-                self.providers.configure_infisical_machine(self.ui, alias, adding=True)
-            return
-        account = choice.removeprefix("account:")
-        actions = self.connection_actions()
-        if account != "user":
-            actions.insert(1, ("target", "Verificar acceso al destino"))
-        title = "Usuario" if account == "user" else account
-        action = self.ui.menu(name + " · " + title, actions + [("back", "Volver")])
-        if action == "verify":
-            self.providers.native_verify(name, provider, self.ui, root=cwd, account=account)
-        elif action == "target":
+            action, account = "add", None
+        else:
+            account = choice if browser else choice.removeprefix("account:")
+            actions = self.connection_actions()
+            if not browser:
+                actions.insert(1, ("target", "Verificar acceso al destino"))
+            title = choice.split(":", 1)[1]
+            action = self.ui.menu("Infisical · " + title, actions + [("back", "Volver")])
+        if action in ("add", "repair"):
+            self.providers.configure_infisical(self.ui, lambda args: self.providers.probe(args, cwd="/"),
+                                               lambda args: self.providers.execute(args, cwd="/"), account=account)
+        elif action == "verify":
+            self.providers.native_verify("Infisical", provider, self.ui, root="/", account=account)
+        elif action == "target" and not browser:
             self.infisical_target(account)
-        elif action == "repair":
-            if account == "user":
-                self.providers.native_setup(name, provider, self.ui, root=cwd, edit=True, account=account)
-            else:
-                self.providers.configure_infisical_machine(self.ui, account)
         elif action == "disconnect":
-            self.providers.native_disconnect(name, provider, self.ui, root=cwd, account=account)
+            self.providers.native_disconnect("Infisical", provider, self.ui, root="/", account=account)
 
     def infisical_target(self, account):
         project = self.ui.entry("ID del proyecto")
@@ -1152,7 +1154,7 @@ class Administration:
                         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                             self.ui.show(name, ["OAuth sin confirmar. Revisa la sesión y los archivos privados de la CLI."])
                     elif infisical and installed == "Instalado":
-                        self.infisical_action(choice, provider, cwd)
+                        self.infisical_action(choice, provider)
                     elif (netlify or infisical) and choice == "configure":
                         self.providers.prepare_native_tool(name, provider, self.ui, run=self.providers.probe,
                                                            launch=self.providers.execute, which=shutil.which)
@@ -1680,27 +1682,20 @@ class Administration:
         page_index = 0
         focus = None
         snapshot = None
-        registry = {}
+        projects = {}
         types = {"terminal": "Terminal", "maintenance": "Mantenimiento"}
 
         def query(*args):
             return self.providers.bridge_query(python, self.instance, *args)
 
         def refresh(focused):
-            try:
-                projects = {Path(entry["path"]).resolve(): entry["name"]
-                            for entry in self.project_entries(self.projects_path())}
-            except (OSError, TypeError, ValueError, RuntimeError):
-                projects = None
             request = dict(page=page_index, focus=focused[1] if isinstance(focused, tuple) else None,
-                           activity=activity, kind=filters["type"], status=filters["state"])
-            project = filters["project"]
-            if project is not None:
-                request.update(project=str(project), roots=list(map(str, registry if projects is None else projects)))
+                           activity=activity, kind=filters["type"], status=filters["state"],
+                           project=filters["project"])
             # As for maintenance, use the installed admin code even after a wheel rollback.
             rc, result = self.providers.bridge_local(self.root, self.instance, "jobs", "--snapshot", "--page",
                                                       python=python, page=request)
-            return None if rc else result, projects
+            return None if rc else result
 
         errors = []
 
@@ -1718,8 +1713,7 @@ class Administration:
             running, unconfirmed = snapshot["running"], snapshot["unconfirmed"]
             reserved = running + unconfirmed
             project = filters["project"]
-            project_name = ("Sin proyecto registrado" if project == "" else
-                            registry.get(project, str(project)) if project is not None else "Todos")
+            project_name = "Todos" if project is None else project or "Sin proyecto"
             def totals(kind, title, values):
                 return " · ".join([f"{title} {sum(values.values())}",
                                    *(f"{state} {values[state]}" for state in snapshot["states"][kind] if values.get(state))])
@@ -1742,13 +1736,10 @@ class Administration:
                 nav.insert(-1, ("prev", "Página anterior"))
             rows = []
             for job in visible:
-                cwd = Path(job["cwd"]) if job["cwd"] else None
-                association = next((folder for folder in (cwd, *cwd.parents) if folder in registry),
-                                   "") if cwd is not None else ""
                 label = job["label"] or "Ejecución"
                 context = job["cwd"] or "Global"
-                if association:
-                    context = f"{registry[association]} · {context}"
+                if job.get("project"):
+                    context = f'{job["project"]} · {context}'
                 duration = ""
                 if job["started_at"]:
                     start = datetime.fromisoformat(job["started_at"])
@@ -1762,8 +1753,8 @@ class Administration:
             return errors + summary, nav[:-1] + rows + nav[-1:]
 
         async def refresh_async(focused_key):
-            nonlocal snapshot, registry, errors, page_index
-            page, projects = await asyncio.to_thread(refresh, focused_key())
+            nonlocal snapshot, projects, errors, page_index
+            page = await asyncio.to_thread(refresh, focused_key())
             errors = []
             if not page or "counts" not in page:
                 if snapshot is not None:
@@ -1772,10 +1763,7 @@ class Administration:
             else:
                 snapshot = page
                 page_index = page["page"]
-            if projects is None:
-                errors.append("× Registro de proyectos desactualizado. Error de lectura.")
-            else:
-                registry = projects
+                projects = page.get("projects", {})
             return render()
 
         while True:
@@ -1804,13 +1792,13 @@ class Administration:
                 elif choice == "type":
                     options = list(types.items())
                 else:
-                    options = [("", "Sin proyecto registrado / no asociado")]
-                    options += [(folder, f"{name} — {folder}") for folder, name in registry.items()]
+                    options = [("", "Sin proyecto")]
+                    options += [(name, self.project_label(name, count)) for name, count in projects.items()]
                 selected = self.ui.menu("Filtrar por " + {"state": "estado", "type": "tipo", "project": "proyecto"}[choice],
-                                        [("all", "Todos"), *options], focus=filters[choice] if filters[choice] is not None else "all")
+                                        [((), "Todos"), *options], focus=filters[choice] if filters[choice] is not None else ())
                 if selected is not None:
                     snapshot = None
-                    filters[choice] = None if selected == "all" else selected
+                    filters[choice] = None if selected == () else selected
                     page_index = 0
             elif isinstance(choice, tuple):
                 kind, ident = choice
@@ -2000,166 +1988,6 @@ class Administration:
             raise PermissionError("Private preferences must be outside Git")
         return path
 
-    def projects(self):
-        path = self.projects_path()
-        while True:
-            entries = self.project_entries(path)
-            choice = self.ui.menu("Proyectos", [
-                ("add", "Agregar carpeta — Agregar proyectos existentes"),
-                ("manage", "Administrar proyectos — Consultar y editar proyectos vinculados"),
-                ("back", "Volver")],
-                descriptions=["Carpetas vinculadas: " + str(len(entries)),
-                              "La lista es opcional; no limita el acceso nativo."])
-            if choice in (None, "back"):
-                return
-            if choice == "add":
-                self.add_projects(path, entries)
-            elif choice == "manage":
-                self.manage_projects(path)
-
-    def project_candidate(self, folder, entries, *, previous=None):
-        folder = self.local.path(folder)
-        if not folder.is_dir():
-            raise self.local.ProjectError("La carpeta no está disponible.")
-        if self.local.installation_resource(folder, self.root):
-            raise self.local.ProjectError("La instalación central se administra en Actualización.")
-        root = self.local.git_root(folder, timeout=2)
-        folder = root or folder
-        central = self.local.path(self.root)
-        if self.local.installation_resource(folder, central):
-            raise self.local.ProjectError("La instalación central se administra en Actualización.")
-        for registered in entries:
-            if registered is previous:
-                continue
-            try:
-                existing = self.local.path(registered["path"])
-                if existing == folder or (root and root in existing.parents
-                        and existing.is_dir() and self.local.git_root(existing, timeout=2) == root):
-                    raise self.local.ProjectError("La carpeta ya está vinculada.")
-            except OSError:
-                # A stale preference may still be removed in Administrar proyectos.
-                continue
-        branch, repository = self.local.checkout_identity(root) if root else (None, None)
-        name = folder.name
-        if not name or not name.isprintable() or len(name) > 100:
-            raise self.local.ProjectError("Nombre de carpeta no válido.")
-        entry = {"name": name, "path": str(folder), "repositories": [repository] if repository else []}
-        return entry, branch, repository
-
-    def add_projects(self, path, entries):
-        self.ui.progress("Detectando repositorios Git…")
-        try:
-            roots, truncated = self.local.discover_checkouts(Path.home(), exclude=self.root, automatic=True)
-        except (OSError, self.local.ProjectError):
-            roots, truncated = [], True
-        candidates = {}
-        labels = []
-        import time
-        deadline = time.monotonic() + 5
-        for root in roots:
-            if time.monotonic() >= deadline or len(candidates) >= 64:
-                truncated = True
-                break
-            try:
-                entry, branch, repository = self.project_candidate(root, entries)
-            except (OSError, self.local.ProjectError):
-                continue
-            key = entry["path"]
-            if branch is None or key in candidates:
-                continue
-            candidates[key] = entry
-            labels.append((key, entry["name"] + " — " + key + " · " + branch + " · " +
-                           (repository or "Sin origin GitHub verificable")))
-        selected = []
-        while True:
-            summary = [str(len(candidates)) + " repositorios Git disponibles para agregar.",
-                       "Marca los repositorios y elige Agregar seleccionados, o ingresa una ruta."]
-            if truncated:
-                summary.append("Detección acotada; puedes ingresar cualquier ruta manualmente.")
-            choice = self.ui.menu("Agregar carpeta", labels + [
-                ("add", "Agregar seleccionados — Vincular las carpetas marcadas"),
-                ("manual", "Ingresar ruta manualmente — Carpeta con o sin Git"),
-                ("back", "Volver")], descriptions=summary, multiple=True,
-                selected=selected, actions=("add", "manual", "back"))
-            if choice is None or choice[0] == "back":
-                return
-            action, selected = choice
-            if action == "manual":
-                value = self.ui.entry("Ruta de la carpeta", paths=True)
-                if not value:
-                    continue
-                try:
-                    entry, _, _ = self.project_candidate(value, entries)
-                except (OSError, self.local.ProjectError) as exc:
-                    self.ui.show("Agregar carpeta", [str(exc) if isinstance(exc, self.local.ProjectError)
-                                                     else "No se pudo comprobar la carpeta."])
-                    continue
-                self.save_projects(path, entries, [*entries, entry])
-                return
-            if not selected:
-                self.ui.show("Agregar carpeta", ["Marca al menos un repositorio."])
-                continue
-            # Revalidate every selected checkout and its identity before the one atomic
-            # preference write. No repository is enrolled or modified.
-            new = list(entries)
-            try:
-                for key in selected:
-                    entry, branch, _ = self.project_candidate(key, new)
-                    if branch is None or entry != candidates[key]:
-                        raise self.local.ProjectError("La identidad de un repositorio cambió. Vuelve a detectar.")
-                    new.append(entry)
-            except (OSError, KeyError, self.local.ProjectError):
-                self.ui.show("Agregar carpeta", ["La selección cambió o ya no es verificable. Vuelve a abrir Agregar carpeta."])
-                return
-            self.save_projects(path, entries, new)
-            return
-
-    def manage_projects(self, path):
-        while True:
-            entries = self.project_entries(path)
-            options = []
-            for i, entry in enumerate(entries):
-                location = entry["path"]
-                state = "No verificado"
-                try:
-                    folder = self.local.path(location)
-                    if folder.is_dir():
-                        root = self.local.git_root(folder, timeout=2)
-                        if root:
-                            branch, remote = self.local.checkout_identity(root)
-                            state = branch + " · " + (remote or "Sin origin GitHub verificable")
-                        else:
-                            state = "Sin Git"
-                    else:
-                        state = "Carpeta no disponible"
-                except (OSError, self.local.ProjectError):
-                    pass
-                options.append((i, entry["name"] + " — " + location + " · " + state))
-            choice = self.ui.menu("Administrar proyectos", options + [("back", "Volver")],
-                                  descriptions=["Carpetas vinculadas: " + str(len(entries))])
-            if choice in (None, "back"):
-                return
-            active = entries[choice]
-            action = self.ui.menu(active["name"], [
-                ("edit", "Editar — Cambiar nombre, carpeta o referencias"),
-                ("remove", "Quitar de la lista — Conservar archivos y repositorios"),
-                ("back", "Volver")], descriptions=[active["path"], *active["repositories"]])
-            new = list(entries)
-            if action == "edit":
-                updated = self.edit_project(active)
-                if updated:
-                    try:
-                        candidate, _, _ = self.project_candidate(updated["path"], entries, previous=active)
-                        updated["path"] = candidate["path"]
-                    except (OSError, self.local.ProjectError):
-                        self.ui.show("Proyectos", ["La carpeta no se pudo vincular o ya está registrada."])
-                        continue
-                    new[choice] = updated
-            elif action == "remove":
-                new.pop(choice)
-            if new != entries:
-                self.save_projects(path, entries, new)
-
     @staticmethod
     def project_entries(path):
         try:
@@ -2180,43 +2008,141 @@ class Administration:
             raise ValueError("Invalid project list")
         return data
 
-    def edit_project(self, previous):
-        folder = self.ui.entry("Ruta de la carpeta", paths=True, default=previous.get("path", ""))
-        if not folder:
-            return None
-        path = self.local.path(folder)
-        if not path.is_dir():
-            self.ui.show("Proyectos", ["La carpeta no está disponible."])
-            return None
-        name = self.ui.entry("Nombre", default=previous.get("name", path.name))
-        if not name or not name.isprintable() or len(name) > 100:
-            return None
-        result = self.ui.entry("Repositorios owner/repo separados por comas (opcional)",
-                               default=", ".join(previous.get("repositories", [])))
-        if result is None:
-            return None
-        repositories = [self.local.validate_repository(repo.strip()) for repo in result.split(",") if repo.strip()]
-        return {"name": name, "path": str(path), "repositories": list(dict.fromkeys(repositories))}
+    @staticmethod
+    def project_label(name, count):
+        return f"{name} · {count} {'repositorio' if count == 1 else 'repositorios'}"
 
-    def save_projects(self, path, previous, entries):
-        if not self.providers.owned_directory(path.parent, create=True, private=True):
-            raise PermissionError("Private configuration directory required")
-        fd = os.open(path.parent / ".projects.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    def projects(self):
+        title = "Proyectos"
+        while True:
+            data = self.query("memory", "projects")
+            if not data:
+                self.ui.show(title, ["Comprueba la instalación y la configuración local del Bridge."])
+                return
+            projects = data["projects"]
+            if any("revision" not in item for item in projects):
+                self.ui.show(title, ["Actualiza el Bridge para gestionar proyectos desde esta versión."])
+                return
+            options = [(i, self.project_label(item["project"], len(item["repositories"])) +
+                        (" · Memoria activa" if item["active"] else " · Memoria inactiva"))
+                       for i, item in enumerate(projects)]
+            choice = self.ui.menu(title, [("new", "Crear proyecto"), *options, ("back", "Volver")],
+                                  descriptions=["Todos los repositorios de un proyecto comparten una memoria."])
+            if choice in (None, "back"):
+                return
+            if choice == "new":
+                name = self.ui.entry("Nombre del proyecto")
+                if not name:
+                    continue
+                if any(p["project"].casefold() == name.casefold() for p in projects):
+                    self.ui.show(title, ["El proyecto ya existe. Selecciónalo para administrarlo."])
+                    continue
+                members = []
+                revision = 0
+                action = "edit"
+            else:
+                item = projects[choice]
+                name = item["project"]
+                members = item["repositories"]
+                revision = item["revision"]
+                actions = [("bind", "Mostrar referencia de Browser Chat" if item["active"] else "Reactivar memoria"),
+                           ("edit", "Editar repositorios" if item["active"] else "Editar repositorios y reactivar")]
+                if item["active"]:
+                    actions.append(("unbind", "Desactivar memoria — Conservar el historial"))
+                action = self.ui.menu(name, [*actions, ("back", "Volver")], descriptions=members)
+                if action in (None, "back"):
+                    continue
+            paths = {}
+            if action == "edit":
+                paths = self.memory_checkouts(name, members)
+                if paths is None:
+                    continue
+            python = self.python()
+            if not python:
+                self.ui.show(title, ["No se pudo verificar el runtime del Bridge."])
+                return
+            verb = "unbind" if action == "unbind" else "bind"
+            expected = ["--expect-revision", str(revision)]
+            for repository in paths:
+                expected.extend(["--expect-origin", repository])
+            rc = self.providers.bridge_action(python, self.instance, "memory", verb, *expected, "--", name, *paths.values())
+            message = ("Copia el JSON en las instrucciones privadas de este proyecto en ChatGPT." if verb == "bind"
+                       else "Proyecto desactivado. Se conserva el historial.")
+            self.ui.command_result(title, [message if not rc else "Cambio sin confirmar. Revisa el mensaje anterior."])
+
+    def project_checkout(self, value):
+        folder = self.local.path(value)
+        if not folder.is_dir() or self.local.installation_resource(folder, self.root):
+            raise ValueError("Unavailable checkout")
+        root = self.local.git_root(folder, timeout=2)
+        if not root or self.local.installation_resource(root, self.root):
+            raise ValueError("Unavailable checkout")
+        return self.local.validate_repository(self.checkout_origin(root)), str(root)
+
+    def project_candidates(self):
+        self.ui.progress("Detectando repositorios Git…")
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if self.project_entries(path) != previous:
-                raise ValueError("Project list changed")
-            encoded = json.dumps(entries, ensure_ascii=True).encode()
-            if len(encoded) > 65536:
-                raise ValueError("Project list exceeds limit")
-            fd_temp, temporary = tempfile.mkstemp(dir=path.parent)
+            paths, truncated = self.local.discover_checkouts(Path.home(), exclude=self.root, automatic=True)
+        except (OSError, self.local.ProjectError):
+            paths, truncated = [], True
+        # Legacy folders are optional search hints. Never trust their names or memberships.
+        try:
+            paths.extend(item["path"] for item in self.project_entries(self.projects_path()))
+        except (OSError, ValueError, RuntimeError):
+            truncated = True
+        choices = {}
+        deadline = time.monotonic() + 5
+        for path in paths:
+            if time.monotonic() >= deadline or len(choices) >= 64:
+                truncated = True
+                break
             try:
-                with os.fdopen(fd_temp, "wb") as stream:
-                    stream.write(encoded)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temporary, path)
-            finally:
-                Path(temporary).unlink(missing_ok=True)
-        finally:
-            os.close(fd)
+                repository, root = self.project_checkout(path)
+                choices.setdefault(repository, root)
+            except (OSError, ValueError, RuntimeError):
+                continue
+        return choices, truncated
+
+    def memory_checkouts(self, project_name, members):
+        choices, truncated = self.project_candidates()
+        selected = list(members)
+        for repository in members:
+            choices.setdefault(repository, None)
+        summary = ["Los repositorios marcados compartirán el historial completo.",
+                   "La selección reemplazará la lista completa de repositorios." if members else
+                   "Se incorporarán los historiales disponibles de la 2.8. Se conservan los originales."]
+        if truncated:
+            summary.append("Detección parcial. También puedes ingresar una ruta.")
+        while True:
+            options = [(repo, f"{repo} · {path or 'Sin ruta local. Ingresa la ruta o desmarca para quitar.'}")
+                       for repo, path in choices.items()]
+            result = self.ui.menu(f"Repositorios del proyecto · {project_name}", options + [
+                ("manual", "Ingresar ruta de repositorio"), ("save", "Guardar proyecto"), ("back", "Volver")],
+                descriptions=summary, multiple=True, selected=selected, actions=("manual", "save", "back"))
+            if not result or result[0] == "back":
+                return None
+            action, selected = result
+            if action == "manual":
+                value = self.ui.entry("Ruta del repositorio", paths=True)
+                if not value:
+                    continue
+                try:
+                    repository, root = self.project_checkout(value)
+                except (OSError, ValueError, RuntimeError):
+                    self.ui.show("Proyectos", ["Elige un checkout de trabajo con un origen de GitHub verificable."])
+                    continue
+                choices[repository] = root
+                if repository not in selected:
+                    selected.append(repository)
+            elif not selected:
+                self.ui.show("Proyectos", ["Elige al menos un repositorio."])
+            elif any(not choices.get(repo) for repo in selected):
+                self.ui.show("Proyectos", ["Ingresa la ruta de los miembros sin localizar o desmárcalos para quitarlos."])
+            else:
+                try:
+                    if all(self.project_checkout(choices[repo]) == (repo, choices[repo]) for repo in selected):
+                        return {repo: choices[repo] for repo in selected}
+                except (OSError, ValueError, RuntimeError):
+                    pass
+                self.ui.show("Proyectos", ["La selección cambió o ya no es verificable. Vuelve a abrir el proyecto."])
+                return None

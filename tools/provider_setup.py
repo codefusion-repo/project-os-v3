@@ -74,9 +74,10 @@ def native_environment(args):
                 "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                 "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"}
     if tool == "infisical":
-        # Method, domain and diagnostics must come from the selected route.
-        return {key: value for key, value in os.environ.items()
-                if not key.startswith("INFISICAL_") and key not in {"LOG_LEVEL", "LOG_FORMAT", "LOG_DESTINATION"}}
+        # Ignore the caller's profile and suppress telemetry writes during profile discovery.
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith("INFISICAL_") and key not in {"LOG_LEVEL", "LOG_FORMAT", "LOG_DESTINATION"}}
+        return {**env, "DO_NOT_TRACK": "1"}
     if tool == "aws":
         return aws_environment("default")
     if tool in {"oci", "gcloud"}:
@@ -348,7 +349,7 @@ NATIVE = {
     "OCI CLI": {"tool": "oci", "login": ("oci", "setup", "bootstrap")},
     "Google Cloud CLI": {"tool": "gcloud", "login": ("gcloud", "auth", "login")},
     "Infisical": {"tool": "infisical", "verify": ("infisical", "login", "status"),
-                  "login": ("infisical", "login"), "logout": ("infisical", "logout"),
+                  "login": ("infisical", "login"),
                   "package": "@infisical/cli"},
     "ADB": {"tool": "adb", "apt": "adb", "version": "version",
             "help": "Inicia únicamente el emulador autorizado en Windows y utiliza el transporte ya configurado. La detección no concede acceso."},
@@ -375,10 +376,9 @@ PROVIDER_GUIDANCE = {
         "Introduce los valores privados solo en la TUI local. Concede acceso Browser por túnel.",
         "Comprueba health autenticado desde Browser. Guía: README.md, Conectar con ChatGPT."),
     "Infisical": (
-        "Usuario: navegador/SSO o CLI. Machine Identity: habilita Universal Auth en Infisical.",
-        "Agrega una cuenta con un nombre local, instancia HTTPS, Client ID y Client Secret.",
-        "Para rotar credenciales usa Reconectar cuenta en la fila correspondiente.",
-        "Roles, acceso a proyectos y rotación se administran en Infisical; no pegues secretos en el chat."),
+        "En Agregar cuenta escribe un nombre local y elige navegador o Machine Identity · Universal Auth.",
+        "Para Universal Auth prepara la instancia, el Client ID y el Client Secret. Introdúcelos solo aquí.",
+        "Selecciona una cuenta para verificarla, reconectarla o desconectarla."),
     "Resend": (
         "En Resend verifica el dominio del remitente y crea una API Key con acceso nativo apropiado.",
         "Introduce un remitente autorizado y la API Key oculta en Configurar.",
@@ -558,19 +558,28 @@ def infisical_machine_path(account="default"):
     return Path.home() / ".config/project-os" / (name + ".env")
 
 
-def infisical_accounts():
+def infisical_accounts(*, warnings=None):
     original = infisical_machine_path()
     if not os.path.lexists(original.parent):
         return []
     if not owned_directory(original.parent):
         raise PermissionError
-    accounts = ["default"] if private_infisical_machine() else []
-    for path in sorted(original.parent.iterdir()):
-        if path.name.startswith("infisical-machine-") and path.suffix == ".env":
-            account = path.stem.removeprefix("infisical-machine-")
-            if account == "default" or not private_infisical_machine(account):
+    accounts = []
+    candidates = [original] if os.path.lexists(original) else []
+    candidates.extend(path for path in sorted(original.parent.iterdir())
+                      if path.name.startswith("infisical-machine-") and path.suffix == ".env")
+    for path in candidates:
+        account = "default" if path == original else path.stem.removeprefix("infisical-machine-")
+        try:
+            if private_infisical_machine(account) != path:
                 raise ValueError("Ambiguous Infisical account")
-            accounts.append(account)
+        except (OSError, ValueError):
+            if warnings is None:  # Never infer another account for a Job.
+                raise
+            if not warnings:
+                warnings.append("Hay archivos de Universal Auth inseguros. Se omitieron esas cuentas.")
+            continue
+        accounts.append(account)
     return accounts
 
 
@@ -584,12 +593,12 @@ def infisical_selection(account):
     return accounts[0] if accounts else "default"
 
 
-def infisical_domain(value):
+def https_origin(value):
     try:
         parts = urlsplit(value)
-        if (parts.scheme != "https" or not parts.hostname or parts.username
-                or parts.password or parts.query or parts.fragment
-                or parts.path not in ("", "/") or any(c.isspace() for c in value)):
+        if (parts.scheme != "https" or not parts.hostname or "@" in parts.netloc or "\\" in parts.netloc
+                or parts.query or parts.fragment or parts.path not in ("", "/")
+                or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value)):
             return None
         if parts.port is not None and not 0 < parts.port <= 65535:
             return None
@@ -639,7 +648,7 @@ def read_infisical_machine(account="default"):
             raise ValueError("Invalid Infisical configuration")
         values[key] = value
     if (set(values) != set(INFISICAL_MACHINE_KEYS)
-            or infisical_domain(values["INFISICAL_DOMAIN"]) != values["INFISICAL_DOMAIN"]
+            or https_origin(values["INFISICAL_DOMAIN"]) != values["INFISICAL_DOMAIN"]
             or not all(infisical_credential(values[key]) for key in INFISICAL_MACHINE_KEYS[1:])):
         raise ValueError("Invalid Infisical configuration")
     return values
@@ -706,14 +715,41 @@ def read_netlify_reference():
     return validate_netlify_reference(json.loads(raw))
 
 
-def _https_json(domain, endpoint, *, payload=None, token=None, expect_ok=False, method=None, bundle=None):
+IAM_ORIGIN = "https://iamcredentials.googleapis.com"
+PLAY_ORIGIN = "https://androidpublisher.googleapis.com"
+
+
+class _Bearer:
+    """Keep the issuer's destination with the credential, even across local variable reuse."""
+    __slots__ = ("_origin", "_value")
+
+    def __init__(self, origin, value):
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", value):
+            raise ValueError("INVALID_BEARER")
+        self._origin = origin
+        self._value = value
+
+    def for_origin(self, origin):
+        if self._origin != origin:
+            raise ValueError("CREDENTIAL_DESTINATION_MISMATCH")
+        return self._value
+
+
+def _https_json(domain, endpoint, *, payload=None, token=None, expect_ok=False, method=None, bundle=None,
+                user_agent=None):
     # Use the configured HTTPS origin; do not follow redirects with credentials.
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
             return None
     headers = {"Accept": "application/json"}
-    if token:
-        headers["Authorization"] = "Bearer " + token
+    if user_agent:
+        headers["User-Agent"] = user_agent
+    if not endpoint.startswith("/") or endpoint.startswith("//") or https_origin(domain) != domain:
+        raise ValueError("INVALID_SERVICE_DESTINATION")
+    if token is not None:
+        if not isinstance(token, _Bearer):
+            raise ValueError("UNBOUND_CREDENTIAL")
+        headers["Authorization"] = "Bearer " + token.for_origin(domain)
     data = None
     if bundle is not None:
         headers["Content-Type"] = "application/octet-stream"
@@ -735,7 +771,7 @@ def _https_json(domain, endpoint, *, payload=None, token=None, expect_ok=False, 
         raw = response.read(65537)
     if len(raw) > 65536:
         raise ValueError
-    data = json.loads(raw)
+    data = strict_json(raw)
     if not isinstance(data, dict):
         raise ValueError
     return data
@@ -743,11 +779,14 @@ def _https_json(domain, endpoint, *, payload=None, token=None, expect_ok=False, 
 
 def infisical_json(domain, endpoint, *, payload=None, token=None):
     try:
-        return _https_json(domain, endpoint, payload=payload, token=token)
+        # Infisical Cloud may reject urllib's default client even on its public status route.
+        return _https_json(domain, endpoint, payload=payload, token=token,
+                           user_agent="Luchtar/0.1.0 (+https://github.com/codefusion-repo/project-os-v3)")
     except urllib.error.HTTPError as exc:
         # Do not propagate remote body, URLs, or credential-bearing exceptions.
+        exc.close()
         raise ValueError("INFISICAL_HTTP_" + str(exc.code)) from None
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError, http.client.HTTPException):
         raise ValueError("INFISICAL_REQUEST_FAILED") from None
 
 
@@ -762,7 +801,7 @@ def infisical_access(values=None, *, account="default"):
     access = auth.get("accessToken")
     if not isinstance(access, str) or not infisical_credential(access):
         raise ValueError("INFISICAL_AUTH_UNCONFIRMED")
-    return domain, access
+    return domain, _Bearer(domain, access)
 
 
 def infisical_machine_access_status(account="default", target=None):
@@ -923,8 +962,9 @@ def infisical_export(account, target):
             "--path", path, "--include-imports=false", "--secret-overriding=false", "--expand=false"]
     with tempfile.TemporaryDirectory(prefix="project-os-infisical-", dir="/tmp") as home:
         env = {"PATH": search, "HOME": home, "XDG_CONFIG_HOME": home,
-               "XDG_DATA_HOME": home, "LC_ALL": "C", "INFISICAL_TOKEN": token,
+               "XDG_DATA_HOME": home, "LC_ALL": "C",
                "INFISICAL_DOMAIN": domain, "INFISICAL_DISABLE_TELEMETRY": "1"}
+        env["INFISICAL_TOKEN"] = token.for_origin(domain)
         return infisical_secrets(json.loads(bounded_export(argv, env=env, cwd=home)))
 
 
@@ -1291,8 +1331,40 @@ def disconnect_netlify_reference(ui):
     return True
 
 
-def infisical_user_status(run):
-    code, output = run(["infisical", "login", "status", "--json"])
+def infisical_profile_name(name):
+    # The CLI also migrates existing browser sessions named after an email.
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9@+_.-]*", name))
+
+
+def infisical_profiles(run=None):
+    """Read local profile names only. The native list command has no JSON format."""
+    args = ["infisical", "profile", "list", "--silent"]
+    code, output = run(args) if run else probe(args, cwd="/")
+    if code:
+        return None
+    lines = output.strip().splitlines()
+    if not lines:  # The CLI sends its empty-list notice to stderr.
+        return []
+    if lines[0].split() != "CURRENT NAME EMAIL ORGANIZATION SESSION DOMAIN DIRECTORY SCOPES".split():
+        return None
+    names = []
+    for line in lines[1:]:
+        fields = line.split()
+        if fields[:1] == ["*"]:
+            fields.pop(0)
+        if len(fields) < 2 or not infisical_profile_name(fields[0]) or fields[0] in names:
+            return None
+        names.append(fields[0])
+    return names
+
+
+def infisical_user_status(run, profile=None):
+    args = ["infisical", "login", "status", "--json"]
+    if profile is not None:
+        if not infisical_profile_name(profile):
+            return "unconfirmed"
+        args += ["--profile", profile]
+    code, output = run(args)
     try:
         sessions = json.loads(output)["sessions"]
         if code not in (0, 1) or not isinstance(sessions, list):
@@ -1301,6 +1373,8 @@ def infisical_user_status(run):
             return "not_authenticated"
         if len(sessions) == 1 and sessions[0].get("principalType") == "user":
             user = sessions[0]
+            if profile is not None and user.get("profile") != profile:
+                return "unconfirmed"
             status = user.get("status")
             verification = user.get("verification", {}).get("state")
             if status == "authenticated" and verification == "verified" and code == 0:
@@ -1314,30 +1388,81 @@ def infisical_user_status(run):
     return "unconfirmed"
 
 
-def infisical_user_verified(run):
-    return infisical_user_status(run) == "verified"
+def configure_infisical(ui, run, launch, *, account=None):
+    adding = account is None
+    if adding:
+        alias = ui.entry("Nombre local de la cuenta (vacío cancela)")
+        if not alias:
+            return False
+        try:
+            exists = infisical_snapshot(alias) is not None
+        except (OSError, ValueError):
+            ui.show("Infisical", ["Nombre inválido o configuración local insegura.",
+                                  "Usa hasta 64 caracteres. Empieza por una letra o un número. También se admite . _ -",
+                                  "El nombre user está reservado. Escribe default en minúsculas."])
+            return False
+        if exists or alias in (infisical_profiles(run) or []):
+            ui.show("Infisical", ["Cuenta ya registrada. Usa Reconectar cuenta."])
+            return False
+        method = ui.menu("Infisical · " + alias, [
+            ("browser", "Iniciar con navegador"),
+            ("machine", "Machine Identity · Universal Auth"),
+            ("back", "Volver")])
+        if method not in ("browser", "machine"):
+            return False
+    elif account.startswith("browser:"):
+        alias = account.removeprefix("browser:")
+        method = "browser"
+    else:
+        return bool(configure_infisical_machine(ui, account))
 
-
-def configure_infisical(ui, root, launch, *, run=None, reuse=False, user_only=False):
-    options = [("browser", "Usuario — Navegador / SSO (incluye cuentas sociales)"),
-               ("interactive", "Usuario — Credenciales en la CLI"), ("back", "Volver")]
-    if not user_only:
-        options.insert(1, ("machine", "Machine Identity — Universal Auth"))
-    method = ui.menu("Autenticación Infisical", options, descriptions=PROVIDER_GUIDANCE["Infisical"])
-    if method in (None, "back"):
-        return None
     if method == "machine":
-        return configure_infisical_machine(ui, "default", reuse=reuse)
-    if reuse and run is not None and infisical_user_verified(run):
-        return "user"
-    if not ui.confirm("Autenticar usuario Infisical", [
-            "Completa el consentimiento en la CLI o navegador oficial.",
-            "La sesión de usuario puede cambiar sin reemplazar las identidades de máquina."]):
-        return None
-    if launch(["infisical", "login"] + (["-i"] if method == "interactive" else [])):
-        getattr(ui, "command_result", ui.show)("Infisical", ["Autenticación de usuario interrumpida o fallida."])
-        return None
-    return "user"
+        return bool(configure_infisical_machine(ui, alias, adding=True, run=run))
+    if not ui.confirm("Iniciar con navegador · " + alias, [
+            "Completa el inicio de sesión en el navegador oficial de Infisical.",
+            "La CLI guarda la sesión en este perfil. El primer perfil puede quedar como predeterminado."]):
+        return False
+    try:
+        # --save-as can replace an existing profile. Recheck after consent.
+        with session_change(session_root("infisical", create=True)):
+            profiles = infisical_profiles(run)
+            if profiles is None:
+                ui.show("Infisical", ["Revisa o actualiza la CLI de Infisical para listar los perfiles."])
+                return False
+            if ((adding and (alias in profiles or infisical_snapshot(alias)))
+                    or (not adding and alias not in profiles)):
+                ui.show("Infisical", ["La lista de cuentas cambió. Selecciona la cuenta de nuevo."])
+                return False
+            flag = "--save-as" if adding else "--profile"
+            if launch(["infisical", "login", flag, alias]):
+                ui.show("Infisical", ["Inicio de sesión interrumpido o fallido. Revisa el perfil antes de reintentar."])
+                return False
+            ok = infisical_user_status(run, alias) == "verified"
+    except (OSError, ValueError):
+        ok = False
+    ui.show("Infisical", ["Sesión de navegador verificada." if ok else
+                          "No se confirmó el perfil seleccionado. Verifica la cuenta antes de usarla."])
+    return ok
+
+
+def disconnect_infisical_profile(ui, run, launch, alias):
+    if not ui.confirm("Desconectar cuenta · " + alias, [
+            "La CLI eliminará el perfil local y su sesión sin revocarla en el servidor.",
+            "Si era el perfil predeterminado, deberás elegir otro en la CLI."]):
+        return False
+    try:
+        with session_change(session_root("infisical", create=True)):
+            profiles = infisical_profiles(run)
+            if not profiles or alias not in profiles:
+                ui.show("Infisical", ["No se encontró el perfil. Actualiza la lista."])
+                return False
+            code = launch(["infisical", "profile", "delete", alias, "--local-only"])
+            remaining = infisical_profiles(run)
+            ok = not code and remaining is not None and set(remaining) == set(profiles) - {alias}
+    except (OSError, ValueError):
+        ok = False
+    ui.show("Infisical", ["Perfil local retirado." if ok else "Retirada sin confirmar. Revisa los perfiles de Infisical."])
+    return ok
 
 
 def infisical_dependencies(account):
@@ -1347,7 +1472,7 @@ def infisical_dependencies(account):
     return lines
 
 
-def configure_infisical_machine(ui, account, *, reuse=False, adding=False):
+def configure_infisical_machine(ui, account, *, reuse=False, adding=False, run=None):
     try:
         before = infisical_snapshot(account)
     except (OSError, ValueError):
@@ -1369,11 +1494,23 @@ def configure_infisical_machine(ui, account, *, reuse=False, adding=False):
         return None
     try:
         infisical_access(values)
-    except (OSError, ValueError):
-        ui.show("Infisical", ["Universal Auth sin confirmar. Se conserva la configuración anterior."])
+    except (OSError, ValueError) as exc:
+        if str(exc) == "INFISICAL_HTTP_403":
+            detail = "Solicitud rechazada (HTTP 403). Revisa la instancia y las restricciones de Universal Auth."
+        elif str(exc) in {"INFISICAL_HTTP_400", "INFISICAL_HTTP_401"}:
+            detail = "Infisical rechazó Universal Auth. Revisa la instancia, el Client ID y el Client Secret."
+        else:
+            detail = "Universal Auth sin confirmar. Revisa la URL HTTPS y la conectividad."
+        ui.show("Infisical", [detail, "Se conserva la configuración anterior."])
         return None
     try:
-        save_infisical_machine(values, account, before=before)
+        if adding:
+            with session_change(session_root("infisical", create=True)):
+                if account in (infisical_profiles(run) or []):
+                    raise ValueError("Profile already exists")
+                save_infisical_machine(values, account, before=before)
+        else:
+            save_infisical_machine(values, account, before=before)
     except (OSError, ValueError):
         ui.show("Infisical", ["Guardado sin confirmar. Actualiza la lista y verifica la cuenta."])
         return None
@@ -1390,7 +1527,7 @@ def infisical_inputs(ui):
                       "Universal Auth debe estar habilitado; prepara Client ID y Client Secret."])
     if region in (None, "back"):
         return None
-    domain = infisical_domain(ui.entry("URL HTTPS de la instancia") if region == "custom" else region)
+    domain = https_origin(ui.entry("URL HTTPS de la instancia") if region == "custom" else region)
     if not domain:
         ui.show("Infisical", ["URL HTTPS inválida; no se enviaron credenciales."])
         return None
@@ -2854,7 +2991,6 @@ def gcloud_command(args):
 
 
 PLAY_IDENTITY = "play --account CORREO --service-account CUENTA_IAM"
-PLAY_TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]+")
 PLAY_STATES = {"UNSPECIFIED", "DRAFT", "NOT_SENT_FOR_REVIEW", "IN_REVIEW",
                "APPROVED_NOT_PUBLISHED", "NOT_APPROVED", "PUBLISHED"}
 
@@ -2884,6 +3020,18 @@ def play_releases(data, track):
     return result
 
 
+def _gcloud_token(account, *, run=None, cwd="/"):
+    args = ["gcloud", "auth", "print-access-token", "--account", account, "--quiet"]
+    _, output, reason = cloud_probe(args, run=run, cwd=cwd, timeout=30)
+    if reason:
+        return None, reason
+    # This CLI invocation requests plain output. Never build a header from a JSON envelope.
+    try:
+        return _Bearer(IAM_ORIGIN, output.removesuffix("\n").removesuffix("\r")), None
+    except ValueError:
+        return None, "respuesta sin token válido"
+
+
 def play_token(account, service, package=None, track=None):
     if not GCLOUD_EMAIL.fullmatch(account) or not re.fullmatch(
             rf"{GCLOUD_PROJECT.pattern}@{GCLOUD_PROJECT.pattern}\.iam\.gserviceaccount\.com", service):
@@ -2900,24 +3048,16 @@ def play_token(account, service, package=None, track=None):
     error = gcloud_config_error(cwd="/")
     if error:
         return None, error
-    _, source, reason = cloud_probe(["gcloud", "auth", "print-access-token", "--account", account, "--quiet"],
-                                    cwd="/", timeout=30)
+    source, reason = _gcloud_token(account)
     if reason:
         return None, reason
-    stage = "gcloud"
+    stage = "IAM Credentials"
     try:
-        source = source.strip()
-        if not PLAY_TOKEN.fullmatch(source):
-            raise ValueError
-        stage = "IAM Credentials"
-        auth = _https_json("https://iamcredentials.googleapis.com",
+        auth = _https_json(IAM_ORIGIN,
                            f"/v1/projects/-/serviceAccounts/{service}:generateAccessToken",
                            payload={"scope": ["https://www.googleapis.com/auth/androidpublisher"],
                                     "lifetime": "300s"}, token=source, expect_ok=True)
-        token = auth.get("accessToken")
-        if not isinstance(token, str) or not PLAY_TOKEN.fullmatch(token):
-            raise ValueError
-        return token, None
+        return _Bearer(PLAY_ORIGIN, auth.get("accessToken")), None
     except (OSError, http.client.HTTPException, ValueError, RecursionError) as exc:
         return None, play_error(stage, exc)
 
@@ -2928,7 +3068,7 @@ def play_verify(account, service, package=None, track=None):
         return None, error  # No Play resource was queried.
     stage = "Google Play"
     try:
-        data = _https_json("https://androidpublisher.googleapis.com",
+        data = _https_json(PLAY_ORIGIN,
                            f"/androidpublisher/v3/applications/{package}/tracks/{track}/releases",
                            token=token, expect_ok=True)
         result = [state + " · versionCode " + (", ".join(map(str, codes)) or "—")
@@ -4867,9 +5007,9 @@ def verify_cloud_cli(name, provider, ui, *, root, run, interactive, observe, dia
     error = gcloud_config_error(run=run, cwd=root)
     if error:
         return fail("Configuración de gcloud", error, "Revisa la configuración de la cuenta.", context=context)
-    _, token, reason = cloud_probe(["gcloud", "auth", "print-access-token", "--account", account], run=run, cwd=root)
-    if reason or not token.strip():
-        return fail("Token de gcloud", reason or "respuesta sin token", "Usa Reconectar si la cuenta necesita login.", context=context)
+    _, reason = _gcloud_token(account, run=run, cwd=root)
+    if reason:
+        return fail("Token de gcloud", reason, "Usa Reconectar si la cuenta necesita login.", context=context)
     return report("token_available", [context[0], "Token disponible en gcloud (puede estar en caché).", context[1]])
 
 
@@ -5072,13 +5212,10 @@ def native_verify(name, provider, ui, *, root, run=None, which=None, adb_serial=
         return False
     if name == "Infisical":
         if account is None:
-            choice = ui.menu("Verificar Infisical", [
-                ("machine", "Machine Identity · solicitar token efímero · default"),
-                ("user", "Sesión de usuario"), ("back", "Volver")])
-            if choice not in ("machine", "user"):
-                return False
-            account = "default" if choice == "machine" else "user"
-        state = infisical_user_status(run) if account == "user" else infisical_machine_access_status(account)
+            ui.show(name, ["Selecciona una cuenta para verificarla."])
+            return False
+        state = (infisical_user_status(run, account.removeprefix("browser:"))
+                 if account.startswith("browser:") else infisical_machine_access_status(account))
         ui.show(name, [{"verified": "Autenticación verificada para el método seleccionado.",
                         "not_configured": "Machine Identity sin configurar.",
                         "denied": "Infisical denegó la autenticación del método seleccionado.",
@@ -5138,15 +5275,12 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None, accoun
     if name == "ADB":
         return disconnect_adb(ui, run, adb_guard)
     if name == "Infisical":
-        if account is None and os.path.lexists(infisical_machine_path().parent):
-            method = ui.menu("Desconectar Infisical", [
-                ("machine", "Retirar Machine Identity local · default"),
-                ("user", "Cerrar sesión de usuario"), ("back", "Volver")])
-            if method not in ("machine", "user"):
-                return False
-            account = "default" if method == "machine" else "user"
-        if account not in (None, "user"):
-            return disconnect_infisical_machine(ui, account)
+        if account is None:
+            ui.show(name, ["Selecciona una cuenta para desconectarla."])
+            return False
+        if account.startswith("browser:"):
+            return disconnect_infisical_profile(ui, run, launch, account.removeprefix("browser:"))
+        return disconnect_infisical_machine(ui, account)
     command = provider.get("logout")
     if not command:
         return False
@@ -5161,15 +5295,8 @@ def native_disconnect(name, provider, ui, *, root, run=None, launch=None, accoun
     if launch(list(command)):
         ui.show(name, ["Desconexión no confirmada. Comprueba el estado antes de reintentar."])
         return False
-    if name == "Infisical":
-        status = infisical_user_status(run)
-        if status == "not_authenticated":
-            ui.show(name, ["Infisical no informa sesión de usuario autenticada."])
-            return True
-        active = status == "verified"
-    else:
-        # An unsuccessful identity or resource query cannot prove absence.
-        active = run(list(provider["verify"]))[0] == 0
+    # An unsuccessful identity or resource query cannot prove absence.
+    active = run(list(provider["verify"]))[0] == 0
     ui.show(name, ["No se confirmó la desconexión.",
                    "Sigue disponible una sesión nativa." if active else
                    "Logout ejecutado. Verificación inconclusa. Comprueba la cuenta en la CLI oficial."])
@@ -5824,15 +5951,9 @@ def native_setup(name, provider, ui, *, root, run=None, launch=None, which=None,
     if name == "GitHub CLI" and not prepare_native_gh(ui, approved=True):
         return False
     if name == "Infisical":
-        method = configure_infisical(ui, root, launch, run=run, reuse=not edit, user_only=account == "user")
-        if method == "machine":
-            return True
-        if method is None:
-            return False
-        ok = infisical_user_verified(run)
-        ui.show(name, ["Autenticación verificada. El acceso depende del recurso nativo." if ok else
-                       "No se confirmó la sesión de usuario. Revisa la conectividad o reconecta."])
-        return ok
+        if account is not None and not edit:
+            return native_verify(name, provider, ui, root=root, run=run, account=account)
+        return configure_infisical(ui, run, launch, account=account)
     verify = list(provider["verify"])
     initially_authenticated = run(verify)[0] == 0
     if reconnect is None:

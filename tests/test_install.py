@@ -74,13 +74,8 @@ class Installer(unittest.TestCase):
             + hashlib.sha256(self.approved_wheel).hexdigest() + "\n")
         shutil.copytree(ROOT / "local-bridge/src", self.staging / "local-bridge/src",
                         ignore=shutil.ignore_patterns("__pycache__"))
-        for name in ("PROJECT_OS.md", "workflows", "templates", "skills", "adapters"):
-            source = ROOT / name
-            target = self.staging / name
-            if source.is_dir():
-                shutil.copytree(source, target)
-            else:
-                shutil.copy2(source, target)
+        shutil.copy2(ROOT / "PROJECT_OS.md", self.staging / "PROJECT_OS.md")
+        shutil.copytree(ROOT / "adapters", self.staging / "adapters")
         shutil.copy2(ROOT / ".gitignore", self.staging / ".gitignore")
         # Stop at the verified selector instead of interacting with a live menu.
         selector = self.staging / "tools/select.py"
@@ -252,7 +247,7 @@ def canonical_json(endpoint):
                                     env=self.env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             result = subprocess.run([self.launcher, "--workflow", "implement", "--locator", "1"],
-                                    cwd=clone / "workflows", env=self.env, text=True, capture_output=True)
+                                    cwd=clone / "adapters", env=self.env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             prompt = next((clone / ".project-os/prompts").glob("*.md")).read_text()
             self.assertIn(self.sha, prompt)
@@ -1127,7 +1122,7 @@ service.prepare_ui(current, target)
         body = prompt.read_text()
         self.assertIn(sha, body)
         self.assertIn("Objetivo de fixture", body)
-        self.assertIn("workflows/implement.md", body)
+        self.assertIn("PROJECT_OS.md", body)
 
     def test_binding_and_publication_after_ref_lock(self):
         self.bootstrap_ui()

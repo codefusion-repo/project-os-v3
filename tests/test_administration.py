@@ -76,6 +76,7 @@ class Providers(unittest.TestCase):
             self.assertTrue(handler._context.check_hostname)
             self.assertTrue(handler._context.get_ca_certs())
             self.assertEqual(request.full_url, domain + endpoint)
+            self.assertTrue(request.get_header("User-agent", "").startswith("Luchtar/"))
             self.assertEqual(json.loads(request.data), payload)
             requests.append(request.full_url)
             headers = Message()
@@ -120,15 +121,14 @@ class Providers(unittest.TestCase):
         for name in ("GitHub CLI", "Codex", "Infisical"):
             provider = setup.NATIVE[name]
             ui = RecordingUI()
-            if name == "Infisical":
-                ui.menu = Mock(return_value="browser")
+            account = "browser:personal" if name == "Infisical" else None
             with (self.subTest(name=name), patch.object(setup, "prepare_native_gh", return_value=True),
                   patch.object(setup, "prepare_codex", return_value=True),
                   patch.object(setup, "github_https_ready", return_value=True)):
-                setup.native_setup(name, provider, ui, root=ROOT, which=lambda _: "/usr/bin/tool",
-                    run=lambda args: (0, json.dumps({"sessions": [{"principalType": "user",
+                setup.native_setup(name, provider, ui, root=ROOT, which=lambda _: "/usr/bin/tool", account=account,
+                    run=lambda args: (0, json.dumps({"sessions": [{"principalType": "user", "profile": "personal",
                         "status": "authenticated", "verification": {"state": "verified"}}]})
-                        if args[-1] == "--json" else "sensitive vendor output"),
+                        if "--json" in args else "sensitive vendor output"),
                     launch=lambda _: self.fail("A working session must not be replaced."))
                 self.assertIn("Autenticación verificada", str(ui.shown))
                 self.assertNotIn("sensitive vendor output", str(ui.shown))
@@ -354,17 +354,15 @@ class Providers(unittest.TestCase):
                     subprocess.CompletedProcess([], 0, "", ""), subprocess.TimeoutExpired([], 10)]):
                 self.assertFalse(setup.native_disconnect("Codex", setup.NATIVE["Codex"], RecordingUI(),
                                                         root=ROOT, launch=lambda args: 0))
-            self.assertTrue(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], RecordingUI(),
-                root=ROOT, run=lambda args: (0, '{"sessions":[]}'), launch=lambda args: 0))
-            for principal in (42, "unknown"):
-                reply = json.dumps({"sessions": [{"principalType": principal}]})
-                self.assertFalse(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], RecordingUI(),
-                    root=ROOT, run=lambda args: (0, reply), launch=lambda args: 0))
+            # Infisical requires an explicitly selected account and never launches a global logout.
+            launch = Mock(return_value=0)
+            self.assertFalse(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], RecordingUI(),
+                                                    root=ROOT, launch=launch))
+            launch.assert_not_called()
 
     def test_provider_removals_do_not_confirm_failed_directory_sync(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
             ui = RecordingUI()
-            ui.menu = Mock(return_value="machine")
             for name, path in (("Cloudflare", setup.cloudflare_token_path()),
                                ("Infisical", setup.infisical_machine_path()),
                                ("Netlify", setup.netlify_reference_path())):
@@ -374,7 +372,8 @@ class Providers(unittest.TestCase):
                     if name == "Netlify":
                         self.assertFalse(setup.disconnect_netlify_reference(ui))
                     else:
-                        self.assertFalse(setup.native_disconnect(name, setup.NATIVE[name], ui, root=ROOT))
+                        self.assertFalse(setup.native_disconnect(name, setup.NATIVE[name], ui, root=ROOT,
+                                                                 account="default" if name == "Infisical" else None))
                     sync.assert_called_once()
                     self.assertFalse(path.exists())
             with patch.object(os, "fsync", wraps=os.fsync) as sync:
@@ -385,7 +384,7 @@ class Providers(unittest.TestCase):
                 sync.assert_called_once()
             with patch.object(os, "fsync", wraps=os.fsync) as sync:
                 self.assertTrue(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], ui,
-                    root=ROOT, run=Mock(side_effect=AssertionError("unexpected user logout"))))
+                    root=ROOT, account="default", run=Mock(side_effect=AssertionError("unexpected user logout"))))
                 sync.assert_called_once()
 
     def test_private_provider_publish_propagates_directory_sync_failure(self):
@@ -396,7 +395,7 @@ class Providers(unittest.TestCase):
             self.assertEqual(path.read_text(), "fixture")
 
     def test_native_disconnect_requires_consent_and_supported_command(self):
-        for name in ("GitHub CLI", "Codex", "Netlify", "Infisical"):
+        for name in ("GitHub CLI", "Codex", "Netlify"):
             provider = setup.NATIVE[name]
             launch = Mock(return_value=0)
             with (self.subTest(name=name), tempfile.TemporaryDirectory() as directory,
@@ -1284,21 +1283,23 @@ class ProductMenu(unittest.TestCase):
             load.assert_not_called()
 
 
+def git_repo(root, name, remote=None):
+    folder = root / name
+    folder.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(folder)], check=True)
+    subprocess.run(["git", "-C", str(folder), "remote", "add", "origin",
+                    "https://github.com/" + (remote or "test/" + folder.name) + ".git"], check=True)
+    return folder
+
+
 class LocalProjects(unittest.TestCase):
-    def git_repo(self, root, name, remote=None):
-        folder = root / name
-        folder.mkdir(parents=True)
-        subprocess.run(["git", "init", "-q", str(folder)], check=True)
-        subprocess.run(["git", "-C", str(folder), "remote", "add", "origin",
-                        "https://github.com/" + (remote or "test/" + folder.name) + ".git"], check=True)
-        return folder
 
     def test_bounded_discovery_ignores_dependencies_links_and_deduplicates_subfolders(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            first = self.git_repo(root, "first")
-            second = self.git_repo(root, "work/second")
-            self.git_repo(root, "node_modules/unrelated")
+            first = git_repo(root, "first")
+            second = git_repo(root, "work/second")
+            git_repo(root, "node_modules/unrelated")
             (root / "linked").symlink_to(first, target_is_directory=True)
             nested = first / "src"
             nested.mkdir()
@@ -1311,12 +1312,12 @@ class LocalProjects(unittest.TestCase):
     def test_multirepo_preserves_associations_and_rejects_substitution(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            first = self.git_repo(root, "first")
-            second = self.git_repo(root, "second")
+            first = git_repo(root, "first")
+            second = git_repo(root, "second")
             local.save_workspace(root, [(first, "test/first"), (second, "test/second")], "fixture")
             before = local.read_config(root)
             self.assertEqual(before["repositories"], ["test/first", "test/second"])
-            replacement = self.git_repo(root, "other", remote="test/first")
+            replacement = git_repo(root, "other", remote="test/first")
             with self.assertRaises(local.ProjectError):
                 local.save_workspace(root, [(replacement, "test/first")])
             self.assertEqual(before, local.read_config(root))
@@ -1343,7 +1344,8 @@ def local_admin_fixture(home):
 class ProductionAdministration(unittest.TestCase):
     def test_bridge_preparation_uses_only_the_source_verified_at_opening(self):
         relative = "local-bridge/src/project_os_bridge/maintenance_guard.py"
-        source = (ROOT / relative).read_text()
+        identity = "local-bridge/src/project_os_bridge/checkout_identity.py"
+        sources = {path: (ROOT / path).read_text() for path in (relative, identity)}
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
             helper = root / relative
@@ -1356,18 +1358,26 @@ class ProductionAdministration(unittest.TestCase):
             with (patch.object(selector, "ROOT", root),
                   patch.object(local, "distribution_expected", return_value=True),
                   patch.object(local, "managed_revision", return_value=sha) as revision,
-                  patch.object(local, "git_document", return_value=source) as document):
+                  patch.object(local, "git_document", side_effect=lambda root, sha, path, **kw: sources[path]) as document):
                 with self.assertRaisesRegex(ValueError, "fuente operativa"):
                     tui.Administration(selector, providers, ui=ui)
-                helper.write_text(source)
-                admin = tui.Administration(selector, providers, ui=ui)
                 document.assert_called_with(root, sha, relative, isolated=True)
+                helper.write_text(sources[relative])
+                origin = root / identity
+                origin.write_text(unverified)
+                with self.assertRaisesRegex(ValueError, "fuente operativa"):
+                    tui.Administration(selector, providers, ui=ui)
+                origin.write_text(sources[identity])
+                admin = tui.Administration(selector, providers, ui=ui)
+                document.assert_called_with(root, sha, identity, isolated=True)
                 # An already opened TUI must never load changed checkout code.
                 helper.write_text(unverified)
+                origin.write_text(unverified)
                 revision.return_value = None
                 with patch("runpy.run_path", side_effect=AssertionError("late source load")):
                     admin.prepare_bridge()
-                self.assertEqual(document.call_count, 2)
+                    self.assertEqual(admin.checkout_origin(git_repo(root, "fixture")), "test/fixture")
+                self.assertEqual(document.call_count, 5)
                 providers.execute.assert_not_called()
                 self.assertIn("checkout limpio", ui.shown[-1][1][0])
 
@@ -1499,26 +1509,6 @@ class ProductionAdministration(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(calls, [["codex", "--version"], ["codex", "login", "status"]])
 
-    def test_project_list_add_edit_remove_changes_only_private_preferences(self):
-        ui = RecordingUI()
-        with tempfile.TemporaryDirectory() as folder:
-            home = Path(folder).resolve()
-            project = home / "prototype"
-            project.mkdir()
-            store = home / "config" / "projects.json"
-            self.enterContext(patch.object(Path, "home", return_value=home))
-            admin = tui.Administration(selector, setup, ui=ui)
-            entry = {"name": "Prototype", "path": str(project), "repositories": []}
-            entries = admin.project_entries(store)
-            self.assertEqual(entries, [])
-            admin.save_projects(store, entries, [entry])
-            self.assertEqual(admin.project_entries(store), [entry])
-            with self.assertRaisesRegex(ValueError, "Project list changed"):
-                admin.save_projects(store, entries, [])
-            admin.save_projects(store, [entry], [])
-            self.assertEqual(admin.project_entries(store), [])
-            self.assertEqual(list(project.iterdir()), [])
-
     def test_monitor_uses_native_page_or_installed_source_after_rollback(self):
         root = Path("/fixture")
         python = root / "python"
@@ -1541,7 +1531,6 @@ class ProductionAdministration(unittest.TestCase):
         providers = Mock()
         admin = tui.Administration(selector, providers, ui=ui)
         admin.instance = ROOT  # Only existence is probed. No real config or state is read.
-        admin.project_entries = Mock(return_value=[])
         job = {"job_id": "a" * 32, "type": "terminal", "state": "QUEUED", "label": "Fixture", "cwd_overlap": True,
                "cwd": "/synthetic/folder", "created_at": "2026-12-08T00:00:00+00:00", "started_at": None}
         page = {"jobs": [job], "slots": 7, "running": 0, "unconfirmed": 1, "states": {"terminal": ["QUEUED"], "maintenance": []}}
@@ -1566,12 +1555,39 @@ class ProductionAdministration(unittest.TestCase):
         self.assertEqual(providers.bridge_query.call_args.args[2:], ("jobs", "--job", job["job_id"]))
 
 
+    def test_job_monitor_groups_repositories_by_project_even_when_named_all(self):
+        ui, providers = Mock(), Mock()
+        admin = tui.Administration(selector, providers, ui=ui)
+        admin.instance = ROOT
+        rows = [dict(job_id=repo, type="terminal", state="SUCCEEDED", label="Test", cwd="/work/" + repo,
+                     project="all", created_at="2026-12-08T00:00:00+00:00", started_at=None) for repo in ("web", "api")]
+        page = dict(jobs=rows, projects={"all": 2}, slots=7, running=0, unconfirmed=0, states={"terminal": ["SUCCEEDED"],
+                    "maintenance": []}, counts={"terminal": {"SUCCEEDED": 2}, "maintenance": {}}, total=2, page=0, more=False)
+        providers.bridge_local.return_value = (0, page)
+        actions = iter(["project", "all", "back"])
+
+        def choose(title, options, **kwargs):
+            action = next(actions)
+            if title == "Filtrar por proyecto":
+                self.assertEqual(options, [((), "Todos"), ("", "Sin proyecto"), ("all", "all · 2 repositorios")])
+            else:
+                _, options = asyncio.run(kwargs["live"](lambda: None))
+                request = providers.bridge_local.call_args.kwargs["page"]
+                self.assertEqual(request["project"], None if action == "project" else "all")
+                self.assertNotIn("roots", request)
+                for repo in ("web", "api"):
+                    self.assertIn("all · /work/" + repo, dict(options)[("terminal", repo)])
+            return action
+
+        ui.menu.side_effect = choose
+        admin.monitor()
+        providers.bridge_query.assert_not_called()
+
     def test_job_monitor_follows_focused_id_through_admission_and_read_failure(self):
         ui = RecordingUI()
         providers = Mock()
         admin = tui.Administration(selector, providers, ui=ui)
         admin.instance = ROOT
-        admin.project_entries = Mock(return_value=[])
         admin.job_detail = Mock()
 
         jobs = [dict(job_id=str(n), type="terminal", state="SUCCEEDED", label=f"Fixture {n}",
@@ -1694,13 +1710,13 @@ class CleanInstallRegressions(unittest.TestCase):
             values = dict(zip(setup.INFISICAL_MACHINE_KEYS, ("https://eu.infisical.com",
                           "fixture-id", "fixture-secret")))
             ui = RecordingUI()
-            ui.menu = Mock(side_effect=["machine", "https://eu.infisical.com"])
+            ui.menu = Mock(return_value="https://eu.infisical.com")
             ui.entry = Mock(side_effect=["fixture-id", "fixture-secret"])
             before = dict(os.environ)
             with (patch.object(setup.subprocess, "run") as run,
                   patch.object(setup, "infisical_json", return_value={"accessToken": "fixture-access"}) as https,
                   patch.dict(os.environ, {"PATH": folder})):
-                self.assertEqual(setup.configure_infisical(ui, ROOT, run), "machine")
+                self.assertEqual(setup.configure_infisical_machine(ui, "default"), "machine")
                 self.assertIn("Luchtar confirmará Universal Auth", str(ui.confirmations))
                 self.assertIn("Luchtar guardará únicamente los inputs nativos", str(ui.confirmations))
                 self.assertNotIn("Project OS", str(ui.confirmations))
@@ -1711,30 +1727,25 @@ class CleanInstallRegressions(unittest.TestCase):
             self.assertEqual(setup.read_infisical_machine(), values)
             self.assertEqual(setup.infisical_machine_path().stat().st_mode & 0o777, 0o600)
             self.assertNotIn("fixture-secret", str(ui.shown))
-            ui.menu = Mock(side_effect=["machine", "https://app.infisical.com"])
+            ui.menu = Mock(return_value="https://app.infisical.com")
             ui.entry = Mock(side_effect=["other", "other-secret"])
             with patch.object(setup, "infisical_json", return_value={}):
-                self.assertIsNone(setup.configure_infisical(ui, ROOT, Mock()))
+                self.assertIsNone(setup.configure_infisical_machine(ui, "default"))
             self.assertEqual(setup.read_infisical_machine(), values)
-            ui.menu = Mock(return_value="machine")
-            self.assertTrue(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT))
+            self.assertTrue(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], ui,
+                                                    root=ROOT, account="default"))
             self.assertIn("guardados por Luchtar", str(ui.confirmations))
             self.assertNotIn("Project OS", str(ui.confirmations))
             self.assertIsNone(setup.read_infisical_machine())
 
-    def test_infisical_browser_login_is_not_forced_interactive(self):
-        ui = RecordingUI()
-        ui.menu = Mock(return_value="browser")
-        launch = Mock(return_value=0)
-        self.assertEqual(setup.configure_infisical(ui, ROOT, launch), "user")
-        launch.assert_called_once_with(["infisical", "login"])
-        ui.menu.return_value = "interactive"
-        self.assertEqual(setup.configure_infisical(ui, ROOT, launch), "user")
-        launch.assert_called_with(["infisical", "login", "-i"])
-        self.assertFalse(setup.infisical_user_verified(lambda _: (0, json.dumps({"sessions": [
-            {"principalType": "user", "status": "authenticated", "verification": {"state": "unknown"}}]}))))
-        for bad in ("http://example.com", "https://user:password@example.com", "https://example.com/api"):
-            self.assertIsNone(setup.infisical_domain(bad))
+    def test_infisical_rejects_unverified_browser_and_unsafe_domains(self):
+        for principal in (42, "unknown", "user"):
+            reply = {"principalType": principal, "status": "authenticated", "verification": {"state": "unknown"}}
+            self.assertEqual(setup.infisical_user_status(lambda _: (0, json.dumps({"sessions": [reply]}))),
+                             "unconfirmed")
+        for bad in ("http://example.com", "https://user:password@example.com", "https://example.com/api",
+                    "https://@example.invalid", "https://a\u00a0b.invalid", "https://a\\b.invalid"):
+            self.assertIsNone(setup.https_origin(bad))
 
     def test_adb_disconnect_guards_job_admission_after_confirmation(self):
         with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)):
@@ -1839,9 +1850,9 @@ class CleanInstallRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
             ui = RecordingUI()
             ui.menu = Mock(side_effect=["machine", "https://eu.infisical.com"])
-            ui.entry = Mock(side_effect=["fixture-id", "fixture-secret"])
+            ui.entry = Mock(side_effect=["default", "fixture-id", "fixture-secret"])
             with patch.object(setup, "infisical_access", return_value=("https://eu.infisical.com", "fixture-access")), \
-                    patch.object(setup, "infisical_user_verified", return_value=True):
+                    patch.object(setup, "infisical_profiles", return_value=["personal"]):
                 self.assertTrue(setup.native_setup("Infisical", setup.NATIVE["Infisical"],
                     ui, root=ROOT, run=lambda _: (0, ""), which=lambda _: "/usr/bin/infisical",
                     launch=lambda _: self.fail("User session must not be replaced")))
@@ -1854,20 +1865,18 @@ class CleanInstallRegressions(unittest.TestCase):
             path.touch(mode=0o600)
             path.write_text("malformed\n")
             ui = RecordingUI()
-            ui.menu = Mock(side_effect=["machine", "user"])
             with patch.object(setup, "infisical_user_status", return_value="verified") as user:
-                self.assertFalse(setup.native_verify("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT))
+                self.assertFalse(setup.native_verify("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT, account="default"))
                 user.assert_not_called()
-                self.assertTrue(setup.native_verify("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT))
+                self.assertTrue(setup.native_verify("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT, account="browser:personal"))
             self.assertIn("Autenticación sin confirmar", str(ui.shown))
-            ui.menu = Mock(side_effect=["machine", "https://eu.infisical.com"])
+            ui.menu = Mock(return_value="https://eu.infisical.com")
             ui.entry = Mock(side_effect=["fixture-id", "fixture-secret"])
             with patch.object(setup, "infisical_access", return_value=("https://eu.infisical.com", "fixture-access")):
-                self.assertEqual(setup.configure_infisical(ui, ROOT, Mock(), reuse=True), "machine")
+                self.assertEqual(setup.configure_infisical_machine(ui, "default", reuse=True), "machine")
             self.assertEqual(setup.read_infisical_machine()["INFISICAL_DOMAIN"], "https://eu.infisical.com")
             path.chmod(0o644)
-            ui.menu = Mock(return_value="machine")
-            self.assertFalse(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT))
+            self.assertFalse(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT, account="default"))
             self.assertTrue(path.exists())
 
     def test_diagnostics_display_native_states_without_json_dump(self):
@@ -2361,7 +2370,8 @@ class VisualPresentation(unittest.TestCase):
         admin = tui.Administration(selector, setup, ui=ui)
         ready = {"prepared": True, "service": {"active": "active", "pending_job": False},
                  "browser_enabled": True, "browser_connection": "2026-12-05T08:00:00+00:00"}
-        with patch.object(admin, "status", side_effect=[ready, {}]) as status, \
+        with patch.dict(os.environ, {"LUCHTAR_CONSOLE": "1"}), \
+                patch.object(admin, "status", side_effect=[ready, {}]) as status, \
                 patch.object(admin, "integrations"), \
                 patch.object(setup, "use_service_environment"), \
                 patch.object(setup, "activate_native_paths"):
@@ -2372,6 +2382,7 @@ class VisualPresentation(unittest.TestCase):
         self.assertEqual([key for key, _ in first.args[1]],
                          ["projects", "integrations", "diagnostics", "jobs", "update", "exit"])
         self.assertTrue(all(" — " in label for _, label in first.args[1]))
+        self.assertEqual(dict(first.args[1])["projects"], "Proyectos — Gestionar la memoria de los agentes")
         self.assertEqual(first.kwargs["descriptions"], [
             "✓ Local Bridge · Activo",
             "✓ Conexión Browser comprobada · última verificación: 2026-12-05T08:00:00+00:00"])
@@ -2411,74 +2422,165 @@ class VisualPresentation(unittest.TestCase):
 
 
 class ProjectDiscoveryMenu(unittest.TestCase):
-    def test_menu_keeps_add_and_management_separate(self):
-        ui = Mock()
-        ui.menu.return_value = "back"
-        admin = tui.Administration(selector, setup, ui=ui)
-        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
-            admin.projects()
-        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["add", "manage", "back"])
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(Path, "home", return_value=self.home))
+        self.ui = Mock()
+        self.admin = tui.Administration(selector, setup, ui=self.ui)
+        self.admin.query = Mock(return_value={"projects": []})
+        self.admin.python = Mock(return_value="runtime")
+        self.command = self.enterContext(patch.object(setup, "bridge_action", return_value=0))
+        self.store = self.admin.projects_path()
 
-    def test_select_multiple_real_checkouts_and_manual_folder(self):
-        ui = RecordingUI()
-        admin = tui.Administration(selector, setup, ui=ui)
-        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
-            home = Path(folder)
-            first, second, plain = home / "first", home / "second", home / "plain"
-            for item in (first, second, plain):
-                item.mkdir()
-            for item, url in ((first, "git@github.com:org/first.git"),
-                              (second, "https://github.com/org/second.git")):
-                subprocess.run(["git", "init", "-q", "-b", "main", str(item)], check=True)
-                subprocess.run(["git", "-C", str(item), "remote", "add", "origin", url], check=True)
-            store = home / ".config/project-os/projects.json"
-            ui.menu = Mock(return_value=("add", [str(first), str(second)]))
-            admin.add_projects(store, [])
-            entries = admin.project_entries(store)
-            self.assertEqual([entry["repositories"] for entry in entries], [["org/first"], ["org/second"]])
-            self.assertEqual([entry["name"] for entry in entries], ["first", "second"])
-            self.assertIn("main", str(ui.menu.call_args.args[1]))
-            ui.menu = Mock(return_value=("manual", []))
-            ui.entry = Mock(return_value=str(plain))
-            admin.add_projects(store, entries)
-            self.assertEqual(admin.project_entries(store)[-1]["repositories"], [])
-            self.assertEqual(list(plain.iterdir()), [])
-            self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["add", "manual", "back"])
+    def test_projects_list_memory_directly_and_never_auto_enroll(self):
+        self.admin.query.return_value = {"projects": [
+            {"project": "Store", "revision": 3, "active": True, "repositories": ["team/web", "team/api"]},
+            {"project": "Lab", "revision": 4, "active": False, "repositories": ["team/research"]}]}
+        self.ui.menu.side_effect = [0, "back", 1, "back", "back"]
+        with patch.object(local, "discover_checkouts") as discover:
+            self.admin.projects()
+        discover.assert_not_called()
+        self.command.assert_not_called()
+        first = self.ui.menu.call_args_list[0]
+        self.assertEqual(first.args[0], "Proyectos")
+        self.assertEqual(first.args[1], [("new", "Crear proyecto"), (0, "Store · 2 repositorios · Memoria activa"),
+                                         (1, "Lab · 1 repositorio · Memoria inactiva"), ("back", "Volver")])
+        self.assertEqual(list(dict(self.ui.menu.call_args_list[1].args[1])), ["bind", "edit", "unbind", "back"])
+        self.assertEqual(dict(self.ui.menu.call_args_list[3].args[1]),
+                         {"bind": "Reactivar memoria", "edit": "Editar repositorios y reactivar", "back": "Volver"})
 
-    def test_cancellation_and_identity_change_do_not_write_preferences(self):
-        ui = RecordingUI()
-        admin = tui.Administration(selector, setup, ui=ui)
-        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
-            home = Path(folder)
-            checkout = home / "repo"
-            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
-            store = home / ".config/project-os/projects.json"
-            ui.menu = Mock(return_value=None)
-            admin.add_projects(store, [])
-            self.assertFalse(store.exists())
-            def changed(*args, **kwargs):
-                subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin",
-                                "https://github.com/org/changed.git"], check=True)
-                return "add", [str(checkout)]
-            ui.menu = Mock(side_effect=changed)
-            admin.add_projects(store, [])
-            self.assertFalse(store.exists())
-            self.assertIn("cambió", str(ui.shown))
+    def test_reference_and_deactivation_use_the_revision_seen_by_the_operator(self):
+        self.admin.query.return_value = {"projects": [{"project": "Store", "revision": 7, "active": True,
+                                                       "repositories": ["team/web"]}]}
+        for action in ("bind", "unbind"):
+            self.ui.menu.side_effect = [0, action, "back"]
+            self.admin.projects()
+            self.command.assert_called_once_with(
+                "runtime", self.admin.instance, "memory", action, "--expect-revision", "7", "--", "Store")
+            self.command.reset_mock()
+        del self.admin.query.return_value["projects"][0]["revision"]
+        self.admin.projects()
+        self.ui.show.assert_called_once()
+        self.command.assert_not_called()
 
-    def test_central_checkout_and_duplicate_are_not_selectable_manually(self):
-        admin = tui.Administration(selector, setup, ui=RecordingUI())
-        with tempfile.TemporaryDirectory() as folder:
-            home = Path(folder)
-            checkout = home / "repo"
-            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
-            sub = checkout / "sub"
-            sub.mkdir()
-            entry, _, _ = admin.project_candidate(checkout, [])
-            with self.assertRaises(local.ProjectError):
-                admin.project_candidate(sub, [entry])
-            admin.root = checkout
-            with self.assertRaises(local.ProjectError):
-                admin.project_candidate(sub, [])
+    def test_memory_projects_save_selected_checkouts_once(self):
+        web = git_repo(self.home, "work/web", "Team/Web")
+        backend = git_repo(self.home, ".other/api", "team/api")
+        sub = backend / "src"
+        sub.mkdir()
+        self.ui.entry.side_effect = ["Store", str(sub)]
+        self.ui.menu.side_effect = ["new", ("manual", ["team/web"]), ("save", ["team/web", "team/api"]), "back"]
+        self.admin.projects()
+        self.command.assert_called_once_with(
+            "runtime", self.admin.instance, "memory", "bind", "--expect-revision", "0",
+            "--expect-origin", "team/web", "--expect-origin", "team/api",
+            "--", "Store", str(web), str(backend))
+        before, after = self.ui.menu.call_args_list[1:3]
+        self.assertEqual(list(dict(before.args[1])), ["team/web", "manual", "save", "back"])
+        self.assertEqual(before.kwargs["selected"], [])
+        self.assertEqual(after.kwargs["selected"], ["team/web", "team/api"])
+        self.assertIn(str(backend), dict(after.args[1])["team/api"])
+        self.assertEqual(dict(after.args[1])["save"], "Guardar proyecto")
+        self.assertEqual(self.ui.entry.call_count, 2)
+        self.ui.confirm.assert_not_called()
+        self.ui.command_result.assert_called_once()
+        self.admin.query.assert_called_with("memory", "projects")
+        self.assertFalse(self.store.exists())
+
+    def test_edit_keeps_missing_members_until_located_or_explicitly_removed(self):
+        web = git_repo(self.home, "web")
+        api = git_repo(self.home, ".hidden/api")
+        self.admin.query.return_value = {"projects": [{"project": "Store", "revision": 3, "active": True,
+                                                      "repositories": ["test/api", "test/web"]}]}
+        members = ["test/web", "test/api"]
+        self.ui.entry.return_value = str(api)
+        self.ui.menu.side_effect = [0, "edit", ("save", members), ("manual", members), ("save", members), "back"]
+        self.admin.projects()
+        picker = self.ui.menu.call_args_list[2]
+        self.assertCountEqual(picker.kwargs["selected"], members)
+        self.assertIn("Sin ruta local", dict(picker.args[1])["test/api"])
+        self.ui.show.assert_called_once()
+        self.command.assert_called_once_with(
+            "runtime", self.admin.instance, "memory", "bind", "--expect-revision", "3",
+            "--expect-origin", "test/web", "--expect-origin", "test/api",
+            "--", "Store", str(web), str(api))
+        self.command.reset_mock()
+        self.ui.menu.side_effect = [0, "edit", ("save", ["test/web"]), "back"]
+        self.admin.projects()
+        self.command.assert_called_once_with(
+            "runtime", self.admin.instance, "memory", "bind", "--expect-revision", "3",
+            "--expect-origin", "test/web",
+            "--", "Store", str(web))
+
+    def test_replace_inactive_members_without_first_restoring_the_old_access(self):
+        new = git_repo(self.home, "new")
+        self.admin.query.return_value = {"projects": [{"project": "Store", "revision": 4, "active": False,
+                                                       "repositories": ["test/previous"]}]}
+        self.ui.menu.side_effect = [0, "edit", ("save", ["test/new"]), "back"]
+        self.admin.projects()
+        self.command.assert_called_once_with(
+            "runtime", self.admin.instance, "memory", "bind", "--expect-revision", "4",
+            "--expect-origin", "test/new",
+            "--", "Store", str(new))
+        self.ui.entry.assert_not_called()
+
+    def test_cancellation_or_empty_selection_never_binds_or_starts_a_tunnel(self):
+        self.admin.query.return_value = {"projects": [{"project": "Store", "revision": 3, "active": True,
+                                                      "repositories": ["team/web"]}]}
+        self.ui.menu.side_effect = [0, "edit", ("save", []), ("back", []), "new", None, "back"]
+        self.ui.entry.return_value = "New"
+        self.admin.projects()
+        self.command.assert_not_called()
+
+    def test_legacy_subfolder_is_only_a_hint_and_is_never_rewritten(self):
+        web = git_repo(self.home, ".elsewhere/web")
+        sub = web / "src"
+        sub.mkdir()
+        self.store.parent.mkdir(parents=True)
+        original = json.dumps([{"name": "Legacy", "path": str(p), "repositories": ["unrelated/other"]}
+                               for p in (sub, web, self.home / "gone")])
+        self.store.write_text(original)
+        self.store.chmod(0o600)
+        self.ui.menu.return_value = None
+        self.assertIsNone(self.admin.memory_checkouts("New", []))
+        self.assertEqual(self.ui.menu.call_args.kwargs["selected"], [])
+        self.assertEqual(list(dict(self.ui.menu.call_args.args[1])), ["test/web", "manual", "save", "back"])
+        self.assertIn(str(web), dict(self.ui.menu.call_args.args[1])["test/web"])
+        self.assertEqual(self.store.read_text(), original)
+        self.command.assert_not_called()
+        for mode, content in ((0o644, original), (0o600, "!")):
+            self.store.write_text(content)
+            self.store.chmod(mode)
+            self.assertEqual(self.admin.project_candidates(), ({}, True))
+            self.assertEqual(self.store.read_text(), content)
+
+    def test_only_development_checkouts_with_unambiguous_origins_are_offered(self):
+        self.admin.root = git_repo(self.home, "installed", "org/kit")
+        dev = git_repo(self.home, "development", "org/kit")
+        git_repo(self.home, "mirror", "Org/Kit")
+        plain = self.home / "plain"
+        plain.mkdir()
+        bad = git_repo(self.home, "ambiguous")
+        subprocess.run(["git", "config", "remote.origin.pushurl", "https://github.com/team/other"], cwd=bad, check=True)
+        self.assertEqual(self.admin.project_candidates(), ({"org/kit": str(dev)}, False))
+        for path in (plain, bad, self.admin.root):
+            with self.assertRaises(ValueError):
+                self.admin.project_checkout(path)
+        self.ui.menu.side_effect = [("manual", []), ("back", [])]
+        self.ui.entry.return_value = str(plain)
+        self.assertIsNone(self.admin.memory_checkouts("Store", []))
+        self.ui.show.assert_called_once()
+        self.command.assert_not_called()
+
+    def test_origin_change_before_save_aborts(self):
+        web = git_repo(self.home, "web")
+        def change(*args, **kwargs):
+            subprocess.run(["git", "remote", "set-url", "origin", "https://github.com/team/other"], cwd=web, check=True)
+            return "save", ["test/web"]
+        self.ui.menu.side_effect = change
+        self.assertIsNone(self.admin.memory_checkouts("Store", []))
+        self.assertIn("cambió", str(self.ui.show.call_args))
+        self.command.assert_not_called()
 
 
 class ProviderGuidanceAndCleanup(unittest.TestCase):
@@ -2496,11 +2598,12 @@ class ProviderGuidanceAndCleanup(unittest.TestCase):
         admin = tui.Administration(selector, setup, ui=ui)
         with patch.object(setup, "native_detect", return_value="Instalado"), \
                 patch.object(setup, "infisical_accounts", return_value=[]), \
+                patch.object(setup, "infisical_profiles", return_value=[]), \
                 patch.object(setup, "native_setup") as configure:
             admin.native("Infisical")
         configure.assert_not_called()
         self.assertEqual([key for key, _ in ui.menu.call_args.args[1]],
-                         ["account:user", "add", "versions", "back"])
+                         ["add", "versions", "back"])
         self.assertTrue(set(setup.PROVIDER_GUIDANCE["Infisical"]).issubset(ui.menu.call_args.kwargs["descriptions"]))
 
     def test_clear_only_visible_terminal_and_never_redirected_output(self):
@@ -2570,38 +2673,6 @@ class ProviderGuidanceAndCleanup(unittest.TestCase):
             admin.api_provider("Resend")
         execute.assert_called_once_with([*setup.local_source_command(
             admin.root, "a"*40, "project_os_bridge.resend", python), "configure"])
-
-
-class ProjectCanonicalEdit(unittest.TestCase):
-    def test_legacy_subfolder_preference_blocks_duplicate_checkout(self):
-        admin = tui.Administration(selector, setup, ui=RecordingUI())
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder) / "repo"
-            subprocess.run(["git", "init", "-q", str(root)], check=True)
-            sub = root / "sub"
-            sub.mkdir()
-            legacy = {"name": "Legacy", "path": str(sub), "repositories": []}
-            with self.assertRaisesRegex(local.ProjectError, "ya está vinculada"):
-                admin.project_candidate(root, [legacy])
-            candidate, _, _ = admin.project_candidate(sub, [legacy], previous=legacy)
-            self.assertEqual(candidate["path"], str(root))
-
-    def test_edit_persists_canonical_checkout_root(self):
-        ui = Mock()
-        admin = tui.Administration(selector, setup, ui=ui)
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder) / "repo"
-            subprocess.run(["git", "init", "-q", str(root)], check=True)
-            sub = root / "sub"
-            sub.mkdir()
-            previous = {"name": "Old", "path": str(root), "repositories": []}
-            updated = {"name": "New", "path": str(sub), "repositories": []}
-            ui.menu.side_effect = [0, "edit", "back"]
-            with patch.object(admin, "project_entries", return_value=[previous]), \
-                    patch.object(admin, "edit_project", return_value=updated), \
-                    patch.object(admin, "save_projects") as save:
-                admin.manage_projects(Path(folder) / "projects.json")
-            self.assertEqual(save.call_args.args[2], [{"name": "New", "path": str(root), "repositories": []}])
 
 
 class ToolchainNavigation(unittest.TestCase):
@@ -2815,7 +2886,7 @@ class IntegrationDiscovery(unittest.TestCase):
         output.unlink()
         with (patch.object(setup, "credential_cli", return_value=(str(exe), "/usr/bin:/bin")),
               patch.object(setup, "infisical_json", side_effect=ValueError("private-error-sentinel")),
-              patch.object(setup, "infisical_user_verified", return_value=True) as user,
+              patch.object(setup, "infisical_user_status", return_value="verified") as user,
               contextlib.redirect_stderr(io.StringIO()) as stderr):
             self.assertEqual(setup.infisical_command(args), 1)
             self.assertEqual(setup.infisical_command([*args[:2], "--domain", "https://wrong.invalid", *args[2:]]), 2)

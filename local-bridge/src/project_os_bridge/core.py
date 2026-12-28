@@ -26,6 +26,7 @@ ID = re.compile(r"[0-9a-f]{32}")
 LOG_LIMIT = 256 * 1024
 LOG_TRUNCATED = 1
 LOG_INCOMPLETE = 2
+LOG_WITHHELD = 4
 QUEUE_LIMIT = 32
 SLOT_LIMIT = 7
 # A target revision must declare the same on-disk contract for maintenance.
@@ -238,7 +239,7 @@ class Jobs:
         return result
 
     def submit(self, actor, command, cwd, request_key, stdin=None, label=None, *, create_cwd=False,
-               visual=None, android_qa=None, authorize=lambda: None):
+               visual=None, android_qa=None, memory_binding=None, authorize=lambda: None):
         payload = terminal_input(command, cwd, stdin)
         if type(create_cwd) is not bool:
             raise ValueError("INVALID_CREATE_CWD")
@@ -253,6 +254,9 @@ class Jobs:
         if android_qa is not None:
             payload["android_qa"] = android_qa
         fingerprint = digest([payload, label])
+        # Keep the original conversation grant on replay, outside the client input fingerprint.
+        if memory_binding is not None:
+            payload["memory_binding"] = memory_binding
         with self.transaction() as conn:
             authorize()
             existing = conn.execute("SELECT * FROM jobs WHERE principal COLLATE BINARY=? "
@@ -359,26 +363,32 @@ class Jobs:
         if stream is not None:
             if stream not in ("stdout", "stderr"):
                 raise ValueError("INVALID_LOG_STREAM")
+            from .credential_output import contains_credential
+
             path = self.logs / ident / stream
+            flags = row[stream + "_truncated"]
+            withheld = bool(flags & LOG_WITHHELD)
             present = True
             try:
                 if row["logs_removed"]:
                     raise FileNotFoundError
-                info = private_file(path)
+                private_file(path)
+                # Check older logs before slicing. The caller can start inside the value.
                 with path.open("rb") as handle:
-                    handle.seek(cursor)
-                    data = handle.read(limit)
-                size = info.st_size
+                    raw = handle.read(LOG_LIMIT + 1)
+                withheld = withheld or len(raw) > LOG_LIMIT or contains_credential(raw)
+                if withheld:
+                    raw = b""
+                data, size = raw[cursor:cursor + limit], len(raw)
             except FileNotFoundError:
                 data, size = b"", 0
                 present = False
             end = cursor + len(data)
-            flags = row[stream + "_truncated"]
             truncated = bool(flags & LOG_TRUNCATED)
             complete = (row["state"] in TERMINAL and row["state"] != "INTERRUPTED" and present
-                        and not flags)
+                        and not flags and not withheld)
             result["log"] = {"stream": stream, "cursor": cursor, "next_cursor": end,
-                             "bytes_retained": max(size, end if data else 0), "has_more": end < size,
+                             "bytes_retained": size, "has_more": end < size, "withheld": withheld,
                              "byte_limit": LOG_LIMIT, "truncated": truncated,
                              "removed": bool(row["logs_removed"]),
                              "capture_complete": complete,
