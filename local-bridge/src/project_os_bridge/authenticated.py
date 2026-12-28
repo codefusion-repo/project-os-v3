@@ -219,7 +219,12 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
 
     def conversation(ctx):
         # ChatGPT metadata correlates messages. Only the operator can pair the chat to a checkout.
-        session = (ctx.request_context.meta or {}).get("openai/session")
+        try:
+            meta = ctx.request_context.meta
+        except ValueError:
+            # Internal SDK calls can submit Jobs without a transport. They get no memory pairing.
+            return None
+        session = (meta or {}).get("openai/session")
         if not isinstance(session, str) or not session.strip() or len(session) > 512:
             return None
         token = get_access_token()

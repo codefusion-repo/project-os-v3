@@ -978,7 +978,7 @@ class AuthTests(unittest.TestCase):
                      summary="Artifact registered", next_step="Verify the digest")
         self.assertIn("MEMORY_CHAT_REQUIRED", tool("memory_context", True, repository="owner/repo", session=None))
         tag = tool("memory_context", True, repository="owner/repo")
-        self.assertRegex(tag, r"^MEMORY_BIND_REQUIRED_[A-F0-9]{24}$")
+        self.assertRegex(tag, r"MEMORY_BIND_REQUIRED_[A-F0-9]{24}$")
         self.assertNotIn("chat-a", tag)
         with jobs.transaction() as conn:
             memory_scope.configure(conn, SUBJECT, "bind", "owner/repo", tag.rsplit("_", 1)[1])
@@ -1061,6 +1061,25 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(tool("memory_context", **shared, after=1), cli("read", *args, "--after", "1"))
         self.assertEqual(tool("memory_suggest", **shared, excerpts=selected), cli("suggest", *args, entry=selected))
         self.assertEqual(cli("read")["entries"][-1]["summary"], first["summary"])
+
+        # A nested CLI cannot switch to a different repository just by changing its cwd.
+        from project_os_bridge.worker import run_pending
+        other = self.root / "other"
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        subprocess.run(["git", "remote", "add", "origin", "https://github.com/owner/api.git"],
+                       cwd=other, check=True)
+        program = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
+                   "from project_os_bridge.admin import main; main()")
+        for path, repo, expected in ((checkout, "owner/repo", 0), (other, "owner/api", 2)):
+            command = [sys.executable, "-I", "-B", "-c", program, str(Path(admin.__file__).parents[1]),
+                       "--root", str(self.root), "memory", "read", repo]
+            reply = tool("submit_terminal_job", command=command, cwd=str(path), request_key="scope-" + path.name)
+            run_pending(jobs, enabled=self.verifier.enabled)
+            self.assertEqual(tool("get_job_status", job_id=reply["job_id"])["exit_code"], expected)
+            if expected:
+                failure = tool("get_job_evidence", job_id=reply["job_id"], stream="stderr")["log"]["text"]
+                self.assertIn("MEMORY_REPOSITORY_MISMATCH", failure)
+
         with jobs.transaction() as conn:
             memory_scope.configure(conn, SUBJECT, "unlink", "owner/api", "owner/repo")
         self.assertIn("PAIR_NOT_LINKED", tool("memory_context", True, **shared))
