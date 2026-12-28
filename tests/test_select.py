@@ -517,7 +517,7 @@ class AdministrationTerminal(unittest.TestCase):
                 wait_for("Esc volver".encode())
                 for fragment in ("LUCHTAR", "Menú principal", "Local Bridge",
                                  "Conexión Browser comprobada", "última verificación:",
-                                 "Agregar y administrar carpetas vinculadas (opcional)",
+                                 "Carpetas vinculadas y memoria de los agentes",
                                  "Instalar y conectar proveedores", "Consultar ejecuciones y resultados",
                                  "Cerrar la interfaz. Revisa antes los Jobs activos"):
                     self.assertIn(fragment.encode(), data)

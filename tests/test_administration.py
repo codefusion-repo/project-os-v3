@@ -2432,7 +2432,18 @@ class ProjectDiscoveryMenu(unittest.TestCase):
         admin = tui.Administration(selector, setup, ui=ui)
         with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
             admin.projects()
-        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["add", "manage", "back"])
+        self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["add", "manage", "memory", "back"])
+
+    def test_memory_menu_uses_folder_suggestions_without_editing_preferences(self):
+        ui = Mock()
+        ui.menu.side_effect = ["memory", "back"]
+        admin = tui.Administration(selector, setup, ui=ui)
+        entries = [{"name": "Web", "path": "/test/web", "repositories": ["org/web"]}]
+        with patch.object(admin, "projects_path"), patch.object(admin, "project_entries", return_value=entries), \
+                patch.object(admin, "memory_projects") as open_memory, patch.object(admin, "save_projects") as save:
+            admin.projects()
+        open_memory.assert_called_once_with(entries)
+        save.assert_not_called()
 
     def test_select_multiple_real_checkouts_and_manual_folder(self):
         ui = RecordingUI()

@@ -2005,9 +2005,9 @@ class Administration:
         while True:
             entries = self.project_entries(path)
             choice = self.ui.menu("Proyectos", [
-                ("memory", "Memoria de proyectos — Agrupar repositorios y configurar Browser Chat"),
                 ("add", "Agregar carpeta — Agregar proyectos existentes"),
                 ("manage", "Administrar proyectos — Consultar y editar proyectos vinculados"),
+                ("memory", "Memoria de proyectos — Agrupar repositorios y configurar Browser Chat"),
                 ("back", "Volver")],
                 descriptions=["Carpetas vinculadas: " + str(len(entries)),
                               "La lista es opcional; no limita el acceso nativo."])
