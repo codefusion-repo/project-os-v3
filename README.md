@@ -76,7 +76,7 @@ Este paso es opcional. Necesitas ChatGPT web con permiso para añadir y usar ser
 
 ### 1. Crear el túnel
 
-1. En [Platform → Tunnels](https://platform.openai.com/settings/organization/tunnels), crea o elige un túnel dedicado y asócialo al workspace de ChatGPT. Para crear o editar necesitas **Tunnels Read + Manage**. Guarda su ID y la URL MCP exacta `https://api.openai.com/v1/mcp/ID_DEL_TUNEL`, sin barra final.
+1. En [Platform → Tunnels](https://platform.openai.com/settings/organization/tunnels), crea o elige un túnel para Luchtar y asócialo al workspace de ChatGPT. Reutiliza ese mismo túnel para todos los proyectos. Para crear o editar necesitas **Tunnels Read + Manage**. Guarda su ID y la URL MCP exacta `https://api.openai.com/v1/mcp/ID_DEL_TUNEL`, sin barra final.
 2. En [API keys](https://platform.openai.com/settings/organization/api-keys) crea una clave de ejecución **Restricted** con **Tunnels Read + Use**. El titular y quien selecciona el túnel al crear el complemento necesitan ese permiso de uso. Reserva la clave para el campo oculto de la TUI. Nunca la envíes al chat.
 
 ### 2. Preparar WorkOS
@@ -130,7 +130,7 @@ Con un túnel tienes las acciones a la vista. Con varios, selecciona su nombre o
 
 Guarda el código en el sistema de archivos Linux. **Proyectos** permite recordar carpetas sin conceder acceso. Indica al agente el resultado, la carpeta o repositorio y los efectos autorizados. Puedes pedir un prototipo local, compilar y probar un proyecto o preparar un PR con evidencia. [Project OS](PROJECT_OS.md) organiza el trabajo desde las reglas de cada repositorio hasta la revisión.
 
-- Para retomar una decisión, consulta la [memoria del repositorio](docs/PRODUCT.md#memoria-compartida). Asigna una vez el checkout a una conexión dedicada de Browser Chat. Cada chat de esa conexión hereda el mismo destino. Puedes habilitar un historial común entre dos repositorios sin mezclar sus notas privadas.
+- Para retomar una decisión, consulta la [memoria del repositorio](docs/PRODUCT.md#memoria-compartida). Puedes usar un único Bridge y túnel con todos tus proyectos. Configura la referencia de cada proyecto en sus instrucciones privadas de ChatGPT una sola vez. Puedes habilitar un historial común entre dos repositorios sin mezclar sus notas privadas.
 - Sigue hasta siete Jobs compatibles en **Job Monitor**. La misma clave y entrada recuperan el Job original. Para cancelar usa `cancel_job`. Ante una interrupción pide `reconcile_job` y comprueba la limpieza y los efectos remotos antes de reintentar.
 - Para conservar un archivo pide registrarlo como artefacto. Verifica el tamaño y SHA-256 de la descarga. Un Job exitoso por sí solo no acredita entrega.
 - Al salir de la TUI abierta desde Windows con `luchtar`, la sesión de WSL sigue abierta mientras se ejecuta Local Bridge o su mantenimiento. Puedes cerrar PowerShell y volver a abrir la TUI con `luchtar`. Cerrar la interfaz **mantiene el acceso autorizado**. Terminar la distribución, apagar WSL o reiniciar Windows interrumpe la sesión. Luchtar no activa el inicio automático.

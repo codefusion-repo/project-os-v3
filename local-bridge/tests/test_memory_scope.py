@@ -9,11 +9,7 @@ from unittest.mock import Mock, patch
 
 from project_os_bridge import memory, memory_scope
 from project_os_bridge.core import Jobs, check_idle_jobs
-from project_os_bridge.maintenance import save
-from project_os_bridge.tunnels import CONTROLS, controls, select
 
-RESOURCE = "https://api.openai.com/v1/mcp/tunnel_front"
-OTHER_RESOURCE = RESOURCE + "_other"
 WEB = "team/frontend"
 API = "team/backend"
 OTHER = "team/other"
@@ -86,115 +82,97 @@ class MemoryScopeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "AMBIGUOUS_ORIGIN"):
                 memory_scope.checkout_repository(root)
 
-    def browser(self):
-        self.web = self.checkout("web", "git@github.com:team/frontend.git")
-        self.state = self.root / "state"
-        self.state.mkdir(mode=0o700)
-        self.jobs = Jobs(self.state)
-        (self.state / "allow-browser").touch(mode=0o600)
-        save(self.state / CONTROLS, {url: {"name": "", "enabled": True, "browser": True}
-                                     for url in (RESOURCE, OTHER_RESOURCE)})
-        self.verifier = Mock(state_dir=self.state, subject="alice", resource=RESOURCE)
-        self.verifier.enabled.return_value = True
+    def register(self, repo=WEB, operation="bind", actor="alice"):
+        path = self.root / repo.split("/")[1]
+        if not path.exists():
+            self.checkout(path.name, "https://github.com/" + repo)
+        with chdir(path), self.jobs.transaction() as conn:
+            result = memory_scope.configure_project(conn, actor, operation, repo)
+        return result.get("project_ref")
 
-    def assign(self, operation="bind", path=None):
-        path = path or self.web
-        with chdir(path):
-            memory_scope.configure_connection(self.verifier, operation, memory_scope.checkout_repository(path),
-                                              RESOURCE, controls(self.state)[RESOURCE])
-        return memory_scope.connection_binding(self.verifier)
-
-    def test_browser_cannot_select_a_different_private_or_linked_repository(self):
-        self.browser()
+    def test_one_session_cannot_switch_even_with_another_valid_reference(self):
         self.write(self.front)
         self.write(self.back)
-        self.denied(memory.Scope("alice", WEB, binding=""), "CONNECTION_REQUIRED")
-        grant = self.assign()
-        self.assertEqual(grant, self.assign())
-        browser = memory.Scope("alice", WEB, binding=grant)
         self.configure("link")
-        self.assertEqual(self.read(browser)["version"], 1)
+        web, api = self.register(), self.register(API)
+        self.assertEqual(web, self.register())
+        self.assertNotEqual(web, api)
+        chat = memory_scope.Conversation("alice", "chat", "login")
+        for repo, ref in ((WEB, api), (API, web), (API, ""), (WEB, WEB)):
+            with self.assertRaisesRegex(ValueError, "MISMATCH|PROJECT_REQUIRED"):
+                chat.resolve(self.jobs, repo, ref, lambda: None)
+        self.assertEqual(chat.current(self.jobs), "")
+        grant = chat.resolve(self.jobs, WEB, web, lambda: None)
+        self.assertEqual(chat.resolve(self.jobs, WEB, web, lambda: None), grant)
+        scope = memory.Scope("alice", WEB, binding=grant)
+        self.assertEqual(self.read(scope)["version"], 1)
+        for login in ("login", "renewal"):
+            with self.assertRaisesRegex(ValueError, "MISMATCH"):
+                memory_scope.Conversation("alice", "chat", login).resolve(self.jobs, API, api, lambda: None)
         self.denied(memory.Scope("alice", API, binding=grant), "MISMATCH")
         self.denied(memory.Scope("alice", API, WEB, binding=grant), "MISMATCH")
-        self.denied(memory.Scope("bob", WEB, binding=grant), "CONNECTION_REQUIRED")
-        back = self.checkout("back", "https://github.com/team/backend")
-        for operation in ("bind", "unbind"):
-            with self.assertRaisesRegex(ValueError, "MISMATCH"):
-                self.assign(operation, back)
-        self.assertEqual(self.read(browser)["version"], 1)
-        self.assign("unbind")
-        self.denied(browser, "CONNECTION_REQUIRED")
-        self.assertNotEqual(self.assign(), grant)
-        self.denied(browser, "CONNECTION_REQUIRED")
+        self.denied(memory.Scope("bob", WEB, binding=grant), "PROJECT_REQUIRED")
+        with self.assertRaisesRegex(ValueError, "PROJECT_REQUIRED"):
+            memory_scope.Conversation("bob", "chat", "login").resolve(self.jobs, WEB, web, lambda: None)
+        self.assertEqual(chat.current(self.jobs), grant)
 
-    def test_legacy_and_incomplete_grants_fail_closed(self):
-        self.browser()
+    def test_conflicting_first_reads_are_serialized(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        chat = memory_scope.Conversation("alice", "chat", "login")
+        projects = [(repo, self.register(repo)) for repo in (WEB, API)]
+        barrier = Barrier(2)
+
+        def read(project):
+            barrier.wait(timeout=5)
+            try:
+                return chat.resolve(self.jobs, *project, lambda: None)
+            except ValueError as exc:
+                return str(exc)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            grants = list(pool.map(read, projects))
+        self.assertCountEqual(grants, [chat.current(self.jobs), "MEMORY_REPOSITORY_MISMATCH"])
+
+    def test_revoked_grants_do_not_follow_a_new_registration_or_login(self):
+        chat = memory_scope.Conversation("alice", "chat", "first")
+        ref = self.register()
+        initial = chat.resolve(self.jobs, WEB, ref, lambda: None)
+        renewed = memory_scope.Conversation("alice", "chat", "second")
+        self.assertEqual(renewed.current(self.jobs), "")
+        active = renewed.resolve(self.jobs, WEB, ref, lambda: None)
+        self.denied(memory.Scope("alice", WEB, binding=initial), "PROJECT_REQUIRED")
+        self.register(operation="unbind")
+        replacement = self.register()
+        self.assertNotEqual(ref, replacement)
+        with self.assertRaisesRegex(ValueError, "PROJECT_REQUIRED"):
+            renewed.resolve(self.jobs, WEB, ref, lambda: None)
+        self.assertNotEqual(renewed.resolve(self.jobs, WEB, replacement, lambda: None), active)
+        self.denied(memory.Scope("alice", WEB, binding=active), "PROJECT_REQUIRED")
+
+    def test_legacy_chat_and_early_jobs_cannot_grant_access(self):
         with self.jobs.transaction() as conn:
             conn.execute("CREATE TABLE memory_chats(principal, chat, repository)")
             conn.execute("INSERT INTO memory_chats VALUES (?, ?, ?)", ("alice", "old", WEB))
-        self.denied(memory.Scope("alice", WEB, binding="old"), "CONNECTION_REQUIRED")
-        grant = self.assign()
-        rows = controls(self.state)
-        rows[RESOURCE]["memory"]["repository"] = API
-        save(self.state / CONTROLS, rows)
-        self.assertEqual(memory_scope.connection_binding(self.verifier), "")
-        self.denied(memory.Scope("alice", API, binding=grant), "CONNECTION_REQUIRED")
-        self.assertEqual(self.read(self.front)["version"], 0)
-
-    def test_job_cannot_change_checkout_or_gain_later_permission(self):
-        self.browser()
+        chat = memory_scope.Conversation("alice", "old", "login")
+        web = self.register()
+        early = chat.current(self.jobs)
+        self.assertEqual(early, "")
+        grant = chat.resolve(self.jobs, WEB, web, lambda: None)
+        self.denied(memory.Scope("alice", WEB, binding=early), "PROJECT_REQUIRED")
         back = self.checkout("back", "https://github.com/team/backend")
-        with patch.dict(os.environ, {"PROJECT_OS_JOB_EVIDENCE": "job", "LUCHTAR_MEMORY_BINDING": ""}):
-            with chdir(self.web):
-                early = memory.Scope.terminal("alice", WEB, None)
-                with self.assertRaisesRegex(ValueError, "LOCAL_CONFIRMATION"):
-                    memory_scope.confirm_connection(self.verifier, "bind")
-            os.environ["LUCHTAR_MEMORY_BINDING"] = self.assign()
-            self.denied(early, "CONNECTION_REQUIRED")
+        with patch.dict(os.environ, {"PROJECT_OS_JOB_EVIDENCE": "job", "LUCHTAR_MEMORY_BINDING": grant}):
+            with self.assertRaisesRegex(ValueError, "LOCAL_CONFIRMATION"):
+                memory_scope.confirm_project("bind")
             with chdir(back):
                 self.denied(memory.Scope.terminal("alice", API, None), "MISMATCH")
 
-    def test_tunnel_lifecycle_does_not_reassign_or_restore_memory(self):
-        self.browser()
-        scope = memory.Scope("alice", WEB, binding=self.assign())
-        self.verifier.resource = OTHER_RESOURCE
-        self.assertEqual(memory_scope.connection_binding(self.verifier), "")
-        self.verifier.resource = RESOURCE
-        with patch("project_os_bridge.tunnels.resources", return_value=[RESOURCE, OTHER_RESOURCE]):
-            def change(**options):
-                select(self.root, RESOURCE, RESOURCE, **options)
-
-            change(name="Renamed")
-            self.assertEqual(self.read(scope)["version"], 0)
-            change(enable=False)
-            self.denied(scope, "CONNECTION_REQUIRED")
-            change(enable=True)
-            self.assertEqual(self.read(scope)["version"], 0)
-            change(browser=False)
-            change(browser=True)
-            self.denied(scope, "CONNECTION_REQUIRED")
-            self.assertEqual(memory_scope.connection_binding(self.verifier), "")
-
-    def test_approval_rechecks_the_tunnel_and_checkout(self):
-        self.browser()
-        terminal = Mock()
-        terminal.isatty.return_value = True
-        with chdir(self.web), patch("sys.stdin", terminal), patch("sys.stderr", terminal):
-            terminal.readline.return_value = ""
-            with self.assertRaisesRegex(ValueError, "CANCELLED"):
-                memory_scope.confirm_connection(self.verifier, "bind")
-            terminal.readline.side_effect = ["1\n", WEB + "\n"]
-            confirmed = memory_scope.confirm_connection(self.verifier, "bind")
-            self.assertEqual(confirmed[:2], (WEB, RESOURCE))
-            with chdir(self.checkout("changed", "git@github.com:team/backend.git")):
-                with self.assertRaisesRegex(ValueError, "CONFIGURATION_CHANGED"):
-                    memory_scope.configure_connection(self.verifier, "bind", *confirmed)
-            changed = controls(self.state)
-            changed[RESOURCE]["name"] = "changed"
-            save(self.state / CONTROLS, changed)
-            with self.assertRaisesRegex(ValueError, "CONFIGURATION_CHANGED"):
-                memory_scope.configure_connection(self.verifier, "bind", *confirmed)
-            self.assertEqual(memory_scope.connection_binding(self.verifier), "")
+    def test_registration_rechecks_the_checkout(self):
+        back = self.checkout("back", "https://github.com/team/backend")
+        with chdir(back), self.jobs.transaction() as conn:
+            with self.assertRaisesRegex(ValueError, "CHECKOUT_CHANGED"):
+                memory_scope.configure_project(conn, "alice", "bind", WEB)
 
     def test_link_and_pairing_are_local_interactive_actions(self):
         web = self.checkout("web", "https://github.com/team/frontend")
@@ -273,8 +251,9 @@ class MemoryScopeTests(unittest.TestCase):
                 self.read(self.peer, search=memory.Search(query="formato"))
 
     def test_unbind_during_suggestion_blocks_the_response(self):
-        self.browser()
-        scope = memory.Scope("alice", WEB, binding=self.assign())
-        with patch.object(memory, "_review", side_effect=lambda *args: self.assign("unbind")):
-            with self.assertRaisesRegex(ValueError, "CONNECTION_REQUIRED"):
+        chat = memory_scope.Conversation("alice", "chat", "login")
+        grant = chat.resolve(self.jobs, WEB, self.register(), lambda: None)
+        scope = memory.Scope("alice", WEB, binding=grant)
+        with patch.object(memory, "_review", side_effect=lambda *args: self.register(operation="unbind")):
+            with self.assertRaisesRegex(ValueError, "PROJECT_REQUIRED"):
                 self.suggest(scope)

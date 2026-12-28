@@ -251,7 +251,7 @@ class Jobs:
         if visual is not None:
             payload["visual"] = visual
         fingerprint = digest([payload, label])
-        # Keep the original connection grant on replay, outside the client input fingerprint.
+        # Keep the original conversation grant on replay, outside the client input fingerprint.
         if memory_binding is not None:
             payload["memory_binding"] = memory_binding
         with self.transaction() as conn:

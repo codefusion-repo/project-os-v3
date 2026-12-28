@@ -306,16 +306,19 @@ luchtar memory read equipo/frontend
 luchtar memory read equipo/frontend --query "renovación de sesión"
 ```
 
-**Configuración inicial del operador.** Usa una conexión de Local Bridge dedicada al repositorio. En una terminal interactiva de WSL, dentro de ese checkout, ejecuta `luchtar memory bind` una vez. Si hay varios túneles, elige el número de la conexión habilitada para Browser. Comprueba el destino y confirma escribiendo el nombre del repositorio que muestra Luchtar. El nombre procede del origen Git.
+**Un Bridge y un túnel para todos los proyectos.** La conexión transporta las solicitudes de todos los repositorios. La referencia del proyecto identifica el destino dentro de la cuenta del operador. Cada proyecto de ChatGPT tiene un único repositorio privado. Para compartir acuerdos entre dos repositorios usa el enlace del apartado siguiente.
 
-Las conversaciones de esa conexión ya pueden pedir `memory_context(repository="equipo/frontend")`. No hay códigos por chat. El Bridge comprueba el nombre en cada lectura, sugerencia o escritura. Una conexión asignada al frontend rechaza la memoria privada del backend incluso si ambos están enlazados. El primer Job, la última carpeta abierta y el texto del chat nunca determinan el destino.
+### Alta inicial de un proyecto
 
-**Alcance de la conexión.** Todas las conversaciones que usen ese túnel con el operador autorizado tienen el mismo destino. Un túnel de uso general no distingue los proyectos de ChatGPT. Déjalo sin asignar si se usa indistintamente para varios proyectos. Para acceder a dos memorias privadas desde Browser Chat hacen falta dos conexiones dedicadas. La terminal independiente puede trabajar con ambos checkouts sin esta configuración.
+1. En una terminal interactiva de WSL, dentro del checkout correcto, ejecuta `luchtar memory bind`. Comprueba el origen y confirma escribiendo el repositorio que muestra Luchtar. Obtendrás `project_ref`. Repetir el alta conserva la misma referencia.
+2. En las instrucciones privadas de ese proyecto de ChatGPT usa la [entrada de Browser Chat](../adapters/browser-chat.md). Sustituye `<sin configurar>` por el valor de `project_ref`. Si ya usas la entrada anterior, basta añadir la línea de referencia. No la publiques en el repositorio, en informes ni en mensajes del chat.
+3. Usa el mismo complemento para todos los proyectos. Al actualizar desde la 2.8, comprueba una vez que el catálogo de `memory_context` incluya `project_ref`. Los códigos antiguos por conversación no se reutilizan ni amplían su alcance.
 
-**Cambio y recuperación.** Para retirar la asignación usa `luchtar memory unbind` en el mismo checkout. Se conservan las notas. Retirar el acceso Browser de ese túnel o renovar su clave también retira la asignación. Un Job anterior no adquiere un permiso posterior, aunque se vuelva a asignar el mismo repositorio. Las vinculaciones por chat de la 2.8 no se amplían automáticamente a todo el túnel. Al actualizar, configura solo conexiones dedicadas.
+Al abrir otro chat, el agente hace la primera lectura privada con el nombre del repositorio del encargo y la referencia de las instrucciones del proyecto. No necesitas copiar códigos, iniciar otro túnel ni confirmar cada conversación. La referencia debe coincidir con el repositorio registrado. En esa conversación, las lecturas posteriores, las sugerencias, las escrituras y los Jobs usan el destino comprobado. La primera solicitud equivocada se rechaza sin fijar un nombre por defecto. Si cambia la sesión OAuth, el agente repite la lectura privada con la misma referencia.
 
-Ante `MEMORY_CONNECTION_REQUIRED` falta una asignación vigente. Ante `MEMORY_REPOSITORY_MISMATCH` el destino solicitado difiere del autorizado. En ambos casos continúa con las fuentes originales e informa al operador. Los agentes no cambian vínculos ni prueban otros destinos.
+Para retirar la referencia y el acceso de las conversaciones y Jobs asociados usa `luchtar memory unbind` desde el checkout. No borra las notas ni los enlaces de la pareja. Una nueva alta crea otra referencia. Actualiza la línea privada del proyecto. Una conversación ya vinculada no puede cambiar a otro repositorio.
 
+Ante `MEMORY_PROJECT_REQUIRED` falta una referencia vigente o la lectura privada inicial. `MEMORY_CHAT_REQUIRED` indica que el cliente no presenta el identificador de conversación. Ante `MEMORY_REPOSITORY_MISMATCH` el destino solicitado difiere del registrado. Continúa con las fuentes originales y avisa al operador. Nunca pruebes otros nombres ni referencias.
 
 ### Compartir un contrato entre dos repositorios
 
@@ -334,7 +337,7 @@ luchtar memory write equipo/frontend --shared-with equipo/backend <<'JSON'
 JSON
 ```
 
-Desde el checkout del backend usa `luchtar memory read equipo/backend --shared-with equipo/frontend --after 0`. En la conexión asignada al backend pide `memory_context(repository="equipo/backend", shared_with="equipo/frontend", after=0)`. Comprueba el origen `cli`. Para guardar o proponer en este mismo historial indica también `shared_with` en `memory_record` o `memory_suggest`. Sin esa opción se trabaja con el historial privado. Usa versiones y referencias `related` del historial elegido.
+Desde el checkout del backend usa `luchtar memory read equipo/backend --shared-with equipo/frontend --after 0`. En un chat del backend que ya haya realizado su lectura privada, pide `memory_context(repository="equipo/backend", shared_with="equipo/frontend", after=0)`. Comprueba el origen `cli`. Para guardar o proponer en este mismo historial indica también `shared_with` en `memory_record` o `memory_suggest`. Sin esa opción se trabaja con el historial privado. Usa versiones y referencias `related` del historial elegido.
 
 Desde el frontend, `luchtar memory unlink equipo/backend` retira el acceso de ambos sin borrar sus notas. Volver a vincular la misma pareja restaura su historial anterior. Enlazar A con B y B con C no enlaza A con C.
 

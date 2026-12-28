@@ -1,4 +1,4 @@
-"""Authorize a local checkout or a dedicated Browser connection, then one history."""
+"""Resolve an operator-owned project or local checkout, then one history."""
 import os
 import re
 import subprocess
@@ -7,10 +7,8 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .core import checkout_scope, digest
+from .core import checkout_scope
 from .github_context import SENSITIVE, validate_repository
-from .tunnels import CONTROLS, controls, save_bounded
-from .workos_auth import BROWSER_ACCESS, private_file
 
 
 def _name(value):
@@ -53,36 +51,76 @@ def _exists(conn, table):
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
 
 
-def _binding(actor, resource, entry):
-    """Only the reviewed resource and operator can use this generation of a grant."""
-    grant = entry.get("memory")
-    if not isinstance(grant, dict) or not entry["enabled"] or not entry.get("browser"):
-        return ""
-    repo, generation = grant.get("repository"), grant.get("generation")
-    if (not isinstance(repo, str) or not isinstance(generation, str)
-            or not re.fullmatch("[a-f0-9]{32}", generation)
-            or grant.get("owner") != digest([actor, resource, repo])):
-        return ""
-    return digest([actor, resource, repo, generation])
+def configure_project(conn, actor, operation, repository):
+    """Only the interactive operator may create or revoke a project reference."""
+    repository = _name(repository)
+    if checkout_repository(Path.cwd()) != repository:
+        raise ValueError("MEMORY_CHECKOUT_CHANGED")
+    conn.execute("""CREATE TABLE IF NOT EXISTS memory_projects (
+        principal TEXT NOT NULL, repository TEXT NOT NULL, reference TEXT NOT NULL UNIQUE,
+        PRIMARY KEY(principal, repository)) WITHOUT ROWID""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS memory_sessions (
+        principal TEXT NOT NULL, chat TEXT NOT NULL, repository TEXT NOT NULL,
+        login TEXT NOT NULL, binding TEXT UNIQUE,
+        PRIMARY KEY(principal, chat)) WITHOUT ROWID""")
+    if operation == "bind":
+        conn.execute("INSERT OR IGNORE INTO memory_projects VALUES (?,?,?)",
+                     (actor, repository, "lp_" + uuid.uuid4().hex))
+        reference = conn.execute("SELECT reference FROM memory_projects WHERE principal=? AND repository=?",
+                                 (actor, repository)).fetchone()[0]
+        return {"operation": operation, "repository": repository, "project_ref": reference}
+    if operation != "unbind":
+        raise ValueError("INVALID_MEMORY_OPERATION")
+    if not conn.execute("DELETE FROM memory_projects WHERE principal=? AND repository=?",
+                        (actor, repository)).rowcount:
+        raise ValueError("MEMORY_PROJECT_REQUIRED")
+    # Preserve the destination fence, including across a subsequent registration.
+    conn.execute("UPDATE memory_sessions SET binding=NULL WHERE principal=? AND repository=?",
+                 (actor, repository))
+    return {"operation": operation, "repository": repository}
 
 
-def connection_binding(verifier):
-    """Capture the authenticated resource at admission. Never trust an argument or Job cwd."""
-    entry = controls(verifier.state_dir).get(verifier.resource)
-    return _binding(verifier.subject, verifier.resource, entry) if entry and verifier.enabled() else ""
+@dataclass(frozen=True)
+class Conversation:
+    actor: str
+    chat: str
+    login: str
 
+    def current(self, jobs):
+        """An ordinary Job can run without a project but cannot acquire one retroactively."""
+        with jobs.transaction(write=False) as conn:
+            row = _exists(conn, "memory_sessions") and conn.execute(
+                "SELECT binding FROM memory_sessions WHERE principal=? AND chat=? AND login=?",
+                (self.actor, self.chat, self.login)).fetchone()
+            return row[0] if row and row[0] else ""
 
-def _bound_repository(state, actor, binding):
-    # Resolve again after ranking and for queued Jobs. A revoked generation cannot follow a rebind.
-    if binding:
-        try:
-            if private_file(state / BROWSER_ACCESS).st_size == 0:
-                for resource, entry in controls(state).items():
-                    if binding == _binding(actor, resource, entry):
-                        return _name(entry["memory"]["repository"])
-        except FileNotFoundError:
-            pass
-    raise ValueError("MEMORY_CONNECTION_REQUIRED")
+    def resolve(self, jobs, repository, reference, authorize):
+        """Pin on the first matching private read. Serialize competing first requests."""
+        repository = _name(repository)
+        if not re.fullmatch(r"lp_[a-f0-9]{32}", reference):
+            raise ValueError("MEMORY_PROJECT_REQUIRED")
+        with jobs.transaction() as conn:
+            authorize()
+            project = _exists(conn, "memory_projects") and conn.execute(
+                "SELECT repository FROM memory_projects WHERE principal=? AND reference=?",
+                (self.actor, reference)).fetchone()
+            if not project:
+                raise ValueError("MEMORY_PROJECT_REQUIRED")
+            if project[0] != repository:
+                raise ValueError("MEMORY_REPOSITORY_MISMATCH")
+            row = conn.execute("SELECT repository, login, binding FROM memory_sessions WHERE principal=? AND chat=?",
+                               (self.actor, self.chat)).fetchone()
+            if row:
+                if row[0] != repository:
+                    raise ValueError("MEMORY_REPOSITORY_MISMATCH")
+                if row[1] == self.login and row[2]:
+                    return row[2]
+            binding = uuid.uuid4().hex
+            conn.execute("""INSERT INTO memory_sessions VALUES (?,?,?,?,?)
+                            ON CONFLICT(principal, chat) DO UPDATE SET login=excluded.login, binding=excluded.binding""",
+                         (self.actor, self.chat, repository, self.login, binding))
+            authorize()
+            return binding
 
 
 @dataclass(frozen=True)
@@ -107,10 +145,16 @@ class Scope:
         binding = os.environ.get("LUCHTAR_MEMORY_BINDING", "") if "PROJECT_OS_JOB_EVIDENCE" in os.environ else None
         return cls(actor, actual, shared_with, binding)
 
-    def partition(self, conn, state):
+    def partition(self, conn):
         """Use the same transaction for authorization and data, including after ranking."""
-        if self.binding is not None and _bound_repository(state, self.actor, self.binding) != self.repository:
-            raise ValueError("MEMORY_REPOSITORY_MISMATCH")
+        if self.binding is not None:
+            row = self.binding and _exists(conn, "memory_sessions") and conn.execute(
+                "SELECT repository FROM memory_sessions WHERE principal=? AND binding=?",
+                (self.actor, self.binding)).fetchone()
+            if not row:
+                raise ValueError("MEMORY_PROJECT_REQUIRED")
+            if row[0] != self.repository:
+                raise ValueError("MEMORY_REPOSITORY_MISMATCH")
         if not self.shared_with:
             return self.actor, self.repository
         first, second = sorted((self.repository, self.shared_with))
@@ -182,49 +226,9 @@ def confirm(operation, target):
     return repository, target
 
 
-def confirm_connection(verifier, operation):
+def confirm_project(operation):
     repository = _interactive_checkout()
-    settings = controls(verifier.state_dir)
-    resources = sorted(settings)
-    if not resources:
-        raise ValueError("MEMORY_CONNECTION_REQUIRED")
-    for index, resource in enumerate(resources, 1):
-        print(f"{index}. {settings[resource]['name']} · {resource}", file=sys.stderr)
-    resource = resources[0]
-    if len(resources) > 1:
-        print("Número del túnel dedicado a este repositorio:", file=sys.stderr, flush=True)
-        choice = sys.stdin.readline().strip()
-        if choice not in {str(i) for i in range(1, len(resources) + 1)}:
-            raise ValueError("MEMORY_CANCELLED")
-        resource = resources[int(choice) - 1]
-    if operation == "bind":
-        print("Todas las conversaciones de esta conexión tendrán acceso a la memoria de este repositorio. "
-              "Usa solo un túnel dedicado.", file=sys.stderr)
-    _approve(operation, repository, resource)
-    return repository, resource, settings[resource]
-
-
-def configure_connection(verifier, operation, repository, resource, confirmed):
-    """Called under the maintenance lock. No grant is ever moved to another repository."""
-    settings = controls(verifier.state_dir)
-    entry = settings.get(resource)
-    if not entry or entry != confirmed or checkout_repository(Path.cwd()) != repository:
-        raise ValueError("MEMORY_CONFIGURATION_CHANGED")
-    owner = digest([verifier.subject, resource, repository])
-    previous = entry.get("memory")
-    if previous is not None and (not isinstance(previous, dict) or previous.get("owner") != owner
-                                 or previous.get("repository") != repository):
-        raise ValueError("MEMORY_REPOSITORY_MISMATCH")
-    if operation == "bind":
-        if not (verifier.enabled() and entry["enabled"] and entry.get("browser")):
-            raise ValueError("MEMORY_CONNECTION_DISABLED")
-        if previous is None:
-            entry["memory"] = {"owner": owner, "repository": repository, "generation": uuid.uuid4().hex}
-        elif not _binding(verifier.subject, resource, entry):
-            raise ValueError("MEMORY_CONFIGURATION_CHANGED")
-    elif operation == "unbind" and previous is not None:
-        del entry["memory"]
-    else:
-        raise ValueError("MEMORY_CONNECTION_REQUIRED")
-    save_bounded(verifier.state_dir / CONTROLS, settings)
-    return {"operation": operation, "repository": repository}
+    target = ("Generar o recuperar la referencia privada del proyecto" if operation == "bind"
+              else "Revocar la referencia y el acceso de sus conversaciones y Jobs a la memoria")
+    _approve(operation, repository, target)
+    return repository
