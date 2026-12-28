@@ -752,6 +752,13 @@ if [[ ${!#} == session ]]; then
     exit
 fi
 [[ -s active ]] && kill -0 "$(cat active)" || exit 93
+if [[ $6 == /usr/bin/python3 && $9 == --adb-guard ]]; then
+    [[ $4 == '~' && $5 == --exec && $7 == -IB && $8 == .local/bin/luchtar && $# == 10 ]] || exit 88
+    [[ ${10} == add || ${10} == remove ]] || exit 87
+    printf .
+    read -r _ || :
+    exit
+fi
 if [[ $6 == /usr/bin/env && $7 == -i && $8 == LC_ALL=C && $9 == /usr/bin/apt-cache && ${10} == policy ]]; then
     [[ $# == 11 && ${11} == gh ]] || exit 89
     printf 'gh:\n  Installed: 2.0-1\n  Candidate: 2.1-1\n'
@@ -803,6 +810,23 @@ exit "$code"
     Assert-True (([IO.File]::ReadAllLines("$dir/menus") -join ',') -ceq
         'repair,home,AWS CLI v2,AWS CLI v2,AWS CLI v2,Git y GitHub,ADB,Git y GitHub') 'regreso automatico'
     Assert-True (![IO.File]::Exists("$dir/active")) 'fin de sesion'
+    & {
+        $actions = [Collections.Generic.List[string]]::new()
+        function Invoke-AndroidUsb($Name, $Mode, $Bus, $Target, [switch]$FromMenu) {
+            $actions.Add($Mode)
+            if (!$FromMenu -or $Bus -or $Name -cne 'Luchtar') { $actions.Add('invalid') }
+            $guard = Start-IsolatedWsl $Name -AdbChange $(if ($Mode -eq 'Registrar') { 'add' } else { 'remove' })
+            try {
+                if ($guard.StandardOutput.BaseStream.ReadByte() -ne 46) { $actions.Add('invalid-guard') }
+                $guard.StandardInput.Close()
+                if (!$guard.WaitForExit(5000) -or $guard.ExitCode) { $actions.Add('failed-release') }
+            } finally { $guard.Dispose() }
+        }
+        [IO.File]::WriteAllText("$dir/codes", "71`n72`n0`n")
+        Open-Luchtar Luchtar
+        Assert-True (($actions -join ',') -ceq 'Registrar,Revocar') 'guarded requests only'
+        Assert-True (([IO.File]::ReadAllLines("$dir/menus")[-3..-1] -join ',') -ceq 'home,ADB,ADB') 'return to ADB'
+    }
     [IO.File]::WriteAllText("$dir/codes", "99`n")
     Assert-Blocked { Open-Luchtar 'Otra Ubuntu' } 'Revisa la instalacion'
     Assert-Blocked { Open-Luchtar 'otra" --user root' } 'invalido'

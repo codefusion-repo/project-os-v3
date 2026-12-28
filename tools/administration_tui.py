@@ -305,8 +305,78 @@ RESEND_VERIFICATION = {
 }
 
 
+ADB_STATUS = {
+    "READY": "Conectado", "OFFLINE": "Sin conexión", "WAITING_DEVICE": "Ausente",
+    "RSA_PENDING": "Autoriza la depuración USB en el teléfono",
+    "AMBIGUOUS": "Destino ambiguo", "UNSTABLE": "Cambió el transporte",
+    "UNAVAILABLE": "No disponible", "PENDING": "Inventario USB pendiente",
+}
+
+
+def phone_status(devices, usb, inventory, *, verify=False):
+    with usb.enrollment() as current:
+        if current is None:
+            return None
+        if inventory is None:
+            return "Servidor ADB no disponible"
+        try:
+            status = devices.phone(inventory, current, usb.read_hint(current), verify=verify)
+        except (OSError, ValueError):
+            return "No se pudo verificar el transporte USB"
+    return ADB_STATUS[status]
+
+
+def emulator_key(name, observation):
+    return f"{name}/{observation.transport}"
+
+
+def verify_device(devices, usb, key):
+    try:
+        inventory = devices.query(b"host:devices-l")
+    except OSError:
+        return "No se pudo consultar el servidor ADB. Comprueba ADB en Windows."
+    if key == "phone":
+        status = phone_status(devices, usb, inventory, verify=True)
+        return "Teléfono USB · " + (status or "Sin registro")
+    for name, state in devices.emulators(inventory).items():
+        if key == emulator_key(name, state):
+            return f"Emulador · {name} · {ADB_STATUS[state.status]}"
+    return "El emulador cambió o se desconectó. Revisa la lista."
+
+
+def adb_menu(devices, usb, installed):
+    # The native adb client can replace the Windows server. Poll only its read API.
+    try:
+        inventory = devices.query(b"host:devices-l")
+    except OSError:
+        inventory = None
+    options = []
+    try:
+        phone = phone_status(devices, usb, inventory)
+    except (OSError, ValueError):
+        summary = "Registro USB sin verificar"
+    else:
+        summary = "Teléfono USB · " + (f"Registrado · {phone}" if phone else "Sin registro")
+        if phone is None:
+            options.append(("usb-add", "Agregar dispositivo"))
+        else:
+            options.extend([("phone", "Verificar conexión USB"),
+                            ("usb-remove", "Desconectar dispositivo — Retirar el registro USB")])
+    emulators = devices.emulators(inventory or b"")
+    for name, state in emulators.items():
+        options.append((emulator_key(name, state), f"Emulador · {name} · {ADB_STATUS[state.status]}"))
+    info = [summary, (f"Emuladores detectados · {len(emulators)}" if inventory is not None else
+                      "Servidor ADB no disponible. Comprueba ADB en Windows."), state_row("Herramienta", installed)]
+    options.append(("configure", "Conectar por TCP"))
+    if installed == "Instalado":
+        options.extend([("verify", "Verificar otro transporte"), ("disconnect", "Desconectar TCP")])
+    options.extend([("versions", "Consultar versiones — adb · Instalar o actualizar"), ("back", "Volver")])
+    return info, options
+
+
 class Administration:
     def __init__(self, selector, providers, *, ui=None):
+        self.load_tool = selector.load_tool
         self.local = selector.project_local
         self.root = selector.ROOT
         # Keep the verified predicate for this TUI session, not a mutable path.
@@ -878,6 +948,67 @@ class Administration:
                 account = next(iter(accounts))
             self.providers.sentry_session(self.ui, accounts, account, disconnect=choice == "disconnect")
 
+    def adb_module(self, name):
+        return self.load_tool(name, relative=f"local-bridge/src/project_os_bridge/{name}.py")
+
+    def hold_adb_change(self, action):
+        """Windows closes stdin after the USB operation. No prompts under the lock."""
+        usb = self.adb_module("android_usb")
+        with self.adb_disconnect_guard() as idle:
+            if not idle:
+                return 1
+            with usb.enrollment(reserve=True) as current:
+                if (current is None) != (action == "add"):
+                    return 1
+                sys.stdout.buffer.write(b".")
+                sys.stdout.buffer.flush()
+                sys.stdin.buffer.read(1)
+        return 0
+
+    def adb(self):
+        devices = self.adb_module("android_devices")
+        usb = self.adb_module("android_usb")
+        provider = self.providers.NATIVE["ADB"]
+        while True:
+            installed = self.providers.native_detect(provider)
+
+            async def refresh(_focus):
+                return await asyncio.to_thread(adb_menu, devices, usb, installed)
+
+            info, options = adb_menu(devices, usb, installed)
+            choice = self.ui.menu("ADB", options, descriptions=info, live=refresh)
+            if choice in (None, "back"):
+                return
+            try:
+                if choice == "versions":
+                    self.versions("ADB", provider)
+                elif choice == "phone" or choice.startswith("emulator-"):
+                    self.ui.show("ADB", [verify_device(devices, usb, choice)])
+                elif choice in ("usb-add", "usb-remove"):
+                    self.request_usb_change(choice)
+                elif choice == "disconnect":
+                    self.providers.native_disconnect("ADB", provider, self.ui, root=self.root,
+                                                     adb_guard=self.adb_disconnect_guard)
+                elif choice == "verify":
+                    self.providers.native_verify("ADB", provider, self.ui, root=self.root)
+                elif choice == "configure":
+                    self.providers.native_setup("ADB", provider, self.ui, root=self.root)
+            except (KeyboardInterrupt, EOFError):
+                self.ui.command_result("ADB", ["Operación cancelada."])
+            except (OSError, ValueError, subprocess.SubprocessError):
+                self.ui.show("ADB", ["Operación sin confirmar. Comprueba el estado del dispositivo."])
+
+    def request_usb_change(self, choice):
+        if os.environ.get("LUCHTAR_CONSOLE") != "1":
+            self.ui.show("ADB", ["Abre Luchtar desde Windows para administrar el teléfono."])
+            return
+        with self.adb_disconnect_guard() as idle:
+            if idle:
+                # Only fixed requests cross the console boundary. Windows selects
+                # the physical device and rechecks Job admission after consent.
+                raise SystemExit(71 if choice == "usb-add" else 72)
+        self.ui.show("ADB", ["Hay Jobs activos o sin verificar. Se conserva el registro."])
+
     @contextmanager
     def adb_disconnect_guard(self):
         if not os.path.lexists(self.instance):
@@ -976,6 +1107,8 @@ class Administration:
                                    "Lectura sin confirmar. Revisa permisos, destino y secretos disponibles."])
 
     def native(self, name):
+        if name == "ADB":
+            return self.adb()
         if name == "Sentry":
             return self.sentry()
         github = name == "Git y GitHub"
@@ -996,10 +1129,7 @@ class Administration:
             installed = self.providers.native_detect(provider)
             options = [("configure", "Configurar — Preparar herramienta y reutilizar sesión"),
                        ("repair", "Reconectar — Volver a autenticar la cuenta")]
-            if name == "ADB":
-                options = [("configure", "Configurar — Conectar por TCP o verificar transporte"),
-                           ("repair", "Reconectar — Indicar destino TCP")]
-            elif vercel:
+            if vercel:
                 options = [("configure", "Preparar herramienta y comprobar sesión")]
             elif name == "AWS CLI v2":
                 options = [("configure", "Conectar con SSO")]
@@ -1089,10 +1219,7 @@ class Administration:
                     info.append(state_row("Última verificación", last_verification))
                 else:
                     info.append(state_row("Estado", self.providers.native_session_state(native_name, provider)))
-                if name == "ADB":
-                    options += [("verify", "Verificar — Elegir transporte"),
-                                ("disconnect", "Desconectar — Elegir destino TCP")]
-                elif not (github or oci or gcloud or firebase or supabase or netlify or cloudflare or infisical) and name not in ("AWS CLI v2", "Vercel"):
+                if not (github or oci or gcloud or firebase or supabase or netlify or cloudflare or infisical) and name not in ("AWS CLI v2", "Vercel"):
                     options += [("verify", "Verificar — Consultar estado y sesión"),
                                 ("disconnect", "Desconectar — Retirar sesión local")]
             if netlify and os.path.lexists(self.providers.netlify_reference_path()):
@@ -1187,8 +1314,6 @@ class Administration:
                         else:
                             self.providers.native_verify(native_name, provider, self.ui, root=cwd, **selected)
                     else:
-                        if name == "ADB":
-                            selected["adb_guard"] = self.adb_disconnect_guard
                         self.providers.native_disconnect(native_name, provider, self.ui, root=cwd, **selected)
             except (KeyboardInterrupt, EOFError):
                 self.ui.command_result(name, ["Operación cancelada."])

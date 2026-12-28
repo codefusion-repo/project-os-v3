@@ -416,9 +416,9 @@ PROVIDER_GUIDANCE = {
         "Las credenciales de aplicaciones (ADC) se administran aparte.",
         "Para Google Play conecta aquí la cuenta de origen. Usa luchtar play desde un Job."),
     "ADB": (
-        "Inicia únicamente el emulador o dispositivo autorizado y prepara el transporte nativo.",
-        "Configurar admite host:puerto para TCP; vacío comprueba el transporte actual.",
-        "Verificar permite elegir un transporte. Desconectar solo retira el destino TCP confirmado."),
+        "Agrega un teléfono USB desde Windows. Desconectarlo retira su registro local.",
+        "Los emuladores detectados aparecen automáticamente y no requieren registro.",
+        "La conexión y la desconexión TCP se gestionan por separado."),
 }
 
 

@@ -1,4 +1,6 @@
 """Unprivileged Windows inventory hint. Only the root-owned enrollment grants access."""
+from contextlib import contextmanager
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -19,6 +21,23 @@ def registered(file, path):
         return None
     data = os.pread(file.fileno(), 66, 0)
     return data[:-1] if re.fullmatch(rb"[0-9a-f]{64}\n", data) else None
+
+
+@contextmanager
+def enrollment(*, reserve=False):
+    """Absence, an unreadable policy and an occupied USB session are distinct."""
+    try:
+        fd = os.open(POLICY, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        yield None
+        return
+    with os.fdopen(fd, "rb") as stream:
+        if reserve:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        expected = registered(stream, POLICY)
+        if expected is None:
+            raise PermissionError
+        yield expected
 
 
 def read_hint(expected):
