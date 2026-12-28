@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 
+from .android_apk import matches_qa
 from .flutter import serve_flutter
 from .qa_actions import check_state, execute
 from .qa_state import JobActions
@@ -45,6 +46,8 @@ def _matches_receipt(project, target, receipt):
     if not re.fullmatch("[0-9a-f]{40}", target.revision) or not re.fullmatch("[0-9a-f]{64}", target.sha256):
         return False
     common = {"revision": target.revision, "sha256": target.sha256, "profile": target.profile}
+    if target.platform == "android" and not matches_qa(receipt, target.app):
+        return False
     if project.adapter == "unity":
         expected = {"target": {"linux": "Linux", "android": "Android"}[target.platform]}
     elif project.adapter == "expo":
@@ -156,9 +159,9 @@ class Session:
 
             try:
                 if mailbox is not None:
-                    return serve_unity(mailbox, dispatch, self.active)
+                    return serve_unity(mailbox, dispatch, self.active, actions=self._actions)
                 if flame is not None:
-                    return serve_flutter(capture, dispatch, self.active, flame=flame)
-                return serve_visual(capture, dispatch, self.active)
+                    return serve_flutter(capture, dispatch, self.active, flame=flame, actions=self._actions)
+                return serve_visual(capture, dispatch, self.active, actions=self._actions)
             finally:
                 self.close()

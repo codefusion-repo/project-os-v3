@@ -91,6 +91,7 @@ class AndroidQA(BaseModel):
     emulator: Annotated[StrictStr, Field(pattern=r"^emulator-[0-9]{4,5}$")] | None = None
     instance: Annotated[StrictStr, Field(pattern=r"^[a-f0-9]{64}$")] | None = None
     receipt_id: FrameId | None = None
+    apk_id: FrameId | None = None
     actions: Annotated[dict[InputName, Touch | TypeText], Field(min_length=1, max_length=32)] | None = None
     package: Annotated[StrictStr, Field(max_length=255, pattern=r"^[a-zA-Z][A-Za-z0-9_]*(\.[a-zA-Z][A-Za-z0-9_]*)+$")]
 
@@ -274,7 +275,8 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
         Set create_cwd to create a missing directory under an existing parent when dispatched.
         Commands may affect local and remote state. Reuse the request key only for identical input.
         Set android_qa only for the registered USB phone or a pinned emulator.
-        Read-only unless an approved QA receipt and fixed one-shot inputs are supplied.
+        Inputs require an approved QA receipt and fixed one-shot names.
+        Only supply apk_id with explicit permission to install, launch and remove a disposable QA APK.
         Only set visual_ttl_ms for a cooperating QA producer. It limits gesture age.
         """
         actor = actor_for_request()

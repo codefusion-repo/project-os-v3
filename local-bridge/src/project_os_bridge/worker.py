@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 
-from .android import ANDROID_FD, attach_android
+from .android import ANDROID_FD, AndroidUnconfirmed, attach_android
 from .android_input import inputs
 from .core import LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, LOG_WITHHELD, SLOT_LIMIT, checkout_scope, now
 from .credential_output import OutputGuard
@@ -224,7 +224,7 @@ def dispatch(jobs, job, enabled):
 
                 target = payload["android_qa"]
                 grant = inputs(jobs, job, target)
-                selection = {k: v for k, v in target.items() if k not in ("receipt_id", "actions")}
+                selection = {k: v for k, v in target.items() if k not in ("receipt_id", "apk_id", "actions")}
                 android = resources.enter_context(attach_android(selection, active, grant))
                 env[ANDROID_FD] = str(android.fileno())
                 inherited += (android.fileno(),)
@@ -320,12 +320,16 @@ def dispatch(jobs, job, enabled):
             for handle in logs.values():
                 os.fsync(handle.fileno())
     except OSError as exc:
+        uncertain = isinstance(exc, AndroidUnconfirmed)
         if owner is None:
-            jobs.finish(ident, "FAILED", cleanup="not_started", error="START_ERRNO_" + str(exc.errno))
+            if uncertain:
+                jobs.finish(ident, "INTERRUPTED", cleanup="not_started", error="ANDROID_PACKAGE_UNCONFIRMED")
+            else:
+                jobs.finish(ident, "FAILED", cleanup="not_started", error="START_ERRNO_" + str(exc.errno))
             return
         # Closing control below requests cleanup even when capture failed.
         stop_requested = "INTERRUPTED"
-        capture_error = "CAPTURE_ERRNO_" + str(exc.errno)
+        capture_error = "ANDROID_PACKAGE_UNCONFIRMED" if uncertain else "CAPTURE_ERRNO_" + str(exc.errno)
         capture = {name: flags | LOG_INCOMPLETE for name, flags in capture.items()}
     finally:
         if control is not None:

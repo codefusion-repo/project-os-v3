@@ -66,7 +66,7 @@ Elige `id` para un identificador expuesto por la app o `accessibility id` para u
 
 ## Verificar la entrega
 
-Conserva `evidence.json` por una vía independiente del APK. Comprueba que QA y producción proceden del mismo SHA antes de comparar resultados.
+Conserva `evidence.json` por una vía independiente del APK. Para [instalar y retirar QA desde el Job](../local-bridge/README.md#instalar-y-retirar-una-variante-qa) usa el recibo de la etapa `qa` con el perfil configurado. Si el recibo anterior carece de `version_code`, vuelve a verificar el mismo APK con la política aprobada. Comprueba que QA y producción proceden del mismo SHA antes de comparar resultados.
 
 ```sh
 python3 -IB "$CLI" verify "$JOB/release/app.apk" --stage release --revision "$SHA" \

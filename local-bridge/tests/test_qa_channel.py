@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -102,6 +103,8 @@ class ProtectedSessionTests(unittest.TestCase):
         def shell(transport, command, emulator=None, *, allowed=lambda: True):
             self.assertEqual(transport, READY.transport)
             self.assertTrue(allowed())
+            if command == b"cat /proc/uptime":
+                return b"10.00 1.00"
             self.assertIn(PACKAGE.encode(), command)
             if b"sha256sum" in command:
                 return DIGEST.encode()
@@ -159,6 +162,38 @@ dumpsys() {
                                     + unlocked(PACKAGE).decode() + " && echo SENT"],
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=5)
             self.assertEqual(reply.stdout, b"SENT\n" if locked == "false" else b"")
+
+    def test_slow_final_focus_never_sends_an_expired_tap(self):
+        from project_os_bridge.android_input import Grant
+        script = """
+am() { echo 0; }
+dumpsys() {
+    case "$1 $2" in
+        "power ") echo mWakefulness=Awake ;;
+        "window policy") echo showing=false ;;
+        "window ") sleep "$DELAY"; echo "mCurrentFocus=Window{x u0 org.example.test.qa/.Game}" ;;
+    esac
+}
+input() { echo tap >&2; }
+"""
+        def shell(transport, command, emulator=None, *, allowed=lambda: True):
+            if b"sha256sum" in command:
+                return DIGEST.encode()
+            if command == b"cat /proc/uptime":
+                return Path("/proc/uptime").read_bytes().strip()
+            reply = subprocess.run(["sh", "-c", f"DELAY={delay}\n" + script + command.decode()],
+                                   capture_output=True, timeout=4)
+            calls.append(reply.stderr)
+            return reply.stdout.strip()
+
+        for delay, budget, expected in (("0.30", 150, b""), ("0", 3000, b"tap\n")):
+            calls = []
+            grant = Grant(DIGEST, {"one": "tap 1 2"}, None)
+            with patch.object(android, "_shell", side_effect=shell):
+                packet = f"!1 {time.monotonic_ns()+budget*1000000} one".encode()
+                status = android._dispatch(packet, READY, 1, {"package": PACKAGE}, lambda: True, grant)
+            self.assertEqual(calls, [expected])
+            self.assertEqual(status, "SENT" if expected else "UNCONFIRMED")
 
     def test_stale_repeated_incomplete_and_oversized_renders_stop(self):
         for invalid in (packet(3, PNG), packet(4, PNG, 300_000_001), packet(4, PNG)[:-1],

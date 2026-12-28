@@ -3,11 +3,14 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import subprocess
+import sys
 from urllib.parse import urlsplit
 from zipfile import ZipFile
 
 from expo_android import check_update_client
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "local-bridge/src"))
+from project_os_bridge.android_apk import identity, tool_output
 
 
 def require(condition, message):
@@ -83,26 +86,21 @@ def check_content(name, data, forbidden, *, apk=False):
             "Cliente de desarrollo en el contenido")
 
 
-def tool_output(*args):
-    return subprocess.run(args, text=True, capture_output=True, check=True).stdout
-
-
 def check_android(apk, target, tools):
-    signatures = tool_output(tools / "apksigner", "verify", "--print-certs", apk)
-    signers = re.findall(r"^Signer #\d+ certificate SHA-256 digest: ([a-f0-9]+)$", signatures, re.M)
-    require(signers == [target["signer"]], "Firma del APK inesperada")
-    badging = tool_output(tools / "aapt", "dump", "badging", apk)
-    require(badging.startswith("package: name='" + target["package"] + "'")
-            and "application-debuggable" not in badging, "APK de desarrollo o paquete incorrecto")
+    fields, badging = identity(apk, tools, run=tool_output)
+    require(fields["signer"] == target["signer"], "Firma del APK inesperada")
+    require(fields["package"] == target["package"] and "application-debuggable" not in badging,
+            "APK de desarrollo o paquete incorrecto")
     manifest = tool_output(tools / "aapt", "dump", "xmltree", apk, "AndroidManifest.xml")
     require("E: instrumentation " not in manifest, "Instrumentación en el APK")
     resources = tool_output(tools / "aapt", "dump", "--values", "resources", apk) if target["updates"] else ""
     check_update_client(manifest, target, resources)
+    return fields
 
 
 def inspect_apk(apk, target, tools, forbidden):
     original = digest(apk.read_bytes())
-    check_android(apk, target, tools)
+    fields = check_android(apk, target, tools)
     with ZipFile(apk) as archive:
         names = archive.namelist()
         require(len(names) == len(set(names)) and {"AndroidManifest.xml", "classes.dex",
@@ -114,7 +112,8 @@ def inspect_apk(apk, target, tools, forbidden):
                 require(data, "Bundle vacío")
                 bundle = digest(data)
     require(original == digest(apk.read_bytes()), "APK modificado durante el análisis")
-    return {"sha256": original, "bundle_sha256": bundle, "signer": target["signer"]}
+    return {"sha256": original, "bundle_sha256": bundle, "signer": target["signer"],
+            "version_code": fields["version_code"]}
 
 
 def inspect_update(folder, target, forbidden):
@@ -151,5 +150,7 @@ def evidence(path, policy, stage, revision, tools=None):
         result = inspect_update(path, target, forbidden)
     else:
         result = inspect_apk(path, target, tools, forbidden)
+        if stage == "release":
+            result.pop("version_code")  # Preserve the existing release receipt.
     return dict(result, kind="apk" if tools else "update", profile=target["profile"],
                 platform="android", package=target["package"], revision=revision, stage=stage)

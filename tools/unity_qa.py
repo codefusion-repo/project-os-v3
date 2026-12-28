@@ -8,9 +8,13 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "local-bridge/src"))
+from project_os_bridge.android_apk import build_tools, identity
 
 INPUTS = ("Assets", "Packages", "ProjectSettings")
 OVERLAY = Path(__file__).with_name("unity")
@@ -180,10 +184,19 @@ def package_linux(player, package, profile):
                 require(digest(stream) == expected, "Contenido de paquete distinto")
 
 
-def verify(package, evidence, revision, profile, target):
+def receipt(package, revision, profile, target, tools=None):
     with package.open("rb") as stream:
-        expected = {"revision": revision, "profile": profile, "target": target, "sha256": digest(stream)}
-    require(evidence == expected, "Evidencia ausente, ajena o artefacto modificado")
+        result = {"revision": revision, "profile": profile, "target": target, "sha256": digest(stream)}
+    if target == "Android":
+        require(profile == "qa", "Android solo admite QA")
+        result.update(verify_android(package, tools or build_tools()), stage="qa", platform="android", kind="apk")
+        with package.open("rb") as stream:
+            require(digest(stream) == result["sha256"], "APK modificado durante el análisis")
+    return result
+
+
+def verify(package, evidence, revision, profile, target, tools=None):
+    require(evidence == receipt(package, revision, profile, target, tools), "Evidencia ausente, ajena o artefacto modificado")
     # A matching receipt can predate the current production checks.
     if target == "Linux" and profile != "qa":
         with zipfile.ZipFile(package) as archive:
@@ -193,16 +206,14 @@ def verify(package, evidence, revision, profile, target):
                     digest(member, clean=True)
 
 
-def verify_android(package, editor):
+def verify_android(package, tools):
     with zipfile.ZipFile(package) as apk:
         require(any(name.endswith(("/Luchtar.QA.dll", "/global-metadata.dat")) and
                     b"LuchtarClock" in apk.read(name) for name in apk.namelist()), "Adaptador ausente")
-    sdk = editor.parent / "Data/PlaybackEngines/AndroidPlayer/SDK/build-tools"
-    tools = sorted(sdk.glob("*/aapt"))
-    require(tools, "Falta aapt en el módulo Android")
-    result = subprocess.run([tools[-1], "dump", "badging", package], capture_output=True, timeout=30)
-    require(result.returncode == 0 and re.search(rb"(?m)^package: name='[a-zA-Z0-9_.]+\.qa'", result.stdout)
-            and b"application-debuggable" in result.stdout, "Se requiere identidad QA depurable")
+    fields, badge = identity(package, tools)
+    require(fields["package"].endswith(".qa") and "application-debuggable" in badge,
+            "Se requiere identidad QA depurable")
+    return fields
 
 
 def build(root, output, profile, target):
@@ -226,14 +237,12 @@ def build(root, output, profile, target):
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         require(result.returncode == 0 and binary.is_file(), "No se completó el Player")
         package = binary if android else scratch / "Player.zip"
-        if android:
-            verify_android(package, editor)
-        else:
+        tools = build_tools(editor.parent / "Data/PlaybackEngines/AndroidPlayer/SDK") if android else None
+        if not android:
             package_linux(player, package, profile)
-        with package.open("rb") as stream:
-            evidence = {"revision": revision, "profile": profile, "target": target, "sha256": digest(stream)}
+        evidence = receipt(package, revision, profile, target, tools)
         package.rename(output / package.name)
-        verify(output / package.name, evidence, revision, profile, target)
+        verify(output / package.name, evidence, revision, profile, target, tools)
         (output / "evidence.json").write_text(json.dumps(evidence) + "\n")
 
 

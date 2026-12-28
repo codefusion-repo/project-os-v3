@@ -2,17 +2,26 @@
 import base64
 import errno
 import json
+from pathlib import Path
 import re
 import shlex
+import subprocess
 from typing import NamedTuple
 
+from .android_apk import build_tools, identity, matches_qa
 from .artifacts import Artifacts
+
+
+class Apk(NamedTuple):
+    path: Path
+    activity: str
 
 
 class Grant(NamedTuple):
     digest: str
     commands: dict[str, str]
     frame_channel: str | None
+    apk: Apk | None = None
 
 
 def _input(spec):
@@ -27,30 +36,44 @@ def _input(spec):
     return ("tap " if kind == "tap" else "swipe ") + " ".join(map(str, coords))
 
 
+def _apk(store, actor, ident, source, receipt):
+    artifact = store.get(actor, ident)
+    if (artifact["job_id"] != source or artifact["sha256"] != receipt["sha256"]
+            or receipt["kind"] != "apk" or receipt["platform"] != "android"):
+        raise ValueError
+    path = Path(artifact["location"])
+    fields, badge = identity(path, build_tools())
+    activities = re.findall(r"^launchable-activity: name='([a-zA-Z0-9_.$]+)'", badge, re.M)
+    if len(activities) != 1 or not all(receipt[key] == value for key, value in fields.items()):
+        raise ValueError
+    return Apk(path, activities[0])
+
+
 def inputs(jobs, job, target):
     """The authenticated caller pins a verified receipt from this project's QA Job."""
-    if "receipt_id" not in target and "actions" not in target:
+    if not {"receipt_id", "actions", "apk_id"}.intersection(target):
         return None
     try:
         actor = job["principal"]
-        artifact = Artifacts(jobs).get(actor, target["receipt_id"])
+        store = Artifacts(jobs)
+        artifact = store.get(actor, target["receipt_id"])
         source = jobs.get(actor, artifact["job_id"])
         if source["state"] != "SUCCEEDED" or source["cwd"] != job["cwd"]:
             raise ValueError
         receipt = json.loads(base64.b64decode(artifact["inline_base64"]))
-        if (receipt["stage"] != "qa" or receipt["profile"] != "qa"
-                or receipt["package"] != target["package"]
+        if (not matches_qa(receipt, target["package"])
                 or not re.fullmatch(r"[0-9a-f]{40}", receipt["revision"])
                 or not re.fullmatch(r"[0-9a-f]{64}", receipt["sha256"])):
             raise ValueError
-        commands = {key: _input(spec) for key, spec in target["actions"].items()}
-        if not commands or not all(re.fullmatch(r"[\w.-]{1,48}", k, re.ASCII) for k in commands):
+        commands = {key: _input(spec) for key, spec in target.get("actions", {}).items()}
+        if (not commands and "apk_id" not in target) or not all(re.fullmatch(r"[\w.-]{1,48}", k, re.ASCII) for k in commands):
             raise ValueError
         channel = receipt.get("frame_channel")
         if channel is not None and not re.fullmatch("[0-9a-f]{32}", channel):
             raise ValueError
-        return Grant(receipt["sha256"], commands, channel)
-    except (KeyError, ValueError, TypeError, AttributeError):
+        apk = _apk(store, actor, target["apk_id"], artifact["job_id"], receipt) if "apk_id" in target else None
+        return Grant(receipt["sha256"], commands, channel, apk)
+    except (KeyError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
         raise OSError(errno.EACCES, "Invalid Android QA grant") from None
 
 
@@ -60,16 +83,22 @@ def integrity_check(package):
             'sha256sum "${p#package:}"').encode("ascii")
 
 
-def unlocked(package):
-    # Drain dumpsys fully. An early grep exit can mix broken-pipe diagnostics
-    # into the ADB reply ahead of the digest or the input acknowledgement.
-    focus = shlex.quote(" u0 " + package + "/")
-    return ("test \"$(am get-current-user)\" = 0 && "
-            "dumpsys power | grep -F 'mWakefulness=Awake' >/dev/null && "
-            "dumpsys window policy | grep 'showing=' | sed -n '1p' | grep -F 'showing=false' >/dev/null && "
-            "dumpsys window | grep -F 'mCurrentFocus=' | grep -F " + focus + " >/dev/null").encode("ascii")
+def unlocked(package=None):
+    # Drain dumpsys fully. Broken pipes would contaminate replies from Android.
+    check = ("test \"$(am get-current-user)\" = 0 && "
+             "dumpsys power | grep -F 'mWakefulness=Awake' >/dev/null && "
+             "dumpsys window policy | grep 'showing=' | sed -n '1p' | grep -F 'showing=false' >/dev/null")
+    if package is not None:
+        focus = shlex.quote(" u0 " + package + "/")
+        check += " && dumpsys window | grep -F 'mCurrentFocus=' | grep -F " + focus + " >/dev/null"
+    return check.encode("ascii")
 
 
-def guarded_input(package, command):
-    # Recheck on the device immediately before input. No command comes from the socket.
-    return unlocked(package) + b" && input " + command.encode("ascii") + b" && echo SENT"
+def guarded_input(package, command, until):
+    # Read uptime after dumpsys. Prefix hundredths with 1 to avoid octal 08/09.
+    seconds, fraction = divmod(until, 100)
+    check = ("IFS=' .' read -r s f idle </proc/uptime && "
+             'case "$s:$f" in *[!0-9:]*|:*) false ;; *:[0-9][0-9]) true ;; *) false ;; esac && '
+             f'{{ test "$s" -lt {seconds} || '
+             f'{{ test "$s" -eq {seconds} && test "1$f" -lt {100 + fraction}; }}; }}')
+    return unlocked(package) + b" && " + check.encode("ascii") + b" && input " + command.encode("ascii") + b" && echo SENT"

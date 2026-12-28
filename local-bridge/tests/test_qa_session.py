@@ -1,6 +1,8 @@
 from dataclasses import replace
 from pathlib import Path
+import socket
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -69,7 +71,7 @@ class SessionTests(unittest.TestCase):
             self.current.return_value = target
             receipt = dict(profile="qa", sha256=target.sha256, revision=target.revision)
             if adapter == "unity":
-                receipt.update(target="Android")
+                receipt.update(target="Android", stage="qa", platform="android", kind="apk", package=target.app)
                 handler, options = "serve_unity", {"mailbox": Mock()}
             else:
                 receipt.update(platform="web", entry="main.dart", app_id=target.app)
@@ -213,17 +215,61 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(sends, ["ready"])
         self.perform.assert_not_called()
 
+    def visual_gesture(self, failure=None):
+        bridge, producer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        bridge.settimeout(2)
+        channel = visual.VisualChannel(bridge, "demo", 3000)
+        frame = visual.PNG + b"sample"
+        capture = Mock(side_effect=[frame, b"" if failure == "lost" else frame, frame])
+        with patch.dict("os.environ", {visual.VISUAL_FD: str(producer.detach())}):
+            thread = threading.Thread(target=self.session.serve, args=(capture, self.perform))
+            thread.start()
+            with bridge:
+                before = channel.exchange("demo", None, 1, lambda: 1)
+                gesture = {"frame_id": before["frame_id"], "start": {"x": 1, "y": 1}}
+                if failure == "lost":
+                    with self.assertRaisesRegex(ValueError, "UNCONFIRMED"):
+                        channel.exchange("demo", gesture, 1, lambda: 1)
+                elif failure == "revoked":
+                    with self.assertRaises(PermissionError):
+                        channel.exchange("demo", gesture, 1, Mock(side_effect=[1, 1, 2]))
+                else:
+                    channel.exchange("demo", gesture, 2, lambda: 1, interval_ms=1)
+            thread.join(3)
+            self.assertFalse(thread.is_alive())
+        self.perform.assert_called_once_with(gesture)
+
+    def test_missing_visual_feedback_blocks_run_and_serve_after_rebind(self):
+        self.visual_gesture("lost")
+        session = self.bind()
+        with self.assertRaisesRegex(RuntimeError, "RECONCILE"):
+            session.run("next", self.rule, self.observe, self.perform)
+        with self.assertRaisesRegex(RuntimeError, "RECONCILE"):
+            self.bind().serve(Mock(), self.perform)
+        session.reconcile(lambda: self.observe("saved"), self.rule.effect)
+        self.perform.assert_called_once()
+        self.assertFalse(session._actions.pending.exists())
+
+    def test_post_capture_revocation_never_acknowledges_a_gesture(self):
+        self.visual_gesture("revoked")
+        with self.assertRaisesRegex(RuntimeError, "RECONCILE"):
+            self.bind().run("next", self.rule, self.observe, self.perform)
+
+    def test_complete_visual_exchange_releases_the_reservation(self):
+        self.visual_gesture()
+        self.assertFalse(self.bind()._actions.pending.exists())
+
     def test_visual_expires_during_final_focus_lookup(self):
         request = {"gesture": {"start": {"x": 500, "y": 500}}, "deadline_ns": 100}
 
-        def exchange(capture, dispatch, active):
+        def exchange(capture, dispatch, active, *, actions):
             with patch("time.monotonic_ns", return_value=10) as now:
                 def slow_focus():
                     now.return_value = 110
                     return self.target
 
                 self.current.side_effect = slow_focus
-                self.assertFalse(visual._apply(request, dispatch, active, None))
+                self.assertFalse(visual._apply(request, dispatch, active, None, actions))
 
         with patch("project_os_bridge.qa.serve_visual", side_effect=exchange):
             self.session.serve(Mock(), self.perform)
@@ -232,7 +278,7 @@ class SessionTests(unittest.TestCase):
     def test_visual_never_dispatches_after_a_redundant_provider_check(self):
         sent = []
 
-        def exchange(capture, dispatch, active):
+        def exchange(capture, dispatch, active, *, actions):
             request = {"gesture": {"start": {"x": 500, "y": 500}}, "deadline_ns": 100}
             with patch("time.monotonic_ns", return_value=10) as now:
                 def focus():
@@ -240,7 +286,7 @@ class SessionTests(unittest.TestCase):
                     return self.target
 
                 self.current.side_effect = focus
-                visual._apply(request, dispatch, active, None)
+                visual._apply(request, dispatch, active, None, actions)
 
         with patch("project_os_bridge.qa.serve_visual", side_effect=exchange):
             self.session.serve(Mock(), lambda event: sent.append(time.monotonic_ns()))

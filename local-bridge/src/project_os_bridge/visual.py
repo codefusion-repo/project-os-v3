@@ -15,6 +15,9 @@ MAX_IMAGE = 128 * 1024
 PNG = b"\x89PNG\r\n\x1a\n"
 # Optional fixed-size prefix. Never forward arbitrary producer metadata to MCP.
 CLOCK_TAG = b"CLK1"
+# Only a producer with a durable pending action asks for a receipt.
+PENDING = b"QA01"
+CONFIRMED = b"ACK1"
 CLOCK = struct.Struct("!4sQBB")
 MODES = ("normal", "slow", "paused")
 
@@ -139,6 +142,7 @@ class VisualChannel:
             raise PermissionError
         if not self.lock.acquire(blocking=False):
             raise ValueError("VISUAL_BUSY")
+        pending = False
         try:
             revision = authorize()
             self._validate(gesture, playback, revision)
@@ -150,18 +154,29 @@ class VisualChannel:
                     self._pace(frames[-1], interval_ms)
                 if authorize() != revision:
                     raise PermissionError
-                frames.append(self._sample(gesture if not index else None, playback if not index else None))
+                frame, reserved = self._sample(gesture if not index else None, playback if not index else None)
+                pending |= reserved
+                frames.append(frame)
             if authorize() != revision:
                 raise PermissionError
             if time.monotonic_ns() >= self.deadline:
                 # The producer may already have acted before feedback expired.
                 acted = gesture is not None or playback is not None
                 raise ValueError("VISUAL_UNCONFIRMED" if acted else "VISUAL_STALE_FRAME")
+            if pending:
+                try:
+                    self.connection.send(CONFIRMED)
+                except OSError:
+                    raise ValueError("VISUAL_UNCONFIRMED") from None
+                pending = False
             self.frame_revision = revision
             self.frame_id = secrets.token_hex(16)
             return {"frame_id": self.frame_id, "frames": frames,
                     "remaining_ms": (self.deadline - time.monotonic_ns()) // 1_000_000}
         finally:
+            if pending:
+                # A later request cannot acknowledge a failed exchange.
+                self.connection.close()
             self.lock.release()
 
     @staticmethod
@@ -180,14 +195,15 @@ class VisualChannel:
         started = time.monotonic_ns()
         try:
             self.connection.send(json.dumps(request).encode())
-            image = self.connection.recv(MAX_IMAGE + CLOCK.size + 1)
-            frame = self._decode(image, started)
+            image = self.connection.recv(MAX_IMAGE + CLOCK.size + len(PENDING) + 1)
+            pending = gesture is not None and image.startswith(PENDING)
+            frame = self._decode(image[len(PENDING):] if pending else image, started)
         except (OSError, ValueError):
             # A delayed reply must not become the next request's response.
             self.connection.close()
             raise ValueError("VISUAL_UNCONFIRMED") from None
         self.deadline = started + self.ttl_ms * 1_000_000
-        return frame
+        return frame, pending
 
     def _decode(self, image, started):
         frame = {"sample_ms": started // 1_000_000}
@@ -209,7 +225,7 @@ class VisualChannel:
         return frame
 
 
-def _apply(request, apply_gesture, active, clock):
+def _apply(request, apply_gesture, active, clock, actions=None):
     playback = request.get("playback")
     if playback is not None and clock is None:
         return False
@@ -223,16 +239,22 @@ def _apply(request, apply_gesture, active, clock):
     if not active() or time.monotonic_ns() >= request["deadline_ns"]:
         return False
     if request["gesture"] is not None:
+        if actions is not None:
+            actions.begin()
+            if time.monotonic_ns() >= request["deadline_ns"]:
+                actions.confirm()  # The callback has not run.
+                return False
         apply_gesture(request["gesture"])
     if playback is not None and not clock.control(playback, active):
         return False
     return active()
 
 
-def serve_visual(capture, apply_gesture, active, *, clock=None):
+def serve_visual(capture, apply_gesture, active, *, clock=None, actions=None):
     """Sample the current render only on request. Callbacks must guard the target."""
     with socket.socket(fileno=int(os.environ.pop(VISUAL_FD))) as channel:
         channel.settimeout(0.25)
+        pending = False
         while active():
             if clock is not None:
                 if not clock.sync(active):
@@ -244,10 +266,16 @@ def serve_visual(capture, apply_gesture, active, *, clock=None):
                 continue
             if not packet or not active():
                 return
+            if pending and packet == CONFIRMED:
+                actions.confirm()
+                pending = False
+                continue
             request = json.loads(packet)
+            if pending and (request["gesture"] is not None or request.get("playback") is not None):
+                return
             if clock is not None and not clock.sync(active):
                 return
-            if not _apply(request, apply_gesture, active, clock):
+            if not _apply(request, apply_gesture, active, clock, actions):
                 return
             image = capture()
             if not active() or not image.startswith(PNG) or len(image) > MAX_IMAGE:
@@ -255,4 +283,7 @@ def serve_visual(capture, apply_gesture, active, *, clock=None):
             if clock is not None and request.get("clock"):
                 image = CLOCK.pack(CLOCK_TAG, clock.tick, clock.hz, MODES.index(clock.mode)) + image
             channel.settimeout(0.25)
+            if actions is not None and request["gesture"] is not None:
+                pending = True
+                image = PENDING + image
             channel.send(image)

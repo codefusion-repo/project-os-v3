@@ -3,12 +3,14 @@ import hashlib
 import json
 import time
 import socket
+from pathlib import Path
 import struct
 import unittest
 from unittest.mock import Mock, patch
 
 from project_os_bridge.android import Observation, _dispatch, _foreground, attach_android, observe
-from project_os_bridge.android_input import inputs
+from project_os_bridge import android
+from project_os_bridge.android_input import Apk, Grant, inputs
 
 
 USB = "f00d:1234"
@@ -93,7 +95,8 @@ class AndroidInputTests(unittest.TestCase):
     def test_receipt_must_match_project_package_and_qa(self):
         with self.assertRaises(PermissionError):
             self.grant(cwd="/other")
-        for field, value in (("profile", "release"), ("stage", "production"), ("package", "other")):
+        for field, value in (("profile", "release"), ("stage", "production"), ("package", "other"),
+                             ("kind", "update"), ("platform", "web")):
             with patch.dict(self.receipt, {field: value}), self.assertRaises(PermissionError):
                 self.grant()
 
@@ -110,11 +113,18 @@ class AndroidInputTests(unittest.TestCase):
             shell.assert_not_called()
             shell.return_value = b"c"*64
             self.assertEqual(send(), "DENIED")
-            shell.side_effect = [b"b"*64, b"SENT"]
+            shell.side_effect = [b"b"*64, b"10.01 1.23", b"SENT"]
             self.assertEqual(send(), "SENT")
             self.assertIn(b"input tap 40 70", shell.call_args.args[1])
             self.assertEqual(send(), "DENIED")
-            self.assertEqual(shell.call_count, 3)
+            self.assertEqual(shell.call_count, 4)
+
+    def test_unknown_device_clock_denies_input(self):
+        grant = self.grant()
+        with patch("project_os_bridge.android._shell", side_effect=[b"b"*64, b"unknown"]) as shell:
+            packet = f"!1 {time.monotonic_ns()+1000000000} hit".encode()
+            self.assertEqual(_dispatch(packet, self.ready, 1, self.target, lambda: PIN, grant), "DENIED")
+            self.assertEqual(shell.call_count, 2)
 
     def test_input_vocabulary_is_closed(self):
         with patch.dict(self.target["actions"], {
@@ -143,3 +153,60 @@ class AndroidInputTests(unittest.TestCase):
             self.assertEqual(channel.recv(64), b"DENIED 1")
             self.assertEqual(channel.recv(64), b"")
             shell.assert_not_called()
+
+
+class ManagedApkTests(unittest.TestCase):
+    def setUp(self):
+        self.state = Observation("READY", 7)
+        self.grant = Grant("a"*64, {}, None, Apk(Path("app.apk"), "org.example.Main"))
+        self.target = {"package": "org.example.qa", "usb_id": USB}
+        self.check = self.enterContext(patch.object(android, "observe", return_value=self.state))
+        self.verified = self.enterContext(patch.object(android, "_verified", return_value=True))
+        self.install = self.enterContext(patch.object(android, "_install"))
+        self.shell = self.enterContext(patch.object(android, "_shell"))
+        self.shell.side_effect = [b"OK", b"END", b"Status: ok", b"Success", b"END"]
+        self.policy = Mock(return_value=PIN)
+
+    def prepared(self):
+        return android._prepared(self.target, self.grant, lambda: PIN, self.policy)
+
+    def removals(self):
+        return [c.args[1] for c in self.shell.call_args_list if c.args[1].startswith(b"pm uninstall")]
+
+    def test_existing_package_or_failed_install_never_removed(self):
+        self.shell.side_effect = [b"OK", b"package:org.example.qa\nEND", b"OK", b"END"]
+        self.install.side_effect = PermissionError
+        for attempts in (0, 1):
+            with self.assertRaises(PermissionError), self.prepared():
+                self.fail("started")
+            self.assertEqual(self.install.call_count, attempts)
+            self.assertEqual(self.removals(), [])
+
+    def test_launch_failure_rolls_back(self):
+        self.shell.side_effect = [b"OK", b"END", b"failed", b"Success", b"END"]
+        with self.assertRaises(PermissionError), self.prepared():
+            self.fail("started")
+        self.assertEqual(self.removals(), [b"pm uninstall --user 0 org.example.qa"])
+
+    def test_failure_and_cancellation_remove_only_our_own_install(self):
+        with self.assertRaises(RuntimeError), self.prepared():
+            self.policy.return_value = None
+            raise RuntimeError
+        self.assertEqual(self.removals(), [b"pm uninstall --user 0 org.example.qa"])
+        self.assertTrue(self.shell.call_args.kwargs["allowed"]())
+
+    def test_replacement_after_start_requires_manual_reconciliation(self):
+        with self.assertRaises(android.AndroidUnconfirmed), self.prepared():
+            self.verified.return_value = False
+        self.assertEqual(self.removals(), [])
+
+    def test_changed_transport_never_receives_uninstall(self):
+        with self.assertRaises(android.AndroidUnconfirmed), self.prepared():
+            self.check.return_value = Observation("READY", 8)
+        self.assertEqual(self.removals(), [])
+
+    def test_missing_removal_confirmation_is_not_success(self):
+        self.shell.side_effect = [b"OK", b"END", b"Status: ok", b"Success", b""]
+        with self.assertRaises(android.AndroidUnconfirmed), self.prepared():
+            pass
+        self.assertEqual(len(self.removals()), 1)

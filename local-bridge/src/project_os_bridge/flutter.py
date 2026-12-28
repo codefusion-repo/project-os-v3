@@ -37,14 +37,14 @@ class FlameClock:
         return True
 
 
-def serve_flutter(capture, apply_gesture, active, *, flame=None):
+def serve_flutter(capture, apply_gesture, active, *, flame=None, actions=None):
     """The scenario pins its page, focus and session before each operation."""
     if flame is None:
-        return serve_visual(capture, apply_gesture, active)
+        return serve_visual(capture, apply_gesture, active, actions=actions)
     if not active() or flame("bind", 1) != "normal:0":
         raise ValueError("FLAME_NOT_READY")
     try:
-        serve_visual(capture, apply_gesture, active, clock=FlameClock(flame))
+        serve_visual(capture, apply_gesture, active, clock=FlameClock(flame), actions=actions)
     finally:
         if active():
             flame("close", 1)

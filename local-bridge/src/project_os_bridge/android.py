@@ -7,6 +7,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shlex
 import socket
 import stat
 import struct
@@ -54,9 +55,9 @@ def _query(service):
 
 
 @contextmanager
-def _transport(transport, emulator, allowed):
+def _transport(transport, emulator, allowed, *, timeout=2):
     service = b"host:tport:serial:" + emulator.encode("ascii") if emulator else b"host:tport:usb"
-    with socket.create_connection(("127.0.0.1", 5037), timeout=2) as connection:
+    with socket.create_connection(("127.0.0.1", 5037), timeout=timeout) as connection:
         with connection.makefile("rwb") as stream:
             _request(stream, service)
             if stream.read(8) != transport.to_bytes(8, "little"):
@@ -66,8 +67,8 @@ def _transport(transport, emulator, allowed):
             yield stream
 
 
-def _shell(transport, command, emulator=None, *, allowed=lambda: True):
-    with _transport(transport, emulator, allowed) as stream:
+def _shell(transport, command, emulator=None, *, allowed=lambda: True, timeout=2):
+    with _transport(transport, emulator, allowed, timeout=timeout) as stream:
         _request(stream, b"shell:" + command)
         data = stream.read(4097)
         if len(data) > 4096:
@@ -214,7 +215,15 @@ def _dispatch(packet, state, generation, target, policy, grant):
     emulator = target.get("emulator")
     if not _verified(state, target, grant):
         return "DENIED"
-    command = guarded_input(package, commands.pop(key))
+    # Sample the device clock first. Charging the round trip against the
+    # remaining budget makes the bound conservative across the two clocks.
+    uptime = _shell(state.transport, b"cat /proc/uptime", emulator, allowed=allowed)
+    stamp = re.fullmatch(rb"([0-9]{1,10})\.([0-9]{2}) [0-9]+\.[0-9]{2}", uptime)
+    budget = (deadline - time.monotonic_ns()) // 10_000_000
+    if not stamp or budget <= 0:
+        return "DENIED"
+    until = int(stamp[1]) * 100 + int(stamp[2]) + budget
+    command = guarded_input(package, commands.pop(key), until)
     response = _shell(state.transport, command, emulator, allowed=allowed)
     return "SENT" if response == b"SENT" and policy() is not None else "UNCONFIRMED"
 
@@ -265,6 +274,87 @@ def _registration(instance):
         yield lambda: expected if _registered(file) == expected else None
 
 
+class AndroidUnconfirmed(OSError):
+    """The owner must reconcile the package before using the target again."""
+
+
+def _install(state, emulator, grant, allowed):
+    # Use the already selected transport. A native adb client could start or
+    # replace the shared server. -R rejects races with another installation.
+    with grant.apk.path.open("rb") as apk:
+        if hashlib.file_digest(apk, "sha256").hexdigest() != grant.digest:
+            raise PermissionError
+        size = os.fstat(apk.fileno()).st_size
+        apk.seek(0)
+        with _transport(state.transport, emulator, allowed, timeout=60) as stream:
+            try:
+                _request(stream, b"exec:cmd package install -R --user 0 -S %d" % size)
+                while block := apk.read(1024 * 1024):
+                    if not allowed():
+                        raise PermissionError
+                    stream.write(block)
+                stream.flush()
+                reply = stream.read(4097).strip()
+            except OSError as exc:
+                raise AndroidUnconfirmed from exc
+    if reply.startswith(b"Failure"):
+        raise PermissionError(errno.EACCES, "Installation rejected")
+    if reply != b"Success":
+        raise AndroidUnconfirmed
+
+
+@contextmanager
+def _prepared(target, grant, registered, policy):
+    if not grant or grant.apk is None:
+        yield
+        return
+    package = target["package"].encode("ascii")
+    emulator = target.get("emulator")
+
+    def selected(check):
+        return observe(**target, policy=check, foreground=lambda *_: True)
+
+    state = selected(policy)
+    if state.status != "READY":
+        raise PermissionError(errno.ENODEV, "Target unavailable")
+
+    def allowed():
+        return policy() is not None
+
+    def run(command, *, cleanup=False):
+        check = registered if cleanup else policy
+        return _shell(state.transport, command, emulator, allowed=lambda: check() is not None, timeout=30)
+
+    def absent(*, cleanup=False):
+        return run(b"pm list packages -u " + package + b" && echo END", cleanup=cleanup) == b"END"
+
+    if (run(b"test \"$(getprop sys.boot_completed)\" = 1 && " + unlocked() + b" && echo OK") != b"OK"
+            or not absent() or selected(policy) != state):
+        raise PermissionError(errno.EACCES, "A clean, unlocked Android target is required")
+    _install(state, emulator, grant, allowed)
+    try:
+        if selected(policy) != state or not _verified(state, target, grant):
+            raise PermissionError(errno.EACCES, "Installed APK mismatch")
+        component = shlex.quote(target["package"] + "/" + grant.apk.activity)
+        start = b"am start -W --user 0 -n " + component.encode("ascii")
+        if grant.frame_channel:
+            start += b" --es channel lab" + grant.frame_channel.encode("ascii")
+        if (b"Status: ok" not in run(start).splitlines() or observe(**target, policy=policy) != state
+                or not _verified(state, target, grant, screen=True)):
+            raise PermissionError(errno.EIO, "QA application not ready")
+        yield
+    finally:
+        # Cancellation ends input immediately. Only rollback of our own exact
+        # bytes is allowed, and only while the original registration still holds.
+        try:
+            if (selected(registered) != state or not _verified(state, target, grant)
+                    or run(b"pm uninstall --user 0 " + package, cleanup=True) != b"Success"
+                    or not absent(cleanup=True)):
+                raise AndroidUnconfirmed
+        except OSError as exc:
+            raise AndroidUnconfirmed from exc
+
+
 @contextmanager
 def attach_android(target, active, grant=None):
     target = dict(target)
@@ -279,7 +369,7 @@ def attach_android(target, active, grant=None):
                 return registered() if active() else None
 
             bridge, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-            with bridge, client:
+            with bridge, client, _prepared(target, grant, registered, policy):
                 args = bridge, target, policy, grant
                 thread = threading.Thread(target=_serve, args=args, daemon=True)
                 thread.start()
