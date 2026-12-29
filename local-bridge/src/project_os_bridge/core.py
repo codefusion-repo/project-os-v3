@@ -487,7 +487,7 @@ class Jobs:
     def reservation_scopes(rows):
         return {checkout_scope(Path(row["cwd"])) for row in rows}
 
-    def claim(self, *, enabled=lambda: True, reserve_android=False):
+    def claim(self, *, enabled=lambda: True, reserve_android=False, android_busy=False):
         # A hint only. An idle poll must not compete with writers or scan the
         # history for reservations. Recheck the queue and access under the lock.
         with self.transaction(write=False, timeout=WORKER_DB_TIMEOUT) as conn:
@@ -495,7 +495,7 @@ class Jobs:
                 self.claim_deferred = False
                 return None
         try:
-            job = self._claim(enabled, reserve_android)
+            job = self._claim(enabled, reserve_android, android_busy)
         except sqlite3.OperationalError as exc:
             # The transaction has rolled back and no process has been launched.
             # Defer admission to the next poll without stopping existing owners.
@@ -506,7 +506,7 @@ class Jobs:
         self.claim_deferred = False
         return job
 
-    def _claim(self, enabled, reserve_android):
+    def _claim(self, enabled, reserve_android, android_busy):
         with self.transaction(timeout=0.1) as conn:
             if not enabled():
                 return None
@@ -514,16 +514,17 @@ class Jobs:
             if len(rows) >= SLOT_LIMIT:
                 return None
             reserved = self.reservation_scopes(rows)
+            # A recovered process may predate isolation, even if its checkout differs.
+            android_busy = android_busy or any(row["cleanup"] == "unconfirmed" for row in rows)
             for job in conn.execute("SELECT * FROM jobs WHERE state='QUEUED' ORDER BY sequence"):
-                if reserve_android and rows and "android_qa" in json.loads(job["input"]):
-                    # Never start ADB while an unrestricted process tree can still
-                    # use it. Drain running Jobs without letting new ones overtake.
-                    if any(row["cleanup"] == "unconfirmed" for row in rows):
-                        continue
-                    return None
                 directory = checkout_scope(Path(job["cwd"]))
                 if overlaps(directory, reserved):
                     continue
+                if (android_busy or (reserve_android and rows)) and "android_qa" in json.loads(job["input"]):
+                    if android_busy:
+                        continue
+                    # Compatibility mode drains unrestricted owners before using ADB.
+                    return None
                 conn.execute("UPDATE jobs SET state='RUNNING', started_at=? WHERE id=?", (now(), job["id"]))
                 self.event(conn, job["id"], "RUNNING")
                 return job

@@ -9,9 +9,9 @@ import struct
 import unittest
 from unittest.mock import Mock, patch
 
-from project_os_bridge.android import Observation, _dispatch, _foreground, attach_android, observe
+from project_os_bridge.android import Observation, _foreground, attach_android, observe
 from project_os_bridge import android
-from project_os_bridge.android_input import Apk, Grant, inputs
+from project_os_bridge.android_grants import Apk, Grant, resolve_grant
 
 
 USB = "f00d:1234"
@@ -76,12 +76,11 @@ class AndroidObservationTests(unittest.TestCase):
                     self.assertNotIn(b"shell:", peer.recv(512))
 
 
-class AndroidInputTests(unittest.TestCase):
+class ReceiptTests(unittest.TestCase):
     def setUp(self):
-        self.target = {"receipt_id": "a"*32, "package": "org.example.qa",
-                       "actions": {"hit": {"action": "tap", "pixels": [40, 70]}}}
+        self.target = {"receipt_id": "a"*32, "package": "org.example.qa"}
         self.receipt = {"package": self.target["package"], "profile": "qa", "stage": "qa",
-                        "revision": "a"*40, "sha256": "b"*64}
+                        "revision": "a"*40, "sha256": "b"*64, "frame_channel": "c"*32}
         self.job = {"cwd": "/project", "principal": "actor"}
         self.ready = Observation("READY", 7)
 
@@ -89,9 +88,9 @@ class AndroidInputTests(unittest.TestCase):
         receipt = base64.b64encode(json.dumps(self.receipt).encode())
         jobs = Mock()
         jobs.get.return_value = {"cwd": cwd, "state": "SUCCEEDED"}
-        with patch("project_os_bridge.android_input.Artifacts") as store:
+        with patch("project_os_bridge.android_grants.Artifacts") as store:
             store.return_value.get.return_value = {"inline_base64": receipt, "job_id": "source"}
-            return inputs(jobs, self.job, self.target)
+            return resolve_grant(jobs, self.job, self.target)
 
     def test_receipt_must_match_project_package_and_qa(self):
         with self.assertRaises(PermissionError):
@@ -101,42 +100,14 @@ class AndroidInputTests(unittest.TestCase):
             with patch.dict(self.receipt, {field: value}), self.assertRaises(PermissionError):
                 self.grant()
 
-    def test_only_declared_input_on_current_binding_with_matching_bytes_once(self):
-        grant = self.grant()
-        def send(name="hit", generation=1, offset=1000000000):
-            packet = f"!{generation} {time.monotonic_ns()+offset} {name}".encode()
-            return _dispatch(packet, self.ready, 1, self.target, lambda: PIN, grant)
-
-        with patch("project_os_bridge.android._shell") as shell:
-            self.assertEqual(send("other"), "DENIED")
-            self.assertEqual(send(generation=2), "DENIED")
-            self.assertEqual(send(offset=-1), "DENIED")
-            shell.assert_not_called()
-            shell.return_value = b"c"*64
-            self.assertEqual(send(), "DENIED")
-            shell.side_effect = [b"b"*64, b"10.01 1.23", b"SENT"]
-            self.assertEqual(send(), "SENT")
-            self.assertIn(b"input tap 40 70", shell.call_args.args[1])
-            self.assertEqual(send(), "DENIED")
-            self.assertEqual(shell.call_count, 4)
-
-    def test_unknown_device_clock_denies_input(self):
-        grant = self.grant()
-        with patch("project_os_bridge.android._shell", side_effect=[b"b"*64, b"unknown"]) as shell:
-            packet = f"!1 {time.monotonic_ns()+1000000000} hit".encode()
-            self.assertEqual(_dispatch(packet, self.ready, 1, self.target, lambda: PIN, grant), "DENIED")
-            self.assertEqual(shell.call_count, 2)
-
-    def test_input_vocabulary_is_closed(self):
-        with patch.dict(self.target["actions"], {
-                "swipe": {"action": "drag", "pixels": [10, 20, 30, 40]},
-                "type": {"action": "text", "value": "QA 17"}}):
-            commands = self.grant()[1]
-            self.assertEqual(commands["swipe"], "swipe 10 20 30 40")
-            self.assertEqual(commands["type"], "text QA%s17")
-        for bad in ({"action": "tap", "pixels": [True, 1]}, {"action": "text", "value": "bad;"},
-                    {"action": "other", "pixels": []}):
-            with patch.dict(self.target["actions"], {"bad": bad}), self.assertRaises(PermissionError):
+    def test_scene_receipt_needs_a_valid_channel_and_never_grants_commands(self):
+        self.assertEqual(self.grant().frame_channel, "c"*32)
+        for channel in (None, "invalid"):
+            with patch.dict(self.receipt, frame_channel=channel), self.assertRaises(PermissionError):
+                self.grant()
+        for old in (dict(action="tap", pixels=[40, 70]), dict(action="drag", pixels=[1, 2, 3, 4]),
+                    dict(action="text", value="QA")):
+            with patch.dict(self.target, actions={"hit": old}), self.assertRaises(PermissionError):
                 self.grant()
 
     def test_private_channel_stops_on_revocation(self):
@@ -159,7 +130,7 @@ class AndroidInputTests(unittest.TestCase):
 class ManagedApkTests(unittest.TestCase):
     def setUp(self):
         self.state = Observation("READY", 7)
-        self.grant = Grant("a"*64, {}, None, Apk(Path("app.apk"), "org.example.Main"))
+        self.grant = Grant("a"*64, None, Apk(Path("app.apk"), "org.example.Main"))
         self.target = {"package": "org.example.qa", "usb_id": USB}
         self.check = self.enterContext(patch.object(android, "observe", return_value=self.state))
         self.verified = self.enterContext(patch.object(android, "_verified", return_value=True))

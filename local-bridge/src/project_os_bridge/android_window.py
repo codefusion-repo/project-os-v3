@@ -1,0 +1,250 @@
+"""Read the foreground Android app for assisted QA. Only the dispatcher uses ADB."""
+from contextlib import contextmanager, suppress
+import json
+from pathlib import Path
+import re
+import shlex
+import socket
+import threading
+import time
+
+from . import android
+from .android_apk import identify
+from .android_grants import integrity_check, unlocked
+from .private_paths import private_directory, private_file
+from .visual import MAX_IMAGE, PNG, VisualChannel
+
+
+def decode(data):
+    if data in (b"ANDROID_ACCESSIBILITY_DISABLED", b"ANDROID_SECURE", b"ANDROID_WINDOW",
+                b"ANDROID_LOCKED", b"ANDROID_FOCUS", b"ANDROID_WINDOW_SIZE", b"ANDROID_OVERLAY",
+                b"ANDROID_RATE_LIMIT", b"ANDROID_SENSITIVE", b"ANDROID_WINDOW_CHANGED",
+                b"ANDROID_WINDOW_COMPLEX", b"ANDROID_WINDOW_UNAVAILABLE", b"ANDROID_PNG_SIZE"):
+        raise ValueError(data.decode("ascii"))
+    header, _, png = data.partition(b"\n")
+    if not re.fullmatch(rb"OK(?: [0-9]{1,10}){5}", header):
+        raise ValueError("ANDROID_PROVIDER_UNAVAILABLE")
+    _, x, y, width, height = map(int, header.split()[1:])
+    if not (width and height and x+width <= 16384 and y+height <= 16384):
+        raise ValueError("ANDROID_WINDOW")
+    if not png.startswith(PNG) or len(png) > MAX_IMAGE:
+        raise ValueError("ANDROID_PNG")
+    return png
+
+
+def check_provider(shell):
+    fields = shell(integrity_check("dev.luchtar.window")).split()
+    if not fields or not re.fullmatch(b"[a-f0-9]{64}", fields[0]):
+        raise ValueError("ANDROID_PROVIDER_MISSING")
+    root = Path.home() / ".local/state/luchtar/window-signing"
+    try:
+        private_directory(root)
+        private_file(root / (fields[0].decode("ascii") + ".approved"))
+    except (OSError, ValueError):
+        raise ValueError("ANDROID_PROVIDER_UNVERIFIED") from None
+    return fields[0]
+
+
+class Window:
+    def __init__(self, target, policy, grant):
+        self.target, self.policy, self.grant = target, policy, grant
+        self.package = target["package"]
+        self.emulator = target.get("emulator")
+        self.transport = self.identity = None
+        self.closed = False
+        self.lock = threading.Lock()
+        self.provider_digest = None
+
+    def allowed(self):
+        return not self.closed and self.policy() is not None
+
+    def shell(self, command):
+        return android._shell(self.transport, command, self.emulator, allowed=self.allowed, timeout=6)
+
+    def verify(self):
+        if not self.allowed():
+            raise ValueError("ANDROID_REVOKED")
+        selected = android.observe(**self.target, policy=self.policy, foreground=lambda *_: True)
+        if selected.status != "READY":
+            raise ValueError("ANDROID_" + selected.status)
+        if self.transport is not None and self.transport != selected.transport:
+            raise ValueError("ANDROID_TRANSPORT_CHANGED")
+        self.transport = selected.transport
+        pkg = self.package.encode("ascii")
+        focus = self.shell(b'test "$(getprop sys.boot_completed)" = 1 && ' + unlocked()
+                           + b" && dumpsys window | grep -F 'mCurrentFocus='")
+        if not focus:
+            raise ValueError("ANDROID_LOCKED")
+        data = self.shell(b"pm list packages -3 --user 0 " + pkg + b" | grep -Fx package:" + pkg +
+                          b" >/dev/null && { getprop ro.build.version.sdk; dumpsys package " + pkg +
+                          b" | grep -E '^[[:space:]]*(versionName|versionCode|installerPackageName)='; "
+                          b"pm path --user 0 " + pkg + b" && echo END; }")
+        if not data:
+            raise ValueError("ANDROID_APP_NOT_INSTALLED")
+        current = identify(self.package, data, focus, self.grant)
+        if self.identity is not None and self.grant.seconds:
+            # The tester can navigate between activities of the same verified app.
+            current_identity = current._replace(activity=self.identity.activity)
+        else:
+            current_identity = current
+        if self.identity is not None and current_identity != self.identity:
+            raise ValueError("ANDROID_INSTALLATION_CHANGED")
+        if self.identity is None:
+            # Package manager paths are immutable during an installation.
+            command = "sha256sum " + shlex.join(current.paths) + " | cut -c 1-64"
+            digests = self.shell(command.encode("ascii")).splitlines()
+            if len(digests) != len(current.paths) or not all(re.fullmatch(rb"[a-f0-9]{64}", d) for d in digests):
+                raise ValueError("ANDROID_APK_UNVERIFIED")
+        provider_digest = check_provider(self.shell)
+        if self.provider_digest is not None and self.provider_digest != provider_digest:
+            raise ValueError("ANDROID_PROVIDER_CHANGED")
+        self.provider_digest = provider_digest
+        self.identity = current
+        if not self.allowed():
+            raise ValueError("ANDROID_REVOKED")
+        return current
+
+    def capture(self):
+        with self.lock:
+            self.verify()
+            with android._transport(self.transport, self.emulator, self.allowed, timeout=6) as stream:
+                uri = f"content://dev.luchtar.window/frame/{self.package}"
+                android._request(stream, f"exec:content read --user 0 --uri {uri}".encode("ascii"))
+                data = stream.read(MAX_IMAGE + 128)
+            png = decode(data)
+            self.verify()
+            return png
+
+
+class AndroidVisual(VisualChannel):
+    """Only the tester operates the app."""
+
+    def __init__(self, source, binding, ttl_ms):
+        super().__init__(None, binding, ttl_ms)
+        self.source = source
+
+    def _sample(self, gesture, playback):
+        if gesture is not None or playback is not None:
+            raise ValueError("ANDROID_INPUT_DENIED")
+        started = time.monotonic_ns()
+        try:
+            frame = self._decode(self.source.capture(), started)
+            frame["android"] = self.source.identity.public()
+            self.deadline = started + self.ttl_ms * 1_000_000
+            return frame, False
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.source.closed = True
+            if isinstance(exc, ValueError):
+                raise
+            raise ValueError("ANDROID_TRANSPORT_UNAVAILABLE") from None
+
+
+def _helper_permissions(badge):
+    permissions = re.findall(r"^uses-permission[^:]*: name='([^']+)'", badge, re.M)
+    return (len(permissions) == len(re.findall(r"^uses-permission", badge, re.M))
+            and set(permissions) <= {"android.permission.FOREGROUND_SERVICE",
+                                     "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"})
+
+
+def _update_helper(window):
+    """Only the locally signed, explicitly requested companion, never the tested app."""
+    import hashlib
+    import subprocess
+
+    from .android_apk import build_tools, identity
+
+    previous, candidate = window.grant.update
+    root = Path.home() / ".local/state/luchtar/window-signing"
+    path = root / (candidate + ".apk")
+    try:
+        private_directory(root)
+        private_file(root / (candidate + ".approved"))
+        private_file(path)
+        if path.stat().st_size > 2_000_000:
+            raise ValueError
+        metadata, badge = identity(path, build_tools())
+        data = path.read_bytes()
+        if (metadata["package"] != "dev.luchtar.window" or hashlib.sha256(data).hexdigest() != candidate
+                or not _helper_permissions(badge)):
+            raise ValueError
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError):
+        raise PermissionError("Unverified helper") from None
+    state = android.observe(**window.target, policy=window.policy, foreground=lambda *_: True)
+    if state.status != "READY":
+        raise PermissionError("Phone unavailable")
+    window.transport = state.transport
+    if (window.shell(unlocked() + b" && echo OK") != b"OK"
+            or check_provider(window.shell) != previous.encode("ascii")):
+        raise PermissionError("Current helper mismatch")
+    # Android enforces signing continuity on replacement. Never uninstall, downgrade or grant permissions.
+    with android._transport(state.transport, None, window.allowed, timeout=30) as stream:
+        try:
+            android._request(stream, b"exec:cmd package install -r --user 0 -S %d" % len(data))
+            stream.write(data)
+            stream.flush()
+            if stream.read(4097).strip() != b"Success" or check_provider(window.shell) != candidate.encode("ascii"):
+                raise android.AndroidUnconfirmed
+        except (OSError, ValueError):
+            raise android.AndroidUnconfirmed from None
+
+
+def _control(channel, window, visual):
+    try:
+        while packet := channel.recv(129):
+            try:
+                if packet in (b"?", b"#"):
+                    with window.lock:
+                        info = window.verify().public()
+                    data = b"READY 1" if packet == b"?" else json.dumps(info).encode("ascii")
+                elif packet == b"@1" and not visual:
+                    data = window.capture()
+                else:
+                    data = b"ANDROID_USE_VISUAL_EXCHANGE" if packet.startswith(b"@") else b"DENIED 1"
+            except ValueError as exc:
+                window.closed = True
+                code = str(exc) if re.fullmatch(r"ANDROID_[A-Z0-9_]{1,64}", str(exc)) else "ANDROID_WINDOW"
+                data = (code + (" 0" if packet == b"?" else "")).encode("ascii")
+            channel.sendall(data)
+            if window.closed:
+                break
+    except (OSError, RuntimeError):
+        pass
+    finally:
+        window.closed = True
+        with suppress(OSError):
+            channel.shutdown(socket.SHUT_RDWR)
+
+
+@contextmanager
+def installed(channel, target, policy, grant, viewer, *, evidence=None):
+    window = Window(target, policy, grant)
+    if grant.update:
+        if viewer:
+            raise PermissionError
+        try:
+            _update_helper(window)
+        except ValueError:
+            raise PermissionError("Helper verification failed") from None
+        channel.shutdown(socket.SHUT_RDWR)
+        yield
+        return
+    if grant.seconds:
+        if viewer or evidence is None:
+            raise PermissionError("ANDROID_INVALID_SESSION")
+        from .android_recording import record
+        thread = threading.Thread(target=record, args=(channel, window, evidence), daemon=True)
+    else:
+        thread = threading.Thread(target=_control, args=(channel, window, bool(viewer)), daemon=True)
+    if viewer:
+        jobs, ident, options = viewer
+        jobs.visual_channels[ident] = AndroidVisual(window, **options)
+    thread.start()
+    try:
+        yield
+    finally:
+        window.closed = True
+        if viewer:
+            jobs.visual_channels.pop(ident, None)
+        with suppress(OSError):
+            channel.shutdown(socket.SHUT_RDWR)
+        thread.join()

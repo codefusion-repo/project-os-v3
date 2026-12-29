@@ -1,7 +1,10 @@
-"""Use only the status, app frames and named inputs granted to this Android QA Job."""
+"""Read device status and authorized app frames for assisted Android QA."""
 import argparse
 from contextlib import suppress
+import json
 import os
+import re
+import select
 import socket
 import time
 
@@ -30,13 +33,15 @@ def _exchange(packet):
 
 
 def frame(generation):
-    """Use as an observation in Session.run. No fallback to the device screen."""
+    """Read the authorized app only. No fallback to the device screen."""
     from project_os_bridge.qa_actions import Observation
     from project_os_bridge.visual import MAX_IMAGE, PNG
 
     started = time.monotonic_ns()
     data = _request(f"@{generation}".encode("ascii"), MAX_IMAGE + 1)
     if not data.startswith(PNG) or len(data) > MAX_IMAGE:
+        if re.fullmatch(rb"ANDROID_[A-Z0-9_]{1,64}", data):
+            raise RuntimeError(data.decode("ascii"))
         raise RuntimeError("ANDROID_FRAME_UNAVAILABLE")
     return Observation(started, data)
 
@@ -53,22 +58,67 @@ def current(wait=0):
         time.sleep(min(1, remaining))
 
 
-def action(generation, select):
-    """Use as the perform argument of Session.run. Only the observed effect confirms success."""
-    from project_os_bridge.qa_actions import TimedAction
+def describe():
+    """Installed-window sessions only. The dispatcher strips paths, hashes and device IDs."""
+    reply = _request(b"#", 2048)
+    if re.fullmatch(rb"ANDROID_[A-Z0-9_]{1,64}", reply):
+        raise RuntimeError(reply.decode("ascii"))
+    if not reply.startswith(b"{"):
+        raise RuntimeError("ANDROID_WINDOW_SESSION_REQUIRED")
+    return json.loads(reply)
 
-    def send(frame, deadline):
-        packet = f"!{generation} {deadline} {select(frame)}".encode("ascii")
-        if _exchange(packet) != ("SENT", generation):
-            raise RuntimeError("ANDROID_INPUT_UNCONFIRMED")
 
-    return TimedAction(send)
+def record():
+    """The Bridge controls the duration, device and private evidence location."""
+    fd = os.environ.get("PROJECT_OS_ANDROID_FD")
+    if fd is None:
+        print("ANDROID_RECORD_SESSION_REQUIRED")
+        return 1
+    with socket.socket(fileno=os.dup(int(fd))) as channel:
+        channel.settimeout(180)
+        channel.sendall(b"record")
+        while packet := channel.recv(2048):
+            print(packet.decode("ascii"), flush=True)
+            if packet.startswith(b"COMPLETE "):
+                return 0
+            if packet not in (b"CONSENT", b"RECORDING"):
+                return 1
+    print("ANDROID_RECORD_INTERRUPTED")
+    return 1
+
+
+def installed(seconds=0):
+    """Hold the Job open for visual_exchange. This process cannot issue ADB operations."""
+    if not 0 <= seconds <= 600:
+        raise ValueError("ANDROID_SESSION_DURATION")
+    try:
+        info = describe()
+    except RuntimeError as exc:
+        print(str(exc), flush=True)
+        return 1
+    print(json.dumps({"status": "READY", **info}), flush=True)
+    if seconds:
+        fd = int(os.environ["PROJECT_OS_ANDROID_FD"])
+        if select.select([fd], [], [], seconds)[0]:
+            print("ANDROID_SESSION_ENDED", flush=True)
+            return 1
+    return 0
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wait", type=int, default=30)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--installed", action="store_true")
+    mode.add_argument("--record", action="store_true")
+    parser.add_argument("--serve", type=int, default=0)
     args = parser.parse_args()
+    if args.record:
+        if args.serve:
+            parser.error("--record uses the duration authorized by the Job")
+        raise SystemExit(record())
+    if args.installed or args.serve:
+        raise SystemExit(installed(args.serve))
     status, _ = current(args.wait)
     print(status)
     raise SystemExit(0 if status == "READY" else 1)

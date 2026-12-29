@@ -1,4 +1,4 @@
-"""Resolve a private QA receipt and one-shot input names before a Job starts."""
+"""Resolve read-only Android QA access and explicit package operations before a Job starts."""
 import base64
 import errno
 import json
@@ -19,21 +19,16 @@ class Apk(NamedTuple):
 
 class Grant(NamedTuple):
     digest: str
-    commands: dict[str, str]
     frame_channel: str | None
     apk: Apk | None = None
 
 
-def _input(spec):
-    kind = spec["action"]
-    if kind == "text" and re.fullmatch(r"[a-zA-Z0-9 ]{1,120}", spec["value"]):
-        return "text " + spec["value"].replace(" ", "%s")
-    coords = spec["pixels"]
-    size = {"tap": 2, "drag": 4}.get(kind)
-    if (not size or len(coords) != size
-            or not all(type(x) is int and 0 <= x <= 16383 for x in coords)):
-        raise ValueError
-    return ("tap " if kind == "tap" else "swipe ") + " ".join(map(str, coords))
+class InstalledGrant(NamedTuple):
+    source: str
+    version_code: int | None
+    apk: None = None
+    update: tuple[str, str] | None = None
+    seconds: int | None = None
 
 
 def _apk(store, actor, ident, source, receipt):
@@ -49,11 +44,32 @@ def _apk(store, actor, ident, source, receipt):
     return Apk(path, activities[0])
 
 
-def inputs(jobs, job, target):
+def installed_grant(target):
+    actions = target["actions"]
+    if set(actions) != {"installed"} or "receipt_id" in target or "apk_id" in target:
+        raise ValueError("ANDROID_INVALID_SESSION")
+    spec = actions["installed"]
+    if spec["action"] == "update_helper":
+        if (target["package"] != "dev.luchtar.window" or not target.get("usb_id")
+                or target.get("emulator") or spec["previous"] == spec["candidate"]):
+            raise ValueError("ANDROID_INVALID_SESSION")
+        return InstalledGrant("local", None, update=(spec["previous"], spec["candidate"]))
+    seconds = spec.get("seconds")
+    if spec["action"] == "record":
+        if type(seconds) is not int or not 5 <= seconds <= 120 or target["package"] == "dev.luchtar.window":
+            raise ValueError("ANDROID_INVALID_SESSION")
+    elif spec["action"] != "observe" or "seconds" in spec:
+        raise ValueError("ANDROID_INVALID_SESSION")
+    return InstalledGrant(spec.get("source", "any"), spec.get("version_code"), seconds=seconds)
+
+
+def resolve_grant(jobs, job, target):
     """The authenticated caller pins a verified receipt from this project's QA Job."""
     if not {"receipt_id", "actions", "apk_id"}.intersection(target):
         return None
     try:
+        if "actions" in target:
+            return installed_grant(target)
         actor = job["principal"]
         store = Artifacts(jobs)
         artifact = store.get(actor, target["receipt_id"])
@@ -65,14 +81,13 @@ def inputs(jobs, job, target):
                 or not re.fullmatch(r"[0-9a-f]{40}", receipt["revision"])
                 or not re.fullmatch(r"[0-9a-f]{64}", receipt["sha256"])):
             raise ValueError
-        commands = {key: _input(spec) for key, spec in target.get("actions", {}).items()}
-        if (not commands and "apk_id" not in target) or not all(re.fullmatch(r"[\w.-]{1,48}", k, re.ASCII) for k in commands):
-            raise ValueError
         channel = receipt.get("frame_channel")
+        if channel is None and "apk_id" not in target:
+            raise ValueError
         if channel is not None and not re.fullmatch("[0-9a-f]{32}", channel):
             raise ValueError
         apk = _apk(store, actor, target["apk_id"], artifact["job_id"], receipt) if "apk_id" in target else None
-        return Grant(receipt["sha256"], commands, channel, apk)
+        return Grant(receipt["sha256"], channel, apk)
     except (KeyError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
         raise OSError(errno.EACCES, "Invalid Android QA grant") from None
 
@@ -92,13 +107,3 @@ def unlocked(package=None):
         focus = shlex.quote(" u0 " + package + "/")
         check += " && dumpsys window | grep -F 'mCurrentFocus=' | grep -F " + focus + " >/dev/null"
     return check.encode("ascii")
-
-
-def guarded_input(package, command, until):
-    # Read uptime after dumpsys. Prefix hundredths with 1 to avoid octal 08/09.
-    seconds, fraction = divmod(until, 100)
-    check = ("IFS=' .' read -r s f idle </proc/uptime && "
-             'case "$s:$f" in *[!0-9:]*|:*) false ;; *:[0-9][0-9]) true ;; *) false ;; esac && '
-             f'{{ test "$s" -lt {seconds} || '
-             f'{{ test "$s" -eq {seconds} && test "1$f" -lt {100 + fraction}; }}; }}')
-    return unlocked(package) + b" && " + check.encode("ascii") + b" && input " + command.encode("ascii") + b" && echo SENT"

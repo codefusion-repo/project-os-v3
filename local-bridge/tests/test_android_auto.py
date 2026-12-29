@@ -1,9 +1,12 @@
 """Admission, Windows hint and scheduling without a physical device."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 import hashlib
 import os
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -96,33 +99,97 @@ class AndroidAdmission(unittest.TestCase):
 
 
 class AndroidQueue(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.jobs = Jobs(self.root)
+
+    def submit(self, key, command="true", *, phone=False):
+        directory = self.root / key
+        directory.mkdir()
+        device = dict(package=PACKAGE, usb_id="f00d:1234") if phone else None
+        return self.jobs.submit("test", command, str(directory), key, android_qa=device)["job_id"]
+
+    def state(self, ident):
+        return self.jobs.get("test", ident)["state"]
+
+    def test_phone_waits_for_cleanup_without_blocking_independent_work(self):
+        try:
+            os.close(android.network_ruleset())
+        except OSError:
+            self.skipTest("Landlock network support required")
+        cleaning = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def wait_for(path):
+            deadline = time.monotonic() + 6
+            while not path.exists():
+                if time.monotonic() >= deadline:
+                    self.fail("independent work did not overlap Android")
+                time.sleep(0.02)
+
+        @contextmanager
+        def phone(*args):
+            calls.append("open")
+            with open(os.devnull, "rb") as descriptor:
+                yield descriptor
+            if len(calls) == 1:
+                cleaning.set()
+                release.wait(10)
+            calls.append("closed")
+
+        # Keep one real process alive across admission and cleanup of a fake device.
+        first = self.submit("before", "touch ready; timeout 16 sh -c 'until test -f done; do sleep 0.05; done'")
+        with (patch.dict(os.environ), patch.object(worker, "attach_android", phone),
+              ThreadPoolExecutor(max_workers=1) as executor):
+            os.environ.pop("LUCHTAR_ADB_ISOLATION", None)
+            running = executor.submit(worker.run_pending, self.jobs, enabled=lambda: True)
+            try:
+                wait_for(self.root / "before/ready")
+                one = self.submit("one", phone=True)
+                self.assertTrue(cleaning.wait(6), "Android waited for the independent Job")
+                two = self.submit("two", phone=True)
+                after = self.submit("after", "touch done")
+                wait_for(self.root / "after/done")
+                self.assertEqual(self.state(first), "RUNNING")
+                self.assertEqual(self.state(two), "QUEUED")
+            finally:
+                (self.root / "before/done").touch()
+                release.set()
+            running.result(timeout=10)
+        self.assertEqual(calls, ["open", "closed"] * 2)
+        for ident in (first, one, two, after):
+            self.assertEqual(self.state(ident), "SUCCEEDED")
+
+    def test_unconfirmed_tree_defers_android_only(self):
+        lost = self.submit("lost")
+        self.jobs.claim()
+        self.jobs.finish(lost, "INTERRUPTED", cleanup="unconfirmed")
+        phone = self.submit("phone", phone=True)
+        other = self.submit("other")
+        self.assertEqual(self.jobs.claim()["id"], other)
+        self.assertIsNone(self.jobs.claim())
+        self.assertEqual(self.state(phone), "QUEUED")
+
     def test_ordinary_job_finishes_before_qa_and_next_waits_for_cleanup(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        jobs = Jobs(root)
-
-        def submit(key, command, **options):
-            path = root / key
-            path.mkdir()
-            return jobs.submit("test", command, str(path), key, **options)["job_id"]
-
-        before = submit("before", "sleep 0.15")
-        test = submit("qa", "true", android_qa=dict(package=PACKAGE, usb_id="f00d:1234"))
-        after = submit("after", "true")
+        before = self.submit("before", "sleep 0.15")
+        test = self.submit("qa", phone=True)
+        after = self.submit("after")
         order = []
 
         @contextmanager
         def check_queue(*args):
-            self.assertEqual(jobs.get("test", before)["state"], "SUCCEEDED")
-            self.assertEqual(jobs.get("test", after)["state"], "QUEUED")
+            self.assertEqual(self.state(before), "SUCCEEDED")
+            self.assertEqual(self.state(after), "QUEUED")
             order.append("reserved")
             with open(os.devnull, "rb") as descriptor:
                 yield descriptor
-            self.assertEqual(jobs.get("test", after)["state"], "QUEUED")
+            self.assertEqual(self.state(after), "QUEUED")
             order.append("cleanup")
 
         with (patch.dict(os.environ, LUCHTAR_ADB_ISOLATION="0"),
               patch.object(worker, "attach_android", check_queue)):
-            worker.run_pending(jobs, enabled=lambda: True)
+            worker.run_pending(self.jobs, enabled=lambda: True)
         self.assertEqual(order, ["reserved", "cleanup"])
-        self.assertEqual(jobs.get("test", after)["state"], "SUCCEEDED")
-        self.assertEqual(jobs.get("test", test)["cleanup"], "confirmed")
+        self.assertEqual(self.state(after), "SUCCEEDED")
+        self.assertEqual(self.jobs.get("test", test)["cleanup"], "confirmed")

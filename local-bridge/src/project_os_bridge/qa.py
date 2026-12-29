@@ -11,7 +11,8 @@ from .qa_state import JobActions
 from .unity import serve_unity
 from .visual import serve_visual
 
-PLATFORMS = {"unity": {"android", "linux"}, "flutter": {"web"}, "flame": {"web"}, "expo": {"android"}}
+PLATFORMS = {"unity": {"android", "linux"}, "flutter": {"web", "android"},
+             "flame": {"web", "android"}, "expo": {"android"}}
 EXTERNAL = frozenset({"capture", "inspect", "tap", "drag", "text"})
 
 
@@ -24,7 +25,8 @@ class Project:
 
     def compatible(self, target):
         return (target.profile == self.profile and target.platform in PLATFORMS.get(self.adapter, ())
-                and (self.adapter == "expo" or target.profile == "qa"))
+                and (self.adapter == "expo" or target.profile == "qa"
+                     or (self.adapter in ("flutter", "flame") and target.platform == "android")))
 
 
 @dataclass(frozen=True)
@@ -46,8 +48,10 @@ def _matches_receipt(project, target, receipt):
     if not re.fullmatch("[0-9a-f]{40}", target.revision) or not re.fullmatch("[0-9a-f]{64}", target.sha256):
         return False
     common = {"revision": target.revision, "sha256": target.sha256, "profile": target.profile}
-    if target.platform == "android" and not matches_qa(receipt, target.app):
-        return False
+    if target.platform == "android":
+        # Native Flutter windows are external, including Play. A web receipt never grants a clock.
+        if project.adapter in ("flutter", "flame") or not matches_qa(receipt, target.app):
+            return False
     if project.adapter == "unity":
         expected = {"target": {"linux": "Linux", "android": "Android"}[target.platform]}
     elif project.adapter == "expo":

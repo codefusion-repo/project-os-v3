@@ -56,25 +56,32 @@ def network_ruleset():
     return checked(libc.syscall(444, rules, ctypes.sizeof(rules), 0))
 
 
-def isolate_adb(*, android):
-    """An Android scenario uses inherited sockets only. Other protected Jobs
-    can connect everywhere except the shared ADB port."""
+def ordinary_ruleset():
+    """Build the allowlist once in the dispatcher, excluding the shared ADB port."""
     fd = network_ruleset()
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        rule = (ctypes.c_uint64 * 2)(CONNECT_TCP, 0)
+        for port in range(65536):
+            if port != 5037:
+                rule[1] = port
+                checked(libc.syscall(445, fd, 2, rule, 0))
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def restrict_network(fd):
     libc = ctypes.CDLL(None, use_errno=True)
     try:
-        if not android:
-            rule = (ctypes.c_uint64 * 2)(CONNECT_TCP, 0)
-            for port in range(65536):
-                if port != 5037:
-                    rule[1] = port
-                    checked(libc.syscall(445, fd, 2, rule, 0))
         checked(libc.prctl(38, 1, 0, 0, 0))  # PR_SET_NO_NEW_PRIVS
         checked(libc.syscall(446, fd, 0))
     finally:
         os.close(fd)
 
 
-def own(control, outcome, argv):
+def own(control, outcome, ruleset, argv):
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
         raise OSError(ctypes.get_errno(), "Subreaper unavailable")
@@ -93,9 +100,14 @@ def own(control, outcome, argv):
         publish(outcome, None, None)
         return
     try:
-        android = "PROJECT_OS_ANDROID_FD" in os.environ
-        if os.environ.pop("LUCHTAR_ADB_ISOLATION", None) == "1" or android:
-            isolate_adb(android=android)
+        required = os.environ.pop("LUCHTAR_ADB_ISOLATION", None) == "1"
+        if "PROJECT_OS_ANDROID_FD" in os.environ:
+            restrict_network(network_ruleset())
+        elif ruleset >= 0:
+            restrict_network(ruleset)
+        elif required:
+            # An explicit requirement never permits an unrestricted child.
+            restrict_network(ordinary_ruleset())
         inherited = tuple(int(os.environ[key]) for key in ("PROJECT_OS_VISUAL_FD", "PROJECT_OS_ANDROID_FD")
                           if key in os.environ)
         child = subprocess.Popen(argv, pass_fds=inherited)
@@ -139,4 +151,4 @@ def own(control, outcome, argv):
 
 
 if __name__ == "__main__":
-    own(int(sys.argv[1]), Path(sys.argv[2]), sys.argv[3:])
+    own(int(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4:])

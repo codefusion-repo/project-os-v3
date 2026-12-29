@@ -69,20 +69,31 @@ FrameId = Annotated[StrictStr, Field(pattern="^[0-9a-f]{32}$")]
 Coordinate = Annotated[StrictInt, Field(ge=0, le=1000)]
 
 
-Pixel = Annotated[StrictInt, Field(ge=0, le=16383)]
-InputName = Annotated[StrictStr, Field(pattern=r"^[a-zA-Z0-9_.-]{1,48}$")]
-
-
-class Touch(BaseModel):
+class WindowTarget(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["tap", "drag"]
-    pixels: Annotated[list[Pixel], Field(min_length=2, max_length=4)]
+    source: Literal["play", "local", "any"] = "any"
+    version_code: Annotated[StrictInt, Field(ge=1, le=2**63 - 1)] | None = None
 
 
-class TypeText(BaseModel):
+class InstalledApp(WindowTarget):
+    action: Literal["observe"]
+
+
+class Recording(WindowTarget):
+    action: Literal["record"]
+    seconds: Annotated[StrictInt, Field(ge=5, le=120)]
+
+
+class HelperUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["text"]
-    value: Annotated[StrictStr, Field(pattern=r"^[a-zA-Z0-9 ]{1,120}$")]
+    action: Literal["update_helper"]
+    previous: Annotated[StrictStr, Field(pattern="^[a-f0-9]{64}$")]
+    candidate: Annotated[StrictStr, Field(pattern="^[a-f0-9]{64}$")]
+
+
+class InstalledActions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    installed: InstalledApp | Recording | HelperUpdate
 
 
 class AndroidQA(BaseModel):
@@ -92,7 +103,7 @@ class AndroidQA(BaseModel):
     instance: Annotated[StrictStr, Field(pattern=r"^[a-f0-9]{64}$")] | None = None
     receipt_id: FrameId | None = None
     apk_id: FrameId | None = None
-    actions: Annotated[dict[InputName, Touch | TypeText], Field(min_length=1, max_length=32)] | None = None
+    actions: InstalledActions | None = None
     package: Annotated[StrictStr, Field(max_length=255, pattern=r"^[a-zA-Z][A-Za-z0-9_]*(\.[a-zA-Z][A-Za-z0-9_]*)+$")]
 
 
@@ -284,13 +295,30 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
         For authorized Android QA choose exactly one destination. Use emulator="auto"
         for the only Windows emulator, or usb_id="auto" for the enrolled USB phone.
         Never ask for hardware identifiers. The Bridge pins the device and protects ADB.
-        Inputs require an approved QA receipt and fixed one-shot names.
+        For assisted Android QA the tester opens and operates the app. Use
+        actions.installed with action "observe", optional source "play" or "local"
+        and optional version_code. Use the Luchtar window provider and visual_ttl_ms
+        for visual_exchange. For an approved assisted session use action "record"
+        with seconds (5..120), no visual_ttl_ms and tools/qa_android.py --record.
+        The tester must share only the requested app. The local Job retains a
+        silent video and the app's logs. Neither mode grants input.
+        Only with explicit owner approval, actions.installed.action="update_helper"
+        updates the enrolled phone's existing Luchtar QA helper by two approved digests.
+        Use receipt_id for verified QA scenes or disposable APKs.
         Only supply apk_id with explicit permission to install, launch and remove a disposable QA APK.
-        Only set visual_ttl_ms for a cooperating QA producer. It limits gesture age.
+        visual_ttl_ms limits sample age for Android windows and gesture age for cooperating producers.
         """
         actor = actor_for_request()
 
         target = android_qa.model_dump(exclude_none=True) if android_qa is not None else None
+        if target and target.get("actions"):
+            from .android_grants import installed_grant
+            try:
+                window = installed_grant(target)
+            except ValueError:
+                raise ToolError("ANDROID_INVALID_SESSION") from None
+            if (window.update or window.seconds) and visual_ttl_ms is not None:
+                raise ToolError("ANDROID_INVALID_SESSION")
         chat = conversation(ctx, actor)
         visual = None if visual_ttl_ms is None else {"ttl_ms": visual_ttl_ms, "binding": visual_binding()}
 
@@ -315,6 +343,7 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
         """Sample an opted-in Job or apply one gesture then return fresh PNGs.
         Use the latest frame_id once. Coordinates are 0..1000, top left origin.
         Omit end for tap, include end for swipe. Never replay an uncertain action.
+        For installed Android apps omit gesture and playback. Only observation is available.
         interval_ms=0 requests the next sample immediately. Only frames with clock
         support playback: pause, resume, slow (1/4), step (1-60 ticks, then pause).
         Only step may accompany a gesture. Use the same frame_id for both.
