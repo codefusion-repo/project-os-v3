@@ -68,6 +68,25 @@ def describe():
     return json.loads(reply)
 
 
+def record():
+    """The Bridge controls the duration, device and private evidence location."""
+    fd = os.environ.get("PROJECT_OS_ANDROID_FD")
+    if fd is None:
+        print("ANDROID_RECORD_SESSION_REQUIRED")
+        return 1
+    with socket.socket(fileno=os.dup(int(fd))) as channel:
+        channel.settimeout(180)
+        channel.sendall(b"record")
+        while packet := channel.recv(2048):
+            print(packet.decode("ascii"), flush=True)
+            if packet.startswith(b"COMPLETE "):
+                return 0
+            if packet not in (b"CONSENT", b"RECORDING"):
+                return 1
+    print("ANDROID_RECORD_INTERRUPTED")
+    return 1
+
+
 def installed(seconds=0):
     """Hold the Job open for visual_exchange. This process cannot issue ADB operations."""
     if not 0 <= seconds <= 600:
@@ -89,9 +108,15 @@ def installed(seconds=0):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wait", type=int, default=30)
-    parser.add_argument("--installed", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--installed", action="store_true")
+    mode.add_argument("--record", action="store_true")
     parser.add_argument("--serve", type=int, default=0)
     args = parser.parse_args()
+    if args.record:
+        if args.serve:
+            parser.error("--record uses the duration authorized by the Job")
+        raise SystemExit(record())
     if args.installed or args.serve:
         raise SystemExit(installed(args.serve))
     status, _ = current(args.wait)

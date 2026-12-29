@@ -69,11 +69,19 @@ FrameId = Annotated[StrictStr, Field(pattern="^[0-9a-f]{32}$")]
 Coordinate = Annotated[StrictInt, Field(ge=0, le=1000)]
 
 
-class InstalledApp(BaseModel):
+class WindowTarget(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["observe"]
     source: Literal["play", "local", "any"] = "any"
     version_code: Annotated[StrictInt, Field(ge=1, le=2**63 - 1)] | None = None
+
+
+class InstalledApp(WindowTarget):
+    action: Literal["observe"]
+
+
+class Recording(WindowTarget):
+    action: Literal["record"]
+    seconds: Annotated[StrictInt, Field(ge=5, le=120)]
 
 
 class HelperUpdate(BaseModel):
@@ -85,7 +93,7 @@ class HelperUpdate(BaseModel):
 
 class InstalledActions(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    installed: InstalledApp | HelperUpdate
+    installed: InstalledApp | Recording | HelperUpdate
 
 
 class AndroidQA(BaseModel):
@@ -290,7 +298,10 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
         For assisted Android QA the tester opens and operates the app. Use
         actions.installed with action "observe", optional source "play" or "local"
         and optional version_code. Use the Luchtar window provider and visual_ttl_ms
-        for visual_exchange. The Android channel only returns status and app frames.
+        for visual_exchange. For an approved assisted session use action "record"
+        with seconds (5..120), no visual_ttl_ms and tools/qa_android.py --record.
+        The tester must share only the requested app. The local Job retains a
+        silent video and the app's logs. Neither mode grants input.
         Only with explicit owner approval, actions.installed.action="update_helper"
         updates the enrolled phone's existing Luchtar QA helper by two approved digests.
         Use receipt_id for verified QA scenes or disposable APKs.
@@ -306,7 +317,7 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
                 window = installed_grant(target)
             except ValueError:
                 raise ToolError("ANDROID_INVALID_SESSION") from None
-            if window.update and visual_ttl_ms is not None:
+            if (window.update or window.seconds) and visual_ttl_ms is not None:
                 raise ToolError("ANDROID_INVALID_SESSION")
         chat = conversation(ctx, actor)
         visual = None if visual_ttl_ms is None else {"ttl_ms": visual_ttl_ms, "binding": visual_binding()}

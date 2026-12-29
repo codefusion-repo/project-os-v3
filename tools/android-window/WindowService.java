@@ -3,7 +3,7 @@ package dev.luchtar.window;
 import android.accessibilityservice.AccessibilityService;
 import android.view.accessibility.AccessibilityEvent;
 
-/** No event recording. Only the shell-only provider requests a single capture. */
+/** No event recording. Inspect only the authorized window during a sample or assisted session. */
 public final class WindowService extends AccessibilityService {
     static volatile WindowService active;
 

@@ -82,7 +82,12 @@ class Window:
         if not data:
             raise ValueError("ANDROID_APP_NOT_INSTALLED")
         current = identify(self.package, data, focus, self.grant)
-        if self.identity is not None and current != self.identity:
+        if self.identity is not None and self.grant.seconds:
+            # The tester can navigate between activities of the same verified app.
+            current_identity = current._replace(activity=self.identity.activity)
+        else:
+            current_identity = current
+        if self.identity is not None and current_identity != self.identity:
             raise ValueError("ANDROID_INSTALLATION_CHANGED")
         if self.identity is None:
             # Package manager paths are immutable during an installation.
@@ -134,6 +139,13 @@ class AndroidVisual(VisualChannel):
             raise ValueError("ANDROID_TRANSPORT_UNAVAILABLE") from None
 
 
+def _helper_permissions(badge):
+    permissions = re.findall(r"^uses-permission[^:]*: name='([^']+)'", badge, re.M)
+    return (len(permissions) == len(re.findall(r"^uses-permission", badge, re.M))
+            and set(permissions) <= {"android.permission.FOREGROUND_SERVICE",
+                                     "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"})
+
+
 def _update_helper(window):
     """Only the locally signed, explicitly requested companion, never the tested app."""
     import hashlib
@@ -153,7 +165,7 @@ def _update_helper(window):
         metadata, badge = identity(path, build_tools())
         data = path.read_bytes()
         if (metadata["package"] != "dev.luchtar.window" or hashlib.sha256(data).hexdigest() != candidate
-                or "uses-permission:" in badge):
+                or not _helper_permissions(badge)):
             raise ValueError
     except (KeyError, OSError, ValueError, subprocess.SubprocessError):
         raise PermissionError("Unverified helper") from None
@@ -204,7 +216,7 @@ def _control(channel, window, visual):
 
 
 @contextmanager
-def installed(channel, target, policy, grant, viewer):
+def installed(channel, target, policy, grant, viewer, *, evidence=None):
     window = Window(target, policy, grant)
     if grant.update:
         if viewer:
@@ -216,10 +228,16 @@ def installed(channel, target, policy, grant, viewer):
         channel.shutdown(socket.SHUT_RDWR)
         yield
         return
+    if grant.seconds:
+        if viewer or evidence is None:
+            raise PermissionError("ANDROID_INVALID_SESSION")
+        from .android_recording import record
+        thread = threading.Thread(target=record, args=(channel, window, evidence), daemon=True)
+    else:
+        thread = threading.Thread(target=_control, args=(channel, window, bool(viewer)), daemon=True)
     if viewer:
         jobs, ident, options = viewer
         jobs.visual_channels[ident] = AndroidVisual(window, **options)
-    thread = threading.Thread(target=_control, args=(channel, window, bool(viewer)), daemon=True)
     thread.start()
     try:
         yield

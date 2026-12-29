@@ -40,7 +40,7 @@ Desde la raíz del kit, `python3 -IB tools/qa.py "$PROYECTO"` devuelve la raíz 
 
 ### Probar una app instalada en Android
 
-En QA asistido, la persona abre y maneja la app en el teléfono registrado o en el emulador. El agente observa la ventana y contrasta el resultado con el comportamiento esperado. En Android 14 o posterior, el [auxiliar de Luchtar](../tools/android-window/README.md) permite usar una app ya instalada, de Play o local, sin instrumentarla. El canal obtiene imágenes puntuales bajo demanda. No graba vídeo ni recoge logs de la app.
+En QA asistido, la persona abre y maneja la app en el teléfono registrado o en el emulador. El agente observa la ventana y contrasta el resultado con el comportamiento esperado. En Android 14 o posterior, el [auxiliar de Luchtar](../tools/android-window/README.md) permite usar una app ya instalada, de Play o local, sin instrumentarla. Usa `observe` para una imagen puntual o [graba la sesión con logs](#grabar-una-sesión-asistida) con permiso específico.
 
 Define un caso reproducible y el resultado esperado con quien hará la prueba. Usa solo el paquete autorizado, el usuario principal y una pantalla desbloqueada sin información privada. Para el ejemplo, sustituye `KIT` por la raíz de Luchtar y adapta el directorio, la clave, el paquete y la versión.
 
@@ -66,7 +66,32 @@ Define un caso reproducible y el resultado esperado con quien hará la prueba. U
 4. Registra el paso, el resultado esperado y el observado. Distingue un fallo reproducible de un intervalo sin evidencia. Si se pierde el foco o cambia la identidad, detén la sesión y confirma el contexto antes de volver a observar. Evita pagos, permisos, autenticación y datos personales.
 5. Termina el Job propio o espera su plazo y confirma la limpieza. Conserva la evidencia en privado. Sin `visual_ttl_ms`, el proceso del Job puede consultar `qa_android.describe()` y `qa_android.frame(1)`.
 
-Los clientes anteriores deben solicitar `observe` y dejar los gestos a la persona. El Bridge rechaza los permisos retirados y las acciones con nombre. No mezcles `actions.installed` con `receipt_id` ni `apk_id`.
+Los clientes anteriores deben dejar los gestos a la persona. El Bridge rechaza los permisos retirados y las acciones con nombre. No mezcles `actions.installed` con `receipt_id` ni `apk_id`.
+
+### Grabar una sesión asistida
+
+Usa el [auxiliar 1.3](../tools/android-window/README.md) con accesibilidad activa en un Android que permita compartir una aplicación. Acuerda el caso y un resultado observable. La persona abre la app con datos de prueba y la maneja. El mismo flujo sirve para apps y juegos. Para un único emulador sustituye `usb_id` por `emulator` con valor `auto`.
+
+```json
+{
+  "command": ["python3", "-IB", "KIT/tools/qa_android.py", "--record"],
+  "cwd": "/ruta/del/proyecto",
+  "request_key": "assisted-example-01",
+  "android_qa": {
+    "usb_id": "auto",
+    "package": "org.example.game",
+    "actions": {"installed": {"action": "record", "seconds": 30}}
+  }
+}
+```
+
+1. Sustituye `KIT` y el directorio por rutas absolutas. Usa la identidad autorizada y una clave nueva por sesión. Indica entre 5 y 120 segundos, sin `visual_ttl_ms`. Puedes fijar `source` y `version_code` como en observación.
+2. Con la app en primer plano envía el Job. Al aparecer `CONSENT`, en el diálogo de Android selecciona **una sola aplicación** y elige la app solicitada. Si solo ofrece pantalla completa, cancela. La selección caduca a los 60 segundos.
+3. Al volver a la app, ejecuta los pasos durante `RECORDING`. Mantén la orientación y el foco. No abras cuentas, pagos, permisos ni ventanas con información privada. Si Android detiene la proyección o se pierde el acceso a la app durante la grabación, la sesión se descarta.
+4. Comprueba `COMPLETE`, el número de eventos y el éxito y limpieza del Job. Los archivos quedan en `android-qa` dentro del directorio privado `PROJECT_OS_JOB_EVIDENCE` del Job. Comprueba sus SHA-256 con `session.json`. Reproduce `video.mp4` junto a `video.srt` en un reproductor local. El subtítulo muestra como máximo un evento por segundo, dando prioridad al más grave. Consulta `logcat.jsonl` para el detalle.
+5. En el informe indica el instante del vídeo, qué se esperaba y qué se observó. Correlaciona `at_ms` con ese instante. Una coincidencia temporal por sí sola no identifica la causa.
+
+La grabación es H.264 sin audio, con resolución máxima de 1280 píxeles en el lado largo. El origen de tiempo es el inicio del grabador en el teléfono. `duration_gap_ms` compara el tiempo transcurrido con la duración del MP4. No mide el retardo exacto del primer fotograma. Los mensajes de `main` y `crash` se recuperan del búfer de [logcat](https://developer.android.com/tools/logcat) al terminar y se filtran por identidad de la app e intervalo. El búfer puede rotar y una app puede no emitir mensajes. Cero eventos no demuestra ausencia de errores.
 
 ### Recuperar la detección del teléfono
 
