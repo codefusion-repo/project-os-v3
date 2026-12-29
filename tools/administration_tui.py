@@ -568,7 +568,7 @@ class Administration:
                 ("integrations", "Integraciones — Instalar y conectar proveedores"),
                 ("diagnostics", "Entorno y diagnóstico — Comprobar herramientas, seguridad y servicios"),
                 ("jobs", "Job Monitor — Consultar ejecuciones y resultados"),
-                ("qa", "QA Android — Grabar y revisar sesiones asistidas"),
+                ("qa", "QA Android — Instalar Luchtar QA y gestionar sesiones"),
                 ("update", "Actualización — Consultar e instalar versiones verificadas"),
                 ("exit", "Salir — Cerrar la interfaz. Revisa antes los Jobs activos")],
                 descriptions=self.bridge_summary(status), focus=focus)
@@ -2142,6 +2142,25 @@ class Administration:
             return ["× No se pudieron comprobar los archivos de esta sesión."]
         output = job.get("log", {}).get("text", "").splitlines()
         last = output[-1] if output else ""
+        if job.get("label") == "QA Android · dev.luchtar.window":
+            if not job.get("terminal"):
+                if job["state"] == "QUEUED":
+                    return ["● Luchtar QA en cola."]
+                return ["● Verificando Luchtar QA. Si falta, se está preparando la instalación.",
+                        "Mantén el dispositivo desbloqueado y acepta el aviso de instalación si aparece."]
+            if job["state"] == "SUCCEEDED" and last in ("HELPER_PRESENT", "HELPER_INSTALLED"):
+                status = "ya estaba instalado" if last == "HELPER_PRESENT" else "instalado"
+                return [f"✓ Luchtar QA {status} · huella verificada",
+                        "En Android comprueba Ajustes → Accesibilidad → Luchtar QA.",
+                        "Abre la app que quieras probar y pide al agente que inicie el QA asistido."]
+            errors = {"HELPER_OLD": "Versión anterior verificada. Actualiza el auxiliar para grabar.",
+                      "HELPER_BUILD_FAILED": "Comprueba Luchtar, JDK, Android SDK 35 y Build Tools.",
+                      "HELPER_LOCKED": "Desbloquea Android 14 o posterior con el usuario principal.",
+                      "HELPER_UNVERIFIED": "No se pudo verificar el auxiliar. Se conserva la instalación.",
+                      "HELPER_DEVICE_CHANGED": "Cambió el destino o el paquete. Revisa el dispositivo.",
+                      "HELPER_UNAVAILABLE": "Comprueba la conexión ADB y el aviso de instalación en Android."}
+            return ["× Luchtar QA sin confirmar.",
+                    errors.get(last, "Comprueba el estado del dispositivo y el Job antes de repetir.")]
         if job.get("terminal"):
             reason = job.get("error") or last
             if reason == "ANDROID_CONSENT_DENIED":
@@ -2181,6 +2200,39 @@ class Administration:
 
         self.ui.menu("QA Android", options, descriptions=["● Consultando sesión…", "Job " + ident], live=refresh)
 
+    def qa_request(self, choice, sessions):
+        if choice == "helper":
+            device = self.ui.menu("Instalar o verificar Luchtar QA", [
+                ("usb", "Teléfono USB registrado — Verificar e instalar si falta"),
+                ("emulator", "Emulador único — Verificar e instalar si falta"), ("back", "Volver")],
+                descriptions=["Android 14 o posterior. Desbloquea el dispositivo.",
+                              "Si falta Luchtar QA se compilará y firmará en este equipo. "
+                              "Se instalará solo el auxiliar para el usuario principal.",
+                              "Se conservan las instalaciones existentes. Accesibilidad se habilita manualmente.",
+                              "No se grabará la pantalla."], review_scope=True)
+            if device in ("usb", "emulator"):
+                return ("qa-helper", device)
+            return None
+        packages = list(dict.fromkeys(s["package"] for s in sessions))
+        package = "other"
+        if packages:
+            choices = [(p, p) for p in packages] + [("other", "Otro paquete"), ("back", "Volver")]
+            package = self.ui.menu("Aplicación", choices)
+        if package == "other":
+            package = self.ui.entry("Paquete Android de la app abierta (ej. org.example.app)")
+        if not package or package == "back":
+            return None
+        if package.startswith("-"):
+            self.ui.show("QA Android", ["× Introduce el paquete de Android, por ejemplo org.example.app."])
+            return None
+        seconds = self.ui.menu("Duración", [(str(n), f"Grabar {n} s") for n in (30, 15, 60, 120)] +
+                               [("back", "Volver")], descriptions=[
+                                   package, "Vídeo sin audio y logs privados. Usa datos de prueba.",
+                                   "Abre la app. Comparte solo esa aplicación cuando Android lo pida."])
+        if seconds in (None, "back"):
+            return None
+        return ("qa-record", choice, package, seconds)
+
     def android_qa(self):
         python = self.python()
         if not python or not os.path.lexists(self.instance):
@@ -2198,7 +2250,8 @@ class Administration:
             sessions = recent["sessions"]
             options = [(s["job_id"], f"{s['state']} · {s['package']}") for s in recent["active"]]
             if not options:
-                options.extend([("usb", "Grabar en el teléfono USB"), ("emulator", "Grabar en el emulador")])
+                options.extend([("helper", "Instalar o verificar Luchtar QA"),
+                                ("usb", "Grabar en el teléfono USB"), ("emulator", "Grabar en el emulador")])
             for s in sessions:
                 date = s["created_at"][:19].replace("T", " ")
                 options.append((s["job_id"], f"{date} UTC · {s['package']} · {s['duration_ms'] / 1000:.3f} s"))
@@ -2207,32 +2260,17 @@ class Administration:
                                                 "Si ya inició la prueba un agente, abre esa sesión."])
             if choice in (None, "back"):
                 return
-            if choice not in ("usb", "emulator"):
+            if choice not in ("helper", "usb", "emulator"):
                 self.qa_session(query, choice)
                 continue
-            packages = list(dict.fromkeys(s["package"] for s in sessions))
-            package = "other"
-            if packages:
-                choices = [(p, p) for p in packages] + [("other", "Otro paquete"), ("back", "Volver")]
-                package = self.ui.menu("Aplicación", choices)
-            if package == "other":
-                package = self.ui.entry("Paquete Android de la app abierta (ej. org.example.app)")
-            if not package or package == "back":
+            request = self.qa_request(choice, sessions)
+            if not request:
                 continue
-            if package.startswith("-"):
-                self.ui.show("QA Android", ["× Introduce el paquete de Android, por ejemplo org.example.app."])
-                continue
-            seconds = self.ui.menu("Duración", [(str(n), f"Grabar {n} s") for n in (30, 15, 60, 120)] +
-                                   [("back", "Volver")], descriptions=[
-                                       package, "Vídeo sin audio y logs privados. Usa datos de prueba.",
-                                       "Abre la app. Comparte solo esa aplicación cuando Android lo pida."])
-            if seconds in (None, "back"):
-                continue
-            result = query("qa-record", choice, package, seconds)
+            result = query(*request)
             if result and result.get("job_id"):
                 self.qa_session(query, result["job_id"])
             elif result and result.get("error"):
-                self.ui.show("QA Android", ["× No se inició la sesión · " + result["error"],
+                self.ui.show("QA Android", ["× No se inició el Job · " + result["error"],
                                             "Comprueba el paquete, el servicio local, el acceso Browser y ADB."])
             else:
                 self.ui.show("QA Android", ["× Sin confirmación. Consulta Job Monitor antes de repetir."])

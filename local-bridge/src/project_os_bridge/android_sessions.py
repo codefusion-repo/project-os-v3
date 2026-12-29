@@ -1,4 +1,4 @@
-"""Local, operator-initiated recordings using the normal Android Job queue."""
+"""Local Android setup and recording on the normal Job queue."""
 import json
 import os
 import re
@@ -6,7 +6,7 @@ import sys
 import uuid
 
 from .android import pin_target
-from .android_grants import PACKAGE_PATTERN, installed_grant
+from .android_grants import HELPER, PACKAGE_PATTERN, installed_grant
 from .android_recording import digest
 from .core import ID, Jobs
 from .lifecycle import prepared_unit, snapshot
@@ -17,13 +17,20 @@ LABEL = "QA Android · "
 
 
 def start(verifier, maintenance, device, package, seconds):
-    """Only a fixed, silent recorder can be started from this menu."""
+    return _submit(verifier, maintenance, device, package, {"action": "record", "seconds": seconds})
+
+
+def setup_helper(verifier, maintenance, device):
+    return _submit(verifier, maintenance, device, HELPER, {"action": "setup_helper"})
+
+
+def _submit(verifier, maintenance, device, package, spec):
     if ("PROJECT_OS_JOB_EVIDENCE" in os.environ or device not in ("usb", "emulator")
             or len(package) > 255 or not re.fullmatch(PACKAGE_PATTERN, package)):
         raise ValueError("ANDROID_INVALID_SESSION")
     target = {"usb_id" if device == "usb" else "emulator": "auto", "package": package,
-              "actions": {"installed": {"action": "record", "seconds": seconds}}}
-    installed_grant(target)
+              "actions": {"installed": spec}}
+    grant = installed_grant(target)
     stamp = verifier.access_stamp()
 
     def authorize():
@@ -39,7 +46,8 @@ def start(verifier, maintenance, device, package, seconds):
         if service["active"] != "active" or service["pending_job"]:
             raise ValueError("ANDROID_INACTIVE")
         queue = Jobs(verifier.state_dir, create=False)
-        command = [sys.executable, "-IB", str(maintenance.kit / "tools/qa_android.py"), "--record"]
+        mode = "--helper-result" if grant.setup else "--record"
+        command = [sys.executable, "-IB", str(maintenance.kit / "tools/qa_android.py"), mode]
         return queue.submit(verifier.subject, command, str(maintenance.kit), "qa-" + uuid.uuid4().hex,
                             label=(LABEL + package)[:80], android_qa=target,
                             resolve_android=pin_target, authorize=authorize)

@@ -226,11 +226,11 @@ class AndroidUnconfirmed(OSError):
     """The owner must reconcile the package before using the target again."""
 
 
-def _install(state, emulator, grant, allowed):
+def install_new(state, emulator, path, digest, allowed):
     # Use the already selected transport. A native adb client could start or
     # replace the shared server. -R rejects races with another installation.
-    with grant.apk.path.open("rb") as apk:
-        if hashlib.file_digest(apk, "sha256").hexdigest() != grant.digest:
+    with path.open("rb") as apk:
+        if hashlib.file_digest(apk, "sha256").hexdigest() != digest:
             raise PermissionError
         size = os.fstat(apk.fileno()).st_size
         apk.seek(0)
@@ -279,7 +279,7 @@ def _prepared(target, grant, registered, policy):
     if (run(b"test \"$(getprop sys.boot_completed)\" = 1 && " + unlocked() + b" && echo OK") != b"OK"
             or not absent() or selected(policy) != state):
         raise PermissionError(errno.EACCES, "A clean, unlocked Android target is required")
-    _install(state, emulator, grant, allowed)
+    install_new(state, emulator, grant.apk.path, grant.digest, allowed)
     try:
         if selected(policy) != state or not _verified(state, target, grant):
             raise PermissionError(errno.EACCES, "Installed APK mismatch")

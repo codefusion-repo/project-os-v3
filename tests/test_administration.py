@@ -1526,6 +1526,35 @@ class ProductionAdministration(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["timeout"], 5)
             self.assertIn("-m" if revision == "a"*40 else "-c", args)
 
+    def test_qa_setup_only_queues_the_selected_device_and_never_records(self):
+        for device in ("usb", "emulator", "back"):
+            with self.subTest(device=device):
+                ui, providers = RecordingUI(), Mock()
+                admin = tui.Administration(selector, providers, ui=ui)
+                admin.instance = ROOT
+                recent = {"active": [], "sessions": []}
+                responses = [recent]
+                actions = ["helper", device]
+                if device != "back":
+                    responses.append({"job_id": "a"*32})
+                    actions.append("back")
+                providers.bridge_query.side_effect = responses + [recent]
+                ui.menu = Mock(side_effect=actions + ["back"])
+                admin.android_qa()
+                calls = [c.args[2:] for c in providers.bridge_query.call_args_list]
+                self.assertEqual(calls[1:-1], [] if device == "back" else [("qa-helper", device)])
+                self.assertIn("helper", dict(ui.menu.call_args_list[0].args[1]))
+
+    def test_qa_setup_distinguishes_checked_existing_new_and_uncertain(self):
+        def message(state, text):
+            job = dict(label="QA Android · dev.luchtar.window", terminal=True, state=state, log=dict(text=text))
+            return " ".join(tui.Administration.qa_lines(job))
+        self.assertIn("ya estaba instalado", message("SUCCEEDED", "HELPER_PRESENT"))
+        self.assertIn("huella verificada", message("SUCCEEDED", "HELPER_INSTALLED"))
+        self.assertIn("sin confirmar", message("INTERRUPTED", "HELPER_INSTALLED"))
+        self.assertIn("SDK", message("FAILED", "HELPER_BUILD_FAILED"))
+        self.assertIn("conserva", message("FAILED", "HELPER_UNVERIFIED"))
+
     def test_qa_record_reuses_package_and_confirms_only_on_recording(self):
         providers, ui = Mock(), RecordingUI()
         admin = tui.Administration(selector, providers, ui=ui)

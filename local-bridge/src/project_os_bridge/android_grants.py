@@ -12,6 +12,7 @@ from .android_apk import build_tools, identity, matches_qa
 from .artifacts import Artifacts
 
 
+HELPER = "dev.luchtar.window"
 PACKAGE_PATTERN = r"^[a-zA-Z][A-Za-z0-9_]*(\.[a-zA-Z][A-Za-z0-9_]*)+$"
 
 
@@ -32,6 +33,7 @@ class InstalledGrant(NamedTuple):
     apk: None = None
     update: tuple[str, str] | None = None
     seconds: int | None = None
+    setup: bool = False
 
 
 def _apk(store, actor, ident, source, receipt):
@@ -52,14 +54,17 @@ def installed_grant(target):
     if set(actions) != {"installed"} or "receipt_id" in target or "apk_id" in target:
         raise ValueError("ANDROID_INVALID_SESSION")
     spec = actions["installed"]
+    # Only local administration constructs this grant. It is absent from the MCP schema.
+    if spec == {"action": "setup_helper"} and target["package"] == HELPER:
+        return InstalledGrant("local", None, setup=True)
     if spec["action"] == "update_helper":
-        if (target["package"] != "dev.luchtar.window" or not target.get("usb_id")
+        if (target["package"] != HELPER or not target.get("usb_id")
                 or target.get("emulator") or spec["previous"] == spec["candidate"]):
             raise ValueError("ANDROID_INVALID_SESSION")
         return InstalledGrant("local", None, update=(spec["previous"], spec["candidate"]))
     seconds = spec.get("seconds")
     if spec["action"] == "record":
-        if type(seconds) is not int or not 5 <= seconds <= 120 or target["package"] == "dev.luchtar.window":
+        if type(seconds) is not int or not 5 <= seconds <= 120 or target["package"] == HELPER:
             raise ValueError("ANDROID_INVALID_SESSION")
     elif spec["action"] != "observe" or "seconds" in spec:
         raise ValueError("ANDROID_INVALID_SESSION")

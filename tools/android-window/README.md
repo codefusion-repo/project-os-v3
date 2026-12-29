@@ -4,14 +4,16 @@ Este auxiliar independiente sirve para observar una aplicación ya instalada, in
 
 ## Preparar un dispositivo
 
-Usa Android 14 (API 34) o posterior, el usuario principal, un equipo de confianza y el teléfono inscrito en **Integraciones → ADB**. Instala el auxiliar solo con permiso del propietario. La habilitación de accesibilidad da acceso sensible a las ventanas. No habilites un APK cuya procedencia no hayas verificado.
+Usa Android 14 (API 34) o posterior con el usuario principal, el teléfono inscrito en **Integraciones → ADB** o un único emulador. Necesitas el Bridge activo y acceso Browser habilitado para la cola. Para la primera instalación, el equipo necesita JDK, Android SDK 35 y Build Tools. El dispositivo debe ser de confianza.
 
-1. En el entorno de Luchtar con JDK, Android SDK 35 y Build Tools, crea una carpeta privada fuera de Git. Ejecuta desde la raíz del kit `python3 -IB tools/android-window/build.py --out "$PRIVATE/LuchtarQA.apk"`. Omitir `--out` prueba solo la compilación.
-2. La herramienta comprueba firma y paquete y devuelve el tamaño y SHA-256. Conserva en privado la clave local de actualización y los recibos de los APK del auxiliar en `~/.local/state/luchtar/window-signing`. No usa la clave de Google Play. Comprueba en el equipo del operador los bytes y la huella antes de instalar.
-3. Con un único teléfono USB confirmado y el turno de Android libre, el operador instala el auxiliar desde su equipo con `adb -d install --user 0 -R LuchtarQA.apk`. El indicador `-R` rechaza reemplazos. Si ya está instalado, confirma la versión existente antes de plantear otra instalación.
-4. En Ajustes → Accesibilidad habilita **Luchtar QA**. Si Android lo impide, detente. No anules las protecciones del dispositivo. Vuelve a la aplicación autorizada y solicita una observación desde el Bridge. Deshabilita el servicio desde Ajustes cuando ya no se necesite.
+1. En la TUI selecciona **QA Android → Instalar o verificar Luchtar QA**. Elige el destino solo con permiso del propietario. La operación utiliza el turno de Android y no graba la pantalla.
+2. Si el paquete ya existe, se comprueba la huella frente al recibo local. Si falta, el Bridge compila el auxiliar desde el kit central verificado, lo firma localmente, valida el APK y lo instala sin reemplazo. Acepta el aviso de instalación si aparece. Una desconexión no confirma el resultado. Comprueba el estado antes de repetir.
+3. Conserva la clave local y los recibos en `~/.local/state/luchtar/window-signing`. No se usa la clave de Google Play. Si la huella es desconocida o el dispositivo tiene una versión anterior, conserva la instalación y revisa la procedencia antes de actualizar.
+4. En **Ajustes → Accesibilidad** habilita **Luchtar QA**. El servicio tiene acceso sensible a las ventanas. Si Android lo impide, detente. Deshabilita el servicio cuando ya no se necesite. Abre la app autorizada y pide al agente que guíe la prueba.
 
 ## Actualizar el auxiliar existente
+
+Para compilar sin instalar usa `python3 -IB tools/android-window/build.py` en la raíz del kit. Con `--out "$PRIVATE/LuchtarQA.apk"` se firma un APK nuevo en un directorio privado fuera de Git y se informan el tamaño y el SHA-256.
 
 Solo con permiso explícito del propietario, genera el APK desde la revisión verificada con la misma identidad local. Conserva el archivo privado como `<sha256>.apk` junto a su recibo de compilación en el directorio de firma. Confirma el paquete, la firma, la huella anterior y la nueva. La versión 1.3 añade únicamente `FOREGROUND_SERVICE` y `FOREGROUND_SERVICE_MEDIA_PROJECTION` para grabar con consentimiento. Requiere autorización explícita para esa actualización y un Bridge compatible. Para la operación de actualización usa un Job separado con un comando inocuo, el teléfono registrado y sin canal visual.
 

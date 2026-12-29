@@ -502,6 +502,7 @@ def main():
     recording.add_argument("device", choices=("usb", "emulator"))
     recording.add_argument("package")
     recording.add_argument("seconds", type=int)
+    commands.add_parser("qa-helper").add_argument("device", choices=("usb", "emulator"))
     commands.add_parser("qa-recent")
     monitor = commands.add_parser("jobs")
     monitor.add_argument("--cursor", type=int)
@@ -690,7 +691,7 @@ def main():
                 if not (code.isupper() and len(code) <= 80 and code.replace("_", "").isalnum()):
                     code = "INVALID_MEMORY_REQUEST"
                 parser.exit(2, code + "\n")
-        elif action in ("qa-record", "qa-recent"):
+        elif action in ("qa-record", "qa-recent", "qa-helper"):
             from . import android_sessions
             if "PROJECT_OS_JOB_EVIDENCE" in os.environ:
                 raise PermissionError("Local operator required")
@@ -698,7 +699,10 @@ def main():
                 result = android_sessions.recent(Jobs(verifier.state_dir, read_only=True), verifier.subject)
             else:
                 try:
-                    result = android_sessions.start(verifier, maintenance, args.device, args.package, args.seconds)
+                    if action == "qa-helper":
+                        result = android_sessions.setup_helper(verifier, maintenance, args.device)
+                    else:
+                        result = android_sessions.start(verifier, maintenance, args.device, args.package, args.seconds)
                 except ValueError as exc:
                     code = str(exc)
                     if not (code.startswith(("ANDROID_", "MAINTENANCE_", "QUEUE_"))

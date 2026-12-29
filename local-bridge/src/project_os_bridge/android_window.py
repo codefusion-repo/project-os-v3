@@ -218,6 +218,13 @@ def _control(channel, window, visual):
 @contextmanager
 def installed(channel, target, policy, grant, viewer, *, evidence=None):
     window = Window(target, policy, grant)
+    if grant.setup:
+        from .android_helper import setup
+        if viewer:
+            raise PermissionError
+        channel.sendall(setup(window))
+        yield
+        return
     if grant.update:
         if viewer:
             raise PermissionError

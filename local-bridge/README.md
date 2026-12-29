@@ -72,7 +72,7 @@ Los clientes anteriores deben dejar los gestos a la persona. El Bridge rechaza l
 
 ### Grabar una sesión asistida
 
-Usa el [auxiliar 1.3](../tools/android-window/README.md) con accesibilidad activa en un Android que permita compartir una aplicación. Acuerda el caso y un resultado observable. La persona abre la app con datos de prueba y la maneja. El mismo flujo sirve para apps y juegos. Para un único emulador sustituye `usb_id` por `emulator` con valor `auto`.
+Prepara el [auxiliar 1.3](../tools/android-window/README.md) desde **QA Android → Instalar o verificar Luchtar QA** y usa accesibilidad activa en un Android que permita compartir una aplicación. Acuerda el caso y un resultado observable. La persona abre la app con datos de prueba y la maneja. El mismo flujo sirve para apps y juegos. Para un único emulador sustituye `usb_id` por `emulator` con valor `auto`.
 
 Inicia la sesión una sola vez, desde el agente o desde [QA Android en la TUI](../docs/PRODUCT.md#qa-android). Si la otra parte ya la inició, sigue el mismo Job. Desde Browser Chat consulta los Jobs recientes por etiqueta y confirma que corresponden a la prueba. Para iniciar usa `submit_terminal_job` y para seguirla lee stdout mediante `get_job_evidence`. El siguiente ejemplo autoriza 30 segundos.
 

@@ -76,6 +76,17 @@ class AndroidSessions(unittest.TestCase):
             self.assertTrue(result["recording"]["unverified"])
             self.assertTrue(summary.call_args.kwargs["verify"])
 
+    def test_helper_job_uses_the_same_queue_without_a_recording_or_arbitrary_package(self):
+        job = sessions.setup_helper(self.verifier, self.maintenance, "emulator")
+        self.assertEqual(job["label"], "QA Android · dev.luchtar.window")
+        payload = json.loads(self.queue.claim()["input"])
+        self.assertEqual(payload["android_qa"], dict(package="dev.luchtar.window", emulator="auto",
+                                                     actions={"installed": {"action": "setup_helper"}}))
+        self.assertEqual(payload["argv"][-1], "--helper-result")
+        with patch.dict(os.environ, PROJECT_OS_JOB_EVIDENCE="fixture"):
+            with self.assertRaises(ValueError):
+                sessions.setup_helper(self.verifier, self.maintenance, "usb")
+
     def test_inactive_or_invalid_session_cannot_be_queued(self):
         for kwargs in ({"device": "other"}, {"seconds": 121}, {"seconds": 4},
                        {"package": "org.bad\nname"}, {"package": "dev.luchtar.window"}):
