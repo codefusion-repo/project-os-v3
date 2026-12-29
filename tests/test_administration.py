@@ -2423,6 +2423,7 @@ class ContextualBridgeMenu(unittest.TestCase):
     def test_reconnect_rechecks_pending_and_maintenance_after_consent(self):
         for status in (self.state(maintenance_state="RUNNING"),
                        self.state(service={"active": "activating", "pending_job": True}),
+                       self.state(service={"active": "inactive", "pending_job": False}),
                        self.state(active_jobs=1), self.state(unconfirmed_process_trees=1),
                        self.state(jobs_unverified=True), self.state(revision="b" * 40),
                        {"unavailable": True}):
@@ -2460,14 +2461,25 @@ class ContextualBridgeMenu(unittest.TestCase):
             admin.bridge()
         action.assert_not_called()
 
-    def test_advanced_separates_maintenance_and_service(self):
-        admin, ui = self.admin(["advanced", "maintenance", "back", "back"])
-        with patch.object(admin, "status", return_value=self.state()), patch.object(admin, "query", return_value={}), \
-                patch.object(admin, "action", return_value=True) as action:
-            admin.bridge()
-        action.assert_called_once_with("maintenance-access", "disable")
-        self.assertEqual(list(dict(ui.menu.call_args_list[1].args[1])),
-                         ["diagnose", "maintenance", "pause", "reconnect", "disconnect", "back"])
+    def test_advanced_actions_keep_direction_and_consent_across_live_changes(self):
+        for enabled, operation, verb in ((True, "disable", "Deshabilitar"), (False, "enable", "Habilitar")):
+            key = "maintenance-" + operation
+            admin, ui = self.admin(["advanced", key, "back", "back"])
+            status = self.state(maintenance_enabled=enabled)
+            with (self.subTest(operation=operation), patch.object(admin, "status", return_value=status),
+                  patch.object(admin, "query", return_value={}), patch.object(admin, "action") as action):
+                admin.bridge()
+            action.assert_called_once_with("maintenance-access", operation)
+            options = dict(ui.menu.call_args_list[1].args[1])
+            self.assertEqual(list(options), ["diagnose", key, "pause", "reconnect", "disconnect", "back"])
+            self.assertEqual(options[key], verb + " mantenimiento remoto del kit")
+            self.assertEqual(ui.confirmations[0][0], options[key])
+            changed = self.state(maintenance_enabled=not enabled, service={"active": "inactive", "pending_job": False})
+            with patch.object(admin, "bridge_snapshot", return_value=(changed, {})):
+                _, updated = asyncio.run(ui.menu.call_args_list[1].kwargs["live"](lambda: key))
+            self.assertNotIn(key, dict(updated))
+            self.assertNotIn("reconnect", dict(updated))
+            self.assertIn("start-service", dict(updated))
 
     def test_unprepared_only_configures_or_verifies(self):
         admin, ui = self.admin(["configure", "back"])

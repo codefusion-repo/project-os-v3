@@ -32,6 +32,10 @@ STYLE = Style.from_dict({
 })
 TITLE = "LUCHTAR"
 SUBTITLE = "by CodeFusion · Entorno de ingeniería"
+MAINTENANCE_TITLES = {
+    "maintenance-enable": "Habilitar mantenimiento remoto del kit",
+    "maintenance-disable": "Deshabilitar mantenimiento remoto del kit",
+}
 
 
 def clean(value):
@@ -1491,8 +1495,9 @@ class Administration:
         if not reason and "browser_global" in status:
             if service.get("active") == "active":
                 options.append(("pause", "Detener servicio y conservar permisos"))
-            label = "Iniciar servicio" if service.get("active") == "inactive" else "Reconectar"
-            options.append(("reconnect", label + " — Mantener selección y permisos"))
+            key, label = (("start-service", "Iniciar servicio") if service.get("active") == "inactive"
+                          else ("reconnect", "Reconectar"))
+            options.append((key, label + " — Mantener selección y permisos"))
         elif reason == "reconnect_fenced":
             options.append(("recover-reconnect", "Confirmar parada y retirar la barrera de reconexión"))
         # Withdrawal must remain reachable even without a trusted runtime.
@@ -1516,8 +1521,9 @@ class Administration:
         elif advanced:
             options.append(("diagnose", "Diagnóstico del entorno"))
             if prepared and not status.get("unavailable") and not status.get("mutation_reason"):
-                label = "Deshabilitar" if status.get("maintenance_enabled") else "Habilitar"
-                options.append(("maintenance", label + " mantenimiento remoto del kit"))
+                # Live focus follows the action key. Opposite actions must never share one.
+                key = "maintenance-disable" if status.get("maintenance_enabled") else "maintenance-enable"
+                options.append((key, MAINTENANCE_TITLES[key]))
             options.extend(self.service_options(status))
         elif rows is not None:
             running = sum(row["state"] == "running" for row in rows.values())
@@ -1589,17 +1595,18 @@ class Administration:
                 self.bridge(choice)
             elif rows is not None and choice.endswith("-tunnel"):
                 self.tunnel_action(choice, status, target, rows)
-            elif choice == "maintenance":
-                setting = "disable" if status.get("maintenance_enabled") else "enable"
-                if self.ui.confirm("Cambiar acceso al mantenimiento remoto", [
-                        "Permite solicitar el reemplazo del runtime con revisión y CI verificados."]):
+            elif choice in MAINTENANCE_TITLES:
+                setting = choice.removeprefix("maintenance-")
+                effect = ("Permite solicitar actualizaciones desde Browser con revisión y CI verificados."
+                          if setting == "enable" else "Bloquea nuevas solicitudes de mantenimiento desde Browser.")
+                if self.ui.confirm(MAINTENANCE_TITLES[choice], [effect]):
                     self.action("maintenance-access", setting)
             elif choice == "pause":
                 if self.ui.confirm("Detener servicio", [
                         "Cierra los clientes y conserva su selección y permisos Browser.",
                         "Si hay Jobs pendientes, se aplaza la parada."]):
                     self.action("pause", status["revision"])
-            elif choice == "reconnect":
+            elif choice in ("start-service", "reconnect"):
                 self.reconnect_bridge(status)
             elif choice == "recover-reconnect":
                 if self.ui.confirm("Recuperar reconexión", [
@@ -1654,6 +1661,8 @@ class Administration:
         reason = self.reconnect_reason(status)
         if not reason and status.get("revision") != observed.get("revision"):
             reason = "runtime_changed"
+        if not reason and status["service"].get("active") != (observed.get("service") or {}).get("active"):
+            reason = "service_transition"
         if reason:
             self.ui.show("Local Bridge", [self.reconnect_message(reason)])
             return False
