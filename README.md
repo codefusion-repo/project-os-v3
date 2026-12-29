@@ -125,7 +125,7 @@ Abre un túnel de la lista para ver sus acciones, incluso si solo hay uno. La li
 
 Con varios túneles, **Verificar todos** y **Diagnóstico de todos los túneles** muestran cada resultado por separado. **Iniciar todos** aparece cuando todos están detenidos y **Detener todos** cuando todos están en ejecución. **Conceder permiso a todos** aparece si ninguno tiene permiso y **Quitar permiso a todos** si todos lo tienen. Estas dos condiciones se evalúan por separado. Para un cambio colectivo revisa la lista exacta antes de confirmar.
 
-En **Opciones avanzadas** de la lista, **Detener servicio y conservar permisos** requiere una cola vacía y limpieza confirmada. **Iniciar servicio** y **Reconectar** conservan la selección y los permisos guardados.
+En **Opciones avanzadas** de la lista, un servicio activo ofrece **Detener servicio y conservar permisos**. Si está detenido o falló, aparece **Iniciar servicio** con la selección y los permisos guardados. Ambas acciones requieren una cola vacía y limpieza confirmada. Ante un fallo revisa primero el diagnóstico. También puedes elegir **Iniciar** en una ficha o **Iniciar todos** desde la lista.
 
 [Guía del túnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) · [Permisos](https://github.com/openai/tunnel-client/blob/master/docs/permissions.md) · [AuthKit MCP](https://workos.com/docs/authkit/mcp) · [Complementos privados](https://developers.openai.com/api/docs/guides/custom-mcp-server)
 

@@ -2381,30 +2381,31 @@ class ContextualBridgeMenu(unittest.TestCase):
                          ["Verificar", "Desconectar", "Consultar versiones", "Volver"])
         action.assert_called_once_with("service", "stop")
 
-    def test_reconnect_calls_the_single_serialized_native_action(self):
-        admin, _ = self.admin(["reconnect", "back"])
-        with patch.object(admin, "status", return_value=self.state()), \
-                patch.object(admin, "action", return_value=True) as action, \
-                patch.object(admin, "prepare_bridge") as prepare:
-            admin.bridge()
-        action.assert_called_once_with("reconnect", "a" * 40)
-        prepare.assert_not_called()
+    def test_active_service_only_stops_and_stopped_or_failed_service_only_starts(self):
+        for state in ("active", "inactive", "failed"):
+            status = self.state(service={"active": state, "pending_job": False, "linked": state != "inactive"})
+            active = state == "active"
+            key = "pause" if active else "start-service"
+            admin, ui = self.admin(["advanced", key, "back", "back"])
+            rows = {url: self.row("running" if active else "stopped") for url in (self.one, self.two)}
+            with (self.subTest(state=state), patch.object(admin, "status", return_value=status),
+                  patch.object(admin, "query", return_value=rows), patch.object(admin, "action") as action,
+                  patch.object(admin, "prepare_bridge") as prepare):
+                admin.bridge()
+            root, advanced = ui.menu.call_args_list[:2]
+            self.assertIn("stop-tunnel" if active else "start-tunnel", dict(root.args[1]))
+            self.assertEqual({"start-service", "pause", "reconnect"} & dict(advanced.args[1]).keys(), {key})
+            self.assertNotIn("Reconectar", str(ui.menu.call_args_list))
+            action.assert_called_once_with(key, status["revision"])
+            prepare.assert_not_called()
 
-    def test_reconnect_inactive_unlinked_service_uses_native_reconnect(self):
+    def test_start_never_continues_after_unconfirmed_result(self):
         admin, _ = self.admin([])
-        status = self.state(browser_enabled=False, browser_marker=False,
-                            service={"active": "inactive", "pending_job": False, "linked": False})
-        with patch.object(admin, "status", return_value=status), \
-                patch.object(admin, "action", return_value=True) as action:
-            self.assertTrue(admin.reconnect_bridge())
-        action.assert_called_once_with("reconnect", "a" * 40)
-
-    def test_reconnect_never_continues_after_unconfirmed_stop(self):
-        admin, _ = self.admin([])
-        with patch.object(admin, "status", return_value=self.state()), \
-                patch.object(admin, "action", return_value=False) as action:
-            self.assertFalse(admin.reconnect_bridge())
-        action.assert_called_once_with("reconnect", "a" * 40)
+        status = self.state(service={"active": "inactive", "pending_job": False})
+        with (patch.object(admin, "status", return_value=status),
+              patch.object(admin, "action", return_value=False) as action):
+            self.assertFalse(admin.start_bridge(status))
+        action.assert_called_once_with("start-service", "a" * 40)
 
     def test_update_without_bridge_requires_integrated_ci_before_consent(self):
         admin, ui = self.admin([])
@@ -2420,18 +2421,16 @@ class ContextualBridgeMenu(unittest.TestCase):
             self.assertFalse(admin.update())
             self.assertIn("CI sin verificar", str(ui.shown))
 
-    def test_reconnect_rechecks_pending_and_maintenance_after_consent(self):
-        for status in (self.state(maintenance_state="RUNNING"),
-                       self.state(service={"active": "activating", "pending_job": True}),
-                       self.state(service={"active": "inactive", "pending_job": False}),
-                       self.state(active_jobs=1), self.state(unconfirmed_process_trees=1),
-                       self.state(jobs_unverified=True), self.state(revision="b" * 40),
-                       {"unavailable": True}):
+    def test_start_rechecks_service_jobs_and_maintenance_after_consent(self):
+        before = self.state(service={"active": "inactive", "pending_job": False})
+        for status in (self.state(), self.state(service={"active": "activating", "pending_job": True}),
+                       dict(before, maintenance_state="RUNNING"), dict(before, active_jobs=1),
+                       dict(before, unconfirmed_process_trees=1), dict(before, jobs_unverified=True),
+                       dict(before, revision="b" * 40), {"unavailable": True}):
             with self.subTest(status=status):
                 admin, _ = self.admin([])
-                with patch.object(admin, "status", side_effect=[self.state(), status]), \
-                        patch.object(admin, "action") as action:
-                    self.assertFalse(admin.reconnect_bridge())
+                with patch.object(admin, "status", return_value=status), patch.object(admin, "action") as action:
+                    self.assertFalse(admin.start_bridge(before))
                 action.assert_not_called()
 
     def test_refresh_keeps_authenticated_status_separate_from_mutation_eligibility(self):
@@ -2439,10 +2438,10 @@ class ContextualBridgeMenu(unittest.TestCase):
         def observe(_title, options, *, descriptions, live, **_):
             self.assertIn("Conexión Browser comprobada", " ".join(descriptions))
             self.assertIn("guardas", " ".join(descriptions))
-            self.assertNotIn("reconnect", dict(options))
+            self.assertNotIn("pause", dict(options))
             info, updated = asyncio.run(live(lambda: None))
             self.assertIn("conexión aún no comprobada", " ".join(info))
-            self.assertIn("reconnect", dict(updated))
+            self.assertIn("pause", dict(updated))
             return "back"
         ui.menu.side_effect = observe
         initial = self.state(browser_connection="2026-12-09T12:00:00+00:00")
@@ -2454,10 +2453,11 @@ class ContextualBridgeMenu(unittest.TestCase):
               patch.object(admin, "python", side_effect=[None, Path("/fixture/python")])):
             admin.bridge()
 
-    def test_cancel_disconnect_and_reconnect_have_no_effect(self):
-        admin, _ = self.admin(["disconnect", "reconnect", "back"], consent=False)
-        with patch.object(admin, "status", return_value=self.state()), \
-                patch.object(admin, "action") as action:
+    def test_cancel_disconnect_and_start_have_no_effect(self):
+        admin, _ = self.admin(["disconnect", "start-service", "back"], consent=False)
+        status = self.state(service={"active": "inactive", "pending_job": False})
+        with (patch.object(admin, "status", return_value=status), patch.object(admin, "query", return_value=None),
+              patch.object(admin, "action") as action):
             admin.bridge()
         action.assert_not_called()
 
@@ -2471,14 +2471,14 @@ class ContextualBridgeMenu(unittest.TestCase):
                 admin.bridge()
             action.assert_called_once_with("maintenance-access", operation)
             options = dict(ui.menu.call_args_list[1].args[1])
-            self.assertEqual(list(options), ["diagnose", key, "pause", "reconnect", "disconnect", "back"])
+            self.assertEqual(list(options), ["diagnose", key, "pause", "disconnect", "back"])
             self.assertEqual(options[key], verb + " mantenimiento remoto del kit")
             self.assertEqual(ui.confirmations[0][0], options[key])
             changed = self.state(maintenance_enabled=not enabled, service={"active": "inactive", "pending_job": False})
             with patch.object(admin, "bridge_snapshot", return_value=(changed, {})):
                 _, updated = asyncio.run(ui.menu.call_args_list[1].kwargs["live"](lambda: key))
             self.assertNotIn(key, dict(updated))
-            self.assertNotIn("reconnect", dict(updated))
+            self.assertNotIn("pause", dict(updated))
             self.assertIn("start-service", dict(updated))
 
     def test_unprepared_only_configures_or_verifies(self):

@@ -6192,7 +6192,7 @@ def bridge_local(root, instance, *args, run=probe, python=None, page=None):
             return 1, {}
         command = local_source_command(root, revision, "project_os_bridge.admin", python or sys.executable)
     options = {}
-    timeout = 60 if python and args[0] not in ("reconnect", "recover-reconnect", "pause", "control-tunnel") else 10 if status else None
+    timeout = 60 if python and args[0] not in ("start-service", "recover-reconnect", "pause", "control-tunnel") else 10 if status else None
     if page is not None:
         # Project paths are private. Do not put the registry on the command line.
         options["input_text"] = json.dumps(page)

@@ -498,22 +498,22 @@ class Administration:
         if python and args[0] == "control-tunnel":
             rc, result = self.providers.bridge_local(self.root, self.instance, *args, python=python)
             ok = rc == 0 and result.get("state") in ("selected", "reconnected")
-            error = (self.reconnect_message(result["reason"]) if result.get("reason") else
+            error = (self.service_message(result["reason"]) if result.get("reason") else
                      "Cambio sin confirmar. Revisa los túneles y su estado actual.")
             self.ui.show("Local Bridge", ["Cambio guardado." if ok else error])
             return ok
-        if python and args[0] in ("reconnect", "recover-reconnect", "pause"):
+        if python and args[0] in ("start-service", "recover-reconnect", "pause"):
             recovery = args[0] == "recover-reconnect"
             rc, result = self.providers.bridge_local(self.root, self.instance, *args, python=python)
             pause = args[0] == "pause"
-            expected = "fence_withdrawn" if recovery else "paused" if pause else "reconnected"
+            expected = "fence_withdrawn" if recovery else "paused" if pause else "started"
             success = rc == 0 and result.get("state") == expected
-            message = self.reconnect_message(result.get("reason")) if result.get("state") == "deferred" else None
+            message = self.service_message(result.get("reason")) if result.get("state") == "deferred" else None
             outcome = ("Parada confirmada y acceso retirado. Concede acceso de nuevo por túnel." if recovery else
                        "Servicio detenido. Permisos conservados." if pause else
                        "Servicio iniciado. Verifica el estado de los túneles.")
             self.ui.show("Local Bridge", [message or (outcome if success else
-                         "Resultado sin confirmar. Actualiza el estado y comprueba si quedó una barrera de reconexión.")])
+                         "Resultado sin confirmar. Comprueba el servicio y si hay una recuperación pendiente.")])
             return success
         rc = self.providers.bridge_action(python, self.instance, *args) if python else 1
         getattr(self.ui, "command_result", self.ui.show)("Local Bridge", ["Operación registrada. Consulta el estado." if rc == 0
@@ -1490,16 +1490,15 @@ class Administration:
 
     def service_options(self, status):
         service = status.get("service") or {}
-        reason = self.reconnect_reason(status)
+        reason = self.service_blocker(status)
         options = []
         if not reason and "browser_global" in status:
             if service.get("active") == "active":
                 options.append(("pause", "Detener servicio y conservar permisos"))
-            key, label = (("start-service", "Iniciar servicio") if service.get("active") == "inactive"
-                          else ("reconnect", "Reconectar"))
-            options.append((key, label + " — Mantener selección y permisos"))
+            elif service.get("active") in ("inactive", "failed"):
+                options.append(("start-service", "Iniciar servicio — Mantener selección y permisos"))
         elif reason == "reconnect_fenced":
-            options.append(("recover-reconnect", "Confirmar parada y retirar la barrera de reconexión"))
+            options.append(("recover-reconnect", "Confirmar parada y retirar el bloqueo de recuperación"))
         # Withdrawal must remain reachable even without a trusted runtime.
         if status.get("unavailable") or status.get("browser_marker") or status.get("browser_enabled") or (
                 status.get("prepared") and (service.get("active") != "inactive" or service.get("pending_job"))):
@@ -1509,7 +1508,7 @@ class Administration:
     def bridge_view(self, status, rows, target, advanced):
         info = self.bridge_summary(status)
         options = []
-        reason = self.reconnect_reason(status)
+        reason = self.service_blocker(status)
         prepared = status.get("prepared")
         back = ("back", "Volver")
         if target is not None:
@@ -1555,9 +1554,9 @@ class Administration:
             if prepared and not status.get("unavailable") and not status.get("mutation_reason"):
                 options.append(("advanced", "Opciones avanzadas"))
         if prepared and reason and (advanced or not rows or reason != "jobs_or_cleanup_unconfirmed"):
-            info.append(self.reconnect_message(reason))
+            info.append(self.service_message(reason))
         if (status.get("service") or {}).get("active") == "failed" and not advanced:
-            info.append("Falló el servicio común. Revisa el diagnóstico antes de usar Opciones avanzadas → Reconectar.")
+            info.append("Falló el servicio común. Revisa el diagnóstico antes de elegir Iniciar.")
         if reason == "maintenance_pending":
             info.append("Mantenimiento · " + str(status.get("maintenance_state") or "sin confirmar") + " · consulta Job Monitor.")
         if status.get("unconfirmed_process_trees"):
@@ -1606,10 +1605,10 @@ class Administration:
                         "Cierra los clientes y conserva su selección y permisos Browser.",
                         "Si hay Jobs pendientes, se aplaza la parada."]):
                     self.action("pause", status["revision"])
-            elif choice in ("start-service", "reconnect"):
-                self.reconnect_bridge(status)
+            elif choice == "start-service":
+                self.start_bridge(status)
             elif choice == "recover-reconnect":
-                if self.ui.confirm("Recuperar reconexión", [
+                if self.ui.confirm("Recuperar servicio", [
                         "Confirma la parada y retira la barrera solo si la cola y la limpieza están verificadas.",
                         "Para volver a autorizar Browser, concede acceso en cada túnel."]):
                     self.action("recover-reconnect", status["revision"])
@@ -1621,7 +1620,7 @@ class Administration:
                     self.action("service", "stop")
 
     @staticmethod
-    def reconnect_reason(status):
+    def service_blocker(status):
         service = status.get("service") or {}
         if status.get("unavailable") or not status.get("prepared") or not service:
             return "instance_or_service_unverified"
@@ -1638,35 +1637,34 @@ class Administration:
         return None
 
     @staticmethod
-    def reconnect_message(reason):
+    def service_message(reason):
         return {
             "instance_or_service_unverified": "Instancia privada o unidad systemd sin verificar.",
             "distribution_unverified": "El checkout de distribución no cumple las guardas para modificar el servicio.",
             "runtime_changed": "La revisión instalada o la barrera cambió. Vuelve a consultar el estado.",
-            "reconnect_fenced": "Una reconexión dejó una barrera. Confirma la parada y retírala antes de volver a consentir.",
-            "service_transition": "Transición de systemd pendiente. Reconexión aplazada.",
-            "maintenance_pending": "Mantenimiento en curso o sin confirmar. Reconexión aplazada.",
-            "jobs_or_cleanup_unconfirmed": "Hay Jobs pendientes o su limpieza no está confirmada. Reconexión aplazada.",
-        }.get(reason, "No se confirmó un estado apto para reconectar.")
+            "reconnect_fenced": "Hay una recuperación pendiente. Confirma la parada antes de volver a dar permiso.",
+            "service_transition": "El estado del servicio cambió o está en transición. Revisa la lista.",
+            "maintenance_pending": "Mantenimiento en curso o sin confirmar. Operación aplazada.",
+            "jobs_or_cleanup_unconfirmed": "Hay Jobs pendientes o su limpieza no está confirmada. Operación aplazada.",
+        }.get(reason, "No se confirmó un estado apto para la operación.")
 
-    def reconnect_bridge(self, observed=None):
-        observed = observed if observed is not None else self.status()
-        title = "Iniciar servicio" if (observed.get("service") or {}).get("active") == "inactive" else "Reconectar"
-        if not self.ui.confirm(title, [
-                "Reutiliza la instancia HTTPS y la identidad WorkOS configuradas.",
-                "Si el servicio está activo, solo lo reinicia tras confirmar que no hay Jobs pendientes.",
-                "Conserva los clientes seleccionados y sus permisos Browser."]):
+    def start_bridge(self, observed):
+        if (observed.get("service") or {}).get("active") not in ("inactive", "failed"):
+            return False
+        if not self.ui.confirm("Iniciar servicio", [
+                "Reutiliza la instancia HTTPS y conserva los clientes seleccionados y sus permisos Browser.",
+                "Solo se inicia con la cola libre y la limpieza confirmada."]):
             return False
         status = self.status()
-        reason = self.reconnect_reason(status)
+        reason = self.service_blocker(status)
         if not reason and status.get("revision") != observed.get("revision"):
             reason = "runtime_changed"
         if not reason and status["service"].get("active") != (observed.get("service") or {}).get("active"):
             reason = "service_transition"
         if reason:
-            self.ui.show("Local Bridge", [self.reconnect_message(reason)])
+            self.ui.show("Local Bridge", [self.service_message(reason)])
             return False
-        return self.action("reconnect", status["revision"])
+        return self.action("start-service", status["revision"])
 
     @staticmethod
     def tunnel_label(url, row):
@@ -1681,11 +1679,11 @@ class Administration:
         many = len(rows) > 1
         service = (status.get("service") or {}).get("active")
         live = service == "active"
-        reason = self.reconnect_reason(status)
+        reason = self.service_blocker(status)
         if reason and not (live and reason == "jobs_or_cleanup_unconfirmed" and not status.get("reconnect_fenced")):
             return []
         options = []
-        if service in ("active", "inactive") and all(
+        if service in ("active", "inactive", "failed") and all(
                 row["state"] == "stopped" and not row["enabled"] for row in rows):
             options.append(("start-tunnel", "Iniciar todos" if many else "Iniciar"))
         elif live and all(row["enabled"] and row["state"] in ({"running"} if many else {"running", "retrying"})
@@ -1781,9 +1779,9 @@ class Administration:
         title = {"add-tunnel": "Agregar túnel", "renew-tunnel": "Renovar API key",
                  "remove-tunnel": "Eliminar túnel"}[choice]
         active = status["service"]["active"]
-        reason = self.reconnect_reason(status)
+        reason = self.service_blocker(status)
         if reason or active not in ("active", "inactive"):
-            self.ui.show(title, [self.reconnect_message(reason or "service_transition")])
+            self.ui.show(title, [self.service_message(reason or "service_transition")])
             return
         lines = [target or "Registra la URL MCP en el mismo entorno WorkOS.",
                  "Borra su clave y permiso local. La autorización externa se conserva." if choice == "remove-tunnel"
@@ -1797,7 +1795,7 @@ class Administration:
             if not self.action("pause", status["revision"]):
                 return
             stopped = self.status()
-            if (self.reconnect_reason(stopped) or stopped.get("revision") != status["revision"]
+            if (self.service_blocker(stopped) or stopped.get("revision") != status["revision"]
                     or stopped["service"]["active"] != "inactive"):
                 self.ui.show(title, ["Parada sin confirmar. Revisa el servicio antes de continuar."])
                 return
