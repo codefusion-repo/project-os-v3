@@ -27,6 +27,10 @@ LOG_LIMIT = 256 * 1024
 LOG_TRUNCATED = 1
 LOG_INCOMPLETE = 2
 LOG_WITHHELD = 4
+DB_TIMEOUT = 3
+# The worker cannot abandon a live process at the first busy database.
+# Let SQLite wait at the lock boundary, never rerun a transaction body.
+WORKER_DB_TIMEOUT = 8
 QUEUE_LIMIT = 32
 SLOT_LIMIT = 7
 # A target revision must declare the same on-disk contract for maintenance.
@@ -61,6 +65,11 @@ CREATE TABLE IF NOT EXISTS artifacts (
     UNIQUE(job_id, sha256, name, label)
 );
 """
+
+
+def database_busy(exc):
+    return (isinstance(exc, sqlite3.OperationalError)
+            and getattr(exc, "sqlite_errorcode", 0) & 0xff == sqlite3.SQLITE_BUSY)
 
 
 def now():
@@ -182,6 +191,7 @@ class Jobs:
         self.logs = root / "logs"
         self.read_only = read_only
         self.notify = lambda: None
+        self.claim_deferred = False
         self.visual_channels = {}
         if not read_only:
             if verify_on_create or (create and not os.path.lexists(self.db)):
@@ -207,12 +217,12 @@ class Jobs:
             verify_jobs_schema(conn)
 
     @contextmanager
-    def transaction(self, *, write=True):
+    def transaction(self, *, write=True, timeout=DB_TIMEOUT):
         private_file(self.db)
         uri = self.db.as_uri() + ("?mode=ro" if not write else "?mode=rw")
         if self.read_only and write:
             raise PermissionError("READ_ONLY_JOBS")
-        with closing(sqlite3.connect(uri, uri=True, timeout=3)) as conn:
+        with closing(sqlite3.connect(uri, uri=True, timeout=timeout)) as conn:
             conn.row_factory = sqlite3.Row
             with conn:
                 conn.execute("PRAGMA foreign_keys=ON")
@@ -409,7 +419,7 @@ class Jobs:
         return result
 
     def unconfirmed_jobs(self):
-        with self.transaction(write=False) as conn:
+        with self.transaction(write=False, timeout=WORKER_DB_TIMEOUT) as conn:
             return conn.execute("SELECT principal,id FROM jobs WHERE state='INTERRUPTED' "
                                 "AND cleanup='unconfirmed'").fetchall()
 
@@ -467,7 +477,26 @@ class Jobs:
         return {checkout_scope(Path(row["cwd"])) for row in rows}
 
     def claim(self, *, enabled=lambda: True, reserve_android=False):
-        with self.transaction() as conn:
+        # A hint only. An idle poll must not compete with writers or scan the
+        # history for reservations. Recheck the queue and access under the lock.
+        with self.transaction(write=False, timeout=WORKER_DB_TIMEOUT) as conn:
+            if not conn.execute("SELECT 1 FROM jobs WHERE state='QUEUED' LIMIT 1").fetchone():
+                self.claim_deferred = False
+                return None
+        try:
+            job = self._claim(enabled, reserve_android)
+        except sqlite3.OperationalError as exc:
+            # The transaction has rolled back and no process has been launched.
+            # Defer admission to the next poll without stopping existing owners.
+            if not database_busy(exc):
+                raise
+            self.claim_deferred = True
+            return None
+        self.claim_deferred = False
+        return job
+
+    def _claim(self, enabled, reserve_android):
+        with self.transaction(timeout=0.1) as conn:
             if not enabled():
                 return None
             rows = self.reservations(conn)
@@ -491,7 +520,7 @@ class Jobs:
 
     def prepare_cwd(self, ident, directory, parent_identity, *, enabled):
         # Serialize mkdir with cancel and claim. The reservation is already durable.
-        with self.transaction() as conn:
+        with self.transaction(timeout=WORKER_DB_TIMEOUT) as conn:
             row = conn.execute("SELECT state,cancel_requested,cwd FROM jobs WHERE id=?", (ident,)).fetchone()
             if row["state"] != "RUNNING" or row["cancel_requested"] or not enabled():
                 return None
@@ -513,7 +542,7 @@ class Jobs:
                 os.close(parent)
 
     def attach(self, ident, process, cwd, *, enabled=lambda: True):
-        with self.transaction() as conn:
+        with self.transaction(timeout=WORKER_DB_TIMEOUT) as conn:
             row = conn.execute("SELECT state,cancel_requested,cwd FROM jobs WHERE id=?", (ident,)).fetchone()
             if row["state"] != "RUNNING" or row["cancel_requested"] or not enabled() or row["cwd"] != cwd:
                 return False
@@ -521,12 +550,12 @@ class Jobs:
                          (json.dumps(process), ident))
             return True
 
-    def cancellation_requested(self, ident):
-        with self.transaction(write=False) as conn:
+    def cancellation_requested(self, ident, *, timeout=DB_TIMEOUT):
+        with self.transaction(write=False, timeout=timeout) as conn:
             return bool(conn.execute("SELECT cancel_requested FROM jobs WHERE id=?", (ident,)).fetchone()[0])
 
     def finish(self, ident, state, *, cleanup, exit_code=None, signal=None, error=None, truncated=(0, 0)):
-        with self.transaction() as conn:
+        with self.transaction(timeout=WORKER_DB_TIMEOUT) as conn:
             row = conn.execute("SELECT state,cancel_requested FROM jobs WHERE id=?", (ident,)).fetchone()
             if row["state"] != "RUNNING":
                 return
@@ -539,9 +568,9 @@ class Jobs:
         self.notify()
 
     def running(self):
-        with self.transaction(write=False) as conn:
+        with self.transaction(write=False, timeout=WORKER_DB_TIMEOUT) as conn:
             return conn.execute("SELECT * FROM jobs WHERE state='RUNNING'").fetchall()
 
-    def recovery_count(self):
-        with self.transaction(write=False) as conn:
+    def recovery_count(self, *, timeout=DB_TIMEOUT):
+        with self.transaction(write=False, timeout=timeout) as conn:
             return conn.execute("SELECT count(*) FROM jobs WHERE cleanup='unconfirmed'").fetchone()[0]

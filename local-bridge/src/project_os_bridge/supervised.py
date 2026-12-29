@@ -14,6 +14,7 @@ import threading
 import time
 from pathlib import Path
 
+from .diagnostics import STARTUP_FAILURE, WORKER_FAILURE
 from .workos_auth import load_config, private_directory, private_file
 from .lifecycle import exclusive_lock
 from .service_setup import checked_path, valid_runtime_key
@@ -184,7 +185,7 @@ class BridgeExited(RuntimeError):
 
 def drain_bridge_stderr(stream):
     """Drain the pipe without retaining raw text, secrets or arbitrary logs."""
-    known = re.compile(rb"BRIDGE_STARTUP_FAILURE stage=(configuration|receipt|tls|oauth|worker)\n")
+    known = re.compile(f"({STARTUP_FAILURE}|{WORKER_FAILURE})\n".encode("ascii"))
     emitted = 0
     continued = False
     try:
