@@ -151,7 +151,9 @@ return wait()""")
             record = self.study.learn_route(Path(root) / "tour", "Navigate", Mock())
             pilot = self.study.pilot_from(record, Path(root))
             self.assertEqual(pilot.decide(self.base), ("tap", (500, 500)))
-            self.assertEqual(pilot.decide(self.current, n=1), ("stop", ()))
+            self.assertEqual(pilot.decide(self.current, n=1, age=0.6), ("wait", ()))
+            self.assertEqual(pilot.decide(self.base, n=1, age=0.9), ("stop", ()))
+            self.assertEqual(pilot.decide(self.current, n=1, age=2.1), ("stop", ()))
             explore.side_effect = None
             explore.return_value = {"status": "partial"}
             with self.assertRaises(self.study.Inconclusive):

@@ -170,7 +170,9 @@ def learn_route(directory, goal, model):
     proof = explore(goal, model, session_type=Demonstration)
     if proof["status"] != "verified" or not references:
         raise Inconclusive("unverified_demonstration")
-    rules.append(f"if n>={len(references)} or age>2:\n    return stop()\nreturn wait()")
+    # The first frame after Back can still show the departing panel.
+    rules.append(f"if age>2 or (n>={len(references)} and diff(0,0,0,1000,1000)<0.01):\n"
+                 "    return stop()\nreturn wait()")
     return dict(series=directory.name, references=references, program="\n".join(rules), evidence=proof)
 
 
