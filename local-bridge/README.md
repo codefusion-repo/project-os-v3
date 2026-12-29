@@ -68,6 +68,31 @@ Usa esta ruta solo con permiso para el paquete exacto. El operador debe tener ab
 
 Para obtener los estados y permisos antiguos o usar una variante QA descartable, consulta el flujo siguiente. Nunca mezcles `actions.installed` con `apk_id`, `receipt_id` ni toques declarados por un productor.
 
+### Decidir en el Job con Android instalado
+
+Cuando una pantalla cambia antes del próximo turno del chat, ejecuta la decisión junto al teléfono. El [auxiliar 1.1](../tools/android-window/README.md) entrega imágenes pequeñas a demanda por USB. El Job selecciona únicamente nombres ya autorizados. Una sesión local no acepta `visual_ttl_ms`, texto, reloj ni un APK de instalación. Deja `visual_exchange` para inspección manual.
+
+Para un juego de laboratorio que permite hasta seis pulsaciones sobre dos controles, adapta este bloque de `submit_terminal_job` al paquete, la versión y las posiciones observadas. Usa coordenadas de 0 a 1000 dentro de la ventana.
+
+```json
+{
+  "android_qa": {
+    "usb_id": "auto",
+    "package": "org.example.game",
+    "actions": {
+      "installed": {
+        "action": "live", "source": "play", "version_code": 7,
+        "taps": {"left": [200, 850], "right": [800, 850]}, "limit": 6
+      }
+    }
+  }
+}
+```
+
+Importa `qa_android` desde `tools` y comprueba primero `qa_android.describe()`. Usa `frame = qa_android.live_frame()`. Cada `frame.pixels` contiene `width × height` valores RGB565 de dos bytes en orden de red, por filas. La dimensión mayor está acotada a 400 píxeles. Decide con la imagen y llama a `after = frame.tap("left")` solo cuando el control sea inequívoco. Comprueba el efecto en `after` antes de decidir de nuevo. Si no hay objetivo, observa otra vez o termina. Mantén las imágenes en memoria.
+
+El plazo de 1,5 s incluye la adquisición de la muestra. Una nueva observación invalida la anterior. Cada sesión admite entre 1 y 16 controles, un presupuesto de 1 a 100 toques y como máximo tres minutos. Una desconexión o un fallo cierra el canal. Ante un resultado incierto, detente y reconcilia desde una nueva observación sin reenviar la acción. Evita pantallas de compra, identidad, datos privados y permisos. Este canal mantiene el reloj del juego. Mide el tiempo entre aciertos y verifica los resultados por modo.
+
 ### Recuperar la detección del teléfono
 
 Para un encargo autorizado, incluye `android_qa` en `submit_terminal_job` con el `package` de QA y **un solo destino**. El Bridge [protege el acceso a ADB](SECURITY.md#adb-de-windows-por-job) automáticamente. En el modo predeterminado espera a que terminen los Jobs activos y reserva el despachador hasta la limpieza. Prepara dependencias y artefactos antes de enviar el escenario.

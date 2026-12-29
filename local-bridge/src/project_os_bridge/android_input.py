@@ -24,12 +24,19 @@ class Grant(NamedTuple):
     apk: Apk | None = None
 
 
+class LiveGrant(NamedTuple):
+    taps: dict[str, list[int]]
+    limit: int
+
+
 class InstalledGrant(NamedTuple):
     source: str
     version_code: int | None
     interactive: bool
     texts: dict[str, str]
     apk: None = None
+    live: LiveGrant | None = None
+    update: tuple[str, str] | None = None
 
 
 def _input(spec):
@@ -59,12 +66,22 @@ def _apk(store, actor, ident, source, receipt):
 
 def installed_grant(target):
     actions = dict(target.get("actions", {}))
-    modes = {name for name, spec in actions.items() if spec.get("action") in ("observe", "interact")}
+    modes = {name for name, spec in actions.items() if spec.get("action") in ("observe", "interact", "live", "update_helper")}
     if not modes:
         return None
     if modes != {"installed"} or "receipt_id" in target or "apk_id" in target:
         raise ValueError("ANDROID_INVALID_SESSION")
     spec = actions.pop("installed")
+    if spec["action"] == "update_helper":
+        if (actions or target["package"] != "dev.luchtar.window" or not target.get("usb_id")
+                or target.get("emulator") or spec["previous"] == spec["candidate"]):
+            raise ValueError("ANDROID_INVALID_SESSION")
+        return InstalledGrant("local", None, False, {}, update=(spec["previous"], spec["candidate"]))
+    if spec["action"] == "live":
+        if actions or not all(k in spec for k in ("version_code", "taps", "limit", "source")):
+            raise ValueError("ANDROID_INVALID_SESSION")
+        return InstalledGrant(spec["source"], spec["version_code"], False, {},
+                              live=LiveGrant(spec["taps"], spec["limit"]))
     interactive = spec["action"] == "interact"
     if actions and (not interactive or any(item.get("action") != "text" for item in actions.values())):
         raise ValueError("ANDROID_INVALID_ACTION")
@@ -120,10 +137,14 @@ def unlocked(package=None):
 
 
 def guarded_input(package, command, until, *, verify=b""):
+    return unlocked(package) + b" && " + verify + timed_input(command, until)
+
+
+def timed_input(command, until):
     # Read uptime after dumpsys. Prefix hundredths with 1 to avoid octal 08/09.
     seconds, fraction = divmod(until, 100)
     check = ("IFS=' .' read -r s f idle </proc/uptime && "
              'case "$s:$f" in *[!0-9:]*|:*) false ;; *:[0-9][0-9]) true ;; *) false ;; esac && '
              f'{{ test "$s" -lt {seconds} || '
              f'{{ test "$s" -eq {seconds} && test "1$f" -lt {100 + fraction}; }}; }}')
-    return unlocked(package) + b" && " + verify + check.encode("ascii") + b" && input " + command.encode("ascii") + b" && echo SENT"
+    return check.encode("ascii") + b" && input " + command.encode("ascii") + b" && echo SENT"
