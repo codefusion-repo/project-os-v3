@@ -1,7 +1,8 @@
-"""Short, named Android feedback loops. No ADB or arbitrary input in the Job."""
+"""One-use Android gestures. The dispatcher retains ADB and enforces the session grant."""
 from contextlib import suppress
 import json
 import re
+import secrets
 import shlex
 import struct
 import time
@@ -83,14 +84,22 @@ class Device:
             self.window.identity = self.window.identity._replace(activity=activity)
         raise ValueError("ANDROID_WINDOW_CHANGED")
 
-    def tap(self, frame, point, deadline):
-        self.check()
-        self.stream.write(struct.pack(">cHH", b"T", *point))
-        self.stream.flush()
-        reply = _read(self.stream, 128)
-        if not re.fullmatch(rb"OK(?: [0-9]{1,10}){5}\n", reply):
+    def _authorize(self, point):
+        if len(point) == 2:
+            self.stream.write(struct.pack(">cHH", b"T", *point))
+            self.stream.flush()
+            reply = _read(self.stream, 128).strip()
+        else:
+            # The existing helper checks every pixel of the drag against the touchable region.
+            path = self.window.provider("touch") + b"/%d/%d/%d/%d" % point[:4]
+            reply = self.window.shell(path)
+        if not re.fullmatch(rb"OK(?: [0-9]{1,10}){5}", reply):
             raise ValueError("ANDROID_INVALID_SAMPLE")
-        if reply != b"OK %d %d %d %d %d\n" % frame[:5]:
+        return reply
+
+    def perform(self, frame, point, deadline):
+        self.check()
+        if self._authorize(point) != b"OK %d %d %d %d %d" % frame[:5]:
             raise StaleFrame("ANDROID_WINDOW_CHANGED")
         window = self.window
 
@@ -103,16 +112,29 @@ class Device:
             raise StaleFrame("VISUAL_STALE_FRAME")
         component = shlex.quote(f" u0 {window.package}/{window.identity.activity}" + "}")
         focus = f" | grep -F {component} >/dev/null && ".encode("ascii")
-        cmd = self.focus_query + focus + timed_input("tap %d %d" % point, until)
+        command = "tap %d %d" % point if len(point) == 2 else "swipe %d %d %d %d %d" % point
+        cmd = self.focus_query + focus + timed_input(command, until)
         result = android._shell(window.transport, cmd, window.emulator, allowed=allowed, timeout=3)
         if result != b"SENT" or not window.allowed():
             raise ValueError("ANDROID_INPUT_UNCONFIRMED")
 
 
+def _coordinates(frame, payload):
+    if not re.fullmatch(rb"[0-9]{1,4} [0-9]{1,4}(?: [0-9]{1,4} [0-9]{1,4} [0-9]{1,4})?", payload):
+        raise ValueError("ANDROID_INPUT_DENIED")
+    values = tuple(map(int, payload.split()))
+    if any(v > 1000 for v in values) or len(values) == 5 and values[-1] < 50:
+        raise ValueError("ANDROID_INPUT_DENIED")
+    start = frame.point(dict(x=values[0], y=values[1]))
+    if len(values) == 2:
+        return start
+    return start + frame.point(dict(x=values[2], y=values[3])) + (values[4],)
+
+
 class LiveSession:
     def __init__(self, device, grant):
         self.device = device
-        self.taps = grant.taps
+        self.grant = grant
         self.remaining = grant.limit
         self.number = 0
         self.last = None
@@ -120,13 +142,17 @@ class LiveSession:
 
     def _consume(self, packet):
         frame, self.last = self.last, None
-        match = re.fullmatch(rb"!([1-9][0-9]{0,8}) ([a-zA-Z0-9_.-]{1,48})", packet)
+        match = re.fullmatch(rb"!([1-9][0-9]{0,28}) ([a-zA-Z0-9_. -]{1,48})", packet)
         if not match:
             raise ValueError("ANDROID_INPUT_DENIED")
         if not frame or int(match[1]) != self.number or time.monotonic_ns() >= self.deadline:
             raise StaleFrame("VISUAL_STALE_FRAME")
-        point = self.taps.get(match[2].decode("ascii"))
-        if not self.remaining or not point:
+        if not self.remaining:
+            raise ValueError("ANDROID_INPUT_DENIED")
+        if self.grant.dynamic:
+            return frame, _coordinates(frame, match[2])
+        point = self.grant.taps.get(match[2].decode("ascii"))
+        if not point:
             raise ValueError("ANDROID_INPUT_DENIED")
         return frame, frame.point(dict(x=point[0], y=point[1]))
 
@@ -137,7 +163,7 @@ class LiveSession:
         self.last = None
         try:
             if gesture:
-                self.device.tap(frame, point, self.deadline)
+                self.device.perform(frame, point, self.deadline)
                 self.remaining -= 1
             started = time.monotonic_ns()
             sample = self.device.capture()
@@ -149,11 +175,15 @@ class LiveSession:
             raise
         self.deadline = started + 1_500_000_000
         self.last = sample.frame
-        self.number += 1
+        self.number = secrets.randbits(96) + 1 if self.grant.dynamic else self.number + 1
         return b"%d %d %d\n" % (self.number, sample.width, sample.height) + sample.pixels
 
 
 def _run(channel, window):
+    # Wait for the local agent to be ready before starting the helper's idle timer.
+    packet = channel.recv(129)
+    if not packet:
+        return
     window.verify()
     address = window.shell(window.provider("live"))
     if not re.fullmatch(rb"luchtar-[a-f0-9]{32}", address):
@@ -161,14 +191,18 @@ def _run(channel, window):
     with android._transport(window.transport, window.emulator, window.allowed, timeout=4) as stream:
         android._request(stream, b"localabstract:" + address)
         session = LiveSession(Device(window, stream), window.grant.live)
-        while packet := channel.recv(129):
+        while packet:
             if packet == b"#":
-                channel.sendall(json.dumps(window.identity.public()).encode("ascii"))
-                continue
-            try:
-                channel.sendall(session.exchange(packet))
-            except StaleFrame:
-                channel.sendall(b"VISUAL_STALE_FRAME")
+                info = window.identity.public()
+                if window.grant.live.dynamic:
+                    info["gesture_limit"] = window.grant.live.limit
+                channel.sendall(json.dumps(info).encode("ascii"))
+            else:
+                try:
+                    channel.sendall(session.exchange(packet))
+                except StaleFrame:
+                    channel.sendall(b"VISUAL_STALE_FRAME")
+            packet = channel.recv(129)
 
 
 def serve(channel, window):

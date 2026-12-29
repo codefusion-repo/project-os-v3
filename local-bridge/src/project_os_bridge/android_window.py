@@ -10,7 +10,7 @@ import time
 from typing import NamedTuple
 
 from . import android
-from .android_apk import identify
+from .android_apk import focused_activity, identify, installation
 from .android_input import guarded_input, integrity_check, unlocked
 from .private_paths import private_directory, private_file
 from .visual import MAX_IMAGE, PNG, VisualChannel
@@ -77,6 +77,18 @@ class Window:
     def shell(self, command):
         return android._shell(self.transport, command, self.emulator, allowed=self.allowed, timeout=6)
 
+    def _launch(self, app):
+        # Only the launcher intent for this verified installation, never a caller-supplied component.
+        paths = shlex.quote("\n".join("package:" + path for path in app.paths))
+        command = (f'test "$(cmd package path --user 0 {self.package} | sort)" = {paths} && '
+                   'am start -W --user 0 -a android.intent.action.MAIN '
+                   f'-c android.intent.category.LAUNCHER -p {self.package}').encode("ascii")
+        result = self.shell(unlocked() + b" && " + command)
+        if b"Status: ok" not in result.splitlines():
+            raise ValueError("ANDROID_LAUNCH_FAILED")
+        focus = self.shell(b"dumpsys window | grep -F mCurrentFocus=")
+        return app._replace(activity=focused_activity(self.package, focus))
+
     def verify(self, *, hashes=False):
         if not self.allowed():
             raise ValueError("ANDROID_REVOKED")
@@ -97,7 +109,9 @@ class Window:
                           b"pm path --user 0 " + pkg + b" && echo END; }")
         if not data:
             raise ValueError("ANDROID_APP_NOT_INSTALLED")
-        current = identify(self.package, data, focus, self.grant)
+        launch = self.identity is None and self.grant.live and self.grant.live.dynamic
+        current = (installation(self.package, data, "", self.grant) if launch
+                   else identify(self.package, data, focus, self.grant))
         if self.identity is not None and current != self.identity:
             raise ValueError("ANDROID_INSTALLATION_CHANGED")
         if hashes or self.identity is None:
@@ -113,6 +127,8 @@ class Window:
         if self.provider_digest is not None and self.provider_digest != provider_digest:
             raise ValueError("ANDROID_PROVIDER_CHANGED")
         self.provider_digest = provider_digest
+        if launch:
+            current = self._launch(current)
         self.identity = current
         if not self.allowed():
             raise ValueError("ANDROID_REVOKED")

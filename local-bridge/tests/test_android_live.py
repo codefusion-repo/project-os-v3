@@ -41,6 +41,50 @@ class LiveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             installed_grant(dict(actions={"installed": {"action": "live"}}))
 
+    def test_explore_is_an_explicit_grant_without_position_lists(self):
+        spec = dict(action="explore", limit=3)
+        target = dict(package=APP.package, usb_id="auto", actions={"installed": spec})
+        validated = AndroidQA.model_validate(target).model_dump(exclude_none=True)
+        self.assertTrue(installed_grant(validated).live.dynamic)
+        for invalid in (dict(limit=0), dict(limit=True), dict(limit=101), dict(taps={"x": [1, 1]})):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                AndroidQA.model_validate(target | {"actions": {"installed": spec | invalid}})
+        for invalid in (dict(apk_id="a"*32), dict(receipt_id="a"*32), dict(package="dev.luchtar.window")):
+            with self.assertRaises(ValueError):
+                installed_grant(validated | invalid)
+        self.session.exchange(b"@")
+        with self.assertRaisesRegex(ValueError, "DENIED"):
+            self.session.exchange(b"!1 123 456")
+        self.device.perform.assert_not_called()
+
+    def test_dynamic_coordinates_use_the_current_frame_once_and_preserve_the_limit(self):
+        target = dict(package=APP.package, actions={"installed": dict(action="explore", limit=2)})
+        session = LiveSession(self.device, installed_grant(target).live)
+        def gesture(frame, coords):
+            return session.exchange(b"!" + frame.split(b" ")[0] + b" " + coords)
+
+        old = session.exchange(b"@")
+        session.exchange(b"@")
+        with self.assertRaises(StaleFrame):
+            gesture(old, b"250 500")
+        self.device.perform.assert_not_called()
+        first = gesture(session.exchange(b"@"), b"250 500")
+        self.assertEqual(self.device.perform.call_args.args[1], (25, 100))
+        second = gesture(first, b"1000 0 0 1000 240")
+        self.assertEqual(self.device.perform.call_args.args[1], (99, 0, 0, 199, 240))
+        with self.assertRaisesRegex(ValueError, "DENIED"):
+            gesture(second, b"20 30")
+        self.assertEqual(self.device.perform.call_count, 2)
+
+    def test_dynamic_rejects_invalid_coordinates_and_durations(self):
+        spec = dict(package=APP.package, actions={"installed": dict(action="explore", limit=1)})
+        session = LiveSession(self.device, installed_grant(spec).live)
+        for value in (b"-1 5", b"0 1001", b"0 0 500 500 0", b"0 0 0 1001 60", b"one", b"1 2 3"):
+            frame = session.exchange(b"@")
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "DENIED"):
+                session.exchange(b"!" + frame.split(b" ")[0] + b" " + value)
+        self.device.perform.assert_not_called()
+
     def test_decode_requires_a_bounded_complete_frame(self):
         for payload in (b"", IMAGE[:-1], IMAGE + b"1", IMAGE.replace(b"100", b"0"),
                         IMAGE.replace(b"2 4", b"999 999"), b"ANDROID_SECURE"):
@@ -55,10 +99,10 @@ class LiveTests(unittest.TestCase):
         self.assertTrue(first.startswith(b"1 2 4\n"))
         self.assertTrue(second.startswith(b"2 2 4\n"))
         self.assertEqual(self.device.capture.call_count, 2)
-        self.assertEqual(self.device.tap.call_args.args[1], (30, 159))
+        self.assertEqual(self.device.perform.call_args.args[1], (30, 159))
         with self.assertRaisesRegex(ValueError, "STALE"):
             self.session.exchange(b"!1 jump")
-        self.device.tap.assert_called_once()
+        self.device.perform.assert_called_once()
 
     def test_no_guessing_and_no_unbounded_play(self):
         with self.assertRaises(ValueError):
@@ -66,13 +110,13 @@ class LiveTests(unittest.TestCase):
         self.session.exchange(b"@")
         with self.assertRaises(ValueError):
             self.session.exchange(b"!1 buy")
-        self.device.tap.assert_not_called()
+        self.device.perform.assert_not_called()
         for i in range(2):
             self.session.exchange(b"@")
             self.session.exchange(f"!{self.session.number} jump".encode())
         with self.assertRaisesRegex(ValueError, "DENIED"):
             self.session.exchange(f"!{self.session.number} jump".encode())
-        self.assertEqual(self.device.tap.call_count, 2)
+        self.assertEqual(self.device.perform.call_count, 2)
 
     def test_uncertain_actions_never_replay(self):
         self.session.exchange(b"@")
@@ -81,18 +125,18 @@ class LiveTests(unittest.TestCase):
             self.session.exchange(b"!1 jump")
         with self.assertRaises(ValueError):
             self.session.exchange(b"!1 jump")
-        self.device.tap.assert_called_once()
+        self.device.perform.assert_called_once()
 
     def test_expired_frame_only_discards_that_decision(self):
         self.session.exchange(b"@")
         self.session.deadline = 0
         with self.assertRaisesRegex(StaleFrame, "VISUAL_STALE_FRAME"):
             self.session.exchange(b"!1 jump")
-        self.device.tap.assert_not_called()
+        self.device.perform.assert_not_called()
         self.assertEqual(self.session.remaining, 2)
         self.assertTrue(self.session.exchange(b"@").startswith(b"2 "))
         self.session.exchange(b"!2 jump")
-        self.device.tap.assert_called_once()
+        self.device.perform.assert_called_once()
 
 
 class ProviderTests(unittest.TestCase):
@@ -143,6 +187,25 @@ class ProviderTests(unittest.TestCase):
                 channel.read.side_effect = stream(IMAGE).read
                 Device(window, channel).capture()
 
+    def test_swipe_requires_full_path_authorization_before_dispatch(self):
+        from unittest.mock import patch
+
+        window = Mock(package=APP.package, identity=APP)
+        window.provider.return_value = b"provider/touch"
+        window.shell.return_value = b"OK 7 0 0 100 200"
+        device = Device(window, Mock())
+        frame = read_frame(stream(IMAGE)).frame
+        with patch("project_os_bridge.android.device_deadline", return_value=1200), \
+                patch("project_os_bridge.android._shell", return_value=b"SENT") as shell:
+            device.perform(frame, (2, 3, 45, 67, 200), time.monotonic_ns() + 10**9)
+            window.shell.assert_called_once_with(b"provider/touch/2/3/45/67")
+            self.assertIn(b"input swipe 2 3 45 67 200", shell.call_args.args[1])
+            window.shell.return_value = b"ANDROID_OVERLAY"
+            with self.assertRaises(ValueError):
+                device.perform(frame, (2, 3, 45, 67, 200), time.monotonic_ns() + 10**9)
+            shell.assert_called_once()
+
+
     def test_touch_checks_same_window_and_deadline_on_device(self):
         from unittest.mock import patch
 
@@ -157,10 +220,10 @@ class ProviderTests(unittest.TestCase):
                 patch("project_os_bridge.android._shell", return_value=b"SENT") as shell:
             channel.read.side_effect = stream(b"OK 9 0 0 100 200\n").read
             with self.assertRaisesRegex(StaleFrame, "CHANGED"):
-                device.tap(frame, (12, 30), deadline)
+                device.perform(frame, (12, 30), deadline)
             shell.assert_not_called()
             channel.read.side_effect = stream(b"OK 7 0 0 100 200\n").read
-            device.tap(frame, (12, 30), deadline)
+            device.perform(frame, (12, 30), deadline)
             command = shell.call_args.args[1]
             self.assertIn(b" u0 org.example.game/.Main}", command)
             self.assertIn(b"cmd package path --user 0 org.example.game", command)

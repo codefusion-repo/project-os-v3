@@ -132,6 +132,8 @@ class WindowChannelTests(unittest.TestCase):
         self.assertTrue(allowed())
         self.assertEqual(transport, 7)
         self.commands.append(command)
+        if b"am start" in command:
+            return b"Status: ok"
         if command.startswith(b"pm list packages -3 "):
             return INFO
         if command.startswith(b"sha256sum "):
@@ -142,6 +144,23 @@ class WindowChannelTests(unittest.TestCase):
         if b" && input " in command:
             return b"SENT"
         return FOCUS
+
+    def test_launch_uses_only_the_verified_package_and_checks_focus_afterward(self):
+        self.source.grant = grant(dict(action="explore", limit=1))
+        self.source.verify()
+        self.source.verify()
+        launches = [c for c in self.commands if b"am start" in c]
+        self.assertEqual(len(launches), 1)
+        self.assertTrue(launches[0].endswith(b"android.intent.category.LAUNCHER -p org.example.game"))
+        self.assertIn(b"cmd package path --user 0 org.example.game", launches[0])
+        self.assertIn(b"mWakefulness=Awake", launches[0])
+
+    def test_launch_fails_before_start_if_identity_is_missing(self):
+        self.source.grant = grant(dict(action="explore", limit=1))
+        self.provider.side_effect = ValueError("ANDROID_PROVIDER_UNVERIFIED")
+        with self.assertRaisesRegex(ValueError, "PROVIDER_UNVERIFIED"):
+            self.source.verify()
+        self.assertFalse(any(b"am start" in c for c in self.commands))
 
     def test_different_helper_invalidates_the_current_session(self):
         self.source.verify()

@@ -70,7 +70,30 @@ Para obtener los estados y permisos antiguos o usar una variante QA descartable,
 
 ### Decidir en el Job con Android instalado
 
-Cuando una pantalla cambia antes del próximo turno del chat, ejecuta la decisión junto al teléfono. El [auxiliar 1.1](../tools/android-window/README.md) entrega imágenes pequeñas a demanda por USB. El Job selecciona únicamente nombres ya autorizados. Una sesión local no acepta `visual_ttl_ms`, texto, reloj ni un APK de instalación. Deja `visual_exchange` para inspección manual.
+El [auxiliar 1.1](../tools/android-window/README.md) entrega imágenes pequeñas por USB o desde el emulador. El Job decide localmente, sin un turno de chat por gesto. Para las sesiones locales omite `visual_ttl_ms`, texto, reloj y APK. Usa `visual_exchange` si necesitas inspección manual.
+
+#### Explorar por objetivo
+
+Elige el paquete de la app, su destino y el objetivo. Con autorización para abrir la app y decidir gestos en ella, envía un único `submit_terminal_job` con el checkout como `cwd`. Este ejemplo usa un servidor local de llama.cpp con visión ya preparado en un socket Unix privado. Sustituye el socket por el del equipo. Para un emulador único sustituye `usb_id` por `emulator`, ambos con valor `auto`.
+
+```json
+{
+  "command": ["python3", "-B", "tools/qa_explore.py", "--socket", "/ruta/privada/model.sock", "Explora los menús y comprueba cómo se vuelve al inicio"],
+  "android_qa": {
+    "usb_id": "auto",
+    "package": "org.example.app",
+    "actions": {"installed": {"action": "explore", "limit": 6}}
+  }
+}
+```
+
+El Bridge abre la actividad de inicio de la app instalada para el usuario principal. El permiso `explore` permite al Job elegir posiciones durante la sesión. No requiere un perfil de la app. Mantén el dispositivo desbloqueado y el modelo listo antes de iniciar el Job. Prueba solo tareas reversibles en un entorno de QA. Revisa el resultado de la tarea por separado de la cantidad de entradas enviadas.
+
+Para un agente propio usa `qa_android.describe()` y `frame = qa_android.live_frame()`. Llama a `frame.gesture(x, y)` o `frame.gesture(x, y, end=(x2, y2), duration_ms=300)`. Las coordenadas van de 0 a 1000. El arrastre admite de 50 a 1000 ms. La llamada consume la referencia una vez y devuelve la siguiente observación para decidir. Si una vista está cargando, observa otra vez. El límite del Job es de 1 a 100 gestos.
+
+#### Usar solo posiciones autorizadas
+
+Usa `live` para un conjunto fijo de controles. Este permiso requiere que la app esté en primer plano.
 
 Para un juego de laboratorio que permite hasta seis pulsaciones sobre dos controles, adapta este bloque de `submit_terminal_job` al paquete, la versión y las posiciones observadas. Usa coordenadas de 0 a 1000 dentro de la ventana.
 
@@ -91,7 +114,7 @@ Para un juego de laboratorio que permite hasta seis pulsaciones sobre dos contro
 
 Importa `qa_android` desde `tools` y comprueba primero `qa_android.describe()`. Usa `frame = qa_android.live_frame()`. Cada `frame.pixels` contiene `width × height` valores RGB565 de dos bytes en orden de red, por filas. La dimensión mayor está acotada a 400 píxeles. Decide con la imagen y llama a `after = frame.tap("left")` solo cuando el control sea inequívoco. Si no hay objetivo, observa otra vez o termina. Mantén las imágenes en memoria.
 
-El plazo de 1,5 s incluye la adquisición de la muestra. Cada sesión admite entre 1 y 16 controles, de 1 a 100 toques y hasta tres minutos. Una imagen nueva invalida la anterior. El reloj del juego sigue avanzando.
+El plazo de 1,5 s incluye la adquisición de la muestra. Cada sesión local dura hasta tres minutos. En `live` se admiten entre 1 y 16 controles y de 1 a 100 toques. Una imagen nueva invalida la anterior. El reloj del juego sigue avanzando.
 
 Si cambia la vista, vuelve a decidir con la imagen actual. Si cambia la actividad de la misma app, el Bridge descarta la imagen en tránsito y comprueba una vez que la nueva actividad mantiene el foco. Un gesto rechazado antes del envío por una referencia vencida o una ventana distinta devuelve `VISUAL_STALE_FRAME`. El canal permanece abierto y el gesto descartado conserva el presupuesto. Pide otra imagen sin repetir la decisión anterior.
 

@@ -1,4 +1,4 @@
-"""Use only the status, app frames and named inputs granted to this Android QA Job."""
+"""Use only the status, app frames and gestures granted to this Android QA Job."""
 import argparse
 from contextlib import suppress
 import json
@@ -77,7 +77,7 @@ class LiveFrame:
         header, _, pixels = packet.partition(b"\n")
         if re.fullmatch(rb"(ANDROID|VISUAL)_[A-Z0-9_]{1,48}", header):
             raise RuntimeError(header.decode("ascii"))
-        if not re.fullmatch(rb"[1-9]\d{0,8} [1-9]\d{0,2} [1-9]\d{0,2}", header):
+        if not re.fullmatch(rb"[1-9]\d{0,28} [1-9]\d{0,2} [1-9]\d{0,2}", header):
             raise RuntimeError("ANDROID_LIVE_CLOSED")
         self.number, self.width, self.height = map(int, header.split())
         if len(pixels) != self.width * self.height * 2:
@@ -85,11 +85,27 @@ class LiveFrame:
         self.pixels = pixels
 
     def tap(self, name):
-        if not self.number or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,48}", name):
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,48}", name):
+            raise ValueError("ANDROID_INVALID_ACTION")
+        return self._send(name)
+
+    def gesture(self, x, y, *, end=None, duration_ms=300):
+        """Tap or drag inside this frame. Coordinates are normalized to 0..1000."""
+        coords = (x, y) if end is None else (x, y, *end)
+        if len(coords) != (2 if end is None else 4) or any(type(v) is not int or not 0 <= v <= 1000 for v in coords):
+            raise ValueError("ANDROID_COORDINATES")
+        if end is not None:
+            if type(duration_ms) is not int or not 50 <= duration_ms <= 1000:
+                raise ValueError("ANDROID_DURATION")
+            coords += (duration_ms,)
+        return self._send(" ".join(map(str, coords)))
+
+    def _send(self, action):
+        if not self.number:
             raise ValueError("ANDROID_INVALID_ACTION")
         number, self.number = self.number, None
         try:
-            return LiveFrame(_request(f"!{number} {name}".encode("ascii"), 131200))
+            return LiveFrame(_request(f"!{number} {action}".encode("ascii"), 131200))
         except RuntimeError as exc:
             if str(exc) in ("VISUAL_STALE_FRAME", "ANDROID_INPUT_DENIED"):
                 raise
