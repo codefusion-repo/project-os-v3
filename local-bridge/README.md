@@ -89,9 +89,22 @@ Para un juego de laboratorio que permite hasta seis pulsaciones sobre dos contro
 }
 ```
 
-Importa `qa_android` desde `tools` y comprueba primero `qa_android.describe()`. Usa `frame = qa_android.live_frame()`. Cada `frame.pixels` contiene `width × height` valores RGB565 de dos bytes en orden de red, por filas. La dimensión mayor está acotada a 400 píxeles. Decide con la imagen y llama a `after = frame.tap("left")` solo cuando el control sea inequívoco. Comprueba el efecto en `after` antes de decidir de nuevo. Si no hay objetivo, observa otra vez o termina. Mantén las imágenes en memoria.
+Importa `qa_android` desde `tools` y comprueba primero `qa_android.describe()`. Usa `frame = qa_android.live_frame()`. Cada `frame.pixels` contiene `width × height` valores RGB565 de dos bytes en orden de red, por filas. La dimensión mayor está acotada a 400 píxeles. Decide con la imagen y llama a `after = frame.tap("left")` solo cuando el control sea inequívoco. Si no hay objetivo, observa otra vez o termina. Mantén las imágenes en memoria.
 
-El plazo de 1,5 s incluye la adquisición de la muestra. Una nueva observación invalida la anterior. Cada sesión admite entre 1 y 16 controles, un presupuesto de 1 a 100 toques y como máximo tres minutos. Una desconexión o un fallo cierra el canal. Ante un resultado incierto, detente y reconcilia desde una nueva observación sin reenviar la acción. Evita pantallas de compra, identidad, datos privados y permisos. Este canal mantiene el reloj del juego. Mide el tiempo entre aciertos y verifica los resultados por modo.
+El plazo de 1,5 s incluye la adquisición de la muestra. Cada sesión admite entre 1 y 16 controles, de 1 a 100 toques y hasta tres minutos. Una imagen nueva invalida la anterior. El reloj del juego sigue avanzando.
+
+Si cambia la vista, vuelve a decidir con la imagen actual. Si cambia la actividad de la misma app, el Bridge descarta la imagen en tránsito y comprueba una vez que la nueva actividad mantiene el foco. Un gesto rechazado antes del envío por una referencia vencida o una ventana distinta devuelve `VISUAL_STALE_FRAME`. El canal permanece abierto y el gesto descartado conserva el presupuesto. Pide otra imagen sin repetir la decisión anterior.
+
+```python
+try:
+    after = frame.tap(control)
+except RuntimeError as error:
+    if str(error) != "VISUAL_STALE_FRAME":
+        raise
+    after = qa_android.live_frame()  # Observa de nuevo antes de decidir.
+```
+
+Tras un toque, la primera imagen puede seguir mostrando la vista anterior. Comprueba el efecto antes de actuar otra vez. Ante un resultado incierto, detente y reconcilia sin repetir el envío. La pérdida de transporte, un cambio de app o una superficie protegida cierran el canal. Evita compras, autenticación, datos privados y permisos.
 
 ### Recuperar la detección del teléfono
 

@@ -57,8 +57,8 @@ class Installation(NamedTuple):
                     version_code=self.version_code, source=self.source, apks=len(self.paths))
 
 
-def identify(package, metadata, focus, grant):
-    """Parse only the requested third-party package. Do not disclose installation paths."""
+def focused_activity(package, focus):
+    """Validate the foreground app, user and activity before exposing a sample."""
     match = re.fullmatch(rb"mCurrentFocus=Window\{[0-9a-f]+ u0 " + re.escape(package.encode("ascii"))
                          + rb"/([a-zA-Z0-9_.$]+)\}", focus.strip())
     if not match:
@@ -66,6 +66,12 @@ def identify(package, metadata, focus, grant):
     activity = match[1].decode("ascii")
     if re.search("auth|billing|payment|credential|password|checkout|login|signin|consent|biometric", activity, re.I):
         raise ValueError("ANDROID_SENSITIVE")
+    return activity
+
+
+def identify(package, metadata, focus, grant):
+    """Parse only the requested third-party package. Do not disclose installation paths."""
+    activity = focused_activity(package, focus)
     lines = metadata.decode("ascii", errors="replace").splitlines()
     if not lines or lines[-1] != "END" or not re.fullmatch("[0-9]{1,3}", lines[0]):
         raise ValueError("ANDROID_METADATA")
