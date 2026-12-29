@@ -1914,69 +1914,181 @@ class ContextualBridgeMenu(unittest.TestCase):
                 diagnostics.assert_called_once()
                 action.assert_called_once_with("service", "stop")
 
-    def test_single_tunnel_has_direct_actions(self):
-        url = "https://api.openai.com/v1/mcp/tunnel_one"
-        rows = {url: {"state": "running", "name": "Trabajo", "enabled": True, "browser": True}}
-        admin, ui = self.admin(["stop-tunnel", "back"])
-        with (patch.object(admin, "status", return_value=self.state(active_jobs=1)),
-              patch.object(admin, "query", return_value=rows), patch.object(admin, "action") as action):
-            admin.bridge()
-        menu = ui.menu.call_args
-        self.assertIn("Trabajo · En ejecución · Browser autorizado", menu.kwargs["descriptions"])
-        self.assertNotIn(url, dict(menu.args[1]))
-        self.assertNotIn("start-tunnel", dict(menu.args[1]))
-        self.assertEqual(dict(menu.args[1])["stop-tunnel"], "Desconectar")
-        action.assert_called_once_with("control-tunnel", "a" * 40, "stop", url)
+    one = "https://api.openai.com/v1/mcp/tunnel_one"
+    two = one + "_two"
 
-    def test_mixed_tunnels_individual_and_global_actions(self):
-        one = "https://api.openai.com/v1/mcp/tunnel_one"
-        two = one + "_two"
-        rows = {one: {"state": "running", "name": "", "enabled": True, "browser": False},
-                two: {"state": "stopped", "name": "Trabajo", "enabled": False, "browser": True}}
-        for choices, operation, targets in (([one, "grant-tunnel"], "grant", [one]),
-                                            ([two, "revoke-tunnel"], "revoke", [two]),
-                                            ([one, "stop-tunnel"], "stop", [one]),
-                                            ([two, "start-tunnel"], "start", [two]),
-                                            (["start-tunnel"], "start", []), (["stop-tunnel"], "stop", [])):
-            admin, ui = self.admin(choices + ["back"])
-            with (patch.object(admin, "status", return_value=self.state(active_jobs=1)),
+    @staticmethod
+    def row(state="running", browser=True, name="Trabajo"):
+        return {"state": state, "name": name, "enabled": state in ("running", "retrying"), "browser": browser}
+
+    def test_single_tunnel_opens_its_own_controls_even_with_active_jobs(self):
+        admin, ui = self.admin([self.one, "stop-tunnel", "back", "back"])
+        with (patch.object(admin, "status", return_value=self.state(active_jobs=1)),
+              patch.object(admin, "query", return_value={self.one: self.row()}),
+              patch.object(admin, "action") as action):
+            admin.bridge()
+        root, detail = ui.menu.call_args_list[:2]
+        self.assertEqual(list(dict(root.args[1])), [self.one, "advanced", "add-tunnel", "versions", "back"])
+        self.assertEqual(dict(root.args[1])[self.one], "Trabajo · En ejecución · Browser autorizado")
+        self.assertEqual(list(dict(detail.args[1]).values()),
+                         ["Verificar", "Detener", "Quitar permiso", "Diagnóstico del túnel", "Opciones avanzadas", "Volver"])
+        action.assert_called_once_with("control-tunnel", "a" * 40, "stop", self.one)
+
+    def test_mixed_tunnels_only_offer_individual_changes(self):
+        rows = {self.one: self.row(browser=False), self.two: self.row("stopped", name="Otro")}
+        for url, op in ((self.one, "grant"), (self.two, "revoke"), (self.one, "stop"), (self.two, "start")):
+            admin, ui = self.admin([url, op + "-tunnel", "back", "back"])
+            with (self.subTest(op=op), patch.object(admin, "status", return_value=self.state(active_jobs=1)),
                   patch.object(admin, "query", return_value=rows), patch.object(admin, "action") as action):
                 admin.bridge()
-            options = dict(ui.menu.call_args_list[0].args[1])
-            self.assertEqual(options[two], "Trabajo · Detenido · Browser autorizado")
-            self.assertNotIn("pause", options)
-            if targets:
-                self.assertIn(choices[1], dict(ui.menu.call_args_list[1].args[1]))
-            self.assertEqual(options["start-tunnel"], "Iniciar todos")
-            self.assertEqual(options["stop-tunnel"], "Desconectar todos")
-            self.assertEqual(options["verify-tunnel"], "Verificar todos")
-            action.assert_called_once_with("control-tunnel", "a" * 40, operation, *targets)
+            root, detail = ui.menu.call_args_list[:2]
+            self.assertEqual(list(dict(root.args[1])), [self.one, self.two, "diagnose-tunnel", "advanced",
+                                                      "add-tunnel", "verify-tunnel", "versions", "back"])
+            self.assertIn(op + "-tunnel", dict(detail.args[1]))
+            action.assert_called_once_with("control-tunnel", "a" * 40, op, url)
+
+    def test_group_controls_require_unanimity_per_axis_and_confirm_the_exact_list(self):
+        for first, state, browser, operations in (
+                (self.row(), "running", True, {"stop", "revoke"}),
+                (self.row("stopped", False), "stopped", False, {"start", "grant"}),
+                (self.row(), "running", False, {"stop"}), (self.row(), "stopped", True, {"revoke"}),
+                (self.row(), "retrying", True, {"revoke"}), (self.row(), "stopping", True, {"revoke"}),
+                (self.row(), "unknown", True, {"revoke"})):
+            rows = {self.one: first, self.two: self.row(state, browser, "Otro")}
+            for op in operations:
+                admin, ui = self.admin([op + "-tunnel", "back"])
+                with (self.subTest(state=state, browser=browser, op=op),
+                      patch.object(admin, "status", return_value=self.state()),
+                      patch.object(admin, "query", return_value=rows), patch.object(admin, "action") as action):
+                    admin.bridge()
+                options = dict(ui.menu.call_args_list[0].args[1])
+                self.assertEqual({op for op in ("start", "stop", "grant", "revoke") if op + "-tunnel" in options},
+                                 operations)
+                self.assertEqual(ui.confirmations[0][1][:-1], [self.one, self.two])
+                action.assert_called_once_with("control-tunnel", "a" * 40, op, "--all", self.one, self.two)
+
+    def test_review_and_cancel_never_modify_clients(self):
+        rows = {self.one: self.row(browser=False), self.two: self.row(browser=False)}
+        admin, ui = self.admin(["grant-tunnel", "stop-tunnel", "back"], consent=False)
+        with (patch.object(admin, "status", return_value=self.state()),
+              patch.object(admin, "query", return_value=rows), patch.object(admin, "action") as action):
+            admin.bridge()
+        action.assert_not_called()
+        self.assertEqual(len(ui.confirmations), 2)
+
+    def test_transitions_jobs_and_fences_never_offer_an_unavailable_group_change(self):
+        admin, _ = self.admin([])
+        rows = [self.row("stopped", False)] * 2
+        for status in (self.state(maintenance_state="RUNNING"), self.state(reconnect_fenced=True, active_jobs=1),
+                       self.state(service={"active": "activating", "pending_job": True}),
+                       self.state(service={"active": "inactive"}, active_jobs=1)):
+            self.assertFalse(admin.tunnel_controls(status, rows))
+        self.assertEqual(admin.tunnel_controls(self.state(active_jobs=1, browser_global=False), rows),
+                         [("start-tunnel", "Iniciar todos")])
+        self.assertIn(("stop-tunnel", "Detener"), admin.tunnel_controls(self.state(), [self.row("retrying")]))
+
+    def test_verify_and_diagnose_one_or_all_are_scoped_and_read_only(self):
+        rows = {self.one: self.row(), self.two: self.row("stopped", False, "Personal")}
+        results = {self.one: self.row("failed"), self.two: rows[self.two]}
+        admin, ui = self.admin(["verify-tunnel", "diagnose-tunnel", self.one, "verify-tunnel",
+                                "diagnose-tunnel", "back", "back"])
+        def query(op, *args):
+            if op == "diagnostics":
+                self.assertEqual(args, ("service",))
+                return {"status": "observed", "data": {"active": "active", "supervisor": {
+                    "status": "observed", "last_startup_stage": "worker", "last_tunnel_exit_code": 77,
+                    "last_bridge_exit": {"phase": "running", "code": 1}}}}
+            return results if op == "verify-tunnel" else rows
+        with (patch.object(admin, "status", return_value=self.state()),
+              patch.object(admin, "query", side_effect=query) as observed, patch.object(admin, "action") as action):
+            admin.bridge()
+        action.assert_not_called()
+        observed.assert_any_call("verify-tunnel", self.one)
+        observed.assert_any_call("verify-tunnel")
+        self.assertEqual(len(ui.shown), 4)
+        for index, (_, lines) in enumerate(ui.shown):
+            self.assertEqual("Servicio compartido" in str(lines), index in (1, 3))
+            self.assertEqual("worker" in str(lines), index in (1, 3))
+            self.assertNotIn("77", str(lines))  # A client exit cannot be attributed to this tunnel.
+            self.assertIn("Trabajo · En ejecución · Falló", str(lines))
+            self.assertEqual("Personal · Detenido" in str(lines), index < 2)
+            self.assertEqual("Revisa la CA" in str(lines), index in (1, 3))
+
+    def test_no_clients_and_lost_observation_are_actionable_without_stale_grants(self):
+        admin, ui = self.admin([])
+        status = self.state(browser_connection="2026-01-01", service={"active": "failed"})
+        view, options = admin.bridge_view(status, {}, None, False)
+        self.assertEqual(list(dict(options)), ["advanced", "add-tunnel", "versions", "back"])
+        self.assertIn("Falló el servicio", " ".join(view))
+        _, detail = admin.bridge_view(status, {}, self.one, False)
+        self.assertEqual(detail, [("back", "Volver")])
+        with patch.object(admin, "query", return_value=None):
+            admin.tunnel_report(self.one, diagnose=True)
+        self.assertIn("sin confirmar", str(ui.shown))
+        self.assertIn("sin verificar", str(ui.shown))
 
     def test_normal_stop_is_separate_from_emergency(self):
-        admin, ui = self.admin(["pause", "back"])
+        admin, ui = self.admin(["advanced", "pause", "back", "back"])
         with (patch.object(admin, "status", return_value=self.state()),
               patch.object(admin, "query", return_value={}), patch.object(admin, "action") as action):
             admin.bridge()
-        self.assertTrue({"pause", "disconnect"} <= dict(ui.menu.call_args.args[1]).keys())
+        root, advanced = ui.menu.call_args_list[:2]
+        self.assertFalse({"pause", "disconnect", "refresh"} & dict(root.args[1]).keys())
+        self.assertTrue({"pause", "disconnect"} <= dict(advanced.args[1]).keys())
         action.assert_called_once_with("pause", "a" * 40)
 
-    def test_tunnel_verification_and_safe_credential_changes(self):
-        url = "https://api.openai.com/v1/mcp/tunnel_one"
-        rows = {url: {"state": "stopped", "name": "", "enabled": False, "browser": False}}
-        admin, ui = self.admin(["verify-tunnel", "renew-tunnel", "remove-tunnel", "back"])
-        with (patch.object(admin, "status", return_value=self.state()),
-              patch.object(admin, "query", return_value=rows) as query, patch.object(admin, "action") as action):
-            admin.bridge()
-            query.assert_any_call("verify-tunnel", url)
+    def test_credential_changes_need_idle_confirmed_stop(self):
+        admin, ui = self.admin([])
+        stopped = self.state(service={"active": "inactive", "pending_job": False})
+        with patch.object(admin, "action", return_value=True) as action:
+            for state in (self.state(active_jobs=1), dict(stopped, active_jobs=1)):
+                admin.tunnel_credentials("add-tunnel", state, None)
             action.assert_not_called()
-            stopped = self.state(service={"active": "inactive", "pending_job": False})
-            admin.tunnel_action("renew-tunnel", dict(stopped, active_jobs=1), url)
-            action.assert_not_called()
-            admin.tunnel_action("add-tunnel", stopped, None)
-            action.assert_called_once_with("add-tunnel")
+            with patch.object(admin, "status", return_value=self.state()):
+                admin.tunnel_credentials("add-tunnel", self.state(), None)
+                action.assert_called_once_with("pause", "a" * 40)
+            with patch.object(admin, "status", return_value=stopped):
+                admin.tunnel_credentials("add-tunnel", self.state(), None)
+                action.assert_called_with("add-tunnel")
             for operation in ("renew-tunnel", "remove-tunnel"):
-                admin.tunnel_action(operation, stopped, url)
-                action.assert_called_with(operation, url)
+                admin.tunnel_credentials(operation, stopped, self.one)
+                action.assert_called_with(operation, self.one)
+
+    @unittest.skipUnless(sys.platform == "linux", "WSL file notifications")
+    def test_list_and_detail_update_on_atomic_notification_and_stop_watching_on_exit(self):
+        async def check_menu(_title, options, *, descriptions, live, watch, **_):
+            event = asyncio.Event()
+            with watch(event):
+                path = admin.instance / "state"
+                (path / "unrelated").touch()
+                await asyncio.sleep(.02)
+                self.assertFalse(event.is_set())
+                for url in rows:
+                    rows[url] = self.row("stopped", False)
+                (path / "unrelated").replace(path / "tunnel-controls.json")
+                await asyncio.wait_for(event.wait(), 2)
+                info, new = await live(lambda: self.one)
+                self.assertIn("stop-tunnel", dict(options))
+                self.assertIn("start-tunnel", dict(new))
+                self.assertIn("Detenido", str(info) if detail else str(new))
+                self.assertNotIn("refresh", dict(new))
+            event.clear()
+            (path / "tunnel-controls.json").unlink()
+            await asyncio.sleep(.02)
+            self.assertFalse(event.is_set())
+            return "back"
+
+        with tempfile.TemporaryDirectory() as folder:
+            admin, ui = self.admin([])
+            admin.instance = Path(folder)
+            (admin.instance / "state").mkdir()
+            ui.menu.side_effect = lambda *args, **kwargs: asyncio.run(check_menu(*args, **kwargs))
+            for detail in (False, True):
+                rows = {self.one: self.row(), self.two: self.row(name="Otro")}
+                with (patch.object(admin, "status", return_value=self.state()),
+                      patch.object(admin, "query", return_value=rows), patch.object(admin, "action") as action):
+                    admin.bridge(self.one if detail else None)
+                action.assert_not_called()
 
     def test_valid_runtime_without_service_guides_resume_without_reinstall(self):
         admin, ui = self.admin([])
@@ -2266,7 +2378,7 @@ class ContextualBridgeMenu(unittest.TestCase):
                 patch.object(admin, "action", return_value=True) as action:
             admin.bridge()
         self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
-                         ["Verificar", "Desconectar", "Consultar versiones", "Actualizar estado", "Volver"])
+                         ["Verificar", "Desconectar", "Consultar versiones", "Volver"])
         action.assert_called_once_with("service", "stop")
 
     def test_reconnect_calls_the_single_serialized_native_action(self):
@@ -2322,7 +2434,16 @@ class ContextualBridgeMenu(unittest.TestCase):
                 action.assert_not_called()
 
     def test_refresh_keeps_authenticated_status_separate_from_mutation_eligibility(self):
-        admin, ui = self.admin(["refresh", "back"])
+        admin, ui = self.admin([])
+        def observe(_title, options, *, descriptions, live, **_):
+            self.assertIn("Conexión Browser comprobada", " ".join(descriptions))
+            self.assertIn("guardas", " ".join(descriptions))
+            self.assertNotIn("reconnect", dict(options))
+            info, updated = asyncio.run(live(lambda: None))
+            self.assertIn("conexión aún no comprobada", " ".join(info))
+            self.assertIn("reconnect", dict(updated))
+            return "back"
+        ui.menu.side_effect = observe
         initial = self.state(browser_connection="2026-12-09T12:00:00+00:00")
         later = self.state(browser_connection=None)
         with (patch.object(tui.os.path, "lexists", return_value=True),
@@ -2331,12 +2452,6 @@ class ContextualBridgeMenu(unittest.TestCase):
               patch.object(admin, "query", return_value=None),
               patch.object(admin, "python", side_effect=[None, Path("/fixture/python")])):
             admin.bridge()
-        old, new = ui.menu.call_args_list
-        self.assertIn("Conexión Browser comprobada", " ".join(old.kwargs["descriptions"]))
-        self.assertIn("guardas", " ".join(old.kwargs["descriptions"]))
-        self.assertNotIn("reconnect", dict(old.args[1]))
-        self.assertIn("conexión aún no comprobada", " ".join(new.kwargs["descriptions"]))
-        self.assertIn("reconnect", dict(new.args[1]))
 
     def test_cancel_disconnect_and_reconnect_have_no_effect(self):
         admin, _ = self.admin(["disconnect", "reconnect", "back"], consent=False)
@@ -2345,21 +2460,22 @@ class ContextualBridgeMenu(unittest.TestCase):
             admin.bridge()
         action.assert_not_called()
 
-    def test_advanced_only_exposes_maintenance(self):
+    def test_advanced_separates_maintenance_and_service(self):
         admin, ui = self.admin(["advanced", "maintenance", "back", "back"])
-        with patch.object(admin, "status", return_value=self.state()), \
+        with patch.object(admin, "status", return_value=self.state()), patch.object(admin, "query", return_value={}), \
                 patch.object(admin, "action", return_value=True) as action:
             admin.bridge()
         action.assert_called_once_with("maintenance-access", "disable")
-        self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args_list[1].args[1]],
-                         ["Deshabilitar mantenimiento remoto del kit", "Volver"])
+        self.assertEqual(list(dict(ui.menu.call_args_list[1].args[1])),
+                         ["diagnose", "maintenance", "pause", "reconnect", "disconnect", "back"])
 
     def test_unprepared_only_configures_or_verifies(self):
         admin, ui = self.admin(["configure", "back"])
         with patch.object(admin, "status", return_value={}), \
                 patch.object(admin, "prepare_bridge") as prepare:
             admin.bridge()
-        self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]], ["Configurar", "Verificar", "Consultar versiones", "Actualizar estado", "Volver"])
+        self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
+                         ["Configurar", "Verificar", "Consultar versiones", "Volver"])
         prepare.assert_called_once()
 
 

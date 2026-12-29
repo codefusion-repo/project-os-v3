@@ -38,8 +38,62 @@ def clean(value):
     return "".join(char for char in str(value) if char.isprintable())
 
 
+@contextmanager
+def bridge_events(instance, refresh):
+    """Watch atomic replacements in WSL. Only the verified admin reads their contents."""
+    import ctypes
+    import struct
+
+    loop = asyncio.get_running_loop()
+    names = {b"tunnel-controls.json", b"tunnel-status.json", b"tunnels.json", b"runtime-key",
+             b"allow-browser", b"allow-remote-maintenance", b"active.json"}
+    header = struct.Struct("iIII")
+
+    last_browser = 0.0
+
+    def changed():
+        nonlocal last_browser
+        data = os.read(fd, 65536)
+        offset = 0
+        while offset < len(data):
+            wd, _, _, size = header.unpack_from(data, offset)
+            offset += header.size
+            name = data[offset:offset + size].rstrip(b"\0")
+            if name == b"browser-observation.json" and loop.time() - last_browser >= 5:
+                last_browser = loop.time()
+                refresh.set()
+            elif wd == -1 or name in names:
+                refresh.set()
+                return
+            offset += size
+
+    fd = -1
+    try:
+        libc = ctypes.CDLL(None)
+        fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        # Close-write, moved-from/to, create and delete. Ignore reads and unrelated Job traffic.
+        mask = 0x008 | 0x040 | 0x080 | 0x100 | 0x200
+        if fd >= 0:
+            watches = [libc.inotify_add_watch(fd, os.fsencode(instance / folder), mask)
+                       for folder in ("state", "service", "service/maintenance")]
+            if max(watches) < 0:
+                raise OSError("Bridge files unavailable")
+            loop.add_reader(fd, changed)
+    except (AttributeError, OSError, NotImplementedError):
+        if fd >= 0:
+            os.close(fd)
+        fd = -1
+    try:
+        yield 15 if fd >= 0 else 3  # Also reconcile systemd transitions without a file event.
+    finally:
+        if fd >= 0:
+            loop.remove_reader(fd)
+            os.close(fd)
+
+
 class Terminal:
-    def menu(self, title, options, *, descriptions=(), multiple=False, selected=(), review_scope=False, dismiss=False, focus=None, actions=(), live=None, shortcuts=()):
+    def menu(self, title, options, *, descriptions=(), multiple=False, selected=(), review_scope=False,
+             dismiss=False, focus=None, actions=(), live=None, shortcuts=(), watch=None):
         options = list(options)
         from textwrap import wrap
         def description_rows(lines):
@@ -108,25 +162,28 @@ class Terminal:
 
         async def poll(app):
             nonlocal descriptions, options, index, first_detail, pinned
-            while True:
-                refresh.clear()
-                lines, updated = await live(focused_key)
-                updated = list(updated)
-                new_pinned = description_rows(lines[:2])
-                new_descriptions = description_rows(lines[2:])
-                if new_pinned != pinned or new_descriptions != descriptions or updated != options:
-                    focused = focused_key()
-                    if index >= 0:
-                        index = next((i for i, (key, _) in enumerate(updated) if key == focused),
-                                     0)
-                    pinned, descriptions, options = new_pinned, new_descriptions, updated
-                    first_detail = -len(descriptions)
-                    index = max(index, first_detail)
-                    app.invalidate()
-                try:
-                    await asyncio.wait_for(refresh.wait(), timeout=2)
-                except asyncio.TimeoutError:
-                    pass
+            with (watch(refresh) if watch else nullcontext(2)) as interval:
+                while True:
+                    refresh.clear()
+                    lines, updated = await live(focused_key)
+                    updated = list(updated)
+                    new_pinned = description_rows(lines[:2])
+                    new_descriptions = description_rows(lines[2:])
+                    if new_pinned != pinned or new_descriptions != descriptions or updated != options:
+                        focused = focused_key()
+                        if index >= 0:
+                            index = next((i for i, (key, _) in enumerate(updated) if key == focused),
+                                         len(updated) - 1 if watch else 0)
+                        pinned, descriptions, options = new_pinned, new_descriptions, updated
+                        first_detail = -len(descriptions)
+                        index = max(index, first_detail)
+                        app.invalidate()
+                    try:
+                        await asyncio.wait_for(refresh.wait(), timeout=interval)
+                        if watch:
+                            await asyncio.sleep(0.15)  # Coalesce one burst of atomic writes.
+                    except asyncio.TimeoutError:
+                        pass
 
         if live is not None:
             @keys.add("f5")
@@ -437,8 +494,9 @@ class Administration:
         if python and args[0] == "control-tunnel":
             rc, result = self.providers.bridge_local(self.root, self.instance, *args, python=python)
             ok = rc == 0 and result.get("state") in ("selected", "reconnected")
-            self.ui.show("Local Bridge", ["Cambio guardado. Consulta el estado del túnel." if ok
-                                         else self.reconnect_message(result.get("reason"))])
+            error = (self.reconnect_message(result["reason"]) if result.get("reason") else
+                     "Cambio sin confirmar. Revisa los túneles y su estado actual.")
+            self.ui.show("Local Bridge", ["Cambio guardado." if ok else error])
             return ok
         if python and args[0] in ("reconnect", "recover-reconnect", "pause"):
             recovery = args[0] == "recover-reconnect"
@@ -1412,86 +1470,130 @@ class Administration:
             getattr(self.ui, "command_result", self.ui.show)(name, ["Operación confirmada." if not rc else
                                           "Operación sin confirmar. Revisa el resultado nativo."])
 
-    def bridge(self):
-        while True:
-            status = self.status()
-            service = status.get("service") or {}
-            unavailable = status.get("unavailable")
-            prepared = status.get("prepared")
-            maintenance = status.get("maintenance_state")
-            busy = maintenance not in (None, "idle", "SUCCEEDED", "BLOCKED")
-            options = []
-            info = self.bridge_summary(status)
-            if unavailable:
+    def bridge_snapshot(self):
+        status = self.status()
+        if ("browser_global" not in status or not status.get("prepared") or status.get("unavailable")
+                or status.get("mutation_reason")):
+            return status, None
+        rows = self.query("tunnels")
+        # A retained runtime can still report the original {primary, extra} inventory.
+        if not isinstance(rows, dict) or not all(
+                isinstance(row, dict) and isinstance(row.get("name"), str) and isinstance(row.get("state"), str)
+                and isinstance(row.get("enabled"), bool) and isinstance(row.get("browser"), bool)
+                for row in rows.values()):
+            return status, None
+        return status, rows
+
+    def service_options(self, status):
+        service = status.get("service") or {}
+        reason = self.reconnect_reason(status)
+        options = []
+        if not reason and "browser_global" in status:
+            if service.get("active") == "active":
+                options.append(("pause", "Detener servicio y conservar permisos"))
+            label = "Iniciar servicio" if service.get("active") == "inactive" else "Reconectar"
+            options.append(("reconnect", label + " — Mantener selección y permisos"))
+        elif reason == "reconnect_fenced":
+            options.append(("recover-reconnect", "Confirmar parada y retirar la barrera de reconexión"))
+        # Withdrawal must remain reachable even without a trusted runtime.
+        if status.get("unavailable") or status.get("browser_marker") or status.get("browser_enabled") or (
+                status.get("prepared") and (service.get("active") != "inactive" or service.get("pending_job"))):
+            options.append(("disconnect", "Detener servicio y retirar acceso" if status.get("prepared") else "Desconectar"))
+        return options
+
+    def bridge_view(self, status, rows, target, advanced):
+        info = self.bridge_summary(status)
+        options = []
+        reason = self.reconnect_reason(status)
+        prepared = status.get("prepared")
+        back = ("back", "Volver")
+        if target is not None:
+            if not rows or target not in rows:
+                return ["Túnel sin confirmar. Vuelve a la lista."], [back]
+            info = [self.tunnel_label(target, rows[target]), info[0]]
+            options = [("verify-tunnel", "Verificar"), *self.tunnel_controls(status, [rows[target]]),
+                       ("diagnose-tunnel", "Diagnóstico del túnel"), ("manage-tunnel", "Opciones avanzadas")]
+        elif advanced:
+            options.append(("diagnose", "Diagnóstico del entorno"))
+            if prepared and not status.get("unavailable") and not status.get("mutation_reason"):
+                label = "Deshabilitar" if status.get("maintenance_enabled") else "Habilitar"
+                options.append(("maintenance", label + " mantenimiento remoto del kit"))
+            options.extend(self.service_options(status))
+        elif rows is not None:
+            running = sum(row["state"] == "running" for row in rows.values())
+            granted = sum(row["browser"] for row in rows.values())
+            info[1] = f"{running} de {len(rows)} en ejecución · {granted} con permiso"
+            if status.get("browser_connection"):
+                info[1] += " · Última conexión Browser del servicio " + status["browser_connection"]
+            options = [(url, self.tunnel_label(url, row)) for url, row in rows.items()]
+            if not rows:
+                info.append("Sin túneles registrados.")
+            if len(rows) > 1:
+                options.extend(self.tunnel_controls(status, list(rows.values())))
+                options.append(("diagnose-tunnel", "Diagnóstico de todos los túneles"))
+            options.extend([("advanced", "Opciones avanzadas"), ("add-tunnel", "Agregar túnel")])
+            if len(rows) > 1:
+                options.append(("verify-tunnel", "Verificar todos"))
+        else:
+            if status.get("unavailable"):
                 info.append("Comprueba el receipt del runtime y el checkout canónico."
                             if status.get("reason") == "runtime_receipt_unverified" else
                             "Comprueba la instancia privada y la unidad systemd de usuario.")
             elif not prepared:
                 options.append(("configure", "Configurar — Preparar instancia, HTTPS y túnel"))
-                info.append("Instancia aún no preparada.")
-            rows = None
-            if prepared and not unavailable and not status.get("mutation_reason") and "browser_global" in status:
-                rows = self.query("tunnels")
-                # A retained runtime can return the original {primary, extra} inventory.
-                if rows is None or not all(isinstance(row, dict) and {"name", "state", "enabled", "browser"} <= row.keys()
-                                           for row in rows.values()):
-                    rows = None
-                    info.append("Registro de túneles sin verificar.")
-                else:
-                    self.tunnel_options(rows, status, info, options)
-                    options.append(("add-tunnel", "Agregar túnel"))
-            options.append(("diagnose", "Diagnóstico del Bridge" if rows is not None else "Verificar"))
-            reconnect_reason = self.reconnect_reason(status)
-            if prepared and not reconnect_reason and "browser_global" in status:
-                if service.get("active") == "active":
-                    options.append(("pause", "Detener servicio y conservar permisos"))
-                label = "Iniciar servicio" if service.get("active") == "inactive" else "Reconectar"
-                options.append(("reconnect", label + " — Mantener selección y permisos"))
-            elif reconnect_reason == "reconnect_fenced":
-                options.append(("recover-reconnect", "Confirmar parada y retirar la barrera de reconexión"))
-            # Withdrawal remains available even if the installed runtime cannot
-            # be trusted or the service/maintenance outcome is uncertain.
-            if unavailable or status.get("browser_marker") or status.get("browser_enabled") or (
-                    prepared and (service.get("active") != "inactive" or service.get("pending_job"))):
-                options.append(("disconnect", "Detener servicio y retirar acceso" if rows is not None else "Desconectar"))
-            if prepared and not unavailable and not status.get("mutation_reason"):
-                options.append(("advanced", "Opciones avanzadas — Administrar mantenimiento remoto"))
-            if prepared and reconnect_reason and not (rows and reconnect_reason == "jobs_or_cleanup_unconfirmed"):
-                info.append(self.reconnect_message(reconnect_reason))
-            if service.get("pending_job"):
-                info.append("Transición de systemd pendiente.")
-            if busy:
-                info.append("Mantenimiento: " + maintenance + " · consulta Job Monitor.")
-            if status.get("unconfirmed_process_trees"):
-                info.append("Limpieza de procesos pendiente · revisa Job Monitor y la unidad de usuario.")
-            options.append(("versions", "Consultar versiones — tunnel-client · Instalar o actualizar"))
-            if not prepared:
                 info.extend(self.providers.PROVIDER_GUIDANCE["Local Bridge"])
-            choice = self.ui.menu("Local Bridge", options + [("refresh", "Actualizar estado"), ("back", "Volver")], descriptions=info)
+            else:
+                info.append("Registro de túneles sin verificar.")
+            options.append(("diagnose", "Verificar"))
+            options.extend(self.service_options(status))
+            if prepared and not status.get("unavailable") and not status.get("mutation_reason"):
+                options.append(("advanced", "Opciones avanzadas"))
+        if prepared and reason and (advanced or not rows or reason != "jobs_or_cleanup_unconfirmed"):
+            info.append(self.reconnect_message(reason))
+        if (status.get("service") or {}).get("active") == "failed" and not advanced:
+            info.append("Falló el servicio común. Revisa el diagnóstico antes de usar Opciones avanzadas → Reconectar.")
+        if reason == "maintenance_pending":
+            info.append("Mantenimiento · " + str(status.get("maintenance_state") or "sin confirmar") + " · consulta Job Monitor.")
+        if status.get("unconfirmed_process_trees"):
+            info.append("Limpieza pendiente. Revisa Job Monitor y la unidad de usuario.")
+        if target is None and not advanced:
+            options.append(("versions", "Consultar versiones"))
+        return info, [*options, back]
+
+    def bridge(self, target=None, *, advanced=False):
+        title = "Túnel" if target else "Opciones avanzadas · Local Bridge" if advanced else "Local Bridge"
+        focus = None
+        while True:
+            status, rows = self.bridge_snapshot()
+
+            async def refresh(_focus):
+                nonlocal status, rows
+                status, rows = await asyncio.to_thread(self.bridge_snapshot)
+                return self.bridge_view(status, rows, target, advanced)
+
+            info, options = self.bridge_view(status, rows, target, advanced)
+            choice = self.ui.menu(title, options, descriptions=info, focus=focus, live=refresh,
+                                  watch=lambda event: bridge_events(self.instance, event))
             if choice in (None, "back"):
                 return
+            focus = choice
             if choice == "versions":
                 self.versions("tunnel-client", self.providers.TUNNEL)
-            elif choice == "configure":
-                if prepared:
-                    self.ui.show("Local Bridge", [
-                        "La instancia HTTPS y el túnel ya están configurados.",
-                        "Reconectar reutiliza esta configuración. No reemplaza la identidad ni los datos locales."])
-                else:
-                    self.prepare_bridge()
+            elif choice == "configure" and not status.get("prepared"):
+                self.prepare_bridge()
             elif choice == "diagnose":
                 self.diagnostics()
-            elif rows is not None and choice in rows:
-                options, info = [], [choice]
-                self.tunnel_options({choice: rows[choice]}, status, info, options)
-                action = self.ui.menu("Túnel", options + [("back", "Volver")], descriptions=info)
-                if action not in (None, "back"):
-                    self.tunnel_action(action, status, choice)
-            elif rows is not None and choice.endswith("-tunnel"):
-                target = next(iter(rows)) if len(rows) == 1 and choice != "add-tunnel" else None
-                self.tunnel_action(choice, status, target)
             elif choice == "advanced":
-                self.bridge_advanced()
+                self.bridge(advanced=True)
+            elif rows is not None and choice in rows:
+                self.bridge(choice)
+            elif rows is not None and choice.endswith("-tunnel"):
+                self.tunnel_action(choice, status, target, rows)
+            elif choice == "maintenance":
+                setting = "disable" if status.get("maintenance_enabled") else "enable"
+                if self.ui.confirm("Cambiar acceso al mantenimiento remoto", [
+                        "Permite solicitar el reemplazo del runtime con revisión y CI verificados."]):
+                    self.action("maintenance-access", setting)
             elif choice == "pause":
                 if self.ui.confirm("Detener servicio", [
                         "Cierra los clientes y conserva su selección y permisos Browser.",
@@ -1562,94 +1664,135 @@ class Administration:
         label = row["name"] or url.rsplit("/", 1)[-1]
         state = {"running": "En ejecución", "retrying": "Reintentando", "stopped": "Detenido",
                  "stopping": "Desconexión pendiente",
-                 "verified": "Cliente activo · HTTPS y recurso verificados",
-                 "failed": "Falló la verificación HTTPS"}.get(row["state"], "Sin confirmar")
+                 "verified": "En ejecución · HTTPS y recurso verificados",
+                 "failed": "En ejecución · Falló la verificación HTTPS"}.get(row["state"], "Sin confirmar")
         return label + " · " + state + (" · Browser autorizado" if row["browser"] else " · Browser sin acceso")
 
-    def tunnel_options(self, rows, status, info, options):
-        if not rows:
-            info.append("Sin túneles registrados.")
-            return
+    def tunnel_controls(self, status, rows):
         many = len(rows) > 1
-        for url, row in rows.items():
-            label = self.tunnel_label(url, row)
-            if many:
-                options.append((url, label))
-            else:
-                info.append(label)
-        suffix = " todos" if many else ""
-        service = status["service"]
-        live = service["active"] == "active"
+        service = (status.get("service") or {}).get("active")
+        live = service == "active"
         reason = self.reconnect_reason(status)
-        if not reason or (live and reason == "jobs_or_cleanup_unconfirmed"):
-            if not many:
-                if row["browser"]:
-                    options.append(("revoke-tunnel", "Retirar acceso Browser"))
-                else:
-                    options.append(("grant-tunnel", "Conceder acceso Browser"))
-            if (live or service["active"] == "inactive") and any(not r["enabled"] for r in rows.values()):
-                options.append(("start-tunnel", "Iniciar" + suffix))
-            if live and any(r["enabled"] for r in rows.values()):
-                options.append(("stop-tunnel", "Desconectar" + suffix))
-        options.append(("verify-tunnel", "Verificar" + suffix))
-        if not many:
-            options.extend([("rename-tunnel", "Asignar nombre local"), ("renew-tunnel", "Renovar API key"),
-                            ("remove-tunnel", "Eliminar túnel")])
+        if reason and not (live and reason == "jobs_or_cleanup_unconfirmed" and not status.get("reconnect_fenced")):
+            return []
+        options = []
+        if service in ("active", "inactive") and all(
+                row["state"] == "stopped" and not row["enabled"] for row in rows):
+            options.append(("start-tunnel", "Iniciar todos" if many else "Iniciar"))
+        elif live and all(row["enabled"] and row["state"] in ({"running"} if many else {"running", "retrying"})
+                          for row in rows):
+            options.append(("stop-tunnel", "Detener todos" if many else "Detener"))
+        if all(row["browser"] for row in rows):
+            options.append(("revoke-tunnel", "Quitar permiso a todos" if many else "Quitar permiso"))
+        elif not any(row["browser"] for row in rows) and (not reason or status.get("browser_global")):
+            options.append(("grant-tunnel", "Conceder permiso a todos" if many else "Conceder permiso"))
+        return options
 
-    def tunnel_action(self, choice, status, target):
-        args = (target,) if target else ()
-        if choice == "verify-tunnel":
-            rows = self.query(choice, *args)
-            lines = [self.tunnel_label(url, row) for url, row in (rows or {}).items()]
-            self.ui.show("Verificar", (lines or ["Estado sin confirmar."]) + [
-                "Comprueba la conexión remota con health desde cada cuenta de ChatGPT."])
-            return
-        if choice in ("grant-tunnel", "revoke-tunnel"):
-            grant = choice == "grant-tunnel"
-            if self.ui.confirm("Conceder acceso Browser" if grant else "Retirar acceso Browser", [
-                    target, "Autoriza terminal, Jobs y evidencias al usuario WorkOS con los permisos del usuario WSL."
-                    if grant else "Bloquea las nuevas solicitudes por este túnel. Los Jobs admitidos continúan."]):
-                self.action("control-tunnel", status["revision"], "grant" if grant else "revoke", target)
-            return
-        if choice in ("start-tunnel", "stop-tunnel"):
-            start = choice == "start-tunnel"
-            if self.ui.confirm("Iniciar" if start else "Desconectar", [
-                    target or "Todos los túneles registrados",
-                    "Inicia los clientes seleccionados con sus permisos Browser actuales." if start else
-                    "Cierra los clientes seleccionados. El Bridge y los Jobs continúan."]):
-                self.action("control-tunnel", status["revision"], "start" if start else "stop", *args)
-            return
-        if choice == "rename-tunnel":
-            self.action(choice, *args)
-            return
-        if status["service"]["active"] != "inactive" or self.reconnect_reason(status):
-            self.ui.show("Túneles", ["Espera a que terminen los Jobs y el mantenimiento.",
-                                     "Usa Detener servicio y conservar permisos antes de editar credenciales."])
-            return
-        if choice == "remove-tunnel":
-            if self.ui.confirm("Eliminar túnel", [target, "Borra su clave y permiso local. La autorización externa se conserva."]):
-                self.action(choice, target)
-        elif self.ui.confirm("Credencial del túnel", [
-                target or "Registra la URL MCP en el mismo entorno WorkOS.",
-                "Usa una clave restringida a Tunnels Read + Use. Se guardará en la instancia privada."]):
-            self.action(choice, *args)
+    def shared_service_report(self):
+        result = self.query("diagnostics", "service") or {}
+        if result.get("status") != "observed":
+            return ["Servicio compartido sin verificar."]
+        service = result["data"]
+        lines = [state_row("Servicio compartido", service.get("active", "Sin confirmar"))]
+        supervisor = service.get("supervisor") or {}
+        if supervisor.get("status") != "observed":
+            lines.append("Sin eventos confirmados del supervisor.")
+        else:
+            stage = supervisor.get("last_startup_stage")
+            exit_info = supervisor.get("last_bridge_exit")
+            if stage:
+                lines.append("Última fase de fallo en este arranque · " + stage)
+            if exit_info:
+                lines.append(f"Última salida del Bridge · {exit_info['phase']} · código {exit_info['code']}")
+        return lines
 
-    def bridge_advanced(self):
-        while True:
-            status = self.status()
-            if not status.get("prepared") or status.get("unavailable"):
-                return
-            enabled = status.get("maintenance_enabled")
-            choice = self.ui.menu("Opciones avanzadas · Local Bridge", [
-                ("maintenance", ("Deshabilitar" if enabled else "Habilitar") + " mantenimiento remoto del kit"
-                 + " — Controlar actualizaciones desde Browser"),
-                ("back", "Volver")], descriptions=[
-                    state_row("Mantenimiento remoto", "Habilitado" if enabled else "Deshabilitado")])
+    def tunnel_report(self, target, *, diagnose):
+        rows = self.query("verify-tunnel", *([target] if target else []))
+        lines = []
+        for url, row in (rows or {}).items():
+            if target and target != url:
+                continue
+            lines.append(self.tunnel_label(url, row))
+            if diagnose:
+                advice = {
+                    "stopped": "Con el servicio disponible, inicia el túnel para comprobar HTTPS.",
+                    "stopping": "Espera a que termine de detenerse el cliente.",
+                    "retrying": "Revisa la salida de red y la clave del cliente.",
+                    "failed": "Revisa la CA local, la vigencia del certificado y la URL MCP.",
+                    "verified": ("Comprueba health desde la cuenta de ChatGPT correspondiente." if row["browser"]
+                                 else "Concede permiso si quieres habilitar Browser."),
+                }
+                lines.append("  " + advice.get(row["state"], "Revisa la unidad en el diagnóstico del entorno."))
+        if not lines:
+            lines.append("Estado sin confirmar. Revisa el servicio en Opciones avanzadas.")
+        elif not diagnose:
+            lines.append("Comprueba la conexión remota con health desde cada cuenta de ChatGPT.")
+        if diagnose:
+            lines.extend(["", *self.shared_service_report()])
+        self.ui.show("Diagnóstico de túneles" if diagnose else "Verificar", lines)
+
+    def tunnel_action(self, choice, status, target, rows):
+        if choice in ("verify-tunnel", "diagnose-tunnel"):
+            self.tunnel_report(target, diagnose=choice == "diagnose-tunnel")
+            return
+        if target and target not in rows:
+            self.ui.show("Túneles", ["Túnel sin confirmar. Vuelve a la lista."])
+            return
+        if choice == "manage-tunnel":
+            choice = self.ui.menu("Administrar túnel", [
+                ("rename-tunnel", "Asignar nombre local"), ("renew-tunnel", "Renovar API key"),
+                ("remove-tunnel", "Eliminar túnel"), ("back", "Volver")],
+                descriptions=[self.tunnel_label(target, rows[target])])
             if choice in (None, "back"):
                 return
-            if self.ui.confirm("Cambiar acceso al mantenimiento remoto", [
-                    "La opción permite solicitar reemplazo del runtime de Luchtar con revisión y CI verificados."]):
-                self.action("maintenance-access", "disable" if enabled else "enable")
+            if choice == "rename-tunnel":
+                self.action(choice, target)
+                return
+        if choice in ("add-tunnel", "renew-tunnel", "remove-tunnel"):
+            self.tunnel_credentials(choice, status, target)
+            return
+
+        urls = [target] if target else list(rows)
+        controls = dict(self.tunnel_controls(status, [rows[url] for url in urls]))
+        if choice not in controls or (not target and len(urls) < 2):
+            self.ui.show("Túneles", ["Cambió el estado. Revisa la lista."])
+            return
+        operation = choice.removesuffix("-tunnel")
+        effect = {
+            "grant": "Autoriza terminal, Jobs y evidencias al usuario WorkOS con los permisos del usuario WSL.",
+            "revoke": "Bloquea solicitudes nuevas. Los clientes y los Jobs admitidos continúan.",
+            "start": "Inicia los clientes seleccionados con sus permisos actuales.",
+            "stop": "Detiene los clientes seleccionados. El servicio, los permisos y los Jobs se conservan.",
+        }
+        if self.ui.confirm(controls[choice], [*urls, effect[operation]]):
+            args = urls if target else ["--all", *urls]
+            self.action("control-tunnel", status["revision"], operation, *args)
+
+    def tunnel_credentials(self, choice, status, target):
+        title = {"add-tunnel": "Agregar túnel", "renew-tunnel": "Renovar API key",
+                 "remove-tunnel": "Eliminar túnel"}[choice]
+        active = status["service"]["active"]
+        reason = self.reconnect_reason(status)
+        if reason or active not in ("active", "inactive"):
+            self.ui.show(title, [self.reconnect_message(reason or "service_transition")])
+            return
+        lines = [target or "Registra la URL MCP en el mismo entorno WorkOS.",
+                 "Borra su clave y permiso local. La autorización externa se conserva." if choice == "remove-tunnel"
+                 else "Usa una clave restringida a Tunnels Read + Use. Se guardará en la instancia privada."]
+        if active == "active":
+            lines.append("Se detendrá el servicio con todos sus túneles si la cola está libre. "
+                         "Los permisos se conservan. Vuelve a iniciarlo al terminar.")
+        if not self.ui.confirm(title, lines):
+            return
+        if active == "active":
+            if not self.action("pause", status["revision"]):
+                return
+            stopped = self.status()
+            if (self.reconnect_reason(stopped) or stopped.get("revision") != status["revision"]
+                    or stopped["service"]["active"] != "inactive"):
+                self.ui.show(title, ["Parada sin confirmar. Revisa el servicio antes de continuar."])
+                return
+        self.action(choice, *([target] if target else []))
 
     @staticmethod
     def connection(status):

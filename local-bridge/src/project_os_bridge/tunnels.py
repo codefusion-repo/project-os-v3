@@ -102,28 +102,53 @@ def reconcile(state, settings):
             save(path, record)
 
 
+def check_group(state, settings, targets, *, browser, enable, cold):
+    """Validate exactly the inventory confirmed locally, under the writer locks."""
+    if len(targets) < 2 or len(targets) != len(settings) or set(targets) != settings.keys():
+        raise ValueError("Tunnel inventory changed")
+    if browser is not None:
+        if any(entry["browser"] == browser for entry in settings.values()):
+            raise ValueError("Tunnel permissions changed")
+    elif not cold:
+        clients = observed(state)
+        expected = "stopped" if enable else "running"
+        for url, entry in settings.items():
+            if entry["enabled"] == enable or client_status(clients.get(url))[0] != expected:
+                raise ValueError("Tunnel state changed")
+
+
 def select(root, primary, target, *, enable=None, cold=False, name=None, browser=None):
-    """Caller holds maintenance and lifecycle locks. Only connection can target all."""
+    """Caller holds maintenance and lifecycle locks. Never infer a grant from an omitted target."""
     state = root / "state"
     access = state / BROWSER_ACCESS
     if os.path.lexists(access):
         marker_stamp(access, b"")
     settings = registered(root, primary)
-    if not settings or (target is None and enable is None) or (target is not None and target not in settings):
+    if isinstance(target, tuple):
+        if name is not None or (browser is None and enable is None):
+            raise ValueError("Invalid group operation")
+        check_group(state, settings, target, browser=browser, enable=enable, cold=cold)
+        targets = target
+    elif target is None and enable is not None and browser is None and name is None and settings:
+        targets = tuple(settings)  # Legacy start/stop only.
+    elif target in settings:
+        targets = (target,)
+    else:
         raise ValueError("Unknown tunnel")
     if browser is not None:
-        entry = settings[target]
-        if entry["browser"] and not browser:
-            # A revoke and regrant may both occur between two visual requests.
-            entry["browser_revision"] = entry.get("browser_revision", 0) + 1
-        entry["browser"] = browser
+        for url in targets:
+            entry = settings[url]
+            if entry["browser"] and not browser:
+                # A revoke and regrant may both occur between two visual requests.
+                entry["browser_revision"] = entry.get("browser_revision", 0) + 1
+            entry["browser"] = browser
     elif name is not None:
         if not re.fullmatch(r"[\w .-]{0,64}", name):
             raise ValueError("Invalid tunnel name")
         settings[target]["name"] = name
     else:
         for url, entry in settings.items():
-            if target is None or url == target:
+            if url in targets:
                 entry["enabled"] = enable
             elif cold:
                 entry["enabled"] = False
@@ -196,6 +221,13 @@ def observed(state):
     return {}
 
 
+def client_status(client):
+    if (isinstance(client, list) and len(client) == 2 and client[0] in ("running", "retrying", "stopped")
+            and type(client[1]) is int and 0 < client[1] < 65536):
+        return client
+    return "unknown", None
+
+
 def inventory(root, verifier, active, *, verify=False, target=None):
     state = root / "state"
     settings = registered(root, verifier.resource)
@@ -206,21 +238,17 @@ def inventory(root, verifier, active, *, verify=False, target=None):
             continue
         enabled = active and entry["enabled"]
         browser = entry["browser"] and verifier.enabled()
-        status = "unknown" if active else "stopped"
-        client = clients.get(url)
-        if (isinstance(client, list) and len(client) == 2 and client[0] in ("running", "retrying", "stopped")
-                and type(client[1]) is int and 0 < client[1] < 65536):
-            status, port = client
-            if not enabled and status == "running":
-                status = "stopping"
-            elif verify and status == "running":
-                try:
-                    ca = root / "service/ca.pem"
-                    private_file(ca)
-                    context = ssl.create_default_context(cafile=str(ca))
-                    verify_metadata(read_metadata(context, port), verifier, resource=url)
-                    status = "verified"
-                except (OSError, ValueError, RuntimeError, http.client.HTTPException):
-                    status = "failed"
+        status, port = client_status(clients.get(url)) if active else ("stopped", None)
+        if not enabled and status == "running":
+            status = "stopping"
+        elif verify and status == "running":
+            try:
+                ca = root / "service/ca.pem"
+                private_file(ca)
+                context = ssl.create_default_context(cafile=str(ca))
+                verify_metadata(read_metadata(context, port), verifier, resource=url)
+                status = "verified"
+            except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+                status = "failed"
         rows[url] = {"name": entry["name"], "browser": browser, "state": status, "enabled": enabled}
     return rows

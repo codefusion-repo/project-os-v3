@@ -176,7 +176,7 @@ def reconnect(root, maintenance, expected, *, recover_fence=False, operation=Non
                 verifier = load_config(root / "oauth.json", maintenance.state)
                 if operation in ("grant", "revoke"):
                     if resource is None:
-                        raise ValueError("A single tunnel is required")
+                        raise ValueError("Explicit tunnel selection required")
                     grant = operation == "grant"
                     first = grant and not os.path.lexists(access)
                     if first:
@@ -204,8 +204,7 @@ def reconnect(root, maintenance, expected, *, recover_fence=False, operation=Non
             elif os.path.lexists(access):
                 stamp = marker_stamp(access, b"", replacement=token)
             else:
-                # Without a grant admission is already closed. Only an explicit
-                # per-resource grant can create the marker under these locks.
+                # Only explicit grants can create the marker under these locks.
                 stamp = None
         # Admission rechecks the Browser marker under maintenance.locked().
         # Keep the lifecycle lock, but allow HTTP and the worker to drain.
@@ -464,7 +463,9 @@ def main():
     control = commands.add_parser("control-tunnel")
     control.add_argument("revision")
     control.add_argument("operation", choices=("start", "stop", "grant", "revoke"))
-    control.add_argument("resource", nargs="?")
+    target = control.add_mutually_exclusive_group()
+    target.add_argument("resource", nargs="?")
+    target.add_argument("--all", dest="targets", nargs="+", metavar="RESOURCE")
     commands.add_parser("pause").add_argument("revision")
     service = commands.add_parser("service")
     service.add_argument("operation", choices=("start", "stop", "restart"))
@@ -609,7 +610,8 @@ def main():
         if action == "status":
             result = status(root, verifier, maintenance)
         elif action == "control-tunnel":
-            result = reconnect(root, maintenance, args.revision, operation=args.operation, resource=args.resource)
+            target = tuple(args.targets) if args.targets else args.resource
+            result = reconnect(root, maintenance, args.revision, operation=args.operation, resource=target)
         elif action in ("tunnels", "verify-tunnel"):
             from .tunnels import inventory
             service = snapshot(prepared_unit(root))
