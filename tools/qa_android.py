@@ -79,7 +79,7 @@ def record():
         channel.sendall(b"record")
         while packet := channel.recv(2048):
             print(packet.decode("ascii"), flush=True)
-            if packet.startswith(b"COMPLETE "):
+            if packet.startswith((b"COMPLETE ", b"PARTIAL ")):
                 return 0
             if packet not in (b"CONSENT", b"RECORDING"):
                 return 1

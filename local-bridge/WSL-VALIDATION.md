@@ -65,6 +65,8 @@ Con permiso y datos sintéticos, sigue el [flujo de grabación](README.md#grabar
 
 Verifica la denegación del diálogo y el cierre al bloquear el dispositivo con una sesión de laboratorio. No deben quedar archivos finales de una sesión fallida. Confirma que un Job independiente avanza y que el siguiente Job Android espera la limpieza.
 
+Prueba ambos inicios, uno desde el agente con la etiqueta indicada y otro desde **QA Android**. Comprueba que abrir la sesión del agente en la TUI conserva el ID del Job. Verifica la transición de espera a grabación, vuelve al menú y consulta el resultado. Repite con una pantalla quieta. Ante un MP4 de menor duración exige `PARTIAL` y comprueba que los eventos sin imagen se conservan solo en el JSONL. Una sesión antigua sin `requested_ms` debe indicar cobertura desconocida. En una copia sintética, altera un archivo y verifica que la TUI avise de la discrepancia.
+
 ### Evaluación de recuperación
 
 En una instancia de prueba, consulta desde MCP un tema escrito por la CLI y viceversa. Comprueba una corrección del mismo tema, un vínculo a la versión anterior y una sugerencia sin cambios en el cursor. Con el modelo ausente o alterado se conserva la consulta por palabras. Con los [dos archivos verificados](README.md#modelo-local-opcional), comprueba el identificador de modelo y la recuperación por significado.

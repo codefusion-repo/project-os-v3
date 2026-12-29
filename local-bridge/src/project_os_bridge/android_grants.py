@@ -12,6 +12,9 @@ from .android_apk import build_tools, identity, matches_qa
 from .artifacts import Artifacts
 
 
+PACKAGE_PATTERN = r"^[a-zA-Z][A-Za-z0-9_]*(\.[a-zA-Z][A-Za-z0-9_]*)+$"
+
+
 class Apk(NamedTuple):
     path: Path
     activity: str

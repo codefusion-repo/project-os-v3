@@ -120,6 +120,32 @@ class RecordingTests(unittest.TestCase):
         self.assertNotIn("<i>", captions)
         self.assertEqual(len((folder / "logcat.jsonl").read_text().splitlines()), 3)
 
+    def test_short_video_preserves_session_logs_without_extra_captions(self):
+        self.clip = HEADER.replace(b"5000 5020", b"1005 5020") + VIDEO
+        self.logs = event(1004) + event(1005) + event(4999) + event(5000) + recording.END
+        packet = self.run_session()
+        self.assertTrue(packet.startswith(b"PARTIAL "), packet)
+        result = json.loads(packet.split(b" ", 1)[1])
+        self.assertEqual((result["events"], result["events_after_video"]), (3, 2))
+        folder = self.folder / "android-qa"
+        info = json.loads((folder / "session.json").read_text())
+        self.assertEqual((info["requested_ms"], info["duration_ms"], info["elapsed_ms"]),
+                         (5000, 1005, 5020))
+        self.assertEqual(info["coverage"], "partial")
+        rows = [json.loads(line) for line in (folder / "logcat.jsonl").read_text().splitlines()]
+        self.assertEqual([r["at_ms"] for r in rows], [1004, 1005, 4999])
+        captions = (folder / "video.srt").read_text()
+        self.assertEqual(captions.count(" --> "), 1)
+        self.assertIn("00:00:01,004 --> 00:00:01,005", captions)
+
+    def test_encoder_overrun_does_not_extend_log_consent(self):
+        self.clip = HEADER.replace(b"5000 5020", b"5100 5170") + VIDEO
+        packet = self.run_session()
+        self.assertTrue(packet.startswith(b"COMPLETE "), packet)
+        info = json.loads((self.folder / "android-qa/session.json").read_text())
+        self.assertEqual((info["coverage"], info["events"], info["events_after_video"]),
+                         ("complete", 2, 0))
+
     def test_silent_app_is_not_logcat_failure(self):
         self.logs = recording.END
         self.assertIn(b'"events": 0', self.run_session())

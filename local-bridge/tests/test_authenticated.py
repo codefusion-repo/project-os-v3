@@ -957,6 +957,9 @@ class AuthTests(unittest.TestCase):
                 fields = tools[tool_name]["inputSchema"]["properties"]
                 self.assertFalse(set(fields) & {"repository", "shared_with"})
                 self.assertEqual("project_ref" in fields, tool_name == "memory_context")
+            guidance = tools["submit_terminal_job"]["description"]
+            for term in ("--record", "CONSENT", "RECORDING", "COMPLETE", "PARTIAL"):
+                self.assertIn(term, guidance)
             submit_schema = tools["submit_terminal_job"]["inputSchema"]
             self.assertEqual(set(submit_schema["required"]), {"command", "cwd", "request_key"})
             stdin_schema = submit_schema["properties"]["stdin"]

@@ -498,6 +498,11 @@ def main():
     update.add_argument("wheel")
     update.add_argument("run", type=int)
     update.add_argument("after")
+    recording = commands.add_parser("qa-record")
+    recording.add_argument("device", choices=("usb", "emulator"))
+    recording.add_argument("package")
+    recording.add_argument("seconds", type=int)
+    commands.add_parser("qa-recent")
     monitor = commands.add_parser("jobs")
     monitor.add_argument("--cursor", type=int)
     monitor.add_argument("--state", choices=STATES)
@@ -685,6 +690,21 @@ def main():
                 if not (code.isupper() and len(code) <= 80 and code.replace("_", "").isalnum()):
                     code = "INVALID_MEMORY_REQUEST"
                 parser.exit(2, code + "\n")
+        elif action in ("qa-record", "qa-recent"):
+            from . import android_sessions
+            if "PROJECT_OS_JOB_EVIDENCE" in os.environ:
+                raise PermissionError("Local operator required")
+            if action == "qa-recent":
+                result = android_sessions.recent(Jobs(verifier.state_dir, read_only=True), verifier.subject)
+            else:
+                try:
+                    result = android_sessions.start(verifier, maintenance, args.device, args.package, args.seconds)
+                except ValueError as exc:
+                    code = str(exc)
+                    if not (code.startswith(("ANDROID_", "MAINTENANCE_", "QUEUE_"))
+                            and code.isupper() and len(code) <= 80 and code.replace("_", "").isalnum()):
+                        raise
+                    result = {"error": code}
         elif action == "jobs":
             state = root / "state"
             if args.snapshot:
@@ -706,6 +726,11 @@ def main():
                 jobs = Jobs(state, read_only=True)
                 result = (jobs.evidence(verifier.subject, args.job, args.stream, args.offset, 8192) if args.job
                           else jobs.list(verifier.subject, {"state": args.state}, args.cursor, 20))
+                if args.job and result["terminal"] and "PROJECT_OS_JOB_EVIDENCE" not in os.environ:
+                    from .android_sessions import summary
+                    info = summary(jobs, result, verify=True)
+                    if info:
+                        result["recording"] = info
             elif args.job:
                 raise ValueError("Database unavailable")
             else:

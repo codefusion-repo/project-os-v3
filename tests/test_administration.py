@@ -1526,6 +1526,70 @@ class ProductionAdministration(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["timeout"], 5)
             self.assertIn("-m" if revision == "a"*40 else "-c", args)
 
+    def test_qa_record_reuses_package_and_confirms_only_on_recording(self):
+        providers, ui = Mock(), RecordingUI()
+        admin = tui.Administration(selector, providers, ui=ui)
+        admin.instance = ROOT
+        package = "org.example.app"
+        ident = "a" * 32
+        info = dict(package=package, duration_ms=3000, elapsed_ms=15032, requested_ms=15000,
+                    events=9, events_after_video=6, folder="/private/fixture")
+        recent = dict(active=[], sessions=[dict(info, created_at="2026-01-01T00:00:00", job_id="b" * 32)])
+        providers.bridge_query.side_effect = [
+            recent, dict(job_id=ident), dict(state="QUEUED"),
+            dict(state="RUNNING", log={"text": "CONSENT\n"}),
+            dict(state="RUNNING", log={"text": "CONSENT\nRECORDING\n"}),
+            dict(state="SUCCEEDED", terminal=True, recording=info), recent]
+        choices = iter(["usb", package, "15", "back", "back"])
+
+        def choose(title, options, **kwargs):
+            choice = next(choices)
+            self.assertIn(choice, dict(options))
+            if kwargs.get("live"):
+                for wanted in ("En cola", "Una sola aplicación", "Grabando", "Vídeo parcial", "Vídeo parcial"):
+                    lines, _ = asyncio.run(kwargs["live"](lambda: None))
+                    self.assertIn(wanted, lines[0])
+                self.assertIn("6 eventos posteriores", " ".join(lines))
+            return choice
+
+        ui.menu = Mock(side_effect=choose)
+        admin.android_qa()
+        calls = [c.args[2:] for c in providers.bridge_query.call_args_list]
+        self.assertEqual(calls[1], ("qa-record", "usb", package, "15"))
+        self.assertEqual(calls[2:-1], [("jobs", "--job", ident, "--stream", "stdout")] * 4)
+
+    def test_qa_does_not_repeat_on_cancel_timeout_or_existing_session(self):
+        package = "org.example.app"
+        for flow, outcome, count in ((["emulator", "back", "back"], None, 0),
+                                     (["emulator", "30"], None, 1),
+                                     (["emulator", "30", "back"], {"error": "ANDROID_INACTIVE"}, 1),
+                                     (["back"], None, 0)):
+            with self.subTest(flow=flow):
+                providers, ui = Mock(), RecordingUI()
+                admin = tui.Administration(selector, providers, ui=ui)
+                admin.instance = ROOT
+                active = [dict(package=package, job_id="b" * 32, state="RUNNING")] if len(flow) == 1 else []
+                recent = dict(active=active, sessions=[])
+                providers.bridge_query.side_effect = [recent, outcome if count else recent, recent]
+                ui.menu, ui.entry = Mock(side_effect=flow), Mock(return_value=package)
+                admin.android_qa()
+                calls = [c.args[2:] for c in providers.bridge_query.call_args_list if c.args[2] == "qa-record"]
+                self.assertEqual(calls, [("qa-record", "emulator", package, "30")] * count)
+                if active:
+                    self.assertNotIn("usb", dict(ui.menu.call_args.args[1]))
+                if count:
+                    self.assertTrue(ui.shown)
+
+    def test_qa_legacy_unverified_and_failed_sessions_never_claim_completion(self):
+        lines = tui.Administration.qa_lines
+        legacy = dict(package="org.example.app", duration_ms=1000, elapsed_ms=2000, events=0, folder="/fixture")
+        self.assertIn("desconocida", lines(dict(recording=legacy))[0])
+        self.assertIn("completo", lines(dict(recording=dict(legacy, requested_ms=1000)))[0])
+        self.assertIn("comprobar", lines(dict(recording={"unverified": True}))[0])
+        self.assertIn("ADB", lines(dict(terminal=True, error="ANDROID_TIMEOUT"))[0])
+        self.assertIn("rechazado", lines(dict(terminal=True, log={"text": "ANDROID_CONSENT_DENIED"}))[0])
+        self.assertIn("sin confirmar", lines(dict(terminal=True, log={"text": "COMPLETE {}"}))[0])
+
     def test_job_monitor_reads_without_connected_browser_or_project_registry(self):
         ui = RecordingUI()
         providers = Mock()
@@ -2526,7 +2590,7 @@ class VisualPresentation(unittest.TestCase):
         first, second = ui.menu.call_args_list
         self.assertEqual(first.args[0], "Menú principal")
         self.assertEqual([key for key, _ in first.args[1]],
-                         ["projects", "integrations", "diagnostics", "jobs", "update", "exit"])
+                         ["projects", "integrations", "diagnostics", "jobs", "qa", "update", "exit"])
         self.assertTrue(all(" — " in label for _, label in first.args[1]))
         self.assertEqual(dict(first.args[1])["projects"], "Proyectos — Gestionar la memoria de los agentes")
         self.assertEqual(first.kwargs["descriptions"], [

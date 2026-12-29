@@ -227,6 +227,14 @@ Para detectar una aplicación, vincular el destino y sincronizar acciones, consu
 
 Para depurar juegos desde un Job visual, consulta [muestreo de baja latencia](../local-bridge/README.md#muestreo-de-baja-latencia) y [control del tiempo de simulación](../local-bridge/README.md#control-del-tiempo-de-simulación). La pausa, la velocidad reducida y el avance por pasos requieren una integración de QA con el juego. La conexión ADB por sí sola no acredita estas capacidades.
 
+#### QA Android
+
+Desde el menú principal abre **QA Android**. Si un agente ya inició la [grabación asistida](../local-bridge/README.md#grabar-una-sesión-asistida), selecciona su sesión para seguir el mismo Job. En otro caso elige el teléfono USB registrado o el único emulador, selecciona un paquete reciente o introduce el identificador de la app abierta y elige **Grabar** durante 15, 30, 60 o 120 segundos. Requiere el Bridge activo, acceso Browser habilitado para la cola y Luchtar QA con accesibilidad habilitada.
+
+En Android comparte únicamente la aplicación elegida. Si solo ofrece pantalla completa, cancela. Empieza al ver **Grabando**. Volver al menú deja el Job en curso. Si pierdes la respuesta, consulta **Job Monitor** antes de repetir.
+
+El menú muestra las sesiones identificadas entre los últimos 50 Jobs del operador. Abre una sesión para comprobar los archivos y ver la carpeta local, la duración y los eventos, incluidos los que quedaron sin vídeo. También puedes consultar **Job Monitor → Resultado y eventos**. Los archivos se conservan en privado. La TUI no reproduce contenido ni muestra mensajes de la app.
+
 #### Recuperación USB/IP de Android físico
 
 El propietario de Windows puede registrar **un dispositivo por distribución**. La configuración persiste. La recuperación solo se solicita durante una sesión de QA. Es independiente del menú TCP y de los emuladores.
