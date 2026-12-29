@@ -1,6 +1,6 @@
 # Luchtar QA para ventanas Android
 
-Este auxiliar independiente sirve para probar una aplicación ya instalada, incluida una entrega de Google Play. No modifica su APK, permisos ni datos. Desde cualquier chat autorizado usa [el contrato de Android instalado](../../local-bridge/README.md#probar-una-app-instalada-en-android). Flutter y Flame no requieren cambios en el juego.
+Este auxiliar independiente sirve para observar una aplicación ya instalada, incluida una entrega de Google Play. No modifica su APK, permisos ni datos. Desde cualquier chat autorizado usa [el contrato de Android instalado](../../local-bridge/README.md#probar-una-app-instalada-en-android). Flutter y Flame no requieren cambios en el juego.
 
 ## Preparar un dispositivo
 
@@ -31,23 +31,20 @@ El Bridge exige recibos locales para ambos APK, contrasta la instalación anteri
 
 ## Qué se comparte
 
-El proveedor solo acepta lectura del usuario shell con permiso de diagnóstico. No recibe órdenes de entrada, no tiene Internet, no persiste imágenes ni procesa eventos de accesibilidad. Usa [takeScreenshotOfWindow](https://developer.android.com/reference/android/accessibilityservice/AccessibilityService#takeScreenshotOfWindow(int,%20java.util.concurrent.Executor,%20android.accessibilityservice.AccessibilityService.TakeScreenshotCallback)) y devuelve un PNG acotado a 128 KiB. Reduce la resolución conservando la proporción. Las coordenadas de los gestos corresponden a la ventana original.
+El proveedor solo acepta lectura del usuario shell con permiso de diagnóstico. No recibe órdenes de entrada, no tiene Internet, no persiste imágenes ni procesa eventos de accesibilidad. Usa [takeScreenshotOfWindow](https://developer.android.com/reference/android/accessibilityservice/AccessibilityService#takeScreenshotOfWindow(int,%20java.util.concurrent.Executor,%20android.accessibilityservice.AccessibilityService.TakeScreenshotCallback)) y devuelve un PNG acotado a 128 KiB. Reduce la resolución conservando la proporción.
+El Bridge comprueba el paquete, la actividad, el instalador, el conjunto de APK, la versión y el auxiliar. La persona abre la app y realiza los pasos. El agente solo solicita imágenes de esa ventana. No hay vídeo continuo ni lectura del escritorio del teléfono.
 
-El Bridge comprueba el paquete, la actividad, el instalador, el conjunto de APK, la versión y el auxiliar. Los toques y deslizamientos pasan por una validación de ventana, región, foco y plazo. El texto sintético necesita un nombre de un solo uso y un editor enfocado. Toda entrada requiere confirmar el efecto en una imagen nueva. No hay vídeo continuo ni lectura del escritorio del teléfono.
-
-La versión 1.1 admite además el [control local](../../local-bridge/README.md#decidir-en-el-job-con-android-instalado). Una petición de shell abre un único socket local de nombre aleatorio. Solo acepta al proceso de ADB con UID de shell, espera cinco segundos para conectar y expira tras seis segundos de inactividad. Cada petición lee la ventana indicada o comprueba una posición en ella. El auxiliar no puede pulsar. El Bridge conserva la autoridad de entrada.
+La versión 1.2 acepta únicamente la lectura de `frame/<paquete>`. El Bridge sigue usando esa misma operación con el auxiliar 1.1 y no abre su socket local. Actualizar el auxiliar es una operación independiente.
 
 ## Diagnóstico
 
 | Resultado | Acción segura |
 | --- | --- |
-| `ANDROID_LIVE_PROVIDER_REQUIRED` | Comprueba la versión del auxiliar antes de habilitar decisiones locales. |
 | `ANDROID_API_34_REQUIRED` | Usa un dispositivo compatible autorizado. |
 | `ANDROID_PROVIDER_MISSING`, `ANDROID_PROVIDER_UNVERIFIED`, `ANDROID_PROVIDER_CHANGED` | Comprueba la instalación y la huella del auxiliar generado localmente. No aceptes un APK distinto. |
 | `ANDROID_PROVIDER_UNAVAILABLE`, `ANDROID_ACCESSIBILITY_DISABLED` | Comprueba el servicio de Luchtar QA y la autorización local. |
 | `ANDROID_LOCKED`, `ANDROID_FOCUS`, `ANDROID_WINDOW`, `ANDROID_OVERLAY` | Espera a que el propietario vuelva a la ventana autorizada. No pulses sobre avisos del sistema. |
 | `ANDROID_SECURE`, `ANDROID_SENSITIVE` | Detén la sesión. No retires protecciones ni intentes otra captura de esa superficie. |
 | `ANDROID_SOURCE_MISMATCH`, `ANDROID_VERSION_CHANGED`, `ANDROID_APK_CHANGED`, `ANDROID_INSTALLATION_CHANGED` | Confirma qué compilación está autorizada antes de abrir otra sesión. |
-| `ANDROID_RATE_LIMIT` | Espacia las observaciones. No repitas acciones. |
-| `ANDROID_INPUT_DENIED`, `ANDROID_TEXT_UNAVAILABLE` | Revisa el permiso explícito del escenario y el nombre del texto aprobado. |
-| `ANDROID_INPUT_UNCONFIRMED` | El efecto se desconoce. Detén la secuencia y reconcilia visualmente antes de decidir otra acción. |
+| `ANDROID_RATE_LIMIT` | Espacia las observaciones. |
+| `ANDROID_INPUT_DENIED` | Solicita solo imágenes. La persona maneja la app. |

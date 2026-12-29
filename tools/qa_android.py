@@ -1,4 +1,4 @@
-"""Use only the status, app frames and gestures granted to this Android QA Job."""
+"""Read device status and authorized app frames for assisted Android QA."""
 import argparse
 from contextlib import suppress
 import json
@@ -33,7 +33,7 @@ def _exchange(packet):
 
 
 def frame(generation):
-    """Use as an observation in Session.run. No fallback to the device screen."""
+    """Read the authorized app only. No fallback to the device screen."""
     from project_os_bridge.qa_actions import Observation
     from project_os_bridge.visual import MAX_IMAGE, PNG
 
@@ -56,65 +56,6 @@ def current(wait=0):
         if remaining <= 0 or status not in {"WAITING_DEVICE", "OFFLINE", "ADB_UNAVAILABLE", "UNSTABLE", "TIMEOUT"}:
             return status, generation
         time.sleep(min(1, remaining))
-
-
-def action(generation, select):
-    """Use as the perform argument of Session.run. Only the observed effect confirms success."""
-    from project_os_bridge.qa_actions import TimedAction
-
-    def send(frame, deadline):
-        packet = f"!{generation} {deadline} {select(frame)}".encode("ascii")
-        if _exchange(packet) != ("SENT", generation):
-            raise RuntimeError("ANDROID_INPUT_UNCONFIRMED")
-
-    return TimedAction(send)
-
-
-class LiveFrame:
-    """One-use reference and row-major, big-endian RGB565 samples for a local policy."""
-
-    def __init__(self, packet):
-        header, _, pixels = packet.partition(b"\n")
-        if re.fullmatch(rb"(ANDROID|VISUAL)_[A-Z0-9_]{1,48}", header):
-            raise RuntimeError(header.decode("ascii"))
-        if not re.fullmatch(rb"[1-9]\d{0,28} [1-9]\d{0,2} [1-9]\d{0,2}", header):
-            raise RuntimeError("ANDROID_LIVE_CLOSED")
-        self.number, self.width, self.height = map(int, header.split())
-        if len(pixels) != self.width * self.height * 2:
-            raise RuntimeError("ANDROID_INVALID_SAMPLE")
-        self.pixels = pixels
-
-    def tap(self, name):
-        if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,48}", name):
-            raise ValueError("ANDROID_INVALID_ACTION")
-        return self._send(name)
-
-    def gesture(self, x, y, *, end=None, duration_ms=300):
-        """Tap or drag inside this frame. Coordinates are normalized to 0..1000."""
-        coords = (x, y) if end is None else (x, y, *end)
-        if len(coords) != (2 if end is None else 4) or any(type(v) is not int or not 0 <= v <= 1000 for v in coords):
-            raise ValueError("ANDROID_COORDINATES")
-        if end is not None:
-            if type(duration_ms) is not int or not 50 <= duration_ms <= 1000:
-                raise ValueError("ANDROID_DURATION")
-            coords += (duration_ms,)
-        return self._send(" ".join(map(str, coords)))
-
-    def _send(self, action):
-        if not self.number:
-            raise ValueError("ANDROID_INVALID_ACTION")
-        number, self.number = self.number, None
-        try:
-            return LiveFrame(_request(f"!{number} {action}".encode("ascii"), 131200))
-        except RuntimeError as exc:
-            if str(exc) in ("VISUAL_STALE_FRAME", "ANDROID_INPUT_DENIED"):
-                raise
-            raise RuntimeError("ANDROID_INPUT_UNCONFIRMED") from exc
-
-
-def live_frame():
-    """Request a fresh window sample. Never retry an uncertain tap."""
-    return LiveFrame(_request(b"@", 131200))
 
 
 def describe():

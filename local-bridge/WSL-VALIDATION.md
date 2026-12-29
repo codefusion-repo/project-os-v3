@@ -53,8 +53,8 @@ Guarda el trabajo de todas las cargas WSL antes de cerrar la VM por un cambio gl
 ### Ventana Android instalada
 
 1. Usa el [procedimiento del auxiliar](../tools/android-window/README.md) en un dispositivo de pruebas autorizado. Verifica el permiso, la versión, el origen, la actividad exacta y el número de APK. Conserva esos datos para compararlos al terminar.
-2. Prueba la misma [sesión](README.md#probar-una-app-instalada-en-android) en modo observación e interacción. Comprueba que un paquete distinto, pérdida de foco, bloqueo, superficie protegida, superposición, texto sin editor y referencia caducada impidan la entrada. Usa datos sintéticos y ventanas de laboratorio para los controles negativos.
-3. Con la aplicación autorizada compara el menú inicial, una vista secundaria, una lista antes y después de deslizar y el regreso al menú. En un juego comprueba un control con fotogramas anterior y posterior. No actúes sobre compras, cuentas o confirmaciones sensibles. Verifica el cierre del Job y que se conserve la misma instalación.
+2. Inicia una [sesión de observación](README.md#probar-una-app-instalada-en-android). Comprueba que un paquete distinto, pérdida de foco, bloqueo, superficie protegida o superposición ajena impidan la captura. Confirma que el canal rechaza cualquier gesto, incluso con una imagen actual. Usa datos sintéticos y ventanas de laboratorio.
+3. Pide a la persona que maneje la app autorizada. Compara el menú inicial, una vista secundaria, una lista antes y después de deslizar y el regreso al menú. En un juego comprueba un control con fotogramas anterior y posterior. No actúes sobre compras, cuentas o confirmaciones sensibles. Verifica el cierre del Job y que se conserve la misma instalación.
 
 
 ### Evaluación de recuperación

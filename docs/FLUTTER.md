@@ -2,7 +2,7 @@
 
 Para una app Flutter o Flame **ya instalada en Android**, usa [QA externa de ventana](../local-bridge/README.md#probar-una-app-instalada-en-android). `tools/flutter_qa.py android` consulta la instalación por el canal privado del Job. Añade `--serve 180` para una sesión visual. Los APK de Play y los APK locales instalados se prueban sin modificar la app, resolver dependencias, añadir un SDK o habilitar el reloj de Flame.
 
-Para pruebas con plazos cortos usa [decisiones locales](../local-bridge/README.md#decidir-en-el-job-con-android-instalado) con el auxiliar 1.1 y un conjunto acotado de controles. El Job decide a partir de la ventana visible. No modifica el juego ni ralentiza su reloj.
+En Android la persona maneja la app. Usa `observe` para comparar la ventana antes y después de cada paso. La sesión no envía gestos ni modifica el reloj del juego.
 
 El flujo siguiente prepara aplicaciones Web independientes de una revisión Git limpia. Se ha probado con Flutter 3.50.3, Dart 3.14.3, Flame 1.38.1 y 1.38.2 y Chromium 158 en Linux/WSL. Flutter aporta Dart. Flame se resuelve por proyecto y solo si figura como dependencia directa. Una aplicación normal conserva sus dependencias.
 

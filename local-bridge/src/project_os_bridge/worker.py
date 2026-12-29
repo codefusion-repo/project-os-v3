@@ -17,7 +17,7 @@ import threading
 import time
 
 from .android import ANDROID_FD, AndroidUnconfirmed, attach_android
-from .android_input import InstalledGrant, inputs
+from .android_grants import InstalledGrant, resolve_grant
 from .core import (DB_TIMEOUT, LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, LOG_WITHHELD, SLOT_LIMIT,
                    WORKER_DB_TIMEOUT, checkout_scope, database_busy, now)
 from .credential_output import OutputGuard
@@ -266,7 +266,7 @@ def dispatch(jobs, job, enabled, ruleset=None):
             inherited = (control,)
             producer = None
             target = payload.get("android_qa")
-            grant = inputs(jobs, job, target) if target is not None else None
+            grant = resolve_grant(jobs, job, target) if target is not None else None
             window = isinstance(grant, InstalledGrant)
             if "visual" in payload and not window:
                 producer = resources.enter_context(attach_visual(jobs, ident, payload["visual"]))

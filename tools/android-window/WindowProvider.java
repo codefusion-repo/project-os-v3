@@ -7,7 +7,6 @@ import android.content.ContentValues;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Rect;
-import android.graphics.Region;
 import android.hardware.HardwareBuffer;
 import android.net.Uri;
 import android.os.Binder;
@@ -39,21 +38,17 @@ public final class WindowProvider extends ContentProvider {
 
     @Override public ParcelFileDescriptor openFile(Uri uri, String mode) throws java.io.FileNotFoundException {
         List<String> args = uri.getPathSegments();
-        if (Binder.getCallingUid() != 2000 || !"r".equals(mode) || args.size() < 2
+        if (Binder.getCallingUid() != 2000 || !"r".equals(mode) || args.size() != 2 || !"frame".equals(args.get(0))
                 || !args.get(1).matches("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")
                 || !busy.compareAndSet(false, true)) throw new java.io.FileNotFoundException();
         try {
-            return openPipeHelper(uri, "application/octet-stream", null, args, (fd, u, mime, opts, request) -> {
+            return openPipeHelper(uri, "application/octet-stream", null, args.get(1), (fd, u, mime, opts, packageName) -> {
                 // Lose the caller identity before requesting accessibility data.
                 long identity = Binder.clearCallingIdentity();
                 try (ParcelFileDescriptor.AutoCloseOutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(fd)) {
                     byte[] response;
                     try {
-                        if (request.size() == 2 && request.get(0).equals("live")) {
-                            response = LiveWindow.start(request.get(1));
-                        } else {
-                            response = capture(request, false);
-                        }
+                        response = capture(packageName);
                     } catch (Denied denied) {
                         response = ascii("ANDROID_" + denied.getMessage());
                     } catch (Exception failed) {
@@ -73,17 +68,16 @@ public final class WindowProvider extends ContentProvider {
         }
     }
 
-    static final class Denied extends Exception {
+    private static final class Denied extends Exception {
         Denied(String reason) { super(reason); }
     }
 
     private static byte[] ascii(String text) { return text.getBytes(StandardCharsets.US_ASCII); }
 
-    private static void inspect(AccessibilityNodeInfo root, boolean text) throws Denied {
+    private static void inspect(AccessibilityNodeInfo root) throws Denied {
         ArrayDeque<AccessibilityNodeInfo> nodes = new ArrayDeque<>();
         nodes.add(root);
         int count = 0;
-        boolean editor = false;
         while (!nodes.isEmpty()) {
             AccessibilityNodeInfo node = nodes.remove();
             if (++count + nodes.size() + node.getChildCount() > 512) throw new Denied("WINDOW_COMPLEX");
@@ -91,26 +85,24 @@ public final class WindowProvider extends ContentProvider {
                 if (node.isPassword() || node.isAccessibilityDataSensitive()
                         || sensitive(node.getText()) || sensitive(node.getContentDescription()))
                     throw new Denied("SENSITIVE");
-                if (node.isFocused() && node.isEditable() && node.isEnabled()) editor = true;
             }
             for (int i = 0; i < node.getChildCount(); i++) {
                 AccessibilityNodeInfo child = node.getChild(i);
                 if (child != null) nodes.add(child);
             }
         }
-        if (text && !editor) throw new Denied("EDITOR_REQUIRED");
     }
 
     private static boolean sensitive(CharSequence value) {
         return value != null && SENSITIVE.matcher(value).find();
     }
 
-    private static String check(WindowService service, List<String> args, Rect bounds) throws Denied {
+    private static String check(WindowService service, String packageName, Rect bounds) throws Denied {
         if (service == null || WindowService.active != service) throw new Denied("ACCESSIBILITY_DISABLED");
         if (!service.getSystemService(PowerManager.class).isInteractive()
                 || service.getSystemService(KeyguardManager.class).isKeyguardLocked()) throw new Denied("LOCKED");
         AccessibilityNodeInfo root = service.getRootInActiveWindow();
-        if (root == null || !args.get(1).contentEquals(String.valueOf(root.getPackageName())))
+        if (root == null || !packageName.contentEquals(String.valueOf(root.getPackageName())))
             throw new Denied("FOCUS");
         AccessibilityWindowInfo app = root.getWindow();
         if (app == null || app.getType() != AccessibilityWindowInfo.TYPE_APPLICATION || !app.isActive()
@@ -119,48 +111,33 @@ public final class WindowProvider extends ContentProvider {
         app.getBoundsInScreen(bounds);
         if (bounds.isEmpty() || bounds.left < 0 || bounds.top < 0) throw new Denied("WINDOW");
         boolean found = false;
-        boolean text = args.get(0).equals("text");
-        Region region = new Region();
-        app.getRegionInScreen(region);
         for (AccessibilityWindowInfo w : service.getWindows()) {
             if (w.getId() == app.getId()) { found = true; continue; }
             if (w.getLayer() <= app.getLayer()) continue;
             Rect other = new Rect();
             w.getBoundsInScreen(other);
             if (!Rect.intersects(bounds, other)) continue;
-            // The screenshot is of the app layer. Never inject through a system bar or keyboard.
+            // The app layer excludes the keyboard and system bars.
+            if (w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
             if (w.getType() == AccessibilityWindowInfo.TYPE_SYSTEM &&
                     (other.height() <= bounds.height()/12 || other.width() <= bounds.width()/12)
                     && (other.top <= bounds.top || other.bottom >= bounds.bottom ||
-                        other.left <= bounds.left || other.right >= bounds.right)) {
-                region.op(other, Region.Op.DIFFERENCE);
-            } else if (w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
-                region.op(other, Region.Op.DIFFERENCE);
-            } else throw new Denied("OVERLAY");
+                        other.left <= bounds.left || other.right >= bounds.right)) continue;
+            throw new Denied("OVERLAY");
         }
         if (!found) throw new Denied("WINDOW");
-        inspect(root, text);
-        if (args.get(0).equals("touch")) {
-            if (args.size() != 6) throw new Denied("INPUT");
-            int x = Integer.parseInt(args.get(2)), y = Integer.parseInt(args.get(3));
-            int dx = Integer.parseInt(args.get(4)) - x, dy = Integer.parseInt(args.get(5)) - y;
-            int steps = Math.max(1, Math.max(Math.abs(dx), Math.abs(dy)));
-            if (steps > 16384) throw new Denied("INPUT");
-            for (int i = 0; i <= steps; i++)
-                if (!region.contains(x + dx*i/steps, y + dy*i/steps)) throw new Denied("OVERLAY");
-        } else if (!(text || args.get(0).equals("frame")) || args.size() != 2) throw new Denied("INPUT");
+        inspect(root);
         return app.getId() + " " + bounds.left + " " + bounds.top + " " + bounds.width() + " " + bounds.height();
     }
 
     private static long nextCapture;
 
-    static synchronized byte[] capture(List<String> args, boolean live) throws Exception {
-        // The secure-window check on a touch also consumes one screenshot request.
+    private static synchronized byte[] capture(String packageName) throws Exception {
         long wait = nextCapture - SystemClock.uptimeMillis();
         if (wait > 0) SystemClock.sleep(wait);
         WindowService service = WindowService.active;
         Rect bounds = new Rect();
-        String window = check(service, args, bounds);
+        String window = check(service, packageName, bounds);
         CompletableFuture<Bitmap> result = new CompletableFuture<>();
         int id = Integer.parseInt(window.split(" ")[0]);
         service.takeScreenshotOfWindow(id, Runnable::run, new AccessibilityService.TakeScreenshotCallback() {
@@ -195,14 +172,9 @@ public final class WindowProvider extends ContentProvider {
             if (hardware.getWidth() != bounds.width() || hardware.getHeight() != bounds.height()
                     || (long)bounds.width()*bounds.height() > 16000000) throw new Denied("WINDOW_SIZE");
             ByteArrayOutputStream reply = new ByteArrayOutputStream();
-            boolean frame = args.get(0).equals("frame");
-            if (live && frame) {
-                LiveWindow.writePixels(hardware, window, reply);
-            } else {
-                reply.write(ascii("OK " + window + "\n"));
-                if (frame) reply.write(encode(hardware));
-            }
-            if (!check(service, args, new Rect()).equals(window)) throw new Denied("WINDOW_CHANGED");
+            reply.write(ascii("OK " + window + "\n"));
+            reply.write(encode(hardware));
+            if (!check(service, packageName, new Rect()).equals(window)) throw new Denied("WINDOW_CHANGED");
             return reply.toByteArray();
         } finally {
             hardware.recycle();

@@ -9,10 +9,9 @@ import shlex
 import socket
 import struct
 import threading
-import time
 
 from .android_devices import Observation, query as _query, request as _request, select_transport as _select
-from .android_input import InstalledGrant, guarded_input, integrity_check, unlocked
+from .android_grants import InstalledGrant, integrity_check, unlocked
 from .android_usb import POLICY, read_hint, registered
 from .process_owner import network_ruleset
 from .visual import MAX_IMAGE, PNG
@@ -179,43 +178,6 @@ def _frame(state, target, policy, grant, previous):
     return number, png
 
 
-def _dispatch(packet, state, generation, target, policy, grant):
-    # Only an approved name can cross the channel. Never retry a possibly sent input.
-    request = re.fullmatch(rb"!(\d{1,12}) (\d{1,20}) ([\w.-]{1,48})", packet)
-    if not request or grant is None or state.transport is None or int(request[1]) != generation:
-        return "DENIED"
-    commands = grant.commands
-    key = request[3].decode("ascii")
-    deadline = int(request[2])
-
-    def allowed():
-        return policy() is not None and time.monotonic_ns() < deadline
-
-    if key not in commands or deadline > time.monotonic_ns() + 30_000_000_000 or not allowed():
-        return "DENIED"
-    package = target["package"]
-    emulator = target.get("emulator")
-    if not _verified(state, target, grant):
-        return "DENIED"
-    until = device_deadline(state.transport, emulator, allowed, deadline)
-    if until is None:
-        return "DENIED"
-    command = guarded_input(package, commands.pop(key), until)
-    response = _shell(state.transport, command, emulator, allowed=allowed)
-    return "SENT" if response == b"SENT" and policy() is not None else "UNCONFIRMED"
-
-
-def device_deadline(transport, emulator, allowed, deadline):
-    # Sample the device clock first. Charging the round trip against the
-    # remaining budget makes the bound conservative across the two clocks.
-    uptime = _shell(transport, b"cat /proc/uptime", emulator, allowed=allowed)
-    stamp = re.fullmatch(rb"([0-9]{1,10})\.([0-9]{2}) [0-9]+\.[0-9]{2}", uptime)
-    budget = (deadline - time.monotonic_ns()) // 10_000_000
-    if not stamp or budget <= 0:
-        return None
-    return int(stamp[1]) * 100 + int(stamp[2]) + budget
-
-
 def _serve(channel, target, policy, grant):
     generation = 0
     previous = None
@@ -227,7 +189,6 @@ def _serve(channel, target, policy, grant):
             if state.transport is not None and changed:
                 generation += 1
             previous = state.transport
-            status = state.status
             if packet.startswith(b"@"):
                 if (changed or state.transport is None or not grant or not grant.frame_channel
                         or packet != f"@{generation}".encode("ascii")):
@@ -235,10 +196,9 @@ def _serve(channel, target, policy, grant):
                 last_frame, png = _frame(state, target, policy, grant, last_frame)
                 channel.sendall(png)
                 continue
-            if packet != b"?":
-                status = "DENIED" if changed else _dispatch(packet, state, generation, target, policy, grant)
+            status = state.status if packet == b"?" else "DENIED"
             channel.sendall(f"{status} {generation}".encode("ascii"))
-            if state.status == "INACTIVE" or status == "UNCONFIRMED":
+            if state.status == "INACTIVE":
                 break
     except OSError:
         return

@@ -40,94 +40,33 @@ Desde la raíz del kit, `python3 -IB tools/qa.py "$PROYECTO"` devuelve la raíz 
 
 ### Probar una app instalada en Android
 
-Para Flutter y Flame en Android 14 o posterior, `android_qa` puede leer una ventana externa con el [auxiliar opcional de Luchtar](../tools/android-window/README.md). El operador lo prepara una vez en el teléfono. No hace falta instrumentar la aplicación probada. Sirve para un APK local ya instalado y para un APK base con sus divisiones de Google Play. Conserva la instalación y los datos. No abre tiendas, hace compras ni elige cuentas automáticamente.
+En QA asistido, la persona abre y maneja la app en el teléfono registrado o en el emulador. El agente observa la ventana y contrasta el resultado con el comportamiento esperado. En Android 14 o posterior, el [auxiliar de Luchtar](../tools/android-window/README.md) permite usar una app ya instalada, de Play o local, sin instrumentarla. El canal obtiene imágenes puntuales bajo demanda. No graba vídeo ni recoge logs de la app.
 
-Usa esta ruta solo con permiso para el paquete exacto. El operador debe tener abierta la aplicación en el teléfono registrado, desbloqueado y con el usuario principal. Mantén en privado la evidencia visual. Para una sesión interactiva de ejemplo, desde el checkout del proyecto, adapta el paquete autorizado, el directorio, la clave y la versión. Sustituye `KIT` por la raíz de la instalación de Luchtar. No busques el dispositivo en otra cuenta ni solicites identificadores.
+Define un caso reproducible y el resultado esperado con quien hará la prueba. Usa solo el paquete autorizado, el usuario principal y una pantalla desbloqueada sin información privada. Para el ejemplo, sustituye `KIT` por la raíz de Luchtar y adapta el directorio, la clave, el paquete y la versión.
 
 ```json
 {
-  "command": ["python3", "-IB", "KIT/tools/flutter_qa.py", "android", "--serve", "180"],
+  "command": ["python3", "-IB", "KIT/tools/qa_android.py", "--installed", "--serve", "180"],
   "cwd": "/ruta/del/proyecto",
   "request_key": "window-example-01",
   "android_qa": {
     "usb_id": "auto",
     "package": "org.example.game",
     "actions": {
-      "installed": {"action": "interact", "source": "play", "version_code": 35}
+      "installed": {"action": "observe", "source": "play", "version_code": 35}
     }
   },
   "visual_ttl_ms": 30000
 }
 ```
 
-1. Para solo consultar usa `"action":"observe"`. Si desconoces la versión omite `version_code`. Para un APK instalado fuera de Play usa `source: "local"`. Sin restricción de origen se acepta cualquier instalador. La identidad observada queda fija durante el Job. El instalador no distingue pruebas internas, cerradas o producción. Confirma el canal con la fuente de distribución si importa.
-2. Llama a `submit_terminal_job`. El comando alternativo `python3 -IB KIT/tools/qa_android.py --installed --serve 180` usa la misma vía. Sin `--serve` informa la identidad y termina. Lee la evidencia de stdout para paquete, actividad, versión, código, origen y número de APK. `READY` acredita el estado observado, no una captura.
-3. Con el Job en ejecución solicita `visual_exchange(job_id=..., samples=1)`. Inspecciona el PNG y la identidad en `frames[0].android`. Solo en modo interactivo usa el último `frame_id` con `gesture.start` y, para deslizar, `gesture.end`. Las coordenadas son de 0 a 1000 dentro de la ventana. Cada operación consume la referencia. Si caduca, pide otra imagen. Para texto sintético añade en `actions` un nombre como `"buscar":{"action":"text","value":"QA 1"}` y selecciona `gesture={"frame_id":"…","text_action":"buscar"}` una sola vez con un editor normal enfocado. Nunca introduzcas secretos.
-4. Comprueba visualmente cada resultado antes de continuar. Una respuesta al envío por sí sola no confirma el efecto. Ante `ANDROID_INPUT_UNCONFIRMED` detente, reconcilia el estado con una nueva observación y no repitas el gesto. No interactúes con autenticación, pagos, permisos o datos personales. El canal no controla el reloj de una compilación de producción. Las imágenes se solicitan bajo demanda.
-5. Termina el Job propio al acabar o espera su plazo. Comprueba la limpieza. El turno Android reserva el canal hasta completar la limpieza. No interrumpas otros Jobs. Sin `visual_ttl_ms`, un productor con permiso de observación también puede llamar `qa_android.describe()` y `qa_android.frame(1)` dentro de ese Job.
+1. Si desconoces la versión, omite `version_code`. Para limitar el origen a una instalación fuera de Play usa `source: "local"`. Sin restricción se acepta cualquier instalador. El origen no distingue pruebas internas, cerradas o producción.
+2. Llama a `submit_terminal_job`. Sin `--serve` el comando informa la identidad y termina. Comprueba en stdout el paquete, la actividad, la versión y el origen. `READY` confirma el estado observado.
+3. Con el Job en ejecución pide `visual_exchange(job_id=..., samples=1)`. Revisa el PNG y `frames[0].android`. La persona ejecuta el paso y el agente solicita otra muestra. No envíes `gesture` ni `playback`. El Bridge rechaza entradas en la ventana.
+4. Registra el paso, el resultado esperado y el observado. Distingue un fallo reproducible de un intervalo sin evidencia. Si se pierde el foco o cambia la identidad, detén la sesión y confirma el contexto antes de volver a observar. Evita pagos, permisos, autenticación y datos personales.
+5. Termina el Job propio o espera su plazo y confirma la limpieza. Conserva la evidencia en privado. Sin `visual_ttl_ms`, el proceso del Job puede consultar `qa_android.describe()` y `qa_android.frame(1)`.
 
-Para obtener los estados y permisos antiguos o usar una variante QA descartable, consulta el flujo siguiente. Nunca mezcles `actions.installed` con `apk_id`, `receipt_id` ni toques declarados por un productor.
-
-### Decidir en el Job con Android instalado
-
-El [auxiliar 1.1](../tools/android-window/README.md) entrega imágenes pequeñas por USB o desde el emulador. El Job decide localmente, sin un turno de chat por gesto. Para las sesiones locales omite `visual_ttl_ms`, texto, reloj y APK. Usa `visual_exchange` si necesitas inspección manual.
-
-#### Explorar por objetivo
-
-Elige el paquete de la app, su destino y el objetivo. Con autorización para abrir la app y decidir gestos en ella, envía un único `submit_terminal_job` con el checkout como `cwd`. Este ejemplo usa un servidor local de llama.cpp con visión ya preparado en un socket Unix privado. Sustituye el socket por el del equipo. Para un emulador único sustituye `usb_id` por `emulator`, ambos con valor `auto`.
-
-```json
-{
-  "command": ["python3", "-B", "tools/qa_explore.py", "--socket", "/ruta/privada/model.sock", "Explora los menús y comprueba cómo se vuelve al inicio"],
-  "android_qa": {
-    "usb_id": "auto",
-    "package": "org.example.app",
-    "actions": {"installed": {"action": "explore", "limit": 6}}
-  }
-}
-```
-
-Si la app ya está visible, el Bridge continúa desde esa pantalla. En caso contrario pide a Android la actividad de inicio del paquete para el usuario principal, la abre una vez y espera a que la app tenga el foco. El permiso `explore` permite al Job elegir posiciones durante la sesión. No requiere un perfil de la app. Mantén el dispositivo desbloqueado y el modelo listo antes de iniciar el Job. Prueba solo tareas reversibles en un entorno de QA. Revisa el resultado de la tarea por separado de la cantidad de entradas enviadas.
-
-Para un agente propio usa `qa_android.describe()` y `frame = qa_android.live_frame()`. Llama a `frame.gesture(x, y)` o `frame.gesture(x, y, end=(x2, y2), duration_ms=300)`. Las coordenadas van de 0 a 1000. El arrastre admite de 50 a 1000 ms. La llamada consume la referencia una vez y devuelve la siguiente observación para decidir. Si una vista está cargando, observa otra vez. El límite del Job es de 1 a 100 gestos.
-
-#### Usar solo posiciones autorizadas
-
-Usa `live` para un conjunto fijo de controles. Este permiso requiere que la app esté en primer plano.
-
-Para un juego de laboratorio que permite hasta seis pulsaciones sobre dos controles, adapta este bloque de `submit_terminal_job` al paquete, la versión y las posiciones observadas. Usa coordenadas de 0 a 1000 dentro de la ventana.
-
-```json
-{
-  "android_qa": {
-    "usb_id": "auto",
-    "package": "org.example.game",
-    "actions": {
-      "installed": {
-        "action": "live", "source": "play", "version_code": 7,
-        "taps": {"left": [200, 850], "right": [800, 850]}, "limit": 6
-      }
-    }
-  }
-}
-```
-
-Importa `qa_android` desde `tools` y comprueba primero `qa_android.describe()`. Usa `frame = qa_android.live_frame()`. Cada `frame.pixels` contiene `width × height` valores RGB565 de dos bytes en orden de red, por filas. La dimensión mayor está acotada a 400 píxeles. Decide con la imagen y llama a `after = frame.tap("left")` solo cuando el control sea inequívoco. Si no hay objetivo, observa otra vez o termina. Mantén las imágenes en memoria.
-
-El plazo de 1,5 s incluye la adquisición de la muestra. Cada sesión local dura hasta tres minutos. En `live` se admiten entre 1 y 16 controles y de 1 a 100 toques. Una imagen nueva invalida la anterior. El reloj del juego sigue avanzando.
-
-Si cambia la vista, vuelve a decidir con la imagen actual. Si cambia la actividad de la misma app, el Bridge descarta la imagen en tránsito y comprueba una vez que la nueva actividad mantiene el foco. Un gesto rechazado antes del envío por una referencia vencida o una ventana distinta devuelve `VISUAL_STALE_FRAME`. El canal permanece abierto y el gesto descartado conserva el presupuesto. Pide otra imagen sin repetir la decisión anterior.
-
-```python
-try:
-    after = frame.tap(control)
-except RuntimeError as error:
-    if str(error) != "VISUAL_STALE_FRAME":
-        raise
-    after = qa_android.live_frame()  # Observa de nuevo antes de decidir.
-```
-
-Tras un toque, la primera imagen puede seguir mostrando la vista anterior. Comprueba el efecto antes de actuar otra vez. Ante un resultado incierto, detente y reconcilia sin repetir el envío. La pérdida de transporte, un cambio de app o una superficie protegida cierran el canal. Evita compras, autenticación, datos privados y permisos.
+Los clientes anteriores deben solicitar `observe` y dejar los gestos a la persona. El Bridge rechaza los permisos retirados y las acciones con nombre. No mezcles `actions.installed` con `receipt_id` ni `apk_id`.
 
 ### Recuperar la detección del teléfono
 
@@ -138,29 +77,24 @@ Para un encargo autorizado, incluye `android_qa` en `submit_terminal_job` con el
 
 El Bridge conserva los destinos explícitos de clientes anteriores. Un reintento con la misma clave y los mismos parámetros recupera el Job original. Nunca cambies de teléfono a emulador ni a la inversa para resolver un error.
 
-El productor consulta [`qa_android.current(wait=30)`](../tools/qa_android.py). Para diagnóstico, `python3 -IB tools/qa_android.py` imprime solo el estado. La espera reintenta desconexión, transporte cambiado, servidor ausente y estado offline. Cada consulta tiene su propio timeout. Si faltan permisos RSA, hay ambigüedad o se pierde el foco, detén la entrada.
+El productor consulta [`qa_android.current(wait=30)`](../tools/qa_android.py). Para diagnóstico, `python3 -IB tools/qa_android.py` imprime solo el estado. La espera reintenta desconexión, transporte cambiado, servidor ausente y estado offline. Cada consulta tiene su propio timeout. Si faltan permisos RSA, hay ambigüedad o se pierde el foco, detén la prueba.
 
-El resultado incluye el estado y una generación local al Job. `READY` exige el destino identificado, arranque completo, usuario 0 y foco en el paquete solicitado. Al cambiar la generación descarta la vinculación anterior. Antes de vincular de nuevo comprueba el perfil, el artefacto, la pantalla desbloqueada y el estado pendiente. No reenvíes acciones. El canal se cierra con el Job. Si el cliente ya conoce el arranque del emulador, puede incluir `instance` (SHA-256 hexadecimal del nombre del AVD y el identificador de arranque separados por un salto de línea, sin salto final).
+El resultado incluye el estado y una generación local al Job. `READY` exige el destino identificado, arranque completo, usuario 0 y foco en el paquete solicitado. Al cambiar la generación descarta la vinculación anterior. Antes de vincular de nuevo comprueba el perfil, el artefacto, la pantalla desbloqueada y el estado pendiente. El canal se cierra con el Job. Si el cliente ya conoce el arranque del emulador, puede incluir `instance` (SHA-256 hexadecimal del nombre del AVD y el identificador de arranque separados por un salto de línea, sin salto final).
 
-Sin una sesión instalada el canal solo comprueba el estado. Para actuar sobre una variante QA con recibo añade ambos campos a `android_qa`.
+Sin permiso de ventana ni recibo solo se consulta el estado. Para observar una variante QA que emite su propia escena, indica `receipt_id` sin `actions`. El identificador debe corresponder al recibo JSON privado de un Job exitoso del mismo principal y directorio. Incluye `stage=qa`, `profile`, `package`, `revision` (SHA completo), `sha256` del APK único verificado y `frame_channel`, un identificador aleatorio privado de 32 dígitos hexadecimales en minúsculas generado para esa ejecución. Unity usa el perfil `qa`. Expo admite perfiles de QA como `preview` con `platform=android` y `kind=apk`. Reserva `release` y `production` para producción.
 
-- `receipt_id` identifica un artefacto JSON privado de un Job exitoso del mismo principal y directorio. Incluye `stage` igual a `qa`, `profile`, `package`, `revision` (SHA completo) y `sha256` del APK único verificado. Unity usa el perfil `qa`. Expo puede usar el nombre de su perfil de QA, por ejemplo `preview`, con `platform=android` y `kind=apk`. Reserva `release` y `production` para producción.
-- `actions` asigna nombres de un solo uso a entradas concretas, por ejemplo `{"hit":{"action":"tap","pixels":[150,320]}}`. Para `drag` indica cuatro coordenadas en píxeles. Para `text` usa `value` con texto sintético alfanumérico ASCII y espacios, sin secretos.
+Vincula el canal a la misma instancia de la app al iniciarla. Tras `status, generation = qa_android.current()` con estado `READY`, usa `qa_android.frame(generation)` para observar los bytes PNG. El recibo tampoco autoriza entradas.
 
-En el Job, usa `status, generation = qa_android.current()`. Para `READY`, pasa `qa_android.action(generation, lambda frame: "hit")` a `Session.run` con la regla de la acción. El envío consume el nombre. Confirma el efecto mediante una observación posterior antes de continuar.
+El protocolo de la escena de QA usa el socket abstracto Android `lab` seguido del identificador. La app acepta únicamente al proveedor del sistema, vacía su cola al conectar y deja de emitir al perder foco o bloquearse. Cada render incluye secuencia creciente, duración de codificación en ns y tamaño del PNG en bytes (`!iqi`), seguidos de la imagen. El worker descarta el primer render en vuelo, limita cada imagen a 128 KiB y 300 ms de codificación y comprueba identidad, pantalla y artefacto antes y después de la observación. Una interrupción cierra el canal. Mantén un único lector por descriptor y serializa las capturas y las consultas de estado. No hay captura de la pantalla completa ni puerto reenviado.
 
-Para observar una variante que emite su propia escena, el recibo verificado puede incluir `frame_channel`, un identificador aleatorio privado de 32 dígitos hexadecimales en minúsculas generado por el preparador para esa ejecución. Vincúlalo a la misma instancia de la app al iniciarla. Pasa `lambda: qa_android.frame(generation)` como observación de `Session.run`. Define la condición y el efecto sobre los bytes PNG de la app. Ajusta el plazo para incluir la validación del APK y la consulta del foco. La respuesta de Android al envío solo acredita el intento.
-
-El protocolo de la escena de QA usa el socket abstracto Android `lab` seguido del identificador. La app acepta únicamente al proveedor del sistema, vacía su cola al conectar y deja de emitir al perder foco o bloquearse. Cada render incluye secuencia creciente, duración de codificación en ns y tamaño del PNG en bytes (`!iqi`), seguidos de la imagen. El worker descarta el primer render en vuelo, limita cada imagen a 128 KiB y 300 ms de codificación y comprueba identidad, pantalla y artefacto antes y después de la observación. Una interrupción cierra el canal. Mantén un único lector por descriptor y serializa sus llamadas con las acciones y las consultas de estado. No hay captura de la pantalla completa ni puerto reenviado.
-
-Tras un reinicio natural de WSL, comprueba el resultado del Job previo. `INTERRUPTED` con `boot_changed` libera la reserva y exige verificar efectos. Si el encargo sigue vigente, comprueba el registro y el destino con un Job nuevo. Reconcilia la aplicación antes de autorizar otra entrada. Nunca reinicies WSL con Jobs activos para ensayar esta recuperación.
+Tras un reinicio natural de WSL, comprueba el resultado del Job previo. `INTERRUPTED` con `boot_changed` libera la reserva y exige verificar efectos. Si el encargo sigue vigente, comprueba el registro y el destino con un Job nuevo. Comprueba el estado de la aplicación antes de reanudar la prueba. Nunca reinicies WSL con Jobs activos para ensayar esta recuperación.
 
 ### Instalar y retirar una variante QA
 
 Usa `apk_id` solo con autorización para instalar, abrir y retirar una variante descartable en un destino limpio. Sin este campo el worker conserva la instalación existente. El Bridge necesita `ANDROID_HOME` con `aapt` y `apksigner`.
 
 1. Comprueba la procedencia y la política de QA de la revisión. Usa el verificador de [Expo](../docs/EXPO.md) o [Unity](../docs/UNITY.md). En el mismo Job exitoso registra por separado el APK y su recibo con `register_artifact`. Conserva los dos identificadores privados. Comprueba el tamaño y el SHA-256 contra los bytes aprobados.
-2. En un Job del mismo principal y raíz incluye el destino de `android_qa`, el `package` exacto, `receipt_id` del JSON y `apk_id` del binario. El recibo incluye además `platform=android`, `kind=apk`, `version_code` en texto decimal y `signer` en SHA-256 hexadecimal. Omite `actions` para probar únicamente el arranque. Si la escena requiere `frame_channel`, el worker pasa el extra `channel` con el prefijo `lab`.
+2. En un Job del mismo principal y raíz incluye el destino de `android_qa`, el `package` exacto, `receipt_id` del JSON y `apk_id` del binario. El recibo incluye además `platform=android`, `kind=apk`, `version_code` en texto decimal y `signer` en SHA-256 hexadecimal. Omite `actions`. Para probar solo el arranque basta con el recibo sin canal de imagen. Si la escena requiere `frame_channel`, el worker pasa el extra `channel` con el prefijo `lab`.
 3. El worker coteja los bytes con el recibo, el arranque, el usuario 0, el desbloqueo y la ausencia previa del paquete. Instala sin permitir reemplazos, verifica de nuevo el digest, abre la actividad de inicio y exige foco en la app. El escenario puede consultar `qa_android.current()` desde su canal privado.
 4. Al terminar, incluso con fallo o cancelación, se retira la variante propia y se comprueba su ausencia. Si cambió el transporte, el registro o el APK, o se perdió la respuesta, puede quedar una instalación pendiente. Ante `ANDROID_PACKAGE_UNCONFIRMED` o una interrupción del worker revisa el mismo destino y los bytes antes de continuar. No repitas la instalación ni retires una aplicación de procedencia incierta. El campo `cleanup` describe el árbol de procesos.
 

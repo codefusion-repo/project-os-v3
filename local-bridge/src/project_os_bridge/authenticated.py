@@ -69,46 +69,11 @@ FrameId = Annotated[StrictStr, Field(pattern="^[0-9a-f]{32}$")]
 Coordinate = Annotated[StrictInt, Field(ge=0, le=1000)]
 
 
-Pixel = Annotated[StrictInt, Field(ge=0, le=16383)]
-InputName = Annotated[StrictStr, Field(pattern=r"^[a-zA-Z0-9_.-]{1,48}$")]
-
-
-class Touch(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    action: Literal["tap", "drag"]
-    pixels: Annotated[list[Pixel], Field(min_length=2, max_length=4)]
-
-
-class TypeText(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    action: Literal["text"]
-    value: Annotated[StrictStr, Field(pattern=r"^[a-zA-Z0-9 ]{1,120}$")]
-
-
 class InstalledApp(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["observe", "interact"]
+    action: Literal["observe"]
     source: Literal["play", "local", "any"] = "any"
     version_code: Annotated[StrictInt, Field(ge=1, le=2**63 - 1)] | None = None
-
-
-GestureLimit = Annotated[StrictInt, Field(ge=1, le=100)]
-
-
-class LiveApp(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    action: Literal["live"]
-    source: Literal["play", "local"]
-    version_code: Annotated[StrictInt, Field(ge=1, le=2**63 - 1)]
-    taps: Annotated[dict[InputName, Annotated[list[Coordinate], Field(min_length=2, max_length=2)]],
-                    Field(min_length=1, max_length=16)]
-    limit: GestureLimit
-
-
-class ExploreApp(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    action: Literal["explore"]
-    limit: GestureLimit
 
 
 class HelperUpdate(BaseModel):
@@ -118,6 +83,11 @@ class HelperUpdate(BaseModel):
     candidate: Annotated[StrictStr, Field(pattern="^[a-f0-9]{64}$")]
 
 
+class InstalledActions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    installed: InstalledApp | HelperUpdate
+
+
 class AndroidQA(BaseModel):
     model_config = ConfigDict(extra="forbid")
     usb_id: Annotated[StrictStr, Field(pattern=r"^(auto|[a-fA-F0-9]{4}:[a-fA-F0-9]{4})$")] | None = None
@@ -125,7 +95,7 @@ class AndroidQA(BaseModel):
     instance: Annotated[StrictStr, Field(pattern=r"^[a-f0-9]{64}$")] | None = None
     receipt_id: FrameId | None = None
     apk_id: FrameId | None = None
-    actions: Annotated[dict[InputName, Touch | TypeText | InstalledApp | LiveApp | ExploreApp | HelperUpdate], Field(min_length=1, max_length=32)] | None = None
+    actions: InstalledActions | None = None
     package: Annotated[StrictStr, Field(max_length=255, pattern=r"^[a-zA-Z][A-Za-z0-9_]*(\.[a-zA-Z][A-Za-z0-9_]*)+$")]
 
 
@@ -147,12 +117,6 @@ class Gesture(BaseModel):
     frame_id: FrameId
     start: Point
     end: Point | None = None
-
-class NamedText(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    frame_id: FrameId
-    text_action: InputName
-
 
 
 class Filters(BaseModel):
@@ -323,33 +287,27 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
         For authorized Android QA choose exactly one destination. Use emulator="auto"
         for the only Windows emulator, or usb_id="auto" for the enrolled USB phone.
         Never ask for hardware identifiers. The Bridge pins the device and protects ADB.
-        For an authorized installed app use actions.installed with action "observe" or
-        "interact", source "play" or "local", and optional version_code. Use the
-        Luchtar window provider and visual_ttl_ms for visual_exchange. No APK changes.
-        For local visual decisions use action "live" with source, version_code, taps
-        (names mapped to [x,y] in 0..1000), limit (1..100) and no visual_ttl_ms.
-        With explicit permission to open and explore a third-party app, use
-        actions.installed={"action":"explore","limit":N} alone (1..100 gestures).
-        The local Job may tap or swipe the latest app frame. Omit visual_ttl_ms.
+        For assisted Android QA the tester opens and operates the app. Use
+        actions.installed with action "observe", optional source "play" or "local"
+        and optional version_code. Use the Luchtar window provider and visual_ttl_ms
+        for visual_exchange. The Android channel only returns status and app frames.
         Only with explicit owner approval, actions.installed.action="update_helper"
         updates the enrolled phone's existing Luchtar QA helper by two approved digests.
-        Otherwise inputs require an approved QA receipt and fixed one-shot names.
+        Use receipt_id for verified QA scenes or disposable APKs.
         Only supply apk_id with explicit permission to install, launch and remove a disposable QA APK.
-        visual_ttl_ms limits gesture age for Android windows or a cooperating QA producer.
+        visual_ttl_ms limits sample age for Android windows and gesture age for cooperating producers.
         """
         actor = actor_for_request()
 
         target = android_qa.model_dump(exclude_none=True) if android_qa is not None else None
         if target and target.get("actions"):
-            from .android_input import installed_grant
+            from .android_grants import installed_grant
             try:
                 window = installed_grant(target)
             except ValueError:
                 raise ToolError("ANDROID_INVALID_SESSION") from None
-            if window and (window.live or window.update) and visual_ttl_ms is not None:
+            if window.update and visual_ttl_ms is not None:
                 raise ToolError("ANDROID_INVALID_SESSION")
-            if window and window.interactive and visual_ttl_ms is None:
-                raise ToolError("ANDROID_VISUAL_REQUIRED")
         chat = conversation(ctx, actor)
         visual = None if visual_ttl_ms is None else {"ttl_ms": visual_ttl_ms, "binding": visual_binding()}
 
@@ -367,14 +325,14 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True,
                                           idempotent_hint=False, open_world_hint=True))
-    async def visual_exchange(job_id: StrictStr, gesture: Gesture | NamedText | None = None,
+    async def visual_exchange(job_id: StrictStr, gesture: Gesture | None = None,
                               samples: Annotated[StrictInt, Field(ge=1, le=4)] = 1,
                               interval_ms: Annotated[StrictInt, Field(ge=0, le=250)] | None = None,
                               playback: Playback | None = None) -> dict:
         """Sample an opted-in Job or apply one gesture then return fresh PNGs.
         Use the latest frame_id once. Coordinates are 0..1000, top left origin.
         Omit end for tap, include end for swipe. Never replay an uncertain action.
-        For installed Android apps, text_action selects an approved single-use text name instead of coordinates.
+        For installed Android apps omit gesture and playback. Only observation is available.
         interval_ms=0 requests the next sample immediately. Only frames with clock
         support playback: pause, resume, slow (1/4), step (1-60 ticks, then pause).
         Only step may accompany a gesture. Use the same frame_id for both.
@@ -395,8 +353,6 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
             if channel is None:
                 raise ValueError("VISUAL_UNAVAILABLE")
             action = gesture.model_dump() if gesture is not None else None
-            if action and "text_action" in action and not getattr(channel, "supports_text", False):
-                raise ValueError("ANDROID_TEXT_UNAVAILABLE")
             control = playback.model_dump() if playback is not None else None
             return channel.exchange(binding, action, samples, authorize,
                                     playback=control, interval_ms=interval_ms)
