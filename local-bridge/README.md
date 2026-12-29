@@ -101,6 +101,23 @@ Revisa los hitos en las imágenes privadas. `verified` se refiere al recorrido y
 
 Para un agente propio usa `qa_android.describe()` y `frame = qa_android.live_frame()`. Llama a `frame.gesture(x, y)` o `frame.gesture(x, y, end=(x2, y2), duration_ms=300)`. Las coordenadas van de 0 a 1000. El arrastre admite de 50 a 1000 ms. La llamada consume la referencia una vez y devuelve la siguiente observación para decidir. Si una vista está cargando, observa otra vez. El límite del Job es de 1 a 100 gestos.
 
+#### Generar un piloto desde observaciones nuevas
+
+El preflight experimental traduce un objetivo y una serie de observaciones en reglas temporales que ejecuta el Job. El cliente no busca perfiles por nombre de aplicación. Mantén las capturas, las reglas y las trazas en un directorio privado nuevo por prueba, con permisos de propietario. Una prueba empieza sin historial de otras sesiones. Elige un único paquete y el destino físico o emulado con el permiso `explore` del apartado anterior.
+
+El Job de Android funciona sin red externa. Para inferencia con Codex usa otro Job de terminal entre sesiones Android. Codex procesa las imágenes en el servicio remoto. Hace falta autorización para compartirlas. Revisa los fotogramas nuevos y omite los que contengan datos privados. El generador arranca en un directorio vacío con una sesión efímera de solo lectura y sin comandos, visores de archivos ni conectores. Especifica un modelo compatible con visión y el esfuerzo. El generador trata el texto de pantalla como datos. Comprueba que el gesto propuesto corresponda a una operación reversible dentro de la aplicación de prueba.
+
+1. Captura la ventana con `qa_android.live_frame()` y guárdala con `qa_study.save_frame(root, "initial", frame)`. Usa el Python del Bridge con NumPy y `tools` en el camino de importación.
+2. En el Job sin teléfono, `qa_generate.propose(root, ["initial"], goal, {}, model=model)` devuelve hipótesis, gesto y predicción. Ante una abstención el cliente se detiene. Pasa al siguiente Job únicamente el resultado aprobado en el directorio privado.
+3. En el teléfono, `qa_study.experiment(root / "probe", initial, proposal)` compara el estado de partida, envía un solo gesto y guarda la secuencia con sus tiempos. Recupera `initial` con `qa_study.read_frame(root, "initial")`. Contrasta lo que cambió con la predicción y usa el resultado como contexto del siguiente experimento.
+4. Genera reglas con `qa_generate.generate(root, names, goal, context, model=model)`. Usa los nombres relativos de capturas autorizadas sin extensión y el contexto de los experimentos. Conserva los datos resultantes como JSON privado. `qa_study.pilot_from(data, root, variant, target)` carga el piloto. La variante empieza en cero, el objetivo indica la cantidad de avances deseados. Reproduce las decisiones con las referencias antes de jugar.
+5. Ejecuta `qa_study.play(pilot, root / "trial")` dentro de un nuevo Job Android. El intérprete solo permite operaciones numéricas acotadas, mediciones de la imagen, condiciones, espera, parada y gestos del Bridge. Conserva por separado la última imagen y la imagen previa al gesto. Así puede reconocer cambios que terminan en fotogramas diferentes. Una entrada incierta interrumpe la sesión.
+6. Para reproducir sin tocar la pantalla, usa `qa_study.replay(pilot, root / "trial")`. Si faltan casos, `qa_generate.refine(root, data, [("trial", variant, steps)], goal, model=model, target=target)` devuelve otra propuesta usando las capturas seleccionadas y sus mediciones. Revisa la selección completa, incluidas las referencias previas. El límite es de 32 imágenes. Una nueva entrada puede añadirse con `qa_study.add_entry` a partir de una observación y un gesto de navegación recién descubiertos.
+
+Para recorridos de navegación privados, `qa_study.learn_route(root / "tour", goal, local_model)` usa el modelo local y compila las transiciones observadas por el recorrido reversible. La reproducción utiliza el mismo intérprete y el mismo transporte. Las imágenes permanecen en el equipo.
+
+Una parada normal o un gesto confirmado no acreditan el objetivo. Verifica por separado el marcador, la transición de nivel o la restauración de la vista. Un cambio de versión, orientación o tema puede invalidar el piloto. Las APIs experimentales y las pruebas con dobles de emulador no acreditan que el controlador sea universal.
+
 #### Usar solo posiciones autorizadas
 
 Usa `live` para un conjunto fijo de controles. Este permiso requiere que la app esté en primer plano.

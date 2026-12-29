@@ -150,13 +150,14 @@ class Session:
             raise Inconclusive("observation_limit")
         self._update(qa_android.live_frame())
 
-    def send(self, point, end=None):
+    def send(self, point, end=None, duration_ms=None):
         if self.sent >= self.limit:
             raise Inconclusive("gesture_limit")
         start = time.monotonic()
         decision_ms = round(1000 * (start - self.received), 1)
         try:
-            result = self.frame.gesture(*point, end=end)
+            options = {} if duration_ms is None else {"duration_ms": duration_ms}
+            result = self.frame.gesture(*point, end=end, **options)
         except RuntimeError as exc:
             if str(exc) == "VISUAL_STALE_FRAME":
                 raise Inconclusive("stale") from exc
@@ -302,13 +303,13 @@ def explore_scenes(goal, model, session, playing):
     return dict(status="limit", sent=session.sent)
 
 
-def explore(goal, model):
+def explore(goal, model, *, session_type=None):
     started = time.monotonic()
     try:
         task = model.plan(goal)
     except (Inconclusive, ValueError):
         return dict(status="inconclusive", reason="unknown_task", sent=0)
-    session = Session(qa_android.describe()["gesture_limit"])
+    session = (session_type or Session)(qa_android.describe()["gesture_limit"])
     try:
         while session.frame.pixels == session.frame.pixels[:2] * (session.frame.width * session.frame.height):
             session.observe()
