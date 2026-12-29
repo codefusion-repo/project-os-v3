@@ -55,6 +55,18 @@ class Structure(unittest.TestCase):
         memory = adapter.partition('## Memoria de este proyecto')[2]
         self.assertEqual(memory.strip(), '```json\n{"project_ref": ""}\n```')
 
+    def test_guide_navigation(self):
+        guide = (ROOT / "README.md").read_text()
+        index = guide.split("## Instalar y actualizar", 1)[0]
+        for section in ("instalar-y-actualizar", "configuración-inicial", "primera-tarea",
+                        "proyectos-y-memoria", "integraciones-y-herramientas",
+                        "job-monitor", "qa-android-asistido", "actualización-y-recuperación",
+                        "si-algo-falla"):
+            self.assertIn(f"](#{section})", index)
+        self.assertEqual(guide.count("https://luchtar.codefusion.cl/luchtar-install.ps1"), 1)
+        self.assertNotIn("](docs/PRODUCT.md", guide)
+        self.assertNotIn("](local-bridge/README.md", guide)
+
     def test_relative_markdown_links(self):
         for path in ROOT.rglob('*.md'):
             if '.git' in path.parts or '.project-os' in path.parts:

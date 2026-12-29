@@ -34,13 +34,13 @@ Desde la raíz del kit, `python3 -IB tools/qa.py "$PROYECTO"` devuelve la raíz 
 
 | Proyecto | Selección |
 |---|---|
-| [Unity](../docs/UNITY.md) | Estructura del proyecto y versión exacta del Editor. |
-| [Flutter y Flame](../docs/FLUTTER.md) | Para [Android instalado](#probar-una-app-instalada-en-android) usa la ventana externa. En Web el SDK lee el manifiesto y el lock. Usa `--entry main_qa.dart` si hay varias entradas. La dependencia directa resuelta distingue Flame. |
-| [Expo](../docs/EXPO.md) | App npm con lock y perfil `qa`. Para nombres personalizados usa `--policy "$POLITICA"`. La configuración dinámica y el APK se comprueban en el flujo de compilación. |
+| [Unity](../docs/PRODUCT.md#unity-6) | Estructura del proyecto y versión exacta del Editor. |
+| [Flutter y Flame](../docs/PRODUCT.md#flutter-y-flame) | Para [Android instalado](#probar-una-app-instalada-en-android) usa la ventana externa. En Web el SDK lee el manifiesto y el lock. Usa `--entry main_qa.dart` si hay varias entradas. La dependencia directa resuelta distingue Flame. |
+| [Expo](../docs/PRODUCT.md#expo-y-react-native) | App npm con lock y perfil `qa`. Para nombres personalizados usa `--policy "$POLITICA"`. La configuración dinámica y el APK se comprueban en el flujo de compilación. |
 
 ### Probar una app instalada en Android
 
-Para **QA asistido con Luchtar QA**, la persona maneja la app y el agente [graba la sesión con logs](#grabar-una-sesión-asistida) con autorización. Si solo se necesita una imagen puntual, usa `observe`. En Android 14 o posterior, el [auxiliar de Luchtar](../tools/android-window/README.md) permite usar una app ya instalada, de Play o local, sin instrumentarla.
+La persona maneja la aplicación. Consulta los [requisitos de Luchtar QA](../README.md#preparar-un-dispositivo) y elige observación puntual o [grabación asistida](#grabar-una-sesión-asistida).
 
 #### Observación puntual sin grabación
 
@@ -72,9 +72,9 @@ Los clientes anteriores deben dejar los gestos a la persona. El Bridge rechaza l
 
 ### Grabar una sesión asistida
 
-Prepara el [auxiliar 1.3](../tools/android-window/README.md) desde **QA Android → Instalar o verificar Luchtar QA** y usa accesibilidad activa en un Android que permita compartir una aplicación. Acuerda el caso y un resultado observable. La persona abre la app con datos de prueba y la maneja. El mismo flujo sirve para apps y juegos. Para un único emulador sustituye `usb_id` por `emulator` con valor `auto`.
+Para grabar se necesita el [auxiliar 1.3](../README.md#preparar-un-dispositivo). Para un único emulador sustituye `usb_id` por `emulator` con valor `auto`.
 
-Inicia la sesión una sola vez, desde el agente o desde [QA Android en la TUI](../docs/PRODUCT.md#qa-android). Si la otra parte ya la inició, sigue el mismo Job. Desde Browser Chat consulta los Jobs recientes por etiqueta y confirma que corresponden a la prueba. Para iniciar usa `submit_terminal_job` y para seguirla lee stdout mediante `get_job_evidence`. El siguiente ejemplo autoriza 30 segundos.
+Inicia la sesión una sola vez, desde el agente o desde [QA Android en la TUI](../README.md#grabar-una-sesión-asistida). Si la otra parte ya la inició, sigue el mismo Job. Desde Browser Chat consulta los Jobs recientes por etiqueta y confirma que corresponden a la prueba. Para iniciar usa `submit_terminal_job` y para seguirla lee stdout mediante `get_job_evidence`. El siguiente ejemplo autoriza 30 segundos.
 
 ```json
 {
@@ -102,6 +102,37 @@ Los logs cubren como máximo el intervalo solicitado desde el inicio, con extrem
 
 La grabación es H.264 sin audio, con resolución máxima de 1280 píxeles en el lado largo. El origen de tiempo es el inicio del grabador en el teléfono. `duration_gap_ms` compara el tiempo transcurrido con la duración del MP4. No mide el retardo exacto del primer fotograma. Los mensajes de `main` y `crash` se recuperan del búfer de [logcat](https://developer.android.com/tools/logcat) al terminar y se filtran por identidad de la app e intervalo. El búfer puede rotar y una app puede no emitir mensajes. Cero eventos no demuestra ausencia de errores.
 
+### Contrato del auxiliar Android
+
+Conserva la clave local y los recibos en `~/.local/state/luchtar/window-signing`. No se usa la clave de Google Play. Si la huella es desconocida o el dispositivo tiene una versión anterior, conserva la instalación y revisa la procedencia antes de actualizar.
+
+#### Actualizar el auxiliar existente
+
+Para compilar sin instalar usa `python3 -IB tools/android-window/build.py` en la raíz del kit. Con `--out "$PRIVATE/LuchtarQA.apk"` se firma un APK nuevo en un directorio privado fuera de Git y se informan el tamaño y el SHA-256.
+
+Solo con permiso explícito del propietario, genera el APK desde la revisión verificada con la misma identidad local. Conserva el archivo privado como `<sha256>.apk` junto a su recibo de compilación en el directorio de firma. Confirma el paquete, la firma, la huella anterior y la nueva. La versión 1.3 añade únicamente `FOREGROUND_SERVICE` y `FOREGROUND_SERVICE_MEDIA_PROJECTION` para grabar con consentimiento. Requiere autorización explícita para esa actualización y un Bridge compatible. Para la operación de actualización usa un Job separado con un comando inocuo, el teléfono registrado y sin canal visual.
+
+```json
+{
+  "android_qa": {
+    "usb_id": "auto",
+    "package": "dev.luchtar.window",
+    "actions": {"installed": {
+      "action": "update_helper", "previous": "<huella anterior>", "candidate": "<huella nueva>"
+    }}
+  }
+}
+```
+
+El Bridge exige recibos locales para ambos APK, contrasta la instalación anterior y vuelve a comprobar los bytes al terminar. Android verifica la firma al reemplazar el auxiliar. El Bridge no desinstala el paquete ni concede permisos mediante ADB. Si el resultado es incierto, verifica el estado instalado antes de cualquier otro intento. Si Android desactivó el servicio, el propietario debe habilitarlo de nuevo.
+
+#### Qué se comparte
+
+El proveedor solo acepta lectura del usuario shell con permiso de diagnóstico. No recibe órdenes de entrada, no tiene Internet, no persiste imágenes ni procesa eventos de accesibilidad. Usa [takeScreenshotOfWindow](https://developer.android.com/reference/android/accessibilityservice/AccessibilityService#takeScreenshotOfWindow(int,%20java.util.concurrent.Executor,%20android.accessibilityservice.AccessibilityService.TakeScreenshotCallback)) y devuelve un PNG acotado a 128 KiB. Reduce la resolución conservando la proporción.
+El Bridge comprueba el paquete, la actividad, el instalador, el conjunto de APK, la versión y el auxiliar. La persona abre la app y realiza los pasos. El modo `observe` sigue usando la misma lectura puntual de `frame/<paquete>` que las versiones 1.1 y 1.2.
+
+Para [grabar una sesión asistida](#grabar-una-sesión-asistida), la versión 1.3 abre el diálogo de [MediaProjection](https://developer.android.com/media/grow/media-projection). Elige únicamente la app solicitada, nunca la pantalla completa. Si el sistema no ofrece esa opción, cancela. El servicio en primer plano graba sin audio en un descriptor temporal sin nombre. Solo el lector de shell vinculado a esa sesión recibe el MP4. El Bridge recoge los logs de la app en el equipo local. El auxiliar no pide acceso al micrófono, a Internet ni a logcat.
+
 ### Recuperar la detección del teléfono
 
 Para un encargo autorizado, incluye `android_qa` en `submit_terminal_job` con el `package` de QA y **un solo destino**. El Bridge [protege el acceso a ADB](SECURITY.md#adb-de-windows-por-job) automáticamente. Con aislamiento disponible, comparte las siete plazas con otros proyectos y solo un Job usa el canal Android a la vez. Prepara dependencias y artefactos antes de enviar el escenario.
@@ -127,7 +158,7 @@ Tras un reinicio natural de WSL, comprueba el resultado del Job previo. `INTERRU
 
 Usa `apk_id` solo con autorización para instalar, abrir y retirar una variante descartable en un destino limpio. Sin este campo el worker conserva la instalación existente. El Bridge necesita `ANDROID_HOME` con `aapt` y `apksigner`.
 
-1. Comprueba la procedencia y la política de QA de la revisión. Usa el verificador de [Expo](../docs/EXPO.md) o [Unity](../docs/UNITY.md). En el mismo Job exitoso registra por separado el APK y su recibo con `register_artifact`. Conserva los dos identificadores privados. Comprueba el tamaño y el SHA-256 contra los bytes aprobados.
+1. Comprueba la procedencia y la política de QA de la revisión. Usa el verificador de [Expo](../docs/PRODUCT.md#expo-y-react-native) o [Unity](../docs/PRODUCT.md#unity-6). En el mismo Job exitoso registra por separado el APK y su recibo con `register_artifact`. Conserva los dos identificadores privados. Comprueba el tamaño y el SHA-256 contra los bytes aprobados.
 2. En un Job del mismo principal y raíz incluye el destino de `android_qa`, el `package` exacto, `receipt_id` del JSON y `apk_id` del binario. El recibo incluye además `platform=android`, `kind=apk`, `version_code` en texto decimal y `signer` en SHA-256 hexadecimal. Omite `actions`. Para probar solo el arranque basta con el recibo sin canal de imagen. Si la escena requiere `frame_channel`, el worker pasa el extra `channel` con el prefijo `lab`.
 3. El worker coteja los bytes con el recibo, el arranque, el usuario 0, el desbloqueo y la ausencia previa del paquete. Instala sin permitir reemplazos, verifica de nuevo el digest, abre la actividad de inicio y exige foco en la app. El escenario puede consultar `qa_android.current()` desde su canal privado.
 4. Al terminar, incluso con fallo o cancelación, se retira la variante propia y se comprueba su ausencia. Si cambió el transporte, el registro o el APK, o se perdió la respuesta, puede quedar una instalación pendiente. Ante `ANDROID_PACKAGE_UNCONFIRMED` o una interrupción del worker revisa el mismo destino y los bytes antes de continuar. No repitas la instalación ni retires una aplicación de procedencia incierta. El campo `cleanup` describe el árbol de procesos.

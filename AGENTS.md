@@ -10,6 +10,6 @@ Si no puedes verificar la procedencia y la revisión, detén las mutaciones e in
 
 ### Documentación de Luchtar
 
-El [README](README.md) cubre el recorrido completo de usuario. Consulta [producto y CLI](docs/PRODUCT.md), [MCP](local-bridge/README.md), [seguridad](local-bridge/SECURITY.md), [aceptación y recuperación](local-bridge/WSL-VALIDATION.md) y [despliegues](local-bridge/WEB-DEPLOYMENT.md) según el contrato afectado.
+El [README](README.md) cubre el recorrido completo de usuario. Consulta [producto y CLI](docs/PRODUCT.md), [MCP](local-bridge/README.md), [seguridad](local-bridge/SECURITY.md), [aceptación y recuperación](local-bridge/WSL-VALIDATION.md) y [despliegues](docs/PRODUCT.md#despliegue-web) según el contrato afectado.
 
 Mantén una fuente por tema. Integra primero en la existente, elimina material sustituido y actualiza enlaces, anchors, sitio, código y pruebas en el mismo cambio. Contrasta instrucciones con implementación y fuentes oficiales. Distingue Luchtar de su metodología Project OS. Conserva identificadores técnicos y atribuciones. Usa Git para la historia. No publiques configuración privada ni acredites aceptación física mediante documentación.
