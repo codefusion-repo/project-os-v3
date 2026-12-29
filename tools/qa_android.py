@@ -1,7 +1,10 @@
 """Use only the status, app frames and named inputs granted to this Android QA Job."""
 import argparse
 from contextlib import suppress
+import json
 import os
+import re
+import select
 import socket
 import time
 
@@ -37,6 +40,8 @@ def frame(generation):
     started = time.monotonic_ns()
     data = _request(f"@{generation}".encode("ascii"), MAX_IMAGE + 1)
     if not data.startswith(PNG) or len(data) > MAX_IMAGE:
+        if re.fullmatch(rb"ANDROID_[A-Z0-9_]{1,64}", data):
+            raise RuntimeError(data.decode("ascii"))
         raise RuntimeError("ANDROID_FRAME_UNAVAILABLE")
     return Observation(started, data)
 
@@ -65,10 +70,42 @@ def action(generation, select):
     return TimedAction(send)
 
 
+def describe():
+    """Installed-window sessions only. The dispatcher strips paths, hashes and device IDs."""
+    reply = _request(b"#", 2048)
+    if re.fullmatch(rb"ANDROID_[A-Z0-9_]{1,64}", reply):
+        raise RuntimeError(reply.decode("ascii"))
+    if not reply.startswith(b"{"):
+        raise RuntimeError("ANDROID_WINDOW_SESSION_REQUIRED")
+    return json.loads(reply)
+
+
+def installed(seconds=0):
+    """Hold the Job open for visual_exchange. This process cannot issue ADB operations."""
+    if not 0 <= seconds <= 600:
+        raise ValueError("ANDROID_SESSION_DURATION")
+    try:
+        info = describe()
+    except RuntimeError as exc:
+        print(str(exc), flush=True)
+        return 1
+    print(json.dumps({"status": "READY", **info}), flush=True)
+    if seconds:
+        fd = int(os.environ["PROJECT_OS_ANDROID_FD"])
+        if select.select([fd], [], [], seconds)[0]:
+            print("ANDROID_SESSION_ENDED", flush=True)
+            return 1
+    return 0
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wait", type=int, default=30)
+    parser.add_argument("--installed", action="store_true")
+    parser.add_argument("--serve", type=int, default=0)
     args = parser.parse_args()
+    if args.installed or args.serve:
+        raise SystemExit(installed(args.serve))
     status, _ = current(args.wait)
     print(status)
     raise SystemExit(0 if status == "READY" else 1)

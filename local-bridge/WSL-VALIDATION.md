@@ -50,6 +50,13 @@ Guarda el trabajo de todas las cargas WSL antes de cerrar la VM por un cambio gl
 
 5. En una instancia de prueba realiza el [traspaso de memoria](../docs/PRODUCT.md#memoria-compartida) con dos proyectos y datos sintéticos. Usa un único túnel y el mismo operador. Agrupa frontend y backend, y deja un tercer repositorio en otro proyecto. Comprueba que **Guardar proyecto** aplica la selección sin pedir otra vez el nombre y que **Volver** cancela antes de guardar. Comprueba que el bloque de alta solo contiene `project_ref` y que el primer chat sin referencia no puede acceder. Escribe en frontend y lee desde backend y otro chat. Comprueba versiones, reintentos, sugerencias, búsqueda y relaciones. Intenta cambiar de destino, usar otro operador y abrir el checkout ajeno desde un Job. Revoca el proyecto entre admisión y ejecución y verifica que el segundo proyecto sigue disponible. Repite el alta con datos de la 2.8 y confirma que se conservan originales y relaciones sin duplicar notas.
 
+### Ventana Android instalada
+
+1. Usa el [procedimiento del auxiliar](../tools/android-window/README.md) en un dispositivo de pruebas autorizado. Verifica el permiso, la versión, el origen, la actividad exacta y el número de APK. Conserva esos datos para compararlos al terminar.
+2. Prueba la misma [sesión](README.md#probar-una-app-instalada-en-android) en modo observación e interacción. Comprueba que un paquete distinto, pérdida de foco, bloqueo, superficie protegida, superposición, texto sin editor y referencia caducada impidan la entrada. Usa datos sintéticos y ventanas de laboratorio para los controles negativos.
+3. Con la aplicación autorizada compara el menú inicial, una vista secundaria, una lista antes y después de deslizar y el regreso al menú. En un juego comprueba un control con fotogramas anterior y posterior. No actúes sobre compras, cuentas o confirmaciones sensibles. Verifica el cierre del Job y que se conserve la misma instalación.
+
+
 ### Evaluación de recuperación
 
 En una instancia de prueba, consulta desde MCP un tema escrito por la CLI y viceversa. Comprueba una corrección del mismo tema, un vínculo a la versión anterior y una sugerencia sin cambios en el cursor. Con el modelo ausente o alterado se conserva la consulta por palabras. Con los [dos archivos verificados](README.md#modelo-local-opcional), comprueba el identificador de modelo y la recuperación por significado.

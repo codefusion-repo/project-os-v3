@@ -1,0 +1,3 @@
+<resources>
+    <string name="disclosure">Para pruebas por USB, el ordenador autorizado puede solicitar capturas de la ventana de aplicación activa. Android concede acceso sensible a las ventanas. Luchtar QA comprueba el paquete y rechaza pantallas protegidas. No guarda imágenes ni usa Internet. Desactiva el servicio cuando no lo necesites.</string>
+</resources>

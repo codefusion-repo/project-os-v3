@@ -24,6 +24,14 @@ class Grant(NamedTuple):
     apk: Apk | None = None
 
 
+class InstalledGrant(NamedTuple):
+    source: str
+    version_code: int | None
+    interactive: bool
+    texts: dict[str, str]
+    apk: None = None
+
+
 def _input(spec):
     kind = spec["action"]
     if kind == "text" and re.fullmatch(r"[a-zA-Z0-9 ]{1,120}", spec["value"]):
@@ -49,11 +57,28 @@ def _apk(store, actor, ident, source, receipt):
     return Apk(path, activities[0])
 
 
+def installed_grant(target):
+    actions = dict(target.get("actions", {}))
+    modes = {name for name, spec in actions.items() if spec.get("action") in ("observe", "interact")}
+    if not modes:
+        return None
+    if modes != {"installed"} or "receipt_id" in target or "apk_id" in target:
+        raise ValueError("ANDROID_INVALID_SESSION")
+    spec = actions.pop("installed")
+    interactive = spec["action"] == "interact"
+    if actions and (not interactive or any(item.get("action") != "text" for item in actions.values())):
+        raise ValueError("ANDROID_INVALID_ACTION")
+    return InstalledGrant(spec.get("source", "any"), spec.get("version_code"), interactive,
+                          {key: _input(item) for key, item in actions.items()})
+
+
 def inputs(jobs, job, target):
     """The authenticated caller pins a verified receipt from this project's QA Job."""
     if not {"receipt_id", "actions", "apk_id"}.intersection(target):
         return None
     try:
+        if installed := installed_grant(target):
+            return installed
         actor = job["principal"]
         store = Artifacts(jobs)
         artifact = store.get(actor, target["receipt_id"])
@@ -94,11 +119,11 @@ def unlocked(package=None):
     return check.encode("ascii")
 
 
-def guarded_input(package, command, until):
+def guarded_input(package, command, until, *, verify=b""):
     # Read uptime after dumpsys. Prefix hundredths with 1 to avoid octal 08/09.
     seconds, fraction = divmod(until, 100)
     check = ("IFS=' .' read -r s f idle </proc/uptime && "
              'case "$s:$f" in *[!0-9:]*|:*) false ;; *:[0-9][0-9]) true ;; *) false ;; esac && '
              f'{{ test "$s" -lt {seconds} || '
              f'{{ test "$s" -eq {seconds} && test "1$f" -lt {100 + fraction}; }}; }}')
-    return unlocked(package) + b" && " + check.encode("ascii") + b" && input " + command.encode("ascii") + b" && echo SENT"
+    return unlocked(package) + b" && " + verify + check.encode("ascii") + b" && input " + command.encode("ascii") + b" && echo SENT"

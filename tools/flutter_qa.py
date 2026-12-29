@@ -1,4 +1,4 @@
-"""Inspect a Flutter app and build isolated Flutter/Flame web variants."""
+"""Inspect Flutter, build isolated web variants or use an authorized installed Android window."""
 import argparse
 import hashlib
 import json
@@ -278,6 +278,8 @@ def build(root, entry, profile, output, manifest):
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
+    android = commands.add_parser("android", help="QA externa de la aplicación instalada, sin compilar")
+    android.add_argument("--serve", type=int, default=0, help="Segundos para visual_exchange, hasta 600")
     check = commands.add_parser("check")
     add = commands.add_parser("flame-add")
     add.add_argument("--version", required=True)
@@ -296,6 +298,11 @@ def main():
     audit.add_argument("--signature", type=Path)
     audit.add_argument("--public-key", type=Path)
     options = parser.parse_args()
+    if options.command == "android":
+        import sys
+        sys.path.insert(0, str(ADAPTER.parent))
+        from qa_android import installed
+        raise SystemExit(installed(options.serve))
     if options.command in ("build", "verify"):
         target = web_profile(options.policy, options.profile)
         require(options.entry in (None, target["entry"]), "La entrada contradice el perfil")
