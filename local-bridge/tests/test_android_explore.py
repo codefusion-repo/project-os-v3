@@ -44,47 +44,57 @@ class ExploreTests(unittest.TestCase):
                 self.assertEqual(device.perform.call_args.args[1], (10, 20, 110, 220, 300))
                 self.assertEqual(device.capture.call_count, 3)
 
+    def frame(self, value=0):
+        # Use the actual RGB565 format so the session can compare outcomes.
+        color = (value % 65536).to_bytes(2, "big")
+        return Mock(width=2, height=2, pixels=color * 3 + b"\x00\x01")
+
     def test_blank_and_incomplete_frames_resume_without_input(self):
         model = self.agent.LocalModel("/unused")
         blank = Mock(width=2, height=1, pixels=bytes(4))
-        loading = Mock(width=2, height=1, pixels=b"\\0\\0\\0\\1")
-        ready = Mock(width=2, height=1, pixels=loading.pixels)
+        loading, ready = self.frame(), self.frame()
+        ready.gesture.return_value = self.frame(65535)
         self.client.live_frame.side_effect = [blank, loading, ready]
         self.client.describe.return_value = {"gesture_limit": 1}
-
-        def reply(prediction):
-            return json.dumps({"choices": [{"message": {"content": prediction}}]}).encode()
-
+        predictions = iter(['{"task":"inspect"}', '{"label":"loading"}', '{"label":"Go","x":5,"y":7}'])
         response = Mock(status=200)
-        response.read.side_effect = [reply('{"label":"loading"}'), reply('{"label":"Go","x":5,"y":7}')]
+        response.read.side_effect = lambda _: json.dumps(
+            {"choices": [{"message": {"content": next(predictions)}}]}).encode()
         with patch.object(model, "request") as request, patch.object(model, "getresponse", return_value=response):
             self.assertEqual(self.agent.explore("Explore", model), {"status": "limit", "sent": 1})
-        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_count, 3)
         blank.gesture.assert_not_called()
         loading.gesture.assert_not_called()
         ready.gesture.assert_called_once_with(5, 7, end=None)
 
-    def test_bad_model_coordinates_do_not_end_the_session_or_replay_the_prediction(self):
-        old, ready = Mock(), Mock()
-        old.gesture.side_effect = ValueError("ANDROID_COORDINATES")
-        self.client.live_frame.side_effect = [old, ready]
-        self.client.describe.return_value = {"gesture_limit": 1}
-        model = Mock()
-        model.decide.side_effect = [{"label": "Next", "x": [1, 2], "y": [3]},
-                                    {"label": "Next", "x": 7, "y": 9}]
-        self.assertEqual(self.agent.explore("Explore", model), {"status": "limit", "sent": 1})
-        ready.gesture.assert_called_once_with(7, 9, end=None)
-
     def test_waiting_never_removes_the_observation_bound(self):
         model = Mock()
+        model.plan.return_value = "inspect"
         model.decide.return_value = {"wait": True}
-        self.assertEqual(self.agent.explore("Explore", model), {"status": "observation_limit", "sent": 0})
+        self.client.live_frame.return_value = self.frame()
+        self.assertEqual(self.agent.explore("Explore", model)["reason"], "control_not_located")
+        self.assertEqual(model.decide.call_count, 5)
         self.client.live_frame.return_value.gesture.assert_not_called()
 
-    def test_next_decision_uses_the_returned_frame_without_an_extra_capture(self):
-        first = self.client.live_frame.return_value
-        second = first.gesture.return_value
+    def test_moving_scene_cannot_bypass_observation_limit(self):
+        from itertools import cycle
         model = Mock()
+        model.plan.return_value = "inspect"
+        model.decide.return_value = {"wait": True}
+        first, second = self.frame(), self.frame(65535)
+        self.client.live_frame.side_effect = cycle((first, second))
+        self.assertEqual(self.agent.explore("Explore", model)["reason"], "observation_limit")
+        first.gesture.assert_not_called()
+        second.gesture.assert_not_called()
+
+    def test_next_decision_uses_the_returned_frame_without_an_extra_capture(self):
+        first = self.frame()
+        second = self.frame(65535)
+        first.gesture.return_value = second
+        second.gesture.return_value = self.frame(655)
+        self.client.live_frame.return_value = first
+        model = Mock()
+        model.plan.return_value = "inspect"
         model.decide.side_effect = [{"label": "Menu", "x": 432, "y": 876},
                                     {"label": "List", "x": 100, "y": 670, "end": [100, 260]}]
         result = self.agent.explore("Inspect the available options", model)
@@ -95,11 +105,12 @@ class ExploreTests(unittest.TestCase):
         second.gesture.assert_called_once_with(100, 670, end=[100, 260])
 
     def test_stale_replans_but_uncertain_input_never_replays(self):
-        old, current = Mock(), Mock()
+        old, current = self.frame(), self.frame()
         old.gesture.side_effect = RuntimeError("VISUAL_STALE_FRAME")
         current.gesture.side_effect = RuntimeError("ANDROID_INPUT_UNCONFIRMED")
         self.client.live_frame.side_effect = [old, current]
         model = Mock()
+        model.plan.return_value = "inspect"
         model.decide.side_effect = [{"label": "A", "x": 80, "y": 200},
                                     {"label": "B", "x": 120, "y": 180}]
         with self.assertRaisesRegex(RuntimeError, "UNCONFIRMED"):
@@ -108,10 +119,83 @@ class ExploreTests(unittest.TestCase):
         current.gesture.assert_called_once_with(120, 180, end=None)
         self.assertEqual(model.decide.call_count, 2)
 
+    def test_bad_model_coordinates_observe_again_without_input(self):
+        model = self.agent.LocalModel("/unused")
+        first = self.frame()
+        second = self.frame()
+        second.gesture.return_value = self.frame(65535)
+        self.client.live_frame.side_effect = [first, second]
+        self.client.describe.return_value = {"gesture_limit": 1}
+        with patch.object(model, "predict", side_effect=[{"task": "inspect"},
+                          {"label": "Next", "x": [1, 2], "y": [3]}, {"label": "Next", "x": 7, "y": 9}]):
+            self.assertEqual(self.agent.explore("Inspect", model)["sent"], 1)
+        first.gesture.assert_not_called()
+        second.gesture.assert_called_once_with(7, 9, end=None)
+
     def test_predictions_are_constrained_to_the_gesture_protocol(self):
         for text in ('{}', '{"stop":"blocked"}', '{"wait":true}'):
-            self.assertNotIn("x", self.agent.decision(text))
+            self.assertNotIn("x", self.agent.decision(json.loads(text)))
         for text in ('[]', '{"label":"target","x":1,"y":2}', '{"shell":"ignored"}',
-                     '{"label":"menu","x":10,"y":20,"end":[30]}'):
+                     '{"label":"menu","x":10,"y":20,"end":[30]}', '{"label":"menu","x":true,"y":150}',
+                     '{"label":"target1","x":1005,"y":20}'):
             with self.subTest(text=text), self.assertRaises(ValueError):
-                self.agent.decision(text)
+                self.agent.decision(json.loads(text))
+
+    def test_failed_gesture_is_never_replayed_on_a_similar_screen(self):
+        model = Mock()
+        model.plan.return_value = "inspect"
+        model.decide.return_value = {"label": "forward", "x": 100, "y": 200}
+        self.client.describe.return_value = {"gesture_limit": 5}
+        first = self.frame()
+        first.gesture.return_value = self.frame(65535)
+        first.gesture.return_value.gesture.side_effect = RuntimeError("ANDROID_INPUT_UNCONFIRMED")
+        self.client.live_frame.return_value = first
+        with self.assertRaisesRegex(RuntimeError, "UNCONFIRMED"):
+            self.agent.explore("Navigate", model)
+        first.gesture.return_value.gesture.assert_called_once()
+        self.client.live_frame.assert_called_once()
+
+    def test_no_model_report_can_self_certify_a_win(self):
+        model = Mock()
+        model.plan.return_value = "play"
+        model.game_action.return_value = {"stop": "win"}
+        self.client.live_frame.return_value = self.frame()
+        result = self.agent.explore("Play", model)
+        self.assertNotEqual(result["status"], "verified")
+        self.client.live_frame.return_value.gesture.assert_not_called()
+
+    def test_empty_game_prompts_and_logo_are_ignored(self):
+        model = Mock()
+        model.plan.return_value = "play"
+        model.game_action.side_effect = [{"label": "example.test", "x": 50, "y": 60},
+                                         {"wait": True}, {"stop": "unknown"}]
+        self.client.live_frame.return_value = self.frame()
+        self.assertEqual(self.agent.explore("Play", model)["sent"], 0)
+        self.client.live_frame.return_value.gesture.assert_not_called()
+
+    def test_scene_descriptions_and_sensitive_calls_are_not_actions(self):
+        for label in ("Run forward", "Score 3", "Tap to buy", "Watch ads", "Click settings"):
+            with self.subTest(label=label), patch.object(self.agent, "text_center") as locate:
+                self.assertIsNone(self.agent.game_point(None, dict(label=label, x=500, y=300)))
+                locate.assert_not_called()
+
+    def test_preflight_reuses_a_verified_visual_cue_locally(self):
+        # Two different visible views, then a return to the first control.
+        def tile(color):
+            frame = self.frame(color)
+            frame.width = frame.height = 20
+            frame.pixels = (color.to_bytes(2, "big") * 9 + b"\x00\x00" * 2
+                            + color.to_bytes(2, "big") * 9) * 20
+            return frame
+        start, other, again = tile(65535), tile(2016), tile(65535)
+        start.gesture.return_value, other.gesture.return_value = other, again
+        again.gesture.return_value = tile(2016)
+        self.client.live_frame.return_value = start
+        self.client.describe.return_value = {"gesture_limit": 3}
+        model = Mock()
+        model.plan.return_value = "inspect"
+        model.decide.side_effect = [dict(label="open", x=500, y=500), dict(label="close", x=490, y=510)]
+        result = self.agent.explore("Inspect", model)
+        self.assertEqual(result["sent"], 3)
+        self.assertEqual(model.decide.call_count, 2)
+        again.gesture.assert_called_once_with(500, 500, end=None)

@@ -74,20 +74,30 @@ El [auxiliar 1.1](../tools/android-window/README.md) entrega imágenes pequeñas
 
 #### Explorar por objetivo
 
-Elige el paquete de la app, su destino y el objetivo. Con autorización para abrir la app y decidir gestos en ella, envía un único `submit_terminal_job` con el checkout como `cwd`. Este ejemplo usa un servidor local de llama.cpp con visión ya preparado en un socket Unix privado. Sustituye el socket por el del equipo. Para un emulador único sustituye `usb_id` por `emulator`, ambos con valor `auto`.
+El cliente experimental hace un preflight al iniciar cada prueba. Usa el Python del entorno del Bridge con NumPy y un servidor de llama.cpp con visión en un socket Unix privado. El cliente conserva lo aprendido solo en memoria hasta que termina el Job.
+
+Elige el paquete de la app, su destino y el objetivo. Con autorización para abrir la app y decidir gestos en ella, envía un único `submit_terminal_job` con el checkout como `cwd`. Sustituye el intérprete y el socket por los del equipo. Para un emulador único sustituye `usb_id` por `emulator`, ambos con valor `auto`.
 
 ```json
 {
-  "command": ["python3", "-B", "tools/qa_explore.py", "--socket", "/ruta/privada/model.sock", "Explora los menús y comprueba cómo se vuelve al inicio"],
+  "command": ["/ruta/privada/.venv/bin/python", "-B", "tools/qa_explore.py", "--socket", "/ruta/privada/model.sock", "Recorre las pestañas, prueba una función local reversible y vuelve al inicio"],
   "android_qa": {
     "usb_id": "auto",
     "package": "org.example.app",
-    "actions": {"installed": {"action": "explore", "limit": 6}}
+    "actions": {"installed": {"action": "explore", "limit": 10}}
   }
 }
 ```
 
 Si la app ya está visible, el Bridge continúa desde esa pantalla. En caso contrario pide a Android la actividad de inicio del paquete para el usuario principal, la abre una vez y espera a que la app tenga el foco. El permiso `explore` permite al Job elegir posiciones durante la sesión. No requiere un perfil de la app. Mantén el dispositivo desbloqueado y el modelo listo antes de iniciar el Job. Prueba solo tareas reversibles en un entorno de QA. Revisa el resultado de la tarea por separado de la cantidad de entradas enviadas.
+
+En un recorrido con pestañas, el cliente busca controles espaciados regularmente y una selección visible. Comprueba que cambian la selección y el contenido del destino. Si detecta una lista de ajustes y una fila con flecha, intenta abrir el panel y regresar con la flecha de navegación. Comprueba la restauración con la imagen previa. Este recorrido requiere una app de prueba donde esas acciones sean reversibles.
+
+En escenas nuevas el modelo propone acciones. El cliente conserva en memoria una referencia del control y su transición visual. En juegos busca una instrucción de entrada y puede asociarle un marcador circular. Tras la desaparición de un marcador intenta reconocer una única región parecida en otra posición. El modelo interviene cuando no reconoce la escena. Se permiten hasta seis gestos de exploración durante los primeros 60 segundos. Los gestos aprendidos consumen también el límite total del Job. Una imagen caducada exige volver a observar. Si el envío es incierto, termina la prueba sin repetirlo.
+
+Los menús sin selección visible, los gestos de precisión y los objetivos que cambian de apariencia pueden quedar fuera del alcance del agente. Un cambio de píxeles puede deberse a una animación. El cliente reutiliza la imagen del gesto y el auxiliar mantiene la validación de ventana. Los mensajes de tiempo cubren la decisión local y la primera imagen recibida. La preparación y las observaciones adicionales quedan fuera de esa medición.
+
+Revisa los hitos en las imágenes privadas. `verified` se refiere al recorrido y regreso observados. `partial` indica que faltó la prueba del panel. Una indicación de victoria del modelo por sí sola deja la ejecución en `stopped`. Un límite, una transición ambigua o un resultado sin confirmar dejan pendiente el objetivo. El tiempo de la primera imagen devuelta puede ser inferior al de la confirmación del efecto.
 
 Para un agente propio usa `qa_android.describe()` y `frame = qa_android.live_frame()`. Llama a `frame.gesture(x, y)` o `frame.gesture(x, y, end=(x2, y2), duration_ms=300)`. Las coordenadas van de 0 a 1000. El arrastre admite de 50 a 1000 ms. La llamada consume la referencia una vez y devuelve la siguiente observación para decidir. Si una vista está cargando, observa otra vez. El límite del Job es de 1 a 100 gestos.
 
