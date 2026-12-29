@@ -1535,6 +1535,8 @@ class ProductionAdministration(unittest.TestCase):
                "cwd": "/synthetic/folder", "created_at": "2026-12-08T00:00:00+00:00", "started_at": None}
         page = {"jobs": [job], "slots": 7, "running": 0, "unconfirmed": 1, "states": {"terminal": ["QUEUED"], "maintenance": []}}
         page.update(counts={"terminal": {"QUEUED": 1}, "maintenance": {}}, total=1, page=0, more=False)
+        page["resources"] = {"bridge": {"cpu_percent": 1.5, "rss_mib": 1190.7},
+                             "jobs": {"cpu_percent": None, "rss_mib": 3.0}}
         providers.bridge_local.return_value = (0, page)
         providers.bridge_query.return_value = job
         selections = iter([(job["type"], job["job_id"]), "details", "back", "back"])
@@ -1545,6 +1547,8 @@ class ProductionAdministration(unittest.TestCase):
                 descriptions, options = asyncio.run(kwargs["live"](lambda: None))
                 self.assertIn("Ocupación 1/7", descriptions[0])
                 self.assertIn("Slots libres 6", descriptions[0])
+                self.assertTrue(any("Bridge y túneles" in line and "1190,7 MiB" in line for line in descriptions))
+                self.assertTrue(any("Jobs globales" in line and "sin dato" in line for line in descriptions))
                 self.assertIn("QUEUED (cwd solapado)", dict(options)[choice])
                 self.assertIn("Fixture · /synthetic/folder", dict(options)[choice])
             return choice
@@ -1624,6 +1628,7 @@ class ProductionAdministration(unittest.TestCase):
             providers.bridge_local.return_value = (1, {})
             summary, options = asyncio.run(live(lambda: "refresh"))
             self.assertIn("Datos de Jobs desactualizados", summary[0])
+            self.assertIn("No se pudo actualizar Job Monitor", summary[1])
             self.assertEqual(ids(options), ["1"])
             respond(jobs[-1:], 1, 11)
             summary, _ = asyncio.run(live(lambda: "refresh"))
@@ -1878,6 +1883,17 @@ class CleanInstallRegressions(unittest.TestCase):
             path.chmod(0o644)
             self.assertFalse(setup.native_disconnect("Infisical", setup.NATIVE["Infisical"], ui, root=ROOT, account="default"))
             self.assertTrue(path.exists())
+
+    def test_local_resource_lines_handle_missing_metrics_and_retained_runtime(self):
+        self.assertEqual(tui.resource_lines({}), [])
+        self.assertEqual(tui.resource_lines({"resources": None}), ["CPU y RAM · Muestra no disponible"])
+        metrics = {"resources": {"bridge": {"cpu_percent": 3.4, "rss_mib": 1200.0},
+                                 "jobs": {"cpu_percent": 201.8, "rss_mib": 95.1}}}
+        lines = tui.Administration.diagnostic_lines(metrics)
+        self.assertIn("3,4 %", lines[0])
+        self.assertIn("201,8 %", lines[1])
+        self.assertEqual(lines, tui.resource_lines(metrics))
+        self.assertNotIn("cpu_percent", str(lines))
 
     def test_diagnostics_display_native_states_without_json_dump(self):
         self.assertEqual(tui.state_row("Servicio local", "failed"), "× Servicio local · Error")

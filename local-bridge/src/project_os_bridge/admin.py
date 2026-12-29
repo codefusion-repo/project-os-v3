@@ -659,6 +659,9 @@ def main():
                     private_file(ca)
                     context = ssl.create_default_context(cafile=str(ca))
             result = Diagnostics(verifier, root, tls_context=context).collect(args.section)
+            if args.section == "service" and result.get("status") == "observed":
+                from .usage import service_usage
+                result["data"]["resources"] = service_usage(root)
         elif action == "update-info":
             try:
                 result = maintenance.update_info()
@@ -689,6 +692,9 @@ def main():
                 # A Job may inspect the queue, but cannot enumerate the operator's projects.
                 filters["include_projects"] = "PROJECT_OS_JOB_EVIDENCE" not in os.environ
                 result = monitor_snapshot(state, verifier.subject, maintenance, **filters)
+                if args.page:
+                    from .usage import service_usage
+                    result["resources"] = service_usage(root)
             elif args.maintenance:
                 if len(args.maintenance) != 64 or any(ch not in "0123456789abcdef" for ch in args.maintenance):
                     raise ValueError("Invalid maintenance ID")

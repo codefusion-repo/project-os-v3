@@ -9,8 +9,6 @@ import statistics
 import tempfile
 import time
 
-import tiktoken
-
 from project_os_bridge import memory
 from project_os_bridge.core import Jobs
 from project_os_bridge.github_context import read_context
@@ -136,7 +134,7 @@ def fixture_scope(jobs, repository, *, create=False):
         from project_os_bridge import memory_scope
         with jobs.transaction(write=create) as conn:
             if create:
-                memory_scope.configure_project(conn, "fixture", "Benchmark", [repository])
+                memory_scope.configure_project(conn, "fixture", repository, [repository])
             return (memory.Scope.resolve(conn, "fixture", repository=repository),)
     return (memory.Scope("fixture", repository),) if hasattr(memory, "Scope") else ("fixture", repository)
 
@@ -195,6 +193,8 @@ def measure(jobs, codec, cases, *, recent=False, limit=3, depth=0):
 
 
 def main():
+    import tiktoken
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path, help="Directory containing the two pinned Potion files")
     parser.add_argument("--history", action="store_true", help="Check public issue and comments via native gh")

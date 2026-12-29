@@ -42,6 +42,27 @@ def clean(value):
     return "".join(char for char in str(value) if char.isprintable())
 
 
+def resource_lines(data):
+    if "resources" not in data:
+        return []  # A retained runtime may predate the local sampler.
+    usage = data["resources"]
+    if not usage:
+        return ["CPU y RAM · Muestra no disponible"]
+
+    def number(value, unit):
+        if value is None:
+            return "sin dato"
+        return f"{value:.1f}".replace(".", ",") + " " + unit
+
+    lines = []
+    for key, label in (("bridge", "Bridge y túneles"), ("jobs", "Jobs globales")):
+        cpu = number(usage[key]["cpu_percent"], "%")
+        rss = number(usage[key]["rss_mib"], "MiB")
+        lines.append(f"{label:<16} · CPU {cpu:>9} · RAM {rss:>12}")
+    lines.append("100 % equivale a un núcleo · RAM suma RSS de procesos vivos")
+    return lines
+
+
 @contextmanager
 def bridge_events(instance, refresh):
     """Watch atomic replacements in WSL. Only the verified admin reads their contents."""
@@ -1701,6 +1722,7 @@ class Administration:
             return ["Servicio compartido sin verificar."]
         service = result["data"]
         lines = [state_row("Servicio compartido", service.get("active", "Sin confirmar"))]
+        lines.extend(resource_lines(service))
         supervisor = service.get("supervisor") or {}
         if supervisor.get("status") != "observed":
             lines.append("Sin eventos confirmados del supervisor.")
@@ -1880,7 +1902,7 @@ class Administration:
                   "network": "Red y HTTPS local", "jobs": "Estado de Jobs",
                   "audit": "Auditoría del Bridge"}
         details = {"host": "WSL, sistema y recursos", "security": "Límites y permisos del entorno",
-                   "runtime": "Versiones y herramientas disponibles", "service": "Unidad systemd y supervisor",
+                   "runtime": "Versiones y herramientas disponibles", "service": "CPU y RAM del Bridge y los Jobs",
                    "network": "Listeners, TLS y respuesta sin credencial", "jobs": "Cola y recuperación",
                    "audit": "Evidencia de auditoría local"}
         options = [("sdk", "SDKs y herramientas de build — Consultar rutas y herramientas"),
@@ -1934,9 +1956,11 @@ class Administration:
         values = {"active": "Activo", "failed": "Error", "inactive": "Inactivo",
                   "not_prepared": "Sin preparar", "not_assessed": "No evaluado",
                   "observed": "Observado", "unavailable": "No disponible"}
-        lines = []
+        lines = resource_lines(data)
         def visit(items, depth=0):
             for key, value in items.items():
+                if not depth and key == "resources":
+                    continue
                 label = labels.get(key, key.replace("_", " "))
                 prefix = "  " * depth + label
                 if isinstance(value, dict):
@@ -2003,6 +2027,7 @@ class Administration:
 
             summary = [
                 f'Ocupación {reserved}/{slots} · Cola {counts.get("QUEUED", 0)} · Slots libres {max(0, slots - reserved)}',
+                *resource_lines(snapshot),
                 f"En ejecución {running} · Limpieza pendiente {unconfirmed}",
                 totals("terminal", "Terminal global", counts),
                 totals("maintenance", "Mantenimiento global", maintenance_counts),
@@ -2042,7 +2067,7 @@ class Administration:
             if not page or "counts" not in page:
                 if snapshot is not None:
                     errors.append("× Datos de Jobs desactualizados.")
-                errors.append("× No se pudo leer la base de Jobs o el historial de mantenimiento.")
+                errors.append("× No se pudo actualizar Job Monitor. Reintenta con Actualizar.")
             else:
                 snapshot = page
                 page_index = page["page"]

@@ -760,6 +760,7 @@ def main():
             diagnostics = Diagnostics(verifier, root, tls_context=context)
             maintenance = Maintenance(root, venv.parents[1])
             jobs = Jobs(args.state_dir, create=False)
+            jobs.ensure_cleanup_index()
             from .tunnels import additional
             resources = additional(root, verifier.resource)
             sockets = [socket.socket(fileno=fd) for fd in args.listener_fd]

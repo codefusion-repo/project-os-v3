@@ -42,7 +42,7 @@ def measure(jobs, suite, codec, expected_model, *, expand=False, reranker=None):
     def read(query):
         # Older reference wheels do not know about the extra field.
         search = memory.Search(query=query, expand=True) if expand else memory.Search(query=query)
-        page = memory.context(jobs, *fixture_scope(repository), limit=3, search=search)
+        page = memory.context(jobs, *fixture_scope(jobs, repository), limit=3, search=search)
         if page["search"]["model"] != expected_model or page["search"]["partial"]:
             raise ValueError("Incomplete search or unexpected model")
         if reranker and page["search"].get("reranker") != reranker:

@@ -16,6 +16,7 @@ _FILES = (
 # Bound CPU, activation memory and simultaneous cold loads on the shared Job host.
 _RUN = Lock()
 MAX_PAIRS = 16
+BATCH_SIZE = 4
 
 
 def _identity(directory):
@@ -62,12 +63,27 @@ def _predict(directory, identity, query, passages):
     import numpy
 
     batch = tokenizer.encode_batch([(query, passage) for passage in passages])
-    inputs = {"input_ids": numpy.asarray([item.ids for item in batch], dtype=numpy.int64),
-              "attention_mask": numpy.asarray([item.attention_mask for item in batch], dtype=numpy.int64)}
-    values = session.run(None, inputs)[0].reshape(-1).tolist()
-    if len(values) != len(passages) or not all(math.isfinite(v) for v in values):
-        raise ValueError("INVALID_RERANKER_OUTPUT")
-    return values
+    if len(batch) != len(passages):
+        raise ValueError("INVALID_RERANKER_BATCH")
+    # Padding is on the right. Group by token count after truncation so one long
+    # passage does not set the cost of the entire pool. Keep the original order.
+    lengths = [sum(item.attention_mask) for item in batch]
+    order = sorted(range(len(batch)), key=lengths.__getitem__)
+    size = len(batch) if min(lengths) == max(lengths) else BATCH_SIZE
+    scores = [0.0] * len(batch)
+    for start in range(0, len(batch), size):
+        indices = order[start:start + size]
+        width = lengths[indices[-1]]
+        inputs = {
+            "input_ids": numpy.asarray([batch[i].ids[:width] for i in indices], dtype=numpy.int64),
+            "attention_mask": numpy.asarray([batch[i].attention_mask[:width] for i in indices], dtype=numpy.int64),
+        }
+        values = session.run(None, inputs)[0].reshape(-1).tolist()
+        if len(values) != len(indices) or not all(math.isfinite(v) for v in values):
+            raise ValueError("INVALID_RERANKER_OUTPUT")
+        for i, value in zip(indices, values, strict=True):
+            scores[i] = value
+    return scores
 
 
 def scores(directory, query, passages):

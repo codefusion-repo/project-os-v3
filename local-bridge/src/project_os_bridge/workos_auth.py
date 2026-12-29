@@ -14,7 +14,6 @@ from urllib.parse import urlsplit
 import httpx
 import jwt
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
-from mcp.server.auth.provider import AccessToken
 
 from .private_paths import private_directory, private_file
 
@@ -215,6 +214,8 @@ class Verifier:
                 return observe_auth(AuthOutcome.TOKEN_EXPIRED)
             if "nbf" in claims and claims["nbf"] >= claims["exp"]:
                 return observe_auth(AuthOutcome.TOKEN_TEMPORAL_CLAIM_INVALID)
+            # Local admin commands only need the verified configuration.
+            from mcp.server.auth.provider import AccessToken
             result = AccessToken(token=token,client_id=CLIENT_ID,subject=self.subject,
                 scopes=sorted(scopes),expires_at=claims["exp"],resource=self.resource,claims={"iss":self.issuer, "sid":claims["sid"]})
             observe_auth(AuthOutcome.TOKEN_ACCEPTED)
