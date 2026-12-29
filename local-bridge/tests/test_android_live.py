@@ -5,9 +5,10 @@ import time
 import unittest
 from unittest.mock import Mock
 
+from project_os_bridge.android_apk import Installation
 from project_os_bridge.android_input import installed_grant
 from project_os_bridge.authenticated import AndroidQA
-from project_os_bridge.android_live import LiveSession, read_frame
+from project_os_bridge.android_live import Device, LiveSession, StaleFrame, read_frame
 
 
 def grant(**changes):
@@ -21,6 +22,8 @@ def stream(payload):
     return io.BytesIO(struct.pack(">I", len(payload)) + payload)
 
 
+APP = Installation("org.example.game", ".Main", 35, "1", 7, "play", ("base.apk",))
+FOCUS = b"mCurrentFocus=Window{abc u0 org.example.game/.Main}"
 IMAGE = b"OK 7 0 0 100 200 2 4\n" + b"x" * 16
 
 
@@ -71,18 +74,24 @@ class LiveTests(unittest.TestCase):
             self.session.exchange(f"!{self.session.number} jump".encode())
         self.assertEqual(self.device.tap.call_count, 2)
 
-    def test_expired_or_uncertain_actions_never_replay(self):
-        self.session.exchange(b"@")
-        self.session.deadline = time.monotonic_ns() - 1
-        with self.assertRaisesRegex(ValueError, "STALE"):
-            self.session.exchange(b"!1 jump")
-        self.device.tap.assert_not_called()
+    def test_uncertain_actions_never_replay(self):
         self.session.exchange(b"@")
         self.device.capture.side_effect = OSError
         with self.assertRaisesRegex(ValueError, "UNCONFIRMED"):
-            self.session.exchange(b"!2 jump")
+            self.session.exchange(b"!1 jump")
         with self.assertRaises(ValueError):
-            self.session.exchange(b"!2 jump")
+            self.session.exchange(b"!1 jump")
+        self.device.tap.assert_called_once()
+
+    def test_expired_frame_only_discards_that_decision(self):
+        self.session.exchange(b"@")
+        self.session.deadline = 0
+        with self.assertRaisesRegex(StaleFrame, "VISUAL_STALE_FRAME"):
+            self.session.exchange(b"!1 jump")
+        self.device.tap.assert_not_called()
+        self.assertEqual(self.session.remaining, 2)
+        self.assertTrue(self.session.exchange(b"@").startswith(b"2 "))
+        self.session.exchange(b"!2 jump")
         self.device.tap.assert_called_once()
 
 
@@ -109,12 +118,9 @@ class ProviderTests(unittest.TestCase):
                 _update_helper(window)
             transport.assert_not_called()
 
-    def test_changed_activity_or_revocation_discards_sample(self):
-        from project_os_bridge.android_live import Device
-
+    def test_changed_installation_or_revocation_discards_sample(self):
         window = Mock(package="org.example.game")
-        window.identity.paths = ("base.apk",)
-        window.identity.activity = ".Main"
+        window.identity = APP
         channel = Mock()
         channel.read.side_effect = stream(IMAGE).read
         window.shell.return_value = b""
@@ -125,13 +131,23 @@ class ProviderTests(unittest.TestCase):
             Device(window, channel).capture()
         channel.write.assert_called_once_with(b"F")
 
+    def test_activity_transition_never_delivers_foreign_or_sensitive_pixels(self):
+        for focus, code in ((FOCUS.replace(b"game", b"other"), "FOCUS"),
+                            (FOCUS.replace(b".Main", b".Login"), "SENSITIVE"),
+                            (FOCUS.replace(b"u0 ", b"u1 "), "FOCUS")):
+            with self.subTest(focus=focus), self.assertRaisesRegex(ValueError, code):
+                window = Mock(package="org.example.game")
+                window.identity = APP
+                window.shell.return_value = focus
+                channel = Mock()
+                channel.read.side_effect = stream(IMAGE).read
+                Device(window, channel).capture()
+
     def test_touch_checks_same_window_and_deadline_on_device(self):
         from unittest.mock import patch
-        from project_os_bridge.android_live import Device
 
         window = Mock(package="org.example.game", transport=5, emulator=None)
-        window.identity.paths = ("base.apk",)
-        window.identity.activity = ".Main"
+        window.identity = APP
         window.allowed.return_value = True
         channel = Mock()
         frame = read_frame(stream(IMAGE)).frame
@@ -140,7 +156,7 @@ class ProviderTests(unittest.TestCase):
         with patch("project_os_bridge.android.device_deadline", return_value=1199), \
                 patch("project_os_bridge.android._shell", return_value=b"SENT") as shell:
             channel.read.side_effect = stream(b"OK 9 0 0 100 200\n").read
-            with self.assertRaisesRegex(ValueError, "CHANGED"):
+            with self.assertRaisesRegex(StaleFrame, "CHANGED"):
                 device.tap(frame, (12, 30), deadline)
             shell.assert_not_called()
             channel.read.side_effect = stream(b"OK 7 0 0 100 200\n").read
@@ -152,7 +168,7 @@ class ProviderTests(unittest.TestCase):
 
 
 class ChannelTests(unittest.TestCase):
-    def test_real_client_receives_fresh_pixels_and_only_named_input(self):
+    def test_client_resumes_after_stale_tap_only_with_a_fresh_frame(self):
         import importlib.util
         import os
         from pathlib import Path
@@ -167,11 +183,11 @@ class ChannelTests(unittest.TestCase):
         client = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(client)
         window = Mock(package="org.example.game", transport=7, emulator=None)
-        window.grant = grant()
-        window.identity.paths = ("base.apk",)
-        window.identity.activity = ".Main"
-        window.verify.return_value.public.return_value = {"package": window.package}
-        window.shell.side_effect = [b"luchtar-" + b"f"*32, b"OK", b"OK"]
+        window.grant = grant(limit=1)
+        window.identity = APP
+        window.verify.return_value = window.identity
+        detail = FOCUS.replace(b".Main", b".Detail")
+        window.shell.side_effect = [b"luchtar-" + b"f"*32, FOCUS, detail, detail, detail]
         owner, scenario = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         with owner, scenario, patch.dict(os.environ, {"PROJECT_OS_ANDROID_FD": str(scenario.fileno())}), \
                 patch("project_os_bridge.android._transport") as transport, \
@@ -180,13 +196,21 @@ class ChannelTests(unittest.TestCase):
                 patch("project_os_bridge.android._shell", return_value=b"SENT") as shell:
             source = transport.return_value.__enter__.return_value
             data = b"".join(stream(packet).getvalue() for packet in (
-                IMAGE, b"OK 7 0 0 100 200\n", IMAGE.replace(b"x", b"z")))
+                IMAGE, b"OK 9 0 0 100 200\n", IMAGE, IMAGE.replace(b"x", b"y"),
+                b"OK 7 0 0 100 200\n", IMAGE.replace(b"x", b"z")))
             source.read.side_effect = io.BytesIO(data).read
+            scenario.settimeout(2)
             thread = threading.Thread(target=serve, args=(owner, window), daemon=True)
             thread.start()
-            self.assertEqual(client.describe(), {"package": window.package})
+            self.assertEqual(client.describe()["activity"], ".Main")
             frame = client.live_frame()
             self.assertEqual(frame.pixels, b"x"*16)
+            with self.assertRaisesRegex(RuntimeError, "VISUAL_STALE_FRAME"):
+                frame.tap("jump")
+            shell.assert_not_called()
+            frame = client.live_frame()
+            self.assertEqual(frame.pixels, b"y"*16)
+            self.assertEqual(client.describe()["activity"], ".Detail")
             after = frame.tap("jump")
             self.assertEqual(after.pixels, b"z"*16)
             with self.assertRaises(ValueError):
@@ -198,3 +222,4 @@ class ChannelTests(unittest.TestCase):
             request.assert_called_once_with(source, b"localabstract:luchtar-" + b"f"*32)
             shell.assert_called_once()
             self.assertIn(b"input tap 30 159", shell.call_args.args[1])
+            self.assertIn(b" u0 org.example.game/.Detail}", shell.call_args.args[1])
