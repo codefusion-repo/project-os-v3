@@ -10,7 +10,7 @@ import time
 import zlib
 
 import qa_android
-from qa_preflight import (Cue, Inconclusive, MovingTarget, back_arrow, difference, disclosure,
+from qa_preflight import (Cue, Inconclusive, back_arrow, difference, disclosure,
                           nearby_target, pixels, tab_strip, text_center, visit_tabs)
 
 
@@ -252,19 +252,11 @@ def explore_scenes(goal, model, session, playing):
     """Learn local play cues from observed transitions. Only a verified outcome can count as success."""
     recent = []
     learned = []
-    target = None
     failures = probes = misses = 0
     started = time.monotonic()
     while session.sent < session.limit:
         rule = next((rule for rule in learned if rule.matches(session.image)), None)
         action = rule.action if rule else None
-        if target is not None:
-            match = target.find(session.image) if not rule else None
-            if match:
-                action = dict(label="tracked", x=match[0], y=match[1])
-                session.record("reacquired")
-            if action:
-                target = None
         if action is None:
             if probes >= 6 or time.monotonic() - started >= 60:
                 raise Inconclusive("preflight_limit")
@@ -294,8 +286,6 @@ def explore_scenes(goal, model, session, playing):
                 raise
             session.observe()
             continue
-        if action.get("marker"):
-            target = MovingTarget(before, (action["x"], action["y"]))
         changed = difference(before, session.image)
         if changed < .01:
             session.observe()
@@ -304,12 +294,11 @@ def explore_scenes(goal, model, session, playing):
         if changed < .01 or (rule and difference(session.image, rule.outcome) > .12):
             failures += 1
             learned.clear()
-            target = None
             if failures == 2:
                 raise Inconclusive("no_progress")
         else:
             failures = 0
-            if rule is None and changed > .12 and not action.get("marker") and action["label"] != "tracked":
+            if rule is None and changed > .12 and not action.get("marker"):
                 learned.append(Cue(before, session.image, action))
     return dict(status="limit", sent=session.sent)
 

@@ -199,3 +199,17 @@ class ExploreTests(unittest.TestCase):
         self.assertEqual(result["sent"], 3)
         self.assertEqual(model.decide.call_count, 2)
         again.gesture.assert_called_once_with(500, 500, end=None)
+
+    def test_game_marker_needs_a_new_instruction_even_when_the_scene_returns(self):
+        model = Mock()
+        model.plan.return_value = "play"
+        model.game_action.side_effect = [dict(label="Tap", x=400, y=600), {"wait": True}, {"stop": "unknown"}]
+        first, background, repeated = self.frame(65535), self.frame(2016), self.frame(65535)
+        self.client.live_frame.side_effect = [first, repeated]
+        first.gesture.return_value = background
+        with patch.object(self.agent, "nearby_target", return_value=(440, 650)) as marker:
+            result = self.agent.explore("Play", model)
+        marker.assert_called_once()
+        first.gesture.assert_called_once_with(440, 650, end=None)
+        repeated.gesture.assert_not_called()
+        self.assertEqual(result["sent"], 1)

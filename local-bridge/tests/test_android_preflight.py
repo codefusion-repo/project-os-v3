@@ -133,21 +133,6 @@ class Navigation(unittest.TestCase):
         self.assertAlmostEqual(px * 150 / 1000, 70, delta=2)
         self.assertAlmostEqual(py * 200 / 1000, 110, delta=2)
 
-    def test_moving_target_requires_disappearance_and_a_single_reappearance(self):
-        empty = np.zeros((220, 160, 3), dtype=np.int16)
-        start = empty.copy()
-        start[100:120, 70:90] = (90, 160, 248)
-        cue = pf.MovingTarget(start, (500, 500))
-        self.assertIsNone(cue.find(start))
-        self.assertIsNone(cue.find(empty))
-        moved = empty.copy()
-        moved[32:52, 110:130] = (90, 160, 248)
-        self.assertIsNone(cue.find(start + moved))
-        x, y = cue.find(moved)
-        self.assertAlmostEqual(x * 160 / 1000, 120, delta=3)
-        self.assertAlmostEqual(y * 220 / 1000, 42, delta=3)
-        self.assertIsNone(cue.find(empty[1:]))
-
     def test_sparse_crossings_and_clutter_are_not_circular_targets(self):
         field = np.zeros((240, 160, 3), dtype=np.int16)
         field[:, 32::24] = 235
