@@ -64,6 +64,20 @@ class SessionTests(unittest.TestCase):
             session.serve(Mock(), Mock(), flame=Mock())
         self.perform.assert_not_called()
 
+    def test_flutter_and_flame_on_play_are_external_without_a_web_clock(self):
+        for adapter in ("flutter", "flame"):
+            self.project = Project(self.target.root, adapter, "release", "main.dart")
+            target = replace(self.target, profile="release")
+            self.current.return_value = target
+            session = self.bind(target)
+            self.assertEqual(session.limit, "QA_EXTERNAL_ONLY")
+            self.assertIsNone(session.adapter)
+            with self.assertRaisesRegex(ValueError, "CLOCK_UNAVAILABLE"):
+                session.serve(Mock(), Mock(), flame=Mock())
+            with self.assertRaisesRegex(ValueError, "RECEIPT_MISMATCH"):
+                self.bind(target, verified=self.receipt)
+
+
     def test_verified_clocks_use_the_existing_adapters(self):
         for adapter, platform in (("unity", "android"), ("flame", "web")):
             self.project = Project(self.target.root, adapter, "qa", "main.dart" if adapter == "flame" else None)

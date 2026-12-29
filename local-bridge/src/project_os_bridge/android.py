@@ -12,7 +12,7 @@ import threading
 import time
 
 from .android_devices import Observation, query as _query, request as _request, select_transport as _select
-from .android_input import guarded_input, integrity_check, unlocked
+from .android_input import InstalledGrant, guarded_input, integrity_check, unlocked
 from .android_usb import POLICY, read_hint, registered
 from .process_owner import network_ruleset
 from .visual import MAX_IMAGE, PNG
@@ -201,17 +201,23 @@ def _dispatch(packet, state, generation, target, policy, grant):
     emulator = target.get("emulator")
     if not _verified(state, target, grant):
         return "DENIED"
-    # Sample the device clock first. Charging the round trip against the
-    # remaining budget makes the bound conservative across the two clocks.
-    uptime = _shell(state.transport, b"cat /proc/uptime", emulator, allowed=allowed)
-    stamp = re.fullmatch(rb"([0-9]{1,10})\.([0-9]{2}) [0-9]+\.[0-9]{2}", uptime)
-    budget = (deadline - time.monotonic_ns()) // 10_000_000
-    if not stamp or budget <= 0:
+    until = device_deadline(state.transport, emulator, allowed, deadline)
+    if until is None:
         return "DENIED"
-    until = int(stamp[1]) * 100 + int(stamp[2]) + budget
     command = guarded_input(package, commands.pop(key), until)
     response = _shell(state.transport, command, emulator, allowed=allowed)
     return "SENT" if response == b"SENT" and policy() is not None else "UNCONFIRMED"
+
+
+def device_deadline(transport, emulator, allowed, deadline):
+    # Sample the device clock first. Charging the round trip against the
+    # remaining budget makes the bound conservative across the two clocks.
+    uptime = _shell(transport, b"cat /proc/uptime", emulator, allowed=allowed)
+    stamp = re.fullmatch(rb"([0-9]{1,10})\.([0-9]{2}) [0-9]+\.[0-9]{2}", uptime)
+    budget = (deadline - time.monotonic_ns()) // 10_000_000
+    if not stamp or budget <= 0:
+        return None
+    return int(stamp[1]) * 100 + int(stamp[2]) + budget
 
 
 def _serve(channel, target, policy, grant):
@@ -342,7 +348,7 @@ def _prepared(target, grant, registered, policy):
 
 
 @contextmanager
-def attach_android(target, active, grant=None):
+def attach_android(target, active, grant=None, viewer=None):
     target = dict(target)
     instance = target.pop("instance", None)
     fingerprint = target.pop("registration", None)
@@ -363,6 +369,11 @@ def attach_android(target, active, grant=None):
 
             bridge, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             with bridge, client, _prepared(target, grant, registered, policy):
+                if isinstance(grant, InstalledGrant):
+                    from .android_window import installed
+                    with installed(bridge, target, policy, grant, viewer):
+                        yield client
+                    return
                 args = bridge, target, policy, grant
                 thread = threading.Thread(target=_serve, args=args, daemon=True)
                 thread.start()

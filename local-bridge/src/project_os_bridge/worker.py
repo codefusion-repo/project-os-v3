@@ -15,7 +15,7 @@ import threading
 import time
 
 from .android import ANDROID_FD, AndroidUnconfirmed, attach_android, isolated
-from .android_input import inputs
+from .android_input import InstalledGrant, inputs
 from .core import (DB_TIMEOUT, LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, LOG_WITHHELD, SLOT_LIMIT,
                    WORKER_DB_TIMEOUT, checkout_scope, database_busy, now)
 from .credential_output import OutputGuard
@@ -252,7 +252,10 @@ def dispatch(jobs, job, enabled):
                     return
             inherited = (control,)
             producer = None
-            if "visual" in payload:
+            target = payload.get("android_qa")
+            grant = inputs(jobs, job, target) if target is not None else None
+            window = isinstance(grant, InstalledGrant)
+            if "visual" in payload and not window:
                 producer = resources.enter_context(attach_visual(jobs, ident, payload["visual"]))
                 env[VISUAL_FD] = str(producer.fileno())
                 inherited += (producer.fileno(),)
@@ -261,10 +264,9 @@ def dispatch(jobs, job, enabled):
                 def active():
                     return enabled() and not jobs.cancellation_requested(ident)
 
-                target = payload["android_qa"]
-                grant = inputs(jobs, job, target)
+                viewer = (jobs, ident, payload["visual"]) if window and "visual" in payload else None
                 selection = {k: v for k, v in target.items() if k not in ("receipt_id", "apk_id", "actions")}
-                android = resources.enter_context(attach_android(selection, active, grant))
+                android = resources.enter_context(attach_android(selection, active, grant, viewer))
                 env[ANDROID_FD] = str(android.fileno())
                 inherited += (android.fileno(),)
             owner = subprocess.Popen(

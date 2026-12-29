@@ -10,7 +10,7 @@ El [servidor](src/project_os_bridge/authenticated.py) anuncia 19 operaciones con
 |---|---|---|
 | `health()` | Lectura | Versión, receipt, observación local de ejecución, estado de mantenimiento y alcance de limpiezas pendientes. |
 | `operational_diagnostics(section)` | Lectura | `host\|security\|runtime\|service\|network\|jobs\|audit\|integrations`. Observaciones acotadas o `unavailable`. `integrations` inspecciona metadatos locales. Verifica acceso por separado mediante la ruta nativa o un Job autorizado. |
-| `submit_terminal_job(command,cwd,request_key,stdin*,label*,create_cwd*,visual_ttl_ms*)` | Escritura local y potencialmente remota | Una lista de hasta 128 cadenas pasa como argv. Una cadena se ejecuta explícitamente con `/bin/sh -c`. Comando hasta 32 KiB serializados, stdin UTF-8 hasta 16 KiB y cwd absoluto. La carpeta debe existir salvo con `create_cwd: true`. Una clave válida y la misma entrada recuperan el Job. Una entrada distinta devuelve `REQUEST_KEY_CONFLICT`. |
+| `submit_terminal_job(command,cwd,request_key,stdin*,label*,create_cwd*,visual_ttl_ms*,android_qa*)` | Escritura local y potencialmente remota | Una lista de hasta 128 cadenas pasa como argv. Una cadena se ejecuta explícitamente con `/bin/sh -c`. Comando hasta 32 KiB serializados, stdin UTF-8 hasta 16 KiB y cwd absoluto. La carpeta debe existir salvo con `create_cwd: true`. Una clave válida y la misma entrada recuperan el Job. Una entrada distinta devuelve `REQUEST_KEY_CONFLICT`. |
 | `visual_exchange(job_id,gesture*,samples*=1,interval_ms*,playback*)` | Entrada y lectura | De 1 a 4 PNG recientes con gesto o control de simulación opcionales para un productor [visual](#depuración-visual-por-pasos). Sin reintento de acciones. |
 | `list_jobs(filters*,cursor*,limit*=20)` | Lectura | Página inversa por admisión, hasta 50. Filtros por `state`, `since`/`before` con zona horaria, `label` y `type=terminal`. |
 | `get_job_status(job_id,wait_seconds*=0)` | Lectura | Estado, duración, exit code o señal, disponibilidad de evidencia. Espera máxima 30 segundos por llamada, con `wait_expired`. |
@@ -35,8 +35,38 @@ Desde la raíz del kit, `python3 -IB tools/qa.py "$PROYECTO"` devuelve la raíz 
 | Proyecto | Selección |
 |---|---|
 | [Unity](../docs/UNITY.md) | Estructura del proyecto y versión exacta del Editor. |
-| [Flutter y Flame](../docs/FLUTTER.md) | El SDK lee el manifiesto y el lock. Usa `--entry main_qa.dart` si hay varias entradas. La dependencia directa resuelta distingue Flame. |
+| [Flutter y Flame](../docs/FLUTTER.md) | Para [Android instalado](#probar-una-app-instalada-en-android) usa la ventana externa. En Web el SDK lee el manifiesto y el lock. Usa `--entry main_qa.dart` si hay varias entradas. La dependencia directa resuelta distingue Flame. |
 | [Expo](../docs/EXPO.md) | App npm con lock y perfil `qa`. Para nombres personalizados usa `--policy "$POLITICA"`. La configuración dinámica y el APK se comprueban en el flujo de compilación. |
+
+### Probar una app instalada en Android
+
+Para Flutter y Flame en Android 14 o posterior, `android_qa` puede leer una ventana externa con el [auxiliar opcional de Luchtar](../tools/android-window/README.md). El operador lo prepara una vez en el teléfono. No hace falta instrumentar la aplicación probada. Sirve para un APK local ya instalado y para un APK base con sus divisiones de Google Play. Conserva la instalación y los datos. No abre tiendas, hace compras ni elige cuentas automáticamente.
+
+Usa esta ruta solo con permiso para el paquete exacto. El operador debe tener abierta la aplicación en el teléfono registrado, desbloqueado y con el usuario principal. Mantén en privado la evidencia visual. Para una sesión interactiva de ejemplo, desde el checkout del proyecto, adapta el paquete autorizado, el directorio, la clave y la versión. Sustituye `KIT` por la raíz de la instalación de Luchtar. No busques el dispositivo en otra cuenta ni solicites identificadores.
+
+```json
+{
+  "command": ["python3", "-IB", "KIT/tools/flutter_qa.py", "android", "--serve", "180"],
+  "cwd": "/ruta/del/proyecto",
+  "request_key": "window-example-01",
+  "android_qa": {
+    "usb_id": "auto",
+    "package": "org.example.game",
+    "actions": {
+      "installed": {"action": "interact", "source": "play", "version_code": 35}
+    }
+  },
+  "visual_ttl_ms": 30000
+}
+```
+
+1. Para solo consultar usa `"action":"observe"`. Si desconoces la versión omite `version_code`. Para un APK instalado fuera de Play usa `source: "local"`. Sin restricción de origen se acepta cualquier instalador. La identidad observada queda fija durante el Job. El instalador no distingue pruebas internas, cerradas o producción. Confirma el canal con la fuente de distribución si importa.
+2. Llama a `submit_terminal_job`. El comando alternativo `python3 -IB KIT/tools/qa_android.py --installed --serve 180` usa la misma vía. Sin `--serve` informa la identidad y termina. Lee la evidencia de stdout para paquete, actividad, versión, código, origen y número de APK. `READY` acredita el estado observado, no una captura.
+3. Con el Job en ejecución solicita `visual_exchange(job_id=..., samples=1)`. Inspecciona el PNG y la identidad en `frames[0].android`. Solo en modo interactivo usa el último `frame_id` con `gesture.start` y, para deslizar, `gesture.end`. Las coordenadas son de 0 a 1000 dentro de la ventana. Cada operación consume la referencia. Si caduca, pide otra imagen. Para texto sintético añade en `actions` un nombre como `"buscar":{"action":"text","value":"QA 1"}` y selecciona `gesture={"frame_id":"…","text_action":"buscar"}` una sola vez con un editor normal enfocado. Nunca introduzcas secretos.
+4. Comprueba visualmente cada resultado antes de continuar. Una respuesta al envío por sí sola no confirma el efecto. Ante `ANDROID_INPUT_UNCONFIRMED` detente, reconcilia el estado con una nueva observación y no repitas el gesto. No interactúes con autenticación, pagos, permisos o datos personales. El canal no controla el reloj de una compilación de producción. Las imágenes se solicitan bajo demanda.
+5. Termina el Job propio al acabar o espera su plazo. Comprueba la limpieza. En modo automático el turno Android reserva el despachador. No interrumpas otros Jobs. Sin `visual_ttl_ms`, un productor con permiso de observación también puede llamar `qa_android.describe()` y `qa_android.frame(1)` dentro de ese Job.
+
+Para obtener los estados y permisos antiguos o usar una variante QA descartable, consulta el flujo siguiente. Nunca mezcles `actions.installed` con `apk_id`, `receipt_id` ni toques declarados por un productor.
 
 ### Recuperar la detección del teléfono
 
@@ -51,7 +81,7 @@ El productor consulta [`qa_android.current(wait=30)`](../tools/qa_android.py). P
 
 El resultado incluye el estado y una generación local al Job. `READY` exige el destino identificado, arranque completo, usuario 0 y foco en el paquete solicitado. Al cambiar la generación descarta la vinculación anterior. Antes de vincular de nuevo comprueba el perfil, el artefacto, la pantalla desbloqueada y el estado pendiente. No reenvíes acciones. El canal se cierra con el Job. Si el cliente ya conoce el arranque del emulador, puede incluir `instance` (SHA-256 hexadecimal del nombre del AVD y el identificador de arranque separados por un salto de línea, sin salto final).
 
-Por defecto el canal solo observa. Para actuar añade ambos campos a `android_qa`.
+Sin una sesión instalada el canal solo comprueba el estado. Para actuar sobre una variante QA con recibo añade ambos campos a `android_qa`.
 
 - `receipt_id` identifica un artefacto JSON privado de un Job exitoso del mismo principal y directorio. Incluye `stage` igual a `qa`, `profile`, `package`, `revision` (SHA completo) y `sha256` del APK único verificado. Unity usa el perfil `qa`. Expo puede usar el nombre de su perfil de QA, por ejemplo `preview`, con `platform=android` y `kind=apk`. Reserva `release` y `production` para producción.
 - `actions` asigna nombres de un solo uso a entradas concretas, por ejemplo `{"hit":{"action":"tap","pixels":[150,320]}}`. Para `drag` indica cuatro coordenadas en píxeles. Para `text` usa `value` con texto sintético alfanumérico ASCII y espacios, sin secretos.
@@ -232,7 +262,7 @@ Cada candidato indica el índice de fragmento desde cero, el tipo y el resumen. 
 
 ## Depuración visual por pasos
 
-Un Job terminal con `visual_ttl_ms` entre 100 y 30000 recibe un descriptor privado durante su ejecución. El productor usa [serve_visual](src/project_os_bridge/visual.py) con tres funciones. `capture()` devuelve bytes PNG recientes (hasta 128 KiB), `apply_gesture(gesture)` aplica una única acción autorizada y `active()` devuelve falso al perder foco, bloquear la superficie, revocar el destino o terminar la sesión. Cada callback debe comprobar el destino en el momento de uso. El Bridge no captura el escritorio ni elige un dispositivo. El canal no requiere un nuevo Job por cada acción.
+Excepto en el modo de ventana instalada, un Job terminal con `visual_ttl_ms` entre 100 y 30000 recibe un descriptor privado durante su ejecución. El productor usa [serve_visual](src/project_os_bridge/visual.py) con tres funciones. `capture()` devuelve bytes PNG recientes (hasta 128 KiB), `apply_gesture(gesture)` aplica una única acción autorizada y `active()` devuelve falso al perder foco, bloquear la superficie, revocar el destino o terminar la sesión. Cada callback debe comprobar el destino en el momento de uso. El Bridge no captura el escritorio ni elige un dispositivo. El canal no requiere un nuevo Job por cada acción.
 
 1. Para probarlo sin dispositivo, usa como `command` el Python del entorno de desarrollo con el paquete candidato disponible y la ruta absoluta de [visual_target.py](tests/visual_target.py). Usa un directorio autorizado, una clave de solicitud nueva y `visual_ttl_ms: 30000`. El ejemplo termina a los 120 s. No hay que modificar el servicio para ejecutar la prueba de integración de [test_authenticated.py](tests/test_authenticated.py).
 2. Cuando el Job esté en ejecución, llama a `visual_exchange` con su `job_id` y `samples: 3`. Decodifica cada `frames[].png_base64` como datos no confiables. `sample_ms` es el inicio de la petición de muestra en el reloj monotónico del servidor. El último cuadro es la referencia de la siguiente decisión. La escena avanza tres posiciones y espera un gesto.
