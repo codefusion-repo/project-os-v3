@@ -125,6 +125,8 @@ class WindowChannelTests(unittest.TestCase):
         self.transport = self.enterContext(patch.object(self.adb, "observe", return_value=self.adb.Observation("READY", 7)))
         self.digest = b"f"*64
         self.commands = []
+        self.focus = FOCUS
+        self.launcher = b"org.example.game/.MainActivity"
         self.enterContext(patch.object(self.adb, "_shell", side_effect=self.shell))
         self.provider = self.enterContext(patch.object(window, "check_provider", return_value=b"a"*64))
 
@@ -132,8 +134,11 @@ class WindowChannelTests(unittest.TestCase):
         self.assertTrue(allowed())
         self.assertEqual(transport, 7)
         self.commands.append(command)
+        if command.startswith(b"cmd package resolve-activity"):
+            return self.launcher
         if b"am start" in command:
-            return b"Status: ok"
+            self.focus = FOCUS
+            return b"Starting activity"
         if command.startswith(b"pm list packages -3 "):
             return INFO
         if command.startswith(b"sha256sum "):
@@ -143,20 +148,52 @@ class WindowChannelTests(unittest.TestCase):
             return b"101.27 23.20"
         if b" && input " in command:
             return b"SENT"
-        return FOCUS
+        return self.focus
 
     def test_launch_uses_only_the_verified_package_and_checks_focus_afterward(self):
         self.source.grant = grant(dict(action="explore", limit=1))
+        self.focus = b"mCurrentFocus=Window{ab0 u0 org.other/.Home}"
         self.source.verify()
         self.source.verify()
         launches = [c for c in self.commands if b"am start" in c]
         self.assertEqual(len(launches), 1)
-        self.assertTrue(launches[0].endswith(b"android.intent.category.LAUNCHER -p org.example.game"))
+        query, = [c for c in self.commands if b"resolve-activity" in c]
+        self.assertTrue(query.endswith(b"android.intent.category.LAUNCHER -p org.example.game"))
+        self.assertTrue(launches[0].endswith(b" -n org.example.game/.MainActivity"))
         self.assertIn(b"cmd package path --user 0 org.example.game", launches[0])
         self.assertIn(b"mWakefulness=Awake", launches[0])
 
+    def test_explore_keeps_the_requested_app_in_place(self):
+        self.source.grant = grant(dict(action="explore", limit=1))
+        self.source.verify()
+        self.assertFalse(any(b"resolve-activity" in c or b"am start" in c for c in self.commands))
+
+    def test_ambiguous_or_external_launcher_never_starts(self):
+        self.focus = b"mCurrentFocus=null"
+        self.source.grant = grant(dict(action="explore", limit=1))
+        for self.launcher in (b"", b"other.app/.Home", b"org.example.game/.A\norg.example.game/.B"):
+            with self.assertRaisesRegex(ValueError, "NO_LAUNCHER"):
+                self.source.verify()
+        self.assertFalse(any(b"am start" in c for c in self.commands))
+
+    def test_slow_focus_rechecks_without_restarting_the_app(self):
+        self.source.grant = grant(dict(action="explore", limit=1))
+        self.focus = b"mCurrentFocus=null"
+        original = self.source.shell
+        states = iter([self.focus, FOCUS])
+
+        def delayed(command):
+            if command.startswith(b"dumpsys window |"):
+                return next(states)
+            return original(command)
+
+        with patch.object(self.source, "shell", side_effect=delayed), patch.object(window.time, "sleep"):
+            self.source.verify()
+        self.assertEqual(sum(b"am start" in c for c in self.commands), 1)
+
     def test_launch_fails_before_start_if_identity_is_missing(self):
         self.source.grant = grant(dict(action="explore", limit=1))
+        self.focus = b"mCurrentFocus=null"
         self.provider.side_effect = ValueError("ANDROID_PROVIDER_UNVERIFIED")
         with self.assertRaisesRegex(ValueError, "PROVIDER_UNVERIFIED"):
             self.source.verify()

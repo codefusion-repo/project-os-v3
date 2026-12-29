@@ -78,16 +78,25 @@ class Window:
         return android._shell(self.transport, command, self.emulator, allowed=self.allowed, timeout=6)
 
     def _launch(self, app):
-        # Only the launcher intent for this verified installation, never a caller-supplied component.
+        intent = "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER"
+        resolve = f"cmd package resolve-activity --components --user 0 {intent} -p {self.package}"
+        component = self.shell(resolve.encode("ascii")).decode("ascii", errors="replace")
+        if not re.fullmatch(re.escape(self.package) + r"/[a-zA-Z0-9_.$]+", component):
+            raise ValueError("ANDROID_NO_LAUNCHER")
         paths = shlex.quote("\n".join("package:" + path for path in app.paths))
         command = (f'test "$(cmd package path --user 0 {self.package} | sort)" = {paths} && '
-                   'am start -W --user 0 -a android.intent.action.MAIN '
-                   f'-c android.intent.category.LAUNCHER -p {self.package}').encode("ascii")
-        result = self.shell(unlocked() + b" && " + command)
-        if b"Status: ok" not in result.splitlines():
-            raise ValueError("ANDROID_LAUNCH_FAILED")
-        focus = self.shell(b"dumpsys window | grep -F mCurrentFocus=")
-        return app._replace(activity=focused_activity(self.package, focus))
+                   f'am start -W --user 0 {intent} -f 0x10200000 -n {shlex.quote(component)}')
+        self.shell(unlocked() + b" && " + command.encode("ascii"))
+        # The launcher may return before the new window takes focus. Never start twice.
+        until = time.monotonic() + 2
+        while self.allowed():
+            focus = self.shell(b"dumpsys window | grep -F mCurrentFocus=")
+            if f" u0 {self.package}/".encode("ascii") in focus:
+                return app._replace(activity=focused_activity(self.package, focus))
+            if time.monotonic() >= until:
+                raise ValueError("ANDROID_LAUNCH_FAILED")
+            time.sleep(0.1)
+        raise ValueError("ANDROID_REVOKED")
 
     def verify(self, *, hashes=False):
         if not self.allowed():
@@ -109,7 +118,8 @@ class Window:
                           b"pm path --user 0 " + pkg + b" && echo END; }")
         if not data:
             raise ValueError("ANDROID_APP_NOT_INSTALLED")
-        launch = self.identity is None and self.grant.live and self.grant.live.dynamic
+        launch = (self.identity is None and self.grant.live and self.grant.live.dynamic
+                  and b" u0 " + pkg + b"/" not in focus)
         current = (installation(self.package, data, "", self.grant) if launch
                    else identify(self.package, data, focus, self.grant))
         if self.identity is not None and current != self.identity:
