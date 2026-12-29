@@ -1,6 +1,7 @@
 """The same task loop consumes only the most recent model observation."""
 import contextlib
 import io
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -42,6 +43,43 @@ class ExploreTests(unittest.TestCase):
                 next_frame.gesture(0, 0, end=(1000, 1000))
                 self.assertEqual(device.perform.call_args.args[1], (10, 20, 110, 220, 300))
                 self.assertEqual(device.capture.call_count, 3)
+
+    def test_blank_and_incomplete_frames_resume_without_input(self):
+        model = self.agent.LocalModel("/unused")
+        blank = Mock(width=2, height=1, pixels=bytes(4))
+        loading = Mock(width=2, height=1, pixels=b"\\0\\0\\0\\1")
+        ready = Mock(width=2, height=1, pixels=loading.pixels)
+        self.client.live_frame.side_effect = [blank, loading, ready]
+        self.client.describe.return_value = {"gesture_limit": 1}
+
+        def reply(prediction):
+            return json.dumps({"choices": [{"message": {"content": prediction}}]}).encode()
+
+        response = Mock(status=200)
+        response.read.side_effect = [reply('{"label":"loading"}'), reply('{"label":"Go","x":5,"y":7}')]
+        with patch.object(model, "request") as request, patch.object(model, "getresponse", return_value=response):
+            self.assertEqual(self.agent.explore("Explore", model), {"status": "limit", "sent": 1})
+        self.assertEqual(request.call_count, 2)
+        blank.gesture.assert_not_called()
+        loading.gesture.assert_not_called()
+        ready.gesture.assert_called_once_with(5, 7, end=None)
+
+    def test_bad_model_coordinates_do_not_end_the_session_or_replay_the_prediction(self):
+        old, ready = Mock(), Mock()
+        old.gesture.side_effect = ValueError("ANDROID_COORDINATES")
+        self.client.live_frame.side_effect = [old, ready]
+        self.client.describe.return_value = {"gesture_limit": 1}
+        model = Mock()
+        model.decide.side_effect = [{"label": "Next", "x": [1, 2], "y": [3]},
+                                    {"label": "Next", "x": 7, "y": 9}]
+        self.assertEqual(self.agent.explore("Explore", model), {"status": "limit", "sent": 1})
+        ready.gesture.assert_called_once_with(7, 9, end=None)
+
+    def test_waiting_never_removes_the_observation_bound(self):
+        model = Mock()
+        model.decide.return_value = {"wait": True}
+        self.assertEqual(self.agent.explore("Explore", model), {"status": "observation_limit", "sent": 0})
+        self.client.live_frame.return_value.gesture.assert_not_called()
 
     def test_next_decision_uses_the_returned_frame_without_an_extra_capture(self):
         first = self.client.live_frame.return_value
