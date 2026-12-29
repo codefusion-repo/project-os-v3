@@ -32,11 +32,13 @@ La reserva usa un bloqueo del kernel que se libera al cerrar el proceso. Es coor
 
 ### ADB de Windows por Job
 
-Al recibir `android_qa` el despachador espera a que se liberen los árboles de procesos existentes. Los Jobs posteriores esperan en cola hasta que termina el escenario, incluida la limpieza del paquete. Si queda un árbol sin reconciliar, se aplaza Android y se mantienen las reglas normales de reserva para los demás Jobs. Fuera de esa ventana los Jobs ordinarios conservan su acceso de red.
+El despachador admite un único Job Android hasta completar su limpieza. Los demás Jobs de Android esperan sin ocupar plazas ni impedir el avance de proyectos independientes. Se mantienen las siete plazas y la exclusión de directorios solapados. Una limpieza sin confirmar aplaza Android hasta la reconciliación.
 
 El proceso del escenario hereda una restricción [Landlock](https://docs.kernel.org/6.18/userspace-api/landlock.html) que impide conexiones TCP nuevas. Requiere Linux x86_64 o arm64 con ABI 4 o superior y red habilitada en Landlock. Antes de preparar el dispositivo se comprueba que se puede crear la regla. Si falla su aplicación, el comando no se ejecuta. Solo el worker consulta el servidor ADB local y entrega un canal privado.
 
-Las instalaciones con `LUCHTAR_ADB_ISOLATION=1` en el supervisor conservan el despacho concurrente. En ese modo Landlock también deniega al resto de los Jobs las conexiones TCP al puerto 5037 en cualquier dirección. El modo automático predeterminado funciona sin esa variable ni reinicios por sesión.
+Por defecto el Bridge prepara una vez la política de Landlock para los Jobs ordinarios. Cada proceso responsable la aplica antes de ejecutar el comando y cierra su copia del descriptor. Se deniegan las conexiones TCP nuevas al puerto 5037 en cualquier dirección. Esto permite que otros proyectos usen la red mientras se prueba Android.
+
+Si la política no se puede preparar, el despachador espera a que terminen los Jobs activos antes de reservar Android en exclusiva. En el supervisor, `LUCHTAR_ADB_ISOLATION=0` selecciona ese modo de compatibilidad y `LUCHTAR_ADB_ISOLATION=1` exige la restricción también en los Jobs ordinarios. Si falla la aplicación de una política requerida, el comando no arranca.
 
 La admisión fija el arranque del emulador o la huella del registro USB. El supervisor de Windows resuelve el VID:PID de una coincidencia única ya compartida y lo asocia a la huella en un archivo volátil privado del usuario. Este dato solo orienta la búsqueda. La serie observada por ADB junto al VID:PID debe reproducir la huella del registro protegido. El worker comprueba el registro al iniciar el Job y durante su uso. El bloqueo compartido excluye la reserva USB/IP y una concesión pendiente. Revocar o sustituir el registro invalida el acceso.
 
