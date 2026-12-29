@@ -204,6 +204,104 @@ class TunnelControlTests(unittest.TestCase):
             self.root, self.maintenance, self.rev, operation=op, resource=url)
         self.settings = lambda: tunnels.controls(self.state)
 
+    def test_explicit_group_cli_preserves_selection_and_invalidates_each_revoked_grant(self):
+        from project_os_bridge import admin, tunnels
+
+        self.snapshot.return_value["active"] = "active"
+        self.control("stop", self.two)
+        self.system.reset_mock()
+        argv = ["admin", "--root", str(self.root), "control-tunnel", self.rev]
+        with (patch.object(admin, "Maintenance", return_value=self.maintenance),
+              patch("sys.argv", argv + ["grant", "--all", self.one, self.two]),
+              patch("sys.stdout", new_callable=io.StringIO) as output,
+              patch.object(tunnels, "save_bounded", wraps=tunnels.save_bounded) as save):
+            admin.main()
+            self.assertIn("selected", output.getvalue())
+            save.assert_called_once()
+        self.idle.assert_called_once_with(check_schema=True)
+        self.assertTrue(all(row["browser"] for row in self.settings().values()))
+        self.control("revoke", (self.two, self.one))
+        for url, row in self.settings().items():
+            self.assertFalse(row["browser"])
+            self.assertEqual(row["browser_revision"], 1)
+            self.assertEqual(row["enabled"], url == self.one)
+        self.system.assert_not_called()
+
+    def test_group_requires_same_members_and_unanimous_state_before_saving(self):
+        group = self.one, self.two
+        for targets in (None, (self.one,), (self.one, self.one), (*group, self.two + "_new")):
+            with self.subTest(targets=targets), self.assertRaises(ValueError):
+                self.control("grant", targets)
+            self.assertFalse(self.verifier.enabled())
+            self.assertEqual(self.settings(), {})
+        self.control("grant", self.one)
+        previous = self.settings()
+        for operation in ("grant", "revoke"):
+            with self.assertRaises(ValueError):
+                self.control(operation, group)
+            self.assertEqual(self.settings(), previous)
+        self.snapshot.return_value["active"] = "active"
+        clients = {self.one: ["running", 8765], self.two: ["retrying", 8766]}
+        with patch("project_os_bridge.tunnels.observed", return_value=clients):
+            with self.assertRaises(ValueError):
+                self.control("stop", group)
+            self.assertEqual(self.settings(), previous)
+            clients[self.two][0] = "running"
+            self.control("stop", group)
+            self.assertFalse(any(row["enabled"] for row in self.settings().values()))
+            with self.assertRaises(ValueError):
+                self.control("start", group)
+            clients[self.one][0] = clients[self.two][0] = "stopped"
+            self.control("start", group)
+            self.assertEqual(self.settings(), previous)
+        self.system.assert_not_called()
+
+    def test_cold_group_start_and_first_grant_require_idle_queue(self):
+        group = self.one, self.two
+        self.idle.side_effect = RuntimeError("busy")
+        with self.assertRaises(RuntimeError):
+            self.control("grant", group)
+        self.assertEqual(self.control("start", group)["state"], "deferred")
+        self.assertEqual(self.settings(), {})
+        self.system.assert_not_called()
+        self.idle.side_effect = None
+        self.assertEqual(self.control("start", group)["state"], "reconnected")
+        self.assertTrue(all(row["enabled"] and not row["browser"] for row in self.settings().values()))
+
+    def test_service_start_never_restarts_an_active_unit_and_preserves_selection(self):
+        from project_os_bridge import admin
+
+        self.snapshot.return_value["active"] = "active"
+        self.control("stop", self.two)
+        self.control("grant", self.one)
+        previous = self.settings()
+        self.assertEqual(self.control("start-service"), {"state": "deferred", "reason": "service_transition"})
+        self.system.assert_not_called()
+        self.snapshot.return_value["active"] = "inactive"
+        self.assertEqual(self.control("pause")["state"], "deferred")
+        self.system.assert_not_called()
+        argv = ["admin", "--root", str(self.root), "start-service", self.rev]
+        with (patch.object(admin, "Maintenance", return_value=self.maintenance),
+              patch("sys.argv", argv), patch("sys.stdout", new_callable=io.StringIO) as output):
+            admin.main()
+            self.assertIn("started", output.getvalue())
+        self.assertEqual([c.args[1] for c in self.system.call_args_list], ["link", "start"])
+        self.assertEqual(self.settings(), previous)
+
+    def test_failed_unit_needs_idle_queue_before_explicit_start_and_never_gets_stopped(self):
+        self.snapshot.return_value["active"] = "failed"
+        for op, target in (("start-service", None), ("start", (self.one, self.two)), ("start", self.one)):
+            with self.subTest(operation=op, target=target):
+                self.system.reset_mock()
+                self.idle.side_effect = RuntimeError("busy")
+                self.assertEqual(self.control(op, target)["reason"], "jobs_or_cleanup_unconfirmed")
+                self.system.assert_not_called()
+                self.idle.side_effect = None
+                self.control(op, target)
+                self.assertEqual([c.args[1] for c in self.system.call_args_list], ["reset-failed", "link", "start"])
+        self.assertTrue(self.settings()[self.one]["enabled"])
+        self.assertFalse(self.settings()[self.two]["enabled"])
+
     def test_cold_start_one_live_change_and_global_disconnect_preserve_worker(self):
         from threading import Event
         from project_os_bridge.supervised import Tunnel, tick_clients

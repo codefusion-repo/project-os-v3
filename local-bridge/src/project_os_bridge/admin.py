@@ -165,6 +165,10 @@ def reconnect(root, maintenance, expected, *, recover_fence=False, operation=Non
             before = snapshot(unit)
             if before["pending_job"] or before["active"] in ("activating", "deactivating"):
                 return {**deferred, "reason": "service_transition"}
+            if operation == "start-service" and before["active"] not in ("inactive", "failed"):
+                return {**deferred, "reason": "service_transition"}
+            if operation == "pause" and before["active"] != "active":
+                return {**deferred, "reason": "service_transition"}
             fenced = has_reconnect_fence(access)
             if fenced and not recover_fence:
                 return {**deferred, "reason": "reconnect_fenced"}
@@ -176,7 +180,7 @@ def reconnect(root, maintenance, expected, *, recover_fence=False, operation=Non
                 verifier = load_config(root / "oauth.json", maintenance.state)
                 if operation in ("grant", "revoke"):
                     if resource is None:
-                        raise ValueError("A single tunnel is required")
+                        raise ValueError("Explicit tunnel selection required")
                     grant = operation == "grant"
                     first = grant and not os.path.lexists(access)
                     if first:
@@ -190,7 +194,7 @@ def reconnect(root, maintenance, expected, *, recover_fence=False, operation=Non
                 if before["active"] == "active":
                     select(root, verifier.resource, resource, enable=operation == "start")
                     return {"state": "selected"}
-                if operation != "start" or before["active"] != "inactive":
+                if operation != "start" or before["active"] not in ("inactive", "failed"):
                     return {**deferred, "reason": "service_transition"}
             try:
                 maintenance.idle_jobs(check_schema=True)
@@ -204,12 +208,14 @@ def reconnect(root, maintenance, expected, *, recover_fence=False, operation=Non
             elif os.path.lexists(access):
                 stamp = marker_stamp(access, b"", replacement=token)
             else:
-                # Without a grant admission is already closed. Only an explicit
-                # per-resource grant can create the marker under these locks.
+                # Only explicit grants can create the marker under these locks.
                 stamp = None
         # Admission rechecks the Browser marker under maintenance.locked().
         # Keep the lifecycle lock, but allow HTTP and the worker to drain.
-        if before["active"] != "inactive" or recover_fence or operation == "pause":
+        if before["active"] == "failed" and operation in ("start", "start-service"):
+            # A failed unit needs a reset before start. Never turn a stale start into a stop.
+            operate(unit, "reset-failed")
+        elif before["active"] != "inactive" or recover_fence or operation == "pause":
             stopped = operate(unit, "stop")
             if stopped["active"] != "inactive" or stopped["pending_job"]:
                 return {**deferred, "reason": "service_transition"}
@@ -227,7 +233,7 @@ def reconnect(root, maintenance, expected, *, recover_fence=False, operation=Non
             marker_stamp(access, token, stamp=stamp, replacement=b"")
         if operation == "pause":
             return {"state": "paused"}
-    return {"state": "reconnected"}
+    return {"state": "started" if operation == "start-service" else "reconnected"}
 
 
 def status(root, verifier, maintenance):
@@ -464,13 +470,15 @@ def main():
     control = commands.add_parser("control-tunnel")
     control.add_argument("revision")
     control.add_argument("operation", choices=("start", "stop", "grant", "revoke"))
-    control.add_argument("resource", nargs="?")
+    target = control.add_mutually_exclusive_group()
+    target.add_argument("resource", nargs="?")
+    target.add_argument("--all", dest="targets", nargs="+", metavar="RESOURCE")
     commands.add_parser("pause").add_argument("revision")
     service = commands.add_parser("service")
     service.add_argument("operation", choices=("start", "stop", "restart"))
     for action in ("connect", "disconnect"):
         commands.add_parser(action)
-    commands.add_parser("reconnect").add_argument("revision")
+    commands.add_parser("start-service").add_argument("revision")
     commands.add_parser("recover-reconnect").add_argument("revision")
     commands.add_parser("tls-status", help="Observe local CA and server certificate expiry")
     commands.add_parser("renew-tls", help="Renew or finish TLS locally after confirmed stop and quiescence")
@@ -609,7 +617,8 @@ def main():
         if action == "status":
             result = status(root, verifier, maintenance)
         elif action == "control-tunnel":
-            result = reconnect(root, maintenance, args.revision, operation=args.operation, resource=args.resource)
+            target = tuple(args.targets) if args.targets else args.resource
+            result = reconnect(root, maintenance, args.revision, operation=args.operation, resource=target)
         elif action in ("tunnels", "verify-tunnel"):
             from .tunnels import inventory
             service = snapshot(prepared_unit(root))
@@ -630,9 +639,9 @@ def main():
             except (EOFError, KeyboardInterrupt):
                 parser.exit(1, "Operación cancelada. Consulta los túneles registrados.\n")
             return
-        elif action in ("reconnect", "recover-reconnect", "pause"):
+        elif action in ("start-service", "recover-reconnect", "pause"):
             result = reconnect(root, maintenance, args.revision, recover_fence=action == "recover-reconnect",
-                               operation="pause" if action == "pause" else None)
+                               operation=action)
         elif action == "service" and args.operation == "restart":
             result = reconnect(root, maintenance, installed_receipt()["sha"])
             if result["state"] != "reconnected":
