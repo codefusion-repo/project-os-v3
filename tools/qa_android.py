@@ -68,6 +68,17 @@ def describe():
     return json.loads(reply)
 
 
+def helper_result():
+    """The dispatcher owns setup. The client can only read its result."""
+    with socket.socket(fileno=os.dup(int(os.environ["PROJECT_OS_ANDROID_FD"]))) as channel:
+        channel.settimeout(10)
+        result = channel.recv(64)
+    if not re.fullmatch(rb"HELPER_[A-Z_]+", result):
+        return 1
+    print(result.decode("ascii"))
+    return 0 if result in (b"HELPER_PRESENT", b"HELPER_INSTALLED") else 1
+
+
 def record():
     """The Bridge controls the duration, device and private evidence location."""
     fd = os.environ.get("PROJECT_OS_ANDROID_FD")
@@ -79,7 +90,7 @@ def record():
         channel.sendall(b"record")
         while packet := channel.recv(2048):
             print(packet.decode("ascii"), flush=True)
-            if packet.startswith(b"COMPLETE "):
+            if packet.startswith((b"COMPLETE ", b"PARTIAL ")):
                 return 0
             if packet not in (b"CONSENT", b"RECORDING"):
                 return 1
@@ -111,8 +122,11 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--installed", action="store_true")
     mode.add_argument("--record", action="store_true")
+    mode.add_argument("--helper-result", action="store_true")
     parser.add_argument("--serve", type=int, default=0)
     args = parser.parse_args()
+    if args.helper_result:
+        raise SystemExit(helper_result())
     if args.record:
         if args.serve:
             parser.error("--record uses the duration authorized by the Job")

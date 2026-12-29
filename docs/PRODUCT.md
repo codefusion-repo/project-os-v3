@@ -227,6 +227,16 @@ Para detectar una aplicación, vincular el destino y sincronizar acciones, consu
 
 Para depurar juegos desde un Job visual, consulta [muestreo de baja latencia](../local-bridge/README.md#muestreo-de-baja-latencia) y [control del tiempo de simulación](../local-bridge/README.md#control-del-tiempo-de-simulación). La pausa, la velocidad reducida y el avance por pasos requieren una integración de QA con el juego. La conexión ADB por sí sola no acredita estas capacidades.
 
+#### QA Android
+
+En el menú principal abre **QA Android → Instalar o verificar Luchtar QA**. Desbloquea el teléfono USB registrado o inicia un único emulador. Elige el destino para autorizar la verificación y la instalación si falta. Mantén la pantalla encendida y acepta el aviso de Android si aparece. Si ya está instalado, se comprueba la huella sin reemplazar el paquete. Habilita **Luchtar QA** en **Ajustes → Accesibilidad** del dispositivo. Consulta [preparación y requisitos](../tools/android-window/README.md#preparar-un-dispositivo).
+
+Para iniciar la prueba, abre la aplicación y pide al agente **QA asistido con Luchtar QA**. Si un agente ya inició la [grabación asistida](../local-bridge/README.md#grabar-una-sesión-asistida), selecciona su sesión para seguir el mismo Job. Para grabar manualmente elige el teléfono USB registrado o el único emulador, selecciona un paquete reciente o introduce el identificador de la app abierta y elige **Grabar** durante 15, 30, 60 o 120 segundos. Requiere el Bridge activo, acceso Browser habilitado para la cola y Luchtar QA con accesibilidad habilitada.
+
+En Android comparte únicamente la aplicación elegida. Si solo ofrece pantalla completa, cancela. Empieza al ver **Grabando**. Volver al menú deja el Job en curso. Si pierdes la respuesta, consulta **Job Monitor** antes de repetir.
+
+El menú muestra las sesiones identificadas entre los últimos 50 Jobs del operador. Abre una sesión para comprobar los archivos y ver la carpeta local, la duración y los eventos, incluidos los que quedaron sin vídeo. También puedes consultar **Job Monitor → Resultado y eventos**. Los archivos se conservan en privado. La TUI no reproduce contenido ni muestra mensajes de la app.
+
 #### Recuperación USB/IP de Android físico
 
 El propietario de Windows puede registrar **un dispositivo por distribución**. La configuración persiste. La recuperación solo se solicita durante una sesión de QA. Es independiente del menú TCP y de los emuladores.

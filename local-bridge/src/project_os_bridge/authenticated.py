@@ -33,6 +33,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route, Router
 
 from .android import pin_target
+from .android_grants import PACKAGE_PATTERN, installed_grant
 from .artifacts import Artifacts
 from .core import Jobs, SLOT_LIMIT, database_busy, digest
 from .diagnostics import Diagnostics, Section
@@ -104,7 +105,7 @@ class AndroidQA(BaseModel):
     receipt_id: FrameId | None = None
     apk_id: FrameId | None = None
     actions: InstalledActions | None = None
-    package: Annotated[StrictStr, Field(max_length=255, pattern=r"^[a-zA-Z][A-Za-z0-9_]*(\.[a-zA-Z][A-Za-z0-9_]*)+$")]
+    package: Annotated[StrictStr, Field(max_length=255, pattern=PACKAGE_PATTERN)]
 
 
 class Point(BaseModel):
@@ -295,13 +296,14 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
         For authorized Android QA choose exactly one destination. Use emulator="auto"
         for the only Windows emulator, or usb_id="auto" for the enrolled USB phone.
         Never ask for hardware identifiers. The Bridge pins the device and protects ADB.
-        For assisted Android QA the tester opens and operates the app. Use
-        actions.installed with action "observe", optional source "play" or "local"
-        and optional version_code. Use the Luchtar window provider and visual_ttl_ms
-        for visual_exchange. For an approved assisted session use action "record"
-        with seconds (5..120), no visual_ttl_ms and tools/qa_android.py --record.
-        The tester must share only the requested app. The local Job retains a
-        silent video and the app's logs. Neither mode grants input.
+        For assisted Android QA, the tester drives the app. With recording consent,
+        use actions.installed={"action":"record","seconds":30} (5..120), label
+        "QA Android · <package>", no visual_ttl_ms and the verified kit's
+        tools/qa_android.py --record. Follow this Job via get_job_evidence stdout:
+        CONSENT means share only the requested app. Start testing on RECORDING.
+        Check COMPLETE or PARTIAL, duration, events and cleanup. Silent video and
+        app logs stay private. For a single frame use action "observe" with
+        visual_ttl_ms and visual_exchange. Neither mode grants input.
         Only with explicit owner approval, actions.installed.action="update_helper"
         updates the enrolled phone's existing Luchtar QA helper by two approved digests.
         Use receipt_id for verified QA scenes or disposable APKs.
@@ -312,7 +314,6 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
 
         target = android_qa.model_dump(exclude_none=True) if android_qa is not None else None
         if target and target.get("actions"):
-            from .android_grants import installed_grant
             try:
                 window = installed_grant(target)
             except ValueError:

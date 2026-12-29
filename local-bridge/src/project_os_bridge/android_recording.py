@@ -153,27 +153,35 @@ def collect(window, channel, evidence):
         if app_uid(window) != uid:
             raise ValueError("ANDROID_RECORD_UID")
         data = read_logs(window, uid, start)
-        count = 0
+        # A static surface can stop producing frames before the recorder stops.
+        # The requested interval bounds log access even when stop() runs late.
+        requested = window.grant.seconds * 1000
+        count = after_video = 0
         cues = {}
         levels = "?VDIWEF"
         with logs.open("x", encoding="utf-8") as output:
-            for item in entries(data, uid, start, duration):
+            for item in entries(data, uid, start, requested):
                 output.write(json.dumps(item, ensure_ascii=False) + "\n")
                 count += 1
+                if item["at_ms"] >= duration:
+                    after_video += 1
+                    continue
                 second = item["at_ms"] // 1000
                 if second not in cues or levels.index(item["level"]) > levels.index(cues[second]["level"]):
                     cues[second] = item
         captions = folder / "video.srt"
         subtitles(captions, cues, duration)
-        details = {"app": identity.public(), "start_epoch_ms": start, "duration_ms": duration,
-                   "elapsed_ms": elapsed, "duration_gap_ms": elapsed - duration,
-                   "clock": "device-recorder-start", "events": count,
+        result = dict(requested_ms=requested, duration_ms=duration, elapsed_ms=elapsed,
+                      coverage="partial" if duration < requested else "complete",
+                      events=count, events_after_video=after_video)
+        details = {**result, "app": identity.public(), "start_epoch_ms": start,
+                   "duration_gap_ms": elapsed - duration, "clock": "device-recorder-start",
                    "logs": "logcat-snapshot", "sha256": {file.name: digest(file) for file in (video, logs, captions)}}
         (folder / "session.json").write_text(json.dumps(details, indent=2) + "\n", encoding="utf-8")
         if not window.allowed():
             raise ValueError("ANDROID_REVOKED")
         folder.rename(evidence / "android-qa")
-    return dict(duration_ms=duration, elapsed_ms=elapsed, events=count)
+    return result
 
 
 def record(channel, window, evidence):
@@ -182,7 +190,8 @@ def record(channel, window, evidence):
         if channel.recv(32) != b"record":
             raise ValueError("ANDROID_INVALID_SESSION")
         result = collect(window, channel, evidence)
-        channel.sendall(b"COMPLETE " + json.dumps(result).encode("ascii"))
+        status = b"PARTIAL " if result["coverage"] == "partial" else b"COMPLETE "
+        channel.sendall(status + json.dumps(result).encode("ascii"))
     except (OSError, RuntimeError, ValueError) as exc:
         reason = str(exc) if re.fullmatch("ANDROID_[A-Z0-9_]{1,64}", str(exc)) else "ANDROID_RECORD_INTERRUPTED"
         with suppress(OSError):

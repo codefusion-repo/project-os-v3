@@ -134,7 +134,7 @@ class ManagedApkTests(unittest.TestCase):
         self.target = {"package": "org.example.qa", "usb_id": USB}
         self.check = self.enterContext(patch.object(android, "observe", return_value=self.state))
         self.verified = self.enterContext(patch.object(android, "_verified", return_value=True))
-        self.install = self.enterContext(patch.object(android, "_install"))
+        self.install = self.enterContext(patch.object(android, "install_new"))
         self.shell = self.enterContext(patch.object(android, "_shell"))
         self.shell.side_effect = [b"OK", b"END", b"Status: ok", b"Success", b"END"]
         self.policy = Mock(return_value=PIN)
@@ -153,6 +153,7 @@ class ManagedApkTests(unittest.TestCase):
                 self.fail("started")
             self.assertEqual(self.install.call_count, attempts)
             self.assertEqual(self.removals(), [])
+        self.assertEqual(self.install.call_args.args[:4], (self.state, None, self.grant.apk.path, self.grant.digest))
 
     def test_launch_failure_rolls_back(self):
         self.shell.side_effect = [b"OK", b"END", b"failed", b"Success", b"END"]
