@@ -57,6 +57,12 @@ Guarda el trabajo de todas las cargas WSL antes de cerrar la VM por un cambio gl
 3. Pide a la persona que maneje la app autorizada. Compara el menú inicial, una vista secundaria, una lista antes y después de deslizar y el regreso al menú. En un juego comprueba un control con fotogramas anterior y posterior. No actúes sobre compras, cuentas o confirmaciones sensibles. Verifica el cierre del Job y que se conserve la misma instalación.
 
 
+### Grabación asistida en Android
+
+Con permiso y datos sintéticos, sigue el [flujo de grabación](README.md#grabar-una-sesión-asistida). Prueba una app y después dos juegos de uno en uno. Comprueba que la persona elige la app correcta, que el vídeo se decodifica sin audio y que las huellas y los tiempos de los eventos coinciden con el manifiesto. Reproduce una transición visible que emita un mensaje conocido y mide la diferencia. Si no hay evento de referencia, informa que la precisión física queda sin medir.
+
+Verifica la denegación del diálogo y el cierre al bloquear el dispositivo con una sesión de laboratorio. No deben quedar archivos finales de una sesión fallida. Confirma que un Job independiente avanza y que el siguiente Job Android espera la limpieza.
+
 ### Evaluación de recuperación
 
 En una instancia de prueba, consulta desde MCP un tema escrito por la CLI y viceversa. Comprueba una corrección del mismo tema, un vínculo a la versión anterior y una sugerencia sin cambios en el cursor. Con el modelo ausente o alterado se conserva la consulta por palabras. Con los [dos archivos verificados](README.md#modelo-local-opcional), comprueba el identificador de modelo y la recuperación por significado.

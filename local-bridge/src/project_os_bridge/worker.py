@@ -279,7 +279,7 @@ def dispatch(jobs, job, enabled, ruleset=None):
 
                 viewer = (jobs, ident, payload["visual"]) if window and "visual" in payload else None
                 selection = {k: v for k, v in target.items() if k not in ("receipt_id", "apk_id", "actions")}
-                android = resources.enter_context(attach_android(selection, active, grant, viewer))
+                android = resources.enter_context(attach_android(selection, active, grant, viewer, path))
                 env[ANDROID_FD] = str(android.fileno())
                 inherited += (android.fileno(),)
             elif ruleset is not None:

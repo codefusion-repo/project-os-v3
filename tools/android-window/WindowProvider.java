@@ -27,7 +27,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 
-/** One read over ADB. No launcher, background recording, input injection or files. */
+/** Shell-only access to a window sample or one explicitly consented recording. */
 public final class WindowProvider extends ContentProvider {
     private final AtomicBoolean busy = new AtomicBoolean();
     private static final Pattern SENSITIVE = Pattern.compile(
@@ -38,7 +38,11 @@ public final class WindowProvider extends ContentProvider {
 
     @Override public ParcelFileDescriptor openFile(Uri uri, String mode) throws java.io.FileNotFoundException {
         List<String> args = uri.getPathSegments();
-        if (Binder.getCallingUid() != 2000 || !"r".equals(mode) || args.size() != 2 || !"frame".equals(args.get(0))
+        if (Binder.getCallingUid() != 2000 || !"r".equals(mode) || args.size() != 2)
+            throw new java.io.FileNotFoundException();
+        if (args.get(0).equals("record") && args.get(1).matches("[a-f0-9]{32}"))
+            return openPipeHelper(uri, "application/octet-stream", null, args.get(1), CaptureActivity::writeClip);
+        if (!args.get(0).equals("frame")
                 || !args.get(1).matches("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")
                 || !busy.compareAndSet(false, true)) throw new java.io.FileNotFoundException();
         try {
@@ -128,6 +132,15 @@ public final class WindowProvider extends ContentProvider {
         if (!found) throw new Denied("WINDOW");
         inspect(root);
         return app.getId() + " " + bounds.left + " " + bounds.top + " " + bounds.width() + " " + bounds.height();
+    }
+
+    static boolean canRecord(String packageName) {
+        try {
+            check(WindowService.active, packageName, new Rect());
+            return true;
+        } catch (Denied | RuntimeException refused) {
+            return false;
+        }
     }
 
     private static long nextCapture;

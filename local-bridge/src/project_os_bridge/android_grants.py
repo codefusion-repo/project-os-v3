@@ -28,6 +28,7 @@ class InstalledGrant(NamedTuple):
     version_code: int | None
     apk: None = None
     update: tuple[str, str] | None = None
+    seconds: int | None = None
 
 
 def _apk(store, actor, ident, source, receipt):
@@ -53,9 +54,13 @@ def installed_grant(target):
                 or target.get("emulator") or spec["previous"] == spec["candidate"]):
             raise ValueError("ANDROID_INVALID_SESSION")
         return InstalledGrant("local", None, update=(spec["previous"], spec["candidate"]))
-    if spec["action"] != "observe":
+    seconds = spec.get("seconds")
+    if spec["action"] == "record":
+        if type(seconds) is not int or not 5 <= seconds <= 120 or target["package"] == "dev.luchtar.window":
+            raise ValueError("ANDROID_INVALID_SESSION")
+    elif spec["action"] != "observe" or "seconds" in spec:
         raise ValueError("ANDROID_INVALID_SESSION")
-    return InstalledGrant(spec.get("source", "any"), spec.get("version_code"))
+    return InstalledGrant(spec.get("source", "any"), spec.get("version_code"), seconds=seconds)
 
 
 def resolve_grant(jobs, job, target):

@@ -304,7 +304,7 @@ def _prepared(target, grant, registered, policy):
 
 
 @contextmanager
-def attach_android(target, active, grant=None, viewer=None):
+def attach_android(target, active, grant=None, viewer=None, evidence=None):
     target = dict(target)
     instance = target.pop("instance", None)
     fingerprint = target.pop("registration", None)
@@ -327,7 +327,7 @@ def attach_android(target, active, grant=None, viewer=None):
             with bridge, client, _prepared(target, grant, registered, policy):
                 if isinstance(grant, InstalledGrant):
                     from .android_window import installed
-                    with installed(bridge, target, policy, grant, viewer):
+                    with installed(bridge, target, policy, grant, viewer, evidence=evidence):
                         yield client
                     return
                 args = bridge, target, policy, grant
