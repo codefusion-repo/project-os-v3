@@ -488,16 +488,20 @@ os._exit(0)
         self.assertEqual([item["state"] for item in events], ["QUEUED", "RUNNING", "SUCCEEDED"])
         self.assertEqual((self.cwd / "effect").read_text(), "1")
 
-    def test_exclusive_lock_does_not_kill_workers_or_replay_jobs(self):
-        from project_os_bridge.authenticated import serve_with_worker
-        from project_os_bridge.core import DB_TIMEOUT
-
+    def two_waiting_jobs(self):
         other = self.root / "other"
         other.mkdir()
         folders = (self.cwd, other)
         command = "printf 1 >> begun; while [ ! -f release ]; do sleep .05; done"
         active = [self.jobs.submit(self.actor, command, str(folder), f"active-{i}")["job_id"]
                   for i, folder in enumerate(folders)]
+        return folders, active
+
+    def test_exclusive_lock_does_not_kill_workers_or_replay_jobs(self):
+        from project_os_bridge.authenticated import serve_with_worker
+        from project_os_bridge.core import DB_TIMEOUT
+
+        folders, active = self.two_waiting_jobs()
         queued = self.submit("printf 1 >> later", "later")
         test = self
 
@@ -523,6 +527,57 @@ os._exit(0)
             self.assertEqual((result["state"], result["cleanup"]), ("SUCCEEDED", "confirmed"))
         self.assertEqual([(folder / "begun").read_text() for folder in folders], ["1", "1"])
         self.assertEqual((self.cwd / "later").read_text(), "1")
+
+    def test_busy_finish_keeps_result_and_other_owner_running(self):
+        folders, ids = self.two_waiting_jobs()
+        with patch("project_os_bridge.core.WORKER_DB_TIMEOUT", 0.15), \
+                patch.object(self.jobs, "finish", wraps=self.jobs.finish) as finish, \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(run_pending, self.jobs, enabled=lambda: True)
+            try:
+                self.await_condition(lambda: all((p / "begun").exists() for p in folders))
+                with self.jobs.transaction():
+                    (self.cwd / "release").touch()
+                    self.await_condition(lambda: finish.call_count >= 2 or pending.done())
+                    self.assertFalse(pending.done())
+                    self.assertEqual({call.args[0] for call in finish.call_args_list}, {ids[0]})
+                    self.assertFalse((self.jobs.logs / ids[1] / "outcome.json").exists())
+                self.await_condition(lambda: self.status(ids[0])["terminal"])
+                self.assertEqual(self.status(ids[1])["state"], "RUNNING")
+            finally:
+                for folder in folders:
+                    (folder / "release").touch()
+            pending.result(timeout=10)
+        for ident, folder in zip(ids, folders):
+            events = self.jobs.evidence(self.actor, ident, None, 0, 1)["events"]
+            self.assertEqual([event["state"] for event in events], ["QUEUED", "RUNNING", "SUCCEEDED"])
+            self.assertEqual((folder / "begun").read_text(), "1")
+
+    def test_busy_cleanup_preserves_reservation_until_next_observation(self):
+        ident = self.submit("true", "lost")
+        self.jobs.claim()
+        self.jobs.finish(ident, "INTERRUPTED", cleanup="unconfirmed")
+        with patch.object(dispatcher, "WORKER_DB_TIMEOUT", 0.05), self.jobs.transaction():
+            dispatcher.reconcile_unconfirmed(self.jobs)
+            self.assertEqual(self.status(ident)["cleanup"], "unconfirmed")
+        dispatcher.reconcile_unconfirmed(self.jobs)
+        self.assertEqual(self.status(ident)["cleanup"], "not_started")
+
+    def test_busy_before_launch_does_not_repeat_directory_creation(self):
+        directory = self.root / "new"
+        ident = self.jobs.submit(self.actor, "true", str(directory), "create", create_cwd=True)["job_id"]
+        job = self.jobs.claim()
+        with patch("project_os_bridge.core.WORKER_DB_TIMEOUT", 0.1), \
+                patch.object(self.jobs, "finish", wraps=self.jobs.finish) as finish, \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            with self.jobs.transaction():
+                pending = pool.submit(dispatcher.dispatch, self.jobs, job, lambda: True)
+                self.await_condition(lambda: finish.called or pending.done())
+            pending.result(timeout=5)
+        result = self.status(ident)
+        self.assertEqual((result["state"], result["cleanup"], result["error"]),
+                         ("INTERRUPTED", "not_started", "WORKER_DATABASE_BUSY"))
+        self.assertFalse(directory.exists())
 
     def test_revoke_during_exclusive_lock_stops_owner_before_database_unlocks(self):
         ident = self.submit("touch running; sleep 20", "revoke-locked")

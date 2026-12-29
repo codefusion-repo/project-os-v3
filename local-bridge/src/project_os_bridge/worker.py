@@ -165,7 +165,13 @@ def recover(jobs):
 
 def reconcile_unconfirmed(jobs):
     for actor, ident in jobs.unconfirmed_jobs():
-        reconcile(jobs, actor, ident, automatic=True)
+        try:
+            reconcile(jobs, actor, ident, automatic=True)
+        except sqlite3.OperationalError as exc:
+            if not database_busy(exc):
+                raise
+            # The reservation remains in force until the next observation.
+            return
 
 
 def poll_stop(jobs, ident, enabled, busy_since):
@@ -185,6 +191,18 @@ def poll_stop(jobs, ident, enabled, busy_since):
 
 def dispatch(jobs, job, enabled):
     ident = job["id"]
+
+    def finish(state, **result):
+        # Retry only the terminal transaction. Keep the reservation and the
+        # original outcome without stopping other owners or repeating effects.
+        while True:
+            try:
+                return jobs.finish(ident, state, **result)
+            except sqlite3.OperationalError as exc:
+                if not database_busy(exc) or not enabled():
+                    raise
+                time.sleep(0.25)
+
     path = jobs.logs / ident
     payload = json.loads(job["input"])
     retained = {"stdout": 0, "stderr": 0}
@@ -225,12 +243,12 @@ def dispatch(jobs, job, enabled):
                 try:
                     created = jobs.prepare_cwd(ident, directory, payload["cwd_parent_identity"], enabled=enabled)
                 except ValueError as exc:
-                    jobs.finish(ident, "FAILED", cleanup="not_started", error=str(exc))
+                    finish("FAILED", cleanup="not_started", error=str(exc))
                     return
                 if created is None:
                     active = enabled()
-                    jobs.finish(ident, "CANCELLED" if active else "INTERRUPTED", cleanup="not_started",
-                                error=None if active else "SERVICE_STOPPED_OR_REVOKED")
+                    finish("CANCELLED" if active else "INTERRUPTED", cleanup="not_started",
+                           error=None if active else "SERVICE_STOPPED_OR_REVOKED")
                     return
             inherited = (control,)
             producer = None
@@ -339,8 +357,11 @@ def dispatch(jobs, job, enabled):
             for handle in logs.values():
                 os.fsync(handle.fileno())
     except sqlite3.OperationalError as exc:
-        if owner is None or not database_busy(exc):
+        if not database_busy(exc):
             raise
+        if owner is None:
+            finish("INTERRUPTED", cleanup="not_started", error="WORKER_DATABASE_BUSY")
+            return
         # Retain ownership through cleanup even if attach or observation timed out.
         stop_requested = "INTERRUPTED"
         capture_error = "WORKER_DATABASE_BUSY"
@@ -349,9 +370,9 @@ def dispatch(jobs, job, enabled):
         uncertain = isinstance(exc, AndroidUnconfirmed)
         if owner is None:
             if uncertain:
-                jobs.finish(ident, "INTERRUPTED", cleanup="not_started", error="ANDROID_PACKAGE_UNCONFIRMED")
+                finish("INTERRUPTED", cleanup="not_started", error="ANDROID_PACKAGE_UNCONFIRMED")
             else:
-                jobs.finish(ident, "FAILED", cleanup="not_started", error="START_ERRNO_" + str(exc.errno))
+                finish("FAILED", cleanup="not_started", error="START_ERRNO_" + str(exc.errno))
             return
         # Closing control below requests cleanup even when capture failed.
         stop_requested = "INTERRUPTED"
@@ -368,8 +389,8 @@ def dispatch(jobs, job, enabled):
         pass  # A missing durable outcome keeps the launched slot reserved.
     result = outcome(result_path)
     if result is None:
-        jobs.finish(ident, "INTERRUPTED", cleanup="unconfirmed" if started else "not_started", error="PROCESS_OWNER_LOST",
-                    truncated=tuple(capture.values()))
+        finish("INTERRUPTED", cleanup="unconfirmed" if started else "not_started",
+               error="PROCESS_OWNER_LOST", truncated=tuple(capture.values()))
         return
     code = result["exit"]
     if not started and stop_requested is None:
@@ -385,8 +406,8 @@ def dispatch(jobs, job, enabled):
         error = "CREDENTIAL_OUTPUT_BLOCKED"
     elif final == "FAILED" and not started:
         error = "OWNER_OR_CWD_CHANGED_BEFORE_START"
-    jobs.finish(ident, final, cleanup="confirmed" if started else "not_started", error=error,
-                truncated=tuple(capture.values()), **recovered_result(result))
+    finish(final, cleanup="confirmed" if started else "not_started", error=error,
+           truncated=tuple(capture.values()), **recovered_result(result))
 
 
 def run_pending(jobs, *, enabled):
