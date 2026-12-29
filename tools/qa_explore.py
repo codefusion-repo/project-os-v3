@@ -263,8 +263,7 @@ def explore_scenes(goal, model, session, playing):
             try:
                 action = propose(model, session, goal, recent, playing)
             except ValueError:
-                session.observe()
-                continue
+                action = {"wait": True}
             if "stop" in action:
                 return dict(status="stopped", sent=session.sent, model_report=action["stop"])
             if "wait" in action:

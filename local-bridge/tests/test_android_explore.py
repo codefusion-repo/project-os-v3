@@ -76,6 +76,17 @@ class ExploreTests(unittest.TestCase):
         self.assertEqual(model.decide.call_count, 5)
         self.client.live_frame.return_value.gesture.assert_not_called()
 
+    def test_invalid_game_predictions_share_the_idle_limit(self):
+        model = Mock()
+        model.plan.return_value = "play"
+        model.game_action.side_effect = ValueError("INVALID_DESCRIPTION")
+        self.client.describe.return_value = {"gesture_limit": 15}
+        self.client.live_frame.return_value = self.frame()
+        result = self.agent.explore("Play", model)
+        self.assertEqual(result, {"status": "inconclusive", "reason": "control_not_located", "sent": 0})
+        self.assertEqual(model.game_action.call_count, 5)
+        self.client.live_frame.return_value.gesture.assert_not_called()
+
     def test_moving_scene_cannot_bypass_observation_limit(self):
         from itertools import cycle
         model = Mock()
