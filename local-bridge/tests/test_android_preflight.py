@@ -147,3 +147,11 @@ class Navigation(unittest.TestCase):
         self.assertAlmostEqual(x * 160 / 1000, 120, delta=3)
         self.assertAlmostEqual(y * 220 / 1000, 42, delta=3)
         self.assertIsNone(cue.find(empty[1:]))
+
+    def test_sparse_crossings_and_clutter_are_not_circular_targets(self):
+        field = np.zeros((240, 160, 3), dtype=np.int16)
+        field[:, 32::24] = 235
+        field[13::24] = 235
+        self.assertIsNone(pf.nearby_target(field, (500, 500)))
+        noise = np.random.default_rng(21).integers(0, 256, size=field.shape, dtype=np.int16)
+        self.assertIsNone(pf.nearby_target(noise, (500, 500)))

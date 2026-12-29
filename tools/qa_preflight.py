@@ -221,26 +221,26 @@ def nearby_target(image, hint):
     light = np.zeros((len(ys), len(xs), 3), dtype=np.float32)
     dark = np.zeros_like(light)
     previous = region[y, x]
-    for r in range(1, radius+1):
+    inner = previous
+    for r in range(1, radius + 1):
         offsets = zip(np.rint(r*np.sin(angles)).astype(int), np.rint(r*np.cos(angles)).astype(int))
         samples = np.stack([region[y+dy, x+dx] for dy, dx in offsets])
-        gradient = samples - previous
-        # Accumulate coherent arcs. Isolated strokes in nearby text should not win.
-        # Quantization can split a circular boundary across adjacent radii.
-        # Count only rays that cross an edge when comparing its polarity.
-        signs = np.sign(gradient)
-        rays = np.count_nonzero(signs, axis=0)
-        agreement = np.abs(signs.sum(axis=0)) / np.maximum(1, rays)
-        edge = np.clip(gradient, -96, 96).mean(axis=0) * agreement
+        # Compare across two pixels so a rasterized edge can straddle adjacent radii.
+        # Unchanged rays count against agreement, otherwise straight lines look circular.
         if r > 2:
-            light += np.maximum(0, edge)
-            dark += np.maximum(0, -edge)
-        previous = samples
+            gradient = samples - inner
+            agreement = np.abs(np.sign(gradient).mean(axis=0))
+            edge = np.clip(gradient, -96, 96).mean(axis=0) * agreement
+            light = np.maximum(light, edge)
+            dark = np.maximum(dark, -edge)
+        inner, previous = previous, samples
     # Chromatic rings can disappear entirely in a grayscale conversion.
     score = np.minimum(light, dark).max(axis=2)
     score = np.where((y-cy)**2 + (x-cx)**2 <= reach**2, score, 0)
     iy, ix = np.unravel_index(score.argmax(), score.shape)
-    if score[iy, ix] < 50:
+    # With many candidate centers, random texture can produce competing local peaks.
+    contenders = score[(y - ys[iy])**2 + (x - xs[ix])**2 > radius**2]
+    if score[iy, ix] < 48 or score[iy, ix] < 1.25 * contenders.max(initial=0):
         return None
     return round(1000 * int(xs[ix]) / w), round(1000 * int(ys[iy]) / h)
 
