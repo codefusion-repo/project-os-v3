@@ -92,6 +92,9 @@ class InstalledApp(BaseModel):
     version_code: Annotated[StrictInt, Field(ge=1, le=2**63 - 1)] | None = None
 
 
+GestureLimit = Annotated[StrictInt, Field(ge=1, le=100)]
+
+
 class LiveApp(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["live"]
@@ -99,7 +102,13 @@ class LiveApp(BaseModel):
     version_code: Annotated[StrictInt, Field(ge=1, le=2**63 - 1)]
     taps: Annotated[dict[InputName, Annotated[list[Coordinate], Field(min_length=2, max_length=2)]],
                     Field(min_length=1, max_length=16)]
-    limit: Annotated[StrictInt, Field(ge=1, le=100)]
+    limit: GestureLimit
+
+
+class ExploreApp(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["explore"]
+    limit: GestureLimit
 
 
 class HelperUpdate(BaseModel):
@@ -116,7 +125,7 @@ class AndroidQA(BaseModel):
     instance: Annotated[StrictStr, Field(pattern=r"^[a-f0-9]{64}$")] | None = None
     receipt_id: FrameId | None = None
     apk_id: FrameId | None = None
-    actions: Annotated[dict[InputName, Touch | TypeText | InstalledApp | LiveApp | HelperUpdate], Field(min_length=1, max_length=32)] | None = None
+    actions: Annotated[dict[InputName, Touch | TypeText | InstalledApp | LiveApp | ExploreApp | HelperUpdate], Field(min_length=1, max_length=32)] | None = None
     package: Annotated[StrictStr, Field(max_length=255, pattern=r"^[a-zA-Z][A-Za-z0-9_]*(\.[a-zA-Z][A-Za-z0-9_]*)+$")]
 
 
@@ -319,6 +328,9 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
         Luchtar window provider and visual_ttl_ms for visual_exchange. No APK changes.
         For local visual decisions use action "live" with source, version_code, taps
         (names mapped to [x,y] in 0..1000), limit (1..100) and no visual_ttl_ms.
+        With explicit permission to open and explore a third-party app, use
+        actions.installed={"action":"explore","limit":N} alone (1..100 gestures).
+        The local Job may tap or swipe the latest app frame. Omit visual_ttl_ms.
         Only with explicit owner approval, actions.installed.action="update_helper"
         updates the enrolled phone's existing Luchtar QA helper by two approved digests.
         Otherwise inputs require an approved QA receipt and fixed one-shot names.

@@ -71,7 +71,10 @@ def focused_activity(package, focus):
 
 def identify(package, metadata, focus, grant):
     """Parse only the requested third-party package. Do not disclose installation paths."""
-    activity = focused_activity(package, focus)
+    return installation(package, metadata, focused_activity(package, focus), grant)
+
+
+def installation(package, metadata, activity, grant):
     lines = metadata.decode("ascii", errors="replace").splitlines()
     if not lines or lines[-1] != "END" or not re.fullmatch("[0-9]{1,3}", lines[0]):
         raise ValueError("ANDROID_METADATA")

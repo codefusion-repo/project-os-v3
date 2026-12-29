@@ -25,8 +25,12 @@ class Grant(NamedTuple):
 
 
 class LiveGrant(NamedTuple):
-    taps: dict[str, list[int]]
+    taps: dict[str, list[int]] | None
     limit: int
+
+    @property
+    def dynamic(self):
+        return self.taps is None
 
 
 class InstalledGrant(NamedTuple):
@@ -66,7 +70,7 @@ def _apk(store, actor, ident, source, receipt):
 
 def installed_grant(target):
     actions = dict(target.get("actions", {}))
-    modes = {name for name, spec in actions.items() if spec.get("action") in ("observe", "interact", "live", "update_helper")}
+    modes = {name for name, spec in actions.items() if spec.get("action") in ("observe", "interact", "live", "explore", "update_helper")}
     if not modes:
         return None
     if modes != {"installed"} or "receipt_id" in target or "apk_id" in target:
@@ -77,8 +81,13 @@ def installed_grant(target):
                 or target.get("emulator") or spec["previous"] == spec["candidate"]):
             raise ValueError("ANDROID_INVALID_SESSION")
         return InstalledGrant("local", None, False, {}, update=(spec["previous"], spec["candidate"]))
+    if spec["action"] == "explore":
+        if (actions or set(spec) != {"action", "limit"} or type(spec["limit"]) is not int
+                or not 1 <= spec["limit"] <= 100 or target["package"] == "dev.luchtar.window"):
+            raise ValueError("ANDROID_INVALID_SESSION")
+        return InstalledGrant("any", None, False, {}, live=LiveGrant(None, spec["limit"]))
     if spec["action"] == "live":
-        if actions or not all(k in spec for k in ("version_code", "taps", "limit", "source")):
+        if actions or not spec.get("taps") or not all(k in spec for k in ("version_code", "limit", "source")):
             raise ValueError("ANDROID_INVALID_SESSION")
         return InstalledGrant(spec["source"], spec["version_code"], False, {},
                               live=LiveGrant(spec["taps"], spec["limit"]))
