@@ -34,7 +34,7 @@ from starlette.routing import Route, Router
 
 from .android import pin_target
 from .artifacts import Artifacts
-from .core import Jobs, SLOT_LIMIT, digest
+from .core import Jobs, SLOT_LIMIT, database_busy, digest
 from .diagnostics import Diagnostics, Section
 from . import memory
 from .memory_scope import Conversation
@@ -212,7 +212,12 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
                 receipt = installed_receipt()
             except (OSError, ValueError):
                 receipt = None
-            recovering = jobs.recovery_count()
+            try:
+                recovering = jobs.recovery_count(timeout=0.25)
+            except sqlite3.OperationalError as exc:
+                if not database_busy(exc):
+                    raise
+                recovering = None
             from importlib.metadata import version
             record = None
             maintenance_state = "unavailable" if maintenance is None else "idle"
@@ -223,17 +228,19 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
                 busy = record is not None and maintenance_state not in MAINTENANCE_TERMINAL
             except (OSError, ValueError, KeyError, TypeError):
                 maintenance_state, busy = "state_unreadable", True
-            slots_lost = recovering >= SLOT_LIMIT
-            scope = ("maintenance" if busy else "dispatcher" if slots_lost else
+            queue_busy = recovering is None or jobs.claim_deferred
+            slots_lost = recovering is not None and recovering >= SLOT_LIMIT
+            scope = ("queue_busy" if queue_busy else "maintenance" if busy else "dispatcher" if slots_lost else
                      "overlapping_cwds" if recovering else "none_observed")
             return {"status": "ready" if receipt and scope == "none_observed" else "limited",
                     "version": version("project-os-local-bridge"), "receipt": receipt,
-                    "execution_ready": receipt is not None and not busy and not slots_lost,
+                    "execution_ready": receipt is not None and not queue_busy and not busy and not slots_lost,
                     "execution_scope": scope,
                     "recovery": {"unconfirmed_process_trees": recovering,
-                                 "action": "reconcile_job_then_verify_effects" if recovering else None},
+                                 "action": "retry_health" if queue_busy else
+                                 "reconcile_job_then_verify_effects" if recovering else None},
                     "maintenance_state": maintenance_state,
-                    "maintenance_available": maintenance is not None and not busy and not recovering
+                    "maintenance_available": maintenance is not None and not queue_busy and not busy and not recovering
                     and maintenance.enabled(),
                     "scope": "local_observation"}
         return await call(collect)
@@ -607,11 +614,32 @@ def exclusive_http_service(root):
         os.close(fd)
 
 
+class WorkerFailure(RuntimeError):
+    """Only fixed categories may cross the HTTP process boundary."""
+
+    def __init__(self, phase, exc):
+        super().__init__("BRIDGE_OR_WORKER_UNAVAILABLE")
+        self.phase = phase
+        if database_busy(exc):
+            self.kind = "sqlite_busy"
+        elif isinstance(exc, sqlite3.Error):
+            self.kind = "database"
+        elif isinstance(exc, OSError):
+            self.kind = "io"
+        else:
+            self.kind = "internal"
+
+    def event(self):
+        return f"BRIDGE_WORKER_FAILURE phase={self.phase} kind={self.kind}"
+
+
 def serve_with_worker(server, jobs, verifier, readiness, *, sockets=None):
     stop = threading.Event()
-    failed = threading.Event()
+    failure = None
 
     def worker():
+        nonlocal failure
+        phase = "readiness"
         try:
             while not server.started:
                 if server.should_exit or stop.wait(0.05):
@@ -626,6 +654,8 @@ def serve_with_worker(server, jobs, verifier, readiness, *, sockets=None):
                     if time.monotonic() >= deadline:
                         raise
                     stop.wait(0.25)
+            phase = "dispatch"
+            waiting = False
             while not stop.is_set() and not server.should_exit:
                 stamp = verifier.access_stamp()
 
@@ -633,11 +663,20 @@ def serve_with_worker(server, jobs, verifier, readiness, *, sockets=None):
                     return (stamp is not None and not stop.is_set() and not server.should_exit
                             and verifier.access_stamp() == stamp)
 
-                run_pending(jobs, enabled=enabled)
+                try:
+                    run_pending(jobs, enabled=enabled)
+                    waiting = False
+                except sqlite3.OperationalError as exc:
+                    if not database_busy(exc):
+                        raise
+                    # The executor has drained and released the worker lock.
+                    # The next pass reconciles durable state before any claim.
+                    if not waiting:
+                        print(WorkerFailure(phase, exc).event(), file=sys.stderr, flush=True)
+                    waiting = True
                 stop.wait(0.25)
-        except Exception:
-            # Exceptions may include private paths or user command input.
-            failed.set()
+        except Exception as exc:
+            failure = WorkerFailure(phase, exc)
             server.should_exit = True
 
     thread = threading.Thread(target=worker)
@@ -650,7 +689,9 @@ def serve_with_worker(server, jobs, verifier, readiness, *, sockets=None):
     finally:
         stop.set()
         thread.join()
-    if failed.is_set() or not server.started:
+    if failure is not None:
+        raise failure
+    if not server.started:
         raise RuntimeError("BRIDGE_OR_WORKER_UNAVAILABLE")
 
 
@@ -722,6 +763,8 @@ def main():
 
                 jobs.notify = notify
                 serve_with_worker(server, jobs, verifier, readiness, sockets=sockets or None)
+    except WorkerFailure as exc:
+        parser.exit(1, exc.event() + "\n")
     except (OSError, RuntimeError, ValueError, sqlite3.Error):
         parser.exit(1 if stage == "worker" else 2, f"BRIDGE_STARTUP_FAILURE stage={stage}\n")
 

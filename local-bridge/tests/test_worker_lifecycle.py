@@ -1,12 +1,14 @@
 """Lifecycle tests for the actual HTTP worker orchestration."""
+import sqlite3
 import threading
 import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
-from project_os_bridge.authenticated import serve_with_worker, exclusive_http_service
+from project_os_bridge.authenticated import WorkerFailure, exclusive_http_service, serve_with_worker
 from project_os_bridge.core import Jobs
+from project_os_bridge.worker import poll_stop
 
 
 class FakeServer:
@@ -33,9 +35,54 @@ class WorkerLifecycleTests(unittest.TestCase):
         verifier = Mock()
         verifier.enabled.return_value = True
         with patch("project_os_bridge.authenticated.run_pending", side_effect=OSError("private fixture path")):
-            with self.assertRaisesRegex(RuntimeError, "^BRIDGE_OR_WORKER_UNAVAILABLE$"):
+            with self.assertRaisesRegex(WorkerFailure, "^BRIDGE_OR_WORKER_UNAVAILABLE$") as failure:
                 serve_with_worker(server, Mock(), verifier, readiness=lambda: None)
+        self.assertEqual((failure.exception.phase, failure.exception.kind), ("dispatch", "io"))
         self.assertTrue(server.should_exit)
+
+    def test_busy_poll_is_bounded_and_never_masks_other_database_errors(self):
+        jobs = Mock()
+        error = sqlite3.OperationalError("private path")
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        jobs.cancellation_requested.side_effect = error
+        with patch("project_os_bridge.worker.time.monotonic", side_effect=[1, 10]):
+            self.assertEqual(poll_stop(jobs, "test", lambda: True, None), (None, 1))
+            with self.assertRaises(sqlite3.OperationalError):
+                poll_stop(jobs, "test", lambda: True, 1)
+        error.sqlite_errorcode = sqlite3.SQLITE_READONLY
+        with self.assertRaises(sqlite3.OperationalError):
+            poll_stop(jobs, "test", lambda: True, None)
+
+    def test_busy_worker_reconciles_next_pass_without_http_exit_or_log_flood(self):
+        import io
+
+        server = FakeServer()
+        error = sqlite3.OperationalError("private path")
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        attempts = iter([error, error, None])
+
+        def drain(*args, **kwargs):
+            self.assertFalse(server.should_exit)
+            if exc := next(attempts):
+                raise exc
+            server.should_exit = True
+
+        with patch("project_os_bridge.authenticated.run_pending", side_effect=drain) as dispatch, \
+                patch("sys.stderr", new_callable=io.StringIO) as log:
+            serve_with_worker(server, Mock(), Mock(), readiness=lambda: None)
+        self.assertEqual(dispatch.call_count, 3)
+        self.assertEqual(log.getvalue(), "BRIDGE_WORKER_FAILURE phase=dispatch kind=sqlite_busy\n")
+
+    def test_failure_category_never_carries_exception_text(self):
+        for cause, kind in ((sqlite3.DatabaseError("private path"), "database"),
+                            (RuntimeError("private path"), "internal")):
+            server = FakeServer()
+            with patch("project_os_bridge.authenticated.run_pending", side_effect=cause):
+                with self.assertRaises(WorkerFailure) as failure:
+                    serve_with_worker(server, Mock(), Mock(), readiness=lambda: None)
+            self.assertTrue(server.should_exit)
+            self.assertEqual(vars(failure.exception), {"phase": "dispatch", "kind": kind})
+            self.assertNotIn("private", str(failure.exception))
 
     def test_normal_shutdown_waits_for_inflight_cleanup(self):
         entered, release, cleaned = (threading.Event() for _ in range(3))

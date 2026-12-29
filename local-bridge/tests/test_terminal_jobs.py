@@ -1,7 +1,7 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import errno
 import hashlib
 import json
@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from project_os_bridge import memory_scope
 from project_os_bridge.artifacts import Artifacts
@@ -465,6 +465,137 @@ os._exit(0)
         self.assertEqual(self.submit(["true"], "queue-first"), first)
         self.jobs.finish(first, "SUCCEEDED", cleanup="confirmed")
         self.assertEqual(self.status(self.submit(["true"], "overflow"))["state"], "QUEUED")
+
+    def test_idle_poll_never_enters_writer_or_reservation_scan(self):
+        with patch.object(self.jobs, "transaction", wraps=self.jobs.transaction) as transactions, \
+                patch.object(self.jobs, "reservations") as reservations:
+            run_pending(self.jobs, enabled=lambda: True)
+        reservations.assert_not_called()
+        self.assertTrue(all(call.kwargs.get("write") is False for call in transactions.call_args_list))
+
+    def test_busy_claim_rolls_back_and_preserves_single_admission(self):
+        ident = self.submit("printf 1 >> effect", "busy")
+        for write in (True, False):
+            # A reserved writer blocks BEGIN IMMEDIATE. A reader blocks COMMIT.
+            with self.jobs.transaction(write=write) as blocker:
+                blocker.execute("SELECT count(*) FROM jobs").fetchone()
+                self.assertIsNone(self.jobs.claim())
+                self.assertTrue(self.jobs.claim_deferred)
+            self.assertEqual(self.status(ident)["state"], "QUEUED")
+        run_pending(self.jobs, enabled=lambda: True)
+        self.assertFalse(self.jobs.claim_deferred)
+        events = self.jobs.evidence(self.actor, ident, None, 0, 1)["events"]
+        self.assertEqual([item["state"] for item in events], ["QUEUED", "RUNNING", "SUCCEEDED"])
+        self.assertEqual((self.cwd / "effect").read_text(), "1")
+
+    def two_waiting_jobs(self):
+        other = self.root / "other"
+        other.mkdir()
+        folders = (self.cwd, other)
+        command = "printf 1 >> begun; while [ ! -f release ]; do sleep .05; done"
+        active = [self.jobs.submit(self.actor, command, str(folder), f"active-{i}")["job_id"]
+                  for i, folder in enumerate(folders)]
+        return folders, active
+
+    def test_exclusive_lock_does_not_kill_workers_or_replay_jobs(self):
+        from project_os_bridge.authenticated import serve_with_worker
+        from project_os_bridge.core import DB_TIMEOUT
+
+        folders, active = self.two_waiting_jobs()
+        queued = self.submit("printf 1 >> later", "later")
+        test = self
+
+        class Server:
+            started = should_exit = False
+
+            def run(self):
+                self.started = True
+                test.await_condition(lambda: all((p / "begun").exists() for p in folders))
+                with closing(sqlite3.connect(test.jobs.db)) as conn:
+                    conn.execute("BEGIN EXCLUSIVE")
+                    try:
+                        (folders[0] / "release").touch()
+                        time.sleep(DB_TIMEOUT + 0.6)
+                    finally:
+                        (folders[1] / "release").touch()
+                test.await_condition(lambda: self.should_exit or test.status(queued)["terminal"])
+                test.assertFalse(self.should_exit)
+
+        serve_with_worker(Server(), self.jobs, Mock(), readiness=lambda: None)
+        for ident in [*active, queued]:
+            result = self.status(ident)
+            self.assertEqual((result["state"], result["cleanup"]), ("SUCCEEDED", "confirmed"))
+        self.assertEqual([(folder / "begun").read_text() for folder in folders], ["1", "1"])
+        self.assertEqual((self.cwd / "later").read_text(), "1")
+
+    def test_busy_finish_keeps_result_and_other_owner_running(self):
+        folders, ids = self.two_waiting_jobs()
+        with patch("project_os_bridge.core.WORKER_DB_TIMEOUT", 0.15), \
+                patch.object(self.jobs, "finish", wraps=self.jobs.finish) as finish, \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(run_pending, self.jobs, enabled=lambda: True)
+            try:
+                self.await_condition(lambda: all((p / "begun").exists() for p in folders))
+                with self.jobs.transaction():
+                    (self.cwd / "release").touch()
+                    self.await_condition(lambda: finish.call_count >= 2 or pending.done())
+                    self.assertFalse(pending.done())
+                    self.assertEqual({call.args[0] for call in finish.call_args_list}, {ids[0]})
+                    self.assertFalse((self.jobs.logs / ids[1] / "outcome.json").exists())
+                self.await_condition(lambda: self.status(ids[0])["terminal"])
+                self.assertEqual(self.status(ids[1])["state"], "RUNNING")
+            finally:
+                for folder in folders:
+                    (folder / "release").touch()
+            pending.result(timeout=10)
+        for ident, folder in zip(ids, folders):
+            events = self.jobs.evidence(self.actor, ident, None, 0, 1)["events"]
+            self.assertEqual([event["state"] for event in events], ["QUEUED", "RUNNING", "SUCCEEDED"])
+            self.assertEqual((folder / "begun").read_text(), "1")
+
+    def test_busy_cleanup_preserves_reservation_until_next_observation(self):
+        ident = self.submit("true", "lost")
+        self.jobs.claim()
+        self.jobs.finish(ident, "INTERRUPTED", cleanup="unconfirmed")
+        with patch.object(dispatcher, "WORKER_DB_TIMEOUT", 0.05), self.jobs.transaction():
+            dispatcher.reconcile_unconfirmed(self.jobs)
+            self.assertEqual(self.status(ident)["cleanup"], "unconfirmed")
+        dispatcher.reconcile_unconfirmed(self.jobs)
+        self.assertEqual(self.status(ident)["cleanup"], "not_started")
+
+    def test_busy_before_launch_does_not_repeat_directory_creation(self):
+        directory = self.root / "new"
+        ident = self.jobs.submit(self.actor, "true", str(directory), "create", create_cwd=True)["job_id"]
+        job = self.jobs.claim()
+        with patch("project_os_bridge.core.WORKER_DB_TIMEOUT", 0.1), \
+                patch.object(self.jobs, "finish", wraps=self.jobs.finish) as finish, \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            with self.jobs.transaction():
+                pending = pool.submit(dispatcher.dispatch, self.jobs, job, lambda: True)
+                self.await_condition(lambda: finish.called or pending.done())
+            pending.result(timeout=5)
+        result = self.status(ident)
+        self.assertEqual((result["state"], result["cleanup"], result["error"]),
+                         ("INTERRUPTED", "not_started", "WORKER_DATABASE_BUSY"))
+        self.assertFalse(directory.exists())
+
+    def test_revoke_during_exclusive_lock_stops_owner_before_database_unlocks(self):
+        ident = self.submit("touch running; sleep 20", "revoke-locked")
+        enabled = threading.Event()
+        enabled.set()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(run_pending, self.jobs, enabled=enabled.is_set)
+            try:
+                self.await_condition(lambda: (self.cwd / "running").exists())
+                with closing(sqlite3.connect(self.jobs.db)) as conn:
+                    conn.execute("BEGIN EXCLUSIVE")
+                    enabled.clear()
+                    self.await_condition(lambda: (self.jobs.logs / ident / "outcome.json").exists())
+            finally:
+                enabled.clear()
+            pending.result(timeout=10)
+        self.assertEqual(self.status(ident)["state"], "INTERRUPTED")
+        self.assertEqual(self.status(ident)["cleanup"], "confirmed")
 
     def test_claim_skips_overlap_and_reserves_unconfirmed_capacity(self):
         child = self.cwd / "child"

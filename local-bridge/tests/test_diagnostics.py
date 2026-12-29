@@ -101,19 +101,25 @@ class DiagnosticsTests(unittest.TestCase):
     def test_supervisor_journal_filters_and_omits_untrusted_text(self):
         with patch("project_os_bridge.diagnostics.subprocess.run") as run:
             run.return_value = SimpleNamespace(returncode=0, stdout=(
+                b"BRIDGE_RECOVERY attempt=1\n"
+                b"BRIDGE_EXIT phase=running code=1\n"
+                b"BRIDGE_WORKER_FAILURE phase=dispatch kind=sqlite_busy\n"
+                b"BRIDGE_WORKER_FAILURE phase=dispatch kind=private\n"
                 b"TUNNEL_EXIT code=1; bridge retained\nprivate unexpected text\n"
-                b"BRIDGE_STARTUP_FAILURE stage=tls\n"
                 b"BRIDGE_EXIT phase=startup code=2\n"
-                b"BRIDGE_RECOVERY attempt=1\n"))
+                b"BRIDGE_STARTUP_FAILURE stage=tls\n"
+                b"BRIDGE_WORKER_FAILURE phase=readiness kind=io\n"))
             result = supervisor_observations()
             self.assertEqual(result["counts"], {"tunnel_exit": 1, "bridge_startup_stage": 1,
-                                                "bridge_exit": 1, "bridge_recovery": 1})
+                                                "worker_failure": 2, "bridge_exit": 2, "bridge_recovery": 1})
+            self.assertEqual(result["last_worker_failure"], {"phase": "dispatch", "kind": "sqlite_busy"})
             self.assertEqual(result["last_event"], "bridge_recovery")
             self.assertEqual(result["last_startup_stage"], "tls")
-            self.assertEqual(result["last_bridge_exit"], {"phase": "startup", "code": 2})
+            self.assertEqual(result["last_bridge_exit"], {"phase": "running", "code": 1})
             self.assertEqual(result["last_tunnel_exit_code"], 1)
             self.assertNotIn("private", json.dumps(result))
             argv = run.call_args.args[0]
+            self.assertIn("--reverse", argv)
             self.assertIn("--unit=project-os-bridge.service", argv)
             self.assertIn("--lines=30", argv)
             self.assertEqual(run.call_args.kwargs["timeout"], 3)

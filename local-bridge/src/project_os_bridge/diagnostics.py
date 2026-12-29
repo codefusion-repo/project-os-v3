@@ -133,10 +133,14 @@ def codex_process_observations(proc=Path("/proc"), *, uid=None, local_identities
     return result
 
 
+STARTUP_FAILURE = r"BRIDGE_STARTUP_FAILURE stage=(configuration|receipt|tls|oauth|worker)"
+WORKER_FAILURE = r"BRIDGE_WORKER_FAILURE phase=(readiness|dispatch) kind=(sqlite_busy|database|io|internal)"
+
 _SUPERVISOR_PATTERNS = (
     (r"BRIDGE_EXIT phase=(startup|running) code=(-?[0-9]{1,3})", "bridge_exit"),
     (r"BRIDGE_TLS_READINESS_TIMEOUT", "tls_timeout"),
-    (r"BRIDGE_STARTUP_FAILURE stage=(configuration|receipt|tls|oauth|worker)", "bridge_startup_stage"),
+    (STARTUP_FAILURE, "bridge_startup_stage"),
+    (WORKER_FAILURE, "worker_failure"),
     (r"BRIDGE_STARTUP_CONFIGURATION_ERROR", "bridge_configuration_error"),
     (r"BRIDGE_LOCAL_PORT_UNAVAILABLE", "bridge_port_unavailable"),
     (r"BRIDGE_START_FAILED errno=([0-9]{1,5}|None)", "bridge_start_failed"),
@@ -154,7 +158,7 @@ def supervisor_observations():
     # No arbitrary caller filters, paths, journal text, credentials or exceptions.
     pattern = "^(" + "|".join(pattern for pattern, _ in _SUPERVISOR_PATTERNS) + ")$"
     result = subprocess.run(["/usr/bin/journalctl", "--user", "--unit=" + UNIT,
-        "--boot", "--no-pager", "--output=cat", "--lines=30", "--grep=" + pattern],
+        "--boot", "--no-pager", "--output=cat", "--lines=30", "--reverse", "--grep=" + pattern],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         timeout=3, check=False, env={"PATH": "/usr/bin:/bin", "HOME": str(Path.home()),
             "LC_ALL": "C", "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"})
@@ -163,7 +167,8 @@ def supervisor_observations():
     counts = Counter()
     last = None
     details = {}
-    for line in result.stdout.decode("utf-8").splitlines():
+    # journalctl returns newest first. Fold chronologically so the latest value wins.
+    for line in reversed(result.stdout.decode("utf-8").splitlines()):
         for pattern, kind in _SUPERVISOR_PATTERNS:
             match = re.fullmatch(pattern, line)
             if match:
@@ -171,6 +176,8 @@ def supervisor_observations():
                 last = kind
                 if kind == "bridge_startup_stage":
                     details["last_startup_stage"] = match[1]
+                elif kind == "worker_failure":
+                    details["last_worker_failure"] = {"phase": match[1], "kind": match[2]}
                 elif kind == "bridge_exit":
                     details["last_bridge_exit"] = {"phase": match[1], "code": int(match[2])}
                 elif kind == "tunnel_exit":

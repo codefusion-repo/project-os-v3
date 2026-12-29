@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import selectors
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -15,7 +16,8 @@ import time
 
 from .android import ANDROID_FD, AndroidUnconfirmed, attach_android, isolated
 from .android_input import inputs
-from .core import LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, LOG_WITHHELD, SLOT_LIMIT, checkout_scope, now
+from .core import (DB_TIMEOUT, LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, LOG_WITHHELD, SLOT_LIMIT,
+                   WORKER_DB_TIMEOUT, checkout_scope, database_busy, now)
 from .credential_output import OutputGuard
 from .lifecycle import UNIT
 from .private_paths import private_directory, private_file
@@ -133,7 +135,7 @@ def recovered_result(result):
 
 
 def reconcile(jobs, actor, ident, *, authorize=lambda: None, automatic=False):
-    with jobs.transaction() as conn:
+    with jobs.transaction(timeout=WORKER_DB_TIMEOUT if automatic else DB_TIMEOUT) as conn:
         authorize()
         row = jobs.owned(conn, actor, ident)
         if row["state"] == "INTERRUPTED" and row["cleanup"] == "unconfirmed":
@@ -158,12 +160,49 @@ def recover(jobs):
         cleanup, result = observe(jobs, row)
         jobs.finish(row["id"], "INTERRUPTED", cleanup=cleanup, error="WORKER_INTERRUPTED",
                     **recovered_result(result))
+    reconcile_unconfirmed(jobs)
+
+
+def reconcile_unconfirmed(jobs):
     for actor, ident in jobs.unconfirmed_jobs():
-        reconcile(jobs, actor, ident, automatic=True)
+        try:
+            reconcile(jobs, actor, ident, automatic=True)
+        except sqlite3.OperationalError as exc:
+            if not database_busy(exc):
+                raise
+            # The reservation remains in force until the next observation.
+            return
+
+
+def poll_stop(jobs, ident, enabled, busy_since):
+    # Only after launch. Keep draining the pipes and checking revocation even
+    # during a short exclusive lock. A persistent loss of visibility is fatal.
+    if not enabled():
+        return "INTERRUPTED", busy_since
+    try:
+        cancelled = jobs.cancellation_requested(ident, timeout=0.05)
+    except sqlite3.OperationalError as exc:
+        now = time.monotonic()
+        if not database_busy(exc) or (busy_since is not None and now - busy_since >= WORKER_DB_TIMEOUT):
+            raise
+        return None, now if busy_since is None else busy_since
+    return "CANCELLED" if cancelled else None, None
 
 
 def dispatch(jobs, job, enabled):
     ident = job["id"]
+
+    def finish(state, **result):
+        # Retry only the terminal transaction. Keep the reservation and the
+        # original outcome without stopping other owners or repeating effects.
+        while True:
+            try:
+                return jobs.finish(ident, state, **result)
+            except sqlite3.OperationalError as exc:
+                if not database_busy(exc) or not enabled():
+                    raise
+                time.sleep(0.25)
+
     path = jobs.logs / ident
     payload = json.loads(job["input"])
     retained = {"stdout": 0, "stderr": 0}
@@ -204,12 +243,12 @@ def dispatch(jobs, job, enabled):
                 try:
                     created = jobs.prepare_cwd(ident, directory, payload["cwd_parent_identity"], enabled=enabled)
                 except ValueError as exc:
-                    jobs.finish(ident, "FAILED", cleanup="not_started", error=str(exc))
+                    finish("FAILED", cleanup="not_started", error=str(exc))
                     return
                 if created is None:
                     active = enabled()
-                    jobs.finish(ident, "CANCELLED" if active else "INTERRUPTED", cleanup="not_started",
-                                error=None if active else "SERVICE_STOPPED_OR_REVOKED")
+                    finish("CANCELLED" if active else "INTERRUPTED", cleanup="not_started",
+                           error=None if active else "SERVICE_STOPPED_OR_REVOKED")
                     return
             inherited = (control,)
             producer = None
@@ -255,7 +294,7 @@ def dispatch(jobs, job, enabled):
                 except OSError:
                     cwd_matches = False
             if (cwd_matches and process is not None and jobs.attach(ident, process, effective_cwd, enabled=enabled)
-                    and enabled() and not jobs.cancellation_requested(ident)):
+                    and not jobs.cancellation_requested(ident, timeout=WORKER_DB_TIMEOUT) and enabled()):
                 try:
                     os.write(start, b"1")
                     started = True
@@ -269,14 +308,12 @@ def dispatch(jobs, job, enabled):
                 selector.register(owner.stdout, selectors.EVENT_READ, "stdout")
                 selector.register(owner.stderr, selectors.EVENT_READ, "stderr")
                 next_check = 0
+                busy_since = None
                 cleanup_deadline = None if start is not None else time.monotonic() + 8
                 while selector.get_map() or owner.poll() is None:
                     if start is not None and time.monotonic() >= next_check:
                         if owner.poll() is None:
-                            if jobs.cancellation_requested(ident):
-                                stop_requested = "CANCELLED"
-                            elif not enabled():
-                                stop_requested = "INTERRUPTED"
+                            stop_requested, busy_since = poll_stop(jobs, ident, enabled, busy_since)
                         if stop_requested is not None:
                             os.close(start)
                             start = None
@@ -319,13 +356,23 @@ def dispatch(jobs, job, enabled):
                     capture[key.data] |= LOG_INCOMPLETE
             for handle in logs.values():
                 os.fsync(handle.fileno())
+    except sqlite3.OperationalError as exc:
+        if not database_busy(exc):
+            raise
+        if owner is None:
+            finish("INTERRUPTED", cleanup="not_started", error="WORKER_DATABASE_BUSY")
+            return
+        # Retain ownership through cleanup even if attach or observation timed out.
+        stop_requested = "INTERRUPTED"
+        capture_error = "WORKER_DATABASE_BUSY"
+        capture = {name: flags | LOG_INCOMPLETE for name, flags in capture.items()}
     except OSError as exc:
         uncertain = isinstance(exc, AndroidUnconfirmed)
         if owner is None:
             if uncertain:
-                jobs.finish(ident, "INTERRUPTED", cleanup="not_started", error="ANDROID_PACKAGE_UNCONFIRMED")
+                finish("INTERRUPTED", cleanup="not_started", error="ANDROID_PACKAGE_UNCONFIRMED")
             else:
-                jobs.finish(ident, "FAILED", cleanup="not_started", error="START_ERRNO_" + str(exc.errno))
+                finish("FAILED", cleanup="not_started", error="START_ERRNO_" + str(exc.errno))
             return
         # Closing control below requests cleanup even when capture failed.
         stop_requested = "INTERRUPTED"
@@ -342,8 +389,8 @@ def dispatch(jobs, job, enabled):
         pass  # A missing durable outcome keeps the launched slot reserved.
     result = outcome(result_path)
     if result is None:
-        jobs.finish(ident, "INTERRUPTED", cleanup="unconfirmed" if started else "not_started", error="PROCESS_OWNER_LOST",
-                    truncated=tuple(capture.values()))
+        finish("INTERRUPTED", cleanup="unconfirmed" if started else "not_started",
+               error="PROCESS_OWNER_LOST", truncated=tuple(capture.values()))
         return
     code = result["exit"]
     if not started and stop_requested is None:
@@ -359,8 +406,8 @@ def dispatch(jobs, job, enabled):
         error = "CREDENTIAL_OUTPUT_BLOCKED"
     elif final == "FAILED" and not started:
         error = "OWNER_OR_CWD_CHANGED_BEFORE_START"
-    jobs.finish(ident, final, cleanup="confirmed" if started else "not_started", error=error,
-                truncated=tuple(capture.values()), **recovered_result(result))
+    finish(final, cleanup="confirmed" if started else "not_started", error=error,
+           truncated=tuple(capture.values()), **recovered_result(result))
 
 
 def run_pending(jobs, *, enabled):
@@ -377,9 +424,6 @@ def run_pending(jobs, *, enabled):
             pending = set()
             try:
                 while True:
-                    if len(pending) < SLOT_LIMIT:
-                        for actor, ident in jobs.unconfirmed_jobs():
-                            reconcile(jobs, actor, ident, automatic=True)
                     while len(pending) < SLOT_LIMIT and active():
                         job = jobs.claim(enabled=active, reserve_android=reserve_android)
                         if job is None:
@@ -395,5 +439,7 @@ def run_pending(jobs, *, enabled):
                     done, pending = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
                     for future in done:
                         future.result()
+                    if len(pending) < SLOT_LIMIT:
+                        reconcile_unconfirmed(jobs)
             finally:
                 stopped.set()

@@ -1706,9 +1706,16 @@ class Administration:
             lines.append("Sin eventos confirmados del supervisor.")
         else:
             stage = supervisor.get("last_startup_stage")
+            failure = supervisor.get("last_worker_failure")
             exit_info = supervisor.get("last_bridge_exit")
             if stage:
                 lines.append("Última fase de fallo en este arranque · " + stage)
+            if failure:
+                phase = {"readiness": "preparación", "dispatch": "despacho"}.get(failure.get("phase"), "sin fase")
+                reason = {"sqlite_busy": "SQLite ocupado", "database": "error de base de datos",
+                          "io": "error de entrada o salida", "internal": "error interno"}
+                cause = reason.get(failure.get("kind"), "causa sin confirmar")
+                lines.append(f"Último fallo del worker · {phase} · {cause}")
             if exit_info:
                 lines.append(f"Última salida del Bridge · {exit_info['phase']} · código {exit_info['code']}")
         return lines
@@ -1920,6 +1927,7 @@ class Administration:
                   "enabled": "Inicio habilitado", "pending_job": "Transición pendiente",
                   "instance_service": "Instancia", "unit_state": "Estado de unidad",
                   "supervisor": "Supervisor", "last_startup_stage": "Última fase de fallo",
+                  "last_worker_failure": "Último fallo del worker",
                   "last_bridge_exit": "Última salida Bridge", "last_tunnel_exit_code": "Última salida del túnel",
                   "native_tools_available": "Herramientas en PATH", "metadata_verified": "Metadata TLS verificada",
                   "unauthenticated_401": "HTTP 401 sin credencial", "external_reachability": "Alcance remoto"}

@@ -978,6 +978,15 @@ class AuthTests(unittest.TestCase):
 
             with patch("project_os_bridge.authenticated.installed_receipt", return_value={
                     "sha": "a" * 40, "wheel_sha256": "b" * 64}):
+                from contextlib import closing
+                import sqlite3
+                with closing(sqlite3.connect(jobs.db)) as blocker:
+                    blocker.execute("BEGIN EXCLUSIVE")
+                    busy = tool("health")
+                self.assertEqual((busy["status"], busy["execution_scope"]), ("limited", "queue_busy"))
+                self.assertFalse(busy["execution_ready"])
+                self.assertFalse(busy["maintenance_available"])
+                self.assertEqual(busy["recovery"], {"action": "retry_health", "unconfirmed_process_trees": None})
                 self.assertTrue(tool("health")["execution_ready"])
 
             first = tool("submit_terminal_job", command="cat > output.bin; printf stdout; printf stderr >&2",

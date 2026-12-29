@@ -153,6 +153,15 @@ class StartupDiagnosticsTests(unittest.TestCase):
             drain_bridge_stderr(stream)
         emit.assert_called_once_with("BRIDGE_STARTUP_FAILURE stage=tls", flush=True)
 
+    def test_worker_diagnostic_is_exact_and_bounded(self):
+        from project_os_bridge.supervised import drain_bridge_stderr
+        event = b"BRIDGE_WORKER_FAILURE phase=dispatch kind=sqlite_busy"
+        stream = io.BytesIO(event + b" private\n" + event.replace(b"sqlite_busy", b"private") + b"\n"
+                            + b"x" * 4096 + event + b"\n" + event + b"\n")
+        with patch("builtins.print") as emit:
+            drain_bridge_stderr(stream)
+        emit.assert_called_once_with(event.decode("ascii"), flush=True)
+
     def test_cli_configuration_exit_is_not_retryable(self):
         from threading import Event
         from project_os_bridge.supervised import supervise, BridgeExited

@@ -1997,6 +1997,7 @@ class ContextualBridgeMenu(unittest.TestCase):
                 self.assertEqual(args, ("service",))
                 return {"status": "observed", "data": {"active": "active", "supervisor": {
                     "status": "observed", "last_startup_stage": "worker", "last_tunnel_exit_code": 77,
+                    "last_worker_failure": {"phase": "dispatch", "kind": "sqlite_busy"},
                     "last_bridge_exit": {"phase": "running", "code": 1}}}}
             return results if op == "verify-tunnel" else rows
         with (patch.object(admin, "status", return_value=self.state()),
@@ -2009,6 +2010,7 @@ class ContextualBridgeMenu(unittest.TestCase):
         for index, (_, lines) in enumerate(ui.shown):
             self.assertEqual("Servicio compartido" in str(lines), index in (1, 3))
             self.assertEqual("worker" in str(lines), index in (1, 3))
+            self.assertEqual("despacho · SQLite ocupado" in str(lines), index in (1, 3))
             self.assertNotIn("77", str(lines))  # A client exit cannot be attributed to this tunnel.
             self.assertIn("Trabajo · En ejecución · Falló", str(lines))
             self.assertEqual("Personal · Detenido" in str(lines), index < 2)
