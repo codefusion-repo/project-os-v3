@@ -87,7 +87,7 @@ Elige el paquete de la app, su destino y el objetivo. Con autorización para abr
 }
 ```
 
-El Bridge abre la actividad de inicio de la app instalada para el usuario principal. El permiso `explore` permite al Job elegir posiciones durante la sesión. No requiere un perfil de la app. Mantén el dispositivo desbloqueado y el modelo listo antes de iniciar el Job. Prueba solo tareas reversibles en un entorno de QA. Revisa el resultado de la tarea por separado de la cantidad de entradas enviadas.
+Si la app ya está visible, el Bridge continúa desde esa pantalla. En caso contrario pide a Android la actividad de inicio del paquete para el usuario principal, la abre una vez y espera a que la app tenga el foco. El permiso `explore` permite al Job elegir posiciones durante la sesión. No requiere un perfil de la app. Mantén el dispositivo desbloqueado y el modelo listo antes de iniciar el Job. Prueba solo tareas reversibles en un entorno de QA. Revisa el resultado de la tarea por separado de la cantidad de entradas enviadas.
 
 Para un agente propio usa `qa_android.describe()` y `frame = qa_android.live_frame()`. Llama a `frame.gesture(x, y)` o `frame.gesture(x, y, end=(x2, y2), duration_ms=300)`. Las coordenadas van de 0 a 1000. El arrastre admite de 50 a 1000 ms. La llamada consume la referencia una vez y devuelve la siguiente observación para decidir. Si una vista está cargando, observa otra vez. El límite del Job es de 1 a 100 gestos.
 
