@@ -1,7 +1,9 @@
 """Single durable dispatcher. Recovery observes existing work and never replays it."""
+import atexit
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 import fcntl
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -14,14 +16,14 @@ import tempfile
 import threading
 import time
 
-from .android import ANDROID_FD, AndroidUnconfirmed, attach_android, isolated
+from .android import ANDROID_FD, AndroidUnconfirmed, attach_android
 from .android_input import InstalledGrant, inputs
 from .core import (DB_TIMEOUT, LOG_INCOMPLETE, LOG_LIMIT, LOG_TRUNCATED, LOG_WITHHELD, SLOT_LIMIT,
                    WORKER_DB_TIMEOUT, checkout_scope, database_busy, now)
 from .credential_output import OutputGuard
 from .lifecycle import UNIT
 from .private_paths import private_directory, private_file
-from .process_owner import identity
+from .process_owner import identity, ordinary_ruleset
 from .visual import VISUAL_FD, attach_visual
 
 CGROUP_ROOT = Path("/sys/fs/cgroup")
@@ -189,7 +191,18 @@ def poll_stop(jobs, ident, enabled, busy_since):
     return "CANCELLED" if cancelled else None, None
 
 
-def dispatch(jobs, job, enabled):
+@cache
+def shared_ruleset():
+    """Each ordinary owner gets its own copy of this descriptor, never the command."""
+    try:
+        fd = ordinary_ruleset()
+    except OSError:
+        return None
+    atexit.register(os.close, fd)
+    return fd
+
+
+def dispatch(jobs, job, enabled, ruleset=None):
     ident = job["id"]
 
     def finish(state, **result):
@@ -269,9 +282,11 @@ def dispatch(jobs, job, enabled):
                 android = resources.enter_context(attach_android(selection, active, grant, viewer))
                 env[ANDROID_FD] = str(android.fileno())
                 inherited += (android.fileno(),)
+            elif ruleset is not None:
+                inherited += (ruleset,)
             owner = subprocess.Popen(
                 [sys.executable, "-I", str(Path(__file__).with_name("process_owner.py")),
-                 str(control), str(result_path), *payload["argv"]],
+                 str(control), str(result_path), str(ruleset if ruleset is not None else -1), *payload["argv"]],
                 cwd=job["cwd"], env=env, stdin=stdinput, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, pass_fds=inherited, start_new_session=True)
             for client in (producer, android):
@@ -418,24 +433,28 @@ def run_pending(jobs, *, enabled):
     def active():
         return not stopped.is_set() and enabled()
 
-    # Sites already protecting every Job can retain concurrent dispatch.
-    reserve_android = not isolated()
     with exclusive_worker(jobs):
         recover(jobs)
+        ruleset = None if os.environ.get("LUCHTAR_ADB_ISOLATION") == "0" else shared_ruleset()
         with ThreadPoolExecutor(max_workers=SLOT_LIMIT) as owners:
             pending = set()
+            android_owner = None
             try:
                 while True:
                     while len(pending) < SLOT_LIMIT and active():
-                        job = jobs.claim(enabled=active, reserve_android=reserve_android)
+                        job = jobs.claim(enabled=active, reserve_android=ruleset is None,
+                                         android_busy=android_owner in pending)
                         if job is None:
                             break
-                        if reserve_android and "android_qa" in json.loads(job["input"]):
-                            # claim() drained older Jobs. Keep the only dispatcher
-                            # reserved through package cleanup, including on failure.
-                            dispatch(jobs, job, active)
+                        if "android_qa" in json.loads(job["input"]):
+                            if ruleset is None:
+                                dispatch(jobs, job, active)
+                                continue
+                            # Keep the channel reserved through cleanup, even after input is erased.
+                            android_owner = owners.submit(dispatch, jobs, job, active)
+                            pending.add(android_owner)
                         else:
-                            pending.add(owners.submit(dispatch, jobs, job, active))
+                            pending.add(owners.submit(dispatch, jobs, job, active, ruleset))
                     if not pending:
                         return
                     done, pending = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)

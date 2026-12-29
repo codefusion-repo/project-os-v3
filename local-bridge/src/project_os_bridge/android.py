@@ -22,10 +22,6 @@ ANDROID_FD = "PROJECT_OS_ANDROID_FD"
 _ANDROID = threading.Lock()
 
 
-def isolated():
-    return os.environ.get("LUCHTAR_ADB_ISOLATION") == "1"
-
-
 @contextmanager
 def _transport(transport, emulator, allowed, *, timeout=2):
     service = b"host:tport:serial:" + emulator.encode("ascii") if emulator else b"host:tport:usb"
