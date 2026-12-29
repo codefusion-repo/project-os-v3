@@ -448,6 +448,47 @@ class ProjectMemoryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "MEMORY_VERSION_CONFLICT"):
                 self.search("mensaje")
 
+    def test_reranker_groups_by_tokens_and_restores_original_order(self):
+        import numpy
+
+        backend = memory.memory_rerank
+        lengths = [8, 1, 2, 1, 3, 1, 2, 1, 4]
+        tokens = [Mock(ids=[i] * length + [0] * (8 - length),
+                       attention_mask=[1] * length + [0] * (8 - length))
+                  for i, length in enumerate(lengths, 1)]
+        tokenizer, session = Mock(), Mock()
+        tokenizer.encode_batch.return_value = tokens
+
+        def run(_, inputs):
+            ids, mask = inputs["input_ids"], inputs["attention_mask"]
+            self.assertEqual(ids.shape, mask.shape)
+            self.assertTrue(mask[:, -1].any())
+            return [ids[:, :1].astype(float)]
+
+        session.run.side_effect = run
+        passages = ["same text length"] * len(tokens)
+        with patch.object(backend, "_load", return_value=(tokenizer, session)):
+            scores = backend._predict(self.root, (), "query", passages)
+        self.assertEqual(scores, list(range(1, 10)))
+        tokenizer.encode_batch.assert_called_once()
+        shapes = [call.args[1]["input_ids"].shape for call in session.run.call_args_list]
+        self.assertEqual(shapes, [(4, 1), (4, 4), (1, 8)])
+        self.assertIs(session.run.call_args.args[1]["input_ids"].dtype.type, numpy.int64)
+
+    def test_reranker_rejects_partial_or_invalid_later_batch(self):
+        import numpy
+
+        backend = memory.memory_rerank
+        tokenizer, session = Mock(), Mock()
+        tokenizer.encode_batch.return_value = [
+            Mock(ids=[1, 0], attention_mask=[1, 0]) for _ in range(4)
+        ] + [Mock(ids=[1, 2], attention_mask=[1, 1])]
+        with patch.object(backend, "_load", return_value=(tokenizer, session)), \
+                patch.object(backend, "_identity", return_value=()):
+            for last in ([], [float("nan")], [1, 2]):
+                session.run.side_effect = [[numpy.ones(4)], [numpy.asarray(last)]]
+                self.assertEqual(backend.scores(self.root, "query", ["note"] * 5), ("invalid", []))
+
     def test_reranker_requires_private_unchanged_data_and_recovers_locally(self):
         self.record(self.note(summary="Artefacto local"))
         d = self.root / "memory-reranker"

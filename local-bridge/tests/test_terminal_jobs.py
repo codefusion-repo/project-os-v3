@@ -466,6 +466,27 @@ os._exit(0)
         self.jobs.finish(first, "SUCCEEDED", cleanup="confirmed")
         self.assertEqual(self.status(self.submit(["true"], "overflow"))["state"], "QUEUED")
 
+    def test_optional_cleanup_index_on_existing_v1_is_idempotent_and_busy_safe(self):
+        ident = self.submit("true", "cleanup-index")
+        self.jobs.claim()
+        self.jobs.finish(ident, "INTERRUPTED", cleanup="unconfirmed")
+        before = self.status(ident)
+        reader = Jobs(self.root, read_only=True)
+        reader.verify_schema()
+        with self.jobs.transaction() as conn:
+            self.jobs.ensure_cleanup_index()
+            self.assertNotIn("jobs_unconfirmed", {r[1] for r in conn.execute("PRAGMA index_list(jobs)")})
+        writable = Jobs(self.root, create=False)
+        writable.ensure_cleanup_index()
+        writable.ensure_cleanup_index()
+        reader.verify_schema()
+        self.assertEqual(reader.recovery_count(), 1)
+        self.assertEqual(self.status(ident), before)
+        with reader.transaction(write=False) as conn:
+            self.assertEqual(len(reader.reservations(conn)), 1)
+            plans = conn.execute("EXPLAIN QUERY PLAN SELECT count(*) FROM jobs WHERE cleanup='unconfirmed'")
+            self.assertTrue(any("jobs_unconfirmed" in row[3] for row in plans))
+
     def test_idle_poll_never_enters_writer_or_reservation_scan(self):
         with patch.object(self.jobs, "transaction", wraps=self.jobs.transaction) as transactions, \
                 patch.object(self.jobs, "reservations") as reservations:

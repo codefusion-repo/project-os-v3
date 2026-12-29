@@ -28,6 +28,51 @@ class DiagnosticsTests(unittest.TestCase):
         self.verifier = SimpleNamespace(state_dir=self.state, subject="user_fixture")
         self.diagnostics = Diagnostics(self.verifier, self.root)
 
+    def test_local_usage_separates_tunnels_and_job_descendants(self):
+        from project_os_bridge import usage
+        queue = Jobs(self.state)
+        ident = queue.submit("fixture", ["true"], str(self.root), "usage")["job_id"]
+        queue.claim()
+        owner = {"pid": 13, "start": 30, "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
+        queue.attach(ident, owner, str(self.root))
+        members = self.root / "members"
+        members.write_text("10 11 12 13 14 15")
+        # Supervisor, HTTP and tunnel, then owner, command and grandchild.
+        parents = {10: 1, 11: 10, 12: 10, 13: 11, 14: 13, 15: 14}
+        pages = 1048576 // os.sysconf("SC_PAGE_SIZE")
+        ticks = 0
+
+        def process(pid):
+            return usage.Process(parents[pid], 30, ticks, (1 if pid < 13 else 2) * pages)
+
+        def advance(_):
+            nonlocal ticks
+            # A writer can commit between the two samples.
+            with queue.transaction():
+                ticks = os.sysconf("SC_CLK_TCK")
+
+        with patch.object(usage, "_service", return_value=(10, members)), \
+                patch.object(usage, "_process", side_effect=process), \
+                patch.object(usage.time, "sleep", side_effect=advance), \
+                patch.object(usage.time, "monotonic", side_effect=[1, 3]):
+            result = usage.service_usage(self.root)
+        self.assertEqual(result, {"bridge": {"cpu_percent": 150.0, "rss_mib": 3.0},
+                                  "jobs": {"cpu_percent": 150.0, "rss_mib": 6.0}})
+        self.assertEqual(queue.get("fixture", ident)["state"], "RUNNING")
+
+    def test_local_usage_never_attributes_a_reused_pid_or_an_orphan(self):
+        from project_os_bridge import usage
+        first = usage.Process(1, 3, 1, 10)
+        second = usage.Process(10, 4, 10, 10)
+        with self.assertRaises(ValueError):
+            usage._groups({10: first, 11: second}, 10, {11: 3})
+        with self.assertRaises(KeyError):
+            usage._groups({10: first, 11: usage.Process(17, 5, 6, 7)}, 10, {})
+        self.assertIsNone(usage._usage({(11, 3): first}, {(11, 4): second}, 1)["cpu_percent"])
+        self.assertEqual(usage._usage({}, {}, 1), {"cpu_percent": 0.0, "rss_mib": 0.0})
+        with patch.object(usage, "_service", side_effect=PermissionError("private path")):
+            self.assertIsNone(usage.service_usage(self.root))
+
     def test_private_read_limits_and_no_follow(self):
         path = self.state / "data"
         path.touch(mode=0o600)

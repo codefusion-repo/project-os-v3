@@ -216,6 +216,17 @@ class Jobs:
         with self.transaction(write=False) as conn:
             verify_jobs_schema(conn)
 
+    def ensure_cleanup_index(self):
+        # Optional for v1 and rollback. Only the service prepares it, never a reader.
+        try:
+            with self.transaction(timeout=0.25) as conn:
+                conn.execute("CREATE INDEX IF NOT EXISTS jobs_unconfirmed ON jobs(cleanup) "
+                             "WHERE cleanup='unconfirmed'")
+        except sqlite3.OperationalError as exc:
+            # A concurrent writer must not block startup. Retry on the next start.
+            if not database_busy(exc):
+                raise
+
     @contextmanager
     def transaction(self, *, write=True, timeout=DB_TIMEOUT):
         private_file(self.db)
