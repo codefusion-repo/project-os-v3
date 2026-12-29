@@ -11,12 +11,6 @@ class Observation:
 
 
 @dataclass(frozen=True)
-class TimedAction:
-    """Pass the original frame deadline through a blocking transport."""
-    send: Callable[[object, int], None]
-
-
-@dataclass(frozen=True)
 class Rule:
     action: str
     ready: Callable[[object], bool]
@@ -109,10 +103,7 @@ def execute(rule, observe, perform, session, actions):
         actions.confirm()  # No input was attempted.
         raise
     try:
-        if isinstance(perform, TimedAction):
-            perform.send(before.frame.value, min(deadline, before.frame.started_ns + age))
-        else:
-            perform(before.frame.value)
+        perform(before.frame.value)
         completed = time.monotonic_ns()
         after = _wait(session, observe, rule.effect, deadline, age)
     except Exception:

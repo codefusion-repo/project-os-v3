@@ -962,6 +962,17 @@ class AuthTests(unittest.TestCase):
                 resolve.assert_called_once_with(target)
                 self.assertIn("REQUEST_KEY_CONFLICT", tool("submit_terminal_job", True,
                               android_qa={"package": "org.example.qa", "usb_id": "auto"}, **android))
+            with patch("project_os_bridge.authenticated.pin_target", side_effect=lambda spec: spec) as resolve:
+                for retired in ({"action": "explore", "limit": 1}, {"action": "interact"}):
+                    old = dict(target, actions={"installed": retired})
+                    self.assertIn("INVALID_TOOL_ARGUMENT", tool("submit_terminal_job", True,
+                                  android_qa=old, command=["true"], cwd=str(workspace), request_key="legacy"))
+                resolve.assert_not_called()
+                observe = dict(target, actions={"installed": {"action": "observe", "source": "play"}})
+                viewer = tool("submit_terminal_job", android_qa=observe, command=["true"], cwd=str(workspace),
+                              request_key="observe", visual_ttl_ms=30000)
+                resolve.assert_called_once_with(observe)
+                tool("cancel_job", job_id=viewer["job_id"])
             flag = submit_schema["properties"]["create_cwd"]
             self.assertEqual(flag["type"], "boolean")
             self.assertIs(flag["default"], False)

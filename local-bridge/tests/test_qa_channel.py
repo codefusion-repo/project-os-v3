@@ -38,37 +38,22 @@ def scenario(expected, port):
     """Runs inside the terminal child. It never receives the ADB transport."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
     import qa_android
-    from project_os_bridge.qa import Project, Target, bind, current_job
-    from project_os_bridge.qa_actions import Rule
 
     for number in (5037, int(port)):
         with socket.socket() as probe:
             assert probe.connect_ex(("127.0.0.1", number)) == errno.EACCES
     status, generation = qa_android.current()
     assert status == "READY"
-    root = Path.cwd()
-    target = Target(current_job(), str(generation), "demo", root, PACKAGE, "android",
-                    "qa", REVISION, DIGEST, frozenset({"drag", "inspect"}))
-
-    def current():
-        return target if qa_android.current() == ("READY", generation) else None
-
-    def denied(name):
-        import time
-        request = f"!{generation} {time.monotonic_ns() + 1_000_000_000} {name}".encode()
-        assert qa_android._exchange(request) == ("DENIED", generation)
-
-    denied("undeclared")
-    session = bind(Project(root, None, "qa"), [target], current=current)
-    rule = Rule("drag", lambda data: hashlib.sha256(data).hexdigest() != expected,
-                lambda data: hashlib.sha256(data).hexdigest() == expected, max_age_ms=3000)
-    session.run("move", rule, lambda: qa_android.frame(generation),
-                qa_android.action(generation, lambda _: "move"))
-    denied("move")
+    first = qa_android.frame(generation)
+    request = f"!{generation} {time.monotonic_ns() + 1_000_000_000} move".encode()
+    assert qa_android._exchange(request) == ("DENIED", generation)
+    second = qa_android.frame(generation)
+    assert first.value != second.value
+    assert hashlib.sha256(second.value).hexdigest() == expected
 
 
 class ProtectedSessionTests(unittest.TestCase):
-    def test_boot_recovery_fresh_grant_one_input_and_observed_effect(self):
+    def test_boot_recovery_rejects_input_and_observes_scene_changes(self):
         if ctypes.CDLL(None).syscall(444, 0, 0, 1) < 4:
             self.skipTest("Landlock network support required")
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -84,8 +69,7 @@ class ProtectedSessionTests(unittest.TestCase):
         source = jobs.submit(actor, ["true"], str(cwd), "build")["job_id"]
         worker.run_pending(jobs, enabled=lambda: True)
         artifact = Artifacts(jobs).register(actor, source, "qa.json", None)
-        target = {"package": PACKAGE, "receipt_id": artifact["artifact_id"], "usb_id": "f00d:1234",
-                  "actions": {"move": {"action": "drag", "pixels": [40, 10, 110, 10]}}}
+        target = {"package": PACKAGE, "receipt_id": artifact["artifact_id"], "usb_id": "f00d:1234"}
         old = jobs.submit(actor, ["false"], str(cwd), "old", android_qa=target)["job_id"]
         jobs.claim()
         jobs.attach(old, {**identity(os.getpid()), "boot": "old-boot-fixture"}, str(cwd))
@@ -97,25 +81,20 @@ class ProtectedSessionTests(unittest.TestCase):
         scene.swipe({"start": {"x": 40, "y": 10}, "end": {"x": 110, "y": 10}})
         self.assertTrue(scene.last_hit)
         after = scene.capture()
-        actions = []
         observations = []
 
         def shell(transport, command, emulator=None, *, allowed=lambda: True):
             self.assertEqual(transport, READY.transport)
             self.assertTrue(allowed())
-            if command == b"cat /proc/uptime":
-                return b"10.00 1.00"
             self.assertIn(PACKAGE.encode(), command)
-            if b"sha256sum" in command:
-                return DIGEST.encode()
-            self.assertIn(b"input swipe 40 10 110 10", command)
-            actions.append(command)
-            return b"SENT"
+            self.assertIn(b"sha256sum", command)
+            self.assertNotIn(b"input ", command)
+            return DIGEST.encode()
 
         def transport(number, emulator, allowed):
             self.assertEqual(number, READY.transport)
             self.assertTrue(allowed())
-            png = after if actions else before
+            png = after if observations else before
             observations.append(png)
             n = len(observations) * 2
             # Reserve space for _request() and respond with two app renders.
@@ -139,13 +118,12 @@ class ProtectedSessionTests(unittest.TestCase):
                          ("INTERRUPTED", "boot_changed", "verification_required"))
         self.assertEqual(jobs.get(actor, new)["state"], "SUCCEEDED",
                          jobs.evidence(actor, new, "stderr", 0, 2048)["log"]["text"])
-        self.assertEqual(len(actions), 1)
         self.assertEqual(observations, [before, after])
 
     def test_device_checks_consume_full_output_and_preserve_exact_ack(self):
-        from project_os_bridge.android_input import unlocked
+        from project_os_bridge.android_grants import unlocked
         # Early exit from grep closes the pipe. Android sends that diagnostic
-        # on the same channel as the digest and the input acknowledgement.
+        # on the same channel as the digest and the device status.
         script = """
 am() { printf '0\\n'; }
 dumpsys() {
@@ -163,38 +141,6 @@ dumpsys() {
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=5)
             self.assertEqual(reply.stdout, b"SENT\n" if locked == "false" else b"")
 
-    def test_slow_final_focus_never_sends_an_expired_tap(self):
-        from project_os_bridge.android_input import Grant
-        script = """
-am() { echo 0; }
-dumpsys() {
-    case "$1 $2" in
-        "power ") echo mWakefulness=Awake ;;
-        "window policy") echo showing=false ;;
-        "window ") sleep "$DELAY"; echo "mCurrentFocus=Window{x u0 org.example.test.qa/.Game}" ;;
-    esac
-}
-input() { echo tap >&2; }
-"""
-        def shell(transport, command, emulator=None, *, allowed=lambda: True):
-            if b"sha256sum" in command:
-                return DIGEST.encode()
-            if command == b"cat /proc/uptime":
-                return Path("/proc/uptime").read_bytes().strip()
-            reply = subprocess.run(["sh", "-c", f"DELAY={delay}\n" + script + command.decode()],
-                                   capture_output=True, timeout=4)
-            calls.append(reply.stderr)
-            return reply.stdout.strip()
-
-        for delay, budget, expected in (("0.30", 150, b""), ("0", 3000, b"tap\n")):
-            calls = []
-            grant = Grant(DIGEST, {"one": "tap 1 2"}, None)
-            with patch.object(android, "_shell", side_effect=shell):
-                packet = f"!1 {time.monotonic_ns()+budget*1000000} one".encode()
-                status = android._dispatch(packet, READY, 1, {"package": PACKAGE}, lambda: True, grant)
-            self.assertEqual(calls, [expected])
-            self.assertEqual(status, "SENT" if expected else "UNCONFIRMED")
-
     def test_stale_repeated_incomplete_and_oversized_renders_stop(self):
         for invalid in (packet(3, PNG), packet(4, PNG, 300_000_001), packet(4, PNG)[:-1],
                         packet(4, PNG + bytes(MAX_IMAGE)), packet(4, b"other"), b""):
@@ -202,8 +148,8 @@ input() { echo tap >&2; }
                 android._read_frame(io.BytesIO(invalid), 3)
 
     def test_frame_withheld_if_revoked_or_focus_changes_during_capture(self):
-        from project_os_bridge.android_input import Grant
-        grant = Grant(DIGEST, {}, NONCE)
+        from project_os_bridge.android_grants import Grant
+        grant = Grant(DIGEST, NONCE)
         target = {"package": PACKAGE, "usb_id": "f00d:1234"}
         for state in (android.Observation("INACTIVE"), android.Observation("APP_NOT_READY"),
                       android.Observation("READY", 8)):

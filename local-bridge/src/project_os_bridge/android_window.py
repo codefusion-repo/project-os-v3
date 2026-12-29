@@ -1,4 +1,4 @@
-"""Opt-in Android window QA. All ADB access and gesture authority stay in the dispatcher."""
+"""Read the foreground Android app for assisted QA. Only the dispatcher uses ADB."""
 from contextlib import contextmanager, suppress
 import json
 from pathlib import Path
@@ -7,28 +7,12 @@ import shlex
 import socket
 import threading
 import time
-from typing import NamedTuple
 
 from . import android
-from .android_apk import focused_activity, identify, installation
-from .android_input import guarded_input, integrity_check, unlocked
+from .android_apk import identify
+from .android_grants import integrity_check, unlocked
 from .private_paths import private_directory, private_file
 from .visual import MAX_IMAGE, PNG, VisualChannel
-
-
-class Frame(NamedTuple):
-    window: int
-    x: int
-    y: int
-    width: int
-    height: int
-    png: bytes
-
-    def point(self, pos):
-        x, y = pos["x"], pos["y"]
-        if not all(type(v) is int and 0 <= v <= 1000 for v in (x, y)):
-            raise ValueError("ANDROID_COORDINATES")
-        return self.x + round(x*(self.width-1)/1000), self.y + round(y*(self.height-1)/1000)
 
 
 def decode(data):
@@ -40,12 +24,12 @@ def decode(data):
     header, _, png = data.partition(b"\n")
     if not re.fullmatch(rb"OK(?: [0-9]{1,10}){5}", header):
         raise ValueError("ANDROID_PROVIDER_UNAVAILABLE")
-    frame = Frame(*map(int, header.split()[1:]), png)
-    if not (frame.width and frame.height and frame.x+frame.width <= 16384 and frame.y+frame.height <= 16384):
+    _, x, y, width, height = map(int, header.split()[1:])
+    if not (width and height and x+width <= 16384 and y+height <= 16384):
         raise ValueError("ANDROID_WINDOW")
     if not png.startswith(PNG) or len(png) > MAX_IMAGE:
         raise ValueError("ANDROID_PNG")
-    return frame
+    return png
 
 
 def check_provider(shell):
@@ -66,7 +50,7 @@ class Window:
         self.target, self.policy, self.grant = target, policy, grant
         self.package = target["package"]
         self.emulator = target.get("emulator")
-        self.transport = self.identity = self.digests = None
+        self.transport = self.identity = None
         self.closed = False
         self.lock = threading.Lock()
         self.provider_digest = None
@@ -77,28 +61,7 @@ class Window:
     def shell(self, command):
         return android._shell(self.transport, command, self.emulator, allowed=self.allowed, timeout=6)
 
-    def _launch(self, app):
-        intent = "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER"
-        resolve = f"cmd package resolve-activity --components --user 0 {intent} -p {self.package}"
-        component = self.shell(resolve.encode("ascii")).decode("ascii", errors="replace")
-        if not re.fullmatch(re.escape(self.package) + r"/[a-zA-Z0-9_.$]+", component):
-            raise ValueError("ANDROID_NO_LAUNCHER")
-        paths = shlex.quote("\n".join("package:" + path for path in app.paths))
-        command = (f'test "$(cmd package path --user 0 {self.package} | sort)" = {paths} && '
-                   f'am start -W --user 0 {intent} -f 0x10200000 -n {shlex.quote(component)}')
-        self.shell(unlocked() + b" && " + command.encode("ascii"))
-        # The launcher may return before the new window takes focus. Never start twice.
-        until = time.monotonic() + 2
-        while self.allowed():
-            focus = self.shell(b"dumpsys window | grep -F mCurrentFocus=")
-            if f" u0 {self.package}/".encode("ascii") in focus:
-                return app._replace(activity=focused_activity(self.package, focus))
-            if time.monotonic() >= until:
-                raise ValueError("ANDROID_LAUNCH_FAILED")
-            time.sleep(0.1)
-        raise ValueError("ANDROID_REVOKED")
-
-    def verify(self, *, hashes=False):
+    def verify(self):
         if not self.allowed():
             raise ValueError("ANDROID_REVOKED")
         selected = android.observe(**self.target, policy=self.policy, foreground=lambda *_: True)
@@ -118,104 +81,54 @@ class Window:
                           b"pm path --user 0 " + pkg + b" && echo END; }")
         if not data:
             raise ValueError("ANDROID_APP_NOT_INSTALLED")
-        launch = (self.identity is None and self.grant.live and self.grant.live.dynamic
-                  and b" u0 " + pkg + b"/" not in focus)
-        current = (installation(self.package, data, "", self.grant) if launch
-                   else identify(self.package, data, focus, self.grant))
+        current = identify(self.package, data, focus, self.grant)
         if self.identity is not None and current != self.identity:
             raise ValueError("ANDROID_INSTALLATION_CHANGED")
-        if hashes or self.identity is None:
-            # Package manager paths are immutable during an installation. Rehash all splits before input.
+        if self.identity is None:
+            # Package manager paths are immutable during an installation.
             command = "sha256sum " + shlex.join(current.paths) + " | cut -c 1-64"
             digests = self.shell(command.encode("ascii")).splitlines()
             if len(digests) != len(current.paths) or not all(re.fullmatch(rb"[a-f0-9]{64}", d) for d in digests):
                 raise ValueError("ANDROID_APK_UNVERIFIED")
-            if self.digests is not None and digests != self.digests:
-                raise ValueError("ANDROID_APK_CHANGED")
-            self.digests = digests
         provider_digest = check_provider(self.shell)
         if self.provider_digest is not None and self.provider_digest != provider_digest:
             raise ValueError("ANDROID_PROVIDER_CHANGED")
         self.provider_digest = provider_digest
-        if launch:
-            current = self._launch(current)
         self.identity = current
         if not self.allowed():
             raise ValueError("ANDROID_REVOKED")
         return current
 
-    def provider(self, operation):
-        return f"content read --user 0 --uri content://dev.luchtar.window/{operation}/{self.package}".encode("ascii")
-
     def capture(self):
         with self.lock:
             self.verify()
             with android._transport(self.transport, self.emulator, self.allowed, timeout=6) as stream:
-                android._request(stream, b"exec:" + self.provider("frame"))
+                uri = f"content://dev.luchtar.window/frame/{self.package}"
+                android._request(stream, f"exec:content read --user 0 --uri {uri}".encode("ascii"))
                 data = stream.read(MAX_IMAGE + 128)
-            frame = decode(data)
+            png = decode(data)
             self.verify()
-            return frame
-
-    def send(self, frame, gesture, deadline):
-        with self.lock:
-            if not self.grant.interactive or not self.allowed():
-                raise ValueError("ANDROID_INPUT_DENIED")
-            self.verify(hashes=True)
-            if "text_action" in gesture:
-                command = self.grant.texts.pop(gesture["text_action"], None)
-                if not command:
-                    raise ValueError("ANDROID_TEXT_UNAVAILABLE")
-                confirm = self.provider("text")
-            else:
-                start = frame.point(gesture["start"])
-                end = frame.point(gesture["end"]) if gesture.get("end") else start
-                confirm = self.provider("touch") + b"/%d/%d/%d/%d" % (*start, *end)
-                command = ("swipe %d %d %d %d" % (*start, *end) if gesture.get("end")
-                           else "tap %d %d" % start)
-
-            def allowed():
-                return self.allowed() and time.monotonic_ns() < deadline
-
-            until = android.device_deadline(self.transport, self.emulator, allowed, deadline)
-            if until is None:
-                raise ValueError("VISUAL_STALE_FRAME")
-            # Recheck the same secure-window policy, geometry and activity on the device.
-            expected = b"OK %d %d %d %d %d" % frame[:5]
-            component = shlex.quote(" u0 " + self.package + "/" + self.identity.activity + "}").encode("ascii")
-            guard = (b'test "$(' + confirm + b')" = "' + expected +
-                     b'" && dumpsys window | grep -F mCurrentFocus= | grep -F ' + component + b" >/dev/null && ")
-            request = guarded_input(self.package, command, until, verify=guard)
-            reply = android._shell(self.transport, request, self.emulator, allowed=allowed, timeout=8)
-            if reply != b"SENT" or not self.allowed():
-                raise ValueError("ANDROID_INPUT_UNCONFIRMED")
+            return png
 
 
 class AndroidVisual(VisualChannel):
-    """The Job never gets the visual socket or the ability to manufacture gestures."""
-    supports_text = True
+    """Only the tester operates the app."""
 
     def __init__(self, source, binding, ttl_ms):
         super().__init__(None, binding, ttl_ms)
         self.source = source
-        self.last = None
 
     def _sample(self, gesture, playback):
-        if gesture and not self.source.grant.interactive:
+        if gesture is not None or playback is not None:
             raise ValueError("ANDROID_INPUT_DENIED")
         started = time.monotonic_ns()
         try:
-            if gesture:
-                self.source.send(self.last, gesture, self.deadline)
-            self.last = self.source.capture()
-            frame = self._decode(self.last.png, started)
+            frame = self._decode(self.source.capture(), started)
             frame["android"] = self.source.identity.public()
             self.deadline = started + self.ttl_ms * 1_000_000
             return frame, False
         except (OSError, ValueError, RuntimeError) as exc:
             self.source.closed = True
-            if gesture:
-                raise ValueError("ANDROID_INPUT_UNCONFIRMED") from None
             if isinstance(exc, ValueError):
                 raise
             raise ValueError("ANDROID_TRANSPORT_UNAVAILABLE") from None
@@ -265,10 +178,6 @@ def _update_helper(window):
 
 def _control(channel, window, visual):
     try:
-        if window.grant.live:
-            from .android_live import serve
-            serve(channel, window)
-            return
         while packet := channel.recv(129):
             try:
                 if packet in (b"?", b"#"):
@@ -276,7 +185,7 @@ def _control(channel, window, visual):
                         info = window.verify().public()
                     data = b"READY 1" if packet == b"?" else json.dumps(info).encode("ascii")
                 elif packet == b"@1" and not visual:
-                    data = window.capture().png
+                    data = window.capture()
                 else:
                     data = b"ANDROID_USE_VISUAL_EXCHANGE" if packet.startswith(b"@") else b"DENIED 1"
             except ValueError as exc:
@@ -307,8 +216,6 @@ def installed(channel, target, policy, grant, viewer):
         channel.shutdown(socket.SHUT_RDWR)
         yield
         return
-    if grant.live and viewer:
-        raise PermissionError("ANDROID_INVALID_SESSION")
     if viewer:
         jobs, ident, options = viewer
         jobs.visual_channels[ident] = AndroidVisual(window, **options)
