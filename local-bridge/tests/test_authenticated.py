@@ -205,6 +205,22 @@ class AuthTests(unittest.TestCase):
         self.fetch.side_effect=OSError("offline")
         self.assertIsNone(self.verify(self.token(key=self.other,kid="two")))
 
+    def test_job_monitor_loads_local_config_without_starting_mcp(self):
+        from project_os_bridge import admin
+        from project_os_bridge.maintenance import save
+
+        (self.root / "state").mkdir(mode=0o700)
+        save(self.root / "oauth.json", {"issuer": ISSUER, "resource": RESOURCE, "subject": SUBJECT})
+        program = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
+                   "from project_os_bridge.admin import main; main(); "
+                   "assert 'mcp' not in sys.modules")
+        reply = subprocess.run([sys.executable, "-I", "-B", "-c", program,
+                                str(Path(admin.__file__).parents[1]), "--root", str(self.root),
+                                "jobs", "--snapshot", "--page"], input="{}", capture_output=True,
+                               text=True, timeout=15)
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(json.loads(reply.stdout)["jobs"], [])
+
     def test_local_revocation_and_config(self):
         cfg=self.root/"oauth.json"
         cfg.touch(mode=0o600)

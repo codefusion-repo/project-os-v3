@@ -62,6 +62,7 @@ def resource_lines(data):
     lines.append("100 % equivale a un núcleo · RAM suma RSS de procesos vivos")
     return lines
 
+
 @contextmanager
 def bridge_events(instance, refresh):
     """Watch atomic replacements in WSL. Only the verified admin reads their contents."""
@@ -2066,7 +2067,7 @@ class Administration:
             if not page or "counts" not in page:
                 if snapshot is not None:
                     errors.append("× Datos de Jobs desactualizados.")
-                errors.append("× No se pudo leer la base de Jobs o el historial de mantenimiento.")
+                errors.append("× No se pudo actualizar Job Monitor. Reintenta con Actualizar.")
             else:
                 snapshot = page
                 page_index = page["page"]

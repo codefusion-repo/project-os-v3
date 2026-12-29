@@ -1628,6 +1628,7 @@ class ProductionAdministration(unittest.TestCase):
             providers.bridge_local.return_value = (1, {})
             summary, options = asyncio.run(live(lambda: "refresh"))
             self.assertIn("Datos de Jobs desactualizados", summary[0])
+            self.assertIn("No se pudo actualizar Job Monitor", summary[1])
             self.assertEqual(ids(options), ["1"])
             respond(jobs[-1:], 1, 11)
             summary, _ = asyncio.run(live(lambda: "refresh"))
