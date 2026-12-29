@@ -92,6 +92,23 @@ class InstalledApp(BaseModel):
     version_code: Annotated[StrictInt, Field(ge=1, le=2**63 - 1)] | None = None
 
 
+class LiveApp(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["live"]
+    source: Literal["play", "local"]
+    version_code: Annotated[StrictInt, Field(ge=1, le=2**63 - 1)]
+    taps: Annotated[dict[InputName, Annotated[list[Coordinate], Field(min_length=2, max_length=2)]],
+                    Field(min_length=1, max_length=16)]
+    limit: Annotated[StrictInt, Field(ge=1, le=100)]
+
+
+class HelperUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["update_helper"]
+    previous: Annotated[StrictStr, Field(pattern="^[a-f0-9]{64}$")]
+    candidate: Annotated[StrictStr, Field(pattern="^[a-f0-9]{64}$")]
+
+
 class AndroidQA(BaseModel):
     model_config = ConfigDict(extra="forbid")
     usb_id: Annotated[StrictStr, Field(pattern=r"^(auto|[a-fA-F0-9]{4}:[a-fA-F0-9]{4})$")] | None = None
@@ -99,7 +116,7 @@ class AndroidQA(BaseModel):
     instance: Annotated[StrictStr, Field(pattern=r"^[a-f0-9]{64}$")] | None = None
     receipt_id: FrameId | None = None
     apk_id: FrameId | None = None
-    actions: Annotated[dict[InputName, Touch | TypeText | InstalledApp], Field(min_length=1, max_length=32)] | None = None
+    actions: Annotated[dict[InputName, Touch | TypeText | InstalledApp | LiveApp | HelperUpdate], Field(min_length=1, max_length=32)] | None = None
     package: Annotated[StrictStr, Field(max_length=255, pattern=r"^[a-zA-Z][A-Za-z0-9_]*(\.[a-zA-Z][A-Za-z0-9_]*)+$")]
 
 
@@ -300,6 +317,10 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
         For an authorized installed app use actions.installed with action "observe" or
         "interact", source "play" or "local", and optional version_code. Use the
         Luchtar window provider and visual_ttl_ms for visual_exchange. No APK changes.
+        For local visual decisions use action "live" with source, version_code, taps
+        (names mapped to [x,y] in 0..1000), limit (1..100) and no visual_ttl_ms.
+        Only with explicit owner approval, actions.installed.action="update_helper"
+        updates the enrolled phone's existing Luchtar QA helper by two approved digests.
         Otherwise inputs require an approved QA receipt and fixed one-shot names.
         Only supply apk_id with explicit permission to install, launch and remove a disposable QA APK.
         visual_ttl_ms limits gesture age for Android windows or a cooperating QA producer.
@@ -313,6 +334,8 @@ def build_server(verifier, jobs, *, diagnostics=None, maintenance=None):
                 window = installed_grant(target)
             except ValueError:
                 raise ToolError("ANDROID_INVALID_SESSION") from None
+            if window and (window.live or window.update) and visual_ttl_ms is not None:
+                raise ToolError("ANDROID_INVALID_SESSION")
             if window and window.interactive and visual_ttl_ms is None:
                 raise ToolError("ANDROID_VISUAL_REQUIRED")
         chat = conversation(ctx, actor)

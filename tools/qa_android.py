@@ -70,6 +70,37 @@ def action(generation, select):
     return TimedAction(send)
 
 
+class LiveFrame:
+    """One-use reference and row-major, big-endian RGB565 samples for a local policy."""
+
+    def __init__(self, packet):
+        header, _, pixels = packet.partition(b"\n")
+        if re.fullmatch(rb"(ANDROID|VISUAL)_[A-Z0-9_]{1,48}", header):
+            raise RuntimeError(header.decode("ascii"))
+        if not re.fullmatch(rb"[1-9]\d{0,8} [1-9]\d{0,2} [1-9]\d{0,2}", header):
+            raise RuntimeError("ANDROID_LIVE_CLOSED")
+        self.number, self.width, self.height = map(int, header.split())
+        if len(pixels) != self.width * self.height * 2:
+            raise RuntimeError("ANDROID_INVALID_SAMPLE")
+        self.pixels = pixels
+
+    def tap(self, name):
+        if not self.number or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,48}", name):
+            raise ValueError("ANDROID_INVALID_ACTION")
+        number, self.number = self.number, None
+        try:
+            return LiveFrame(_request(f"!{number} {name}".encode("ascii"), 131200))
+        except RuntimeError as exc:
+            if str(exc) in ("VISUAL_STALE_FRAME", "ANDROID_INPUT_DENIED"):
+                raise
+            raise RuntimeError("ANDROID_INPUT_UNCONFIRMED") from exc
+
+
+def live_frame():
+    """Request a fresh window sample. Never retry an uncertain tap."""
+    return LiveFrame(_request(b"@", 131200))
+
+
 def describe():
     """Installed-window sessions only. The dispatcher strips paths, hashes and device IDs."""
     reply = _request(b"#", 2048)

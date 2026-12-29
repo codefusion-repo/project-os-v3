@@ -13,6 +13,7 @@ import android.net.Uri;
 import android.os.Binder;
 import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.view.Display;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
@@ -48,7 +49,11 @@ public final class WindowProvider extends ContentProvider {
                 try (ParcelFileDescriptor.AutoCloseOutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(fd)) {
                     byte[] response;
                     try {
-                        response = capture(request);
+                        if (request.size() == 2 && request.get(0).equals("live")) {
+                            response = LiveWindow.start(request.get(1));
+                        } else {
+                            response = capture(request, false);
+                        }
                     } catch (Denied denied) {
                         response = ascii("ANDROID_" + denied.getMessage());
                     } catch (Exception failed) {
@@ -147,7 +152,12 @@ public final class WindowProvider extends ContentProvider {
         return app.getId() + " " + bounds.left + " " + bounds.top + " " + bounds.width() + " " + bounds.height();
     }
 
-    private static byte[] capture(List<String> args) throws Exception {
+    private static long nextCapture;
+
+    static synchronized byte[] capture(List<String> args, boolean live) throws Exception {
+        // The secure-window check on a touch also consumes one screenshot request.
+        long wait = nextCapture - SystemClock.uptimeMillis();
+        if (wait > 0) SystemClock.sleep(wait);
         WindowService service = WindowService.active;
         Rect bounds = new Rect();
         String window = check(service, args, bounds);
@@ -171,6 +181,7 @@ public final class WindowProvider extends ContentProvider {
                 result.completeExceptionally(new Denied(reason));
             }
         });
+        nextCapture = SystemClock.uptimeMillis() + 340;
         Bitmap hardware;
         try {
             hardware = result.get(3, TimeUnit.SECONDS);
@@ -183,11 +194,15 @@ public final class WindowProvider extends ContentProvider {
         try {
             if (hardware.getWidth() != bounds.width() || hardware.getHeight() != bounds.height()
                     || (long)bounds.width()*bounds.height() > 16000000) throw new Denied("WINDOW_SIZE");
-            byte[] image = args.get(0).equals("frame") ? encode(hardware) : new byte[0];
-            if (!check(service, args, new Rect()).equals(window)) throw new Denied("WINDOW_CHANGED");
             ByteArrayOutputStream reply = new ByteArrayOutputStream();
-            reply.write(ascii("OK " + window + "\n"));
-            reply.write(image);
+            boolean frame = args.get(0).equals("frame");
+            if (live && frame) {
+                LiveWindow.writePixels(hardware, window, reply);
+            } else {
+                reply.write(ascii("OK " + window + "\n"));
+                if (frame) reply.write(encode(hardware));
+            }
+            if (!check(service, args, new Rect()).equals(window)) throw new Denied("WINDOW_CHANGED");
             return reply.toByteArray();
         } finally {
             hardware.recycle();

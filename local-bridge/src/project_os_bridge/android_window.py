@@ -195,8 +195,54 @@ class AndroidVisual(VisualChannel):
             raise ValueError("ANDROID_TRANSPORT_UNAVAILABLE") from None
 
 
+def _update_helper(window):
+    """Only the locally signed, explicitly requested companion, never the tested app."""
+    import hashlib
+    import subprocess
+
+    from .android_apk import build_tools, identity
+
+    previous, candidate = window.grant.update
+    root = Path.home() / ".local/state/luchtar/window-signing"
+    path = root / (candidate + ".apk")
+    try:
+        private_directory(root)
+        private_file(root / (candidate + ".approved"))
+        private_file(path)
+        if path.stat().st_size > 2_000_000:
+            raise ValueError
+        metadata, badge = identity(path, build_tools())
+        data = path.read_bytes()
+        if (metadata["package"] != "dev.luchtar.window" or hashlib.sha256(data).hexdigest() != candidate
+                or "uses-permission:" in badge):
+            raise ValueError
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError):
+        raise PermissionError("Unverified helper") from None
+    state = android.observe(**window.target, policy=window.policy, foreground=lambda *_: True)
+    if state.status != "READY":
+        raise PermissionError("Phone unavailable")
+    window.transport = state.transport
+    if (window.shell(unlocked() + b" && echo OK") != b"OK"
+            or check_provider(window.shell) != previous.encode("ascii")):
+        raise PermissionError("Current helper mismatch")
+    # Android enforces signing continuity on replacement. Never uninstall, downgrade or grant permissions.
+    with android._transport(state.transport, None, window.allowed, timeout=30) as stream:
+        try:
+            android._request(stream, b"exec:cmd package install -r --user 0 -S %d" % len(data))
+            stream.write(data)
+            stream.flush()
+            if stream.read(4097).strip() != b"Success" or check_provider(window.shell) != candidate.encode("ascii"):
+                raise android.AndroidUnconfirmed
+        except (OSError, ValueError):
+            raise android.AndroidUnconfirmed from None
+
+
 def _control(channel, window, visual):
     try:
+        if window.grant.live:
+            from .android_live import serve
+            serve(channel, window)
+            return
         while packet := channel.recv(129):
             try:
                 if packet in (b"?", b"#"):
@@ -225,6 +271,18 @@ def _control(channel, window, visual):
 @contextmanager
 def installed(channel, target, policy, grant, viewer):
     window = Window(target, policy, grant)
+    if grant.update:
+        if viewer:
+            raise PermissionError
+        try:
+            _update_helper(window)
+        except ValueError:
+            raise PermissionError("Helper verification failed") from None
+        channel.shutdown(socket.SHUT_RDWR)
+        yield
+        return
+    if grant.live and viewer:
+        raise PermissionError("ANDROID_INVALID_SESSION")
     if viewer:
         jobs, ident, options = viewer
         jobs.visual_channels[ident] = AndroidVisual(window, **options)
