@@ -3,6 +3,7 @@ import re
 import unittest
 import unicodedata
 from pathlib import Path
+from runpy import run_path
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +59,53 @@ class Structure(unittest.TestCase):
         adapter = (ROOT / 'adapters/browser-chat.md').read_text(encoding='utf-8')
         memory = adapter.partition('## Memoria de este proyecto')[2]
         self.assertEqual(memory.strip(), '```json\n{"project_ref": ""}\n```')
+
+    def test_guide_navigation(self):
+        guide = (ROOT / "README.md").read_text()
+        index = guide.split("## Instalar y actualizar", 1)[0]
+        for section in ("instalar-y-actualizar", "configuración-inicial", "primera-tarea",
+                        "proyectos-y-memoria", "integraciones-y-herramientas", "guías-oficiales",
+                        "job-monitor", "qa-android-asistido", "actualización-y-recuperación",
+                        "si-algo-falla"):
+            self.assertIn(f"](#{section})", index)
+        self.assertEqual(guide.count("https://luchtar.codefusion.cl/luchtar-install.ps1"), 1)
+        self.assertNotIn("](docs/PRODUCT.md", guide)
+        self.assertNotIn("](local-bridge/README.md", guide)
+
+    def test_first_task_matches_terminal_menus(self):
+        guide = (ROOT / "README.md").read_text()
+        first = guide.split("## Primera tarea\n", 1)[1].split("\n## ", 1)[0]
+        setup = guide.split("## Configuración inicial\n", 1)[1].split("\n## ", 1)[0]
+        local, remote = setup.split("### Conectar con ChatGPT")
+        self.assertIn("**Abrir Codex**", local)
+        self.assertIn("Terminal Agent", local)
+        self.assertIn("Codex", first)
+        self.assertIn("ChatGPT", first)
+        self.assertIn("PROJECT_OS.md", first)
+        self.assertIn("### Probar un Job desde ChatGPT", remote)
+        self.assertIn("SDKs y herramientas de build", guide)
+        self.assertIn("Integraciones → Herramientas de compilación", guide)
+        self.assertIn("Ver historial", remote)
+        self.assertIn("**stdout**", remote)
+        self.assertIn("**Resultado y eventos**", remote)
+
+    def test_shared_context_in_guide(self):
+        guide = (ROOT / "README.md").read_text()
+        memory = guide.split("## Proyectos y memoria", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("sin Local Bridge", memory)
+        self.assertIn("Mostrar referencia de Browser Chat", memory)
+        self.assertIn("project_ref", memory)
+        skills = guide.split("### Guías oficiales", 1)[1].split("\n### ", 1)[0]
+        self.assertIn("Integraciones → proveedor → Guías oficiales", skills)
+        self.assertIn("Omitir", skills)
+        self.assertIn("AWS Agent Toolkit", skills)
+        self.assertIn("dependencias obligatorias", skills)
+        catalog = run_path(str(ROOT / "tools/official_skills.py"))["GUIDES"]
+        counts = {name: len(guides) for name, guides in catalog.items()}
+        rows = re.findall(r"^\| ([^|]+) \| (\d+) \|", skills, re.M)
+        self.assertEqual({name: int(count) for name, count in rows}, counts)
+        self.assertIn(f"{len(counts)} integraciones", skills)
+        self.assertIn(f"{sum(counts.values())} guías", skills)
 
     def test_relative_markdown_links(self):
         for path in ROOT.rglob('*.md'):
