@@ -460,6 +460,7 @@ class Administration:
     def __init__(self, selector, providers, *, ui=None):
         self.load_tool = selector.load_tool
         self.local = selector.project_local
+        self.memory_command = selector.memory_command
         self.root = selector.ROOT
         # Keep the verified predicate for this TUI session, not a mutable path.
         self.installation_pending = selector.load_tool(
@@ -476,6 +477,8 @@ class Administration:
         return self.providers.bridge_runtime(self.root)
 
     def query(self, *args):
+        if args[0] == "memory":
+            return self.providers.query_json(self.memory_command(*args[1:]))
         python = self.python()
         if python and os.path.lexists(self.instance):
             return self.providers.bridge_query(python, self.instance, *args)
@@ -552,7 +555,7 @@ class Administration:
         resume = os.environ.pop("LUCHTAR_RETURN", "")
         if resume in {"Git y GitHub", "ADB", "AWS CLI v2"}:
             self.native(resume)
-        actions = {"projects": self.projects, "integrations": self.integrations,
+        actions = {"codex": self.open_codex, "projects": self.projects, "integrations": self.integrations,
                    "diagnostics": self.diagnostics, "jobs": self.monitor, "qa": self.android_qa, "update": self.update}
         focus = None
         while True:
@@ -564,6 +567,7 @@ class Administration:
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, EOFError, KeyboardInterrupt):
                     self.ui.show("Actualización", ["Consulta el estado local antes de reintentar."])
             choice = self.ui.menu("Menú principal", [
+                ("codex", "Abrir Codex — Trabajar en un proyecto de Ubuntu"),
                 ("projects", "Proyectos — Gestionar la memoria de los agentes"),
                 ("integrations", "Integraciones — Instalar y conectar proveedores"),
                 ("diagnostics", "Entorno y diagnóstico — Comprobar herramientas, seguridad y servicios"),
@@ -580,6 +584,72 @@ class Administration:
                     return 0
             except (OSError, ValueError, RuntimeError, EOFError, KeyboardInterrupt):
                 self.ui.show("Operación pendiente", ["Consulta el estado local antes de reintentar."])
+
+    def codex_folder(self):
+        repos, _ = self.project_candidates()
+        options = [(name, f"{name} · {path}") for name, path in repos.items()]
+        choice = self.ui.menu("Abrir Codex", options + [
+            ("start", "Abrir ~/MiProyecto — Crear la carpeta si falta"),
+            ("manual", "Elegir otra carpeta de Ubuntu"), ("back", "Volver")],
+            descriptions=["Elige una carpeta de confianza. Codex podrá editar el proyecto y conectarse a internet.",
+                          "También podrá actualizar la configuración local de Google Cloud, Firebase, Netlify y Sentry.",
+                          "Si necesitas iniciar sesión, sigue los pasos de Codex. Al salir volverás al menú."])
+        if choice in (None, "back"):
+            return None
+        if choice == "manual":
+            value = self.ui.entry("Carpeta del proyecto", paths=True)
+            if not value:
+                return None
+        else:
+            value = Path.home() / "MiProyecto" if choice == "start" else repos[choice]
+        try:
+            folder = self.local.path(value)
+            if choice == "start":
+                folder.mkdir(mode=0o700, exist_ok=True)
+            if (not folder.is_dir() or folder in (Path("/"), Path.home())
+                    or self.local.installation_resource(folder, self.root)):
+                raise ValueError()
+            return folder
+        except (OSError, ValueError):
+            self.ui.show("Abrir Codex", ["Elige una carpeta de trabajo disponible fuera de la instalación."])
+            return None
+
+    def open_codex(self):
+        folder = self.codex_folder()
+        if folder is None:
+            return
+        try:
+            revision = self.local.managed_revision(self.root, clean=True)
+            adapter = revision and self.local.git_document(
+                self.root, revision, "adapters/terminal-agent.md", isolated=True)
+            if not adapter or not adapter.strip():
+                raise ValueError()
+        except (OSError, ValueError):
+            self.ui.show("Abrir Codex", ["No se pudo verificar Terminal Agent. Revisa la instalación de Luchtar."])
+            return
+        tools = self.providers
+        if not shutil.which("codex") and not tools.prepare_native_tool(
+                "Codex", tools.NATIVE["Codex"], self.ui, run=tools.probe, launch=tools.execute, which=shutil.which):
+            return
+        self.ui.clear()
+        # Keep delegated defaults in CODEX_HOME. Only this interactive process requests user approval.
+        command = ["codex", "--sandbox", "workspace-write", "--ask-for-approval", "on-request",
+                   "-c", 'approvals_reviewer="user"',
+                   "-c", "sandbox_workspace_write.network_access=true",
+                   "-c", "developer_instructions=" + json.dumps(adapter, ensure_ascii=False)]
+        roots = tools.codex_provider_roots()
+        if roots:
+            command.extend(["-c", "sandbox_workspace_write.writable_roots=" + json.dumps(roots, ensure_ascii=False)])
+        env = tools.native_environment(command)
+        env.pop("LUCHTAR_CONSOLE", None)
+        try:
+            code = tools.execute(command, cwd=folder, env=env)
+        except KeyboardInterrupt:
+            return
+        except OSError:
+            code = 1
+        if code:
+            self.ui.show("Abrir Codex", ["Codex terminó con un error. Revisa Integraciones → Codex → Verificar."])
 
     def integrations(self):
         details = {"Git y GitHub": "Identidad Git y sesión GitHub CLI",
@@ -1415,11 +1485,12 @@ class Administration:
 
     def api_provider(self, name):
         python = self.python()
-        if not python:
-            self.ui.show(name, ["Instala el runtime revisado desde Integraciones → Local Bridge."])
-            return
         module = "drive_setup" if name == "Google Drive" else "resend"
-        cmd = [str(python), "-I", "-m", "project_os_bridge." + module]
+        cmd = ([str(python), "-I", "-m", "project_os_bridge." + module]
+               if python else self.providers.local_client(self.root, module))
+        if not cmd:
+            self.ui.show(name, ["No se pudo verificar el cliente. Revisa la instalación de Luchtar."])
+            return
         while True:
             rc, output = self.providers.probe([*cmd, "status"])
             result = {} if rc else json.loads(output)
@@ -1481,7 +1552,7 @@ class Administration:
                 self.ui.command_result(name, [RESEND_VERIFICATION.get(verification, RESEND_VERIFICATION["unconfirmed"])])
                 continue
             action = cmd
-            if module == "resend":
+            if python and module == "resend":
                 # A retained wheel may predate sender-bound notification consent.
                 revision = self.providers.reviewed_local_admin(self.root)
                 if not revision:
@@ -2488,17 +2559,21 @@ class Administration:
         while True:
             data = self.query("memory", "projects")
             if not data:
-                self.ui.show(title, ["Comprueba la instalación y la configuración local del Bridge."])
+                self.ui.show(title, ["No se pudo abrir la memoria. Revisa la instalación de Luchtar."])
                 return
             projects = data["projects"]
+            local = data.get("local", False)
             if any("revision" not in item for item in projects):
                 self.ui.show(title, ["Actualiza el Bridge para gestionar proyectos desde esta versión."])
                 return
             options = [(i, self.project_label(item["project"], len(item["repositories"])) +
                         (" · Memoria activa" if item["active"] else " · Memoria inactiva"))
                        for i, item in enumerate(projects)]
+            description = ["Todos los repositorios de un proyecto comparten una memoria."]
+            if local:
+                description.append("Memoria local de Codex. Al conectar Local Bridge podrás compartir el historial con ChatGPT.")
             choice = self.ui.menu(title, [("new", "Crear proyecto"), *options, ("back", "Volver")],
-                                  descriptions=["Todos los repositorios de un proyecto comparten una memoria."])
+                                  descriptions=description)
             if choice in (None, "back"):
                 return
             if choice == "new":
@@ -2516,8 +2591,10 @@ class Administration:
                 name = item["project"]
                 members = item["repositories"]
                 revision = item["revision"]
-                actions = [("bind", "Mostrar referencia de Browser Chat" if item["active"] else "Reactivar memoria"),
-                           ("edit", "Editar repositorios" if item["active"] else "Editar repositorios y reactivar")]
+                actions = []
+                if not local or not item["active"]:
+                    actions.append(("bind", "Mostrar referencia de Browser Chat" if item["active"] else "Reactivar memoria"))
+                actions.append(("edit", "Editar repositorios" if item["active"] else "Editar repositorios y reactivar"))
                 if item["active"]:
                     actions.append(("unbind", "Desactivar memoria — Conservar el historial"))
                 action = self.ui.menu(name, [*actions, ("back", "Volver")], descriptions=members)
@@ -2528,17 +2605,16 @@ class Administration:
                 paths = self.memory_checkouts(name, members)
                 if paths is None:
                     continue
-            python = self.python()
-            if not python:
-                self.ui.show(title, ["No se pudo verificar el runtime del Bridge."])
-                return
             verb = "unbind" if action == "unbind" else "bind"
             expected = ["--expect-revision", str(revision)]
             for repository in paths:
                 expected.extend(["--expect-origin", repository])
-            rc = self.providers.bridge_action(python, self.instance, "memory", verb, *expected, "--", name, *paths.values())
-            message = ("Copia el JSON en las instrucciones privadas de este proyecto en ChatGPT." if verb == "bind"
-                       else "Proyecto desactivado. Se conserva el historial.")
+            command = self.memory_command(verb, *expected, "--", name, *paths.values(), expected_local=local)
+            rc = self.providers.execute(command)
+            message = "Proyecto desactivado. Se conserva el historial."
+            if verb == "bind":
+                message = ("Memoria activa. Abre Codex en uno de los repositorios seleccionados." if local else
+                           "Para usar ChatGPT, copia el JSON en las instrucciones privadas del proyecto.")
             self.ui.command_result(title, [message if not rc else "Cambio sin confirmar. Revisa el mensaje anterior."])
 
     def project_checkout(self, value):

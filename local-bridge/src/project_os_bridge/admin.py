@@ -176,8 +176,7 @@ def reconnect(root, maintenance, expected, *, recover_fence=False, operation=Non
                 return {**deferred, "reason": "runtime_changed"}
             if operation in ("start", "stop", "grant", "revoke"):
                 from .tunnels import select
-                from .workos_auth import load_config
-                verifier = load_config(root / "oauth.json", maintenance.state)
+                verifier = instance_owner(root)
                 if operation in ("grant", "revoke"):
                     if resource is None:
                         raise ValueError("Explicit tunnel selection required")
@@ -361,14 +360,12 @@ def monitor_snapshot(state, actor, maintenance, *, page=0, focus=None, kind=None
             "states": {"terminal": STATES, "maintenance": sorted(MAINTENANCE_STATES)}}
 
 
-def _memory_project(args, verifier, change):
+def _memory_project(args, jobs, actor, change):
     """Save the local selection directly. Only revocation prompts for the project name."""
     from . import memory, memory_scope
 
     if "PROJECT_OS_JOB_EVIDENCE" in os.environ:
         raise ValueError("MEMORY_LOCAL_CONFIRMATION_REQUIRED")
-    actor = verifier.subject
-    jobs = Jobs(verifier.state_dir, read_only=True)
     with jobs.transaction(write=False) as conn:
         if args.operation == "projects":
             return {"projects": memory_scope.project_list(conn, actor)}
@@ -424,21 +421,26 @@ def _memory_project(args, verifier, change):
     return result
 
 
-def project_memory(args, verifier, maintenance):
+def project_memory(args, actor, state, maintenance=None):
     from . import memory
 
     def change(operation):
-        with maintenance.locked():
-            pending = maintenance.current()
+        # An operator can pause between importing memory and preparing the service.
+        preparing = maintenance and not os.path.lexists(maintenance.root / "service")
+        lock = maintenance.locked() if maintenance else nullcontext()
+        with exclusive_lifecycle() if preparing else lock:
+            if preparing and (os.path.lexists(maintenance.root / "service") or "PROJECT_OS_JOB_EVIDENCE" in os.environ):
+                raise ValueError("MEMORY_PROJECT_CHANGED")
+            pending = maintenance and maintenance.current()
             if pending and pending["state"] not in TERMINAL:
                 raise ValueError("MAINTENANCE_BUSY_OR_UNCONFIRMED")
-            return operation(Jobs(verifier.state_dir, create=False))
+            return operation(Jobs(state, create=False))
 
+    jobs = Jobs(state, read_only=True)
     if args.operation in ("projects", "bind", "unbind"):
-        return _memory_project(args, verifier, change)
+        return _memory_project(args, jobs, actor, change)
 
-    jobs = Jobs(verifier.state_dir, read_only=True)
-    access = memory.Scope.terminal(jobs, verifier.subject, args.repository)
+    access = memory.Scope.terminal(jobs, actor, args.repository)
     if args.operation == "read":
         options = {key: getattr(args, key) for key in ("query", "depth", "max_tokens", "expand")
                    if getattr(args, key) is not None}
@@ -456,10 +458,16 @@ def project_memory(args, verifier, maintenance):
     return change(lambda jobs: memory.record(jobs, access, entry, surface="cli"))
 
 
+def instance_owner(root):
+    from .workos_auth import load_config
+
+    return load_config(root / "oauth.json", root / "state")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--local-only", action="store_true", help="Read native service status without the runtime")
+    parser.add_argument("--local-only", action="store_true", help="Use host-side status or local project memory")
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("status")
     commands.add_parser("tunnels")
@@ -567,9 +575,24 @@ def main():
             if not (result["browser_revoked"] and result["jobs_observed"] and (not stopping or result["service"])):
                 parser.exit(1, "LOCAL_WITHDRAWAL_UNCONFIRMED: inspect native status and private Job evidence.\n")
             return
+        if action == "memory":
+            try:
+                if args.local_only:
+                    from .memory_local import run_local
+                    result = run_local(root, args, project_memory)
+                else:
+                    owner = instance_owner(root)
+                    result = project_memory(args, owner.subject, owner.state_dir, maintenance)
+            except ValueError as exc:
+                code = str(exc)
+                if not (code.isupper() and len(code) <= 80 and code.replace("_", "").isalnum()):
+                    code = "INVALID_MEMORY_REQUEST"
+                parser.exit(2, code + "\n")
+            print(json.dumps(result, ensure_ascii=True))
+            return
         if args.local_only:
             if action != "status":
-                parser.error("--local-only is only for status")
+                parser.error("--local-only requires status or memory")
             print(json.dumps(local_status(root, maintenance)))
             return
         if action == "update-status":
@@ -617,9 +640,7 @@ def main():
             print(json.dumps(result, ensure_ascii=True))
             return
 
-        from .workos_auth import load_config
-
-        verifier = load_config(root / "oauth.json", root / "state")
+        verifier = instance_owner(root)
         if action == "status":
             result = status(root, verifier, maintenance)
         elif action == "control-tunnel":
@@ -683,14 +704,6 @@ def main():
                                             tui_after=args.after)
             except DispatchSlotBusy:
                 result = {"state": "BUSY", "id": request_id(key)}
-        elif action == "memory":
-            try:
-                result = project_memory(args, verifier, maintenance)
-            except ValueError as exc:
-                code = str(exc)
-                if not (code.isupper() and len(code) <= 80 and code.replace("_", "").isalnum()):
-                    code = "INVALID_MEMORY_REQUEST"
-                parser.exit(2, code + "\n")
         elif action in ("qa-record", "qa-recent", "qa-helper"):
             from . import android_sessions
             if "PROJECT_OS_JOB_EVIDENCE" in os.environ:

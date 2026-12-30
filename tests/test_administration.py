@@ -2444,6 +2444,21 @@ class ContextualBridgeMenu(unittest.TestCase):
                 else:
                     self.assertEqual(ui.shown, [])
 
+    def test_drive_and_resend_use_verified_clients_without_setting_up_bridge(self):
+        for name, module in (("Google Drive", "drive_setup"), ("Resend", "resend")):
+            admin, _ = self.admin(["back"])
+            with (tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)),
+                  patch.object(admin, "python", return_value=None),
+                  patch.object(setup, "reviewed_local_admin", return_value="a" * 40),
+                  patch.object(setup, "probe", return_value=(0, '{"configured":false}')) as probe):
+                admin.root = Path(folder)
+                admin.api_provider(name)
+                self.assertEqual(probe.call_args.args[0][-2:], ["project_os_bridge." + module, "status"])
+                instance = Path(folder) / ".project-os-bridge"
+                self.assertFalse(instance.exists())
+                instance.mkdir()
+                self.assertIsNone(setup.local_client(admin.root, module))
+
     def test_drive_disconnect_tui_reports_native_confirmation_only_after_success(self):
         admin, ui = self.admin(["disconnect", "disconnect", "disconnect", "disconnect", "back"])
         ui.command_result = ui.show
@@ -2602,6 +2617,150 @@ class ContextualBridgeMenu(unittest.TestCase):
         prepare.assert_called_once()
 
 
+class OpenCodex(unittest.TestCase):
+    def setUp(self):
+        self.ui = Mock()
+        self.admin = tui.Administration(selector, setup, ui=self.ui)
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(Path, "home", return_value=self.home))
+        self.admin.project_candidates = Mock(return_value=({}, False))
+        self.adapter = (self.admin.root / "adapters/terminal-agent.md").read_text()
+        self.revision = self.enterContext(patch.object(self.admin.local, "managed_revision", return_value="a" * 40))
+        self.document = self.enterContext(patch.object(self.admin.local, "git_document", return_value=self.adapter))
+        self.enterContext(patch.object(tui.shutil, "which", return_value="/bin/codex"))
+        self.launch = self.enterContext(patch.object(setup, "execute", return_value=0))
+
+    def test_codex_resolves_the_user_launcher_before_the_windows_admin_entry(self):
+        user_bin = self.home / ".local/bin"
+        admin_bin = self.home / "sbin"
+        for directory in (user_bin, admin_bin):
+            directory.mkdir(parents=True)
+            (directory / "luchtar").touch(mode=0o700)
+        self.ui.menu.return_value = "start"
+        sessions = {name: str(self.home / name) for name in
+                    ("CODEX_HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME")}
+        manager = [f"{key}={value}" for key, value in sessions.items()] + [f"PATH={admin_bin}:{user_bin}"]
+        with patch.dict(os.environ):
+            setup.use_service_environment(run=lambda _: (0, json.dumps({"type": "as", "data": manager})))
+            setup.activate_native_paths(self.admin.root)
+            self.admin.open_codex()
+            launched = self.launch.call_args.kwargs["env"]
+            self.assertEqual(launched["PATH"], os.environ["PATH"])
+            self.assertEqual({name: launched.get(name) for name in sessions}, sessions)
+        path = launched["PATH"].split(os.pathsep)
+        self.assertLess(path.index(str(user_bin)), path.index(str(admin_bin)))
+        self.assertEqual(path.count(str(user_bin)), 1)
+
+    def test_interactive_network_preserves_delegated_profile_and_menu_focus(self):
+        self.ui.menu.side_effect = ["codex", "start", "exit"]
+        profile = self.home / "codex" / "config.toml"
+        profile.parent.mkdir()
+        delegated = (b'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n'
+                     b'[sandbox_workspace_write]\nnetwork_access = false\n')
+        profile.write_bytes(delegated)
+        gcloud = self.home / ".config/gcloud"
+        gcloud.mkdir(mode=0o700, parents=True)
+        env = {"CODEX_HOME": str(profile.parent), "LUCHTAR_CONSOLE": "1", "OPENAI_API_KEY": "ignored"}
+        with patch.dict(os.environ, env), \
+                patch.object(setup, "use_service_environment"), patch.object(setup, "activate_native_paths"), \
+                patch.object(setup, "prepare_codex") as prepare:
+            self.assertEqual(self.admin.run(), 0)
+        prepare.assert_not_called()
+        self.launch.assert_called_once()
+        args, kwargs = self.launch.call_args
+        self.assertEqual(args, (["codex", "--sandbox", "workspace-write", "--ask-for-approval", "on-request",
+                                 "-c", 'approvals_reviewer="user"',
+                                 "-c", "sandbox_workspace_write.network_access=true",
+                                 "-c", "developer_instructions=" + json.dumps(self.adapter, ensure_ascii=False),
+                                 "-c", "sandbox_workspace_write.writable_roots=" + json.dumps([str(gcloud)])],))
+        self.document.assert_called_once_with(self.admin.root, "a" * 40, "adapters/terminal-agent.md", isolated=True)
+        self.assertFalse((self.home / "MiProyecto" / "AGENTS.md").exists())
+        self.assertEqual(kwargs["env"]["CODEX_HOME"], str(profile.parent))
+        self.assertEqual(profile.read_bytes(), delegated)
+        self.assertEqual(kwargs["cwd"], self.home / "MiProyecto")
+        self.assertTrue(kwargs["cwd"].is_dir())
+        self.assertNotIn("OPENAI_API_KEY", kwargs["env"])
+        self.assertNotIn("LUCHTAR_CONSOLE", kwargs["env"])
+        self.assertEqual(self.ui.menu.call_args.kwargs["focus"], "codex")
+
+    def test_interactive_roots_are_limited_to_private_provider_directories(self):
+        config = self.home / ".config"
+        names = ("gcloud", "netlify", "sentry", "configstore")
+        for name in (*names, "gh", "project-os"):
+            (config / name).mkdir(parents=True, mode=0o700)
+        for name in ("firebase-tools.json", "update-notifier-other.json"):
+            (config / "configstore" / name).touch(mode=0o600)
+        self.ui.menu.return_value = "start"
+        with patch.dict(os.environ, XDG_CONFIG_HOME=str(config), SENTRY_CONFIG_DIR=""):
+            self.admin.open_codex()
+            command = self.launch.call_args.args[0]
+            roots, = [arg.partition("=")[2] for arg in command if arg.startswith("sandbox_workspace_write.writable_roots=")]
+            self.assertCountEqual(json.loads(roots), [str(config / name) for name in names])
+            self.assertIn("workspace-write", command)
+            self.assertIn("on-request", command)
+            self.assertIn("Firebase", str(self.ui.menu.call_args.kwargs["descriptions"]))
+            (config / "configstore" / "unrelated.json").touch(mode=0o600)
+            (config / "sentry").chmod(0o777)
+            (config / "netlify").rmdir()
+            (config / "netlify").symlink_to(config / "gh")
+            (config / "gcloud" / ".git").mkdir()
+            self.admin.open_codex()
+            self.assertFalse(any("writable_roots" in arg for arg in self.launch.call_args.args[0]))
+
+    def test_no_provider_roots_for_missing_clients_or_redirected_configuration(self):
+        config = self.home / ".config"
+        for name in ("sentry", "netlify", "configstore"):
+            (config / name).mkdir(parents=True, mode=0o700)
+        (config / "configstore/firebase-tools.json").touch(mode=0o600)
+        with patch.object(setup.shutil, "which", return_value=None):
+            self.assertFalse(setup.codex_provider_roots())
+        with patch.dict(os.environ, XDG_CONFIG_HOME=str(self.home / "alternative")):
+            self.assertFalse(setup.codex_provider_roots())
+        self.assertFalse((self.home / "alternative").exists())
+
+    def test_unverified_or_empty_adapter_never_starts_a_bare_session(self):
+        self.ui.menu.return_value = "start"
+        self.revision.return_value = None
+        self.admin.open_codex()
+        self.document.assert_not_called()
+        self.revision.return_value = "b" * 40
+        self.document.return_value = " "
+        self.admin.open_codex()
+        self.launch.assert_not_called()
+        self.assertIn("Terminal Agent", self.ui.show.call_args.args[1][0])
+
+    def test_selected_folder_is_the_working_directory_even_with_spaces(self):
+        folder = self.home / "un proyecto"
+        folder.mkdir()
+        self.admin.project_candidates.return_value = ({"org/app": str(folder)}, False)
+        self.ui.menu.side_effect = ["org/app", "manual"]
+        self.ui.entry.return_value = str(folder)
+        for _ in range(2):
+            self.admin.open_codex()
+            self.assertEqual(self.launch.call_args.kwargs["cwd"], folder)
+        self.assertEqual(self.launch.call_count, 2)
+
+    def test_cancel_missing_or_reserved_folder_never_launches(self):
+        self.ui.menu.side_effect = [None, "back", "manual", "manual", "manual"]
+        self.ui.entry.side_effect = ["", str(self.home / "missing"), str(self.admin.root)]
+        for _ in range(5):
+            self.admin.open_codex()
+        self.launch.assert_not_called()
+        self.assertEqual(self.ui.show.call_count, 2)
+
+    def test_install_declined_and_cli_error(self):
+        self.ui.menu.return_value = "start"
+        with patch.object(tui.shutil, "which", return_value=None), \
+                patch.object(setup, "prepare_native_tool", return_value=False) as install:
+            self.admin.open_codex()
+        install.assert_called_once()
+        self.launch.assert_not_called()
+        self.launch.return_value = 1
+        self.admin.open_codex()
+        self.launch.assert_called_once()
+        self.assertIn("Verificar", self.ui.show.call_args.args[1][0])
+
+
 class VisualPresentation(unittest.TestCase):
     def test_main_menu_uses_observed_status_descriptions_and_preserves_focus(self):
         ui = Mock()
@@ -2619,7 +2778,7 @@ class VisualPresentation(unittest.TestCase):
         first, second = ui.menu.call_args_list
         self.assertEqual(first.args[0], "Menú principal")
         self.assertEqual([key for key, _ in first.args[1]],
-                         ["projects", "integrations", "diagnostics", "jobs", "qa", "update", "exit"])
+                         ["codex", "projects", "integrations", "diagnostics", "jobs", "qa", "update", "exit"])
         self.assertTrue(all(" — " in label for _, label in first.args[1]))
         self.assertEqual(dict(first.args[1])["projects"], "Proyectos — Gestionar la memoria de los agentes")
         self.assertEqual(first.kwargs["descriptions"], [
@@ -2667,8 +2826,9 @@ class ProjectDiscoveryMenu(unittest.TestCase):
         self.ui = Mock()
         self.admin = tui.Administration(selector, setup, ui=self.ui)
         self.admin.query = Mock(return_value={"projects": []})
-        self.admin.python = Mock(return_value="runtime")
-        self.command = self.enterContext(patch.object(setup, "bridge_action", return_value=0))
+        self.admin.memory_command = Mock(return_value=["memory"])
+        self.command = self.admin.memory_command
+        self.enterContext(patch.object(setup, "execute", return_value=0))
         self.store = self.admin.projects_path()
 
     def test_projects_list_memory_directly_and_never_auto_enroll(self):
@@ -2688,6 +2848,14 @@ class ProjectDiscoveryMenu(unittest.TestCase):
         self.assertEqual(dict(self.ui.menu.call_args_list[3].args[1]),
                          {"bind": "Reactivar memoria", "edit": "Editar repositorios y reactivar", "back": "Volver"})
 
+    def test_local_memory_has_no_browser_reference_or_connection_step(self):
+        self.admin.query.return_value = {"local": True, "projects": [
+            {"project": "Store", "revision": 1, "active": True, "repositories": ["org/app"]}]}
+        self.ui.menu.side_effect = [0, "back", "back"]
+        self.admin.projects()
+        self.assertEqual(list(dict(self.ui.menu.call_args_list[1].args[1])), ["edit", "unbind", "back"])
+        self.command.assert_not_called()
+
     def test_reference_and_deactivation_use_the_revision_seen_by_the_operator(self):
         self.admin.query.return_value = {"projects": [{"project": "Store", "revision": 7, "active": True,
                                                        "repositories": ["team/web"]}]}
@@ -2695,7 +2863,7 @@ class ProjectDiscoveryMenu(unittest.TestCase):
             self.ui.menu.side_effect = [0, action, "back"]
             self.admin.projects()
             self.command.assert_called_once_with(
-                "runtime", self.admin.instance, "memory", action, "--expect-revision", "7", "--", "Store")
+                action, "--expect-revision", "7", "--", "Store", expected_local=False)
             self.command.reset_mock()
         del self.admin.query.return_value["projects"][0]["revision"]
         self.admin.projects()
@@ -2711,9 +2879,9 @@ class ProjectDiscoveryMenu(unittest.TestCase):
         self.ui.menu.side_effect = ["new", ("manual", ["team/web"]), ("save", ["team/web", "team/api"]), "back"]
         self.admin.projects()
         self.command.assert_called_once_with(
-            "runtime", self.admin.instance, "memory", "bind", "--expect-revision", "0",
+            "bind", "--expect-revision", "0",
             "--expect-origin", "team/web", "--expect-origin", "team/api",
-            "--", "Store", str(web), str(backend))
+            "--", "Store", str(web), str(backend), expected_local=False)
         before, after = self.ui.menu.call_args_list[1:3]
         self.assertEqual(list(dict(before.args[1])), ["team/web", "manual", "save", "back"])
         self.assertEqual(before.kwargs["selected"], [])
@@ -2740,16 +2908,16 @@ class ProjectDiscoveryMenu(unittest.TestCase):
         self.assertIn("Sin ruta local", dict(picker.args[1])["test/api"])
         self.ui.show.assert_called_once()
         self.command.assert_called_once_with(
-            "runtime", self.admin.instance, "memory", "bind", "--expect-revision", "3",
+            "bind", "--expect-revision", "3",
             "--expect-origin", "test/web", "--expect-origin", "test/api",
-            "--", "Store", str(web), str(api))
+            "--", "Store", str(web), str(api), expected_local=False)
         self.command.reset_mock()
         self.ui.menu.side_effect = [0, "edit", ("save", ["test/web"]), "back"]
         self.admin.projects()
         self.command.assert_called_once_with(
-            "runtime", self.admin.instance, "memory", "bind", "--expect-revision", "3",
+            "bind", "--expect-revision", "3",
             "--expect-origin", "test/web",
-            "--", "Store", str(web))
+            "--", "Store", str(web), expected_local=False)
 
     def test_replace_inactive_members_without_first_restoring_the_old_access(self):
         new = git_repo(self.home, "new")
@@ -2758,9 +2926,9 @@ class ProjectDiscoveryMenu(unittest.TestCase):
         self.ui.menu.side_effect = [0, "edit", ("save", ["test/new"]), "back"]
         self.admin.projects()
         self.command.assert_called_once_with(
-            "runtime", self.admin.instance, "memory", "bind", "--expect-revision", "4",
+            "bind", "--expect-revision", "4",
             "--expect-origin", "test/new",
-            "--", "Store", str(new))
+            "--", "Store", str(new), expected_local=False)
         self.ui.entry.assert_not_called()
 
     def test_cancellation_or_empty_selection_never_binds_or_starts_a_tunnel(self):
@@ -3021,6 +3189,8 @@ class IntegrationDiscovery(unittest.TestCase):
         self.assertEqual(set(empty["toolchains"]), set(setup.build_toolchains().TOOLS))
         self.assertEqual(empty["integrations"]["Git y GitHub"]["tools"], {"git": True, "gh": False})
         self.assertFalse(empty["integrations"]["ADB"]["tools"]["adb"])
+        for name, command in (("Google Drive", "drive"), ("Resend", "resend")):
+            self.assertEqual(empty["integrations"][name]["authentication"][0]["route"], "luchtar " + command)
         aws = empty["integrations"]["AWS CLI v2"]["authentication"][0]
         self.assertEqual(aws["verify_profile"], "luchtar aws --profile NOMBRE --verify")
         gcloud = empty["integrations"]["Google Cloud CLI"]["authentication"][0]

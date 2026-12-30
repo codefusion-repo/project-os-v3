@@ -3344,8 +3344,9 @@ def activate_native_paths(kit=None):
     paths = ([str(path) for path in managed if owned_directory(path)]
              if owned_directory(root, private=True) else [])
     native = [entry for entry in os.get_exec_path() if os.path.isabs(entry)]
-    fallback = (str(Path.home() / ".local/bin"), "/usr/local/bin", "/usr/bin", "/bin")
-    entries = [*paths, *native, *fallback]
+    # The same name in /usr/local/sbin opens the Windows console and rejects CLI requests.
+    launcher = str(Path.home() / ".local/bin")
+    entries = [*paths, launcher, *native, "/usr/local/bin", "/usr/bin", "/bin"]
     if kit is not None:
         client_bin = str(kit / "local-bridge/.venv/bin")
         entries = [entry for entry in entries if entry != client_bin] + [client_bin]
@@ -3455,12 +3456,13 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
             check = "--accounts" if len(accounts) > 1 else "--verify"
             methods = [method("api_token", f"{launcher} cloudflare {check}", state, route=f"{launcher} cloudflare")]
         elif name == "Resend":
-            tools = ("project-os-resend",)
-            methods = [method("api_key", "project-os-resend verify", configured(config / "resend/session.json"))]
+            tools = (launcher,)
+            methods = [method("api_key", f"{launcher} resend verify", configured(config / "resend/session.json"),
+                              route=f"{launcher} resend")]
         elif name == "Google Drive":
-            tools = ("project-os-drive",)
+            tools = (launcher,)
             methods = [method("desktop_oauth", f"{launcher} integrations --verify 'Google Drive'",
-                              configured(config / "drive/session.json"), route="project-os-drive")]
+                              configured(config / "drive/session.json"), route=f"{launcher} drive")]
         elif name == "ADB":
             methods = [method("device_transport", "adb devices (may start ADB)")]
         elif name == "AWS CLI v2":
@@ -3503,6 +3505,15 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
                 for name, (_, executables, _) in toolchains.TOOLS.items()}}
 
 
+def local_client(root, module):
+    """Load the same reviewed clients without needing a Bridge installation."""
+    if os.path.lexists(Path.home() / ".project-os-bridge") or os.path.lexists(root / "local-bridge/.venv"):
+        return None
+    revision = reviewed_local_admin(root)
+    if revision:
+        return local_source_command(root, revision, "project_os_bridge." + module, sys.executable)
+
+
 def integration_verify(root, name):
     """Explicit noninteractive verification using the same native checks as TUI."""
     allowed = set(NATIVE) - {"Infisical", "Cloudflare", "ADB"}
@@ -3526,9 +3537,10 @@ def integration_verify(root, name):
                 state = "observed" if any(usable for _, usable in accounts.values()) else "unconfirmed"
         elif name == "Google Drive":
             python = bridge_runtime(root)
-            if python:
-                code, _ = probe([str(python), "-I", "-B", "-m",
-                                 "project_os_bridge.drive_setup", "verify"], cwd="/", timeout=60)
+            command = ([str(python), "-I", "-B", "-m", "project_os_bridge.drive_setup"]
+                       if python else local_client(root, "drive_setup"))
+            if command:
+                code, _ = probe([*command, "verify"], cwd="/", timeout=60)
                 state = "verified" if code == 0 else "unconfirmed"
         elif name == "Local Bridge":
             scope = "local_status_only"
@@ -5805,6 +5817,38 @@ def prepare_native_tool(name, provider, ui, *, run, launch, which, status=None):
     return True
 
 
+def firebase_only(directory):
+    # Firebase replaces its JSON atomically. Its parent can also contain other clients' sessions.
+    try:
+        return (private_provider_file(directory / "firebase-tools.json")
+                and all(path.name == "firebase-tools.json" or
+                        (path.match("update-notifier-*.json") and private_provider_file(path))
+                        for path in directory.iterdir()))
+    except OSError:
+        return False
+
+
+def codex_provider_roots():
+    """Limit interactive writes to existing, protected native client directories."""
+    config = Path.home() / ".config"
+    clients = {"gcloud": "gcloud"}
+    if Path(os.environ.get("XDG_CONFIG_HOME") or config) == config:
+        clients.update(netlify="netlify", configstore="firebase")
+        if not os.environ.get("SENTRY_CONFIG_DIR"):
+            clients["sentry"] = "sentry"
+    roots = []
+    for name, tool in clients.items():
+        directory = config / name
+        if not shutil.which(tool) or not owned_directory(directory, private=True):
+            continue
+        if any(os.path.lexists(parent / ".git") for parent in (directory, *directory.parents)):
+            continue
+        if tool == "firebase" and not firebase_only(directory):
+            continue
+        roots.append(str(directory))
+    return roots
+
+
 def prepare_codex(ui, run):
     import tomllib
 
@@ -6080,8 +6124,12 @@ def bridge_runtime(root, *, run=probe):
 
 
 def bridge_query(python, instance, *args, run=probe):
-    rc, output = run([str(python), "-I", "-B", "-m", "project_os_bridge.admin",
-                      "--root", str(instance), *args], timeout=5 if "--snapshot" in args else 60)
+    command = [str(python), "-I", "-B", "-m", "project_os_bridge.admin", "--root", str(instance), *args]
+    return query_json(command, run=run, timeout=5 if "--snapshot" in args else 60)
+
+
+def query_json(command, *, run=probe, timeout=60):
+    rc, output = run(command, timeout=timeout)
     if rc:
         return None
     try:

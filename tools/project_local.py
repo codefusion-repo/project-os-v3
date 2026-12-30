@@ -32,7 +32,7 @@ def within(location, root):
 def installation_resource(location, root):
     home = Path.home()
     return any(within(location, directory) for directory in
-               (root, home / '.project-os-bridge', home / '.local/share/project-os-v3'))
+               (root, home / '.project-os-bridge', home / '.luchtar-memory', home / '.local/share/project-os-v3'))
 
 
 def distribution_path(root):

@@ -19,7 +19,7 @@ import httpx
 
 from .drive_delivery import SCOPE, TOKEN, DrivePublisher, DriveDeliveryError
 from .maintenance import private_bytes, save, sync_dir, unique
-from .workos_auth import private_directory, private_file
+from .private_paths import private_directory, private_file
 
 AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
 

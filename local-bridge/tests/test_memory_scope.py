@@ -72,13 +72,12 @@ class MemoryScopeTests(unittest.TestCase):
             seen, = memory_scope.project_list(conn, "alice")
         self.register(None)
         before = self.jobs.db.read_bytes()
-        verifier = SimpleNamespace(subject="alice", state_dir=self.root)
         change = Mock()
         with patch("sys.stdin") as terminal, patch("sys.stderr"):
             for operation, revision in (("bind", seen["revision"]), ("unbind", seen["revision"]), ("bind", 0)):
                 args = SimpleNamespace(operation=operation, name="Store", paths=[], expect_revision=revision)
                 with self.assertRaisesRegex(ValueError, "MEMORY_PROJECT_CHANGED"):
-                    admin._memory_project(args, verifier, change)
+                    admin._memory_project(args, self.jobs, "alice", change)
             terminal.readline.assert_not_called()
         change.assert_not_called()
         self.assertEqual(before, self.jobs.db.read_bytes())
@@ -89,10 +88,9 @@ class MemoryScopeTests(unittest.TestCase):
         subprocess.run(["git", "remote", "set-url", "origin", "https://github.com/" + OTHER], cwd=web, check=True)
         args = SimpleNamespace(operation="bind", name="New", paths=[web], expect_revision=0, expect_origin=[seen])
         before = self.jobs.db.read_bytes()
-        verifier = SimpleNamespace(subject="alice", state_dir=self.root)
         change = Mock()
         with patch("sys.stdin"), patch("sys.stderr"), self.assertRaisesRegex(ValueError, "MEMORY_CHECKOUT_CHANGED"):
-            admin._memory_project(args, verifier, change)
+            admin._memory_project(args, self.jobs, "alice", change)
         change.assert_not_called()
         self.assertEqual(before, self.jobs.db.read_bytes())
 

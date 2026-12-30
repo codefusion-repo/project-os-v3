@@ -236,6 +236,10 @@ def canonical_json(endpoint):
         log = self.git(self.kit, "reflog", "--format=%gs", "refs/project-os/installed-v1")
         self.assertEqual(log, "CI 42")
         self.assertFalse((self.home / ".project-os-bridge").exists())
+        projects = subprocess.run([self.launcher, "memory", "projects"], cwd=self.cwd, env=self.env,
+                                  text=True, capture_output=True, check=True)
+        self.assertEqual(json.loads(projects.stdout), {"projects": [], "local": True})
+        self.assertFalse((self.home / ".luchtar-memory").exists())
         copies = [self.home / name for name in ("clone-a", "clone-b")]
         for clone in copies:
             subprocess.run(["/usr/bin/git", "clone", "-q", self.remote, clone], check=True)
