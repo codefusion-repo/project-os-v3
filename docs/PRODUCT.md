@@ -2,17 +2,11 @@
 
 [Guía de uso](../README.md) · [Seguridad](../local-bridge/SECURITY.md) · [Aceptación](../local-bridge/WSL-VALIDATION.md)
 
-Referencia para mantener el producto y verificar sus interfaces.
-
 [Distribución](#superficies-y-estado) · [Proveedores](#descubrimiento-de-integraciones) · [Memoria](#memoria-compartida) · [Selector](#selector-opcional-de-project-os) · [Despliegue web](#despliegue-web) · [Expo](#expo-y-react-native) · [Flutter](#flutter-y-flame) · [Unity](#unity-6)
 
 ## Superficies y estado
 
-| Superficie | Responsabilidad |
-|---|---|
-| Windows | `luchtar` selecciona una Ubuntu dedicada, coordina la preparación y abre la TUI. Solo la autoridad Windows puede confirmar las propuestas administrativas. |
-| Ubuntu | El usuario operativo conserva herramientas, sesiones y proyectos en Linux. La TUI administra una distribución por ruta gestionada. **Proyectos** gestiona la memoria privada del operador. Las cuentas de proveedores se administran en **Integraciones**. |
-| ChatGPT | GitHub Connector opera sobre GitHub con permisos propios. [Local Bridge](../local-bridge/README.md) ejecuta Jobs en Ubuntu. Codex es una CLI opcional que comparte el mismo terminal y usuario. |
+Solo Windows confirma las operaciones administrativas. En Ubuntu, la consola gestiona una distribución por ruta. [Local Bridge](../local-bridge/README.md) y Codex ejecutan tareas con el usuario operativo de Linux. El conector de GitHub tiene permisos propios.
 
 En el WSL dedicado selecciona el destino por su identificador nativo. AWS admite varios perfiles de IAM Identity Center, OCI varios perfiles de firma API y Google Cloud y Firebase varias cuentas nativas con selección de proyecto por operación. Supabase, Vercel y Netlify admiten sesiones de CLI aisladas por cuenta. Cloudflare separa los API tokens de Workers por ID de cuenta. Las credenciales de servicio permanecen separadas de las sesiones del operador.
 
@@ -257,13 +251,7 @@ Para retirar la confianza, termina las operaciones propias y ejecuta `luchtar -A
 
 ### Google Play
 
-En **Integraciones → Google Cloud CLI** conecta la cuenta de origen. Google Play reutiliza esa sesión nativa de gcloud.
-
-Al agregar una cuenta, la pantalla de éxito ofrece un mensaje opcional para pedir ayuda al agente conectado a Luchtar. Si usas varias cuentas, indica cuál corresponde al proyecto. El mensaje no se envía automáticamente.
-
-El agente puede ayudarte a preparar el acceso sin claves permanentes. Reutiliza la cuenta de publicación autorizada o solicita permiso para crearla si hace falta. Un administrador concede acceso en Play Console. Para comprobarlo, pide al agente que consulte el paquete y el canal de una aplicación existente sin publicar nada.
-
-Antes del primer Job, en **Google Cloud → APIs y servicios → Biblioteca**, selecciona el proyecto de Google Cloud que usará la integración. Comprueba estas dos APIs y solicita su habilitación al administrador si falta alguna.
+Para [distribuir pruebas internas](../README.md#pruebas-internas-en-google-play), reutiliza la sesión de gcloud y la cuenta de publicación autorizada. Pide permiso antes de crear otra. El mensaje de ayuda al conectar la cuenta es opcional y no se envía automáticamente. Antes del primer Job, comprueba estas API en el proyecto de Google Cloud y pide al administrador que habilite las que falten.
 
 - [IAM Service Account Credentials API](https://console.cloud.google.com/apis/library/iamcredentials.googleapis.com) (`iamcredentials.googleapis.com`) permite solicitar un token temporal para la cuenta de servicio.
 - [Google Play Android Developer API](https://console.cloud.google.com/apis/library/androidpublisher.googleapis.com) (`androidpublisher.googleapis.com`, Android Publisher) permite consultar lanzamientos y operar sobre las apps autorizadas.
@@ -313,11 +301,9 @@ Solo la relectura de la versión como `PUBLISHED` devuelve 0. Otro estado observ
 
 ## Memoria compartida
 
-Cada operador tiene un historial por proyecto. Frontend, backend y otros repositorios del mismo proyecto comparten decisiones, versiones, sugerencias y búsquedas. Los reportes de ejecución quedan en GitHub. Un solo Bridge, túnel y complemento sirven para todos los proyectos.
-
 ### Vinculación y CLI
 
-El [alta del proyecto](../README.md#proyectos-y-memoria) asocia el conjunto de repositorios con una referencia privada.
+El [alta del proyecto](../README.md#proyectos-y-memoria) asocia los repositorios con una referencia privada y un historial por operador. Los informes de ejecución quedan en GitHub.
 
 La búsqueda local es acotada. Excluye la instalación central y admite el checkout de desarrollo de Luchtar. Las rutas privadas de la lista anterior sirven para localizar repositorios, incluso si quedaron fuera de la búsqueda. Luchtar conserva esa lista sin modificarla. Detectar un repositorio no activa la memoria ni concede acceso.
 
@@ -534,7 +520,7 @@ Consulta condiciones vigentes de [Vercel](https://vercel.com/docs/plans/hobby), 
 
 ## Expo y React Native
 
-Desde **Herramientas de compilación → Node.js → Verificar proyecto**, indica la app o la carpeta que contiene una sola app. El mismo diagnóstico se ejecuta desde la raíz de Luchtar.
+Desde **Integraciones → Herramientas de compilación → Node.js / npm / npx → Verificar proyecto**, indica la app o la carpeta que contiene una sola app. El mismo diagnóstico se ejecuta desde la raíz de Luchtar.
 
 ```sh
 python3 -IB tools/expo_qa.py check "$APP"
@@ -641,15 +627,13 @@ Referencias de Expo · [Variantes](https://docs.expo.dev/build-reference/variant
 
 ## Flutter y Flame
 
-Para una app Flutter o Flame **ya instalada en Android**, usa [QA externa de ventana](../local-bridge/README.md#probar-una-app-instalada-en-android). `tools/flutter_qa.py android` consulta la instalación por el canal privado del Job. Añade `--serve 180` para una sesión visual. Los APK de Play y los APK locales instalados se prueban sin modificar la app, resolver dependencias, añadir un SDK o habilitar el reloj de Flame.
-
-En Android la persona maneja la app. Usa `observe` para comparar la ventana antes y después de cada paso. La sesión no envía gestos ni modifica el reloj del juego.
+Para una [app Android instalada](../README.md#qa-android-asistido), usa `tools/flutter_qa.py android` en el canal privado del Job. Añade `--serve 180` para [observar la ventana](../local-bridge/README.md#probar-una-app-instalada-en-android) con `observe`. El usuario maneja la app sin instalar un SDK ni cambiar el reloj de Flame.
 
 El flujo siguiente prepara aplicaciones Web independientes de una revisión Git limpia. Se ha probado con Flutter 3.50.3, Dart 3.14.3, Flame 1.38.1 y 1.38.2 y Chromium 158 en Linux/WSL. Flutter aporta Dart. Flame se resuelve por proyecto y solo si figura como dependencia directa. Una aplicación normal conserva sus dependencias.
 
 ### Seleccionar la aplicación
 
-En **Herramientas de compilación → Flutter / Dart → Verificar proyecto**, elige la carpeta de la app. También se reconoce una única app en el nivel siguiente. En un monorepo con varias apps indica la raíz exacta. El diagnóstico lee las restricciones, las versiones resueltas y la entrada. No ejecuta la aplicación ni resuelve paquetes. Requiere el SDK con la configuración de paquetes de `flutter_tools`, un manifiesto y un archivo de bloqueo. El build confirma aparte que los paquetes están disponibles.
+En **Integraciones → Herramientas de compilación → Flutter / Dart → Verificar proyecto**, elige la carpeta de la app. También se reconoce una única app en el nivel siguiente. En un monorepo con varias apps indica la raíz exacta. El diagnóstico lee las restricciones, las versiones resueltas y la entrada. No ejecuta la aplicación ni resuelve paquetes. Requiere el SDK con la configuración de paquetes de `flutter_tools`, un manifiesto y un archivo de bloqueo. El build confirma aparte que los paquetes están disponibles.
 
 Desde la raíz del kit, en un Job autorizado, usa una carpeta privada nueva fuera del proyecto. Elige el archivo de `lib` con `--entry main_demo.dart` si hay varias entradas. En Web las variantes se distinguen por su entrada. Si el destino depende de un sabor nativo o de otros parámetros del proyecto, resuélvelos por su flujo propio antes de seguir.
 
@@ -733,7 +717,7 @@ Al finalizar, cierra solo el navegador y el servidor del Job. Retira sus salidas
 
 ### Preparación
 
-En **Herramientas de compilación → Unity CLI**, consulta la versión, verifica la CLI y usa **Verificar proyecto** con la raíz que contiene `Assets`, `Packages` y `ProjectSettings`. En un monorepo identifica una raíz explícita. El diagnóstico no abre escenas. Comprueba la licencia, la versión exacta de `ProjectVersion.txt`, la sesión y los módulos locales. La presencia del ejecutable no acredita un build.
+En **Integraciones → Herramientas de compilación → Unity CLI**, consulta la versión, verifica la CLI y usa **Verificar proyecto** con la raíz que contiene `Assets`, `Packages` y `ProjectSettings`. En un monorepo identifica una raíz explícita. El diagnóstico no abre escenas. Comprueba la licencia, la versión exacta de `ProjectVersion.txt`, la sesión y los módulos locales. La presencia del ejecutable no acredita un build.
 
 **Configurar** reutiliza la CLI externa. Para una instalación nueva revisa la versión, la URL del CDN de Unity, el SHA-256 y el prefijo privado antes de aceptar. La descarga es solo de la CLI de Linux. Sin la CLI, la licencia y los módulos quedan sin comprobar. El Editor, sus módulos y la activación corresponden al operador. No se activa interoperabilidad Windows. Si el Editor no funciona en WSL, usa un host Linux compatible o la ruta nativa de tu proyecto y vuelve a verificar allí. No abras el proyecto con otra versión para desbloquearlo.
 

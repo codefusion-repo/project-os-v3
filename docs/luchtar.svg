@@ -1,8 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="600" height="288" viewBox="0 0 600 288"
      role="img" aria-labelledby="title desc" font-family="Arial, sans-serif" text-anchor="middle">
   <title id="title">Luchtar by CodeFusion</title>
-  <desc id="desc">La consola administra las herramientas locales. Local Bridge conecta ChatGPT,
-    Job Monitor muestra el trabajo y Luchtar QA reúne vídeo y logs.</desc>
+  <desc id="desc">Project OS guía el trabajo de los agentes. La consola administra el entorno, Local Bridge conecta ChatGPT, Job Monitor muestra las tareas y Luchtar QA reúne vídeo y registros.</desc>
   <rect width="600" height="288" rx="14" fill="#0C0F14"/>
   <g transform="translate(116 10) scale(.44)" fill="none" stroke-width="11" stroke="white">
     <path d="M12 8V72L24 84H88"/>
@@ -19,17 +18,17 @@
     <rect x="306" y="205" width="278" height="67" rx="8"/>
   </g>
   <g font-weight="bold" font-size="21" fill="#F3F5F7">
-    <text x="137" y="96" fill="#C8F169" font-size="26">Consola</text>
+    <text x="137" y="96" fill="#C8F169" font-size="26">Project OS</text>
     <text x="155" y="154">Local Bridge</text>
     <text x="445" y="154">Job Monitor</text>
-    <text x="155" y="233">Herramientas nativas</text>
+    <text x="155" y="233">Consola de Luchtar</text>
     <text x="445" y="233">Luchtar QA</text>
   </g>
   <g font-size="21" fill="#D6E0EA">
-    <text x="393" y="95">Administra el entorno</text>
+    <text x="393" y="95">Metodología de ingeniería</text>
     <text x="155" y="180">Conecta ChatGPT</text>
     <text x="445" y="180">Muestra cada tarea</text>
-    <text x="155" y="259">Compilan y prueban</text>
-    <text x="445" y="259">Reúne vídeo y logs</text>
+    <text x="155" y="259">Administra el entorno</text>
+    <text x="445" y="259">Graba vídeo y registros</text>
   </g>
 </svg>
