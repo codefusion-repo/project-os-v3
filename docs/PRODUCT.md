@@ -26,6 +26,16 @@ En Ubuntu, `luchtar integrations` devuelve metadatos locales. Un receipt con cam
 
 `luchtar integrations --verify PROVEEDOR` ejecuta el verificador anunciado por el inventario. Puede consultar al proveedor. Para Local Bridge solo observa la unidad y el mantenimiento. Para Google Drive no realiza entregas. Verifica por separado el permiso del recurso.
 
+### Guías compartidas entre Browser Chat y Codex
+
+Los [adaptadores de Browser Chat](../adapters/browser-chat.md) y [terminal](../adapters/terminal-agent.md) indican al agente que consulte el catálogo al comenzar una tarea técnica. En ChatGPT actualiza la entrada privada una vez y conserva el bloque de memoria. **Abrir Codex** carga el adaptador instalado al abrir una sesión nueva. Los proyectos con una copia anterior en `AGENTS.md` conservan esa copia.
+
+Prueba con «Prepara un plan de despliegue en AWS sin modificar recursos». El agente puede encontrar `aws-deployment` y consultar su guía si está instalada. El catálogo ayuda a elegir. La autenticación y el permiso para desplegar se comprueban por separado.
+
+- `luchtar skills`, el campo `skills` de `luchtar integrations` y `data.skills` de `operational_diagnostics(section="integrations")` comparten el mismo inventario. Solo se devuelven nombres y estado. `partial` indica que se alcanzó el límite de 128 nombres o 512 entradas examinadas. `unavailable` indica que el directorio o las preferencias no se pudieron verificar.
+- `luchtar skills NOMBRE` devuelve el texto de una sola guía como JSON marcado con `untrusted_content`. En Browser Chat esa lectura requiere un Job del proyecto. Descubrir una guía nunca instala paquetes, activa hooks ni ejecuta su código.
+- Se examina únicamente `~/.agents/skills/NOMBRE/SKILL.md` en Ubuntu. Se admiten archivos regulares del usuario de hasta 128 KiB, sin enlaces ni escritura de terceros. La cabecera en los primeros 8 KiB debe declarar `name` igual al directorio (hasta 64 letras minúsculas ASCII, dígitos y guiones entre palabras) y `description`. El inventario respeta las exclusiones de usuario por nombre o ruta de Codex y omite las guías que requieren invocación explícita. Los complementos y las guías de cada repositorio conservan su mecanismo nativo.
+
 ### Infisical
 
 En **Integraciones → Infisical → Agregar cuenta** escribe un **nombre local** y elige cómo iniciar sesión. Usa hasta 64 letras o números ASCII, puntos, guiones o guiones bajos. Empieza con una letra o un número. Evita datos sensibles. `user` está reservado. Para la máquina original usa `default` en minúsculas.

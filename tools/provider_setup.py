@@ -3378,6 +3378,99 @@ def build_toolchains():
     return module
 
 
+MAX_SKILLS = 128
+MAX_SKILL_BYTES = 128 * 1024
+SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
+def skill_preferences():
+    """User-level Codex exclusions also apply when the reader is a Bridge Job."""
+    import tomllib
+
+    directory = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    raw = private_provider_bytes(directory / "config.toml")
+    if raw is None:
+        return []
+    settings = tomllib.loads(raw.decode("utf-8")).get("skills", {})
+    rules = settings.get("config", []) if isinstance(settings, dict) else None
+    if not isinstance(rules, list):
+        raise ValueError("Invalid skill preferences")
+    preferences = []
+    for rule in rules:
+        if not isinstance(rule, dict) or len(rule.keys() & {"name", "path"}) != 1:
+            raise ValueError("Invalid skill selector")
+        selector = rule.get("name", rule.get("path"))
+        if not isinstance(selector, str) or not isinstance(rule.get("enabled"), bool):
+            raise ValueError("Invalid skill preference")
+        preferences.append((selector, rule["enabled"]))
+    return preferences
+
+
+def skill_bytes(path, *, prefix=False):
+    if not owned_directory(path.parent):
+        raise ValueError("Unsafe skill directory")
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                or info.st_mode & 0o022 or not 0 < info.st_size <= MAX_SKILL_BYTES):
+            raise ValueError("Unsafe skill file")
+        data = stream.read(8192 if prefix else MAX_SKILL_BYTES + 1)
+    if not prefix and len(data) != info.st_size:
+        raise ValueError("Skill changed")
+    return data
+
+
+def skill_document(name, *, preferences=None, header_only=False):
+    """Accept an identifier, never a path. Only an explicit read returns the body."""
+    if len(name) > 64 or not SKILL_NAME.fullmatch(name):
+        raise ValueError("Invalid skill name")
+    path = Path.home() / ".agents/skills" / name / "SKILL.md"
+    if preferences is None:
+        preferences = skill_preferences()
+    # Codex applies the last matching user rule, whether by name or by path.
+    if not next((enabled for key, enabled in reversed(preferences) if key in (name, str(path))), True):
+        raise ValueError("Disabled skill")
+    data = skill_bytes(path, prefix=header_only)
+    header = re.match(rb"---\r?\n(.*?)\r?\n---(?:\r?\n|$)", data, re.S)
+    fields = header[1].decode("utf-8") if header else ""
+    if (not re.search(rf"""^name:[ \t]*(['"]?){name}\1[ \t]*\r?$""", fields, re.M)
+            or not re.search(r"^description:[ \t]*\S", fields, re.M)):
+        raise ValueError("Invalid skill metadata")
+    if not header_only:
+        return data.decode("utf-8")
+    policy = path.parent / "agents/openai.yaml"
+    if os.path.lexists(policy):
+        metadata = skill_bytes(policy)
+        if b"allow_implicit_invocation" in metadata and not re.search(
+                rb"(?m)^\s*allow_implicit_invocation:\s*true\s*$", metadata):
+            raise ValueError("Explicit invocation required")
+
+
+def skill_catalog():
+    """Only names cross the metadata boundary. A bad entry cannot hide its siblings."""
+    root = Path.home() / ".agents/skills"
+    names = []
+    try:
+        if not os.path.lexists(root):
+            return {"status": "available", "names": []}
+        if not owned_directory(root):
+            raise ValueError("Unsafe skill root")
+        preferences = skill_preferences()
+        with os.scandir(root) as entries:
+            for index, entry in enumerate(entries):
+                if index >= 512 or len(names) >= MAX_SKILLS:
+                    return {"status": "partial", "names": sorted(names)}
+                try:
+                    skill_document(entry.name, preferences=preferences, header_only=True)
+                except (OSError, ValueError):
+                    continue
+                names.append(entry.name)
+    except (OSError, ValueError, RecursionError):
+        return {"status": "unavailable", "names": []}
+    return {"status": "available", "names": sorted(names)}
+
+
 def integration_inventory(root, *, which=shutil.which, toolchains=None):
     """Metadata-only observation shared by the TUI, installed launcher and MCP."""
     launcher = LAUNCHER_NAME
@@ -3500,7 +3593,7 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
     rows["Local Bridge"]["local_status"] = local_status
     toolchains = build_toolchains() if toolchains is None else toolchains
     return {"observed_at": datetime.now(timezone.utc).isoformat(), "scope": "local_metadata",
-            "integrations": rows, "toolchains": {
+            "integrations": rows, "skills": skill_catalog(), "toolchains": {
                 name: {"tools": available(executables), "authentication": "not_applicable"}
                 for name, (_, executables, _) in toolchains.TOOLS.items()}}
 
