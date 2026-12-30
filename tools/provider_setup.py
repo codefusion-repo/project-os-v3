@@ -3430,7 +3430,7 @@ def validate_skill_header(name, data):
         raise ValueError("Invalid skill metadata")
 
 
-def skill_document(name, *, preferences=None, header_only=False):
+def skill_document(name, *, preferences=None, header_only=False, automatic=False):
     """Accept an identifier, never a path. Only an explicit read returns the body."""
     if len(name) > 64 or not SKILL_NAME.fullmatch(name):
         raise ValueError("Invalid skill name")
@@ -3442,14 +3442,18 @@ def skill_document(name, *, preferences=None, header_only=False):
         raise ValueError("Disabled skill")
     data = skill_bytes(path, prefix=header_only)
     validate_skill_header(name, data)
-    if not header_only:
-        return data.decode("utf-8")
     policy = path.parent / "agents/openai.yaml"
-    if os.path.lexists(policy):
+    if (header_only or automatic) and os.path.lexists(policy):
         metadata = skill_bytes(policy)
         if b"allow_implicit_invocation" in metadata and not re.search(
                 rb"(?m)^\s*allow_implicit_invocation:\s*true\s*$", metadata):
             raise ValueError("Explicit invocation required")
+    if not header_only:
+        return data.decode("utf-8")
+
+
+def skill_context(name, *, automatic=False):
+    return {"name": name, "untrusted_content": True, "content": skill_document(name, automatic=automatic)}
 
 
 def skill_catalog():

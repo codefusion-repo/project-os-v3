@@ -122,7 +122,7 @@ class Vercel(unittest.TestCase):
         self.link.write_text('{"orgId":"team_B","projectId":"prj_B"}')
         ui = self.menu("account:default", "verify", "back")
         self.assertEqual(set(dict(ui.menu.call_args_list[0].args[1])),
-                         {"account:default", "add", "versions", "back"})
+                         {"account:default", "add", "versions", "skills", "back"})
         self.assertIn("user123", str(ui.shown))
         self.assertEqual(self.run.call_count, 1)
         self.run.side_effect = [subprocess.CompletedProcess([], 1, "private", "private")]
@@ -181,7 +181,7 @@ class Vercel(unittest.TestCase):
             self.assertTrue((residue / "config.json").exists())
         ui = self.menu("account:personal", "verify", "back")
         self.assertEqual(list(dict(ui.menu.call_args_list[0].args[1])),
-                         ["account:default", "account:personal", "account:work", "add", "versions", "back"])
+                         ["account:default", "account:personal", "account:work", "add", "versions", "skills", "back"])
         self.assertIn("third", str(ui.shown))
 
     def test_ambiguous_or_untrusted_sibling_never_uses_default(self):

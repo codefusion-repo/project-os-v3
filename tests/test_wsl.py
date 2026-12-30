@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from test_administration import ROOT, load, setup, tui
+from test_select import selector
 
 wsl = load("wsl")
 SHA = "a" * 40
@@ -980,7 +981,7 @@ class Console(unittest.TestCase):
     def test_user_only_gh_keeps_existing_login_and_offers_system_binary(self):
         ui = Mock()
         ui.menu.return_value = "system-gh"
-        admin = tui.Administration(Mock(), setup, ui=ui)
+        admin = tui.Administration(selector, setup, ui=ui)
         with (patch.dict(os.environ, {"LUCHTAR_CONSOLE": "1"}),
               patch.object(tui.shutil, "which", side_effect=lambda tool, **kw: None if kw else "/home/user/bin/gh"),
               patch.object(setup, "native_detect", return_value="Instalado"),

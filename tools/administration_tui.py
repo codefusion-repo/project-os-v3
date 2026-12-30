@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
+from functools import cached_property
 import json
 import os
 import tempfile
@@ -452,7 +453,7 @@ def adb_menu(devices, usb, installed):
     options.append(("configure", "Conectar por TCP"))
     if installed == "Instalado":
         options.extend([("verify", "Verificar otro transporte"), ("disconnect", "Desconectar TCP")])
-    options.extend([("versions", "Consultar versiones — adb · Instalar o actualizar"), ("back", "Volver")])
+    options.append(("versions", "Consultar versiones — adb · Instalar o actualizar"))
     return info, options
 
 
@@ -650,6 +651,32 @@ class Administration:
             code = 1
         if code:
             self.ui.show("Abrir Codex", ["Codex terminó con un error. Revisa Integraciones → Codex → Verificar."])
+
+    @cached_property
+    def provider_skills(self):
+        try:
+            return self.load_tool("provider_skills")
+        except (OSError, ValueError):
+            return None
+
+    def provider_menu(self, name, options, info, *, refresh=None):
+        # Returning from a connection refreshes the offer without another login or a modal.
+        guides = self.provider_skills
+        while True:
+            label = guides.offer(name) if guides else "No disponibles · revisa la instalación"
+            tail = [("skills", "Guías oficiales — " + label), ("back", "Volver")]
+
+            async def live(focus):
+                details, rows = await refresh(focus)
+                return details, rows + tail
+
+            choice = self.ui.menu(name, options + tail, descriptions=info, live=live if refresh else None)
+            if choice != "skills":
+                return choice
+            if guides:
+                guides.manage(name, self.providers, self.ui)
+            else:
+                self.ui.show(name, ["No se pudo verificar el gestor de guías de Luchtar."])
 
     def integrations(self):
         details = {"Git y GitHub": "Identidad Git y sesión GitHub CLI",
@@ -1089,7 +1116,7 @@ class Administration:
             labels = {email: email if usable else email + " · requiere reconexión"
                       for email, (_, usable) in accounts.items()}
             options = self.account_options(labels, info, actions)
-            choice = self.ui.menu("Sentry", options + [("back", "Volver")], descriptions=info)
+            choice = self.provider_menu("Sentry", options, info)
             if choice in (None, "back"):
                 return
             account = None
@@ -1130,7 +1157,7 @@ class Administration:
                 return await asyncio.to_thread(adb_menu, devices, usb, installed)
 
             info, options = adb_menu(devices, usb, installed)
-            choice = self.ui.menu("ADB", options, descriptions=info, live=refresh)
+            choice = self.provider_menu("ADB", options, info, refresh=refresh)
             if choice in (None, "back"):
                 return
             try:
@@ -1382,7 +1409,7 @@ class Administration:
             if github:
                 options.append(("git-versions", "Consultar versiones — git · Instalar o actualizar"))
             info.extend(self.providers.PROVIDER_GUIDANCE[name])
-            choice = self.ui.menu(name, options + [("back", "Volver")], descriptions=info)
+            choice = self.provider_menu(name, options, info)
             if choice in (None, "back"):
                 return
             last_verification = None
@@ -1505,8 +1532,8 @@ class Administration:
                 descriptions.extend(["Avisos de Jobs: " + ("Activos" if notices.get("jobs") else "No activos"),
                                      "Avisos de mantenimiento: " + ("Activos" if notices.get("maintenance") else "No activos"),
                                      "Compartir descripción del Job: " + ("Sí" if notices.get("include_label") else "No")])
-            options.extend([("disconnect", "Desconectar — Retirar sesión local"), ("back", "Volver")])
-            choice = self.ui.menu(name, options, descriptions=descriptions)
+            options.append(("disconnect", "Desconectar — Retirar sesión local"))
+            choice = self.provider_menu(name, options, descriptions)
             if choice in (None, "back"):
                 return
             if choice == "disconnect" and not self.ui.confirm("Desconectar " + name, [
