@@ -46,23 +46,31 @@ def outputs(folder):
 
 
 class CommandLine(unittest.TestCase):
-    def test_memory_uses_verified_bridge_without_command_line_content(self):
-        args = ["memory", "write", "owner/repo"]
+    def test_memory_route_requires_the_reviewed_ui_and_preserves_existing_instances(self):
         with patch.object(selector.project_local, "managed_revision", return_value=None), \
                 patch.object(selector, "load_tool") as load:
-            self.assertEqual(selector.main(args), 2)
+            self.assertEqual(selector.main(["memory", "read"]), 2)
             load.assert_not_called()
-        with patch.object(selector.project_local, "managed_revision", return_value="a" * 40), \
+        with tempfile.TemporaryDirectory() as directory, patch.object(Path, "home", return_value=Path(directory)), \
+                patch.object(selector.project_local, "managed_revision", return_value="a" * 40), \
                 patch.object(selector, "load_tool") as load:
             provider = load.return_value
+            provider.local_source_command.return_value = ["reviewed"]
+            root = Path(directory) / ".project-os-bridge"
+            args = ["--root", str(root), "memory", "write", "owner/repo"]
+            self.assertEqual(selector.memory_command("write", "owner/repo"), ["reviewed", "--local-only", *args])
+            provider.local_source_command.assert_called_once_with(
+                ROOT, "a" * 40, "project_os_bridge.admin", sys.executable)
+            provider.bridge_runtime.assert_not_called()
+            root.mkdir()
+            with self.assertRaisesRegex(selector.InputError, "Cambió la memoria"):
+                selector.memory_command("bind", "Store", expected_local=True)
             provider.bridge_runtime.return_value = None
-            self.assertEqual(selector.main(args), 2)
-            provider.bridge_action.assert_not_called()
+            self.assertEqual(selector.main(["memory", "read"]), 2)
             provider.bridge_runtime.return_value = Path("/verified/python")
-            provider.bridge_action.return_value = 0
-            self.assertEqual(selector.main(args), 0)
-            provider.bridge_action.assert_called_once_with(
-                Path("/verified/python"), Path.home() / ".project-os-bridge", *args)
+            self.assertEqual(selector.memory_command("write", "owner/repo"),
+                             ["/verified/python", "-I", "-B", "-m", "project_os_bridge.admin", *args])
+            provider.local_source_command.assert_called_once()
 
     def test_netlify_explicit_entrypoint_requires_the_managed_launcher(self):
         with tempfile.TemporaryDirectory() as directory:

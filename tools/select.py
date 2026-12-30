@@ -929,6 +929,27 @@ def configure_project(project, config, args):
     print('Configuración local guardada en el proyecto; las instrucciones versionadas no se han modificado.')
 
 
+def memory_command(*args, expected_local=None):
+    revision = project_local.managed_revision(ROOT, clean=True)
+    if not revision:
+        raise InputError("La memoria requiere la instalación verificada de Luchtar.")
+    provider = load_tool("provider_setup")
+    instance = Path.home() / ".project-os-bridge"
+    local = not os.path.lexists(instance)
+    if expected_local is not None and local != expected_local:
+        raise InputError("Cambió la memoria disponible. Vuelve a abrir Proyectos.")
+    if not local:
+        # A damaged installation must never open an unrelated local history.
+        python = provider.bridge_runtime(ROOT)
+        if not python:
+            raise InputError("Revisa la instalación del Bridge antes de acceder a su memoria.")
+        command = [str(python), "-I", "-B", "-m", "project_os_bridge.admin"]
+    else:
+        command = provider.local_source_command(ROOT, revision, "project_os_bridge.admin", sys.executable)
+        command.append("--local-only")
+    return [*command, "--root", str(instance), "memory", *args]
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv in (["--adb-guard", "add"], ["--adb-guard", "remove"]):
@@ -941,15 +962,11 @@ def main(argv=None):
         except (OSError, ValueError, subprocess.SubprocessError):
             return 1
     if argv[:1] == ['memory']:
-        if not project_local.managed_revision(ROOT, clean=True):
-            print('La memoria requiere la instalación gestionada de Luchtar.', file=sys.stderr)
+        try:
+            return subprocess.call(memory_command(*argv[1:]))
+        except (OSError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
             return 2
-        provider = load_tool("provider_setup")
-        python = provider.bridge_runtime(ROOT)
-        if not python:
-            print('No se pudo verificar el runtime de Local Bridge.', file=sys.stderr)
-            return 2
-        return provider.bridge_action(python, Path.home() / '.project-os-bridge', *argv)
     if argv and argv[0] in ("aws", "oci", "gcloud", "play", "firebase", "supabase", "vercel", "sentry", "netlify", "cloudflare",
                             "infisical", "integrations", "github"):
         revision = project_local.managed_revision(ROOT, clean=True)

@@ -460,6 +460,7 @@ class Administration:
     def __init__(self, selector, providers, *, ui=None):
         self.load_tool = selector.load_tool
         self.local = selector.project_local
+        self.memory_command = selector.memory_command
         self.root = selector.ROOT
         # Keep the verified predicate for this TUI session, not a mutable path.
         self.installation_pending = selector.load_tool(
@@ -476,6 +477,8 @@ class Administration:
         return self.providers.bridge_runtime(self.root)
 
     def query(self, *args):
+        if args[0] == "memory":
+            return self.providers.query_json(self.memory_command(*args[1:]))
         python = self.python()
         if python and os.path.lexists(self.instance):
             return self.providers.bridge_query(python, self.instance, *args)
@@ -614,6 +617,15 @@ class Administration:
         folder = self.codex_folder()
         if folder is None:
             return
+        try:
+            revision = self.local.managed_revision(self.root, clean=True)
+            adapter = revision and self.local.git_document(
+                self.root, revision, "adapters/terminal-agent.md", isolated=True)
+            if not adapter or not adapter.strip():
+                raise ValueError()
+        except (OSError, ValueError):
+            self.ui.show("Abrir Codex", ["No se pudo verificar Terminal Agent. Revisa la instalación de Luchtar."])
+            return
         tools = self.providers
         if not shutil.which("codex") and not tools.prepare_native_tool(
                 "Codex", tools.NATIVE["Codex"], self.ui, run=tools.probe, launch=tools.execute, which=shutil.which):
@@ -621,7 +633,8 @@ class Administration:
         self.ui.clear()
         # Keep delegated defaults in CODEX_HOME. Only this interactive process requests user approval.
         command = ["codex", "--sandbox", "workspace-write", "--ask-for-approval", "on-request",
-                   "-c", 'approvals_reviewer="user"']
+                   "-c", 'approvals_reviewer="user"',
+                   "-c", "developer_instructions=" + json.dumps(adapter, ensure_ascii=False)]
         env = tools.native_environment(command)
         env.pop("LUCHTAR_CONSOLE", None)
         try:
@@ -2540,17 +2553,21 @@ class Administration:
         while True:
             data = self.query("memory", "projects")
             if not data:
-                self.ui.show(title, ["Comprueba la instalación y la configuración local del Bridge."])
+                self.ui.show(title, ["No se pudo abrir la memoria. Revisa la instalación de Luchtar."])
                 return
             projects = data["projects"]
+            local = data.get("local", False)
             if any("revision" not in item for item in projects):
                 self.ui.show(title, ["Actualiza el Bridge para gestionar proyectos desde esta versión."])
                 return
             options = [(i, self.project_label(item["project"], len(item["repositories"])) +
                         (" · Memoria activa" if item["active"] else " · Memoria inactiva"))
                        for i, item in enumerate(projects)]
+            description = ["Todos los repositorios de un proyecto comparten una memoria."]
+            if local:
+                description.append("Memoria local de Codex. Si conectas Local Bridge, usará su propio historial.")
             choice = self.ui.menu(title, [("new", "Crear proyecto"), *options, ("back", "Volver")],
-                                  descriptions=["Todos los repositorios de un proyecto comparten una memoria."])
+                                  descriptions=description)
             if choice in (None, "back"):
                 return
             if choice == "new":
@@ -2568,8 +2585,10 @@ class Administration:
                 name = item["project"]
                 members = item["repositories"]
                 revision = item["revision"]
-                actions = [("bind", "Mostrar referencia de Browser Chat" if item["active"] else "Reactivar memoria"),
-                           ("edit", "Editar repositorios" if item["active"] else "Editar repositorios y reactivar")]
+                actions = []
+                if not local or not item["active"]:
+                    actions.append(("bind", "Mostrar referencia de Browser Chat" if item["active"] else "Reactivar memoria"))
+                actions.append(("edit", "Editar repositorios" if item["active"] else "Editar repositorios y reactivar"))
                 if item["active"]:
                     actions.append(("unbind", "Desactivar memoria — Conservar el historial"))
                 action = self.ui.menu(name, [*actions, ("back", "Volver")], descriptions=members)
@@ -2580,17 +2599,16 @@ class Administration:
                 paths = self.memory_checkouts(name, members)
                 if paths is None:
                     continue
-            python = self.python()
-            if not python:
-                self.ui.show(title, ["No se pudo verificar el runtime del Bridge."])
-                return
             verb = "unbind" if action == "unbind" else "bind"
             expected = ["--expect-revision", str(revision)]
             for repository in paths:
                 expected.extend(["--expect-origin", repository])
-            rc = self.providers.bridge_action(python, self.instance, "memory", verb, *expected, "--", name, *paths.values())
-            message = ("Copia el JSON en las instrucciones privadas de este proyecto en ChatGPT." if verb == "bind"
-                       else "Proyecto desactivado. Se conserva el historial.")
+            command = self.memory_command(verb, *expected, "--", name, *paths.values(), expected_local=local)
+            rc = self.providers.execute(command)
+            message = "Proyecto desactivado. Se conserva el historial."
+            if verb == "bind":
+                message = ("Memoria activa. Abre Codex en uno de los repositorios seleccionados." if local else
+                           "Para usar ChatGPT, copia el JSON en las instrucciones privadas del proyecto.")
             self.ui.command_result(title, [message if not rc else "Cambio sin confirmar. Revisa el mensaje anterior."])
 
     def project_checkout(self, value):

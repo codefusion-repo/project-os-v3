@@ -6080,8 +6080,12 @@ def bridge_runtime(root, *, run=probe):
 
 
 def bridge_query(python, instance, *args, run=probe):
-    rc, output = run([str(python), "-I", "-B", "-m", "project_os_bridge.admin",
-                      "--root", str(instance), *args], timeout=5 if "--snapshot" in args else 60)
+    command = [str(python), "-I", "-B", "-m", "project_os_bridge.admin", "--root", str(instance), *args]
+    return query_json(command, run=run, timeout=5 if "--snapshot" in args else 60)
+
+
+def query_json(command, *, run=probe, timeout=60):
+    rc, output = run(command, timeout=timeout)
     if rc:
         return None
     try:

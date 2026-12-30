@@ -2609,6 +2609,9 @@ class OpenCodex(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(patch.object(Path, "home", return_value=self.home))
         self.admin.project_candidates = Mock(return_value=({}, False))
+        self.adapter = (self.admin.root / "adapters/terminal-agent.md").read_text()
+        self.revision = self.enterContext(patch.object(self.admin.local, "managed_revision", return_value="a" * 40))
+        self.document = self.enterContext(patch.object(self.admin.local, "git_document", return_value=self.adapter))
         self.enterContext(patch.object(tui.shutil, "which", return_value="/bin/codex"))
         self.launch = self.enterContext(patch.object(setup, "execute", return_value=0))
 
@@ -2627,7 +2630,10 @@ class OpenCodex(unittest.TestCase):
         self.launch.assert_called_once()
         args, kwargs = self.launch.call_args
         self.assertEqual(args, (["codex", "--sandbox", "workspace-write", "--ask-for-approval", "on-request",
-                                 "-c", 'approvals_reviewer="user"'],))
+                                 "-c", 'approvals_reviewer="user"',
+                                 "-c", "developer_instructions=" + json.dumps(self.adapter, ensure_ascii=False)],))
+        self.document.assert_called_once_with(self.admin.root, "a" * 40, "adapters/terminal-agent.md", isolated=True)
+        self.assertFalse((self.home / "MiProyecto" / "AGENTS.md").exists())
         self.assertEqual(kwargs["env"]["CODEX_HOME"], str(profile.parent))
         self.assertEqual(profile.read_bytes(), delegated)
         self.assertEqual(kwargs["cwd"], self.home / "MiProyecto")
@@ -2635,6 +2641,17 @@ class OpenCodex(unittest.TestCase):
         self.assertNotIn("OPENAI_API_KEY", kwargs["env"])
         self.assertNotIn("LUCHTAR_CONSOLE", kwargs["env"])
         self.assertEqual(self.ui.menu.call_args.kwargs["focus"], "codex")
+
+    def test_unverified_or_empty_adapter_never_starts_a_bare_session(self):
+        self.ui.menu.return_value = "start"
+        self.revision.return_value = None
+        self.admin.open_codex()
+        self.document.assert_not_called()
+        self.revision.return_value = "b" * 40
+        self.document.return_value = " "
+        self.admin.open_codex()
+        self.launch.assert_not_called()
+        self.assertIn("Terminal Agent", self.ui.show.call_args.args[1][0])
 
     def test_selected_folder_is_the_working_directory_even_with_spaces(self):
         folder = self.home / "un proyecto"
@@ -2733,8 +2750,9 @@ class ProjectDiscoveryMenu(unittest.TestCase):
         self.ui = Mock()
         self.admin = tui.Administration(selector, setup, ui=self.ui)
         self.admin.query = Mock(return_value={"projects": []})
-        self.admin.python = Mock(return_value="runtime")
-        self.command = self.enterContext(patch.object(setup, "bridge_action", return_value=0))
+        self.admin.memory_command = Mock(return_value=["memory"])
+        self.command = self.admin.memory_command
+        self.enterContext(patch.object(setup, "execute", return_value=0))
         self.store = self.admin.projects_path()
 
     def test_projects_list_memory_directly_and_never_auto_enroll(self):
@@ -2754,6 +2772,14 @@ class ProjectDiscoveryMenu(unittest.TestCase):
         self.assertEqual(dict(self.ui.menu.call_args_list[3].args[1]),
                          {"bind": "Reactivar memoria", "edit": "Editar repositorios y reactivar", "back": "Volver"})
 
+    def test_local_memory_has_no_browser_reference_or_connection_step(self):
+        self.admin.query.return_value = {"local": True, "projects": [
+            {"project": "Store", "revision": 1, "active": True, "repositories": ["org/app"]}]}
+        self.ui.menu.side_effect = [0, "back", "back"]
+        self.admin.projects()
+        self.assertEqual(list(dict(self.ui.menu.call_args_list[1].args[1])), ["edit", "unbind", "back"])
+        self.command.assert_not_called()
+
     def test_reference_and_deactivation_use_the_revision_seen_by_the_operator(self):
         self.admin.query.return_value = {"projects": [{"project": "Store", "revision": 7, "active": True,
                                                        "repositories": ["team/web"]}]}
@@ -2761,7 +2787,7 @@ class ProjectDiscoveryMenu(unittest.TestCase):
             self.ui.menu.side_effect = [0, action, "back"]
             self.admin.projects()
             self.command.assert_called_once_with(
-                "runtime", self.admin.instance, "memory", action, "--expect-revision", "7", "--", "Store")
+                action, "--expect-revision", "7", "--", "Store", expected_local=False)
             self.command.reset_mock()
         del self.admin.query.return_value["projects"][0]["revision"]
         self.admin.projects()
@@ -2777,9 +2803,9 @@ class ProjectDiscoveryMenu(unittest.TestCase):
         self.ui.menu.side_effect = ["new", ("manual", ["team/web"]), ("save", ["team/web", "team/api"]), "back"]
         self.admin.projects()
         self.command.assert_called_once_with(
-            "runtime", self.admin.instance, "memory", "bind", "--expect-revision", "0",
+            "bind", "--expect-revision", "0",
             "--expect-origin", "team/web", "--expect-origin", "team/api",
-            "--", "Store", str(web), str(backend))
+            "--", "Store", str(web), str(backend), expected_local=False)
         before, after = self.ui.menu.call_args_list[1:3]
         self.assertEqual(list(dict(before.args[1])), ["team/web", "manual", "save", "back"])
         self.assertEqual(before.kwargs["selected"], [])
@@ -2806,16 +2832,16 @@ class ProjectDiscoveryMenu(unittest.TestCase):
         self.assertIn("Sin ruta local", dict(picker.args[1])["test/api"])
         self.ui.show.assert_called_once()
         self.command.assert_called_once_with(
-            "runtime", self.admin.instance, "memory", "bind", "--expect-revision", "3",
+            "bind", "--expect-revision", "3",
             "--expect-origin", "test/web", "--expect-origin", "test/api",
-            "--", "Store", str(web), str(api))
+            "--", "Store", str(web), str(api), expected_local=False)
         self.command.reset_mock()
         self.ui.menu.side_effect = [0, "edit", ("save", ["test/web"]), "back"]
         self.admin.projects()
         self.command.assert_called_once_with(
-            "runtime", self.admin.instance, "memory", "bind", "--expect-revision", "3",
+            "bind", "--expect-revision", "3",
             "--expect-origin", "test/web",
-            "--", "Store", str(web))
+            "--", "Store", str(web), expected_local=False)
 
     def test_replace_inactive_members_without_first_restoring_the_old_access(self):
         new = git_repo(self.home, "new")
@@ -2824,9 +2850,9 @@ class ProjectDiscoveryMenu(unittest.TestCase):
         self.ui.menu.side_effect = [0, "edit", ("save", ["test/new"]), "back"]
         self.admin.projects()
         self.command.assert_called_once_with(
-            "runtime", self.admin.instance, "memory", "bind", "--expect-revision", "4",
+            "bind", "--expect-revision", "4",
             "--expect-origin", "test/new",
-            "--", "Store", str(new))
+            "--", "Store", str(new), expected_local=False)
         self.ui.entry.assert_not_called()
 
     def test_cancellation_or_empty_selection_never_binds_or_starts_a_tunnel(self):

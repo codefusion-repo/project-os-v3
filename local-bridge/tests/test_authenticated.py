@@ -1109,7 +1109,7 @@ class AuthTests(unittest.TestCase):
             with chdir(checkout), patch("sys.stdin", terminal), patch("sys.stderr", terminal), patch.dict(os.environ):
                 os.environ.pop("PROJECT_OS_JOB_EVIDENCE", None)
                 args = SimpleNamespace(operation=operation, name="Store", paths=[checkout, backend])
-                return admin.project_memory(args, self.verifier, maintenance)
+                return admin.project_memory(args, self.verifier.subject, self.verifier.state_dir, maintenance)
 
         config = assign("bind")
         self.assertEqual(set(config), {"project_ref"})
