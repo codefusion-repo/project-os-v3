@@ -552,7 +552,7 @@ class Administration:
         resume = os.environ.pop("LUCHTAR_RETURN", "")
         if resume in {"Git y GitHub", "ADB", "AWS CLI v2"}:
             self.native(resume)
-        actions = {"projects": self.projects, "integrations": self.integrations,
+        actions = {"codex": self.open_codex, "projects": self.projects, "integrations": self.integrations,
                    "diagnostics": self.diagnostics, "jobs": self.monitor, "qa": self.android_qa, "update": self.update}
         focus = None
         while True:
@@ -564,6 +564,7 @@ class Administration:
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, EOFError, KeyboardInterrupt):
                     self.ui.show("Actualización", ["Consulta el estado local antes de reintentar."])
             choice = self.ui.menu("Menú principal", [
+                ("codex", "Abrir Codex — Trabajar en un proyecto de Ubuntu"),
                 ("projects", "Proyectos — Gestionar la memoria de los agentes"),
                 ("integrations", "Integraciones — Instalar y conectar proveedores"),
                 ("diagnostics", "Entorno y diagnóstico — Comprobar herramientas, seguridad y servicios"),
@@ -580,6 +581,55 @@ class Administration:
                     return 0
             except (OSError, ValueError, RuntimeError, EOFError, KeyboardInterrupt):
                 self.ui.show("Operación pendiente", ["Consulta el estado local antes de reintentar."])
+
+    def codex_folder(self):
+        repos, _ = self.project_candidates()
+        options = [(name, f"{name} · {path}") for name, path in repos.items()]
+        choice = self.ui.menu("Abrir Codex", options + [
+            ("start", "Abrir ~/MiProyecto — Crear la carpeta si falta"),
+            ("manual", "Elegir otra carpeta de Ubuntu"), ("back", "Volver")],
+            descriptions=["Elige una carpeta de confianza. Codex usará tu sesión y sus permisos actuales.",
+                          "Si necesitas iniciar sesión, sigue los pasos de Codex. Al salir volverás al menú."])
+        if choice in (None, "back"):
+            return None
+        if choice == "manual":
+            value = self.ui.entry("Carpeta del proyecto", paths=True)
+            if not value:
+                return None
+        else:
+            value = Path.home() / "MiProyecto" if choice == "start" else repos[choice]
+        try:
+            folder = self.local.path(value)
+            if choice == "start":
+                folder.mkdir(mode=0o700, exist_ok=True)
+            if (not folder.is_dir() or folder in (Path("/"), Path.home())
+                    or self.local.installation_resource(folder, self.root)):
+                raise ValueError()
+            return folder
+        except (OSError, ValueError):
+            self.ui.show("Abrir Codex", ["Elige una carpeta de trabajo disponible fuera de la instalación."])
+            return None
+
+    def open_codex(self):
+        folder = self.codex_folder()
+        if folder is None:
+            return
+        tools = self.providers
+        if not shutil.which("codex") and not tools.prepare_native_tool(
+                "Codex", tools.NATIVE["Codex"], self.ui, run=tools.probe, launch=tools.execute, which=shutil.which):
+            return
+        self.ui.clear()
+        command = ["codex"]
+        env = tools.native_environment(command)
+        env.pop("LUCHTAR_CONSOLE", None)
+        try:
+            code = tools.execute(command, cwd=folder, env=env)
+        except KeyboardInterrupt:
+            return
+        except OSError:
+            code = 1
+        if code:
+            self.ui.show("Abrir Codex", ["Codex terminó con un error. Revisa Integraciones → Codex → Verificar."])
 
     def integrations(self):
         details = {"Git y GitHub": "Identidad Git y sesión GitHub CLI",

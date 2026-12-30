@@ -2602,6 +2602,63 @@ class ContextualBridgeMenu(unittest.TestCase):
         prepare.assert_called_once()
 
 
+class OpenCodex(unittest.TestCase):
+    def setUp(self):
+        self.ui = Mock()
+        self.admin = tui.Administration(selector, setup, ui=self.ui)
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(Path, "home", return_value=self.home))
+        self.admin.project_candidates = Mock(return_value=({}, False))
+        self.enterContext(patch.object(tui.shutil, "which", return_value="/bin/codex"))
+        self.launch = self.enterContext(patch.object(setup, "execute", return_value=0))
+
+    def test_new_folder_and_return_without_bridge_or_permission_changes(self):
+        self.ui.menu.side_effect = ["codex", "start", "exit"]
+        with patch.dict(os.environ, {"LUCHTAR_CONSOLE": "1", "OPENAI_API_KEY": "ignored"}), \
+                patch.object(setup, "use_service_environment"), patch.object(setup, "activate_native_paths"), \
+                patch.object(setup, "prepare_codex") as prepare:
+            self.assertEqual(self.admin.run(), 0)
+        prepare.assert_not_called()
+        self.launch.assert_called_once()
+        args, kwargs = self.launch.call_args
+        self.assertEqual(args, (["codex"],))
+        self.assertEqual(kwargs["cwd"], self.home / "MiProyecto")
+        self.assertTrue(kwargs["cwd"].is_dir())
+        self.assertNotIn("OPENAI_API_KEY", kwargs["env"])
+        self.assertNotIn("LUCHTAR_CONSOLE", kwargs["env"])
+        self.assertEqual(self.ui.menu.call_args.kwargs["focus"], "codex")
+
+    def test_selected_folder_is_the_working_directory_even_with_spaces(self):
+        folder = self.home / "un proyecto"
+        folder.mkdir()
+        self.admin.project_candidates.return_value = ({"org/app": str(folder)}, False)
+        self.ui.menu.side_effect = ["org/app", "manual"]
+        self.ui.entry.return_value = str(folder)
+        for _ in range(2):
+            self.admin.open_codex()
+            self.assertEqual(self.launch.call_args.kwargs["cwd"], folder)
+        self.assertEqual(self.launch.call_count, 2)
+
+    def test_cancel_missing_or_reserved_folder_never_launches(self):
+        self.ui.menu.side_effect = [None, "back", "manual", "manual", "manual"]
+        self.ui.entry.side_effect = ["", str(self.home / "missing"), str(self.admin.root)]
+        for _ in range(5):
+            self.admin.open_codex()
+        self.launch.assert_not_called()
+        self.assertEqual(self.ui.show.call_count, 2)
+
+    def test_install_declined_and_cli_error(self):
+        self.ui.menu.return_value = "start"
+        with patch.object(tui.shutil, "which", return_value=None), \
+                patch.object(setup, "prepare_native_tool", return_value=False) as install:
+            self.admin.open_codex()
+        install.assert_called_once()
+        self.launch.assert_not_called()
+        self.launch.return_value = 1
+        self.admin.open_codex()
+        self.assertIn("Verificar", self.ui.show.call_args.args[1][0])
+
+
 class VisualPresentation(unittest.TestCase):
     def test_main_menu_uses_observed_status_descriptions_and_preserves_focus(self):
         ui = Mock()
@@ -2619,7 +2676,7 @@ class VisualPresentation(unittest.TestCase):
         first, second = ui.menu.call_args_list
         self.assertEqual(first.args[0], "Menú principal")
         self.assertEqual([key for key, _ in first.args[1]],
-                         ["projects", "integrations", "diagnostics", "jobs", "qa", "update", "exit"])
+                         ["codex", "projects", "integrations", "diagnostics", "jobs", "qa", "update", "exit"])
         self.assertTrue(all(" — " in label for _, label in first.args[1]))
         self.assertEqual(dict(first.args[1])["projects"], "Proyectos — Gestionar la memoria de los agentes")
         self.assertEqual(first.kwargs["descriptions"], [
