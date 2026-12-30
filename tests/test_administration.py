@@ -690,7 +690,7 @@ class Providers(unittest.TestCase):
                 admin.native("Firebase")
             run.assert_not_called()
             configure.assert_not_called()
-            self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["versions", "back"])
+            self.assertEqual([key for key, _ in ui.menu.call_args.args[1]], ["versions", "skills", "back"])
             self.assertIn("firebase login:list", str(ui.menu.call_args.kwargs["descriptions"]))
             self.assertTrue(paths)
             self.assertFalse(any(path.exists() for path in paths))
@@ -1892,7 +1892,8 @@ class CleanInstallRegressions(unittest.TestCase):
             admin.native("Codex")
         self.assertEqual([call.kwargs["edit"] for call in configure.call_args_list], [False, True])
         self.assertEqual([label.partition(" — ")[0] for _, label in ui.menu.call_args.args[1]],
-                         ["Configurar", "Reconectar", "Verificar", "Desconectar", "Consultar versiones", "Volver"])
+                         ["Configurar", "Reconectar", "Verificar", "Desconectar", "Consultar versiones",
+                          "Guías oficiales", "Volver"])
         verify.assert_called_once()
         disconnect.assert_called_once()
 
@@ -2991,7 +2992,7 @@ class ProjectDiscoveryMenu(unittest.TestCase):
 
 
 class ProviderGuidanceAndCleanup(unittest.TestCase):
-    def test_interactive_integrations_have_contextual_guidance_without_new_actions(self):
+    def test_interactive_integrations_offer_guides_without_configuring_accounts(self):
         self.assertEqual(set(setup.PROVIDER_GUIDANCE), set(setup.INTEGRATIONS) - {"Google Play"})
         for name, lines in setup.PROVIDER_GUIDANCE.items():
             with self.subTest(name=name):
@@ -3010,7 +3011,7 @@ class ProviderGuidanceAndCleanup(unittest.TestCase):
             admin.native("Infisical")
         configure.assert_not_called()
         self.assertEqual([key for key, _ in ui.menu.call_args.args[1]],
-                         ["add", "versions", "back"])
+                         ["add", "versions", "skills", "back"])
         self.assertTrue(set(setup.PROVIDER_GUIDANCE["Infisical"]).issubset(ui.menu.call_args.kwargs["descriptions"]))
 
     def test_clear_only_visible_terminal_and_never_redirected_output(self):

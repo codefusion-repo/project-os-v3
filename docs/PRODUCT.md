@@ -30,7 +30,11 @@ En Ubuntu, `luchtar integrations` devuelve metadatos locales. Un receipt con cam
 
 [Project OS](../PROJECT_OS.md#ejecución-y-continuidad) define el descubrimiento automático para ambos agentes. Tras actualizar Luchtar, basta con iniciar una sesión nueva en los proyectos que ya consultan la metodología central. No hace falta editar `AGENTS.md` ni las instrucciones privadas de ChatGPT.
 
-Prueba con «Prepara un plan de despliegue en AWS sin modificar recursos». El agente puede encontrar `aws-deployment` y consultar su guía si está instalada. El catálogo ayuda a elegir. La autenticación y el permiso para desplegar se comprueban por separado.
+La TUI ofrece guías de Vercel, Netlify, Cloudflare, Supabase, Firebase, GitHub (Agentic Workflows), Infisical Agent, Google Cloud (Cloud Run), Resend CLI y Android CLI desde ADB. Las guías de CLI pueden requerir herramientas adicionales. Instalarlas no concede acceso al proveedor ni permiso para publicar.
+
+Cada versión de Luchtar fija en [el catálogo de fuentes](../tools/provider_skills.py) el repositorio oficial, la revisión, los documentos Markdown y su huella conjunta. Consultar la oferta es local. Tras la confirmación se verifica la descarga antes de sustituir la carpeta completa. Se conserva cualquier instalación externa o modificada. Una nueva versión revisada se ofrece al actualizar Luchtar y volver a la integración.
+
+AWS Agent Toolkit conserva la gestión de sus guías. Para Codex, Google Drive, Sentry y OCI se indica la vía del proveedor. Google Play se gestiona por separado y no se instala una guía de publicación. Las herramientas de compilación mantienen su propio menú.
 
 - `luchtar skills`, el campo `skills` de `luchtar integrations` y `data.skills` de `operational_diagnostics(section="integrations")` comparten el mismo inventario. Solo se devuelven nombres y estado. `partial` indica que se alcanzó el límite de 128 nombres o 512 entradas examinadas. `unavailable` indica que el directorio o las preferencias no se pudieron verificar.
 - `luchtar skills NOMBRE` devuelve el texto de una sola guía como JSON marcado con `untrusted_content`. En Browser Chat esa lectura requiere un Job del proyecto. Descubrir una guía nunca instala paquetes, activa hooks ni ejecuta su código.
