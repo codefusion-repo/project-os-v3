@@ -1,14 +1,14 @@
 # Luchtar by CodeFusion
 
-**Prepara tu entorno de desarrollo, compila y prueba tus proyectos desde una sola consola.** Luchtar configura Ubuntu en Windows mediante WSL2. Abre Codex desde el menú o conecta ChatGPT desde el navegador.
+**Luchtar reúne en un solo entorno las herramientas para desarrollar, probar y compilar tus proyectos.** Puede preparar Ubuntu y Git por ti en Windows con WSL2.
 
 [Instalar](#instalar-y-actualizar) · [Configurar](#configuración-inicial) · [Probar](#primera-tarea) · [Ver ejemplos](https://luchtar.codefusion.cl/es/) · [Resolver un problema](#si-algo-falla)
 
 ## Qué puedes hacer
 
-**[Project OS](PROJECT_OS.md) es la metodología de Luchtar.** Los agentes la usan para planificar el trabajo, probar los cambios y mostrar qué comprobaron. La consola de administración (TUI) te permite elegir las herramientas y gestionar el acceso.
+Desde la consola de Luchtar (TUI) puedes abrir Codex, conectar proveedores y gestionar el acceso a tus proyectos. [Project OS](PROJECT_OS.md) es la metodología que guía a los agentes para planificar, probar y revisar los cambios.
 
-![Project OS guía el trabajo de los agentes. La consola administra el entorno, Local Bridge conecta ChatGPT, Job Monitor muestra las tareas y Luchtar QA registra las pruebas de Android.](docs/luchtar.svg)
+![Luchtar reúne la consola para abrir Codex, Local Bridge para conectar ChatGPT, Job Monitor para seguir tareas y Luchtar QA para registrar pruebas en Android. Project OS es la metodología de los agentes.](docs/luchtar.svg)
 
 - [Comparte decisiones](#proyectos-y-memoria) entre repositorios y [sigue tareas en paralelo](#job-monitor).
 - [Prepara tus herramientas](#integraciones-y-herramientas) y [distribuye un juego a tu equipo en Google Play](#pruebas-internas-en-google-play).
@@ -43,7 +43,7 @@ Trabaja en el sistema de archivos de Linux. Por defecto, Ubuntu no monta automá
 
 ## Configuración inicial
 
-**Elige cómo trabajar con un agente.** Puedes abrir [Codex desde el menú](#primera-tarea) sin configurar Local Bridge o [conectar ChatGPT](#conectar-con-chatgpt) para trabajar desde el navegador. Ambos pueden usar Project OS. Los datos que envíes a un modelo en la nube salen del equipo.
+**Elige cómo trabajar con un agente.** Abre [Codex desde el menú](#primera-tarea) sin configurar Local Bridge o [conecta ChatGPT](#conectar-con-chatgpt) para trabajar desde el navegador. Ambos pueden usar Luchtar y las herramientas que autorices. Los datos que envíes a un modelo en la nube salen del equipo.
 
 **Para revisar herramientas sin iniciar sesión**, abre **Entorno y diagnóstico → SDKs y herramientas de build**. Si `node` figura **en PATH**, Ubuntu lo encuentra. Consulta la versión en **Integraciones → Herramientas de compilación → Node.js / npm / npx → Verificar**. Si falta, elige **Configurar**.
 
