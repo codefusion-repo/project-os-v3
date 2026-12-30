@@ -55,7 +55,7 @@ La sesión interactiva puede usar Internet y escribir en el proyecto. Si están 
 
 ### Conectar con ChatGPT
 
-Al conectar ChatGPT, permites que el agente use los archivos, Internet y las cuentas abiertas en el entorno aislado de Ubuntu que prepara Luchtar. El acceso continúa aunque cierres el menú. Puedes retirarlo desde **Integraciones → Local Bridge → Opciones avanzadas → Detener servicio y retirar acceso**.
+Al conectar ChatGPT, permites que el agente use los archivos, Internet y las cuentas abiertas en el entorno aislado de Ubuntu que Luchtar prepara en WSL2. El acceso continúa aunque cierres el menú. Puedes retirarlo desde **Integraciones → Local Bridge → Opciones avanzadas → Detener servicio y retirar acceso**.
 
 <details>
 <summary>Configurar Local Bridge y probar la conexión</summary>
