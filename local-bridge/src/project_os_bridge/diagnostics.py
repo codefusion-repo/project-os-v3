@@ -363,7 +363,7 @@ class Diagnostics:
             counts[str(event["status"])] += 1
         return {"audit": "observed", "http_status_counts": dict(counts)}
 
-    def integrations(self):
+    def _provider_catalog(self):
         """Load the shared catalog only from the bound, verified distribution."""
         from runpy import run_path
 
@@ -377,8 +377,19 @@ class Diagnostics:
         git(kit, "ls-files", "--error-unmatch", "--", *tools)
         if any((kit / tool).resolve(strict=True) != kit / tool for tool in tools):
             raise ValueError("Unverified catalog")
-        provider = run_path(str(kit / tools[0]))
+        return kit, run_path(str(kit / tools[0]))
+
+    def integrations(self):
+        kit, provider = self._provider_catalog()
         return provider["integration_inventory"](kit)
+
+    def skill_context(self, name):
+        if self.verifier is None:
+            raise PermissionError("DENIED")
+        private_directory(self.root)
+        private_directory(self.state)
+        _, provider = self._provider_catalog()
+        return provider["skill_context"](name, automatic=True)
 
     def collect(self, section):
         if section not in SECTIONS:

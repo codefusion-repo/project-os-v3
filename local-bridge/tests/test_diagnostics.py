@@ -309,6 +309,15 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertEqual(data["data"]["skills"],
                              {"status": "available", "names": ["aws-deployment", "deploy-to-vercel"]})
             self.assertNotIn("Private instructions", json.dumps(data))
+            self.assertEqual(self.diagnostics.skill_context("deploy-to-vercel"),
+                             {"name": "deploy-to-vercel", "untrusted_content": True, "content": guide.read_text()})
+            with self.assertRaises(ValueError):
+                self.diagnostics.skill_context("../aws-deployment")
+            policy = guide.parent / "agents/openai.yaml"
+            policy.parent.mkdir()
+            policy.write_text("policy:\n  allow_implicit_invocation: false\n")
+            with self.assertRaises(ValueError):
+                self.diagnostics.skill_context("deploy-to-vercel")
             self.assertNotIn(str(home), json.dumps(data))
             interpreter.unlink()
             interpreter.symlink_to("/usr/bin/true")
@@ -358,6 +367,8 @@ class DiagnosticsTests(unittest.TestCase):
             commit("unapproved local code")
             data = self.diagnostics.collect("integrations")
             self.assertEqual(data["status"], "unavailable")
+            with self.assertRaises((PermissionError, ValueError)):
+                self.diagnostics.skill_context("aws-deployment")
             self.assertFalse(sentinel.exists())
 
     def test_service_uses_exact_unit_read_only(self):

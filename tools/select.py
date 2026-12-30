@@ -955,8 +955,7 @@ def show_skills(provider, args):
         print("Uso: luchtar skills [NOMBRE]", file=sys.stderr)
         return 2
     try:
-        result = ({"name": args[0], "untrusted_content": True, "content": provider.skill_document(args[0])}
-                  if args else provider.skill_catalog())
+        result = provider.skill_context(args[0]) if args else provider.skill_catalog()
     except (OSError, ValueError, RecursionError):
         print("Skill no disponible. Consulta luchtar skills.", file=sys.stderr)
         return 2

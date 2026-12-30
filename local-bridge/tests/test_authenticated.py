@@ -939,7 +939,8 @@ class AuthTests(unittest.TestCase):
             self.assertEqual(set(tools), mutations | {
                 "health", "operational_diagnostics", "list_jobs", "get_job_status", "get_job_evidence",
                 "get_artifact", "methodology_context", "maintenance_status", "github_context", "memory_context",
-                "memory_suggest"})
+                "memory_suggest", "skill_context"})
+            self.assertEqual(set(tools["skill_context"]["inputSchema"]["properties"]), {"name"})
             for name, item in tools.items():
                 self.assertEqual(item["annotations"]["readOnlyHint"], name not in mutations)
             self.assertEqual(set(tools["github_context"]["inputSchema"]["properties"]), {"repository", "numbers"})
@@ -1253,6 +1254,27 @@ class AuthTests(unittest.TestCase):
             response = client.post("/mcp", headers=headers, json=request)
             self.assertIn(response.status_code, (401, 403))
             diagnostic.collect.assert_called_once()
+
+    def test_single_guide_requires_access_before_and_after_read(self):
+        diagnostic = Mock()
+        guide = {"name": "aws-deployment", "untrusted_content": True, "content": "Selected guide only"}
+        diagnostic.skill_context.return_value = guide
+        app = build_http_app(self.verifier, Jobs(self.root), diagnostics=diagnostic)
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "skill_context", "arguments": {"name": guide["name"]}}}
+        headers = {"Accept": "application/json, text/event-stream",
+                   "Authorization": "Bearer " + self.token()}
+        with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+            self.assertEqual(client.post("/mcp", json=request).status_code, 401)
+            diagnostic.skill_context.assert_not_called()
+            reply = client.post("/mcp", headers=headers, json=request).json()["result"]
+            self.assertEqual(json.loads(reply["content"][0]["text"]), guide)
+            diagnostic.skill_context.assert_called_once_with(guide["name"])
+            diagnostic.skill_context.side_effect = lambda name: self.flag.unlink() or guide
+            reply = client.post("/mcp", headers=headers, json=request).json()["result"]
+            self.assertTrue(reply["isError"])
+            self.assertIn("DENIED", reply["content"][0]["text"])
+            self.assertNotIn(guide["content"], json.dumps(reply))
 
     def test_token_revocation_during_grouped_context_blocks_disclosure(self):
         from project_os_bridge.github_context import read_context
