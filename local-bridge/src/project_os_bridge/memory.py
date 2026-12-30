@@ -143,6 +143,18 @@ def legacy_sources(conn, actor, repositories):
     return {source: last for source in sorted(eligible) if (last := _version(conn, (actor, source)))}
 
 
+def copy_history(source, origin, destination, target):
+    """Preserve version links and idempotency keys when initializing a new project."""
+    if not source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_memory_v1'").fetchone():
+        return
+    destination.execute(_SCHEMA)
+    notes = source.execute(f"""SELECT version,topic,request_key,surface,recorded_at,payload
+                               FROM project_memory_v1 WHERE {_SCOPE} ORDER BY version""", origin)
+    destination.executemany("""INSERT INTO project_memory_v1
+        (principal,repository,version,topic,request_key,surface,recorded_at,payload) VALUES (?,?,?,?,?,?,?,?)""",
+                            ((*target, *row) for row in notes))
+
+
 def import_legacy(conn, actor, project_id, sources):
     """Copy confirmed histories once. Keep originals intact for a rollback."""
     conn.execute("""CREATE TABLE IF NOT EXISTS memory_imports (

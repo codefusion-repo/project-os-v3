@@ -34,11 +34,15 @@ class Structure(unittest.TestCase):
     def test_methodology_is_self_contained(self):
         shared = (ROOT / 'PROJECT_OS.md').read_text()
         self.assertNotRegex(shared, r'\]\([^)]*\.md\b')
+        self.assertIn('operational_diagnostics(section="integrations")', shared)
+        self.assertIn('luchtar skills', shared)
         for name in ('browser-chat', 'terminal-agent'):
             entry = (ROOT / 'adapters' / (name + '.md')).read_text()
             self.assertIn('PROJECT_OS.md', entry)
             self.assertIn('methodology_context()', entry)
             self.assertNotRegex(entry, r'(workflows|skills|templates)/')
+            self.assertNotIn('luchtar skills', entry)
+            self.assertNotIn('operational_diagnostics(section="integrations")', entry)
 
     def test_terminal_entrypoint_copies_adapter_and_preserves_project_notes(self):
         terminal = (ROOT / 'adapters/terminal-agent.md').read_text()
@@ -59,7 +63,7 @@ class Structure(unittest.TestCase):
         guide = (ROOT / "README.md").read_text()
         index = guide.split("## Instalar y actualizar", 1)[0]
         for section in ("instalar-y-actualizar", "configuración-inicial", "primera-tarea",
-                        "proyectos-y-memoria", "integraciones-y-herramientas",
+                        "proyectos-y-memoria", "integraciones-y-herramientas", "guías-oficiales",
                         "job-monitor", "qa-android-asistido", "actualización-y-recuperación",
                         "si-algo-falla"):
             self.assertIn(f"](#{section})", index)
@@ -72,15 +76,28 @@ class Structure(unittest.TestCase):
         first = guide.split("## Primera tarea\n", 1)[1].split("\n## ", 1)[0]
         setup = guide.split("## Configuración inicial\n", 1)[1].split("\n## ", 1)[0]
         local, remote = setup.split("### Conectar con ChatGPT")
-        self.assertIn("**Abrir Codex**", first)
-        self.assertIn("luchtar --methodology", first)
-        self.assertNotIn("complemento", first)
+        self.assertIn("**Abrir Codex**", local)
+        self.assertIn("Terminal Agent", local)
+        self.assertIn("Codex", first)
+        self.assertIn("ChatGPT", first)
+        self.assertIn("PROJECT_OS.md", first)
         self.assertIn("### Probar un Job desde ChatGPT", remote)
-        self.assertIn("SDKs y herramientas de build", local)
-        self.assertIn("Integraciones → Herramientas de compilación", local)
+        self.assertIn("SDKs y herramientas de build", guide)
+        self.assertIn("Integraciones → Herramientas de compilación", guide)
         self.assertIn("Ver historial", remote)
         self.assertIn("**stdout**", remote)
         self.assertIn("**Resultado y eventos**", remote)
+
+    def test_shared_context_in_guide(self):
+        guide = (ROOT / "README.md").read_text()
+        memory = guide.split("## Proyectos y memoria", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("sin Local Bridge", memory)
+        self.assertIn("Mostrar referencia de Browser Chat", memory)
+        self.assertIn("project_ref", memory)
+        skills = guide.split("### Guías oficiales", 1)[1].split("\n### ", 1)[0]
+        self.assertIn("Integraciones → proveedor → Guías oficiales", skills)
+        self.assertIn("Omitir", skills)
+        self.assertIn("AWS Agent Toolkit", skills)
 
     def test_relative_markdown_links(self):
         for path in ROOT.rglob('*.md'):

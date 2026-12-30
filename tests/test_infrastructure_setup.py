@@ -379,7 +379,7 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         self.ui.menu.side_effect = ["back"]
         with patch.object(setup, "native_detect", return_value="Instalado"):
             tui.Administration(selector, setup, ui=self.ui).native(name)
-        self.assertEqual([i for i, _ in self.ui.menu.call_args.args[1]], ["legacy", "add", "add-root", "versions", "back"])
+        self.assertEqual([i for i, _ in self.ui.menu.call_args.args[1]], ["legacy", "add", "add-root", "versions", "skills", "back"])
         for edit in (False, True):
             with patch.object(setup, "prepare_native_tool", return_value=True):
                 self.assertFalse(setup.native_setup(name, setup.NATIVE[name], self.ui, root=ROOT, run=run,
@@ -400,7 +400,7 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
             tui.Administration(selector, setup, ui=self.ui).native(name)
         # The unrelated named section still exists. Default remains SSO only.
         options = dict(self.ui.menu.call_args.args[1])
-        self.assertEqual(list(options), ["configure", "add", "add-root", "versions", "back"])
+        self.assertEqual(list(options), ["configure", "add", "add-root", "versions", "skills", "back"])
         self.assertIn("SSO", options["configure"])
         self.assertIn("SSO", options["add"])
 
@@ -440,7 +440,7 @@ with (patch.object(setup, "build_toolchains", return_value=sdk),
         with patch.object(setup, "native_detect", return_value="Instalado"):
             tui.Administration(selector, setup, ui=self.ui).native("AWS CLI v2")
         self.assertEqual([i for i, _ in self.ui.menu.call_args.args[1]],
-                         ["verify", "repair", "switch", "disconnect", "add", "add-root", "versions", "back"])
+                         ["verify", "repair", "switch", "disconnect", "add", "add-root", "versions", "skills", "back"])
         launch = Mock(return_value=0)
         arn = "arn:aws:sts::000000000000:assumed-role/AWSReservedSSO_Example_abcdef/user"
         opts = ["--profile", "default", "--use-device-code", "--no-browser"]
@@ -902,7 +902,7 @@ else:
         self.assertEqual(self.ui.menu.call_count, 1)
         for call in self.ui.menu.call_args_list:
             self.assertIn("✓ Conexión · Conectado", call.kwargs["descriptions"])
-            self.assertEqual([key for key, _ in call.args[1]], ["verify", "repair", "disconnect", "add", "versions", "back"])
+            self.assertEqual([key for key, _ in call.args[1]], ["verify", "repair", "disconnect", "add", "versions", "skills", "back"])
             self.assertNotIn("Reconectar", str(call))
         self.ui.show.assert_not_called()
         self.assertNotIn("fixture", str(self.ui.mock_calls))

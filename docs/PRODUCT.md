@@ -24,6 +24,18 @@ En Ubuntu, `luchtar integrations` devuelve metadatos locales. Un receipt con cam
 
 `luchtar integrations --verify PROVEEDOR` ejecuta el verificador anunciado por el inventario. Puede consultar al proveedor. Para Local Bridge solo observa la unidad y el mantenimiento. Para Google Drive no realiza entregas. Verifica por separado el permiso del recurso.
 
+### Guías compartidas entre Browser Chat y Codex
+
+[Project OS](../PROJECT_OS.md#ejecución-y-continuidad) define el descubrimiento automático para ambos agentes. Tras actualizar Luchtar, basta con iniciar una sesión nueva en los proyectos que ya consultan la metodología central. No hace falta editar `AGENTS.md` ni las instrucciones privadas de ChatGPT.
+
+Consulta las [guías disponibles por integración](../README.md#guías-oficiales). Las guías de CLI pueden requerir herramientas adicionales.
+
+Cada versión de Luchtar fija en [el catálogo de fuentes](../tools/provider_skills.py) el repositorio oficial, la revisión, los documentos Markdown y su huella conjunta. Consultar la oferta es local. Tras la confirmación se verifica la descarga antes de sustituir la carpeta completa. Se conserva cualquier instalación externa o modificada. Una nueva versión revisada se ofrece al actualizar Luchtar y volver a la integración.
+
+- `luchtar skills`, el campo `skills` de `luchtar integrations` y `data.skills` de `operational_diagnostics(section="integrations")` comparten el mismo inventario. Solo se devuelven nombres y estado. `partial` indica que se alcanzó el límite de 128 nombres o 512 entradas examinadas. `unavailable` indica que el directorio o las preferencias no se pudieron verificar.
+- `skill_context(name="NOMBRE")` en Browser Chat y `luchtar skills NOMBRE` en terminal devuelven una sola guía con `untrusted_content`. La consulta del Bridge requiere acceso activo y solo admite guías habilitadas para selección automática. Si el complemento aún no la muestra, actualiza su catálogo de herramientas. Descubrir una guía nunca instala paquetes, activa hooks ni ejecuta su código.
+- Se examina únicamente `~/.agents/skills/NOMBRE/SKILL.md` en Ubuntu. Se admiten archivos regulares del usuario de hasta 128 KiB, sin enlaces ni escritura de terceros. La cabecera en los primeros 8 KiB debe declarar `name` igual al directorio (hasta 64 letras minúsculas ASCII, dígitos y guiones entre palabras) y `description`. El inventario respeta las exclusiones de usuario por nombre o ruta de Codex y omite las guías que requieren invocación explícita. Los complementos y las guías de cada repositorio conservan su mecanismo nativo.
+
 ### Infisical
 
 En **Integraciones → Infisical → Agregar cuenta** escribe un **nombre local** y elige cómo iniciar sesión. Usa hasta 64 letras o números ASCII, puntos, guiones o guiones bajos. Empieza con una letra o un número. Evita datos sensibles. `user` está reservado. Para la máquina original usa `default` en minúsculas.
@@ -303,7 +315,7 @@ Solo la relectura de la versión como `PUBLISHED` devuelve 0. Otro estado observ
 
 ### Vinculación y CLI
 
-El [alta del proyecto](../README.md#proyectos-y-memoria) asocia los repositorios con una referencia privada y un historial por operador. Los informes de ejecución quedan en GitHub.
+El [alta del proyecto](../README.md#proyectos-y-memoria) vincula los repositorios a un historial por operador. Codex CLI lo usa localmente. Al configurar Local Bridge, la copia del historial requiere confirmación y se emite una referencia privada para ChatGPT. Los informes de ejecución quedan en GitHub.
 
 La búsqueda local es acotada. Excluye la instalación central y admite el checkout de desarrollo de Luchtar. Las rutas privadas de la lista anterior sirven para localizar repositorios, incluso si quedaron fuera de la búsqueda. Luchtar conserva esa lista sin modificarla. Detectar un repositorio no activa la memoria ni concede acceso.
 

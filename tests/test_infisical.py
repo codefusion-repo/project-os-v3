@@ -142,7 +142,7 @@ class Infisical(unittest.TestCase):
             self.menu(["add", "machine", "https://eu.infisical.com"], ["team", "id", "fixture"])
         rows = self.ui.menu.call_args_list[-1]
         self.assertEqual([name for name, _ in rows.args[1]],
-                         ["account:default", "account:team", "add", "versions", "back"])
+                         ["account:default", "account:team", "add", "versions", "skills", "back"])
         self.assertIn("inseguros", str(rows.kwargs))
         with self.assertRaises(OSError):
             setup.infisical_selection(None)
@@ -164,7 +164,7 @@ class Infisical(unittest.TestCase):
             user.assert_called_once()
             rows, human, _, machine = [call.args[1] for call in self.ui.menu.call_args_list[:4]]
             self.assertEqual([key for key, _ in rows], ["browser:personal", "account:default", "account:team",
-                                                        "add", "versions", "back"])
+                                                        "add", "versions", "skills", "back"])
             self.assertNotIn("target", dict(human))
             self.assertIn("target", dict(machine))
             self.assertIn("Lectura verificada", str(self.ui.shown))

@@ -236,6 +236,27 @@ def canonical_json(endpoint):
         log = self.git(self.kit, "reflog", "--format=%gs", "refs/project-os/installed-v1")
         self.assertEqual(log, "CI 42")
         self.assertFalse((self.home / ".project-os-bridge").exists())
+        projects = subprocess.run([self.launcher, "memory", "projects"], cwd=self.cwd, env=self.env,
+                                  text=True, capture_output=True, check=True)
+        self.assertEqual(json.loads(projects.stdout), {"projects": [], "local": True})
+        self.assertFalse((self.home / ".luchtar-memory").exists())
+        methodology = subprocess.check_output([self.launcher, "--methodology"], cwd=self.cwd, env=self.env)
+        self.assertEqual(methodology, f"PROJECT_OS.md @ {self.sha}\n".encode() + (ROOT / "PROJECT_OS.md").read_bytes())
+        guide = self.home / ".agents/skills/demo/SKILL.md"
+        guide.parent.mkdir(parents=True)
+        guide.write_text("---\nname: demo\ndescription: Example\n---\nGuide text\n")
+
+        def read(*args):
+            return json.loads(subprocess.check_output([self.launcher, *args], cwd=self.cwd, env=self.env))
+
+        catalog = read("skills")
+        self.assertEqual(catalog, {"status": "available", "names": ["demo"]})
+        self.assertEqual(read("integrations")["skills"], catalog)
+        self.assertEqual(read("skills", "demo"), {"name": "demo", "untrusted_content": True,
+                                                  "content": guide.read_text()})
+        blocked = subprocess.run([self.launcher, "skills", "../demo"], cwd=self.cwd, env=self.env, capture_output=True)
+        self.assertEqual((blocked.returncode, blocked.stdout), (2, b""))
+        self.assertFalse((self.home / ".project-os-bridge").exists())
         copies = [self.home / name for name in ("clone-a", "clone-b")]
         for clone in copies:
             subprocess.run(["/usr/bin/git", "clone", "-q", self.remote, clone], check=True)

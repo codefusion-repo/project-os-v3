@@ -3344,8 +3344,9 @@ def activate_native_paths(kit=None):
     paths = ([str(path) for path in managed if owned_directory(path)]
              if owned_directory(root, private=True) else [])
     native = [entry for entry in os.get_exec_path() if os.path.isabs(entry)]
-    fallback = (str(Path.home() / ".local/bin"), "/usr/local/bin", "/usr/bin", "/bin")
-    entries = [*paths, *native, *fallback]
+    # The same name in /usr/local/sbin opens the Windows console and rejects CLI requests.
+    launcher = str(Path.home() / ".local/bin")
+    entries = [*paths, launcher, *native, "/usr/local/bin", "/usr/bin", "/bin"]
     if kit is not None:
         client_bin = str(kit / "local-bridge/.venv/bin")
         entries = [entry for entry in entries if entry != client_bin] + [client_bin]
@@ -3375,6 +3376,108 @@ def build_toolchains():
     # Compile the verified source, never trust or create an adjacent .pyc.
     exec(compile(source.read_bytes(), str(source), "exec"), module.__dict__)
     return module
+
+
+MAX_SKILLS = 128
+MAX_SKILL_BYTES = 128 * 1024
+SKILL_HEADER_BYTES = 8 * 1024
+SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
+def skill_preferences():
+    """User-level Codex exclusions also apply when the reader is a Bridge Job."""
+    import tomllib
+
+    directory = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    raw = private_provider_bytes(directory / "config.toml")
+    if raw is None:
+        return []
+    settings = tomllib.loads(raw.decode("utf-8")).get("skills", {})
+    rules = settings.get("config", []) if isinstance(settings, dict) else None
+    if not isinstance(rules, list):
+        raise ValueError("Invalid skill preferences")
+    preferences = []
+    for rule in rules:
+        if not isinstance(rule, dict) or len(rule.keys() & {"name", "path"}) != 1:
+            raise ValueError("Invalid skill selector")
+        selector = rule.get("name", rule.get("path"))
+        if not isinstance(selector, str) or not isinstance(rule.get("enabled"), bool):
+            raise ValueError("Invalid skill preference")
+        preferences.append((selector, rule["enabled"]))
+    return preferences
+
+
+def skill_bytes(path, *, prefix=False):
+    if not owned_directory(path.parent):
+        raise ValueError("Unsafe skill directory")
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                or info.st_mode & 0o022 or not 0 < info.st_size <= MAX_SKILL_BYTES):
+            raise ValueError("Unsafe skill file")
+        data = stream.read(SKILL_HEADER_BYTES if prefix else MAX_SKILL_BYTES + 1)
+    if not prefix and len(data) != info.st_size:
+        raise ValueError("Skill changed")
+    return data
+
+
+def validate_skill_header(name, data):
+    header = re.match(rb"---\r?\n(.*?)\r?\n---(?:\r?\n|$)", data[:SKILL_HEADER_BYTES], re.S)
+    fields = header[1].decode("utf-8") if header else ""
+    if (not re.search(rf"""^name:[ \t]*(['"]?){name}\1[ \t]*\r?$""", fields, re.M)
+            or not re.search(r"^description:[ \t]*\S", fields, re.M)):
+        raise ValueError("Invalid skill metadata")
+
+
+def skill_document(name, *, preferences=None, header_only=False, automatic=False):
+    """Accept an identifier, never a path. Only an explicit read returns the body."""
+    if len(name) > 64 or not SKILL_NAME.fullmatch(name):
+        raise ValueError("Invalid skill name")
+    path = Path.home() / ".agents/skills" / name / "SKILL.md"
+    if preferences is None:
+        preferences = skill_preferences()
+    # Codex applies the last matching user rule, whether by name or by path.
+    if not next((enabled for key, enabled in reversed(preferences) if key in (name, str(path))), True):
+        raise ValueError("Disabled skill")
+    data = skill_bytes(path, prefix=header_only)
+    validate_skill_header(name, data)
+    policy = path.parent / "agents/openai.yaml"
+    if (header_only or automatic) and os.path.lexists(policy):
+        metadata = skill_bytes(policy)
+        if b"allow_implicit_invocation" in metadata and not re.search(
+                rb"(?m)^\s*allow_implicit_invocation:\s*true\s*$", metadata):
+            raise ValueError("Explicit invocation required")
+    if not header_only:
+        return data.decode("utf-8")
+
+
+def skill_context(name, *, automatic=False):
+    return {"name": name, "untrusted_content": True, "content": skill_document(name, automatic=automatic)}
+
+
+def skill_catalog():
+    """Only names cross the metadata boundary. A bad entry cannot hide its siblings."""
+    root = Path.home() / ".agents/skills"
+    names = []
+    try:
+        if not os.path.lexists(root):
+            return {"status": "available", "names": []}
+        if not owned_directory(root):
+            raise ValueError("Unsafe skill root")
+        preferences = skill_preferences()
+        with os.scandir(root) as entries:
+            for index, entry in enumerate(entries):
+                if index >= 512 or len(names) >= MAX_SKILLS:
+                    return {"status": "partial", "names": sorted(names)}
+                try:
+                    skill_document(entry.name, preferences=preferences, header_only=True)
+                except (OSError, ValueError):
+                    continue
+                names.append(entry.name)
+    except (OSError, ValueError, RecursionError):
+        return {"status": "unavailable", "names": []}
+    return {"status": "available", "names": sorted(names)}
 
 
 def integration_inventory(root, *, which=shutil.which, toolchains=None):
@@ -3455,12 +3558,13 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
             check = "--accounts" if len(accounts) > 1 else "--verify"
             methods = [method("api_token", f"{launcher} cloudflare {check}", state, route=f"{launcher} cloudflare")]
         elif name == "Resend":
-            tools = ("project-os-resend",)
-            methods = [method("api_key", "project-os-resend verify", configured(config / "resend/session.json"))]
+            tools = (launcher,)
+            methods = [method("api_key", f"{launcher} resend verify", configured(config / "resend/session.json"),
+                              route=f"{launcher} resend")]
         elif name == "Google Drive":
-            tools = ("project-os-drive",)
+            tools = (launcher,)
             methods = [method("desktop_oauth", f"{launcher} integrations --verify 'Google Drive'",
-                              configured(config / "drive/session.json"), route="project-os-drive")]
+                              configured(config / "drive/session.json"), route=f"{launcher} drive")]
         elif name == "ADB":
             methods = [method("device_transport", "adb devices (may start ADB)")]
         elif name == "AWS CLI v2":
@@ -3498,9 +3602,18 @@ def integration_inventory(root, *, which=shutil.which, toolchains=None):
     rows["Local Bridge"]["local_status"] = local_status
     toolchains = build_toolchains() if toolchains is None else toolchains
     return {"observed_at": datetime.now(timezone.utc).isoformat(), "scope": "local_metadata",
-            "integrations": rows, "toolchains": {
+            "integrations": rows, "skills": skill_catalog(), "toolchains": {
                 name: {"tools": available(executables), "authentication": "not_applicable"}
                 for name, (_, executables, _) in toolchains.TOOLS.items()}}
+
+
+def local_client(root, module):
+    """Load the same reviewed clients without needing a Bridge installation."""
+    if os.path.lexists(Path.home() / ".project-os-bridge") or os.path.lexists(root / "local-bridge/.venv"):
+        return None
+    revision = reviewed_local_admin(root)
+    if revision:
+        return local_source_command(root, revision, "project_os_bridge." + module, sys.executable)
 
 
 def integration_verify(root, name):
@@ -3526,9 +3639,10 @@ def integration_verify(root, name):
                 state = "observed" if any(usable for _, usable in accounts.values()) else "unconfirmed"
         elif name == "Google Drive":
             python = bridge_runtime(root)
-            if python:
-                code, _ = probe([str(python), "-I", "-B", "-m",
-                                 "project_os_bridge.drive_setup", "verify"], cwd="/", timeout=60)
+            command = ([str(python), "-I", "-B", "-m", "project_os_bridge.drive_setup"]
+                       if python else local_client(root, "drive_setup"))
+            if command:
+                code, _ = probe([*command, "verify"], cwd="/", timeout=60)
                 state = "verified" if code == 0 else "unconfirmed"
         elif name == "Local Bridge":
             scope = "local_status_only"
@@ -5805,6 +5919,38 @@ def prepare_native_tool(name, provider, ui, *, run, launch, which, status=None):
     return True
 
 
+def firebase_only(directory):
+    # Firebase replaces its JSON atomically. Its parent can also contain other clients' sessions.
+    try:
+        return (private_provider_file(directory / "firebase-tools.json")
+                and all(path.name == "firebase-tools.json" or
+                        (path.match("update-notifier-*.json") and private_provider_file(path))
+                        for path in directory.iterdir()))
+    except OSError:
+        return False
+
+
+def codex_provider_roots():
+    """Limit interactive writes to existing, protected native client directories."""
+    config = Path.home() / ".config"
+    clients = {"gcloud": "gcloud"}
+    if Path(os.environ.get("XDG_CONFIG_HOME") or config) == config:
+        clients.update(netlify="netlify", configstore="firebase")
+        if not os.environ.get("SENTRY_CONFIG_DIR"):
+            clients["sentry"] = "sentry"
+    roots = []
+    for name, tool in clients.items():
+        directory = config / name
+        if not shutil.which(tool) or not owned_directory(directory, private=True):
+            continue
+        if any(os.path.lexists(parent / ".git") for parent in (directory, *directory.parents)):
+            continue
+        if tool == "firebase" and not firebase_only(directory):
+            continue
+        roots.append(str(directory))
+    return roots
+
+
 def prepare_codex(ui, run):
     import tomllib
 
@@ -6080,8 +6226,12 @@ def bridge_runtime(root, *, run=probe):
 
 
 def bridge_query(python, instance, *args, run=probe):
-    rc, output = run([str(python), "-I", "-B", "-m", "project_os_bridge.admin",
-                      "--root", str(instance), *args], timeout=5 if "--snapshot" in args else 60)
+    command = [str(python), "-I", "-B", "-m", "project_os_bridge.admin", "--root", str(instance), *args]
+    return query_json(command, run=run, timeout=5 if "--snapshot" in args else 60)
+
+
+def query_json(command, *, run=probe, timeout=60):
+    rc, output = run(command, timeout=timeout)
     if rc:
         return None
     try:

@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="600" height="288" viewBox="0 0 600 288"
      role="img" aria-labelledby="title desc" font-family="Arial, sans-serif" text-anchor="middle">
   <title id="title">Luchtar by CodeFusion</title>
-  <desc id="desc">Luchtar reúne la consola para abrir Codex, Local Bridge para conectar ChatGPT, Job Monitor para seguir tareas y Luchtar QA para registrar pruebas en Android. Project OS es la metodología de los agentes.</desc>
+  <desc id="desc">Abre Codex en la consola o conecta ChatGPT mediante Local Bridge. Job Monitor muestra los Jobs del Bridge y Luchtar QA registra pruebas en Android.</desc>
   <rect width="600" height="288" rx="14" fill="#0C0F14"/>
   <g transform="translate(116 10) scale(.44)" fill="none" stroke-width="11" stroke="white">
     <path d="M12 8V72L24 84H88"/>
@@ -18,16 +18,16 @@
   </g>
   <g font-weight="bold" font-size="21" fill="#F3F5F7">
     <text x="300" y="82" fill="#C8F169" font-size="23">Entorno de desarrollo en Ubuntu</text>
-    <text x="155" y="130">Consola de Luchtar</text>
+    <text x="155" y="130">Codex CLI</text>
     <text x="445" y="130">Local Bridge</text>
     <text x="155" y="209">Job Monitor</text>
     <text x="445" y="209">Luchtar QA</text>
   </g>
   <g font-size="21" fill="#D6E0EA">
     <text x="300" y="266" font-size="19">Metodología de los agentes · Project OS</text>
-    <text x="155" y="156">Abre Codex</text>
+    <text x="155" y="156">Abre desde la consola</text>
     <text x="445" y="156">Conecta ChatGPT</text>
-    <text x="155" y="235">Muestra cada tarea</text>
+    <text x="155" y="235">Sigue los Jobs</text>
     <text x="445" y="235">Graba vídeo y registros</text>
   </g>
 </svg>

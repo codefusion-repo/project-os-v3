@@ -296,12 +296,28 @@ class DiagnosticsTests(unittest.TestCase):
             identity = run_path(str(coordinator))["identity"](runtime)
             tx.write_text(json.dumps({"format": 1, "phase": "restored", "root": str(self.root),
                 "path": str(runtime), "sha": head, "prior": {"reviewed": source_receipt, "identity": identity}}))
+            for name in ("aws-deployment", "deploy-to-vercel"):
+                guide = home / ".agents/skills" / name / "SKILL.md"
+                guide.parent.mkdir(parents=True)
+                guide.write_text(f"---\nname: {name}\ndescription: Example\n---\nPrivate instructions for {name}\n")
             with patch.object(sys, "dont_write_bytecode", False):
                 data = self.diagnostics.collect("integrations")
             self.assertFalse(list((kit / "tools").rglob("*.pyc")))
             self.assertEqual(data["status"], "observed")
             self.assertIn("Infisical", data["data"]["integrations"])
             self.assertIn("android", data["data"]["toolchains"])
+            self.assertEqual(data["data"]["skills"],
+                             {"status": "available", "names": ["aws-deployment", "deploy-to-vercel"]})
+            self.assertNotIn("Private instructions", json.dumps(data))
+            self.assertEqual(self.diagnostics.skill_context("deploy-to-vercel"),
+                             {"name": "deploy-to-vercel", "untrusted_content": True, "content": guide.read_text()})
+            with self.assertRaises(ValueError):
+                self.diagnostics.skill_context("../aws-deployment")
+            policy = guide.parent / "agents/openai.yaml"
+            policy.parent.mkdir()
+            policy.write_text("policy:\n  allow_implicit_invocation: false\n")
+            with self.assertRaises(ValueError):
+                self.diagnostics.skill_context("deploy-to-vercel")
             self.assertNotIn(str(home), json.dumps(data))
             interpreter.unlink()
             interpreter.symlink_to("/usr/bin/true")
@@ -351,6 +367,8 @@ class DiagnosticsTests(unittest.TestCase):
             commit("unapproved local code")
             data = self.diagnostics.collect("integrations")
             self.assertEqual(data["status"], "unavailable")
+            with self.assertRaises((PermissionError, ValueError)):
+                self.diagnostics.skill_context("aws-deployment")
             self.assertFalse(sentinel.exists())
 
     def test_service_uses_exact_unit_read_only(self):

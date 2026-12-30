@@ -5,6 +5,7 @@ import tempfile
 import warnings
 import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -50,6 +51,9 @@ def initialize(root, issuer, resource, subject):
                 json.dump({"issuer": issuer, "resource": resource, "subject": subject}, f)
                 f.flush()
                 os.fsync(f.fileno())
+            if root == Path.home() / ".project-os-bridge":
+                from .memory_local import adopt_projects
+                adopt_projects(stage / "state", subject)
             if os.path.lexists(root):
                 raise FileExistsError("Existing instance preserved")
             stage.rename(root)
@@ -94,6 +98,6 @@ if __name__=="__main__":
     except (EOFError, KeyboardInterrupt):
         print("Configuración cancelada; se conservan los pasos guardados.", file=sys.stderr)
         raise SystemExit(2) from None
-    except (OSError, ValueError, RuntimeError, Warning):
+    except (OSError, ValueError, RuntimeError, Warning, sqlite3.Error):
         print("Configuración bloqueada; verifica requisitos y conserva los archivos existentes.", file=sys.stderr)
         raise SystemExit(1) from None

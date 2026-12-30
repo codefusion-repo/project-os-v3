@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import os
 import tempfile
 import unittest
@@ -65,7 +66,6 @@ class SetupTests(unittest.TestCase):
 
     @unittest.skipIf(os.getuid() == 0, "Positive setup requires an unprivileged user")
     def test_new_private_disabled_instance(self):
-        from contextlib import nullcontext
         with outside_git_tempdir() as folder, patch("project_os_bridge.lifecycle.exclusive_lifecycle", side_effect=nullcontext):
             root = Path(folder).resolve() / "instance"
             state = initialize(root, ISSUER, RESOURCE, SUBJECT)
@@ -78,7 +78,6 @@ class SetupTests(unittest.TestCase):
 
     @unittest.skipIf(os.getuid() == 0, "Positive setup requires an unprivileged user")
     def test_temporary_base_with_git_ancestor_is_skipped(self):
-        from contextlib import nullcontext
         with outside_git_tempdir() as folder, patch("project_os_bridge.lifecycle.exclusive_lifecycle", side_effect=nullcontext):
             parent = Path(folder)
             contaminated = parent / "contaminated"
@@ -121,7 +120,6 @@ class SetupTests(unittest.TestCase):
 
     @unittest.skipIf(os.getuid() == 0, "Requires unprivileged user")
     def test_cli_both_paths(self):
-        from contextlib import nullcontext
         import json
         import sys
         from project_os_bridge.setup_instance import main
@@ -170,3 +168,98 @@ class SetupTests(unittest.TestCase):
         self.assertIn("--prepare-service", result.stdout)
         self.assertNotIn("--remote-wsl-enable", result.stdout)
         self.assertNotIn("--no-fixture", result.stdout)
+
+
+class FirstBridgeMemory(unittest.TestCase):
+    def setUp(self):
+        from project_os_bridge.core import Jobs
+        from project_os_bridge import memory, memory_scope
+        home = Path(self.enterContext(outside_git_tempdir())).resolve()
+        self.enterContext(patch.object(Path, "home", return_value=home))
+        self.enterContext(patch("project_os_bridge.lifecycle.exclusive_lifecycle", nullcontext))
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("PROJECT_OS_JOB_EVIDENCE", None)
+        self.root = home / ".project-os-bridge"
+        local = home / ".luchtar-memory"
+        local.mkdir(mode=0o700)
+        self.original = Jobs(local)
+        self.repos = ["team/api", "team/web"]
+        with self.original.transaction() as conn:
+            self.old = memory_scope.configure_project(conn, "local", "Shop", self.repos)["project_ref"]
+            access = memory.Scope.resolve(conn, "local", repository=self.repos[0])
+            memory_scope.configure_project(conn, "local", "Paused", ["team/paused"])
+            memory_scope.configure_project(conn, "local", "Paused", None)
+        self.note = memory.Entry(request_key="client", kind="decision", topic="date",
+                                 summary="Fechas UTC", expected_version=0)
+        memory.record(self.original, access, self.note, surface="cli")
+        memory.record(self.original, access, self.note.model_copy(update={
+            "request_key": "server", "summary": "Segundos UTC", "expected_version": 1, "related": [1]}), surface="cli")
+        self.before = self.original.db.read_bytes()
+
+    def setup_bridge(self, reply):
+        with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value=reply):
+            return initialize(self.root, ISSUER, RESOURCE, SUBJECT)
+
+    def test_noninteractive_setup_never_shares_history(self):
+        with patch("sys.stdin.isatty", return_value=False), patch("builtins.input") as prompt:
+            with self.assertRaisesRegex(ValueError, "MEMORY_CANCELLED"):
+                initialize(self.root, ISSUER, RESOURCE, SUBJECT)
+            prompt.assert_not_called()
+        self.assertFalse(self.root.exists())
+        self.assertEqual(self.before, self.original.db.read_bytes())
+
+    def test_refusal_and_failed_import_preserve_source_and_allow_retry(self):
+        from project_os_bridge import memory_scope
+        with self.assertRaisesRegex(ValueError, "MEMORY_CANCELLED"):
+            self.setup_bridge("")
+        self.assertFalse(self.root.exists())
+        with patch.object(memory_scope, "configure_project", side_effect=ValueError("interrupted")):
+            with self.assertRaisesRegex(ValueError, "interrupted"):
+                self.setup_bridge("s")
+        self.assertFalse(self.root.exists())
+        self.assertEqual(self.before, self.original.db.read_bytes())
+        self.setup_bridge("s")
+        with self.assertRaises(FileExistsError):
+            self.setup_bridge("s")
+
+    def test_terminal_can_continue_if_the_operator_pauses_before_service_preparation(self):
+        from types import SimpleNamespace
+        from project_os_bridge import admin, memory_scope
+        from project_os_bridge.maintenance import Maintenance
+        state = self.setup_bridge("s")
+        entry = self.note.model_copy(update={"expected_version": 2, "request_key": "offline"})
+        with (patch.object(memory_scope, "checkout_repository", return_value="team/api"),
+              patch.object(admin, "exclusive_lifecycle", nullcontext), patch("sys.stdin") as terminal):
+            terminal.buffer.read.return_value = entry.model_dump_json().encode()
+            result = admin.project_memory(SimpleNamespace(operation="write", repository=None),
+                                          SUBJECT, state, Maintenance(self.root, self.root.parent))
+        self.assertEqual(result["version"], 3)
+        self.assertFalse((self.root / "service").exists())
+
+    def test_new_operator_continues_local_notes_with_a_fresh_browser_reference(self):
+        from project_os_bridge import memory, memory_scope
+        from project_os_bridge.core import Jobs
+        from project_os_bridge.service_setup import prepare_initial_jobs
+        state = self.setup_bridge("s")
+        prepare_initial_jobs(state)
+        jobs = Jobs(state, create=False)
+        with jobs.transaction(write=False) as conn:
+            terminal = memory.Scope.resolve(conn, SUBJECT, repository="team/web")
+            ref = memory_scope.project(conn, SUBJECT, "Shop")["reference"]
+            self.assertNotEqual(ref, self.old)
+            self.assertIsNone(memory_scope.project(conn, SUBJECT, "Paused")["reference"])
+            self.assertFalse(memory_scope.project_list(conn, "local"))
+            self.assertFalse(memory_scope.project_list(conn, "another"))
+            self.assertFalse(conn.execute("SELECT 1 FROM memory_sessions").fetchone())
+        chat = memory_scope.Conversation(SUBJECT, "chat", "login")
+        with self.assertRaisesRegex(ValueError, "MEMORY_PROJECT_REQUIRED"):
+            chat.resolve(jobs, self.old, lambda: None)
+        browser = chat.resolve(jobs, ref, lambda: None)
+        self.assertEqual(memory.context(jobs, browser)["version"], 2)
+        self.assertEqual(memory.context(jobs, browser, version=2)["entries"][0]["related"], [1])
+        self.assertTrue(memory.record(jobs, terminal, self.note, surface="cli")["reused"])
+        followup = self.note.model_copy(update={"expected_version": 2, "request_key": "third"})
+        memory.record(jobs, browser, followup, surface="mcp")
+        self.assertEqual(memory.context(jobs, terminal)["version"], 3)
+        self.assertEqual(self.before, self.original.db.read_bytes())
+        self.assertFalse((state / "allow-browser").exists())

@@ -1,16 +1,16 @@
 # Luchtar by CodeFusion
 
-**Luchtar reúne en un solo entorno las herramientas para desarrollar, probar y compilar tus proyectos.** Puede preparar Ubuntu y Git por ti en Windows con WSL2.
+**Desarrolla, prueba y compila en paralelo.** Luchtar prepara un entorno de Ubuntu en Windows con WSL2. Abre Codex CLI desde el menú o conecta ChatGPT para trabajar desde el navegador.
 
 [Instalar](#instalar-y-actualizar) · [Configurar](#configuración-inicial) · [Probar](#primera-tarea) · [Ver ejemplos](https://luchtar.codefusion.cl/es/) · [Resolver un problema](#si-algo-falla)
 
 ## Qué puedes hacer
 
-Desde la consola de Luchtar (TUI) puedes abrir Codex, conectar proveedores y gestionar el acceso a tus proyectos. [Project OS](PROJECT_OS.md) es la metodología que guía a los agentes para planificar, probar y revisar los cambios.
+Desde la consola de Luchtar (TUI) conectas las herramientas de tus proyectos. Codex CLI y ChatGPT pueden usar esas herramientas, recuperar las mismas decisiones y elegir [guías oficiales](#guías-oficiales) para cada tarea. [Project OS](PROJECT_OS.md) es la metodología que siguen los agentes.
 
-![Luchtar reúne la consola para abrir Codex, Local Bridge para conectar ChatGPT, Job Monitor para seguir tareas y Luchtar QA para registrar pruebas en Android. Project OS es la metodología de los agentes.](docs/luchtar.svg)
+![Abre Codex en la consola o conecta ChatGPT mediante Local Bridge. Job Monitor muestra los Jobs del Bridge y Luchtar QA registra pruebas en Android.](docs/luchtar.svg)
 
-- [Comparte decisiones](#proyectos-y-memoria) entre repositorios y [sigue tareas en paralelo](#job-monitor).
+- [Retoma decisiones con la memoria inteligente](#proyectos-y-memoria) y [sigue los Jobs en paralelo](#job-monitor).
 - [Prepara tus herramientas](#integraciones-y-herramientas) y [distribuye un juego a tu equipo en Google Play](#pruebas-internas-en-google-play).
 - [Prueba una app o un juego de Android](#qa-android-asistido) con vídeo y registros sincronizados.
 - [Actualiza, repara o desinstala Luchtar](#actualización-y-recuperación).
@@ -35,7 +35,7 @@ luchtar
 
 1. **Elige Ubuntu.** Si falta WSL, sigue los avisos para habilitarlo. Para crear la distribución Luchtar necesitas WSL 2.4.10 o posterior. También puedes elegir una distribución dedicada de Ubuntu 24.04 LTS en WSL2.
 2. **Guarda el trabajo de todas tus distribuciones.** Revisa el plan y los reinicios antes de confirmar. Los cambios globales de red y recursos afectan a todo WSL2.
-3. **Abre el menú.** Si se solicita un reinicio, vuelve a ejecutar `luchtar` después. Ya puedes [abrir Codex](#primera-tarea).
+3. **Abre el menú.** Si se solicita un reinicio, vuelve a ejecutar `luchtar`. Elige [Codex CLI](#empezar-con-codex-cli) o [ChatGPT](#conectar-con-chatgpt).
 
 Trabaja en el sistema de archivos de Linux. Por defecto, Ubuntu no monta automáticamente las unidades de Windows ni ejecuta sus programas directamente.
 
@@ -43,16 +43,24 @@ Trabaja en el sistema de archivos de Linux. Por defecto, Ubuntu no monta automá
 
 ## Configuración inicial
 
-**Elige cómo trabajar con un agente.** Abre [Codex desde el menú](#primera-tarea) sin configurar Local Bridge o [conecta ChatGPT](#conectar-con-chatgpt) para trabajar desde el navegador. Ambos pueden usar Luchtar y las herramientas que autorices. Los datos que envíes a un modelo en la nube salen del equipo.
+Elige dónde quieres trabajar. Puedes cambiar de agente y conservar la [memoria del proyecto](#proyectos-y-memoria). Los datos que envíes a un modelo en la nube salen del equipo.
 
-**Para revisar herramientas sin iniciar sesión**, abre **Entorno y diagnóstico → SDKs y herramientas de build**. Si `node` figura **en PATH**, Ubuntu lo encuentra. Consulta la versión en **Integraciones → Herramientas de compilación → Node.js / npm / npx → Verificar**. Si falta, elige **Configurar**.
+### Empezar con Codex CLI
+
+En el menú principal, elige **Abrir Codex**. Selecciona la carpeta de tu proyecto o abre `~/MiProyecto` para empezar desde cero. Si falta la CLI, revisa la instalación propuesta e [inicia sesión](https://developers.openai.com/codex/cli/) cuando te lo pida.
+
+Luchtar carga el adaptador Terminal Agent para que Codex consulte Project OS. Puedes pasar a tu [primera tarea](#primera-tarea) sin configurar Local Bridge, abrir WSL a mano ni editar `AGENTS.md`. Al salir de Codex vuelves al menú.
+
+La sesión interactiva tiene acceso a Internet y puede escribir en el proyecto y en carpetas autorizadas de los proveedores. Para otras operaciones puede pedirte permiso. Abrirla no cambia los permisos de las delegaciones autónomas.
 
 ### Conectar con ChatGPT
 
-<details>
-<summary>Opcional · Configurar Local Bridge para ChatGPT y probar un Job</summary>
+Al conectar ChatGPT, permites que el agente use los archivos, Internet y las cuentas abiertas en el entorno aislado de Ubuntu que prepara Luchtar. El acceso continúa aunque cierres el menú. Puedes retirarlo desde **Integraciones → Local Bridge → Opciones avanzadas → Detener servicio y retirar acceso**.
 
-Para ejecutar tareas desde ChatGPT en Ubuntu, configura **Local Bridge** una sola vez. Necesitas ChatGPT web con permiso para servidores MCP personalizados, una organización en OpenAI Platform, WorkOS con AuthKit y Connect, y salida HTTPS desde WSL. El agente podrá usar los archivos, la red y las sesiones del usuario de Ubuntu. Usa una cuenta dedicada. El conector de GitHub por sí solo permite trabajar con repositorios autorizados en GitHub.
+<details>
+<summary>Configurar Local Bridge y probar la conexión</summary>
+
+Necesitas ChatGPT web con permiso para servidores MCP personalizados, una organización en OpenAI Platform, WorkOS con AuthKit y Connect, y salida HTTPS desde WSL. Si ya configuraste Local Bridge, pasa a [probar un Job](#probar-un-job-desde-chatgpt).
 
 1. En [Platform → Tunnels](https://platform.openai.com/settings/organization/tunnels), asocia el túnel al espacio de ChatGPT. Para crearlo o editarlo necesitas **Tunnels Read + Manage**. Guarda la URL exacta `https://api.openai.com/v1/mcp/ID_DEL_TUNEL` sin barra final.
 2. Crea una [clave restringida](https://platform.openai.com/settings/organization/api-keys) con **Tunnels Read + Use**. Quien selecciona o ejecuta el túnel también necesita ese permiso. Nunca envíes la clave al chat.
@@ -78,38 +86,54 @@ Todas comparten el usuario de WorkOS, el terminal, las sesiones, la cola y el hi
 
 ## Primera tarea
 
-En el menú principal, elige **Abrir Codex**. Selecciona tu proyecto, elige otra carpeta de Ubuntu o abre `~/MiProyecto` para empezar desde cero. Si falta la CLI, revisa la instalación que propone Luchtar. [Inicia sesión en Codex](https://developers.openai.com/codex/cli/) si te lo pide. Puedes escribir directamente en esa terminal.
+En Codex escribe en la terminal. En ChatGPT selecciona el complemento de Luchtar e indica la carpeta de Ubuntu en la que quieres trabajar. Prueba la misma petición en cualquiera de los dos.
 
-> Ejecuta `luchtar --methodology` y aplica Project OS. Confirma la revisión y la carpeta actual. Comprueba si tengo Git y Node.js e indica qué versiones encontraste. No cambies archivos ni instales nada.
+> Aplica PROJECT_OS.md. Confirma la carpeta del proyecto y comprueba qué versiones de Git y Node.js están disponibles. Si falta algo, dime cómo prepararlo. No cambies archivos ni instales nada.
 
-Comprueba que la carpeta coincida con la elegida. Al salir de Codex vuelves al menú. Para que el agente consulte la metodología en futuras sesiones, incorpora la [entrada de terminal](adapters/terminal-agent.md) al `AGENTS.md` del proyecto y conserva sus instrucciones propias.
+Comprueba que la carpeta coincida con la que elegiste. Cuando trabajes desde ChatGPT también puedes [consultar el resultado del Job](#job-monitor).
 
 ## Proyectos y memoria
 
-Puedes trabajar sin registrar una carpeta. Para compartir decisiones entre repositorios necesitas Local Bridge configurado.
+Con la **memoria inteligente** puedes buscar decisiones por tema y recuperar notas relacionadas entre repositorios. Los agentes comparten lo que guardan en el proyecto. Cada conversación mantiene su propio historial.
 
-1. En **Proyectos → Crear proyecto** escribe el nombre, marca los repositorios con Espacio y elige **Guardar proyecto**. Si falta alguno, usa **Ingresar ruta de repositorio**. Compartirán el historial del proyecto.
-2. Copia la [entrada para el agente](adapters/browser-chat.md) en las instrucciones privadas del proyecto de ChatGPT. Sustituye el JSON vacío por el bloque `project_ref` generado. Nunca lo pegues en el chat, Git ni informes.
-3. Pide al agente que guarde una decisión del equipo, como enviar fechas en UTC. Abre el chat de la app en el mismo proyecto y pídele que recupere la decisión y su versión.
+En **Proyectos → Crear proyecto**, escribe un nombre y marca con Espacio uno o varios repositorios de GitHub. Si falta alguno, usa **Ingresar ruta de repositorio**. Elige **Guardar proyecto**. Después, sigue la opción que uses.
 
-**Editar repositorios** requiere una nueva lectura con la misma referencia. **Desactivar memoria** conserva las notas. Al reactivar, actualiza la referencia privada. Si vienes de la versión 2.8, actualiza el catálogo del complemento.
+- **En Codex CLI**, abre uno de esos repositorios desde Luchtar. Codex reconoce el proyecto por su origen Git. La memoria funciona en Ubuntu sin Local Bridge.
+- **En ChatGPT**, conecta Local Bridge y elige **Proyectos → tu proyecto → Mostrar referencia de Browser Chat**. Copia la [entrada de Browser Chat](adapters/browser-chat.md) en las instrucciones privadas del proyecto de ChatGPT y sustituye el JSON vacío por el bloque `project_ref` generado. Nunca lo pegues en el chat, en Git ni en informes.
+
+Si ya usabas Codex, al configurar el Bridge puedes aceptar la copia del historial local. Se conserva el original. Si empezaste con ChatGPT, basta con abrir el repositorio registrado en Codex.
+
+**Pruébalo con tu API y tu app.** En Codex, pide «Guarda que la API enviará las fechas en UTC para evitar errores de zona horaria». En ChatGPT, pregunta «¿Qué acordamos sobre las fechas y por qué?». También funciona en el sentido inverso.
+
+**Editar repositorios** requiere volver a leer la memoria. **Desactivar memoria** conserva las notas. Al reactivarla, actualiza la referencia privada en ChatGPT.
 
 ## Integraciones y herramientas
 
-Abre **Integraciones** para conectar una cuenta. Entra en **Herramientas de compilación** para instalar o verificar los componentes de tu proyecto.
+Abre **Integraciones** para conectar una cuenta. En **Herramientas de compilación** puedes instalar o verificar los componentes de tu proyecto.
 
 | Uso | Herramientas disponibles |
 |---|---|
-| Código y agentes | Git y GitHub (GitHub CLI), Codex CLI, Local Bridge |
+| Código y agentes | Git, GitHub CLI, Codex CLI, Local Bridge |
 | Datos y servicios | Supabase, Firebase, Infisical, Sentry |
 | Web y nube | Vercel, Cloudflare (Wrangler), Netlify, AWS CLI v2, OCI CLI, Google Cloud CLI |
 | Archivos y correo | Google Drive, Resend |
 | Desarrollo | Node.js / npm / npx, Flutter / Dart, Unity CLI |
 | Android | Java JDK, Android SDK, Gradle, ADB, Google Play mediante Google Cloud CLI |
 
-Usa cuentas dedicadas y los campos ocultos del proveedor. En Git y GitHub, **Agregar cuenta** autoriza GitHub CLI y **Editar autor Git** configura los commits. **Abrir Codex** respeta los permisos actuales. **Integraciones → Codex → Configurar** también ofrece activar el modo autónomo. Acéptalo solo si permites ejecutar tareas sin confirmación con acceso completo como usuario de Ubuntu.
+**Sin iniciar sesión**, revisa **Entorno y diagnóstico → SDKs y herramientas de build**. Si `node` figura **en PATH**, Ubuntu lo encuentra. Consulta su versión en **Integraciones → Herramientas de compilación → Node.js / npm / npx → Verificar**. Si falta, elige **Configurar**.
+
+Usa cuentas dedicadas y los campos ocultos de cada proveedor. En **Git y GitHub**, **Agregar cuenta** autoriza GitHub CLI y **Editar autor Git** configura los commits. Activa el modo autónomo en **Integraciones → Codex → Configurar** solo si autorizas delegaciones sin confirmación con acceso completo como usuario de Ubuntu.
 
 Si se necesitan paquetes de Ubuntu, revisa el plan y confirma en Windows. Vuelve a **Configurar** en la TUI. Nunca introduzcas allí una contraseña administrativa.
+
+### Guías oficiales
+
+Las **skills** son guías que los agentes pueden consultar al trabajar. En **Integraciones → proveedor → Guías oficiales**, revisa el origen y la versión. Elige **Continuar** para instalar o actualizar la guía, u **Omitir** para decidir más tarde. La conexión sigue disponible y una misma instalación sirve para todos tus proyectos.
+
+- **Instalación desde Luchtar.** Una guía por integración para Vercel, Netlify, Cloudflare (Wrangler), Supabase, Firebase, GitHub (Agentic Workflows), Infisical Agent, Google Cloud (Cloud Run), Resend y Android CLI desde ADB.
+- **Gestión del proveedor.** AWS Agent Toolkit gestiona las guías de AWS. Para Codex, Google Drive, Sentry y OCI, la consola indica dónde consultarlas. Google Play se configura [por separado](#pruebas-internas-en-google-play).
+
+**La selección es automática.** Abre una sesión nueva y pide «Planifica una vista previa en Vercel sin publicar nada». Ambos agentes pueden elegir la guía instalada sin que tengas que nombrarla. Para resumir un texto, por ejemplo, pueden trabajar sin abrir ninguna. Instalar una guía no autoriza despliegues.
 
 ### Desplegar una web
 
@@ -129,7 +153,7 @@ También puedes usar Unity con Unity CLI, el editor, la licencia y los módulos 
 
 ## Job Monitor
 
-Sigue hasta siete Jobs independientes a la vez. Puedes probar la API mientras compilas la app en otro repositorio. Las tareas que comparten carpeta, sus directorios superiores o subcarpetas esperan su turno. Un solo Job usa el canal Android a la vez.
+Con Local Bridge puedes seguir hasta siete Jobs independientes a la vez. Prueba la API mientras compilas la app en otro repositorio. Las tareas que comparten carpeta o subcarpetas esperan su turno. Solo un Job puede usar el canal Android a la vez. Los comandos directos de Codex CLI se ven en su terminal.
 
 - **Volver al trabajo.** Filtra por proyecto, tipo o estado. Si el chat deja de esperar, busca el ID antes de repetir. La misma clave y entrada recuperan el Job original.
 - **Detener o recuperar.** Pide al agente `cancel_job` para el ID concreto. Si quedó interrumpido, pide `reconcile_job` y comprueba la limpieza y los efectos externos.
@@ -171,7 +195,7 @@ Si se interrumpe la actualización, abre `luchtar` y revisa el intento antes de 
 
 ### Desinstalar Luchtar
 
-1. Guarda tus proyectos y artefactos. Espera a que terminen los Jobs y el mantenimiento. En **Integraciones → Local Bridge → Opciones avanzadas**, elige **Detener servicio y retirar acceso**. Revoca también los permisos externos en sus proveedores.
+1. Guarda tus proyectos y artefactos. Espera a que terminen los Jobs y el mantenimiento. [Retira el acceso de ChatGPT](#conectar-con-chatgpt) y revoca los permisos externos en cada proveedor.
 2. Para quitar el comando, retira solo la entrada `%LOCALAPPDATA%\Luchtar` del PATH de usuario y sus archivos `luchtar.ps1`, `administrative.sha256` y `distribution.txt`. Revisa la copia descargada y conserva los respaldos necesarios.
 3. Puedes conservar Ubuntu. Si decides eliminar la distribución dedicada, identifica su nombre, [expórtala y verifica el respaldo](https://learn.microsoft.com/windows/wsl/basic-commands). **`wsl --unregister NOMBRE` borra todos sus datos.** Conserva las demás distribuciones y revisa los cambios posteriores antes de restaurar `.wslconfig`.
 
@@ -182,6 +206,7 @@ Si se interrumpe la actualización, abre `luchtar` y revisa el intento antes de 
 | PowerShell no reconoce el comando | Comprueba el registro y sigue en la misma consola. Si persiste, vuelve a iniciar sesión en Windows. Respeta la [política de ejecución](local-bridge/SECURITY.md#consola-de-administración). |
 | El túnel no responde | Revisa el espacio de trabajo, HTTPS y **Local Bridge → tu túnel → Verificar**. Comprueba `health` y que `methodology_context()` devuelva solo `PROJECT_OS.md` con la misma revisión y `complete=true`. |
 | Error 401 o 403 | Revisa el consentimiento, el usuario y la URL del recurso. Comprueba los permisos de Platform y el permiso Browser del túnel. |
+| Las guías no aparecen | Abre una sesión nueva. Revisa las guías disponibles con `luchtar skills`. En ChatGPT, actualiza el catálogo del complemento y comprueba que incluya `skill_context`. |
 | El monitor muestra datos antiguos | Pulsa **Actualizar**. Una lectura fallida no garantiza que la cola esté vacía. |
 | El teléfono no aparece | Revisa el cable y la autorización. Si ADB está detenido, ejecuta `adb.exe start-server` en Windows. **Desconectar dispositivo** elimina el registro. |
 | No se graba la app | Comprueba el paquete, el foco, la accesibilidad y la versión 1.3 del auxiliar. Respeta las ventanas protegidas. Consulta el historial antes de repetir. |
