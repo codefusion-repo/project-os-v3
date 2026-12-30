@@ -66,7 +66,7 @@ class PublishInternal(unittest.TestCase):
             response = self.responses.pop(0)
             if isinstance(response, Exception):
                 raise response
-            code = 403 if response == "denied" else 200
+            code = response if isinstance(response, int) else 200
             reply = addinfourl(io.BytesIO(json.dumps(response).encode()), Message(), request.full_url, code)
             reply.msg = "private-body"
             return reply
@@ -126,9 +126,28 @@ class PublishInternal(unittest.TestCase):
         self.assertEqual(len(self.requests), 1)
 
     def test_read_permission_does_not_imply_edit_access(self):
-        self.responses[1] = "denied"
+        self.responses[1] = 403
         self.assertIn("403", self.invoke())
         self.assertEqual(len(self.requests), 2)
+
+    def test_same_app_is_busy_before_authentication(self):
+        package_hash = hashlib.sha256(b"org.example.sample").hexdigest()
+        with setup.private_lock(setup.provider_directory() / f".play-{package_hash}.lock"):
+            self.assertIn("Otra operación", self.invoke())
+        self.auth.assert_not_called()
+        self.assertFalse(self.requests)
+
+    def test_edit_conflict_stops_before_upload(self):
+        self.responses[1] = 409
+        self.assertIn("HTTP 409", self.invoke())
+        self.assertEqual([method for method, _ in self.requests], ["GET", "POST"])
+
+    def test_commit_conflict_only_reconciles_by_reading(self):
+        self.responses[6] = 409
+        output = self.invoke()
+        self.assertIn("HTTP 409", output)
+        self.assertIn("PLAY_INTERNAL_RECONCILIATION 42 PUBLISHED", output)
+        self.assertEqual([method for method, _ in self.requests[6:]], ["POST", "GET"])
 
     def test_ambiguous_track_stops_before_upload(self):
         self.responses[2]["tracks"].append({"track": "qa"})
