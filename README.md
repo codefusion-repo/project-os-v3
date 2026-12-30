@@ -45,9 +45,9 @@ En **Integraciones**, elige solo lo que necesites. Las acciones varían según l
 - **Verificar** consulta el estado de la herramienta o la sesión.
 - **Desconectar** retira la sesión o el acceso local.
 
-Para que ChatGPT y Codex aprovechen las recomendaciones del proveedor, abre **Integraciones → proveedor → Guías oficiales**. La opción aparece al conectar una cuenta y al volver a revisarla. Comprueba el origen y la versión. Elige **Continuar** para instalar o actualizar la guía, u **Omitir** para dejarlo para después. Puedes seguir usando el proveedor en ambos casos.
+En **Integraciones → proveedor → Guías oficiales**, marca una o varias con **Espacio**. Pulsa **Enter** para revisar el origen y la versión, y **Continuar** para confirmar la selección. **Esc** u **Omitir** conservan la conexión. Desmarcar una guía o desconectar la cuenta tampoco la borra.
 
-Abre una sesión nueva y pide, por ejemplo, «Prepara una vista previa en Vercel sin publicar nada». El agente puede elegir la guía adecuada sin que recuerdes su nombre. La instalación es compartida y se conserva al desconectar una cuenta. Consulta las [guías compatibles](docs/PRODUCT.md#guías-compartidas-entre-browser-chat-y-codex).
+Abre un chat nuevo en ChatGPT o Codex CLI y pide «Planifica la entrega de mi web con AWS CodePipeline». Luego prueba «Compara DynamoDB y RDS para mis pedidos». Si instalaste ambas guías, el agente puede elegir la de despliegue y después la de bases de datos. No necesitas recordar sus nombres. Consulta la [cobertura por proveedor](docs/PRODUCT.md#guías-compartidas-entre-browser-chat-y-codex).
 
 | Categoría | Integraciones |
 |---|---|

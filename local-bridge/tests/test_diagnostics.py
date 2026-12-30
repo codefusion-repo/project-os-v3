@@ -296,7 +296,7 @@ class DiagnosticsTests(unittest.TestCase):
             identity = run_path(str(coordinator))["identity"](runtime)
             tx.write_text(json.dumps({"format": 1, "phase": "restored", "root": str(self.root),
                 "path": str(runtime), "sha": head, "prior": {"reviewed": source_receipt, "identity": identity}}))
-            for name in ("aws-deployment", "deploy-to-vercel"):
+            for name in ("aws-database", "aws-deployment", "deploy-to-vercel"):
                 guide = home / ".agents/skills" / name / "SKILL.md"
                 guide.parent.mkdir(parents=True)
                 guide.write_text(f"---\nname: {name}\ndescription: Example\n---\nPrivate instructions for {name}\n")
@@ -307,8 +307,11 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIn("Infisical", data["data"]["integrations"])
             self.assertIn("android", data["data"]["toolchains"])
             self.assertEqual(data["data"]["skills"],
-                             {"status": "available", "names": ["aws-deployment", "deploy-to-vercel"]})
+                             {"status": "available", "names": ["aws-database", "aws-deployment", "deploy-to-vercel"]})
             self.assertNotIn("Private instructions", json.dumps(data))
+            for name in ("aws-deployment", "aws-database"):
+                self.assertEqual(self.diagnostics.skill_context(name)["content"],
+                                 (home / ".agents/skills" / name / "SKILL.md").read_text())
             self.assertEqual(self.diagnostics.skill_context("deploy-to-vercel"),
                              {"name": "deploy-to-vercel", "untrusted_content": True, "content": guide.read_text()})
             with self.assertRaises(ValueError):

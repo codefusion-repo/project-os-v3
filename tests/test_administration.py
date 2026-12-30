@@ -3215,18 +3215,23 @@ class IntegrationDiscovery(unittest.TestCase):
         os.mkfifo(path)
         self.assertEqual(setup.skill_catalog()["names"], [])
 
-    def test_bad_skill_is_local_to_one_entry_and_overflow_is_visible(self):
+    def test_bad_skill_is_local_to_one_entry(self):
         self.install_skill()
         self.install_skill("wrong").write_text("---\nname: other\ndescription: x\n---\nIgnored")
         self.install_skill("too-big").write_bytes(b"x" * 200000)
         self.install_skill("bad").write_bytes(b"\xff")
         self.install_skill("unsafe").chmod(0o666)
         self.assertEqual(setup.skill_catalog()["names"], ["aws-demo"])
+
+    def test_partial_catalog_still_supports_exact_reads(self):
+        self.install_skill()
         self.install_skill("second")
         with patch.object(setup, "MAX_SKILLS", 1):
             result = setup.skill_catalog()
         self.assertEqual(result["status"], "partial")
         self.assertEqual(len(result["names"]), 1)
+        missing, = {"aws-demo", "second"} - set(result["names"])
+        self.assertIn(missing, setup.skill_document(missing, automatic=True))
 
     def test_discovery_and_read_enforce_the_same_header_limit(self):
         path = self.install_skill()
