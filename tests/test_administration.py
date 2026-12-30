@@ -2612,16 +2612,24 @@ class OpenCodex(unittest.TestCase):
         self.enterContext(patch.object(tui.shutil, "which", return_value="/bin/codex"))
         self.launch = self.enterContext(patch.object(setup, "execute", return_value=0))
 
-    def test_new_folder_and_return_without_bridge_or_permission_changes(self):
+    def test_interactive_permissions_preserve_delegated_profile_and_menu_focus(self):
         self.ui.menu.side_effect = ["codex", "start", "exit"]
-        with patch.dict(os.environ, {"LUCHTAR_CONSOLE": "1", "OPENAI_API_KEY": "ignored"}), \
+        profile = self.home / "codex" / "config.toml"
+        profile.parent.mkdir()
+        delegated = b'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n'
+        profile.write_bytes(delegated)
+        env = {"CODEX_HOME": str(profile.parent), "LUCHTAR_CONSOLE": "1", "OPENAI_API_KEY": "ignored"}
+        with patch.dict(os.environ, env), \
                 patch.object(setup, "use_service_environment"), patch.object(setup, "activate_native_paths"), \
                 patch.object(setup, "prepare_codex") as prepare:
             self.assertEqual(self.admin.run(), 0)
         prepare.assert_not_called()
         self.launch.assert_called_once()
         args, kwargs = self.launch.call_args
-        self.assertEqual(args, (["codex"],))
+        self.assertEqual(args, (["codex", "--sandbox", "workspace-write", "--ask-for-approval", "on-request",
+                                 "-c", 'approvals_reviewer="user"'],))
+        self.assertEqual(kwargs["env"]["CODEX_HOME"], str(profile.parent))
+        self.assertEqual(profile.read_bytes(), delegated)
         self.assertEqual(kwargs["cwd"], self.home / "MiProyecto")
         self.assertTrue(kwargs["cwd"].is_dir())
         self.assertNotIn("OPENAI_API_KEY", kwargs["env"])
@@ -2656,6 +2664,7 @@ class OpenCodex(unittest.TestCase):
         self.launch.assert_not_called()
         self.launch.return_value = 1
         self.admin.open_codex()
+        self.launch.assert_called_once()
         self.assertIn("Verificar", self.ui.show.call_args.args[1][0])
 
 
